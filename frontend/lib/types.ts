@@ -556,6 +556,7 @@ export type ShareView = {
   healthTimeline?: HealthTimelineBucket[];
   recentModelHealthChecks?: ShareModelHealthCheck[];
   support?: ShareSupport;
+  upstreamProvider?: ShareUpstreamProvider;
   appRuntimes?: ShareAppRuntimes;
   appProviders?: ShareAppProviders;
   modelHealth?: ShareModelHealthSummary;

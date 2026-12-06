@@ -196,3 +196,27 @@ test("Gemini requires a signed binding to connect and a signed candidate to edit
   assert.deepEqual(shareEnabledApps(configurable), ["codex"]);
   assert.deepEqual(shareProviderSupportedApps(configurable), ["codex", "gemini"]);
 });
+
+test("historical Antigravity OAuth exposes only the signed Gemini API", () => {
+  const claude: ShareAppProvider = {
+    app: "claude", id: "agy", name: "Antigravity OAuth", isCurrent: true, enabled: true,
+    providerType: "antigravity_oauth", supportedApps: ["claude", "gemini"],
+  };
+  const gemini: ShareAppProvider = {
+    ...claude, app: "gemini",
+    geminiIngress: { profileId: "gemini.antigravity_oauth", driverId: "special.antigravity_oauth" },
+  };
+  const share: ShareView = {
+    ...shareView({}), bindings: { claude: "agy", gemini: "agy" },
+    support: { claude: true, gemini: true, codex: false },
+    appProviders: { claude: [claude], gemini: [gemini] },
+  };
+  assert.deepEqual(shareEnabledApps(share), ["gemini"]);
+  assert.deepEqual(shareProviderSupportedApps(share), ["gemini"]);
+
+  const historicalOnly = {
+    ...share, bindings: { claude: "agy" }, appProviders: { claude: [claude] },
+  };
+  assert.deepEqual(shareEnabledApps(historicalOnly), []);
+  assert.deepEqual(shareProviderSupportedApps(historicalOnly), []);
+});

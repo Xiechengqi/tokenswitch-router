@@ -526,9 +526,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         153,
         include_str!("../schema/0153_voucher_market_cleanup.sql"),
     ),
+    (154, include_str!("../schema/0154_request_moderation.sql")),
     (
-        154,
-        include_str!("../schema/0154_request_moderation.sql"),
+        155,
+        include_str!("../schema/0155_antigravity_gemini_only.sql"),
     ),
 ];
 

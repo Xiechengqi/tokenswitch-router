@@ -17293,7 +17293,7 @@ fn validate_share_descriptor_bindings(share: &ShareDescriptor) -> Result<(), App
         .into_iter()
         .filter(|app| share_supports_app(&share.support, app))
         .collect::<Vec<_>>();
-    if enabled_apps.is_empty() {
+    if enabled_apps.is_empty() && !has_antigravity_claude_binding(share) {
         return Err(AppError::BadRequest(
             "at least one bound app API must stay enabled".into(),
         ));
@@ -17315,6 +17315,58 @@ fn validate_share_descriptor_bindings(share: &ShareDescriptor) -> Result<(), App
         ));
     }
     Ok(())
+}
+
+fn is_antigravity_provider(provider_type: Option<&str>) -> bool {
+    matches!(provider_type, Some("antigravity_oauth" | "agy_oauth"))
+}
+
+fn has_antigravity_claude_binding(share: &ShareDescriptor) -> bool {
+    let Some(bound) = share.bindings.get("claude") else {
+        return false;
+    };
+    let primary = share
+        .upstream_provider
+        .as_ref()
+        .filter(|_| share.app_type == "claude")
+        .and_then(|runtime| runtime.provider_type.as_deref());
+    let binding = share.app_providers.claude.iter().find_map(|provider| {
+        (provider.id == *bound)
+            .then_some(provider.provider_type.as_deref())
+            .flatten()
+    });
+    let runtime = share
+        .app_runtimes
+        .claude
+        .as_ref()
+        .and_then(|runtime| runtime.provider_type.as_deref());
+    is_antigravity_provider(primary.or(binding).or(runtime))
+}
+
+fn retire_antigravity_claude(share: &mut ShareDescriptor) {
+    let is_antigravity_binding = has_antigravity_claude_binding(share);
+    share
+        .app_providers
+        .claude
+        .iter_mut()
+        .filter(|provider| is_antigravity_provider(provider.provider_type.as_deref()))
+        .for_each(|provider| {
+            provider.enabled = false;
+            provider.model_probe = None;
+        });
+    for provider in &mut share.app_providers.gemini {
+        if is_antigravity_provider(provider.provider_type.as_deref()) {
+            provider.supported_apps.retain(|app| app == "gemini");
+        }
+    }
+    if is_antigravity_binding {
+        share.support.claude = false;
+        if let Some(runtime) = share.app_runtimes.claude.as_mut() {
+            runtime.model_probe = None;
+        }
+        share.app_availability.claude = None;
+        share.model_health.claude.clear();
+    }
 }
 
 fn ensure_free_access_market_exclusive_tx(
@@ -17700,6 +17752,7 @@ fn upsert_share_tx(
     normalize_share_descriptor_fields(&mut share)?;
     crate::gemini_ingress::normalize_descriptor(&mut share);
     validate_share_descriptor_bindings(&share)?;
+    retire_antigravity_claude(&mut share);
     crate::online_client_market::bind_share(conn, installation_id, &share)?;
     let previous_version: Option<i64> = conn
         .query_row(
@@ -23910,7 +23963,7 @@ fn validate_returned_share_against_patch(
         }
     }
     if let Some(support) = patch.support.as_ref() {
-        if support != &share.support {
+        if support != &share.support || (support.claude && has_antigravity_claude_binding(share)) {
             return Err("support");
         }
     }
@@ -37349,6 +37402,124 @@ pub(crate) mod tests {
             market_entitlements: BTreeMap::new(),
             supported_user_token_periods: legacy_supported_user_token_periods(),
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_share_retires_claude_on_sync_and_schema_upgrade() {
+        let (store, _) = setup_store("antigravity-gemini-only").await;
+        let installation = "inst-antigravity";
+        insert_installation(&store, installation).await;
+        let mut share = test_share_descriptor("antigravity-mixed", "agy-mixed");
+        share.app_type = "claude".into();
+        share.provider_id = Some("agy".into());
+        share.bindings = BTreeMap::from([
+            ("claude".into(), "agy".into()),
+            ("gemini".into(), "agy".into()),
+        ]);
+        share.support = ShareSupport {
+            claude: true,
+            gemini: true,
+            codex: false,
+        };
+        share.app_runtimes.claude = Some(ShareUpstreamProvider {
+            app: "claude".into(),
+            provider_type: Some("antigravity_oauth".into()),
+            ..Default::default()
+        });
+        share.app_providers.gemini.push(ShareAppProvider {
+            id: "agy".into(),
+            name: "Antigravity OAuth".into(),
+            app: "gemini".into(),
+            provider_type: Some("antigravity_oauth".into()),
+            is_current: true,
+            enabled: true,
+            supported_apps: vec!["claude".into(), "gemini".into()],
+            gemini_ingress: Some(crate::gemini_ingress::GeminiIngress {
+                profile_id: "gemini.antigravity_oauth".into(),
+                driver_id: "special.antigravity_oauth".into(),
+            }),
+            ..Default::default()
+        });
+        let mut historical = test_share_descriptor("antigravity-historical", "agy-old");
+        historical.app_type = "claude".into();
+        historical.provider_id = Some("agy-old".into());
+        historical.bindings = BTreeMap::from([("claude".into(), "agy-old".into())]);
+        historical.support.claude = true;
+        historical.support.codex = false;
+        historical.app_providers.claude.push(ShareAppProvider {
+            id: "agy-old".into(),
+            name: "Antigravity OAuth".into(),
+            app: "claude".into(),
+            provider_type: Some("antigravity_oauth".into()),
+            is_current: true,
+            enabled: true,
+            ..Default::default()
+        });
+        let mut anthropic = historical.clone();
+        anthropic.share_id = "antigravity-other-claude".into();
+        anthropic.subdomain = test_share_host("agy-other");
+        anthropic.app_providers.claude[0].provider_type = Some("claude".into());
+        anthropic.app_runtimes.claude = share.app_runtimes.claude.clone();
+        {
+            let conn = store.conn.lock().await;
+            for descriptor in [&share, &historical, &anthropic] {
+                upsert_share_tx(&conn, installation, descriptor.clone()).unwrap();
+            }
+            historical.support.claude = false;
+            upsert_share_tx(&conn, installation, historical.clone()).unwrap();
+        }
+        let owner = "owner@example.com";
+        for share_id in [&share.share_id, &historical.share_id] {
+            assert!(
+                !store
+                    .user_can_invoke_share(owner, share_id, Some("claude"))
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .user_can_invoke_share(owner, &share.share_id, Some("gemini"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .user_can_invoke_share(owner, &anthropic.share_id, Some("claude"))
+                .await
+                .unwrap()
+        );
+        {
+            let conn = store.conn.lock().await;
+            conn.execute("UPDATE shares SET enabled_claude = 1", [])
+                .unwrap();
+            conn.execute_batch(include_str!("../schema/0155_antigravity_gemini_only.sql"))
+                .unwrap();
+        }
+        assert!(
+            !store
+                .user_can_invoke_share(owner, &share.share_id, Some("claude"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .user_can_invoke_share(owner, &historical.share_id, Some("claude"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .user_can_invoke_share(owner, &anthropic.share_id, Some("claude"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .gemini_share_allows(&share.share_id, Some("generateContent"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

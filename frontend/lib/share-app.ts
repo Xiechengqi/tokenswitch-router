@@ -41,8 +41,24 @@ export function shareAccessApps(share: ShareView | null | undefined): CoreShareA
   return app ? [app] : [];
 }
 
+function isAntigravityProvider(providerType: string | null | undefined): boolean {
+  return providerType === "antigravity_oauth" || providerType === "agy_oauth";
+}
+
+function hasAntigravityClaudeBinding(share: ShareView): boolean {
+  const claudeId = boundProviderIdForShareApp(share, "claude");
+  if (!claudeId) return false;
+  const primaryType = share.appType === "claude" ? share.upstreamProvider?.providerType : undefined;
+  const binding = share.appProviders?.claude?.find((provider) =>
+    provider.id === claudeId && provider.providerType);
+  return isAntigravityProvider(primaryType ?? binding?.providerType ?? share.appRuntimes?.claude?.providerType);
+}
+
 function providerSupportedApps(provider: ShareAppProvider | undefined): CoreShareApp[] {
   if (!provider) return [];
+  if (isAntigravityProvider(provider.providerType)) {
+    return provider.app === "gemini" ? ["gemini"] : [];
+  }
   const fromList = (provider.supportedApps || [])
     .map((app) => asCoreShareApp(app))
     .filter((app): app is CoreShareApp => Boolean(app));
@@ -73,7 +89,9 @@ export function shareProviderSupportedApps(share: ShareView | null | undefined):
     }
   }
   const apps = supported.length > 0 ? supported : shareAccessApps(share);
-  return apps.filter((app) => app !== "gemini" || hasGeminiProvider(share, false));
+  const retiredClaude = hasAntigravityClaudeBinding(share);
+  return apps.filter((app) =>
+    (app !== "claude" || !retiredClaude) && (app !== "gemini" || hasGeminiProvider(share, false)));
 }
 
 export function boundProviderIdForShareApp(share: ShareView | null | undefined, app: CoreShareApp) {
@@ -83,6 +101,7 @@ export function boundProviderIdForShareApp(share: ShareView | null | undefined, 
 
 export function shareAppApiEnabled(share: ShareView | null | undefined, app: CoreShareApp) {
   if (!share || !shareAccessApps(share).includes(app)) return false;
+  if (app === "claude" && hasAntigravityClaudeBinding(share)) return false;
   if (app === "gemini" && !hasGeminiProvider(share, true)) return false;
   const support = share?.support;
   if (!support) return true;
