@@ -7,7 +7,7 @@
 // scripts/audit/audit-source-provenance.mjs hard-requires `technicalInput: false`
 // on every vendored source. A catalog that drives computation is a technical
 // input by definition, so it must be derived into a repository-owned artifact
-// and reviewed as a diff. See docs/design-share-user-model-usage-and-pricing.md §5.3.
+// and reviewed as a diff. See docs/history/design-share-user-model-usage-and-pricing.md §5.3.
 //
 // Usage:
 //   node scripts/pricing/derive-model-prices.mjs --source <litellm.json> [--out pricing/model-prices.json]

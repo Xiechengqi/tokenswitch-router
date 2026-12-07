@@ -1,7 +1,7 @@
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 
-/* Request moderation (docs/router-request-moderation-plan.md): local rules
+/* Request moderation (docs/routing/router-request-moderation-plan.md): local rules
  * plus an optional guard model block or record inbound requests. Mirrors
  * src/request_moderation/api.rs. Admin endpoints live under
  * /v1/admin/request-moderation; Share managers read their Share's blocks and

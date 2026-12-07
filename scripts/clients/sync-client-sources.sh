@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Clone or update the agent CLI sources that Model Hub agent detection is
-# derived from. See docs/model-hub-agent-routing-plan.md and AGENTS.md.
+# derived from. See docs/history/model-hub-agent-routing-plan.md and AGENTS.md.
 #
 # Each repository lands in clients/<name> as a shallow, blob-filtered mirror of
 # its default branch. The mirrors are read-only reference material: this script

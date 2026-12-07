@@ -1,6 +1,6 @@
 [Unit]
 Description=tokenswitch Router HTTPS clock fallback
-Documentation=file:///opt/tokenswitch-router/docs/runbook-clock-skew-401.md
+Documentation=file:///opt/tokenswitch-router/docs/operations/runbook-clock-skew-401.md
 Wants=network-online.target
 After=network-online.target
 

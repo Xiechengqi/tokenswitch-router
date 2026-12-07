@@ -4,7 +4,7 @@
 //! inert ("shadowed"). An installation without effective owner prices is
 //! served the global revision untouched; one with them is served its own
 //! content-addressed overlay revision, re-derived whenever either side
-//! changes. See `docs/share-user-value-quota-implementation-plan.md` §17.
+//! changes. See `docs/history/share-user-value-quota-implementation-plan.md` §17.
 use super::*;
 use crate::model_pricing::{ContextTier, ModelPrice, RateSet, ServiceTier};
 use crate::share_value_pricing::{

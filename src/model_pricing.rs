@@ -2,7 +2,7 @@
 //!
 //! Turns a token split plus a catalog entry into an official-price-equivalent
 //! amount in micro-USD. Everything accumulates in `i128`; there is no floating
-//! point anywhere on this path (`docs/design-share-user-model-usage-and-pricing.md`
+//! point anywhere on this path (`docs/history/design-share-user-model-usage-and-pricing.md`
 //! §7.2 rule 1 — libSQL has no decimal type, so fixed point is the only place
 //! rounding stays auditable).
 //!

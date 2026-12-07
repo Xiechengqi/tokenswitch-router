@@ -2676,7 +2676,7 @@ pub struct ShareUserLimitStatusResponse {
 
 // ---------------------------------------------------------------------------
 // Per-user model usage breakdown (owner surface).
-// docs/design-share-user-model-usage-and-pricing.md §9.1
+// docs/history/design-share-user-model-usage-and-pricing.md §9.1
 //
 // R1: every amount here is an official-price EQUIVALENT for display only. It
 // never reaches `market_accrual_entries`, `market_invoices`, or any settlement
@@ -2783,7 +2783,7 @@ pub struct ShareUserUsagePriceLine {
 
 // ---------------------------------------------------------------------------
 // Public listing pricing (buyer + anonymous surface).
-// docs/design-share-user-model-usage-and-pricing.md §9.2
+// docs/history/design-share-user-model-usage-and-pricing.md §9.2
 //
 // Carries the price CATALOG, which is a genuine property of the listing, plus a
 // usage COMPOSITION. Deliberately no equivalent-dollar total and no

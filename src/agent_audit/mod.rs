@@ -1,5 +1,5 @@
 //! Owner-only capture of redacted request heads used to audit and tune Agent
-//! detection rules (docs/model-hub-agent-routing-plan.md §10).
+//! detection rules (docs/history/model-hub-agent-routing-plan.md §10).
 //!
 //! The request path does no database work: [`AgentAuditRuntime::observe`]
 //! checks an in-memory snapshot of the active session, redacts the head and

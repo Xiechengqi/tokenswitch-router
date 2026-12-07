@@ -31,14 +31,14 @@ export function auditShareContractVersions(models, protocol) {
 
   const readerRange = protocol.match(/\bShare Contract v(\d+)\.\.v(\d+)\b/);
   if (!readerRange || Number(readerRange[1]) !== minimumVersion || Number(readerRange[2]) !== currentVersion) {
-    errors.push(`PROTOCOL.md must document the reader range Share Contract v${minimumVersion}..v${currentVersion}`);
+    errors.push(`docs/architecture/protocol.md must document the reader range Share Contract v${minimumVersion}..v${currentVersion}`);
   }
   if (!/\bShare Contract v7\b/.test(protocol)) {
-    errors.push("PROTOCOL.md must retain ordinary Share Contract v7 compatibility");
+    errors.push("docs/architecture/protocol.md must retain ordinary Share Contract v7 compatibility");
   }
   const marketFloor = protocol.match(/`MIN_SHARE_MARKET_CONTRACT_VERSION\s*=\s*(\d+)`/);
   if (!marketFloor || Number(marketFloor[1]) !== marketMinimumVersion) {
-    errors.push(`PROTOCOL.md must document MIN_SHARE_MARKET_CONTRACT_VERSION=${marketMinimumVersion}`);
+    errors.push(`docs/architecture/protocol.md must document MIN_SHARE_MARKET_CONTRACT_VERSION=${marketMinimumVersion}`);
   }
 
   return { errors, versions };

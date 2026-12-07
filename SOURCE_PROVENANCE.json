@@ -24,7 +24,7 @@
       "copyright": "Copyright LobeHub; Copyright (c) 2025 Jason Young (historical collection adaptations); repository-owned Custom Provider icon",
       "scope": ["assets/provider-presentation.json", "frontend/lib/generated/provider-presentation.json"],
       "technicalInput": false,
-      "notice": "THIRD_PARTY_NOTICES.md",
+      "notice": "docs/legal/third-party-notices.md",
       "note": "Data and icon assets only, no UI code. Each asset has a SHA-256 in the frozen catalog; both local copies are audited without another checkout. WorkBuddy and CodeBuddy retain the Server's existing LobeHub attribution, including the unestablished exact WorkBuddy package version."
     },
     {
@@ -36,7 +36,7 @@
       "copyright": "Copyright LobeHub",
       "scope": ["frontend/public/provider-icons/*.svg"],
       "technicalInput": false,
-      "notice": "THIRD_PARTY_NOTICES.md",
+      "notice": "docs/legal/third-party-notices.md",
       "files": [
         {
           "path": "frontend/public/provider-icons/anthropic.svg",

@@ -30267,7 +30267,7 @@ pub(crate) const WILDCARD_REQUESTED_MODEL: &str = "*";
 /// inbound inference request carries: a configured key may be the reserved `*`
 /// wildcard, but must not contain `*` in any other position. Rejecting `gpt-*`
 /// here is what keeps `*` a single all-or-nothing route instead of degrading into
-/// the prefix/regex matching PROTOCOL.md forbids. Inbound request model names stay
+/// the prefix/regex matching docs/architecture/protocol.md forbids. Inbound request model names stay
 /// unrestricted — a client is free to ask for a model literally named `gpt-*`; it
 /// simply misses every exact route and lands on the wildcard, like any other name.
 fn normalize_configured_model(value: &str) -> Result<String, AppError> {
@@ -31019,7 +31019,7 @@ fn agent_layer_owns_app(
 /// One statement covers route selection *and* the target's current Share
 /// state. Every inference request takes the single global connection lock,
 /// so halving the round trips under it halves the serialized work on the
-/// hot path. The target state deliberately is not cached: PROTOCOL.md 9.2
+/// hot path. The target state deliberately is not cached: docs/architecture/protocol.md 9.2
 /// requires re-checking existence, app state and ACL against the current
 /// snapshot on every call, so a revoked grant must stop working at once.
 ///
@@ -34654,7 +34654,7 @@ pub(crate) mod tests {
 
         // `*` is the only accepted use of the character. Prefix/suffix/infix
         // patterns must be refused so the wildcard cannot decay into the fuzzy
-        // matching PROTOCOL.md 9.2 forbids.
+        // matching docs/architecture/protocol.md 9.2 forbids.
         for pattern in ["gpt-*", "*-turbo", "a*b", "**"] {
             let rejected = store
                 .replace_user_model_routing(

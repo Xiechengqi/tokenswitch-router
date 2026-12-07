@@ -1,6 +1,6 @@
 //! Request moderation: local rules plus an optional guard model decide
 //! whether an inbound inference request is let through, recorded or
-//! blocked. See docs/router-request-moderation-plan.md.
+//! blocked. See docs/routing/router-request-moderation-plan.md.
 //!
 //! The request path only reads an immutable [`Snapshot`] (settings,
 //! categories, compiled rules) that is swapped whole on every change, so a

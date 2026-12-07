@@ -54,6 +54,6 @@ test("missing or invalid Rust constants cannot match a suffix or an old comment"
 
 test("checked-in reader versions and protocol documentation stay aligned", () => {
   const source = readFileSync(new URL("../../src/models.rs", import.meta.url), "utf8");
-  const document = readFileSync(new URL("../../PROTOCOL.md", import.meta.url), "utf8");
+  const document = readFileSync(new URL("../../docs/architecture/protocol.md", import.meta.url), "utf8");
   assert.deepEqual(auditShareContractVersions(source, document).errors, []);
 });

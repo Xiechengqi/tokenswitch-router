@@ -23,7 +23,7 @@ import {
 } from "@/lib/request-moderation-api";
 import { cn, formatDateTime } from "@/lib/utils";
 
-/* 设置 → 站点与访问 → 请求审核 (docs/router-request-moderation-plan.md, 设置与上线).
+/* 设置 → 站点与访问 → 请求审核 (docs/routing/router-request-moderation-plan.md, 设置与上线).
  * Every field hot-reloads on save. The draft keeps the revision it was read at;
  * a save against a newer revision returns 409 and the admin chooses to reload. */
 

@@ -6,7 +6,7 @@
 //! `SOURCE_PROVENANCE.json` policy (`runtimeAndBuildInputsMustBeRepositoryOwned`)
 //! forbids vendoring a file that drives computation, so the derivation is
 //! reviewed as a diff and committed as our own
-//! (`docs/design-share-user-model-usage-and-pricing.md` §5.3).
+//! (`docs/history/design-share-user-model-usage-and-pricing.md` §5.3).
 //!
 //! The build compresses the reviewed JSON verbatim. Loading verifies and
 //! decompresses the embedded gzip stream before opening the write transaction.

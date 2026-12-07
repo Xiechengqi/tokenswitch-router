@@ -77,7 +77,7 @@ export function auditSourceProvenance(root = repoRoot) {
   const requiredFiles = [
     "LICENSE",
     "SOURCE_PROVENANCE.json",
-    "THIRD_PARTY_NOTICES.md",
+    "docs/legal/third-party-notices.md",
   ];
   for (const requiredFile of requiredFiles) {
     if (!fs.existsSync(path.join(root, requiredFile))) {
@@ -133,7 +133,7 @@ export function auditSourceProvenance(root = repoRoot) {
         `SOURCE_PROVENANCE.json: ${entry.id ?? "unknown source"} must declare technicalInput=false`,
       );
     }
-    if (entry.notice !== "THIRD_PARTY_NOTICES.md") {
+    if (entry.notice !== "docs/legal/third-party-notices.md") {
       violations.push(
         `SOURCE_PROVENANCE.json: ${entry.id ?? "unknown source"} notice must be repository-local`,
       );

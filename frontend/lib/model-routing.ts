@@ -351,7 +351,7 @@ export function isWildcardModel(requestedModel: string) {
  * else. The Router treats that shape specially — the unified entry point becomes
  * a plain forwarding layer for that Share, so `GET /v1/models` is forwarded to
  * it and returns its real catalog instead of a synthesised list. Adding any
- * exact route takes the app out of this mode. See PROTOCOL.md 9.2.
+ * exact route takes the app out of this mode. See docs/architecture/protocol.md 9.2.
  */
 export function isPassthroughOnlyApp(
   routes: Array<UserModelRouteInput | DraftModelRoute>,

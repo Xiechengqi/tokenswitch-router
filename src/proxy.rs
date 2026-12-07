@@ -2786,7 +2786,7 @@ async fn user_model_proxy_handler_inner(
             // just a forwarding layer, so the catalog is forwarded too and the
             // client gets that Share's real list — identical to connecting to it
             // directly. Any other routing shape has no single upstream to speak
-            // for it and falls through to the synthesised list. PROTOCOL.md 9.2.
+            // for it and falls through to the synthesised list. docs/architecture/protocol.md 9.2.
             match state
                 .store
                 .resolve_agent_passthrough_model_list_route(
@@ -4789,7 +4789,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .clone();
         return client_banned_response(remaining, "share", Some(&capture));
     }
-    // Request moderation (docs/router-request-moderation-plan.md): after the
+    // Request moderation (docs/routing/router-request-moderation-plan.md): after the
     // caller, ACL and bans are settled, before model blocks, permits and the
     // upstream send. A unified-API candidate was already judged there.
     if route.is_share()

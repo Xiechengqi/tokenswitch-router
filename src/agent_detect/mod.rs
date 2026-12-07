@@ -1,5 +1,5 @@
 //! Agent CLI detection for the unified API host
-//! (docs/model-hub-agent-routing-plan.md §4).
+//! (docs/history/model-hub-agent-routing-plan.md §4).
 //!
 //! Detection is a pure function of the request line and headers. It never
 //! reads the body and never writes state; the caller records counters and

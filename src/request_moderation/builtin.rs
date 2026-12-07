@@ -7,7 +7,7 @@
 //! words are signal rules only. Rules adapted from codex2api's
 //! `security/promptfilter/patterns.go` (MIT) name their source; English signal
 //! words come from litellm's `litellm_content_filter` categories (MIT). See
-//! THIRD_PARTY_NOTICES.md.
+//! docs/legal/third-party-notices.md.
 //!
 //! Regex rules run on normalized text: lowercase, fullwidth folded to ASCII.
 //! `(?-u:\b)` keeps word boundaries ASCII-only, so a Chinese character next

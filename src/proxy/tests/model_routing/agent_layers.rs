@@ -1,4 +1,4 @@
-//! Agent layers on the unified entry point (docs/model-hub-agent-routing-plan.md
+//! Agent layers on the unified entry point (docs/history/model-hub-agent-routing-plan.md
 //! §5): the `/agent/<key>` prefix, the declaration header, fingerprint routing,
 //! unknown keys and the no-fallback 404.
 use super::*;

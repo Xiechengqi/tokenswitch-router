@@ -204,7 +204,7 @@ if (/\bAPP_PROBE\b/.test(models + store + scheduler + main)) {
   errors.push("Router Rust contract contains the retired APP_PROBE table");
 }
 
-const protocol = requireMarkers("PROTOCOL.md", [
+const protocol = requireMarkers("docs/architecture/protocol.md", [
   "modelProbe",
   "每个完整监测日固定 48 槽",
   "Codex → `appType=openai`",

@@ -35,6 +35,7 @@ jobs:
           bash scripts/ci/timed.sh 'Provenance audit' node scripts/audit/audit-source-provenance.mjs
           node scripts/audit/audit-provider-icon-provenance.mjs
           node scripts/audit/audit-brand-name.mjs
+          node scripts/audit/audit-docs-index.mjs
           node --test scripts/audit/source-provenance.test.mjs scripts/audit/provider-icon-provenance.test.mjs scripts/audit/provider-presentation.test.mjs scripts/audit/share-contract-versions.test.mjs scripts/ci/ci.test.mjs
 
       - name: Cache Twemoji flag sources

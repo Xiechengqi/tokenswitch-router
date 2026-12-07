@@ -4,7 +4,7 @@
 
 TokenSwitch 的公共汇聚层。为 `tokenswitch-client` 实例提供公网子域名与反向隧道，并在 Client + Router 边界内承载 Share Market、Client Market 与多区域 Router 联邦。旧独立 Token Market 不再是运行时依赖；未来外部容量平台只能通过中性的、签名的 Gateway 入口接入。
 
-公网 Router 首次初始化节点发现时默认「公开加入」，验证本站公网 DNS 后自动联系种子 `https://sgptokenswitch.cc` 和 `https://ustokenswitch.cc`。其他节点通过加入公告、邻居推荐或 Owner 配置的额外种子进入候选队列。Owner 可在「设置 → 站点访问 → Router 节点发现」改为「仅浏览」或「关闭发现」。页脚从本站 `/v1/federation/directory` 读取已验证的可用区域。下表列出项目维护的官方站点。[发现协议](PROTOCOL.md#14-router-节点发现)
+公网 Router 首次初始化节点发现时默认「公开加入」，验证本站公网 DNS 后自动联系种子 `https://sgptokenswitch.cc` 和 `https://ustokenswitch.cc`。其他节点通过加入公告、邻居推荐或 Owner 配置的额外种子进入候选队列。Owner 可在「设置 → 站点访问 → Router 节点发现」改为「仅浏览」或「关闭发现」。页脚从本站 `/v1/federation/directory` 读取已验证的可用区域。下表列出项目维护的官方站点。[发现协议](docs/architecture/protocol.md#14-router-节点发现)
 
 | Region | 24h usage |
 | --- | --- |
@@ -16,10 +16,11 @@ TokenSwitch 的公共汇聚层。为 `tokenswitch-client` 实例提供公网子�
 
 同一份数据的 JSON 出口是 `GET /v1/public/usage/global?period=24h`（另有 `7d` / `30d`），给需要跨区域汇总的调用方使用 —— 例如官网把五个 Region 的 24h 用量相加并展开各模型。响应是纯聚合量：总量、输入/输出/缓存分项、逐模型明细、逐桶趋势、活跃 Share 与 Client 数，不含邮箱、Share、账号或金额。默认返回**全部**模型行；`?models=N` 才截断。跨区域汇总必须先合并再截断，否则每个 Region 的长尾模型会被静默丢掉，明细之和不再等于总量。
 
-- 架构与实现现状 → [ARCHITECTURE.md](ARCHITECTURE.md)
-- 与客户端的接口契约 → [PROTOCOL.md](PROTOCOL.md)
-- 手动 UI 回归清单 → [docs/ui-test-plan.md](docs/ui-test-plan.md)
-- 历史改名与迁移 → [docs/migration-history.md](docs/migration-history.md)
+- 全部文档索引 → [docs/README.md](docs/README.md)
+- 架构与实现现状 → [架构文档](docs/architecture/overview.md)
+- 与客户端的接口契约 → [协议文档](docs/architecture/protocol.md)
+- 手动 UI 回归清单 → [docs/ui/ui-test-plan.md](docs/ui/ui-test-plan.md)
+- 历史改名与迁移 → [docs/architecture/migration-history.md](docs/architecture/migration-history.md)
 
 ## 技术架构
 
@@ -50,17 +51,17 @@ TokenSwitch 的公共汇聚层。为 `tokenswitch-client` 实例提供公网子�
 
 **`tokenswitch-client` 是本 Router 的唯一客户端。** 它是无桌面依赖的 Rust server,自身为 Claude Code / Codex CLI / Gemini CLI 提供本地反代,并通过本 Router 获得公网可达性。
 
-早期的 Tauri 桌面客户端已不再受支持,相关兼容代码已移除,详见 [docs/migration-history.md](docs/migration-history.md)。
+早期的 Tauri 桌面客户端已不再受支持,相关兼容代码已移除,详见 [docs/architecture/migration-history.md](docs/architecture/migration-history.md)。
 
 远程主机上的部署由仓库内 `install-client.sh` 负责,它会下载 `tokenswitch-client` 二进制并完成初始化。Router 的 `/install-client.sh` 会在请求时写入 Settings 中当前选择的 Server Release；默认值是 `latest`，也可固定为已经通过 Server 手动发布流程生成的 7 位 Commit Release。脚本严格识别 AMD64/ARM64，同时下载同一 Release、同一下载源的 binary 与 `.sha256`，在覆盖现有文件前完成 checksum；固定 Commit 时还会检查 staged binary 的 `version --json`。任一步失败都会终止，不会回退 `latest`。手动安装使用这个设置，Server 自升级使用 `latest`。
 
-Client owner 可从 Client Market 的「我的挂售 → 添加」或 Clients 卡片上架已验证的在线设备。Router 检查 Share 挂售与车位占用，经签名通道确认 Client 支持独占管理，核实实际网络出口并读取规格。卖家选择免费或按月收费，提交后等待 Client 确认上架。买家在「选购客户端」可查看出口国旗、CPU、内存、架构、24 小时在线率、从首次接入起算的运行时长和租金。
+Client owner 可从 Client Market 的「我的挂售 → 添加」或 Clients 卡片上架已验证的在线设备。Router 检查 Share 挂售与车位占用，经签名通道确认 Client 支持独占管理，核实实际网络出口并读取规格。卖家选择免费或按月收费，提交后等待 Client 确认上架。买家在「选购客户端」可查看出口国旗、CPU、内存、架构、30 天在线率（无日数据时回退为 24 小时）、从首次接入起算的运行时长和租金。
 
-租户用下单的 Router 账号进入独立工作区，可管理账号、Provider、Share、聊天、备份和 Client 升级。租用时无需设置控制台密码。开租会撤销卖家的旧会话并结束网页终端，交还确认前，卖家不能通过网页或本机接口进入控制台。Client 卡片和详情公开显示完整的所有者与当前租户邮箱。卖家自租免费，同样从租户入口管理。交还后，所有者用原密码重新登录。主机原有的 SSH 和操作系统权限独立于网页租约。
+租户用下单的 Router 账号进入独立工作区，可管理账号、Provider、Share、聊天、备份和 Client 升级。租用时无需设置控制台密码。开租会撤销卖家的旧会话并结束网页终端，交还确认前，卖家不能通过网页或本机接口进入控制台。租户邮箱只对卖家、租户本人和管理员可见。卖家自租免费，同样从租户入口管理。交还后，所有者用原密码重新登录。主机原有的 SSH 和操作系统权限独立于网页租约。
 
 Clients 页与租户控制台使用短期、一次性且绑定父会话和目标域名的票据自动登录。退租会撤销租户域名和票据，停止计费；Router 在第三方 Share 回收且 Client 确认工作区清理后重新开放库存。在线 Client 使用自身的反向隧道，NAT 后的机器也可以上架。
 
-新环境可用独立数据目录初始化 Router 和 Server。已有在线租赁库经迁移 0129 保留租约和账务，0130 统一市场可租状态，0131 增加卖家收回、公开标题、暂停接单和 Client 仅试用。仍使用管理版本 1 的租约会在 Clients 和买家租约详情提示迁移。要继续使用同一租约，由 owner 在宿主更新 Client，Router 核对同一工作区的有效签名状态后开放租户升级。也可以先退租，再由 owner 升级。[环境迁移与验收计划](docs/client-market-online-client-leasing-plan.md#6-环境迁移与验收计划)
+新环境可用独立数据目录初始化 Router 和 Server。已有在线租赁库经迁移 0129 保留租约和账务，0130 统一市场可租状态，0131 增加卖家收回、公开标题、暂停接单和 Client 仅试用。仍使用管理版本 1 的租约会在 Clients 和买家租约详情提示迁移。要继续使用同一租约，由 owner 在宿主更新 Client，Router 核对同一工作区的有效签名状态后开放租户升级。也可以先退租，再由 owner 升级。[环境迁移与验收计划](docs/client-market/client-market-online-client-leasing-plan.md#6-环境迁移与验收计划)
 
 ## 边界策略
 
@@ -74,46 +75,46 @@ Client Market 新付费租用按日历月从平台余额预付。在线租约按
 
 该入口不会替代 Share 子域名。`https://<share-subdomain>.<TUNNEL_DOMAIN>` 的直连调用继续生效，用户不配置任何模型路由时也不受影响。统一入口不存在默认 Share 或隐式选择；映射只负责选择目标，不能授予权限。每条映射可附加用户显式配置的有序候选列表，当前候选失败（连接错误/超时/可重试状态码）时按序切换，响应字节流出后即锁死，候选耗尽仍 fail closed。每次调用仍重新检查目标 Share 的 Owner / ShareTo / Free 权限、App 开启状态与在线路由，并复用原有 Share 代理链，所以地图、Share 侧边栏、请求日志、用量、限额和账务仍全部归属目标 Share。
 
-配置控制面为 Session 鉴权的 `GET/PUT /v1/me/model-routing`，推理面接受同一用户 API Key 的 `Authorization: Bearer`、`x-api-key` 或 `x-goog-api-key`。完整路径与错误契约见 [PROTOCOL.md](PROTOCOL.md)。
+配置控制面为 Session 鉴权的 `GET/PUT /v1/me/model-routing`，推理面接受同一用户 API Key 的 `Authorization: Bearer`、`x-api-key` 或 `x-goog-api-key`。完整路径与错误契约见 [协议文档](docs/architecture/protocol.md)。
 
 ## API 端点
 
-API 路由按域分组概览如下,协议细节见 [PROTOCOL.md](PROTOCOL.md)。
+API 路由按域分组概览如下,协议细节见 [协议文档](docs/architecture/protocol.md)。
 
 | 域 | 路径数 | 认证方式 | 代表端点 |
 |---|---:|---|---|
-| `/v1/client-market/*` | 36 | 用户 Session | `hosts`、`quotes`、`quotes/:id/commit`、`providers`、`my-rentals`、`terminal/ws` |
-| `/v1/admin/*`（不含下方财务组） | 约 44 | Session + admin 判定 | `settings`、`settings/validate`、`version`、`upgrade`、`metrics/*`、`alerting/*`、`audit`、`proxy/share-requests/force-release`、`logs/router/tail`、`share-market/control-operations/*` |
-| `/v1/admin/market-finance/*`、`/v1/admin/market-payment-channels/*` | 33 | Session；写操作多数仅 Router Owner | 财务模式与切换 `mode`/`readiness`、`pause`、充值异常与 `manual-credit`/`reverse`、对账 `cases`、收入冻结与服务结算调整、`wallet-policy`、`commission-policy`；充值渠道创建/验证/轮换/启停/归档与 `rewrap`；不提供余额现金退款 |
-| `/v1/shares/*` | 26 | Ed25519 签名 / 用户 Session | Server 侧：`claim-subdomain`、`sync`、`batch-sync`、`descriptor-batch-sync`、`pending-edits`、`edit-ack`、`edit-events`、`runtime-refresh`、`heartbeat`、`prune`；Dashboard 侧：`:share_id/settings`、`request-logs`、`model-health-calendar`、`test-connection`、`client-bans` |
+| `/v1/client-market/*` | 34 | 用户 Session | `online/listings`、`online/installations/:id/listing`、`online/installations/:id/quote`、`online/quotes/:id/commit`、`online/leases`、`online/leases/:id/reclaim`、`me/rentals`、`terminations`；SSH 主机租用与网页终端接口已移除 |
+| `/v1/admin/*`（不含下方财务组） | 约 103 | Session + admin 判定 | `settings`、`settings/validate`、`version`、`upgrade`、`metrics/*`、`alerting/*`、`audit`、`proxy/share-requests/force-release`、`logs/router/tail`、`share-market/control-operations/*`、`agent-detection/*`、`binance-pay/*`（Binance Pay 收款账户与待核对到账）、`request-moderation/*`（22 条：设置、规则、事件、申诉、样本） |
+| `/v1/admin/market-finance/*`、`/v1/admin/market-payment-channels/*` | 34 | Session；写操作多数仅 Router Owner | 财务模式与切换 `mode`/`readiness`、`pause`、充值异常与 `manual-credit`/`reverse`、对账 `cases`、收入冻结与服务结算调整、`wallet-policy`、`commission-policy`；充值渠道创建/验证/轮换/启停/归档与 `rewrap`；不提供余额现金退款 |
+| `/v1/shares/*` | 46 | Ed25519 签名 / 用户 Session | Server 侧：`claim-subdomain`、`sync`、`batch-sync`、`descriptor-batch-sync`、`pending-edits`、`edit-ack`、`edit-events`、`runtime-refresh`、`heartbeat`、`prune`、`value-pricing/*`；Dashboard 侧：`:share_id/settings`、`request-logs`、`model-health-calendar`、`test-connection`、`client-bans`、`value-quota-*`、`moderation-events` |
 | `/v1/installations/*` | 19 | Ed25519 签名 / bearer / 用户 Session | `register`、`heartbeat`、`audit-events/batch`、`setup-completed`、`report-status`、`client-tunnel`、`client-tunnel/claim`、`bind-owner-email`、`upgrade-task-report`、`:installation_id/restart`、`:installation_id/shutdown`、`:installation_id/subdomain`、`:installation_id/subdomain/preview` |
-| `/v1/server-logs/*` | 4 | 公开读 / 用户 Session / Router owner | `meta`、`events`、`export`、`clients/:installation_id/live-tail`；匿名只读最近 5 分钟公开投影，用户读取自有 Client，Router owner 读取全部 Client 并可按需拉取在线诊断 |
+| `/v1/server-logs/*` | 3 | 公开读 / 用户 Session / Router owner | `meta`、`events`、`export`；匿名只读最近 5 分钟公开投影，用户读取自有 Client，Router owner 读取全部 Client；在线诊断改由下一行 `/v1/clients/:installation_id/logs` 拉取 |
 | `/v1/clients/:installation_id/logs` | 1 | 公开读 / 已验证 Client owner | 从在线 Client 拉取脱敏进程日志；Client owner 最多 100 行，匿名、非 owner 用户和非 owner 管理员最多 10 行 |
 | `/v1/clients/:installation_id/online-calendar` | 1 | 公开读 | 仅返回 Clients 列表中已激活 Client 的按日在线率，匿名可查看 |
 | `/v1/chat/*` | 9 | 公开读 / Session 写 | `clients/:installation_id/room`、`rooms/:room_id/messages`、`rooms/:room_id/stream`；不存在 Share 独立房间 |
 | `/v1/markets*`、`/v1/market/*`（不含 config）、`/_market/proxy/*` | 退役 | 无 | 统一返回 `410 Gone`；不会创建旧 Market session、host 或 proxy |
-| /v1/share-market/* | 17 | 公开 catalog / Session | 挂牌、钱包报价与租用、释放与回收；合同价格冻结 |
+| /v1/share-market/* | 31 | 公开 catalog / Session | 挂牌、钱包报价与租用、释放与回收；合同价格冻结 |
 | /v1/market/config | 1 | 公开 | 展示汇率、来源与新鲜度，不依赖支付配置 |
-| `/v1/market-wallet/*` | 25 | 用户 Session | 平台钱包：余额与 `transactions`、`channels`、`topup-quotes`、`topups/*`（含 `payment-instructions`、`stop`、`cancel`、`recheck`）、`transfer-quotes`/`transfers`、`vouchers`、`vouchers/actions`、`contracts/:id/renewal`、`service-disputes`、`policy`、`commission-policy`；不提供现金退款接口 |
-| `/v1/market-provider-finance/*` | 10 | 用户 Session | Provider 收入（`me`、`earnings`、`holds`）及到账历史只读；收益沉淀后自动计入余额，不再提供提现、地址或手动收益转入接口 |
+| `/v1/market-wallet*` | 37 | 用户 Session | 平台钱包：余额与 `transactions`、`channels`、`topup-quotes`、`topups/*`（含 `payment-instructions`、`stop`、`close`、`recheck`）、`binance-pay/*`、`transfer-quotes`/`transfers`、`security/*`（登录密码确认）、`vouchers`、`contracts/:id/renewal`、`service-disputes`、`policy`、`commission-policy`；不提供现金退款接口 |
+| `/v1/market-provider-finance/*` | 5 | 用户 Session | Provider 收入（`me`、`earnings`、`holds`）及到账历史 `wallet-conversions` 只读；收益沉淀后自动计入余额，不再提供提现、地址或手动收益转入接口 |
 | `/v1/payment-webhooks/dujiaopay` | 2 | 网关签名或仅唤醒查单 | DujiaoPay 回调；固定 URL 与旧带渠道 ID 的 URL，入账始终以认证查单为准 |
 | `/v1/market-notifications*` | 3 | 用户 Session | 钱包与 Provider 站内通知、已读与偏好 |
 | /v1/market-providers* | 2 | 公开 | Provider 排名与详情，不查询分户资金 |
 | /v1/market-access/* | 10 | Session / scoped API Token | 准入策略、买家规则、申请及原子批量保存；不处理授信 |
 | `/v1/gateway/*`、`/v1/gateways/*` | 5 | Ed25519 签名(`x-cc-gateway-*`) | `register`、`shares`、`shares/headroom`、`shares/feedback`、`request-logs/batch`；签名绑定原始 body，owner email、Free 与 ShareTo 均不授权，新 grant contract 前普通 Share 整体 fail-closed |
-| `/v1/auth/*` | 8 | 公开 / Session | `devices/register`、`email/request-code`、`email/verify-code`、`password/login`、`password`、`session/refresh`、`session/me`、`session/logout` |
+| `/v1/auth/*` | 9 | 公开 / Session | `client-web-tickets`、`devices/register`、`email/request-code`、`email/verify-code`、`password/login`、`password`、`session/refresh`、`session/me`、`session/logout` |
 | `/v1/tunnels/*` | 4 | Ed25519 签名 | `lease`、`lease/renew`、`activate`、`state` |
 | /v1/account/provider-contacts | 1 | Session | GET/PUT 业务联系方式，不含收款方式或凭据 |
 | /v1/account/market-provider* | 2 | Session | 自己的 Provider 排名条目与门槛（GET），修改公开名称（PUT `display-name`） |
-| `/v1/public/*` | 5 | 公开 | `map-points`、`network-stats`、`usage/global`、`embed/global.svg`、`embed/usage/:user_id` |
+| `/v1/public/*` | 6 | 公开 | `map-points`、`network-stats`、`usage/global`、`embed/global.svg`、`embed/usage/:user_id`、`voucher-listings` |
 | `/v1/federation/*` | 4 | 公开目录，身份回访和退出声明使用 Ed25519 签名 | `directory`、`self.json`、`peers.json`、`announce` |
-| `/share-api/*` | 4 | 子域名上下文,Session 可选 | `context`、`share`、`auth/me`、`share/settings` |
-| `/v1/dashboard/*`、`/v1/me/*` | 15 | Session | `dashboard`、`presence`、`me/api-token`、`me/model-routing`、`me/shares`、`me/usage-card`、`me/usage/consumer`、`me/usage/provider`、`me/notifications`、`me/notifications/telegram/bind-link`、`me/notifications/bark` |
+| `/share-api/*` | 10 | 子域名上下文,Session 可选 | `context`、`share`、`auth/me`、`share/settings`、`share/request-logs`、`share/request-metering` |
+| `/v1/dashboard/*`、`/v1/me/*` | 20 | Session | `dashboard`、`presence`、`me/api-token`、`me/model-routing`（含 `resolve`、`test`、`traffic`）、`me/moderation-events`、`me/shares`、`me/share-value-quotas`、`me/usage-card`、`me/usage/consumer`、`me/usage/provider`、`me/notifications`、`me/notifications/history`、`me/notifications/telegram/bind-link`、`me/notifications/bark` |
 | 其余单例 | 约 16 | 混合 | `healthz`、`regions`（区域目录的旧版兼容接口）、`announcement`、`map-display`、`client-tunnel/subdomain-availability`、`integrations/telegram/webhook`、`_gateway/proxy/*`、`*path`(前端与反代 catch-all) |
 
 ## 管理设置与运维
 
-Router 升级进度在「版本」卡片下方以固定高度的浅色面板显示，刷新后恢复，结束后可关闭。准备、下载和校验阶段可中断，安装与重启阶段不可中断；新进程确认目标程序及服务就绪后才显示成功。见 [升级进度、中断与故障恢复](docs/router-upgrade-progress-and-cancellation.md)。
+Router 升级进度在「版本」卡片下方以固定高度的浅色面板显示，刷新后恢复，结束后可关闭。准备、下载和校验阶段可中断，安装与重启阶段不可中断；新进程确认目标程序及服务就绪后才显示成功。见 [升级进度、中断与故障恢复](docs/operations/router-upgrade-progress-and-cancellation.md)。
 
 管理员在 `/settings/` 管理配置，在 `/operations/` 查看运行情况和处理案件。设置侧栏有九个分类，包括站点与访问、账号与安全、市场与计费、钱包与支付、通知、运行与监控、数据与保留、连接与性能、部署信息。后端 `SETTINGS_SECTIONS` 定义各分类的标签、字段组和独立面板。
 
@@ -138,7 +139,7 @@ npm run audit:settings-contract
 
 Share 请求在请求体、响应头、首业务事件、业务空闲、下游背压和绝对生存时长六个阶段均有独立边界；响应由后台泵读取，因此浏览器或 API 调用方停止消费 Body 时仍会释放并发。10 秒周期的看门狗会按唯一 lease 幂等回收异常残留并触发通用告警，绝不重启 Router。管理员兜底接口 `POST /v1/admin/proxy/share-requests/force-release` 只接受 `requestId` 或 `shareId` 其中一个，可附带 `reason`，每次实际释放都会取消上游任务、增加 metrics 计数并写入 admin audit。
 
-LLM 监控页按所选时间范围显示服务失败率、可判定请求、下游取消、拒绝、处理中和未知数。服务失败率以请求完成时间归桶，分母为成功请求与服务失败之和。空分母显示“暂无可判定请求”。原有 `errorRate` 和到达 RPM 继续用于请求流量分析。告警阈值、恢复和历史通知规则见[通知中心](docs/notification-center.md)。
+LLM 监控页按所选时间范围显示服务失败率、可判定请求、下游取消、拒绝、处理中和未知数。服务失败率以请求完成时间归桶，分母为成功请求与服务失败之和。空分母显示“暂无可判定请求”。原有 `errorRate` 和到达 RPM 继续用于请求流量分析。告警阈值、恢复和历史通知规则见[通知中心](docs/ui/notification-center.md)。
 
 ## 二进制部署
 
@@ -152,7 +153,7 @@ wget https://github.com/xiechengqi/tokenswitch-router/releases/download/latest/t
 
 前端资源在编译期由 `build.rs` 内嵌进二进制,`cargo build --release` 前必须先执行 `(cd frontend && npm ci && npm run build)`。
 
-CI 的并行任务、缓存边界、测试数据库模板与耗时排查见 [构建性能说明](docs/ci-build-performance.md)。`tokenswitch-router build-info` 可直接输出版本、提交与构建时间，不会启动服务或初始化配置文件。
+CI 的并行任务、缓存边界、测试数据库模板与耗时排查见 [构建性能说明](docs/operations/ci-build-performance.md)。`tokenswitch-router build-info` 可直接输出版本、提交与构建时间，不会启动服务或初始化配置文件。
 
 ### 环境变量
 
@@ -374,7 +375,7 @@ Client 生命周期通知使用持久化 outbox、稳定幂等键和离线 episo
 
 用户通知在「账户 → 通知设置」页从邮件、Telegram 和 Bark 中三选一：一次只有一个投递渠道，不会同时发多份。偏好按渠道逐行保存在 `user_notification_channels`，每行带目标、Provider 身份和单调递增的 revision，并由 `user_id` 上的部分唯一索引保证同一账号最多只有一行处于选中状态；投递前会再次校验该 revision，因此解绑、换绑或切换渠道会使尚未发送的旧目标失效。Telegram 只有在 Bot 就绪且当前账号已完成绑定时才可选中；Bark 只有在 Router Provider 就绪且完整 Push URL 验证成功后才可选中；邮件始终可选。渠道偏好是账号级全局设置，不按 Client 或事件类型分别配置。
 
-Bark 绑定只接受管理员指定 Server 下的完整 Push URL，拒绝跨 Host、携带 query/fragment/凭据的 URL，以避免把 Router 变成任意请求代理。Device Key 使用 XChaCha20-Poly1305 加密后写入数据库，AAD 绑定 `user_id + credential_revision + provider_identity`，界面和日志只展示掩码。绑定成功前会向设备发送一次验证通知；用户/IP 绑定尝试使用持久化小时限额。只有 Bark 明确返回已知的 Device Token 查询失败时才使对应设备绑定失效并回退邮件；普通 HTTP 400/404 与 401/403 均视为 Provider/反向代理配置故障，不会误删用户目标。连续三次系统性故障会短暂打开 Bark Provider 熔断。可重试响应会遵守 `Retry-After`，但最多接受 24 小时。更换 Bark Server 会在通知运行时同步事务中使旧 Server 绑定失效并回退邮件。部署、轮换与故障处理详见 [Bark 通知运维手册](docs/runbook-bark-notifications.md)。
+Bark 绑定只接受管理员指定 Server 下的完整 Push URL，拒绝跨 Host、携带 query/fragment/凭据的 URL，以避免把 Router 变成任意请求代理。Device Key 使用 XChaCha20-Poly1305 加密后写入数据库，AAD 绑定 `user_id + credential_revision + provider_identity`，界面和日志只展示掩码。绑定成功前会向设备发送一次验证通知；用户/IP 绑定尝试使用持久化小时限额。只有 Bark 明确返回已知的 Device Token 查询失败时才使对应设备绑定失效并回退邮件；普通 HTTP 400/404 与 401/403 均视为 Provider/反向代理配置故障，不会误删用户目标。连续三次系统性故障会短暂打开 Bark Provider 熔断。可重试响应会遵守 `Retry-After`，但最多接受 24 小时。更换 Bark Server 会在通知运行时同步事务中使旧 Server 绑定失效并回退邮件。部署、轮换与故障处理详见 [Bark 通知运维手册](docs/operations/runbook-bark-notifications.md)。
 
 绑定流程：点击「绑定 Telegram」时 Router 生成 128 位一次性 token（只存 SHA-256），并使用已经由 Telegram `getMe` 验证的 Bot username 在新标签页打开 `https://t.me/<username>?start=<token>`。用户点 Start 后，polling 或 webhook 会先把 update 持久化到 `telegram_inbound_updates`，后台处理器再消费 `/start <token>` 并写入 Telegram 渠道行。前端轮询 `GET /v1/me/notifications`，直到 `verifiedAt` 变化；弹窗被拦截时会展示可复制的深链与 `/start <token>` 命令。token 默认 900 秒过期且一次性消费，已使用或撤销记录保留 7 天，以防反复换链接绕过签发限额；Bark 的脱敏绑定尝试审计也保留 7 天。同一个 Bot 下一个 chat 最多绑定一个账号。绑定成功会把投递渠道自动切到 Telegram，用户随后可随时切回邮件。解绑会切回邮件，取消尚未开始的 Telegram 投递；已经进入外部 provider 调用的发送可能完成。切换渠道不会丢消息：旧渠道尚未发出的投递被取消后，其事件会重新排队到新选中的渠道。
 
@@ -396,7 +397,7 @@ Metrics 的 LLM 页使用当前选择的时间窗口聚合相同口径，并在�
 
 Metrics 采集器持续判断 FD、CPU、内存、磁盘、SSH route 生命周期、数据库/EMFILE 新增错误和 LLM 错误率/限流。Client 离线不另做心跳算法，而是复用 Client 生命周期通知的可信 presence 状态机：确认离线、稳定恢复和离线后最终删除会在同一业务事务写入 `operator_alert_signal_outbox`，再由告警 worker 幂等写入 metrics 数据库。
 
-Router 还会并发读取三路 HTTPS `Date` 响应,以两路仲裁和 RTT 中点估算主机时钟偏差。由于 Server 接受 ingress 最多慢 30 秒、最多快 5 秒,告警阈值也是非对称的:慢 15/25 秒进入 warning/critical,快 2/4 秒进入 warning/critical。Router 进程只监控,不持有 `CAP_SYS_TIME`;系统校时由独立的 systemd oneshot 与 timer 完成。完整部署、故障指纹和恢复步骤见 `docs/runbook-clock-skew-401.md`。
+Router 还会并发读取三路 HTTPS `Date` 响应,以两路仲裁和 RTT 中点估算主机时钟偏差。由于 Server 接受 ingress 最多慢 30 秒、最多快 5 秒,告警阈值也是非对称的:慢 15/25 秒进入 warning/critical,快 2/4 秒进入 warning/critical。Router 进程只监控,不持有 `CAP_SYS_TIME`;系统校时由独立的 systemd oneshot 与 timer 完成。完整部署、故障指纹和恢复步骤见 `docs/operations/runbook-clock-skew-401.md`。
 
 每个 fingerprint 同时最多一个未恢复事故，状态为 `firing`、`acknowledged`、`silenced` 或 `resolved`。新建、升级、提醒、恢复通知、静默到期和手动恢复都会记录 transition；通知 payload 在 transition 创建时冻结。确认、静默或更新的可通知 transition 会把尚未发送的旧投递置为不可重试的 `superseded`，避免恢复后再送达过期 firing 消息；曾收到高等级告警的渠道仍会收到对应恢复通知。投递使用 claim lease、指数退避和最多 12 次自动尝试，失败后进入 dead-letter，可在 Metrics 页面手动重新排队。`DELETE /v1/admin/metrics` 只清采样与旧 metrics event，不删除事故、投递或待处理 Client 信号。
 
@@ -404,13 +405,13 @@ Router 还会并发读取三路 HTTPS `Date` 响应,以两路仲裁和 RTT 中�
 
 Share Market 与 Client Market 按产品和价格类型执行四项独立准入策略。准入只决定能否购买，不再配置授信、公共额度或每个 Provider 的预存。
 
-所有付费租用只使用平台钱包。官方充值 disabled / shadow / enabled 模式只控制新的网关充值，已有余额仍可消费、转出及按独立策略发行卡密。Owner 配置 DujiaoPay 渠道，用户端统一选择「加密货币」。每种方式仅能新启用一个渠道。官方单笔充值的标准到账本金为 5–1,000 美元，渠道已有更窄限额时取两者交集。维护费另付，认证查单及回执核验通过后入账。导航栏余额提供充值和兑卡入口，完整钱包提供交易和历史订单。
+所有付费租用只使用平台钱包。官方充值 disabled / shadow / enabled 模式只控制新的网关充值，已有余额仍可消费、转出及按独立策略发行卡密。Owner 配置 DujiaoPay 渠道（用户端统一选择「加密货币」，每种方式仅能启用一个渠道），也可配置 Binance Pay 收款账户（可多个，各账户使用只读 API Key 和独立 socks5h 出口，用户支付与美元金额相同的整数 USDT/USDC）。单笔支付金额全站固定 1–1,000 美元，维护费从支付金额中扣除。DujiaoPay 经认证查单及回执核验入账；Binance Pay 按账户、币种、金额和时间窗口匹配到账，对不上的到账由 Owner 核对。导航栏余额提供充值和兑卡入口，完整钱包提供交易和历史订单。
 
-可制卡余额达到 $1 即可发行，支持 $1、$10、$20、$50、$100 五种面额。卖家可自行定价挂售，或下载并启用通用卡密后在第三方出售。卡密市场是唯一的余额交易市场，旧 C2C 已在迁移 142 退役，只在账单中保留历史记录。见[卡密交易与运维](docs/market-voucher-market.md)。
+可制卡余额达到 $1 即可发行，支持 $1、$10、$20、$50、$100 五种面额。卖家可自行定价挂售，或下载并启用通用卡密后在第三方出售。卡密市场是唯一的余额交易市场，旧 C2C 已在迁移 142 退役，只在账单中保留历史记录。见[卡密交易与运维](docs/wallet/market-voucher-market.md)。
 
 提交购买时冻结余额，服务确认开通后才扣款。授权或 Host 清理不确定时保留冻结，确认清理后幂等释放。取消已付款月租只关闭续费，服务保留到期；试用、按秒及暂停服务可立即发起清理。未履约款只回到平台余额，不提供现金退款或提现。
 
-Provider 净收益沉淀七天后自动计入同一余额，可消费、转出或发行卡密；明细位于「账户 → 市场交易 → 供应商中心 → 收入」。账户 Share／Client 交易使用可展开表格，Client 退租结算随对应租约显示，不再单列在钱包或收入页。旧商家直付运行代码和界面已删除，历史资金不自动转换或删除。入口与验收见 [账户市场交互契约](docs/account-market-ux.md)，资金边界见 [市场支付清理契约](docs/market-wallet-retirement.md)。
+Provider 净收益沉淀七天后自动计入同一余额，可消费、转出或发行卡密；明细位于「账户 → 市场交易 → 供应商中心 → 收入」。账户 Share／Client 交易使用可展开表格，Client 退租结算随对应租约显示，不再单列在钱包或收入页。旧商家直付运行代码和界面已删除，历史资金不自动转换或删除。入口与验收见 [账户市场交互契约](docs/market/account-market-ux.md)，资金边界见 [市场支付清理契约](docs/history/market-wallet-retirement.md)。
 
 Client 公开聊天室与 `installation.id` 一一对应,只为已验证 Owner 的 Client 建立；同一 Client 下的所有 Share 共用这一房间,不存在 Share 独立聊天室。历史消息公开可读,发送真人消息必须使用 Router 登录 Session;普通用户 API Token 不能发送。匿名访客的最近聊天室和已读游标只保存在当前浏览器,登录后会一次性合并到服务端用户记录。非 Owner 真人消息在同一聊天室内从第一条消息开始使用固定 60 秒窗口聚合,窗口内每条消息都完整写入同一封 Owner 邮件;Owner 自己的消息和系统消息不会触发聊天邮件。消息与邮件事件在同一业务库事务落库,后台使用固定 Resend 幂等键、claim lease、重试和 dead-letter。Client 被清理后聊天室转为公开只读归档并保留 60 天,同一 Client 在期限内恢复时沿用原房间。
 
@@ -473,7 +474,7 @@ dashboard 当前行为:
 tokenswitch-router user password set --email user@example.com --env-file /path/to/router.env
 ```
 
-默认通过受限 Unix socket 在线操作；停服救援需显式加 `--offline` 并取得进程锁。密码不接受明文命令行参数，不依赖发信服务。规则、权限、标准输入和超时恢复见 [密码登录与 CLI 管理](docs/password-authentication.md)。
+默认通过受限 Unix socket 在线操作；停服救援需显式加 `--offline` 并取得进程锁。密码不接受明文命令行参数，不依赖发信服务。规则、权限、标准输入和超时恢复见 [密码登录与 CLI 管理](docs/architecture/password-authentication.md)。
 
 `GET /v1/public/map-points` 返回公开地图所需的点位数据,其中 `clients` 是按国家质心聚合后的地图点数组,每个点包含 `count`;`clientCount` 是符合条件的真实活跃 client 总数,两者可能不相等。
 
@@ -485,7 +486,7 @@ Router 二进制启动时将文件描述符软上限提高到 65536，硬上限�
 
 ### systemd 部署示例
 
-生产 unit 位于 `deploy/systemd/tokenswitch-router.service`,时钟兜底 unit/timer 位于同一目录,NTP 源配置位于 `deploy/timesyncd/60-tokenswitch-router.conf`。Router unit 明确排除改系统时间能力；只有短生命周期的 HTTPS 校时 oneshot 具有 `CAP_SYS_TIME`。安装命令和验收步骤见 `docs/runbook-clock-skew-401.md`。
+生产 unit 位于 `deploy/systemd/tokenswitch-router.service`,时钟兜底 unit/timer 位于同一目录,NTP 源配置位于 `deploy/timesyncd/60-tokenswitch-router.conf`。Router unit 明确排除改系统时间能力；只有短生命周期的 HTTPS 校时 oneshot 具有 `CAP_SYS_TIME`。安装命令和验收步骤见 `docs/operations/runbook-clock-skew-401.md`。
 
 ```bash
 sudo systemctl daemon-reload
@@ -526,4 +527,4 @@ listener。示例 unit 将 stdout/stderr 交给 journald,由系统日志策略�
 - 默认用户 API token 以明文列存储以支持 UI 重复展示;数据库泄露等同于活跃 token 泄露
 - 注册限流的内存 token bucket 无持久化,进程重启后短时间内尝试速率保护失效
 
-详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+详见 [架构文档](docs/architecture/overview.md)。
