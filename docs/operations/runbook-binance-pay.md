@@ -1,6 +1,6 @@
 # Binance Pay 充值渠道运维手册
 
-设计和数据模型见 `docs/wallet/market-platform-wallet-implementation.md` 第 18 节。本文只讲怎么上线、怎么排障。
+设计和数据模型见 `docs/history/market-platform-wallet-implementation.md` 第 18 节。本文只讲怎么上线、怎么排障。
 
 ## 上线前须知
 

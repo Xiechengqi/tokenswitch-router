@@ -59,7 +59,8 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
-| [market-platform-wallet-implementation.md](wallet/market-platform-wallet-implementation.md) | 计划 | 平台钱包设计与实施；含历史章节，当前状态在文首 |
+| [market-platform-wallet.md](wallet/market-platform-wallet.md) | 权威 | 平台钱包当前契约与专题文档入口 |
+| [market-platform-wallet-implementation.md](history/market-platform-wallet-implementation.md) | 历史 | 平台钱包设计与实施过程归档 |
 | [market-earnings-automatic-credit.md](wallet/market-earnings-automatic-credit.md) | 权威 | 供应商收益 7 天后自动入账 |
 | [market-topup-recovery.md](wallet/market-topup-recovery.md) | 权威 | 充值掉单恢复流程 |
 | [market-voucher-market.md](wallet/market-voucher-market.md) | 权威 | 卡密市场规则 |
@@ -158,7 +159,7 @@
 | `docs/market-client-trials.md` | `docs/market/market-client-trials.md` |
 | `docs/market-earnings-automatic-credit.md` | `docs/wallet/market-earnings-automatic-credit.md` |
 | `docs/market-financial-session-notifications.md` | `docs/wallet/market-financial-session-notifications.md` |
-| `docs/market-platform-wallet-implementation.md` | `docs/wallet/market-platform-wallet-implementation.md` |
+| `docs/market-platform-wallet-implementation.md` | `docs/history/market-platform-wallet-implementation.md` |
 | `docs/market-service-suspension-notifications.md` | `docs/market/market-service-suspension-notifications.md` |
 | `docs/market-topup-recovery.md` | `docs/wallet/market-topup-recovery.md` |
 | `docs/market-trial-rules.md` | `docs/market/market-trial-rules.md` |
