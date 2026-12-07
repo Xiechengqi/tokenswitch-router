@@ -119,13 +119,12 @@
 
 ## 仓库根目录
 
-根目录只放 `README.md` 和给编码代理的 `AGENTS.md`、`CLAUDE.md`，其他文档一律放进 `docs/` 的分类目录。`scripts/audit/audit-docs-index.mjs` 会拒绝根目录中的其他 Markdown 文件。
+根目录只放 `README.md` 和给编码代理的 `AGENTS.md`、`CLAUDE.md`，其他文档一律放进 `docs/` 的分类目录。`CLAUDE.md` 是本地代理配置并已在 `.gitignore` 中排除，因此不作为仓库文档索引或链接。`scripts/audit/audit-docs-index.mjs` 会拒绝根目录中的其他 Markdown 文件。
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [../README.md](../README.md) | 权威 | 产品定位、部署与配置入口 |
 | [../AGENTS.md](../AGENTS.md) | 权威 | 开发约定与验证清单 |
-| [../CLAUDE.md](../CLAUDE.md) | 权威 | 前端设计系统约定 |
 
 ## 外部真值来源
 
