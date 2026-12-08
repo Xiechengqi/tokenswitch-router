@@ -45,6 +45,7 @@ struct Catalog {
 #[derive(Deserialize)]
 struct Family {
     category: String,
+    icon: String,
 }
 
 fn catalog() -> &'static Catalog {
@@ -148,7 +149,16 @@ pub fn aggregate(
         family_id: Some(identity.family_id.clone()),
         category: identity.category.clone(),
         display_name: identity.display_name.clone(),
-        icon: identity.icon.clone(),
+        icon: if identity.family_id == "family.devin_oauth"
+            && identity.icon.as_deref().is_none_or(|icon| icon == "custom")
+        {
+            catalog()
+                .families
+                .get(&identity.family_id)
+                .map(|family| family.icon.clone())
+        } else {
+            identity.icon.clone()
+        },
         icon_color: identity.icon_color.clone(),
         catalog_version: identity.catalog_version.clone(),
     }
@@ -249,6 +259,29 @@ mod tests {
             serde_json::from_value(f["bindings"].clone()).unwrap(),
             serde_json::from_value(f["appProviders"].clone()).unwrap(),
         )
+    }
+
+    #[test]
+    fn devin_share_uses_the_brand_for_legacy_placeholders() {
+        let fixture = fixtures()
+            .into_iter()
+            .find(|f| f["name"] == "family.devin_oauth")
+            .unwrap();
+        let bindings = serde_json::from_value(fixture["bindings"].clone()).unwrap();
+        let mut apps: ShareAppProviders =
+            serde_json::from_value(fixture["appProviders"].clone()).unwrap();
+        for (stored, expected) in [
+            (None, "devin"),
+            (Some("custom"), "devin"),
+            (Some("openai"), "openai"),
+        ] {
+            for provider in apps.claude.iter_mut().chain(&mut apps.codex) {
+                provider.provider_identity.as_mut().unwrap().icon = stored.map(str::to_owned);
+            }
+            let identity = aggregate(&bindings, &apps);
+            assert_eq!(identity.category, "devin");
+            assert_eq!(identity.icon.as_deref(), Some(expected));
+        }
     }
 
     #[test]
