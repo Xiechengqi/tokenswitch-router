@@ -239,6 +239,37 @@ test("ChatGPT provider cards keep a 1% weekly window instead of scaling it to 10
   }
 });
 
+test("Devin Share cards show the plan period beside daily and weekly quota windows", (t) => {
+  const now = Date.parse("2026-12-09T04:19:22Z");
+  const clock = t.mock.method(Date, "now", () => now);
+  const periodEnd = "2027-01-07T07:19:22Z";
+  const runtime: ShareUpstreamProvider = {
+    kind: "official_oauth",
+    app: "codex",
+    providerType: "devin_oauth",
+    quota: {
+      status: "ok",
+      plan: "Pro",
+      tiers: [
+        { label: "daily", utilization: 0, resetsAt: "2026-12-09T08:00:00Z" },
+        { label: "weekly", utilization: 0, resetsAt: "2026-12-13T08:00:00Z" },
+      ],
+    },
+  };
+  const previous = providerQuotaStatusLine(runtime, "en");
+  assert.equal(previous, "Pro · daily 0% 3h40m · weekly 0% 4d3h");
+  runtime.quota!.planPeriodEndAt = periodEnd;
+  assert.equal(providerQuotaStatusLine(runtime, "en"), previous.replace("Pro", "Pro · expire in 29d3h"));
+
+  clock.mock.mockImplementation(() => Date.parse(periodEnd) - 5 * 60 * 60 * 1000);
+  assert.match(providerQuotaStatusLine(runtime, "en"), /^Pro · expire in 0d5h ·/);
+
+  clock.mock.mockImplementation(() => Date.parse(periodEnd));
+  assert.doesNotMatch(providerQuotaStatusLine(runtime, "en"), /expire in/);
+  runtime.quota!.planPeriodEndAt = "invalid";
+  assert.doesNotMatch(providerQuotaStatusLine(runtime, "en"), /expire in/);
+});
+
 test("Ollama display-only windows keep one-decimal percents without a second scale", () => {
   const line = quotaSummary({
     kind: "official_oauth",

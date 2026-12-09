@@ -3229,6 +3229,9 @@ pub struct ShareUpstreamQuota {
     pub queried_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_period_end: Option<String>,
+    /// Current Devin billing period end for the quota summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_period_end_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

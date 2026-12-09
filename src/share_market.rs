@@ -208,6 +208,8 @@ pub struct ShareMarketProviderQuota {
     pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_period_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_period_end_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<ShareMarketProviderQuotaTier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3026,6 +3028,7 @@ fn public_provider_quota(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let plan_period_end_at = quota.and_then(|value| value.plan_period_end_at.clone());
     let tiers = quota
         .map(|value| {
             value
@@ -3055,6 +3058,7 @@ fn public_provider_quota(
     if status.is_none()
         && plan.is_none()
         && subscription_period_end.is_none()
+        && plan_period_end_at.is_none()
         && tiers.is_empty()
         && unobserved_tiers.is_empty()
         && quota
@@ -3071,6 +3075,7 @@ fn public_provider_quota(
         status,
         plan,
         subscription_period_end,
+        plan_period_end_at,
         tiers,
         unobserved_tiers,
         activity_cost: quota.and_then(|value| value.activity_cost.clone()),
@@ -14094,6 +14099,46 @@ mod tests {
         }
         assert!(public.get("credentialMessage").is_none());
         assert!(public.get("bankedReset").is_none());
+    }
+
+    #[test]
+    fn devin_plan_period_is_displayed_without_limiting_the_market_term() {
+        let period_end = "2030-01-07T07:19:22Z";
+        let record = ShareAvailabilityRecord {
+            share_status: "active".into(),
+            expires_at: "2040-01-01T00:00:00Z".into(),
+            contract_version: 7,
+            app_type: "codex".into(),
+            parallel_limit: 1,
+            runtime_refreshed_at: None,
+            bindings_json: serde_json::json!({"codex": "devin"}).to_string(),
+            app_runtimes_json: Some(
+                serde_json::json!({"codex": {
+                    "kind": "official_oauth",
+                    "app": "codex",
+                    "providerType": "devin_oauth",
+                    "quota": {"status": "ok", "plan": "Pro", "planPeriodEndAt": period_end}
+                }})
+                .to_string(),
+            ),
+            app_providers_json: None,
+            support: ShareSupport {
+                codex: true,
+                ..Default::default()
+            },
+            token_limit: 0,
+            tokens_used: 0,
+        };
+        let capabilities = public_app_capabilities(
+            &record.bindings_json,
+            record.app_runtimes_json.as_deref(),
+            record.app_providers_json.as_deref(),
+            "codex",
+        );
+        let quota = capabilities[0].quota.as_ref().unwrap();
+        assert_eq!(quota.plan_period_end_at.as_deref(), Some(period_end));
+        assert!(quota.subscription_period_end.is_none());
+        assert!(required_app_upstream_expiry(&record, "codex").is_none());
     }
 
     #[test]

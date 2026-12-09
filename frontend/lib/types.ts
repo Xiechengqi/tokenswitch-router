@@ -1556,6 +1556,7 @@ export type ShareUpstreamProvider = {
     activityCost?: string;
     queriedAt?: number;
     subscriptionPeriodEnd?: string;
+    planPeriodEndAt?: string;
     availability?: string;
     blockedUntil?: string;
     blockedReason?: string;
@@ -3393,6 +3394,7 @@ export type ShareMarketProviderQuota = {
   activityCost?: string;
   providerUsage?: NonNullable<ShareUpstreamProvider["quota"]>["providerUsage"];
   subscriptionPeriodEnd?: string;
+  planPeriodEndAt?: string;
   tiers: Array<{
     label: string;
     utilization: number;

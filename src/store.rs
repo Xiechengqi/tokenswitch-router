@@ -3734,6 +3734,7 @@ impl AppStore {
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
                 "buddyQuotaPresentationV1".into(),
+                "devinPlanPeriodV1".into(),
                 // Unpriced owner-managed usage is metered at $0 and reported
                 // through the optional `unpriced*` value quota status fields.
                 "valueQuotaUnpricedV1".into(),
@@ -16220,7 +16221,7 @@ impl AppStore {
         &self,
         mut snapshot: ShareRuntimeSnapshotResponse,
     ) -> Result<(), AppError> {
-        validate_buddy_quota_projections(
+        validate_share_quota_projections(
             SHARE_CONTRACT_VERSION,
             None,
             &snapshot.app_runtimes,
@@ -16728,7 +16729,12 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
         }
     }
     share.parallel_limit = normalize_share_limit_value(share.parallel_limit);
-    validate_buddy_quota_presentation(share)?;
+    validate_share_quota_projections(
+        share.contract_version,
+        share.upstream_provider.as_ref(),
+        &share.app_runtimes,
+        &share.app_providers,
+    )?;
     validate_share_model_probes(share)?;
     if share.expires_at == LEGACY_PERMANENT_SHARE_EXPIRES_AT {
         share.expires_at = PERMANENT_SHARE_EXPIRES_AT.to_string();
@@ -16736,16 +16742,7 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
     Ok(())
 }
 
-fn validate_buddy_quota_presentation(share: &ShareDescriptor) -> Result<(), AppError> {
-    validate_buddy_quota_projections(
-        share.contract_version,
-        share.upstream_provider.as_ref(),
-        &share.app_runtimes,
-        &share.app_providers,
-    )
-}
-
-fn validate_buddy_quota_projections(
+fn validate_share_quota_projections(
     contract_version: u16,
     upstream_provider: Option<&ShareUpstreamProvider>,
     app_runtimes: &ShareAppRuntimes,
@@ -16755,6 +16752,13 @@ fn validate_buddy_quota_projections(
         let Some(quota) = quota else {
             return Ok(());
         };
+        if quota.plan_period_end_at.as_ref().is_some_and(|end| {
+            contract_version < 7
+                || provider_type != Some("devin_oauth")
+                || DateTime::parse_from_rfc3339(end).is_err()
+        }) {
+            return Err(AppError::BadRequest("invalid Devin plan period end".into()));
+        }
         let extended = quota.provider_usage.is_some()
             || quota.tiers.iter().any(|tier| tier.expires_at.is_some());
         if !extended {
@@ -25961,6 +25965,7 @@ mod quota_runtime_filter_tests {
                 activity_cost: None,
                 queried_at: None,
                 subscription_period_end: None,
+                plan_period_end_at: None,
                 availability: Some("short_window_exhausted".to_string()),
                 blocked_until,
                 blocked_reason: Some("five hour quota exhausted".to_string()),
@@ -25989,6 +25994,7 @@ mod quota_runtime_filter_tests {
                 activity_cost: None,
                 queried_at: None,
                 subscription_period_end: None,
+                plan_period_end_at: None,
                 availability: Some("available".to_string()),
                 blocked_until: None,
                 blocked_reason: None,
@@ -26025,6 +26031,7 @@ mod quota_runtime_filter_tests {
                 activity_cost: Some("0.00000".to_string()),
                 queried_at: None,
                 subscription_period_end: None,
+                plan_period_end_at: None,
                 availability: None,
                 blocked_until: None,
                 blocked_reason: None,
@@ -43713,6 +43720,7 @@ pub(crate) mod tests {
                 activity_cost: Some("0.00000".into()),
                 queried_at: Some(1),
                 subscription_period_end: None,
+                plan_period_end_at: None,
                 availability: None,
                 blocked_until: None,
                 blocked_reason: None,

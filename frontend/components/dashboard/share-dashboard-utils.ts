@@ -1232,6 +1232,14 @@ export function providerSubscriptionExpiry(
   runtime?: ShareUpstreamProvider,
   locale: AppLocale = "en",
 ): string | null {
+  const planEndAt = runtime?.quota?.planPeriodEndAt;
+  if (runtime?.providerType === "devin_oauth" && planEndAt) {
+    const remainingMs = Date.parse(planEndAt) - Date.now();
+    if (Number.isFinite(remainingMs) && remainingMs > 0) {
+      const hours = Math.floor(remainingMs / (60 * 60 * 1000));
+      return `expire in ${Math.floor(hours / 24)}d${hours % 24}h`;
+    }
+  }
   const subscriptionEnd = runtime?.quota?.subscriptionPeriodEnd;
   if (!subscriptionEnd) return null;
   if (isUnlimitedExpiry(subscriptionEnd)) return "∞";
