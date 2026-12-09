@@ -1504,6 +1504,23 @@ async fn listings(
     Query(query): Query<ListingsQuery>,
     h: HeaderMap,
 ) -> Reply {
+    listings_json(s, query, h).await
+}
+
+/// Anonymous catalog view, byte-identical to what the public endpoint serves
+/// to a signed-out browser. The SEO document layer renders this into the
+/// statically served client-market page.
+pub(crate) async fn public_listings_value(s: &ServerState) -> Result<Value, AppError> {
+    let query = ListingsQuery {
+        include_available_hours24: None,
+        installation_id: None,
+        owned_only: false,
+    };
+    let Json(value) = listings_json(s.clone(), query, HeaderMap::new()).await?;
+    Ok(value)
+}
+
+async fn listings_json(s: ServerState, query: ListingsQuery, h: HeaderMap) -> Reply {
     let viewer = crate::api::resolve_router_session(&s, &h).await?;
     let me = viewer.as_ref().map(|viewer| viewer.user_id.as_str());
     if query.owned_only && me.is_none() {

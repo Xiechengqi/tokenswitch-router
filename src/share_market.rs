@@ -6623,6 +6623,28 @@ async fn list_catalog(
     private_etag_json(&headers, &catalog)
 }
 
+/// Anonymous public catalog exactly as the open endpoint serves it: scoped
+/// to `Public`, redacted and recommendation-mode adjusted. The SEO document
+/// layer renders this into the statically served market page; keeping the
+/// assembly here guarantees crawlers and API clients read the same facts.
+pub(crate) async fn public_catalog_value(
+    state: &crate::ServerState,
+) -> Result<serde_json::Value, AppError> {
+    let active_subdomains = state.proxy.active_subdomains().await;
+    let mut catalog = state
+        .store
+        .share_market_catalog_with_scope(None, &active_subdomains, ShareMarketCatalogScope::Public)
+        .await?;
+    retain_public_catalog(&mut catalog);
+    let mode = state
+        .dynamic
+        .read()
+        .await
+        .market_provider_recommendation_mode;
+    apply_listing_recommendation_mode(&mut catalog, mode);
+    Ok(serde_json::to_value(&catalog).unwrap_or_else(|_| serde_json::json!({"listings": []})))
+}
+
 async fn list_my_listings(
     State(state): State<ServerState>,
     headers: HeaderMap,

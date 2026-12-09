@@ -163,6 +163,7 @@ where
 }
 
 mod ui_assets;
+mod ui_seo;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +272,16 @@ struct ForceReleaseShareRequestsRequest {
 struct ForceReleaseShareRequestsResponse {
     released_count: usize,
     released: Vec<ReleasedShareRequest>,
+}
+
+async fn robots_txt_handler(State(state): State<ServerState>, req: Request) -> Response {
+    let host = request_host(&req);
+    ui_seo::robots_txt(&state, &host)
+}
+
+async fn sitemap_xml_handler(State(state): State<ServerState>, req: Request) -> Response {
+    let host = request_host(&req);
+    ui_seo::sitemap_xml(&state, &host)
 }
 
 pub fn router(state: ServerState) -> Router {
@@ -769,6 +780,8 @@ pub fn router(state: ServerState) -> Router {
             "/_gateway/proxy/:share_id/*path",
             any(gateway_proxy_handler),
         )
+        .route("/robots.txt", get(robots_txt_handler))
+        .route("/sitemap.xml", get(sitemap_xml_handler))
         .route("/*path", any(ui_or_proxy_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -4360,6 +4373,9 @@ async fn root_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
+    if let Some(redirect) = ui_seo::host_redirect(&state, &req) {
+        return redirect;
+    }
     let host = req
         .headers()
         .get(header::HOST)
@@ -4428,6 +4444,11 @@ async fn root_handler(
             && matches!(*req.method(), Method::GET | Method::HEAD)
             && is_router_share_ui_path(req.uri().path())
         {
+            if let Some(response) =
+                ui_seo::serve_document(&state, ui_seo::DocumentRequest::from_request(&req)).await
+            {
+                return response;
+            }
             if let Some(response) = ui_response_for_request_path(&req) {
                 return response;
             }
@@ -4439,6 +4460,11 @@ async fn root_handler(
     }
 
     if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(response) =
+            ui_seo::serve_document(&state, ui_seo::DocumentRequest::from_request(&req)).await
+        {
+            return response;
+        }
         if let Some(response) = ui_response("index.html", &req) {
             return response;
         }
@@ -4456,6 +4482,9 @@ async fn ui_or_proxy_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
+    if let Some(redirect) = ui_seo::host_redirect(&state, &req) {
+        return redirect;
+    }
     let host = request_host(&req);
     if crate::online_client_market::rental_label(&host)
         && crate::proxy::subdomain_for_host(&host, &state.config.tunnel_domain).is_some()
@@ -4466,6 +4495,11 @@ async fn ui_or_proxy_handler(
         if matches!(*req.method(), Method::GET | Method::HEAD)
             && is_router_share_ui_path(req.uri().path())
         {
+            if let Some(response) =
+                ui_seo::serve_document(&state, ui_seo::DocumentRequest::from_request(&req)).await
+            {
+                return response;
+            }
             if let Some(response) = ui_response_for_request_path(&req) {
                 return response;
             }
@@ -4478,6 +4512,11 @@ async fn ui_or_proxy_handler(
     if matches!(*req.method(), Method::GET | Method::HEAD) {
         if let Some(destination) = legacy_clients_destination(req.uri()) {
             return axum::response::Redirect::permanent(&destination).into_response();
+        }
+        if let Some(response) =
+            ui_seo::serve_document(&state, ui_seo::DocumentRequest::from_request(&req)).await
+        {
+            return response;
         }
         if let Some(response) = ui_response_for_request_path(&req) {
             return response;
@@ -4670,6 +4709,7 @@ fn ui_asset_response(asset: &'static ui_assets::UiAsset, req: &Request) -> Optio
     let mut builder = Response::builder()
         .header(header::CACHE_CONTROL, ui_cache_control(asset))
         .header(header::ETAG, &etag)
+        .header("x-content-type-options", "nosniff")
         .header("X-UI-Asset", asset.path);
     if asset.gzip.is_some() {
         builder = builder.header(header::VARY, "Accept-Encoding");
@@ -7505,9 +7545,7 @@ async fn share_user_limit_status(
             "share authorized users",
         );
         for row in &mut status.rows {
-            row.violations_30d = counts
-                .get(&row.email.trim().to_ascii_lowercase())
-                .copied();
+            row.violations_30d = counts.get(&row.email.trim().to_ascii_lowercase()).copied();
         }
     }
     for row in &mut status.rows {
