@@ -11,6 +11,7 @@ struct QueueFixture {
     token: String,
     route_id: String,
     hits: Vec<Arc<AtomicUsize>>,
+    primary_status: Arc<std::sync::atomic::AtomicU16>,
     /// Every forwarded request as `(target index, path and query, carried the
     /// Agent declaration header)`.
     seen: Arc<std::sync::Mutex<Vec<(usize, String, bool)>>>,
@@ -19,6 +20,14 @@ struct QueueFixture {
 
 impl QueueFixture {
     async fn new(online: [bool; 6], statuses: [StatusCode; 6]) -> Self {
+        Self::with_primary_headers(online, statuses, HeaderMap::new()).await
+    }
+
+    async fn with_primary_headers(
+        online: [bool; 6],
+        statuses: [StatusCode; 6],
+        primary_headers: HeaderMap,
+    ) -> Self {
         let config = proxy_test_config("model-route-queue");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[19_u8; 32]);
@@ -58,18 +67,22 @@ impl QueueFixture {
         let mut hits = Vec::new();
         let mut servers = Vec::new();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for index in 0..6 {
+        let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(statuses[0].as_u16()));
+        for (index, status) in statuses.into_iter().enumerate() {
             let count = Arc::new(AtomicUsize::new(0));
             hits.push(count.clone());
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
             let address = listener.local_addr().unwrap();
-            let status = statuses[index];
+            let primary_status = primary_status.clone();
+            let primary_headers = primary_headers.clone();
             let seen = seen.clone();
             let upstream = axum::Router::new().fallback(any(move |req: Request| {
                 let count = count.clone();
                 let seen = seen.clone();
+                let primary_status = primary_status.clone();
+                let primary_headers = primary_headers.clone();
                 async move {
                     count.fetch_add(1, AtomicOrdering::SeqCst);
                     let path = req
@@ -81,7 +94,14 @@ impl QueueFixture {
                         .headers()
                         .contains_key(crate::agent_detect::AGENT_HEADER);
                     seen.lock().unwrap().push((index, path, declared));
-                    status
+                    if index == 0 {
+                        let status =
+                            StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
+                                .unwrap();
+                        (status, primary_headers)
+                    } else {
+                        (status, HeaderMap::new())
+                    }
                 }
             }));
             servers.push(tokio::spawn(async move {
@@ -135,6 +155,7 @@ impl QueueFixture {
             token,
             route_id: profile.routes[0].id.clone(),
             hits,
+            primary_status,
             seen,
             servers,
         }
@@ -384,6 +405,55 @@ async fn model_route_queue_500_falls_back_but_400_never_opens_the_breaker() {
     }
     assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
     assert_eq!(f.counts(), vec![5, 0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn devin_request_rejections_stay_on_the_original_share_without_opening_the_breaker() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::FORBIDDEN;
+    for code in [
+        "tokenswitch_devin_content_policy_blocked",
+        "tokenswitch_devin_tool_configuration_rejected",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+        headers.insert(
+            "x-tokenswitch-error-scope",
+            HeaderValue::from_static("request"),
+        );
+        let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+        for _ in 0..4 {
+            let response = f.request().await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
+        }
+        assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+        f.primary_status
+            .store(StatusCode::OK.as_u16(), AtomicOrdering::SeqCst);
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+        assert_eq!(f.counts(), vec![5, 0, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::FORBIDDEN;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static("tokenswitch_forbidden"),
+    );
+    headers.insert(
+        "x-tokenswitch-error-scope",
+        HeaderValue::from_static("request"),
+    );
+    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+    for _ in 0..3 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert!(f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+    assert_eq!(f.counts(), vec![3, 3, 0, 0, 0, 0]);
 }
 
 #[tokio::test]

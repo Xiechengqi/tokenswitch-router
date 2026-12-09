@@ -2834,6 +2834,16 @@ async fn user_model_proxy_handler_inner(
                 )
                 .await
             {
+                Ok(models)
+                    if app_type == "codex"
+                        && parts.uri.query().is_some_and(|query| {
+                            url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                                key == "client_version" && !value.trim().is_empty()
+                            })
+                        }) =>
+                {
+                    unified_codex_models_manifest(models)
+                }
                 Ok(models) => unified_model_list_response(app_type, models),
                 Err(error) => error.into_response(),
             };
@@ -3304,6 +3314,22 @@ async fn execute_resolved_model_route(
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = started.elapsed().as_millis() as u64;
+        let request_rejected = did_forward
+            && status == StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get("x-tokenswitch-error-scope")
+                .is_some_and(|scope| scope == "request")
+            && matches!(
+                response
+                    .headers()
+                    .get("x-tokenswitch-error-code")
+                    .and_then(|code| code.to_str().ok()),
+                Some(
+                    "tokenswitch_devin_content_policy_blocked"
+                        | "tokenswitch_devin_tool_configuration_rejected"
+                )
+            );
         trace.push(attempt);
         let retry_after = response
             .headers()
@@ -3311,23 +3337,27 @@ async fn execute_resolved_model_route(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs);
-        let failoverable = matches!(
-            status,
-            StatusCode::INTERNAL_SERVER_ERROR
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::TOO_MANY_REQUESTS
-                | StatusCode::BAD_GATEWAY
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::GATEWAY_TIMEOUT
-        );
+        let failoverable = !request_rejected
+            && matches!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            );
         let outcome = if status.is_success() || status.is_redirection() {
             BreakerOutcome::Success
-        } else if status.is_client_error()
-            && !matches!(
-                status,
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-            )
+        } else if request_rejected
+            || (status.is_client_error()
+                && !matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::TOO_MANY_REQUESTS
+                ))
         {
             BreakerOutcome::Neutral
         } else {
@@ -3622,6 +3652,30 @@ fn unified_model_list_response(app_type: &str, models: Vec<String>) -> Response 
             })).collect::<Vec<_>>()
         }),
     )
+}
+
+fn unified_codex_models_manifest(ids: Vec<String>) -> Response {
+    // An aggregate router catalog knows the routable names, not the capabilities of
+    // the selected Provider. Use the standard Responses dialect for these entries.
+    let models: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "slug": id,
+                "display_name": id,
+                "base_instructions": "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task.",
+                "supported_reasoning_levels": [],
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "support_verbosity": false,
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "experimental_supported_tools": []
+            })
+        })
+        .collect();
+    json_response(StatusCode::OK, serde_json::json!({ "models": models }))
 }
 
 const USER_MODEL_ROUTE_TEST_BODY_LIMIT: usize = 16 * 1024;
@@ -9995,10 +10049,10 @@ mod tests {
             .api_token
             .expect("default api token plaintext");
         let active_subdomains = HashSet::from(["pt-wild".to_string()]);
-        let catalog_request = || {
+        let catalog_request = |path: &str| {
             Request::builder()
                 .method("GET")
-                .uri("/v1/models")
+                .uri(path)
                 .header("host", format!("api.{}", config.tunnel_domain))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
@@ -10027,14 +10081,19 @@ mod tests {
             )
             .await
             .expect("save wildcard-only routing");
-        let response =
-            user_model_proxy_handler(State(state.clone()), ConnectInfo(peer), catalog_request())
-                .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .expect("read forwarded catalog response");
-        assert_eq!(&body[..], b"unregistered-subdomain");
+        for path in ["/v1/models", "/v1/models?client_version=0.175.0"] {
+            let response = user_model_proxy_handler(
+                State(state.clone()),
+                ConnectInfo(peer),
+                catalog_request(path),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("read forwarded catalog response");
+            assert_eq!(&body[..], b"unregistered-subdomain");
+        }
 
         // Add one exact route and no single upstream speaks for this entry point
         // any more: the very same request is now answered from the synthesised
@@ -10063,8 +10122,12 @@ mod tests {
             )
             .await
             .expect("save mixed routing");
-        let response =
-            user_model_proxy_handler(State(state), ConnectInfo(peer), catalog_request()).await;
+        let response = user_model_proxy_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            catalog_request("/v1/models"),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -10073,6 +10136,25 @@ mod tests {
         assert_eq!(payload["object"], "list");
         assert_eq!(payload["data"][0]["id"], "gpt-5.6-sol");
         assert_eq!(payload["data"].as_array().map(|rows| rows.len()), Some(1));
+        let response = user_model_proxy_handler(
+            State(state),
+            ConnectInfo(peer),
+            catalog_request("/v1/models?client_version=0.175.0"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert!(manifest.get("data").is_none());
+        assert_eq!(manifest["models"][0]["slug"], "gpt-5.6-sol");
+        assert_eq!(manifest["models"][0]["shell_type"], "shell_command");
+        assert_eq!(manifest["models"][0]["supported_in_api"], true);
+        assert_eq!(
+            manifest["models"].as_array().map(|rows| rows.len()),
+            Some(1)
+        );
         let _ = std::fs::remove_file(&config.database.path);
     }
 
