@@ -23,3 +23,8 @@ password-notice-key
 
 # Agent CLI source mirrors (scripts/clients/sync-client-sources.sh).
 /clients/
+
+/.agents
+/.claude
+/.devin
+/skills-lock.json
