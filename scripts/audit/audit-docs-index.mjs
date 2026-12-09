@@ -15,7 +15,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 const docsDir = path.join(repoRoot, "docs");
 const indexPath = path.join(docsDir, "README.md");
 
-const ROOT_MARKDOWN = new Set(["README.md", "AGENTS.md", "CLAUDE.md"]);
+const ROOT_MARKDOWN = new Set(["README.md", "README_EN.md", "AGENTS.md", "CLAUDE.md"]);
 const UNINDEXED = new Set(["docs/README.md"]);
 const UNSCANNED_DIRS = new Set();
 const ARCHIVE_BANNER = "归档文档 · 只读 · 不代表当前实现";
