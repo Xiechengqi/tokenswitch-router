@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme/hero-banner.webp" alt="TokenSwitch Router" width="100%"/>
+  <img src="docs/assets/readme/banner.webp" alt="TokenSwitch Router" width="100%"/>
 </p>
 
 <h1 align="center">tokenswitch-router</h1>
