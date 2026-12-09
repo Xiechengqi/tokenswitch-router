@@ -1971,7 +1971,8 @@ async fn mine(
         CASE WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL AND r.reclaim_note!='' THEN r.reclaim_note END,
         CASE WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_reason END,
         (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id)='provider_reclaim',
-        coalesce(i.last_seen_ip!=l.egress_ip,0)
+        coalesce(i.last_seen_ip!=l.egress_ip,0),
+        q.cycle_price_minor=0 AND q.free_days IS NULL
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
@@ -2008,6 +2009,8 @@ async fn mine(
                 "reclaimNote": r.get::<_, Option<String>>(29)?,
                 "reclaimed": r.get::<_, Option<bool>>(31)?.unwrap_or(false),
                 "egressDiffers": r.get::<_, bool>(32)?,
+                // Free with no term: the grant rolls forward, so there is no end date.
+                "openEnded": r.get::<_, bool>(33)?,
             }))
         })
         .market()?

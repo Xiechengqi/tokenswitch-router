@@ -105,7 +105,7 @@ const LIFECYCLE: &str = "facts AS (
         CASE WHEN q.free_days IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ',r.grant_until,'unixepoch') END AS expires_at,
         q.free_days AS free_duration_days,t.id AS termination_id,t.status AS termination_status,
         t.responsibility,t.dispute_used,t.provider_responded_at,
-        COALESCE(t.cleanup_confirmed_at,receipt.confirmed_at) AS cleanup_confirmed_at,
+        receipt.confirmed_at AS cleanup_confirmed_at,
         EXISTS(SELECT 1 FROM installations i WHERE i.id=a.host_id AND i.lifecycle='active') AS host_present
  FROM rental_identities a
  JOIN online_client_leases r ON r.id=a.installation_id

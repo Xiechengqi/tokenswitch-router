@@ -2951,6 +2951,8 @@ export const messages = {
     "dashboard.applyFailedFallback": "The previous apply failed",
     "dashboard.shareEditQueued":
       "Saved. The client is offline, so the change is queued and will take effect once it reconnects.",
+    "dashboard.shareEditBlocksSavedOnly":
+      "The blocked models were saved. The other settings were not: {error}",
     "dashboard.shareEditApplied": "Saved. The change is in effect.",
     "dashboard.shareSettings.invalidDescription":
       "Description must be 200 characters or fewer.",
@@ -6109,6 +6111,8 @@ export const messages = {
     "dashboard.applyFailedFallback": "上一轮应用失败",
     "dashboard.shareEditQueued":
       "已保存。客户端当前离线，修改已入队，将在其重新连接后生效。",
+    "dashboard.shareEditBlocksSavedOnly":
+      "禁用模型已保存，其余设置未保存：{error}",
     "dashboard.shareEditApplied": "已保存，修改已生效。",
     "dashboard.shareSettings.invalidDescription": "描述最多 200 字。",
     "dashboard.shareSettings.invalidToken":

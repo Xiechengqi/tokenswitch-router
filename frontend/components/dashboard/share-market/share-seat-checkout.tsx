@@ -514,7 +514,7 @@ export function useShareSeatCheckout({
                         : offer.serviceDurationDays == null ? t("shareMarket.rentConfirm.servicePermanent")
                         : t("shareMarket.rentConfirm.serviceFixed", { days: offer.serviceDurationDays })
                     }</p>
-                    {policy && !isFree ? <p className="text-muted-foreground">{t("shareTermination.quote", { rate: policy.rateBps / 100 })}</p> : null}
+                    {policy && !isFree ? <p className="text-muted-foreground">{policy.earlyTermination === "forbidden" ? t("shareRent.terms.forbidden") : t("shareTermination.quote", { rate: policy.rateBps / 100 })}</p> : null}
                     {offer.trial?.unitLocked ? <p className="text-muted-foreground">{t("shareMarket.rentConfirm.trialUnitLocked")}</p> : null}
                   </section>
                   {offer.valueQuota ? <UsdSeatRentTerms offer={offer} /> : null}

@@ -109,7 +109,7 @@ pub(super) const RENEWAL_GRACE_SECS: i64 = 7_200;
 /// without the cleanup receipt, which still gates relisting.
 pub(super) const OFFLINE_SETTLEMENT_SECS: i64 = 86_400;
 
-fn settle_offline(c: &Connection, lease: &str, now: i64) -> Result<(), AppError> {
+fn settle_offline(c: &Connection, lease: &str, cutoff: i64, now: i64) -> Result<(), AppError> {
     let installation: String = c
         .query_row(
             "SELECT installation_id FROM online_client_leases WHERE id=?1",
@@ -119,12 +119,17 @@ fn settle_offline(c: &Connection, lease: &str, now: i64) -> Result<(), AppError>
         .market()?;
     c.execute_batch("SAVEPOINT online_offline_settlement")
         .market()?;
-    match crate::client_market_termination::settle_unconfirmed_cleanup_tx(
-        c,
-        lease,
-        &installation,
-        &iso(now)?,
-    ) {
+    // The fence defers the termination record when accounting fails; record
+    // it now at the original cutoff. An existing record wins.
+    let settled = automatic_exit_tx(c, lease, cutoff).and_then(|()| {
+        crate::client_market_termination::settle_unconfirmed_cleanup_tx(
+            c,
+            lease,
+            &installation,
+            &iso(now)?,
+        )
+    });
+    match settled {
         Ok(settled) => {
             c.execute_batch("RELEASE online_offline_settlement")
                 .market()?;
@@ -146,14 +151,16 @@ fn settle_offline(c: &Connection, lease: &str, now: i64) -> Result<(), AppError>
     Ok(())
 }
 
-// Offline parents can stay in 'ending' indefinitely. Walk the index across
-// ticks so their pending receipts cannot starve later third-party refunds.
-fn next_ending_batch(c: &Connection, after: &mut String) -> Result<Vec<(String, i64)>, AppError> {
+// Offline parents can stay in 'ending' or 'cleaning' indefinitely: a Client
+// can drop after acknowledging the fence and before the cleanup receipt. Walk
+// the index across ticks so their pending receipts cannot starve later
+// third-party refunds.
+fn next_exiting_batch(c: &Connection, after: &mut String) -> Result<Vec<(String, i64)>, AppError> {
     const BATCH_SIZE: usize = 100;
     let mut stmt = c
         .prepare(
             "SELECT id,cutoff_at FROM online_client_leases
-         WHERE state='ending' AND id>?1 ORDER BY id LIMIT ?2",
+         WHERE state IN ('ending','cleaning') AND cutoff_at IS NOT NULL AND id>?1 ORDER BY id LIMIT ?2",
         )
         .market()?;
     let rows = stmt
@@ -842,7 +849,7 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
         for (installation, id, cutoff) in expired {
             fence(&tx, &installation, &id, cutoff)?;
         }
-        let endings = next_ending_batch(&tx, ending_cursor)?;
+        let endings = next_exiting_batch(&tx, ending_cursor)?;
         // A disconnected Client must not keep a third-party listing on sale.
         // A disputed child cannot roll back an already-committed parent fence.
         tx.commit().market()?;
@@ -854,7 +861,7 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
             match children_finished(&child, &id, &iso(cutoff)?) {
                 Ok(done) => {
                     if done && cutoff <= now - OFFLINE_SETTLEMENT_SECS {
-                        settle_offline(&child, &id, now)?;
+                        settle_offline(&child, &id, cutoff, now)?;
                     }
                     child.commit().market()?
                 }
@@ -1011,16 +1018,31 @@ mod tests {
         )
         .unwrap();
         let mut cursor = String::new();
-        assert_eq!(next_ending_batch(&c, &mut cursor).unwrap().len(), 100);
+        assert_eq!(next_exiting_batch(&c, &mut cursor).unwrap().len(), 100);
         // All 100 earlier parents are still waiting on disconnected Clients.
         assert_eq!(
-            next_ending_batch(&c, &mut cursor).unwrap(),
+            next_exiting_batch(&c, &mut cursor).unwrap(),
             [("lease-101".into(), 101)]
         );
         assert!(cursor.is_empty());
         assert_eq!(
-            next_ending_batch(&c, &mut cursor).unwrap()[0].0,
+            next_exiting_batch(&c, &mut cursor).unwrap()[0].0,
             "lease-001"
+        );
+    }
+
+    #[test]
+    fn offline_settlement_also_walks_leases_waiting_for_cleanup() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE online_client_leases(id TEXT PRIMARY KEY, state TEXT, cutoff_at INTEGER);
+             INSERT INTO online_client_leases VALUES('a','ending',1),('b','cleaning',2),('c','active',NULL),('d','released',3);",
+        )
+        .unwrap();
+        let mut cursor = String::new();
+        assert_eq!(
+            next_exiting_batch(&c, &mut cursor).unwrap(),
+            [("a".into(), 1), ("b".into(), 2)]
         );
     }
 

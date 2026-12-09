@@ -222,7 +222,9 @@ function RentalDetail({
       {subscription.status !== "released" && subscription.walletContract?.id && subscription.cyclePriceMinor != null && subscription.walletContract.afterTrial !== "end" ? (
         <MarketWalletRenewalCard contractId={subscription.walletContract.id} refreshKey={subscription.updatedAt} compact onChanged={onChanged} />
       ) : null}
-      {subscription.status !== "released" || subscription.openWalletDispute || subscription.terminationId ? <MarketServiceDisputeControl contractId={subscription.walletContractId} initiallyOpen={subscription.openWalletDispute} onChanged={onChanged} /> : null}
+      {/* A paid contract stays disputable after the rental ends: the backend
+          accepts it until the seller's earnings are spent or refunded. */}
+      <MarketServiceDisputeControl contractId={subscription.walletContractId} initiallyOpen={subscription.openWalletDispute} onChanged={onChanged} />
       <div className="flex flex-wrap items-center justify-end gap-2">
         <RentalActions subscription={subscription} t={t} busy={busy} onRelease={onRelease} onTerminate={onTerminate} onViewTermination={onViewTermination} onReportIssue={onReportIssue} onAfterTrial={onAfterTrial} />
         <Link href={shareMarketHref({ shareId: subscription.shareId })} className={LINK_CLASS}>

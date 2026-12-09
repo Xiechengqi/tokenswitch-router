@@ -290,6 +290,7 @@ export function SellerWorkspace({
             {item.expiresAt ? <span>{t("clientMarket.shop.expires", { date: date(item.expiresAt) })}</span> : null}
             {billed(item)}
             {item.incomeUnits != null ? <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })}</span> : null}
+            {item.paused ? <span className="text-amber-700">{t("online.paused")}</span> : null}
           </>
         ) : item.title ? <span>{item.label}</span> : null}
         listing={listing}
@@ -323,7 +324,7 @@ export function SellerWorkspace({
               </Button>
             ) : null}
             {!attention(item) ? editButton(listing) : null}
-            {!attention(item) && !rented ? pauseButton(item, listing) : null}
+            {!attention(item) ? pauseButton(item, listing) : null}
             {unlist}
           </>
         )}
@@ -345,7 +346,7 @@ export function SellerWorkspace({
                 </summary>
                 <div className="flex flex-wrap gap-2">
                   {editButton(listing)}
-                  {!rented ? pauseButton(item, listing) : null}
+                  {pauseButton(item, listing)}
                 </div>
               </details>
             ) : null}

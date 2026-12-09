@@ -324,6 +324,7 @@ export function useShareEditForm({
     setBusy(true);
     setError("");
     setNotice("");
+    let blocksSaved = false;
     try {
       let patch = currentPatch;
       let operationId: string | undefined;
@@ -340,6 +341,7 @@ export function useShareEditForm({
       }
       if (blocksDirty) {
         await blocksRef.current?.save();
+        blocksSaved = true;
       }
       if (settingsDirty || capabilityReviewNeeded) {
         const res = await updateShareSettings(
@@ -366,7 +368,9 @@ export function useShareEditForm({
         if (err instanceof ApiError && err.status < 500 && err.status !== 408) {
           grantSaveAttempt.current = undefined;
         }
-        setError(err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? translate("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? translate("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err);
+        // The block list has its own write; it stays saved when the Share update fails.
+        setError(blocksSaved ? translate("dashboard.shareEditBlocksSavedOnly", { error: message }) : message);
         await onSaved({ appliedSynchronously: false }).catch(() => undefined);
       }
     } finally {

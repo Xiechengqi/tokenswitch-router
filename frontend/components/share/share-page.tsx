@@ -179,7 +179,9 @@ function ShareSettingsForm({
   const [reloadKey, setReloadKey] = React.useState(0);
   const savingRef = React.useRef(false);
   const grantSaveAttempt = React.useRef<GrantSettingsAttempt | undefined>(undefined);
-  const refreshAfterSaveRef = React.useRef(false);
+  // Set when the next Share snapshot must replace the draft: after a save
+  // lands, or when the user resets onto the remote version.
+  const replaceDraftRef = React.useRef(false);
   const [pendingEditId, setPendingEditId] = React.useState<string | null>(null);
   const [expiryPermanent, setExpiryPermanent] = React.useState(() => draft.expiresAt === PERMANENT_EXPIRES_AT_ISO || new Date(draft.expiresAt).getUTCFullYear() >= 2099);
   const [expiryLocal, setExpiryLocal] = React.useState(() => toDateTimeLocal(draft.expiresAt));
@@ -193,8 +195,8 @@ function ShareSettingsForm({
   const [error, setError] = React.useState("");
 
   React.useEffect(() => {
-    if (baseline.shareId === share.shareId && !refreshAfterSaveRef.current && (dirtyRef.current || savingRef.current)) return;
-    refreshAfterSaveRef.current = false;
+    if (baseline.shareId === share.shareId && !replaceDraftRef.current && (dirtyRef.current || savingRef.current)) return;
+    replaceDraftRef.current = false;
     const next = draftFromShare(share);
     setBaseline(share);
     setDraft(next);
@@ -207,6 +209,13 @@ function ShareSettingsForm({
     setParallelUnlimited(next.parallelLimit === UNLIMITED_PARALLEL_LIMIT);
   }, [share, reloadKey]);
 
+  // An edit queued earlier (another tab, or before a reload) still locks the
+  // form, so follow its receipt as if this page had queued it.
+  const sharePendingEditId = share.activeEdit?.status === "pending" ? share.activeEdit.id : null;
+  React.useEffect(() => {
+    if (sharePendingEditId) setPendingEditId((current) => current ?? sharePendingEditId);
+  }, [sharePendingEditId]);
+
   React.useEffect(() => {
     if (!pendingEditId) return;
     let active = true;
@@ -218,7 +227,7 @@ function ShareSettingsForm({
         if (edit.status !== "pending") {
           setPendingEditId(null);
           if (edit.status === "applied") {
-            refreshAfterSaveRef.current = true;
+            replaceDraftRef.current = true;
             setNotice(t("dashboard.shareEditApplied"));
           } else {
             setNotice("");
@@ -303,7 +312,7 @@ function ShareSettingsForm({
       }
       const result = await updateSharePageSettings(patch, baseline.configRevision, operationId, auth);
       grantSaveAttempt.current = undefined;
-      if (result.appliedSynchronously) refreshAfterSaveRef.current = true;
+      if (result.appliedSynchronously) replaceDraftRef.current = true;
       else setPendingEditId(result.edit.id);
       setNotice(
         result.appliedSynchronously
@@ -331,7 +340,7 @@ function ShareSettingsForm({
       {dirty && baseline.configRevision !== share.configRevision ? (
         <Alert status="warning">
           {t("dashboard.shareEditRemoteChanged")}
-          <Button variant="ghost" onClick={() => { grantSaveAttempt.current = undefined; dirtyRef.current = false; setReloadKey((value) => value + 1); }} isDisabled={busy}>
+          <Button variant="ghost" onClick={() => { grantSaveAttempt.current = undefined; replaceDraftRef.current = true; setReloadKey((value) => value + 1); }} isDisabled={busy}>
             {t("common.reset")}
           </Button>
         </Alert>

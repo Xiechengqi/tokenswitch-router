@@ -134,6 +134,7 @@ function DialogContent({ actor, selection, onClose, onChanged }: { actor: string
         {record ? <>
           <p className="text-sm font-medium">{record.shareName || record.shareId}</p>
           <p role="status" className="text-sm text-muted-foreground">{t(record.status === "revoke_pending" ? "shareTermination.processing" : `shareTermination.${record.status}`)}</p>
+          <p className="text-xs text-muted-foreground">{t("shareTermination.reason")}: {t(`shareTermination.${record.reason}`)}</p>
           <dl className="grid grid-cols-2 gap-2 text-sm tabular-nums">{([
             ["shareTermination.returned", record.returnedUnits], ["shareTermination.quota", record.quotaEarnedUnits],
             ["shareTermination.awarded", record.compensationUnits], ["shareTermination.held", record.heldUnits],

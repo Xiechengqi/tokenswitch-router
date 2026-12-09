@@ -155,12 +155,13 @@ function RentalCard({
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
   const tone = reclaimAt || leaving ? "attention" : starting ? "pending" : "good";
-  const until = lease.periodEnd ?? lease.expiresAt;
-  const untilLabel = trialOnly
-    ? "clientMarket.mine.trialEnds"
-    : lease.autoRenew && lease.cyclePriceMinor > 0
-      ? "clientMarket.mine.nextCharge"
-      : "clientMarket.mine.until";
+  // A trial's access grant runs at least a day past the trial, and an
+  // open-ended free grant rolls forward, so neither date is a real end. The
+  // status line already shows the trial time left.
+  const until = trial || lease.openEnded ? null : lease.periodEnd ?? lease.expiresAt;
+  const untilLabel = lease.autoRenew && lease.cyclePriceMinor > 0
+    ? "clientMarket.mine.nextCharge"
+    : "clientMarket.mine.until";
   const price = lease.cyclePriceMinor > 0 ? formatUsdMoney(lease.cyclePriceMinor, locale) : t("online.free");
   const showAfterTrial = trial && !reclaimAt && !!lease.contractId;
   return (

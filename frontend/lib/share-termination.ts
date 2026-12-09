@@ -32,13 +32,15 @@ export function shareTerminationErrorMessage(error: unknown): MessageKey | null 
 
 export type ShareTerminationPolicy = { version: number; rateBps: number; canEdit?: boolean };
 export type ShareTerminationReason = "voluntary" | "provider_issue" | "platform_issue";
+/** A Client Market parent lease ending closes its child Share seats too. */
+export type ShareTerminationRecordReason = ShareTerminationReason | "parent_lease_ended";
 export type ShareTerminationEvent = { id: string; action: string; createdAt: string; detail: Record<string, unknown> };
 export type ShareTermination = {
   id: string; subscriptionId: string; shareId: string; seatId: string; shareName: string; installationId: string;
   buyerUserId: string; providerUserId: string; buyerEmail: string; providerEmail: string;
   periodAmountUnits: string; timeEarnedUnits: string; quotaEarnedUnits: string; remainingUnits: string;
   compensationCapUnits: string; compensationUnits: string; returnedUnits: string; heldUnits: string;
-  rateBps: number; policyVersion: number; version: number; reason: ShareTerminationReason; claim: string;
+  rateBps: number; policyVersion: number; version: number; reason: ShareTerminationRecordReason; claim: string;
   status: "revoke_pending" | "finance_pending" | "disputed" | "completed";
   responsibility: string; cutoffAt: string; revokedAt: string | null; updatedAt: string;
   responseDeadlineAt: string | null; providerRespondedAt: string | null; decisionNote: string | null; serverNow: string;
@@ -67,7 +69,7 @@ export function parseShareTermination(v: unknown): ShareTermination {
     || !["cutoffAt", "updatedAt", "serverNow"].every(k => date(v[k])) || !["revokedAt", "responseDeadlineAt", "providerRespondedAt"].every(k => v[k] === null || date(v[k]))
     || !integer(v.version, 1) || !integer(v.policyVersion, 0) || !integer(v.rateBps, 0, 10000)
     || !["revoke_pending", "finance_pending", "disputed", "completed"].includes(v.status as string)
-    || !["voluntary", "provider_issue", "platform_issue"].includes(v.reason as string)
+    || !["voluntary", "provider_issue", "platform_issue", "parent_lease_ended"].includes(v.reason as string)
     || !["buyer", "undetermined", "none"].includes(v.responsibility as string)
     || !["buyer", "provider", "owner", "withdraw", "waive", "respond", "resolve", "retryRevoke"].every(k => typeof (v.permissions as Record<string, unknown>)[k] === "boolean")
     || typeof v.actionRequired !== "boolean" || !Array.isArray(v.events) || !v.events.every(event) || !cursor(v.eventsNextCursor)) throw new Error("Invalid Share termination response");

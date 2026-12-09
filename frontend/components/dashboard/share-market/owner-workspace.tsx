@@ -303,7 +303,12 @@ function normalizedSeatTerms(draft: SeatDraft, t: TFn): ShareMarketSeatInput {
         "serviceDurationDays",
         t,
       );
-  if (serviceDurationDays != null && serviceDurationDays > 365) {
+  // "Fixed" without days would publish as permanent, so require 1-365.
+  if (
+    !draft.paid
+    && draft.serviceDurationMode === "fixed"
+    && (serviceDurationDays == null || serviceDurationDays > 365)
+  ) {
     throw new SeatDraftError(
       "serviceDurationDays",
       t("shareMarket.error.serviceDuration"),

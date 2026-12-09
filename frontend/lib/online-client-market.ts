@@ -150,6 +150,8 @@ export type OnlineLease = {
   /** The rental ended because the seller reclaimed it. */
   reclaimed?: boolean;
   egressDiffers?: boolean;
+  /** Free with no term: the access grant rolls forward and has no end date. */
+  openEnded?: boolean;
 };
 export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
 export type OnlineSellerItem = {
