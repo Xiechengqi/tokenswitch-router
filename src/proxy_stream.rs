@@ -243,6 +243,20 @@ fn terminal_status(declared: Option<&str>, payload: Option<&str>) -> &'static st
     if event == "error" || event.ends_with(".failed") || status == Some("failed") || error.is_some()
     {
         let details = error.unwrap_or(value);
+        // Older Clients and OpenAI surfaces encode a Devin request rejection as
+        // a permission_error even though its cause belongs to this request.
+        if details.get("scope").and_then(Value::as_str) == Some("request")
+            && matches!(
+                details.get("status").and_then(Value::as_u64),
+                Some(400 | 403)
+            )
+            && details
+                .get("code")
+                .and_then(Value::as_str)
+                .is_some_and(crate::models::is_devin_request_rejection)
+        {
+            return "client_error";
+        }
         let input_rejected = ["code", "type", "status"]
             .iter()
             .filter_map(|k| details.get(*k)?.as_str())
@@ -675,6 +689,68 @@ mod tests {
                     .terminal_status,
                 Some(status)
             );
+        }
+    }
+
+    #[test]
+    fn devin_terminal_events_use_the_confirmed_request_scope_across_protocols() {
+        for (status, scope, code, expected) in [
+            (
+                400,
+                "request",
+                "tokenswitch_devin_content_policy_blocked",
+                "client_error",
+            ),
+            (
+                403,
+                "request",
+                "tokenswitch_devin_tool_configuration_rejected",
+                "client_error",
+            ),
+            (
+                403,
+                "share",
+                "tokenswitch_devin_content_policy_blocked",
+                "upstream_error",
+            ),
+            (
+                403,
+                "request",
+                "tokenswitch_devin_upstream_forbidden",
+                "upstream_error",
+            ),
+            (
+                403,
+                "provider_account",
+                "tokenswitch_devin_model_access_denied",
+                "upstream_error",
+            ),
+            (
+                500,
+                "request",
+                "tokenswitch_devin_content_policy_blocked",
+                "upstream_error",
+            ),
+        ] {
+            let error = serde_json::json!({"type":"permission_error","code":code,"scope":scope,"status":status});
+            for (protocol, kind, data) in [
+                (
+                    ProxyStreamProtocol::AnthropicMessages,
+                    "error",
+                    serde_json::json!({"type":"error","error":error}),
+                ),
+                (
+                    ProxyStreamProtocol::OpenAiResponses,
+                    "response.failed",
+                    serde_json::json!({"type":"response.failed","response":{"status":"failed","error":error}}),
+                ),
+            ] {
+                let frame = Bytes::from(format!("event: {kind}\ndata: {data}\n\n"));
+                let mut detector = ProxyStreamDetector::new(protocol);
+                let event = detector.push(&frame).unwrap();
+                assert_eq!(event.terminal_status, Some(expected));
+                assert_eq!(event.terminal_chunk_end, Some(frame.len()));
+            }
         }
     }
 

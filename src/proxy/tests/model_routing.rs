@@ -410,21 +410,39 @@ async fn model_route_queue_500_falls_back_but_400_never_opens_the_breaker() {
 #[tokio::test]
 async fn devin_request_rejections_stay_on_the_original_share_without_opening_the_breaker() {
     let mut statuses = [StatusCode::OK; 6];
-    statuses[0] = StatusCode::FORBIDDEN;
-    for code in [
-        "tokenswitch_devin_content_policy_blocked",
-        "tokenswitch_devin_tool_configuration_rejected",
+    for (status, code) in [
+        (
+            StatusCode::BAD_REQUEST,
+            "tokenswitch_devin_content_policy_blocked",
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            "tokenswitch_devin_tool_configuration_rejected",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_content_policy_blocked",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_tool_configuration_rejected",
+        ),
     ] {
+        statuses[0] = status;
         let mut headers = HeaderMap::new();
         headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
         headers.insert(
             "x-tokenswitch-error-scope",
             HeaderValue::from_static("request"),
         );
+        assert_eq!(
+            llm_error_kind(status, &headers).as_deref(),
+            Some("policy_rejected")
+        );
         let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
         for _ in 0..4 {
             let response = f.request().await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.status(), status);
             assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
         }
         assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
@@ -438,22 +456,63 @@ async fn devin_request_rejections_stay_on_the_original_share_without_opening_the
 #[tokio::test]
 async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() {
     let mut statuses = [StatusCode::OK; 6];
-    statuses[0] = StatusCode::FORBIDDEN;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-tokenswitch-error-code",
-        HeaderValue::from_static("tokenswitch_forbidden"),
-    );
-    headers.insert(
-        "x-tokenswitch-error-scope",
-        HeaderValue::from_static("request"),
-    );
-    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
-    for _ in 0..3 {
-        assert_eq!(f.request().await.status(), StatusCode::OK);
+    for (status, code, scope) in [
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_forbidden",
+            Some("request"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_upstream_forbidden",
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_model_access_denied",
+            Some("provider_account"),
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            "tokenswitch_devin_upstream_unauthenticated",
+            Some("provider_account"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_content_policy_blocked",
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "tokenswitch_devin_tool_configuration_rejected",
+            Some("share"),
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            "tokenswitch_devin_content_policy_blocked",
+            Some("request"),
+        ),
+    ] {
+        statuses[0] = status;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+        if let Some(scope) = scope {
+            headers.insert("x-tokenswitch-error-scope", HeaderValue::from_static(scope));
+        }
+        assert!(
+            !share_error_code(status, &headers)
+                .is_some_and(crate::models::is_devin_request_rejection)
+        );
+        let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+        for _ in 0..3 {
+            assert_eq!(f.request().await.status(), StatusCode::OK);
+        }
+        assert!(
+            f.state.store.route_breakers.is_open(&f.route_id, "queue-0"),
+            "{code}"
+        );
+        assert_eq!(f.counts(), vec![3, 3, 0, 0, 0, 0]);
     }
-    assert!(f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
-    assert_eq!(f.counts(), vec![3, 3, 0, 0, 0, 0]);
 }
 
 #[tokio::test]

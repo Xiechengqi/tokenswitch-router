@@ -2221,6 +2221,15 @@ pub struct ShareServiceTerminal {
     pub completed_at_ms: i64,
 }
 
+/// Stable Client error codes for a Devin restriction on this specific request.
+pub(crate) fn is_devin_request_rejection(code: &str) -> bool {
+    matches!(
+        code,
+        "tokenswitch_devin_content_policy_blocked"
+            | "tokenswitch_devin_tool_configuration_rejected"
+    )
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRequestLogEntry {

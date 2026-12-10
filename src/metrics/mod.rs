@@ -775,13 +775,14 @@ impl MetricsRegistry {
             } else {
                 "success"
             };
+            let failure_kind = log
+                .service_terminal
+                .as_ref()
+                .and_then(|t| t.failure_kind.as_deref());
             self.record_llm_request(LlmRequestMetric {
                 evidence: models::ServiceEvidence {
                     outcome: log.service_terminal.as_ref().map(|t| t.outcome.clone()),
-                    failure_kind: log
-                        .service_terminal
-                        .as_ref()
-                        .and_then(|t| t.failure_kind.clone()),
+                    failure_kind: failure_kind.map(str::to_owned),
                     ended_at: log
                         .service_terminal
                         .as_ref()
@@ -804,7 +805,9 @@ impl MetricsRegistry {
                 error_kind: if interrupted {
                     Some("interrupted".into())
                 } else {
-                    error_kind_from_status("", Some(log.status_code))
+                    models::devin_error_kind(log.status_code, failure_kind)
+                        .map(str::to_owned)
+                        .or_else(|| error_kind_from_status("", Some(log.status_code)))
                 },
                 http_status: Some(log.status_code),
                 latency_ms: Some(log.latency_ms),
@@ -1561,6 +1564,54 @@ mod tests {
         assert!(persistence.is_err());
         assert!(reconciliation.is_ok());
         assert!(reconciled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn devin_metrics_distinguish_policy_model_access_and_unknown_denials() {
+        use super::models::{ServiceEvidence, devin_error_kind};
+        for (status, code, kind, reason) in [
+            (
+                400,
+                "tokenswitch_devin_content_policy_blocked",
+                "policy_rejected",
+                Some("policy_rejected"),
+            ),
+            (
+                403,
+                "tokenswitch_devin_tool_configuration_rejected",
+                "policy_rejected",
+                Some("policy_rejected"),
+            ),
+            (
+                403,
+                "tokenswitch_devin_model_access_denied",
+                "model_access_denied",
+                None,
+            ),
+            (
+                403,
+                "tokenswitch_devin_upstream_forbidden",
+                "upstream_forbidden",
+                None,
+            ),
+            (
+                401,
+                "tokenswitch_devin_upstream_unauthenticated",
+                "auth_failed",
+                Some("upstream_auth"),
+            ),
+        ] {
+            assert_eq!(devin_error_kind(status, Some(code)), Some(kind));
+            assert_eq!(devin_error_kind(200, Some(code)), None);
+            assert_eq!(
+                ServiceEvidence {
+                    failure_kind: Some(code.into()),
+                    ..Default::default()
+                }
+                .failure_reason(),
+                reason
+            );
+        }
     }
 
     #[test]

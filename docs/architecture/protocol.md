@@ -768,7 +768,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 **候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按保存顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/429/500/502/503/504 可继续搜索后续候选，不包含 501/505。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
-实际转发后收到 HTTP 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应。该尝试为熔断中性结果，候选搜索在当前 Share 结束。
+实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
 熔断键是路由 ID 与 Share ID，实例内连续 3 次失败开启，冷却默认 60 秒，Retry-After 最长 600 秒，之后仅允许一个半开探测，探测失败立即重新开启。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。离线跳过记失败；除 401/403/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
 

@@ -369,11 +369,24 @@ pub struct ServiceEvidence {
     pub ended_at: Option<i64>,
 }
 
+pub(crate) fn devin_error_kind(status: u16, code: Option<&str>) -> Option<&'static str> {
+    match (status, code?) {
+        (400 | 403, code) if crate::models::is_devin_request_rejection(code) => {
+            Some("policy_rejected")
+        }
+        (403, "tokenswitch_devin_model_access_denied") => Some("model_access_denied"),
+        (403, "tokenswitch_devin_upstream_forbidden") => Some("upstream_forbidden"),
+        (401, "tokenswitch_devin_upstream_unauthenticated") => Some("auth_failed"),
+        _ => None,
+    }
+}
+
 impl ServiceEvidence {
     /// Persist only attributable causes; a generic status-derived machine code cannot
     /// displace a specific cause observed by another reporter for this request.
     pub fn failure_reason(&self) -> Option<&'static str> {
         Some(match self.failure_kind.as_deref()? {
+            code if crate::models::is_devin_request_rejection(code) => "policy_rejected",
             "tokenswitch_user_concurrency_limit_exceeded"
             | "tokenswitch_share_concurrency_limit_exceeded"
             | "tokenswitch_provider_account_concurrency_limit_exceeded"
@@ -386,7 +399,9 @@ impl ServiceEvidence {
             | "value_quota_busy"
             | "resource_policy_required"
             | "tokenswitch_user_identity_required" => "policy_rejected",
-            "upstream_auth_rejected" | "upstream_auth_failed" => "upstream_auth",
+            "upstream_auth_rejected"
+            | "upstream_auth_failed"
+            | "tokenswitch_devin_upstream_unauthenticated" => "upstream_auth",
             "upstream_rate_limit"
             | "upstream_rate_limited"
             | "tokenswitch_upstream_rate_limited"

@@ -1133,18 +1133,26 @@ impl ShareLlmProxyMetricsGuard {
     fn response_headers(&mut self, status: StatusCode, headers: &HeaderMap) {
         self.status = status.as_u16();
         self.error_kind = llm_error_kind(status, headers);
-        self.failure_code = share_error_code(headers);
+        self.failure_code = share_error_code(status, headers).map(str::to_owned);
         self.terminal = None;
     }
 }
 
-fn share_error_code(headers: &HeaderMap) -> Option<String> {
-    headers
+fn share_error_code(status: StatusCode, headers: &HeaderMap) -> Option<&str> {
+    let code = headers
         .get("x-tokenswitch-error-code")?
         .to_str()
         .ok()
-        .filter(|s| s.len() <= 96 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-        .map(str::to_owned)
+        .filter(|s| s.len() <= 96 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))?;
+    if crate::models::is_devin_request_rejection(code)
+        && !(matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)
+            && headers
+                .get("x-tokenswitch-error-scope")
+                .is_some_and(|scope| scope == "request"))
+    {
+        return None;
+    }
+    Some(code)
 }
 
 fn llm_error_kind(status: StatusCode, headers: &HeaderMap) -> Option<String> {
@@ -1152,6 +1160,11 @@ fn llm_error_kind(status: StatusCode, headers: &HeaderMap) -> Option<String> {
         .get("x-tokenswitch-error-code")
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
+    if let Some(kind) =
+        crate::metrics::models::devin_error_kind(status.as_u16(), share_error_code(status, headers))
+    {
+        return Some(kind.into());
+    }
     if error_code.is_some_and(|code| {
         matches!(
             code,
@@ -3315,21 +3328,8 @@ async fn execute_resolved_model_route(
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = started.elapsed().as_millis() as u64;
         let request_rejected = did_forward
-            && status == StatusCode::FORBIDDEN
-            && response
-                .headers()
-                .get("x-tokenswitch-error-scope")
-                .is_some_and(|scope| scope == "request")
-            && matches!(
-                response
-                    .headers()
-                    .get("x-tokenswitch-error-code")
-                    .and_then(|code| code.to_str().ok()),
-                Some(
-                    "tokenswitch_devin_content_policy_blocked"
-                        | "tokenswitch_devin_tool_configuration_rejected"
-                )
-            );
+            && share_error_code(status, response.headers())
+                .is_some_and(crate::models::is_devin_request_rejection);
         trace.push(attempt);
         let retry_after = response
             .headers()
