@@ -2,7 +2,40 @@ use super::*;
 use crate::models::UserModelRouteInput;
 
 mod agent_layers;
+mod codex_catalog;
 mod request_body;
+
+const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
+
+#[tokio::test]
+async fn unified_codex_catalog_keeps_agent_path_version_and_provider_bytes() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let request = Request::builder()
+        .uri("/agent/codex/v1/models?client_version=0.170.0")
+        .header("host", format!("api.{}", f.config.tunnel_domain))
+        .header("authorization", format!("Bearer {}", f.token))
+        .body(Body::empty())
+        .unwrap();
+    let response = user_model_proxy_handler(
+        State(f.state.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["etag"], r#""fixture""#);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+            .as_ref(),
+        CODEX_CATALOG_BODY.as_bytes()
+    );
+    assert_eq!(
+        f.seen.lock().unwrap().as_slice(),
+        &[(0, "/v1/models?client_version=0.170.0".into(), false)]
+    );
+}
 
 /// Real proxy requests, but only to loopback fixtures; no model calls or UI.
 struct QueueFixture {
@@ -94,13 +127,16 @@ impl QueueFixture {
                         .headers()
                         .contains_key(crate::agent_detect::AGENT_HEADER);
                     seen.lock().unwrap().push((index, path, declared));
+                    if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
+                        return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();
+                    }
                     if index == 0 {
                         let status =
                             StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
                                 .unwrap();
-                        (status, primary_headers)
+                        (status, primary_headers).into_response()
                     } else {
-                        (status, HeaderMap::new())
+                        (status, HeaderMap::new()).into_response()
                     }
                 }
             }));

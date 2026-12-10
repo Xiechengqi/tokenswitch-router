@@ -3671,7 +3671,9 @@ fn unified_codex_models_manifest(ids: Vec<String>) -> Response {
                 "priority": 0,
                 "support_verbosity": false,
                 "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "experimental_supported_tools": []
+                "experimental_supported_tools": [],
+                "input_modalities": ["text"],
+                "supports_reasoning_summary_parameter": false
             })
         })
         .collect();
@@ -10150,6 +10152,11 @@ mod tests {
         assert!(manifest.get("data").is_none());
         assert_eq!(manifest["models"][0]["slug"], "gpt-5.6-sol");
         assert_eq!(manifest["models"][0]["shell_type"], "shell_command");
+        assert_eq!(
+            manifest["models"][0]["input_modalities"],
+            serde_json::json!(["text"])
+        );
+        assert!(manifest["models"][0].get("use_responses_lite").is_none());
         assert_eq!(manifest["models"][0]["supported_in_api"], true);
         assert_eq!(
             manifest["models"].as_array().map(|rows| rows.len()),

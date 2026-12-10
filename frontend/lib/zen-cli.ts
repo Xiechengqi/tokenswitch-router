@@ -91,11 +91,12 @@ export function zenClaudeCodeCommand(baseUrl: string, model: ZenCliModel, verify
 }
 
 export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: boolean) {
-  const base = JSON.stringify(new URL("/v1", baseUrl).href);
+  const base = new URL("/v1", baseUrl).href;
   const settings = [
     'model_provider="tokenswitch_zen"',
     'model_providers.tokenswitch_zen.name="TokenSwitch OpenCode Zen"',
-    "model_providers.tokenswitch_zen.base_url=" + base,
+    "model_providers.tokenswitch_zen.base_url=" + JSON.stringify(base),
+    "model_providers.tokenswitch_zen.model_catalog_url=" + JSON.stringify(`${base}/models`),
     'model_providers.tokenswitch_zen.wire_api="responses"',
     'model_providers.tokenswitch_zen.env_key="TOKENSWITCH_API_KEY"',
     "model_providers.tokenswitch_zen.requires_openai_auth=false",

@@ -8,6 +8,7 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { codexAccessConfig } from "@/lib/agent-access";
 import { recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import { buildShareProbeCurl } from "@/lib/share-model-probe";
@@ -222,6 +223,8 @@ export function ShareConnectionTestRow({
   const isBound = !!(share.bindings?.[app]);
   const runtime = runtimeForApp(share, app);
   const probe = runtime?.modelProbe;
+  const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
+    ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
   const localUnavailable = shareLocalTestUnavailable(localInput);
   const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint]);
@@ -504,6 +507,19 @@ export function ShareConnectionTestRow({
         </p>
       ) : null}
 
+      {codexConfig ? (
+        <details>
+          <summary className="cursor-pointer py-1 text-xs font-medium text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+            {t("dashboard.connectDialog.zenCodex.title")}
+          </summary>
+          <p className="py-1 text-xs text-slate-600">{t("dashboard.connectDialog.codexConfigHint")}</p>
+          <div className="flex items-center justify-between gap-2">
+            <code className="text-xs">~/.codex/config.toml</code>
+            <InlineCopyButton t={t} value={codexConfig} />
+          </div>
+          <pre className="overflow-x-auto rounded bg-slate-50 p-2 text-[11px]">{codexConfig}</pre>
+        </details>
+      ) : null}
       {(app === "claude" || app === "codex") && runtime?.providerType === "opencode_zen" && canExecute && apiToken && baseUrl && share.bindings?.[app] ? (
         <ZenCliSetup
           key={JSON.stringify([app, baseUrl, share.shareId, share.bindings[app], accountId, runtime.modelPolicy])}

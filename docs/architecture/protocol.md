@@ -782,6 +782,8 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 **透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，由目标 Share 返回其真实 catalog，Router 不解析、不重排、不合成 envelope。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
+Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `models[].slug` 选择模型。生成的连接配置显式指定与推理同源、同 Agent 路径的 `model_catalog_url`，例如 `https://<统一入口>/agent/codex/v1/models`。连接示例使用 `web_search = "disabled"`，纯文本 Share 可直接完成 CLI 请求。需要托管搜索时，可在 Share 已授权该能力后启用。单通配可获得绑定 Share 按策略发布的菜单。直连 Share 的地址为 `https://<Share 主机>/v1/models`。省略版本的 OpenAI SDK 请求仍读取 `data[].id`。
+
 **合成模式**——其余所有情况（存在精确路由，或没有 `*` 路由，或 `*` 目标未通过实时校验）。此时没有任何单一上游能代表这个入口，Router 使用供应商兼容 envelope，按下列规则枚举并去重后按名称升序：
 
 1. 该用户为对应 App 配置的**精确** requested model 名称；

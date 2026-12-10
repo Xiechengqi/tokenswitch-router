@@ -86,23 +86,28 @@ function claudeCodeSpecs(): Spec[] {
   ];
 }
 
-function codexSpecs(): Spec[] {
-  const toml = (baseUrl: string, header: boolean) => [
+/** `baseUrl` includes the inference /v1 path, with any unified Agent prefix. */
+export function codexAccessConfig(baseUrl: string, declareAgent = false): string {
+  return [
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
-    `model = ${tomlString(AGENT_ACCESS_MODEL_PLACEHOLDER)}`,
+    'web_search = "disabled"',
     "",
     `[model_providers.${AGENT_ACCESS_PROVIDER_ID}]`,
-    `name = "TokenSwitch Router"`,
+    'name = "TokenSwitch"',
     `base_url = ${tomlString(baseUrl)}`,
+    `model_catalog_url = ${tomlString(`${baseUrl}/models`)}`,
     `wire_api = "responses"`,
     `env_key = ${tomlString(AGENT_ACCESS_API_KEY_ENV)}`,
-    ...(header ? [`http_headers = { ${tomlString(AGENT_DECLARATION_HEADER)} = "codex" }`] : []),
+    ...(declareAgent ? [`http_headers = { ${tomlString(AGENT_DECLARATION_HEADER)} = "codex" }`] : []),
   ].join("\n");
+}
+
+function codexSpecs(): Spec[] {
   return [
     { form: "path", protocol: "codex", variant: "responses", file: "~/.codex/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => toml(baseUrl, false) },
+      versionSegment: "v1", render: baseUrl => codexAccessConfig(baseUrl) },
     { form: "header", protocol: "codex", variant: "http_headers", file: "~/.codex/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => toml(baseUrl, true) },
+      versionSegment: "v1", render: baseUrl => codexAccessConfig(baseUrl, true) },
   ];
 }
 

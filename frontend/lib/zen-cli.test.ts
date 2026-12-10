@@ -56,6 +56,7 @@ test("Zen Codex settings select the actual Share model and an HTTP Responses pro
   const command = zenCodexCliCommand("https://zen.router.example.test", catalog.models[0], true);
   assert.match(command, /^codex exec .*--model 'hy4-flash-free'/);
   assert.match(command, /base_url="https:\/\/zen\.router\.example\.test\/v1"/);
+  assert.ok(command.includes('model_catalog_url="https://zen.router.example.test/v1/models"'));
   assert.match(command, /wire_api="responses"/);
   assert.match(command, /supports_websockets=false/);
   assert.match(command, /model_reasoning_effort="high"/);

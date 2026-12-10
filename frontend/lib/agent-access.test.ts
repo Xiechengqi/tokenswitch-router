@@ -5,6 +5,7 @@ import {
   agentAccessSnippets,
   agentEntryBase,
   agentPathBase,
+  codexAccessConfig,
   AGY_OPENAI_GATEWAY_BASE_SUFFIX,
 } from "./agent-access";
 import { AGENT_KEYS } from "./model-routing";
@@ -70,6 +71,16 @@ test("OpenAI-style clients keep /v1 and Google clients use /v1beta", () => {
   assert.equal(pi.get("pi:path:openai-completions")?.baseUrl, `${entry}/agent/pi/v1`);
   assert.equal(pi.get("pi:path:google-generative-ai")?.baseUrl, `${entry}/agent/pi/v1beta`);
   assert.ok(pi.get("pi:path:google-generative-ai")?.notes.includes("v1beta"));
+});
+
+test("Codex uses the inference Agent path and origin for model discovery", () => {
+  const direct = codexAccessConfig("https://share.example.test/v1");
+  assert.ok(direct.includes('model_catalog_url = "https://share.example.test/v1/models"'));
+  assert.doesNotMatch(direct, /<MODEL>|http_headers/);
+  for (const snippet of agentAccessSnippets("codex", entry)) {
+    assert.ok(snippet.code.includes('web_search = "disabled"'));
+    assert.ok(snippet.code.includes(`model_catalog_url = "${snippet.baseUrl}/models"`));
+  }
 });
 
 test("header forms use the plain entry and declare the Agent", () => {
