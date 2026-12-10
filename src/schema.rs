@@ -1341,7 +1341,8 @@ mod tests {
     // Migration 150 adds market_voucher_redeem_failures.
     // Migration 151 rebuilds market_payment_channels in place and adds five
     // Binance Pay tables (accounts, orders, slots, transfers, payers).
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 336;
+    // Migration 158 adds the free-access intent, subdomain intent, and abandoned edit tables.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 339;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
