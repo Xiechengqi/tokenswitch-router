@@ -131,7 +131,7 @@ try {
   const dialog = page.getByRole("dialog");
   const assertBatchDefaults = async (batch) => {
     const checkboxes = batch.getByRole("checkbox");
-    assert.equal(await checkboxes.count(), 4);
+    assert.equal(await checkboxes.count(), 5);
     for (const checkbox of await checkboxes.all()) {
       assert.equal(await checkbox.isChecked(), false);
     }
@@ -150,7 +150,15 @@ try {
   await page.getByRole("button", { name: "Edit selected (2)", exact: true }).click();
   await assertBatchDefaults(dialog);
   await dialog.getByRole("checkbox", { name: "Parallel limit", exact: true }).evaluate(element => element.click());
-  await dialog.locator('input[type="number"]').fill("3");
+  const parallel = dialog.getByRole("textbox", { name: "Parallel limit" });
+  const unlimited = dialog.getByRole("checkbox", { name: /^unlimited$/i });
+  assert.equal(await parallel.inputValue(), "");
+  await parallel.fill("12");
+  await unlimited.evaluate(element => element.click());
+  assert.equal(await parallel.isDisabled(), true);
+  await unlimited.evaluate(element => element.click());
+  assert.equal(await parallel.inputValue(), "12");
+  await parallel.clear();
   await dialog.getByRole("button", { name: "Apply to 2 users", exact: true }).click();
   assert.equal(await dialog.count(), 0);
   assert.deepEqual(await page.evaluate(() => window.form.draft.userUsageEdits), {});
@@ -172,6 +180,9 @@ try {
   assert.equal(writes[0].baseConfigRevision, 5);
   assert.deepEqual(Object.keys(writes[0].patch), ["userGrantEdits"]);
   assert.deepEqual(Object.keys(writes[0].patch.userGrantEdits), ["a@example.com", "b@example.com"]);
+  for (const edit of Object.values(writes[0].patch.userGrantEdits)) {
+    assert.equal(edit.policy.parallelLimit, 10);
+  }
   console.log("PASS batch opt-in, unequal usage, sparse edits, traffic does not create config conflict");
 
   const reopenAndEdit = async () => {
@@ -249,7 +260,7 @@ try {
   const batchDialog = page.getByRole("dialog", { name: "Batch edit user limits" });
   await assertBatchDefaults(batchDialog);
   await batchDialog.getByRole("checkbox", { name: "Parallel limit", exact: true }).evaluate(element => element.click());
-  await batchDialog.locator('input[type="number"]').fill("4");
+  await batchDialog.getByRole("textbox", { name: "Parallel limit" }).fill("4");
   await batchDialog.getByRole("button", { name: "Apply to 2 users", exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 1);
   const beforeSave = writes.length;
@@ -327,8 +338,17 @@ try {
     return route.fulfill({ json: {} });
   });
   standalone.userGrants["a@example.com"].policy.allowedOperations = ["tool.web_search"];
+  delete standalone.userGrants["a@example.com"].policy.parallelLimit;
   await page.goto(`http://127.0.0.1:${server.address().port}/?standalone`);
   await page.getByRole("row").filter({ hasText: "a@example.com" }).getByRole("button", { name: "Edit", exact: true }).click();
+  const standaloneDialog = page.getByRole("dialog");
+  const standaloneUnlimited = standaloneDialog.getByRole("checkbox", { name: /^unlimited$/i });
+  const standaloneParallel = standaloneDialog.getByRole("textbox", { name: "Parallel limit" });
+  assert.equal(await standaloneUnlimited.isChecked(), true);
+  assert.equal(await standaloneParallel.isDisabled(), true);
+  await standaloneUnlimited.evaluate(element => element.click());
+  assert.equal(await standaloneParallel.inputValue(), "");
+  await standaloneUnlimited.evaluate(element => element.click());
   const standaloneSearch = page.getByRole("switch", { name: "Web search" });
   await standaloneSearch.waitFor();
   await standaloneSearch.focus();

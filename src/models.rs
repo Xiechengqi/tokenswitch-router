@@ -1653,6 +1653,24 @@ mod share_settings_patch_tests {
     }
 
     #[test]
+    fn share_user_parallel_limit_round_trips_without_an_api_default() {
+        for limit in [None, Some(10), Some(u32::MAX)] {
+            let mut input = serde_json::json!({
+                "valueQuota": {"limitUsdMicros": "1000000", "tariffPolicyId": "api-equivalent-v1"}
+            });
+            if let Some(limit) = limit {
+                input["parallelLimit"] = serde_json::json!(limit);
+            }
+            let policy: ShareUserPolicy = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(policy.parallel_limit, limit);
+            assert_eq!(
+                serde_json::to_value(policy).unwrap().get("parallelLimit"),
+                input.get("parallelLimit")
+            );
+        }
+    }
+
+    #[test]
     fn absent_user_grants_stays_compatible_with_legacy_server_patch() {
         let patch = ShareSettingsPatch {
             description: Some(Some("updated".to_string())),

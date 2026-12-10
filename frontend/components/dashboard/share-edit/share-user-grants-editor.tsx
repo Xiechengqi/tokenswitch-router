@@ -41,7 +41,16 @@ import {
   millionsInputToTokens,
   tokensToMillionsInput,
 } from "@/lib/token-units";
-import { USD_PARALLEL_LIMIT, validParallelLimit, batchUsesUsd, applyShareUserPolicyBatch, patchedUserPolicy, type ShareUserPolicyBatchPatch } from "./share-user-policy-batch";
+import {
+  applyShareUserPolicyBatch,
+  parseUserParallelLimit,
+  patchedUserPolicy,
+  toggleUserParallelUnlimited,
+  updateUserParallelInput,
+  userParallelDraft,
+  type ShareUserPolicyBatchPatch,
+  type UserParallelDraft,
+} from "./share-user-policy-batch";
 import { ShareValueUsageAdjustment } from "./share-value-usage-adjustment";
 import { AccountResetStatus } from "./share-access-quota";
 import { ShareEditSubheading } from "./share-edit-section";
@@ -60,7 +69,7 @@ type GrantDraft = {
   /** USD only: refuse usage the tariff cannot price instead of metering it at $0. */
   rejectUnpriced: boolean;
   email: string;
-  parallelLimit: string;
+  parallel: UserParallelDraft;
   tokenLimit: string;
   tokenPeriod: ShareTokenPeriod;
   tokenPeriodAnchor: string;
@@ -110,7 +119,7 @@ function makeDraft(email: string, policy: ShareUserPolicy): GrantDraft {
     resourceMetering: policy.valueQuota?.tariffPolicyId === "api-equivalent-v2",
     rejectUnpriced: policy.valueQuota?.unpricedUsage === "reject",
     quotaUnit: policy.valueQuota ? "usdEquivalent" : "tokens",
-    parallelLimit: policy.parallelLimit == null ? "" : String(policy.parallelLimit),
+    parallel: userParallelDraft(policy.parallelLimit),
     tokenLimit: policy.valueQuota ? microsToUsdInput(policy.valueQuota.limitUsdMicros) : policy.tokenLimit == null ? "" : tokensToMillionsInput(policy.tokenLimit),
     tokenPeriod: policy.tokenPeriod || "lifetime",
     tokenPeriodAnchor: toUtcDateTime(policy.tokenPeriodAnchorAtMs),
@@ -237,7 +246,7 @@ function makeBatchDraft(grant: ShareUserGrant): BatchGrantDraft {
     quotaUnit: draft.quotaUnit,
     resourceMetering: draft.resourceMetering,
     rejectUnpriced: draft.rejectUnpriced,
-    parallelLimit: draft.parallelLimit,
+    parallel: userParallelDraft(undefined, false),
     tokenLimit: draft.tokenLimit,
     tokenPeriod: draft.tokenPeriod,
     tokenPeriodAnchor: draft.tokenPeriodAnchor,
@@ -279,13 +288,13 @@ function valueQuotaPolicy(limitUsdMicros: string, draft: Pick<GrantDraft, "resou
  * The exact policy a valid USD draft saves. Preview and save both use it, so
  * the previewed intent is byte-for-byte what is applied.
  */
-function usdDraftPolicy(draft: Pick<GrantDraft, "allowedOperations" | "resourceMetering" | "rejectUnpriced" | "parallelLimit" | "tokenLimit" | "tokenPeriod" | "tokenPeriodAnchor" | "expiresAt">, previousParallel?: number): ShareUserPolicy | undefined {
+function usdDraftPolicy(draft: Pick<GrantDraft, "allowedOperations" | "resourceMetering" | "rejectUnpriced" | "parallel" | "tokenLimit" | "tokenPeriod" | "tokenPeriodAnchor" | "expiresAt">): ShareUserPolicy | undefined {
   const amount = parseUsdLimit(draft.tokenLimit);
   if (!amount.ok) return undefined;
-  const parallelLimit = draft.parallelLimit.trim() ? Number(draft.parallelLimit) : undefined;
+  const parallelLimit = parseUserParallelLimit(draft.parallel);
   const expiresAt = draft.expiresAt ? new Date(draft.expiresAt).getTime() : undefined;
   const tokenPeriodAnchorAtMs = ANCHORED_PERIODS.has(draft.tokenPeriod) ? parseUtcDateTime(draft.tokenPeriodAnchor) : undefined;
-  if (!validParallelLimit(parallelLimit, true, previousParallel)
+  if (Number.isNaN(parallelLimit)
     || (expiresAt != null && !Number.isFinite(expiresAt)) || anchorInvalid(draft.tokenPeriod, tokenPeriodAnchorAtMs)) return undefined;
   return {
     allowedOperations:draft.allowedOperations,
@@ -519,7 +528,7 @@ export function ShareUserGrantsEditor({
   };
   /** One patch builder for preview and save, so both see identical policies. */
   const batchPatchFor = (draft: BatchGrantDraft): ShareUserPolicyBatchPatch => {
-    const parallelLimit = draft.parallelLimit.trim() ? Number(draft.parallelLimit) : undefined;
+    const parallelLimit = parseUserParallelLimit(draft.parallel);
     const amount = draft.quotaUnit === "usdEquivalent" ? parseUsdLimit(draft.tokenLimit) : undefined;
     const tokenLimit = draft.quotaUnit === "tokens" && draft.tokenLimit.trim() ? millionsInputToTokens(draft.tokenLimit) : undefined;
     const expiresAt = draft.expiresAt ? new Date(draft.expiresAt).getTime() : undefined;
@@ -539,9 +548,11 @@ export function ShareUserGrantsEditor({
     if (!grantDraft) return undefined;
     const email = grantDraft.email.trim().toLowerCase();
     if (!validEmail(email)) return undefined;
-    const policy: ShareUserPolicy | undefined = grantDraft.quotaUnit === "usdEquivalent" ? usdDraftPolicy(grantDraft, (savedGrants[email]?.pendingValueQuota?.policy ?? savedGrants[email]?.policy)?.parallelLimit) : {
+    const parallelLimit = parseUserParallelLimit(grantDraft.parallel);
+    if (Number.isNaN(parallelLimit)) return undefined;
+    const policy: ShareUserPolicy | undefined = grantDraft.quotaUnit === "usdEquivalent" ? usdDraftPolicy(grantDraft) : {
       allowedOperations:grantDraft.allowedOperations,
-      parallelLimit: grantDraft.parallelLimit.trim() ? Number(grantDraft.parallelLimit) : undefined,
+      parallelLimit,
       tokenLimit: grantDraft.tokenLimit.trim() ? millionsInputToTokens(grantDraft.tokenLimit) ?? undefined : undefined,
       tokenPeriod: grantDraft.tokenPeriod,
       tokenPeriodAnchorAtMs: ANCHORED_PERIODS.has(grantDraft.tokenPeriod) ? parseUtcDateTime(grantDraft.tokenPeriodAnchor) : undefined,
@@ -554,13 +565,12 @@ export function ShareUserGrantsEditor({
     const patch = batchPatchFor(batchDraft);
     const parallel = patch.parallelLimit?.value;
     if (!patch.tokenLimit || (batchDraft.quotaUnit === "usdEquivalent" && !patch.tokenLimit.valueQuota) || anchorInvalid(batchDraft.tokenPeriod, patch.tokenLimit.periodAnchorAtMs)
-      || !([...selectedEditableEmails].every(email => validParallelLimit(parallel, batchUsesUsd(grants, selectedEditableEmails, patch), (savedGrants[email]?.pendingValueQuota?.policy ?? savedGrants[email]?.policy)?.parallelLimit)))
+      || Number.isNaN(parallel)
       || (patch.expiresAt?.value != null && !Number.isFinite(patch.expiresAt.value))) return undefined;
     // Preview the requested policy, not what staging keeps in force.
     const source = batchSourceGrants();
     return Object.fromEntries([...selectedEditableEmails].sort().map((email) => [email, grantCapabilities ? grantQuotaTerms(patchedUserPolicy(source[email], patch)) : patchedUserPolicy(source[email], patch)]));
   })();
-  const batchUsdParallel = !!batchDraft && batchUsesUsd(grants, selectedEditableEmails, batchPatchFor(batchDraft));
   const dialogOpen = !!grantDraft || !!batchDraft;
   React.useEffect(() => {
     let active = true;
@@ -632,7 +642,13 @@ export function ShareUserGrantsEditor({
     setDraftCycle(accountCycle);
     setEditingEmail(null);
     setError("");
-    setGrantDraft(makeDraft("", { ...defaultPolicy, tokenPeriod: accountCapability?.syncStatus === "ready" && canChooseAccount ? "accountReset" : defaultPolicy.tokenPeriod }));
+    setGrantDraft({
+      ...makeDraft("", {
+        ...defaultPolicy,
+        tokenPeriod: accountCapability?.syncStatus === "ready" && canChooseAccount ? "accountReset" : defaultPolicy.tokenPeriod,
+      }),
+      parallel: userParallelDraft(undefined, false),
+    });
   };
 
   const openEdit = (grant: ShareUserGrant) => {
@@ -692,6 +708,11 @@ export function ShareUserGrantsEditor({
 
   const save = async () => {
     if (!grantDraft) return;
+    const parallelLimit = parseUserParallelLimit(grantDraft.parallel);
+    if (Number.isNaN(parallelLimit)) {
+      setError(t("dashboard.userLimit.parallelInvalid"));
+      return;
+    }
     // Parallel or expiry edits on a user already on the account cycle do not
     // change its quota, so they need no projection (and still save while the
     // cycle is out of date).
@@ -707,9 +728,6 @@ export function ShareUserGrantsEditor({
       } catch (error) { setError(accountResetErrorText(error, t)); return; }
     }
     const email = grantDraft.email.trim().toLowerCase();
-    const parallelLimit = grantDraft.parallelLimit.trim()
-      ? Number(grantDraft.parallelLimit)
-      : undefined;
     if (grantDraft.quotaUnit === "usdEquivalent" && !parseUsdLimit(grantDraft.tokenLimit).ok) {
       setAmountAttempted(true); setError(""); return;
     }
@@ -740,7 +758,6 @@ export function ShareUserGrantsEditor({
       return;
     }
     if (
-      !validParallelLimit(parallelLimit, grantDraft.quotaUnit === "usdEquivalent", (savedGrants[editingEmail || email]?.pendingValueQuota?.policy ?? savedGrants[editingEmail || email]?.policy)?.parallelLimit) ||
       (hasTokenLimit && (tokenLimit == null || tokenLimit < 1)) ||
       (expiresAt != null && !Number.isFinite(expiresAt)) ||
       (anchored && (
@@ -775,7 +792,7 @@ export function ShareUserGrantsEditor({
       );
       return;
     }
-    const usdPolicy = grantDraft.quotaUnit === "usdEquivalent" ? usdDraftPolicy(grantDraft, (savedGrants[email]?.pendingValueQuota?.policy ?? savedGrants[email]?.policy)?.parallelLimit) : undefined;
+    const usdPolicy = grantDraft.quotaUnit === "usdEquivalent" ? usdDraftPolicy(grantDraft) : undefined;
     if (grantDraft.quotaUnit === "usdEquivalent" && !usdPolicy) {
       // Never fall back to a Token policy while `$` is selected.
       setError(t("dashboard.userLimit.invalidPolicy"));
@@ -888,6 +905,11 @@ export function ShareUserGrantsEditor({
 
   const saveBatch = async () => {
     if (!batchDraft || selectedEditableEmails.size === 0) return;
+    const parallelLimit = parseUserParallelLimit(batchDraft.parallel);
+    if (batchDraft.applyParallelLimit && Number.isNaN(parallelLimit)) {
+      setError(t("dashboard.userLimit.parallelInvalid"));
+      return;
+    }
     const previewGrants = grants.filter((grant) => selectedEditableEmails.has(grant.email));
     if (batchDraft.quotaUnit === "tokens" && (batchDraft.applyTokenLimit || batchDraft.applyConsumedTokens) && previewGrants.some((grant) =>
       (batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod) === "accountReset")) {
@@ -899,9 +921,6 @@ export function ShareUserGrantsEditor({
         if (!await confirmAccountPreview(policies, batchAccountIntent)) return;
       } catch (error) { setError(accountResetErrorText(error, t)); return; }
     }
-    const parallelLimit = batchDraft.parallelLimit.trim()
-      ? Number(batchDraft.parallelLimit)
-      : undefined;
     const amount = batchDraft.quotaUnit === "usdEquivalent" ? parseUsdLimit(batchDraft.tokenLimit) : undefined;
     const valueQuota = amount?.ok ? amount.micros : undefined;
     if (batchDraft.applyTokenLimit && amount && !amount.ok) { setAmountAttempted(true); setError(""); return; }
@@ -943,8 +962,6 @@ export function ShareUserGrantsEditor({
         consumedTokens < 0 ||
         (!(batchDraft.applyTokenLimit ? batchDraft.tokenPeriod === "accountReset" : selectedGrants.every((grant) => grant.policy.tokenPeriod === "accountReset")) && consumedTokens < usageFloor));
     if (
-      (batchDraft.applyParallelLimit && parallelLimit != null &&
-        !([...selectedEditableEmails].every(email => validParallelLimit(parallelLimit, batchUsesUsd(grants, selectedEditableEmails, batchPatchFor(batchDraft)), (savedGrants[email]?.pendingValueQuota?.policy ?? savedGrants[email]?.policy)?.parallelLimit)))) ||
       (batchDraft.applyTokenLimit && hasTokenLimit &&
         (tokenLimit == null || tokenLimit < 1)) ||
       (batchDraft.applyExpiresAt && expiresAt != null && !Number.isFinite(expiresAt)) ||
@@ -1276,8 +1293,18 @@ export function ShareUserGrantsEditor({
                 </div>
                 <div className="grid content-start gap-1.5">
                   <label htmlFor={`${fieldId}-parallel`} className={FIELD_LABEL_CLASS}>{t("dashboard.field.parallelLimit")}</label>
-                  <Input id={`${fieldId}-parallel`} type="number" min={1} max={grantDraft?.quotaUnit === "usdEquivalent" ? USD_PARALLEL_LIMIT : undefined} placeholder={t("common.unlimited")} value={grantDraft?.parallelLimit || ""} onChange={(event) => grantDraft && setGrantDraft({ ...grantDraft, parallelLimit: event.target.value })} />
-                  {grantDraft?.quotaUnit === "usdEquivalent" ? <p className="text-xs text-muted-foreground">{t("dashboard.userLimit.value.parallelCap")}</p> : null}
+                  <Input id={`${fieldId}-parallel`} inputMode="numeric" aria-label={t("dashboard.field.parallelLimit")}
+                    placeholder={grantDraft?.parallel.unlimited ? undefined : t("dashboard.userLimit.parallelDefault")}
+                    disabled={grantDraft?.parallel.unlimited}
+                    value={grantDraft?.parallel.unlimited ? "" : grantDraft?.parallel.input ?? ""}
+                    onChange={(event) => grantDraft && setGrantDraft({ ...grantDraft, parallel: updateUserParallelInput(grantDraft.parallel, event.target.value) })} />
+                  <Checkbox isSelected={grantDraft?.parallel.unlimited ?? false}
+                    onChange={(checked) => grantDraft && setGrantDraft({ ...grantDraft, parallel: toggleUserParallelUnlimited(grantDraft.parallel, checked) })}>
+                    <Checkbox.Control className="border border-slate-300 bg-white shadow-none">
+                      <Checkbox.Indicator />
+                    </Checkbox.Control>
+                    <Checkbox.Content>{t("common.unlimited")}</Checkbox.Content>
+                  </Checkbox>
                 </div>
                 <div className="grid content-start gap-1.5">
                   <span className={FIELD_LABEL_CLASS}>{t("dashboard.userLimit.value.unit")}</span>
@@ -1467,19 +1494,18 @@ export function ShareUserGrantsEditor({
                     </span>
                   </Checkbox.Content>
                 </Checkbox>
-                <Input
-                  type="number"
-                  min={1}
-                  max={batchUsdParallel ? USD_PARALLEL_LIMIT : undefined}
-                  disabled={!batchDraft?.applyParallelLimit}
-                  placeholder={t("common.unlimited")}
-                  value={batchDraft?.parallelLimit || ""}
-                  onChange={(event) => batchDraft && setBatchDraft({
-                    ...batchDraft,
-                    parallelLimit: event.target.value,
-                  })}
-                />
-                {batchUsdParallel ? <p className="text-xs text-muted-foreground">{t("dashboard.userLimit.value.parallelCap")}</p> : null}
+                <Input id={`${fieldId}-batch-parallel`} inputMode="numeric" aria-label={t("dashboard.field.parallelLimit")}
+                    placeholder={batchDraft?.parallel.unlimited ? undefined : t("dashboard.userLimit.parallelDefault")}
+                    disabled={!batchDraft?.applyParallelLimit || batchDraft?.parallel.unlimited}
+                    value={batchDraft?.parallel.unlimited ? "" : batchDraft?.parallel.input ?? ""}
+                    onChange={(event) => batchDraft && setBatchDraft({ ...batchDraft, parallel: updateUserParallelInput(batchDraft.parallel, event.target.value) })} />
+                <Checkbox isDisabled={!batchDraft?.applyParallelLimit} isSelected={batchDraft?.parallel.unlimited ?? false}
+                  onChange={(checked) => batchDraft && setBatchDraft({ ...batchDraft, parallel: toggleUserParallelUnlimited(batchDraft.parallel, checked) })}>
+                  <Checkbox.Control className="border border-slate-300 bg-white shadow-none">
+                    <Checkbox.Indicator />
+                  </Checkbox.Control>
+                  <Checkbox.Content>{t("common.unlimited")}</Checkbox.Content>
+                </Checkbox>
               </div>
               <div className="grid gap-2">
                 <Checkbox

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { ShareUserGrant, ShareView } from "@/lib/types";
-import { validParallelLimit, batchUsesUsd } from "./share-user-policy-batch";
+import { parseUserParallelLimit, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
 import { buildShareEditDraft, buildShareEditPatch } from "./share-edit-draft";
 
 function grant(
@@ -152,23 +152,23 @@ test("revoking a user drops only that user's staged calibration", () => {
   const draft = buildShareEditDraft(share);
   draft.userUsageEdits["a@example.com"] = { action: "set", targetTokens: 10 };
   delete draft.userGrants["a@example.com"];
-  assert.deepEqual(buildShareEditPatch(draft, share, ["claude"]), {
+  assert.deepEqual(buildShareEditPatch(draft, share), {
     userGrantEdits: { "a@example.com": { expectedRevision: 4, policy: null } },
   });
 });
 
-
-test("USD concurrency validation preserves legacy settings and caps new and mixed edits", () => {
-  assert.ok(validParallelLimit(8, false));
-  assert.ok(validParallelLimit(4, true));
-  assert.ok(validParallelLimit(undefined, true));
-  assert.ok(validParallelLimit(8, true, 8));
-  for (const n of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 5]) assert.equal(validParallelLimit(n, true), false);
-  assert.equal(validParallelLimit(9, true, 8), false);
-  const usd = grant("usd@example.com", {policy:{tokenPeriod:"day", valueQuota:{limitUsdMicros:"1000000", tariffPolicyId:"api-equivalent-v1"}}});
-  const token = grant("token@example.com");
-  const tokenPatch = {tokenLimit:{value:100, period:"day" as const}};
-  assert.ok(batchUsesUsd([usd,token], new Set([usd.email,token.email]), tokenPatch));
-  assert.equal(batchUsesUsd([usd,token], new Set([token.email]), tokenPatch), false);
-  assert.ok(batchUsesUsd([usd,token], new Set([token.email]), {tokenLimit:{period:"day",valueQuota:usd.policy.valueQuota}}));
+test("user concurrency defaults to 10, preserves unlimited, and restores the last valid input", () => {
+  const finite = userParallelDraft(undefined, false);
+  assert.equal(parseUserParallelLimit(finite), 10);
+  assert.equal(parseUserParallelLimit(userParallelDraft()), undefined);
+  assert.equal(parseUserParallelLimit(userParallelDraft(18)), 18);
+  const entered = updateUserParallelInput(finite, "19");
+  const invalid = updateUserParallelInput(entered, "1.5");
+  const unlimited = toggleUserParallelUnlimited(invalid, true);
+  assert.equal(parseUserParallelLimit(unlimited), undefined);
+  assert.equal(parseUserParallelLimit(toggleUserParallelUnlimited(unlimited, false)), 19);
+  for (const value of ["0", "-1", "1.5", "1e2", "4294967296"]) {
+    assert.ok(Number.isNaN(parseUserParallelLimit(updateUserParallelInput(finite, value))));
+  }
+  assert.equal(parseUserParallelLimit(updateUserParallelInput(finite, "4294967295")), 4294967295);
 });
