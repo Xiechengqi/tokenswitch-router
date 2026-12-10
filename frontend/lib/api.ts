@@ -456,16 +456,27 @@ export async function getShareRequestedModelBlocks(shareId: string) {
   );
 }
 
+export type LegacyFilterPreview = {
+  app: string; providerId?: string; scope?: string; revision: number; generation: number;
+  policy?: import("./types").ShareProviderModelPolicy; legacyModels: string[]; affectedShares: number; apps: string[]; ready: boolean; token: string;
+};
+
+export async function previewLegacyModelFilter(shareId: string, app: string) {
+  return parseJson<LegacyFilterPreview>(await authFetch("/v1/shares/" + encodeURIComponent(shareId) +
+    "/requested-model-blocks/" + encodeURIComponent(app) + "/preview"));
+}
+
 export async function replaceShareRequestedModelBlocks(
   shareId: string,
   expectedRevision: number,
   blockedModelsByApp: ShareRequestedModelBlocks["blockedModelsByApp"],
+  migration?: {app: string; token: string},
 ) {
   return parseJson<ShareRequestedModelBlocks>(
     await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/requested-model-blocks`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ expectedRevision, blockedModelsByApp }),
+      body: JSON.stringify({ expectedRevision, blockedModelsByApp, migration }),
     }),
   );
 }

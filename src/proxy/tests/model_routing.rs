@@ -490,6 +490,28 @@ async fn devin_request_rejections_stay_on_the_original_share_without_opening_the
 }
 
 #[tokio::test]
+async fn request_model_filter_403_continues_without_tripping_the_provider_breaker() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::FORBIDDEN;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static("provider_requested_model_filtered"),
+    );
+    headers.insert(
+        "x-tokenswitch-error-scope",
+        HeaderValue::from_static("provider"),
+    );
+    headers.insert("x-tokenswitch-upstream-sent", HeaderValue::from_static("0"));
+    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+    for _ in 0..4 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert_eq!(f.counts(), vec![4, 4, 0, 0, 0, 0]);
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[tokio::test]
 async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() {
     let mut statuses = [StatusCode::OK; 6];
     for (status, code, scope) in [

@@ -461,7 +461,9 @@ async fn canonical_health_is_unknown_when_stale_or_provider_model_fingerprint_ch
         .requested_model = "new-model".into();
     assert_eq!(f.status(0).await.state, "unknown");
     f.runtimes.codex = Some(original.clone());
-    f.runtimes.codex.as_mut().unwrap().model_policy = Some(ShareProviderModelPolicy::Passthrough);
+    f.runtimes.codex.as_mut().unwrap().model_policy = Some(ShareProviderModelPolicy::Passthrough {
+        request_filter: None,
+    });
     assert_eq!(f.status(0).await.state, "unknown");
     f.runtimes.codex = Some(original);
     f.bindings.insert("codex".into(), "another-provider".into());
@@ -983,7 +985,9 @@ async fn live_health_rejects_mismatched_expired_future_and_invalid_server_eviden
             .state,
         "unknown"
     );
-    f.runtimes.codex.as_mut().unwrap().model_policy = Some(ShareProviderModelPolicy::Passthrough);
+    f.runtimes.codex.as_mut().unwrap().model_policy = Some(ShareProviderModelPolicy::Passthrough {
+        request_filter: None,
+    });
     assert_eq!(f.live_at(now).await.state, "unknown");
 }
 

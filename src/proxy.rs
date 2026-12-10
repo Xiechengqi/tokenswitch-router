@@ -1138,6 +1138,17 @@ impl ShareLlmProxyMetricsGuard {
     }
 }
 
+fn provider_rejected_model_before_upstream(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::FORBIDDEN
+        && share_error_code(status, headers) == Some("provider_requested_model_filtered")
+        && headers
+            .get("x-tokenswitch-error-scope")
+            .is_some_and(|v| v == "provider")
+        && headers
+            .get("x-tokenswitch-upstream-sent")
+            .is_some_and(|v| v == "0")
+}
+
 fn share_error_code(status: StatusCode, headers: &HeaderMap) -> Option<&str> {
     let code = headers
         .get("x-tokenswitch-error-code")?
@@ -3313,9 +3324,12 @@ async fn execute_resolved_model_route(
             .extensions()
             .get::<LocalRequestedModelBlocked>()
             .is_some()
+            || provider_rejected_model_before_upstream(response.status(), response.headers())
         {
             model_blocked = true;
             attempt.outcome = "model_blocked";
+            attempt.status_code = Some(response.status().as_u16());
+            attempt.duration_ms = started.elapsed().as_millis() as u64;
             trace.push(attempt);
             drop(guard);
             continue;
@@ -4890,8 +4904,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         };
         let model = extract_user_model_request_model(&app_type, &path, &decoded);
         let ingress = if is_image_generation_submit_path(&path)
-            || matches!(path.trim_start_matches('/'), "v1/images/edits" | "images/edits")
-        {
+            || matches!(
+                path.trim_start_matches('/'),
+                "v1/images/edits" | "images/edits"
+            ) {
             crate::request_moderation::Ingress::Image
         } else {
             crate::request_moderation::Ingress::Share

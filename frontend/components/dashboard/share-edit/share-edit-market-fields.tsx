@@ -2,16 +2,15 @@
 
 import { Checkbox, Input } from "@heroui/react";
 import * as React from "react";
-import { isOfficialRuntime, runtimeModelSummary, type TFn } from "@/components/dashboard/share-dashboard-utils";
+import { isOfficialRuntime, type TFn } from "@/components/dashboard/share-dashboard-utils";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import type { ShareAppRuntimes, ShareUpstreamProvider, ShareView } from "@/lib/types";
+import { boundProvider } from "@/lib/provider-request-filter";
 import { SHARE_APP_LABELS, shareSelectableApps, type CoreShareApp } from "@/lib/share-app";
 import { shareAppsUpgradeRequired, type ShareEditDraft } from "./share-edit-draft";
 import { ShareEditSection } from "./share-edit-section";
-import {
-  ShareRequestedModelBlocksPanel,
-  type ShareRequestedModelBlocksHandle,
-} from "./share-requested-model-blocks-panel";
+import { ShareRequestedModelBlocksPanel } from "./share-requested-model-blocks-panel";
+import { ShareProviderPolicies } from "./share-provider-policies";
 
 function looksLikeEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
@@ -26,10 +25,10 @@ function providerHint(runtime?: ShareUpstreamProvider) {
   return hint;
 }
 
-function providerTitle(runtime?: ShareUpstreamProvider) {
-  const title = String(runtime?.providerName || runtime?.kind || runtime?.providerType || "").trim();
-  if (!title || looksLikeEmail(title)) return "";
-  return title;
+function providerTitle(boundName?: string, runtime?: ShareUpstreamProvider) {
+  return [boundName, runtime?.providerName, runtime?.kind, runtime?.providerType]
+    .map((value) => value?.trim())
+    .find((value) => value && !looksLikeEmail(value)) ?? "";
 }
 
 // Selected on the Share but not callable: the Client turned this App off on
@@ -37,21 +36,18 @@ function providerTitle(runtime?: ShareUpstreamProvider) {
 function clientDisabledApp(share: ShareView, app: CoreShareApp) {
   if (share.configuredSupport?.[app] && share.support?.[app] === false) return true;
   const providers = share.appProviders?.[app] || [];
-  const current = providers.find((provider) => provider.isCurrent) ?? providers[0];
+  const current = providers.find((provider) => provider.id === share.bindings?.[app]);
   return current?.enabled === false;
 }
 
 export type ShareEditMarketFieldsProps = {
   t: TFn;
   share: ShareView;
-  activeShareApps: CoreShareApp[];
   draft: ShareEditDraft;
   descriptionInvalid: boolean;
   appApiInvalid: boolean;
   disabled?: boolean;
   blocksEditable?: boolean;
-  blocksRef?: React.Ref<ShareRequestedModelBlocksHandle>;
-  onBlocksStateChange?: (state: { dirty: boolean }) => void;
   onDescriptionChange: (value: string) => void;
   onDraftChange: (updater: (current: ShareEditDraft) => ShareEditDraft) => void;
 };
@@ -59,14 +55,11 @@ export type ShareEditMarketFieldsProps = {
 export function ShareEditMarketFields({
   t,
   share,
-  activeShareApps,
   draft,
   descriptionInvalid,
   appApiInvalid,
   disabled,
   blocksEditable,
-  blocksRef,
-  onBlocksStateChange,
   onDescriptionChange,
   onDraftChange,
 }: ShareEditMarketFieldsProps) {
@@ -93,9 +86,8 @@ export function ShareEditMarketFields({
         <div className="grid grid-cols-3 gap-2">
           {selectableApps.map((app) => {
             const runtime = share.appRuntimes?.[app as keyof ShareAppRuntimes];
-            const title = providerTitle(runtime);
+            const title = providerTitle(boundProvider(share, app)?.name, runtime);
             const hint = providerHint(runtime);
-            const models = runtimeModelSummary(runtime, t("dashboard.shareEdit.passthrough"));
             const enabled = Boolean(draft.enabledApps[app]);
             const lastEnabled =
               enabled && !selectableApps.some((other) => other !== app && draft.enabledApps[other]);
@@ -140,7 +132,7 @@ export function ShareEditMarketFields({
                         ) : null}
                       </div>
                       <div className={`mt-0.5 whitespace-normal break-all text-[11px] ${enabled ? "text-slate-500" : "text-slate-400"}`}>
-                        {[hint, models].filter(Boolean).join(" · ") || t("dashboard.noCurrentNode")}
+                        {hint}
                       </div>
                     </div>
                   </div>
@@ -155,17 +147,8 @@ export function ShareEditMarketFields({
             <span className="col-span-3 text-xs text-amber-700">{t("dashboard.shareEdit.appUpgradeRequired")}</span>
           ) : null}
         </div>
-        <div className="border-t border-slate-200/80 pt-3">
-          <ShareRequestedModelBlocksPanel
-            ref={blocksRef}
-            shareId={share.shareId}
-            apps={activeShareApps}
-            enabledApps={draft.enabledApps}
-            editable={Boolean(blocksEditable) && !disabled}
-            t={t}
-            onStateChange={onBlocksStateChange}
-          />
-        </div>
+        <ShareProviderPolicies share={share} t={t} />
+        <ShareRequestedModelBlocksPanel shareId={share.shareId} editable={Boolean(blocksEditable) && !disabled} t={t} />
       </ShareEditSection>
     </>
   );

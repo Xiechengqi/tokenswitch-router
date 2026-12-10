@@ -537,6 +537,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0157_share_configured_support.sql"),
     ),
     (158, include_str!("../schema/0158_share_save_fences.sql")),
+    (
+        159,
+        include_str!("../schema/0159_share_model_filter_intents.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1342,7 +1346,7 @@ mod tests {
     // Migration 151 rebuilds market_payment_channels in place and adds five
     // Binance Pay tables (accounts, orders, slots, transfers, payers).
     // Migration 158 adds the free-access intent, subdomain intent, and abandoned edit tables.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 339;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 340;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

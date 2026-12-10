@@ -582,6 +582,10 @@ pub fn router(state: ServerState) -> Router {
             get(get_share_requested_model_blocks).put(replace_share_requested_model_blocks),
         )
         .route(
+            "/v1/shares/:share_id/requested-model-blocks/:app/preview",
+            get(preview_legacy_filter),
+        )
+        .route(
             "/v1/shares/:share_id/client-bans",
             get(list_share_client_bans),
         )
@@ -673,6 +677,10 @@ pub fn router(state: ServerState) -> Router {
         .route(
             "/v1/share-request-logs/batch-sync",
             post(batch_sync_share_request_logs),
+        )
+        .route(
+            "/v1/shares/model-filter-intents",
+            post(model_filter_intents),
         )
         .route("/v1/shares/heartbeat", post(share_heartbeat))
         .route("/v1/shares/delete", post(delete_share))
@@ -2332,6 +2340,7 @@ fn dashboard_machine_write_path(path: &str) -> bool {
         "/v1/shares/edit-ack",
         "/v1/shares/heartbeat",
         "/v1/shares/delete",
+        "/v1/shares/model-filter-intents",
         "/v1/shares/free-access-intent",
         "/v1/shares/free-access-intent/cancel",
         "/v1/shares/subdomain-intent",
@@ -7070,6 +7079,13 @@ async fn delete_share(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn model_filter_intents(
+    State(state): State<ServerState>,
+    Json(input): Json<crate::store::model_filters::SignedIntent>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(state.store.model_filter_intents(input).await?))
+}
+
 async fn reserve_share_free_access(
     State(state): State<ServerState>,
     Json(input): Json<crate::models::ShareFreeAccessIntentRequest>,
@@ -7395,9 +7411,25 @@ async fn update_share_settings(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplaceShareRequestedModelBlocksRequest {
+    migration: Option<LegacyFilterConfirmation>,
     expected_revision: u64,
     #[serde(default)]
     blocked_models_by_app: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyFilterConfirmation {
+    app: String,
+    token: String,
+}
+
+async fn preview_legacy_filter(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, app)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_share_owner(&state, &headers, &id).await?;
+    Ok(Json(state.store.preview_legacy_filter(&id, &app).await?))
 }
 
 async fn get_share_requested_model_blocks(
@@ -7426,13 +7458,23 @@ async fn replace_share_requested_model_blocks(
         .store
         .get_share_requested_model_blocks(&share_id)
         .await?;
+    let mut blocks = input.blocked_models_by_app;
+    if let Some(migration) = &input.migration {
+        blocks = before.blocked_models_by_app.clone();
+        blocks.remove(&migration.app);
+    }
     let after = state
         .store
-        .replace_share_requested_model_blocks(
+        .update_legacy_model_blocks(
             &share_id,
             &actor,
             input.expected_revision,
-            input.blocked_models_by_app,
+            blocks,
+            input
+                .migration
+                .as_ref()
+                .map(|m| (m.app.as_str(), m.token.as_str())),
+            false,
         )
         .await?;
     let audit = serde_json::json!({ "shareId": share_id, "before": before, "after": after });
@@ -7474,7 +7516,7 @@ async fn require_share_owner(
         .ok_or_else(|| AppError::NotFound("Share not found".into()))?;
     if !owner.eq_ignore_ascii_case(&email) {
         return Err(AppError::Forbidden(
-            "only Share owner can manage client bans".into(),
+            "only the Share owner can manage these settings".into(),
         ));
     }
     Ok(email)

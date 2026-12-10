@@ -113,6 +113,7 @@ pub use client_identities::ClientIdentityRecoveryRequest;
 pub(crate) mod client_chat;
 pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
+pub(crate) mod model_filters;
 pub(crate) mod model_health;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
@@ -1147,7 +1148,7 @@ fn load_requested_model_block_snapshot(
     Ok(snapshot)
 }
 
-fn share_requested_model_blocks_from_conn(
+pub(crate) fn share_requested_model_blocks_from_conn(
     conn: &Connection,
     share_id: &str,
 ) -> Result<ShareRequestedModelBlocks, AppError> {
@@ -2205,12 +2206,33 @@ impl AppStore {
         share_requested_model_blocks_from_conn(&conn, share_id)
     }
 
+    #[cfg(test)]
     pub async fn replace_share_requested_model_blocks(
         &self,
         share_id: &str,
         actor_email: &str,
         expected_revision: u64,
         blocked_models_by_app: BTreeMap<String, Vec<String>>,
+    ) -> Result<ShareRequestedModelBlocks, AppError> {
+        self.update_legacy_model_blocks(
+            share_id,
+            actor_email,
+            expected_revision,
+            blocked_models_by_app,
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_legacy_model_blocks(
+        &self,
+        share_id: &str,
+        actor_email: &str,
+        expected_revision: u64,
+        blocked_models_by_app: BTreeMap<String, Vec<String>>,
+        migration: Option<(&str, &str)>,
+        allow_expansion: bool,
     ) -> Result<ShareRequestedModelBlocks, AppError> {
         let normalized = normalize_requested_model_blocks(blocked_models_by_app)?;
         let now = Utc::now().to_rfc3339();
@@ -2241,12 +2263,29 @@ impl AppStore {
             ));
         }
         let current = share_requested_model_blocks_from_conn(&tx, share_id)?;
+        if let Some((app, token)) = migration {
+            let preview = model_filters::migration_preview(&tx, share_id, app, &current)?;
+            if !preview["ready"].as_bool().unwrap_or_default()
+                || preview["token"].as_str() != Some(token)
+            {
+                return Err(AppError::Conflict(
+                    "Provider policy or Share binding changed; refresh the migration preview"
+                        .into(),
+                ));
+            }
+            model_filters::ensure_orders_open(&tx, share_id)?;
+        }
         let expands_policy = normalized.iter().any(|(app, models)| {
             let old = current.blocked_models_by_app.get(app);
             models
                 .iter()
                 .any(|model| !old.is_some_and(|values| values.contains(model)))
         });
+        if expands_policy && !allow_expansion {
+            return Err(AppError::Conflict(
+                "Configure new request model restrictions in the Client Provider editor".into(),
+            ));
+        }
         if expands_policy {
             let active_rentals: i64 = tx
                 .query_row(
@@ -2291,7 +2330,6 @@ impl AppStore {
         })?;
         let result = share_requested_model_blocks_from_conn(&conn, share_id)?;
         let snapshot = load_requested_model_block_snapshot(&conn)?;
-        drop(conn);
         match self.requested_model_blocks.write() {
             Ok(mut value) => *value = Arc::new(snapshot),
             Err(poisoned) => *poisoned.into_inner() = Arc::new(snapshot),
@@ -3714,7 +3752,14 @@ impl AppStore {
             AppError::Internal(format!("commit installation heartbeat failed: {error}"))
         })?;
 
-        Ok(InstallationHeartbeatResponse {
+        let pending_filters: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_model_filter_intents WHERE installation_id=?1)",
+                params![input.installation_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut heartbeat = InstallationHeartbeatResponse {
             ok: true,
             server_time: now,
             share_contract_version: SHARE_CONTRACT_VERSION,
@@ -3735,6 +3780,7 @@ impl AppStore {
                 "geminiIngressV1".into(),
                 // Descriptors may carry `configuredSupport` next to `support`.
                 "shareConfiguredSupportV1".into(),
+                "shareProviderModelFilterV1".into(),
                 // POST /v1/shares/free-access-intent reserves public free
                 // access before the Client commits it.
                 "shareFreeAccessIntentV1".into(),
@@ -3750,7 +3796,13 @@ impl AppStore {
                 // `valueQuota.unpricedUsage` (`zero` | `reject`) is accepted.
                 "valueQuotaUnpricedPolicyV1".into(),
             ],
-        })
+        };
+        if pending_filters {
+            heartbeat
+                .capabilities
+                .push("shareProviderModelFilterPendingV1".into());
+        }
+        Ok(heartbeat)
     }
 
     pub async fn complete_installation_setup(
@@ -8639,55 +8691,49 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let rules = load_effective_layer_rules(&conn, user_id, &app_type, agent)?;
         let mut models = Vec::with_capacity(rules.len());
-        let mut wildcard_route = None;
-        for rule in rules {
-            if rule.requested_model == WILDCARD_REQUESTED_MODEL {
-                wildcard_route = Some(rule.id);
-            } else {
-                models.push(rule.requested_model);
+        let exact: HashSet<_> = rules.iter().map(|r| r.requested_model.as_str()).collect();
+        let mut policies = HashMap::new();
+        for rule in &rules {
+            let mut targets = Vec::new();
+            if matches!(
+                inspect_model_route_target(&conn, &email, &rule.target_share_id, &app_type)?,
+                ModelRouteTargetAccess::Eligible { .. }
+            ) {
+                targets.push(rule.target_share_id.clone());
             }
-        }
-        let wildcard_target = match wildcard_route {
-            Some(route_id) => {
-                read_route_target_by_id(&conn, &route_id, &app_type)?.and_then(|target| {
-                    let share_id = target.0.clone();
-                    matches!(
-                        classify_model_route_target(target.1, &email, &app_type),
-                        ModelRouteTargetAccess::Eligible { .. }
-                    )
-                    .then_some(share_id)
-                })
-            }
-            None => None,
-        };
-        if let Some(target_share_id) = wildcard_target {
-            let mut probed = conn
-                .prepare(
-                    "SELECT DISTINCT requested_model
-                     FROM share_model_health_slots
-                     WHERE share_id = ?1 AND app_type = ?2
-                       AND status IN ('success', 'degraded')
-                       AND requested_model != ''",
-                )
-                .map_err(|e| {
-                    AppError::Internal(format!("prepare wildcard model catalog failed: {e}"))
-                })?;
-            let discovered = probed
-                .query_map(params![target_share_id, app_type], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|e| {
-                    AppError::Internal(format!("query wildcard model catalog failed: {e}"))
-                })?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(|e| {
-                    AppError::Internal(format!("read wildcard model catalog failed: {e}"))
-                })?;
-            models.extend(
-                discovered
+            targets.extend(
+                load_route_candidates(&conn, &rule.id, &email, &app_type)?
                     .into_iter()
-                    .filter(|model| model != WILDCARD_REQUESTED_MODEL),
+                    .filter(|c| c.unavailable.is_none())
+                    .map(|c| c.target_share_id),
             );
+            if rule.requested_model != WILDCARD_REQUESTED_MODEL && targets.is_empty() {
+                // Preserve configured model names when there is no current admission evidence.
+                models.push(rule.requested_model.clone());
+            }
+            for id in targets {
+                if !policies.contains_key(&id) {
+                    policies.insert(id.clone(), model_filters::stored_rules(&conn, &id)?);
+                }
+                let filter = policies[&id].get(&app_type).and_then(|r| r.filter.as_ref());
+                let names = if rule.requested_model == WILDCARD_REQUESTED_MODEL {
+                    let mut query = conn.prepare("SELECT DISTINCT requested_model FROM share_model_health_slots
+                        WHERE share_id=?1 AND app_type=?2 AND status IN ('success','degraded') AND requested_model!=''").map_err(|e|AppError::Internal(e.to_string()))?;
+                    query
+                        .query_map(params![id, app_type], |r| r.get::<_, String>(0))
+                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                        .map_err(|e| AppError::Internal(e.to_string()))?
+                        .into_iter()
+                        .filter(|name| !exact.contains(name.as_str()))
+                        .collect()
+                } else {
+                    vec![rule.requested_model.clone()]
+                };
+                models.extend(names.into_iter().filter(|name| {
+                    !self.is_requested_model_blocked(&id, &app_type, name)
+                        && filter.is_none_or(|f| f.allows(name))
+                }));
+            }
         }
 
         models.sort();
@@ -9385,8 +9431,12 @@ impl AppStore {
                 } else {
                     vec![rule.requested_model.clone()]
                 };
+                let rules = model_filters::stored_rules(&conn, &id)?;
+                let filter = rules.get("gemini").and_then(|r| r.filter.as_ref());
                 for model in models {
-                    if !self.is_requested_model_blocked(&id, "gemini", &model) {
+                    if !self.is_requested_model_blocked(&id, "gemini", &model)
+                        && filter.is_none_or(|f| f.allows(&model))
+                    {
                         catalog
                             .entry(model)
                             .or_default()
@@ -16548,6 +16598,7 @@ impl AppStore {
                 AppError::Internal(format!("begin share runtime snapshot tx failed: {e}"))
             })?;
         let stored_apps = stored_provider_presentation(&tx, &snapshot.share_id)?;
+        model_filters::reconcile_runtime(&tx, &mut snapshot, &stored_apps)?;
         crate::gemini_ingress::reconcile_runtime(&mut snapshot, &stored_apps);
         let app_runtimes_json = serde_json::to_string(&snapshot.app_runtimes)
             .map_err(|e| AppError::Internal(format!("serialize app runtimes failed: {e}")))?;
@@ -17791,7 +17842,7 @@ fn descriptor_model_probe_epoch_input(
         automatic_share_probe(&share.support, &share.app_runtimes, &share.bindings)?;
     let provider_id = share.bindings.get(app_type)?.trim();
     let policy_mode = runtime.model_policy.as_ref().map(|policy| match policy {
-        crate::models::ShareProviderModelPolicy::Passthrough => "passthrough".to_string(),
+        crate::models::ShareProviderModelPolicy::Passthrough { .. } => "passthrough".to_string(),
         crate::models::ShareProviderModelPolicy::Single { .. } => "single".to_string(),
     });
     Some(ShareModelProbeEpochInput {
@@ -18131,6 +18182,7 @@ fn upsert_share_tx(
     normalize_share_descriptor_fields(&mut share)?;
     crate::gemini_ingress::normalize_descriptor(&mut share);
     validate_share_descriptor_bindings(&share)?;
+    model_filters::protect_descriptor(conn, &share)?;
     retire_antigravity_claude(&mut share);
     crate::online_client_market::bind_share(conn, installation_id, &share)?;
     let previous_version: Option<i64> = conn
@@ -18355,6 +18407,7 @@ fn upsert_share_tx(
     )
     .map_err(map_share_constraint_error)?;
     if share_changed > 0 {
+        model_filters::publish_descriptor(conn, &share)?;
         conn.execute(
             "UPDATE shares SET capability_policy_json=?2 WHERE share_id=?1",
             params![
@@ -18725,6 +18778,11 @@ fn delete_share_auxiliary_rows_tx(conn: &Connection, share_id: &str) -> Result<(
         params![share_id],
     )
     .map_err(|e| AppError::Internal(format!("delete share edit requests failed: {e}")))?;
+    conn.execute(
+        "DELETE FROM share_model_filter_intents WHERE share_id=?1",
+        params![share_id],
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     conn.execute(
         "DELETE FROM share_free_access_intents WHERE share_id = ?1",
         params![share_id],
@@ -34454,7 +34512,9 @@ pub(crate) mod tests {
             .expect("claude capability");
         assert_eq!(
             claude.model_policy,
-            Some(crate::models::ShareProviderModelPolicy::Passthrough)
+            Some(crate::models::ShareProviderModelPolicy::Passthrough {
+                request_filter: None
+            })
         );
 
         let first = store
@@ -37827,6 +37887,172 @@ pub(crate) mod tests {
             checked_at,
             source: "test".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_legacy_migration_requires_a_current_published_policy() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let installation = "inst-filter-migration";
+        insert_signed_installation(&store, installation).await;
+        let id = "share-filter-migration";
+        let mut share = test_share_descriptor(id, "filter-migration");
+        let policy: crate::models::ShareProviderModelPolicy =
+            serde_json::from_value(serde_json::json!({
+                "mode":"passthrough","requestFilter":{"mode":"denylist","models":["B"]}
+            }))
+            .unwrap();
+        let provider = ShareAppProvider {
+            id: "provider-test".into(),
+            app: "codex".into(),
+            name: "test".into(),
+            enabled: true,
+            bundle_id: Some("bundle".into()),
+            supported_apps: vec!["claude".into(), "codex".into()],
+            model_policy_scope: Some(crate::models::ShareProviderModelPolicyScope::Global),
+            ..Default::default()
+        };
+        share.app_providers.codex = vec![provider.clone()];
+        share.descriptor_generation = 1;
+        share.descriptor_fingerprint = "a".repeat(64);
+        upsert_share_tx(&*store.conn.lock().await, installation, share.clone()).unwrap();
+        let legacy = store
+            .replace_share_requested_model_blocks(
+                id,
+                "owner@example.com",
+                0,
+                BTreeMap::from([("codex".into(), vec!["B".into()])]),
+            )
+            .await
+            .unwrap();
+        let early = store.preview_legacy_filter(id, "codex").await.unwrap();
+        assert_eq!(early["ready"], false);
+        share.descriptor_generation += 1;
+        share.descriptor_fingerprint = "b".repeat(64);
+        share.app_providers.codex[0].model_policy = Some(policy.clone());
+        upsert_share_tx(&*store.conn.lock().await, installation, share.clone()).unwrap();
+        let ready = store.preview_legacy_filter(id, "codex").await.unwrap();
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["affectedShares"], 1);
+        assert_eq!(ready["apps"], serde_json::json!(["claude", "codex"]));
+        let old_health: ShareRuntimeSnapshotResponse = serde_json::from_value(serde_json::json!({
+            "shareId":id,"queriedAt":1,"support":{"claude":false,"codex":true,"gemini":false},"appRuntimes":{"codex":{"kind":"custom","app":"codex","modelPolicy":{"mode":"passthrough"}}},
+            "appProviders":{"codex":[provider]}
+        })).unwrap();
+        store
+            .record_share_runtime_snapshot(old_health)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.preview_legacy_filter(id, "codex").await.unwrap()["token"],
+            ready["token"]
+        );
+        let metadata = stored_provider_presentation(&*store.conn.lock().await, id).unwrap();
+        assert_eq!(metadata.codex[0].model_policy.as_ref(), Some(&policy));
+        share.descriptor_generation += 1;
+        share.descriptor_fingerprint = "c".repeat(64);
+        upsert_share_tx(&*store.conn.lock().await, installation, share).unwrap();
+        let revoke = |token: String| {
+            let store = &store;
+            let revision = legacy.revision;
+            async move {
+                store
+                    .update_legacy_model_blocks(
+                        id,
+                        "owner@example.com",
+                        revision,
+                        BTreeMap::new(),
+                        Some(("codex", &token)),
+                        false,
+                    )
+                    .await
+            }
+        };
+        assert!(
+            revoke(ready["token"].as_str().unwrap().into())
+                .await
+                .is_err()
+        );
+        let fresh = store.preview_legacy_filter(id, "codex").await.unwrap();
+        assert!(
+            revoke(fresh["token"].as_str().unwrap().into())
+                .await
+                .unwrap()
+                .blocked_models_by_app
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_reservation_is_signed_atomic_and_recoverable() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let installation = "inst-filter";
+        let key = insert_signed_installation(&store, installation).await;
+        let id = "share-filter";
+        let descriptor = test_share_descriptor(id, "filter-sub");
+        upsert_share_tx(&*store.conn.lock().await, installation, descriptor).unwrap();
+        let signed = |payload: serde_json::Value| {
+            let now = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &key,
+                installation,
+                "share_provider_model_filter_v1",
+                &payload,
+                now,
+                &nonce,
+            );
+            serde_json::from_value(
+                serde_json::json!({"installationId":installation,"timestampMs":now,"nonce":nonce,
+                "signature":signature,"payload":payload}),
+            )
+            .unwrap()
+        };
+        let targets = serde_json::json!({id:{"codex":{"providerId":"provider-test","filter":{"mode":"allowlist","models":["A"]}}}});
+        let reserve =
+            serde_json::json!({"op":"reserve","operationId":Uuid::new_v4(),"shares":targets});
+        let receipt = store
+            .model_filter_intents(signed(reserve.clone()))
+            .await
+            .unwrap()["receipts"]
+            .clone();
+        assert_eq!(
+            store.model_filter_intents(signed(reserve)).await.unwrap()["receipts"],
+            receipt
+        );
+        let other_write =
+            serde_json::json!({"op":"reserve","operationId":Uuid::new_v4(),"shares":targets});
+        assert_eq!(
+            store
+                .model_filter_intents(signed(other_write))
+                .await
+                .unwrap_err()
+                .code(),
+            Some("share_model_filter_sync_pending")
+        );
+        assert!(model_filters::ensure_orders_open(&*store.conn.lock().await, id).is_err());
+        let readback = store
+            .model_filter_intents(signed(serde_json::json!({"op":"pending"})))
+            .await
+            .unwrap();
+        assert_eq!(receipt, readback["receipts"]);
+        // A proposed snapshot which has not been published cannot release the fence.
+        store
+            .model_filter_intents(signed(
+                serde_json::json!({"op":"confirm","shares":targets,"receipts":receipt}),
+            ))
+            .await
+            .unwrap();
+        assert!(model_filters::ensure_orders_open(&*store.conn.lock().await, id).is_err());
+        // A restart before persistence confirms the previous durable unfiltered configuration.
+        let previous =
+            serde_json::json!({id:{"codex":{"providerId":"provider-test","filter":null}}});
+        store
+            .model_filter_intents(signed(
+                serde_json::json!({"op":"confirm","shares":previous,"receipts":receipt}),
+            ))
+            .await
+            .unwrap();
+        assert!(model_filters::ensure_orders_open(&*store.conn.lock().await, id).is_ok());
     }
 
     #[tokio::test]
@@ -54284,7 +54510,9 @@ pub(crate) mod tests {
         share.upstream_provider = Some(ShareUpstreamProvider {
             kind: "codex_oauth".into(),
             app: "codex".into(),
-            model_policy: Some(crate::models::ShareProviderModelPolicy::Passthrough),
+            model_policy: Some(crate::models::ShareProviderModelPolicy::Passthrough {
+                request_filter: None,
+            }),
             ..ShareUpstreamProvider::default()
         });
         let ops_value = serde_json::to_value(vec![ShareSyncOperation {

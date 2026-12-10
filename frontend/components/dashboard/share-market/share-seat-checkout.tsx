@@ -1,4 +1,5 @@
 "use client";
+import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
@@ -46,7 +47,11 @@ function rentAppLabel(app: string) {
 }
 
 function rentAppModel(service: ShareMarketRentAppService, t: ReturnType<typeof useLocaleText>["t"]) {
-  if (service.modelMode === "passthrough") return t("shareMarket.modelPassthrough");
+  if (service.modelMode === "passthrough" || service.legacyBlockedModels?.length) return [
+    service.modelMode === "passthrough" ? t("shareMarket.modelPassthrough") : service.upstreamModel,
+    requestFilterSummary(service.requestFilter,t), service.legacyBlockedModels?.length &&
+      requestFilterSummary({mode:"denylist",models:service.legacyBlockedModels},t)
+  ].filter(Boolean).join(" · ");
   return service.upstreamModel || service.models?.join(" / ") || t("shareMarket.catalog.modelUnknown");
 }
 

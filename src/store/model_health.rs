@@ -78,7 +78,7 @@ fn manual_context(
         wire_model: model_probe_actual_model(runtime, probe),
         policy_mode: runtime.model_policy.as_ref().map(|p| match p {
             crate::models::ShareProviderModelPolicy::Single { .. } => "single".into(),
-            crate::models::ShareProviderModelPolicy::Passthrough => "passthrough".into(),
+            crate::models::ShareProviderModelPolicy::Passthrough { .. } => "passthrough".into(),
         }),
         health_fingerprint: probe.health_fingerprint.clone(),
     };
@@ -281,7 +281,7 @@ pub(crate) fn live_status(
     };
     let policy_mode = runtime.model_policy.as_ref().map(|policy| match policy {
         crate::models::ShareProviderModelPolicy::Single { .. } => "single",
-        crate::models::ShareProviderModelPolicy::Passthrough => "passthrough",
+        crate::models::ShareProviderModelPolicy::Passthrough { .. } => "passthrough",
     });
     let row = conn.query_row(
         "SELECT m.status,m.status_code,m.latency_ms,m.checked_at,m.source
@@ -383,7 +383,7 @@ pub(crate) fn current_status(
     };
     let actual_model = model_probe_actual_model(runtime, probe);
     let policy_mode = runtime.model_policy.as_ref().map(|policy| match policy {
-        crate::models::ShareProviderModelPolicy::Passthrough => "passthrough",
+        crate::models::ShareProviderModelPolicy::Passthrough { .. } => "passthrough",
         crate::models::ShareProviderModelPolicy::Single { .. } => "single",
     });
     let mut status = ShareModelHealthStatus {

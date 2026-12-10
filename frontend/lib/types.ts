@@ -511,6 +511,7 @@ export type ShareUserGrant = {
 export type ShareUserGrantMap = Record<string, ShareUserGrant>;
 
 export type ShareView = {
+  installationId?: string;
   grantCapabilityPolicy?: boolean;
   capabilityPolicy?: ShareCapabilityPolicy;
   providerIdentity?: PublicProviderIdentity;
@@ -1517,8 +1518,9 @@ export type ShareModelHealthStatus = {
 export type ShareProviderModelPolicyScope = "global" | "per_app";
 export type ShareProviderModelPolicySource =
   "bundle_global" | "app_independent" | "profile_fixed";
+export type RequestModelFilter = { mode: "allowlist" | "denylist"; models: string[] };
 export type ShareProviderModelPolicy =
-  { mode: "passthrough" } | { mode: "single"; upstreamModel: string };
+  { mode: "passthrough"; requestFilter?: RequestModelFilter } | { mode: "single"; upstreamModel: string };
 
 export type ProviderModelProbe = {
   apiType: "openai" | "anthropic" | "gemini" | string;
@@ -3418,11 +3420,13 @@ export type ShareMarketProviderQuota = {
 };
 
 export type ShareMarketAppCapability = {
+  legacyBlockedModels?: string[];
   app: string;
   providerFamily: ShareMarketProviderFamily;
   providerName?: string;
   providerType?: string;
   subscriptionLevel?: string;
+  requestFilter?: RequestModelFilter;
   modelMode: "fixed" | "passthrough" | "unknown";
   upstreamModel?: string;
   models?: string[];
@@ -3505,9 +3509,11 @@ export type ShareMarketCatalog = {
 };
 
 export type ShareMarketRentAppService = {
+  legacyBlockedModels?: string[];
   app: string;
   providerFamily: ShareMarketProviderFamily;
   providerType?: string;
+  requestFilter?: RequestModelFilter;
   modelMode: "fixed" | "passthrough" | "unknown";
   upstreamModel?: string;
   models?: string[];

@@ -10,16 +10,21 @@ import { ShareClientBansPanel } from "@/components/dashboard/share-edit/share-cl
 import { ShareRecentErrorsPanel } from "@/components/dashboard/share-edit/share-recent-errors-panel";
 import { ShareModerationEvents } from "@/components/dashboard/share-moderation-events";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { EditProviderPolicy } from "./share-edit/share-provider-policies";
 import type { ShareView } from "@/lib/types";
 
 export { FieldGroup } from "@/components/dashboard/share-edit/share-edit-shared";
 
 export function ShareEditDialog({
   share,
+  onEditProvider,
+  suspended = false,
   onClose,
   onSaved,
 }: {
   share: ShareView | null;
+  onEditProvider?: (bundleId: string) => void;
+  suspended?: boolean;
   onClose: () => void;
   onSaved: (result: { appliedSynchronously: boolean }) => Promise<void>;
 }) {
@@ -29,8 +34,9 @@ export function ShareEditDialog({
   const readOnly = !!liveShare && !liveShare.canManage;
 
   return (
-    <Modal.Backdrop
-        isOpen={!!share}
+    <EditProviderPolicy.Provider value={onEditProvider}>
+      <Modal.Backdrop
+        isOpen={!!share && !suspended}
         onOpenChange={(open) => !open && !form?.busy && onClose()}
       >
           <Modal.Container placement="center">
@@ -117,5 +123,6 @@ export function ShareEditDialog({
             </Modal.Dialog>
           </Modal.Container>
     </Modal.Backdrop>
+    </EditProviderPolicy.Provider>
   );
 }

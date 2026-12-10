@@ -376,6 +376,18 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 旧 Server 不识别新的设置补丁时会明确拒绝。已有不带 `editContext` 的普通历史编辑仍按原契约处理。含 App 选择的历史编辑等支持独立 App 设置的 Client 领取。
 
+### 供应商模型策略与 Share 请求准入
+
+Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定展示这些字段，Owner 可以选择开放的 API，并从有管理权限的 Client 控制台进入供应商编辑器。
+
+透传可包含 `requestFilter`，例如 `{"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["gpt-5"]}}`。省略规则和空黑名单均允许所有 ID。白名单至少包含一个 ID。模型 ID 去除首尾空白、区分大小写、精确匹配，每个最多 256 字节，每份名单最多 100 个不同 ID，禁止通配符和控制字符。Gemini 的资源路径使用 `models/` 后的 ID。固定上游使用 `{"mode":"single","upstreamModel":"…"}`。名单在模型别名和上游映射之前执行。
+
+Client 对模型限制返回 HTTP 403、`x-tokenswitch-error-code: provider_requested_model_filtered`、`x-tokenswitch-error-scope: provider` 和 `x-tokenswitch-upstream-sent: 0`。最后一个标记表示该模型请求尚未发往供应商。Router 收到完整标记后继续尝试同一路由的候选，熔断器保持中立。目录按各合格目标的实际规则裁剪。WebSocket 建连后的拒绝通过当前连接中的错误事件报告。
+
+Router 心跳公告 `shareProviderModelFilterV1`。Client 改动已绑定 Share 的规则前，通过签名的 `POST /v1/shares/model-filter-intents` 一次预留受影响的 Share。已有有效租约允许等效或放宽的模型集合。预留期间报价与下单返回 `share_model_filter_sync_pending`。收到已接受的 descriptor 并核对本机持久化规则后，Client 带预留回执确认。若 Client 重启，`shareProviderModelFilterPendingV1` 触发对账，需要时重新发布。健康刷新独立于策略发布。新租约按 App 冻结 `requestFilter` 与 `legacyBlockedModels`。
+
+现有 Share 黑名单继续执行。Owner 可以撤销单项，或通过 `GET /v1/shares/:share_id/requested-model-blocks/:app/preview` 预览迁移。在 Client 发布覆盖旧列表的透传规则后，通过原 PUT 接口提交 `expectedRevision` 和 `migration: {app, token}`。Router 在同一事务复核绑定、策略版本、影响范围及旧规则，成功后移除该 App 的历史名单。普通 Share 保存独立于历史名单。
+
 ### 7.1 Share Market managed grants
 
 内建 Share Market(`src/share_market.rs`,`/v1/share-market/*`)在租用/回收时不直接改 Server 本地文件,而是经 pending Share edit 下发 **managed grant** 操作:
@@ -786,8 +798,8 @@ Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `mode
 
 **合成模式**——其余所有情况（存在精确路由，或没有 `*` 路由，或 `*` 目标未通过实时校验）。此时没有任何单一上游能代表这个入口，Router 使用供应商兼容 envelope，按下列规则枚举并去重后按名称升序：
 
-1. 该用户为对应 App 配置的**精确** requested model 名称；
-2. 若该 App 存在 `*` 全量路由且其目标通过实时校验，追加该 Share 在模型健康探测中记录过的模型名。
+1. 对于精确路由，有合格目标时，至少一个目标的已发布供应商规则与历史 Share 限制同时允许该 ID，目录才收录它。暂无合格目标时保留用户自己配置的名称。
+2. 对于 `*` 路由，合并首选和备选中所有合格 Share 的成功或降级探测模型，各自按供应商规则和历史限制裁剪。已配置精确路由的 ID 始终由精确路由决定。
 
 保留值 `*` **绝不出现在模型列表中**——它不是可调用的模型名，客户端不得将其选中。第 1 类是用户自己写下的字符串，不泄漏任何信息；第 2 类属于目标 Share，因此撤权、关闭该 App 或删除 Share 后必须立即从列表中消失。第 2 类同时是尽力而为：目标从未被探测时该部分为空，列表可能只含第 1 类甚至为空，这不是错误，也不影响 `*` 路由对任意模型名的实际转发能力。合成模式下的列表不汇总 Share 的完整上游 catalog，也不代表目标此刻在线。
 

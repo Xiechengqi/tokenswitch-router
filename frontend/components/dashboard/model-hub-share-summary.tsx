@@ -33,9 +33,9 @@ export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingS
     );
   }
   const view = modelRoutingShareAccountView(share, app, locale, {
-    passthrough: t("dashboard.modelPolicyPassthrough"), unavailable: t("dashboard.providerUnavailable"),
+    passthrough: t("dashboard.modelPolicyPassthrough"), unavailable: t("dashboard.providerUnavailable"), t,
   });
-  const compact = modelRoutingShareCompactLine(share, app, t("dashboard.modelPolicyPassthrough"));
+  const compact = modelRoutingShareCompactLine(share, app, t("dashboard.modelPolicyPassthrough"), t);
   const status = t(share.isOnline ? "common.online" : "common.offline");
   // panelTitle keeps the observed protocol: Share health may come from another App.
   const tooltip = [label, view.primaryLine, view.identityLine, view.modelsLine,

@@ -130,6 +130,7 @@ export const ShareCard = React.memo(function ShareCard({
     const text = providerActualModelNames(
       entryRuntime,
       t("dashboard.modelPolicyPassthrough"),
+      t,
     );
     return [{ app: entryApp, runtime: entryRuntime, text }];
   });
@@ -143,6 +144,7 @@ export const ShareCard = React.memo(function ShareCard({
       ? providerActualModelNames(
           runtime,
           t("dashboard.modelPolicyPassthrough"),
+          t,
         )
       : "-");
   const healthTone = modelHealthTone(share, undefined, locale);

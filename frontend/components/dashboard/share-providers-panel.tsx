@@ -144,6 +144,7 @@ function shareProviderStatusView({
           `${SHARE_APP_LABELS[entry.app]}: ${providerActualModelNames(
             entry.runtime,
             t("dashboard.modelPolicyPassthrough"),
+            t,
           )}`,
       )
       .join(" · ") || "-";

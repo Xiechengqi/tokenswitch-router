@@ -223,6 +223,10 @@ pub struct ShareMarketProviderQuota {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareMarketAppCapability {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_blocked_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_filter: Option<crate::request_model_filter::RequestModelFilter>,
     pub app: String,
     pub provider_family: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -631,6 +635,10 @@ pub struct QuoteSeatRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RentAppServiceSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_blocked_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_filter: Option<crate::request_model_filter::RequestModelFilter>,
     pub app: String,
     pub provider_family: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2462,6 +2470,7 @@ fn subscription_integrity_violations_tx(
     }) {
         push_reason(&mut violations, "contract_apps_changed");
     }
+    let legacy = crate::store::share_requested_model_blocks_from_conn(conn, &record.share_id)?;
     for app in &contract_apps {
         if !share_supports_app(&share.support, app) {
             push_reason(&mut violations, "required_app_disabled");
@@ -2506,7 +2515,22 @@ fn subscription_integrity_violations_tx(
                         && expected.provider_type == capability.provider_type
                         && expected.model_mode == capability.model_mode
                         && expected.upstream_model == capability.upstream_model
-                        && expected.models == capability.models => {}
+                        && expected.models == capability.models
+                        && expected
+                            .legacy_blocked_models
+                            .as_ref()
+                            .is_none_or(|previous| {
+                                crate::request_model_filter::covers_effective(
+                                    capability.request_filter.as_ref(),
+                                    legacy
+                                        .blocked_models_by_app
+                                        .get(app)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default(),
+                                    expected.request_filter.as_ref(),
+                                    previous,
+                                )
+                            }) => {}
                 Some(_) => push_reason(&mut violations, "provider_model_changed"),
                 None => push_reason(&mut violations, "required_app_unavailable"),
             }
@@ -3172,6 +3196,8 @@ fn build_rent_service_snapshot(
                 )
             })?;
         apps.push(RentAppServiceSnapshot {
+            request_filter: capability.request_filter,
+            legacy_blocked_models: None,
             app: app.clone(),
             provider_family: capability.provider_family,
             provider_type: capability.provider_type,
@@ -3211,6 +3237,26 @@ fn build_rent_service_snapshot(
     })
 }
 
+fn freeze_service_model_filters(
+    conn: &Connection,
+    share_id: &str,
+    snapshot: &mut RentServiceSnapshot,
+) -> Result<(), AppError> {
+    let policy = crate::store::share_requested_model_blocks_from_conn(conn, share_id)?;
+    let rules = crate::store::model_filters::stored_rules(conn, share_id)?;
+    for app in &mut snapshot.apps {
+        app.request_filter = rules.get(&app.app).and_then(|rule| rule.filter.clone());
+        app.legacy_blocked_models = Some(
+            policy
+                .blocked_models_by_app
+                .get(&app.app)
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_service_snapshot_unchanged(
     quoted: &RentServiceSnapshot,
     current: &RentServiceSnapshot,
@@ -3219,11 +3265,21 @@ fn validate_service_snapshot_unchanged(
         && quoted.measurement_policy == current.measurement_policy
         && if quoted.schema_version >= 2 {
             quoted.supported_apps == current.supported_apps
-                && quoted.apps == current.apps
+                && quoted.apps.len() == current.apps.len()
+                && quoted.apps.iter().zip(&current.apps).all(|(old, new)| {
+                    let mut old = old.clone();
+                    old.legacy_blocked_models.get_or_insert_with(Vec::new);
+                    let mut new = new.clone();
+                    new.legacy_blocked_models.get_or_insert_with(Vec::new);
+                    old == new
+                })
                 && quoted.share_parallel_limit == current.share_parallel_limit
                 && quoted.share_token_limit == current.share_token_limit
         } else {
-            quoted.required_app == current.required_app
+            current.apps.iter().all(|app| {
+                app.request_filter.is_none()
+                    && app.legacy_blocked_models.as_ref().is_none_or(Vec::is_empty)
+            }) && quoted.required_app == current.required_app
                 && current.supported_apps.contains(&quoted.required_app)
                 && quoted.provider_family == current.provider_family
                 && quoted.provider_type == current.provider_type
@@ -3339,7 +3395,7 @@ fn app_capabilities_for_viewer(
                 .and_then(|value| value.model_policy.as_ref())
                 .or_else(|| bound_provider.and_then(|provider| provider.model_policy.as_ref()));
             let (model_mode, upstream_model) = match model_policy {
-                Some(crate::models::ShareProviderModelPolicy::Passthrough) => {
+                Some(crate::models::ShareProviderModelPolicy::Passthrough { .. }) => {
                     ("passthrough".to_string(), None)
                 }
                 Some(crate::models::ShareProviderModelPolicy::Single { upstream_model }) => {
@@ -3447,6 +3503,10 @@ fn app_capabilities_for_viewer(
                 aliases.add(value);
             }
             let mut capability = ShareMarketAppCapability {
+                legacy_blocked_models: Vec::new(),
+                request_filter: model_policy
+                    .and_then(|policy| policy.request_filter())
+                    .cloned(),
                 app,
                 provider_family,
                 provider_name: first_nonempty([
@@ -5987,7 +6047,7 @@ impl AppStore {
                 viewer.map(|value| value.email.as_str()),
                 Utc::now().timestamp_millis(),
             );
-            let app_capabilities = app_capabilities_for_viewer(
+            let mut app_capabilities = app_capabilities_for_viewer(
                 &bindings_json,
                 app_runtimes_json.as_deref(),
                 app_providers_json.as_deref(),
@@ -5997,6 +6057,17 @@ impl AppStore {
             .into_iter()
             .filter(|capability| share_supports_app(&support, &capability.app))
             .collect::<Vec<_>>();
+            if self.share_has_requested_model_blocks(&share_id) {
+                let legacy =
+                    crate::store::share_requested_model_blocks_from_conn(&conn, &share_id)?;
+                for capability in &mut app_capabilities {
+                    capability.legacy_blocked_models = legacy
+                        .blocked_models_by_app
+                        .get(&capability.app)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
             let model_health_status = crate::store::model_health::current_status(
                 &conn,
                 &share_id,
@@ -9119,6 +9190,7 @@ impl AppStore {
         } else {
             (0, None)
         };
+        crate::store::model_filters::ensure_orders_open(&tx, &share_id)?;
         let mut service = build_rent_service_snapshot(
             &bindings_json,
             app_runtimes_json.as_deref(),
@@ -9133,6 +9205,7 @@ impl AppStore {
             share_token_limit,
             share_tokens_used,
         )?;
+        freeze_service_model_filters(&tx, &share_id, &mut service)?;
         let adopted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM shares WHERE share_id=?1 AND (capability_policy_json IS NOT NULL OR share_access_policy_version>=?2))",
             params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION], |row| row.get(0),
@@ -10175,6 +10248,7 @@ impl AppStore {
             trial_token_limit: rented_trial_token_limit,
             trial_value_limit_usd_micros: rented_trial_value_limit,
         };
+        crate::store::model_filters::ensure_orders_open(&tx, &share_id)?;
         let mut current_service = build_rent_service_snapshot(
             &bindings_json,
             app_runtimes_json.as_deref(),
@@ -10189,6 +10263,7 @@ impl AppStore {
             share_token_limit,
             share_tokens_used,
         )?;
+        freeze_service_model_filters(&tx, &share_id, &mut current_service)?;
         let now_dt = parse_time(now)?;
         let adopted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM shares WHERE share_id=?1 AND (capability_policy_json IS NOT NULL OR share_access_policy_version>=?2))",
@@ -14884,7 +14959,9 @@ mod tests {
                 app: "codex".into(),
                 kind: Some("official_oauth".into()),
                 enabled: true,
-                model_policy: Some(crate::models::ShareProviderModelPolicy::Passthrough),
+                model_policy: Some(crate::models::ShareProviderModelPolicy::Passthrough {
+                    request_filter: None,
+                }),
                 ..Default::default()
             }],
             gemini: vec![crate::models::ShareAppProvider {
@@ -16206,6 +16283,89 @@ mod tests {
         assert_eq!(final_state.1, "compatible");
         assert!(final_state.2.is_some());
         assert_eq!((final_state.3, final_state.4), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_blocks_stale_orders_and_protects_contracts() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let owner = session("filter-owner", "supply@example.com");
+        let renter = session("filter-renter", "renter@example.com");
+        let id = "share-filter-order";
+        insert_share(&store, id, &owner.email, &[ShareTokenPeriod::Day]).await;
+        let (_, seat) = create_listing(&store, &owner, id, free_seat()).await;
+        let quote = store
+            .share_market_create_rent_quote(&renter, &seat, None)
+            .await
+            .unwrap();
+        store.conn.lock().await.execute("INSERT INTO share_model_filter_intents(share_id,installation_id,intent_id,target_json,operation_id) VALUES(?1,'installation','receipt','{}','op')",params![id]).unwrap();
+        assert_eq!(
+            store
+                .share_market_create_rent_quote(&renter, &seat, None)
+                .await
+                .unwrap_err()
+                .code(),
+            Some("share_model_filter_sync_pending")
+        );
+        assert_eq!(
+            store
+                .share_market_commit_rent_quote(&renter, &seat, &quote.id, "fenced")
+                .await
+                .unwrap_err()
+                .code(),
+            Some("share_model_filter_sync_pending")
+        );
+        let make_runtime = |models: &[&str]| {
+            serde_json::json!({"codex":{"app":"codex","kind":"custom","modelPolicy":{"mode":"passthrough","requestFilter":{"mode":"allowlist","models":models}}}}).to_string()
+        };
+        {
+            let conn = store.conn.lock().await;
+            let runtimes = make_runtime(&["A", "B"]);
+            let policy = serde_json::from_str::<serde_json::Value>(&runtimes).unwrap()["codex"]["modelPolicy"].clone();
+            let published = serde_json::json!({"codex":{"providerId":"provider-test","policy":policy,"supportedApps":[]}}).to_string();
+            conn.execute("UPDATE shares SET app_runtimes_json=?2,provider_model_policies_json=?3 WHERE share_id=?1",params![id,runtimes,published]).unwrap();
+            conn.execute(
+                "DELETE FROM share_model_filter_intents WHERE share_id=?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .share_market_commit_rent_quote(&renter, &seat, &quote.id, "stale")
+                .await
+                .unwrap_err()
+                .code(),
+            Some("share_market_service_changed")
+        );
+        let fresh = store
+            .share_market_create_rent_quote(&renter, &seat, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.offer.service.apps[0]
+                .request_filter
+                .as_ref()
+                .unwrap()
+                .models,
+            ["A", "B"]
+        );
+        store
+            .share_market_commit_rent_quote(&renter, &seat, &fresh.id, "purchase")
+            .await
+            .unwrap();
+        let conn = store.conn.lock().await;
+        let bindings = BTreeMap::from([("codex".to_string(), "provider-test".to_string())]);
+        for (models, allowed) in [(&["A"][..], false), (&["A", "B", "C"][..], true)] {
+            let descriptor:crate::models::ShareDescriptor = serde_json::from_value(serde_json::json!({
+                "contractVersion":12,"capacityPoolId":"pool-filter","shareId":id,"shareName":"test","freeAccess":false,"subdomain":"test","appType":"codex","bindings":bindings,
+                "tokenLimit":-1,"tokensUsed":0,"requestsCount":0,"shareStatus":"active","createdAt":"","expiresAt":"",
+                "appRuntimes":serde_json::from_str::<serde_json::Value>(&make_runtime(models)).unwrap()
+            })).unwrap();
+            assert_eq!(
+                crate::store::model_filters::protect_descriptor(&conn, &descriptor).is_ok(),
+                allowed
+            );
+        }
     }
 
     #[tokio::test]

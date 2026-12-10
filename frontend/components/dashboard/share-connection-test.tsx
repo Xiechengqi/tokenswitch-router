@@ -1,5 +1,6 @@
 "use client";
 
+import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import { Button, Checkbox } from "@heroui/react";
 import { Check, ChevronDown, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
@@ -126,9 +127,9 @@ function modelPolicyDescription(runtime: ShareUpstreamProvider | undefined, t: T
     });
   }
   if (runtime?.modelPolicy?.mode === "passthrough") {
-    return t("dashboard.connectDialog.test.policyPassthrough", {
+    return [t("dashboard.connectDialog.test.policyPassthrough", {
       provider: runtime.providerName || runtime.providerType || t("dashboard.connectDialog.test.providerUnknown"),
-    });
+    }), requestFilterSummary(runtime.modelPolicy.requestFilter,t)].filter(Boolean).join(" · ");
   }
   return t("dashboard.connectDialog.test.policyUnknown");
 }

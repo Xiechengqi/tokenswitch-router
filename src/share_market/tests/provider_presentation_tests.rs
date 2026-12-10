@@ -21,7 +21,9 @@ async fn identity_backfill_and_display_updates_preserve_live_rental_contracts() 
     provider.kind = Some("codex".into());
     provider.provider_type = Some("codex".into());
     provider.enabled = true;
-    provider.model_policy = Some(crate::models::ShareProviderModelPolicy::Passthrough);
+    provider.model_policy = Some(crate::models::ShareProviderModelPolicy::Passthrough {
+        request_filter: None,
+    });
     let identity = provider.provider_identity.take().unwrap();
     let mut apps = crate::models::ShareAppProviders {
         codex: vec![provider],

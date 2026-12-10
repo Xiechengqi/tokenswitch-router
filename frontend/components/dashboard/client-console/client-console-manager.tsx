@@ -73,6 +73,7 @@ type ManagerState = {
 
 type OpenPayload = {
   clientId: string;
+  reloadOnOpen?: boolean;
   kind?: ConsoleWindowKind;
   url: string;
   title: string;
@@ -235,7 +236,8 @@ function reducer(state: ManagerState, action: { type: string; payload?: unknown 
           ...bumped,
           windows: minimizeOtherVisibleWindows(bumped.windows, existing.id).map((window) =>
             window.id === existing.id
-              ? { ...window, kind, url: payload.url, title: payload.title, state: nextState, activated: true }
+              ? { ...window, kind, url: payload.url, title: payload.title, state: nextState, activated: true,
+                reloadKey: payload.reloadOnOpen && window.url === payload.url ? window.reloadKey + 1 : window.reloadKey }
               : window,
           ),
         };

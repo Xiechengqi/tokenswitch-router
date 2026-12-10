@@ -3436,7 +3436,7 @@ pub enum ShareProviderModelPolicySource {
     ProfileFixed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "mode",
     rename_all = "snake_case",
@@ -3444,32 +3444,24 @@ pub enum ShareProviderModelPolicySource {
     deny_unknown_fields
 )]
 pub enum ShareProviderModelPolicy {
-    Passthrough,
-    Single { upstream_model: String },
+    Passthrough {
+        #[serde(
+            default,
+            deserialize_with = "crate::request_model_filter::optional_filter",
+            skip_serializing_if = "Option::is_none"
+        )]
+        request_filter: Option<crate::request_model_filter::RequestModelFilter>,
+    },
+    Single {
+        upstream_model: String,
+    },
 }
 
-impl<'de> Deserialize<'de> for ShareProviderModelPolicy {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(
-            tag = "mode",
-            rename_all = "snake_case",
-            rename_all_fields = "camelCase",
-            deny_unknown_fields
-        )]
-        enum StrictModelPolicy {
-            // A struct variant is intentional: serde's internally tagged unit variants
-            // accept extra map fields even with deny_unknown_fields.
-            Passthrough {},
-            Single { upstream_model: String },
-        }
-
-        match StrictModelPolicy::deserialize(deserializer)? {
-            StrictModelPolicy::Passthrough {} => Ok(Self::Passthrough),
-            StrictModelPolicy::Single { upstream_model } => Ok(Self::Single { upstream_model }),
+impl ShareProviderModelPolicy {
+    pub fn request_filter(&self) -> Option<&crate::request_model_filter::RequestModelFilter> {
+        match self {
+            Self::Passthrough { request_filter } => request_filter.as_ref(),
+            Self::Single { .. } => None,
         }
     }
 }

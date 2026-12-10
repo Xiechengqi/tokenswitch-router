@@ -1,225 +1,198 @@
 "use client";
-
-import { Button, Input } from "@heroui/react";
 import * as React from "react";
-import type { TFn } from "@/components/dashboard/share-dashboard-utils";
-import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { getShareRequestedModelBlocks, replaceShareRequestedModelBlocks } from "@/lib/api";
+import { Button } from "@heroui/react";
+import {
+  getShareRequestedModelBlocks,
+  previewLegacyModelFilter,
+  replaceShareRequestedModelBlocks,
+  type LegacyFilterPreview,
+} from "@/lib/api";
 import { SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
+import { requestFilterSummary } from "@/lib/provider-request-filter";
 import type { ShareRequestedModelBlocks } from "@/lib/types";
-import { ShareEditHint } from "./share-edit-section";
+import type { TFn } from "@/components/dashboard/share-dashboard-utils";
+import { ShareEditSubheading } from "./share-edit-section";
 
-const APPS = ["claude", "codex", "gemini"] as const satisfies readonly CoreShareApp[];
-type App = (typeof APPS)[number];
-type BlockedModelsByApp = ShareRequestedModelBlocks["blockedModelsByApp"];
-
-function blockedModelsFingerprint(value: BlockedModelsByApp) {
-  return JSON.stringify(value || {});
-}
-
-function freezeDisabledAppBlocks(
-  draft: BlockedModelsByApp,
-  enabledApps: Partial<Record<App, boolean>> | undefined,
-  saved: BlockedModelsByApp | undefined,
-): BlockedModelsByApp {
-  const next: BlockedModelsByApp = { ...draft };
-  for (const app of APPS) {
-    if (enabledApps?.[app] !== false) continue;
-    const kept = saved?.[app] || [];
-    if (kept.length) next[app] = kept;
-    else delete next[app];
-  }
-  return next;
-}
-
-export type ShareRequestedModelBlocksHandle = {
-  dirty: boolean;
-  reset: () => void;
-  save: () => Promise<void>;
-};
-
-export const ShareRequestedModelBlocksPanel = React.forwardRef<
-  ShareRequestedModelBlocksHandle,
-  {
-    shareId: string;
-    apps: string[];
-    enabledApps?: Partial<Record<App, boolean>>;
-    editable: boolean;
-    t: TFn;
-    onStateChange?: (state: { dirty: boolean }) => void;
-  }
->(function ShareRequestedModelBlocksPanel(
-  { shareId, apps, enabledApps, editable, t, onStateChange },
-  ref,
-) {
-  const [policy, setPolicy] = React.useState<ShareRequestedModelBlocks | null>(null);
-  const [draft, setDraft] = React.useState<BlockedModelsByApp>({});
-  const [inputs, setInputs] = React.useState<Partial<Record<App, string>>>({});
+export function ShareRequestedModelBlocksPanel({
+  shareId,
+  editable,
+  t,
+}: {
+  shareId: string;
+  editable: boolean;
+  t: TFn;
+}) {
+  const [policy, setPolicy] = React.useState<ShareRequestedModelBlocks>();
+  const [preview, setPreview] = React.useState<LegacyFilterPreview>();
+  const [remove, setRemove] = React.useState<{ app: CoreShareApp; model: string }>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  const visibleApps = APPS.filter(
-    (app) => apps.includes(app) || Boolean(policy?.blockedModelsByApp[app]?.length),
-  );
-  const payload = React.useMemo(
-    () => freezeDisabledAppBlocks(draft, enabledApps, policy?.blockedModelsByApp),
-    [draft, enabledApps, policy],
-  );
-  const dirty = policy != null && blockedModelsFingerprint(payload) !== blockedModelsFingerprint(policy.blockedModelsByApp || {});
-
+  const scope = React.useRef(shareId);
+  scope.current = shareId;
   React.useEffect(() => {
-    let cancelled = false;
-    setPolicy(null);
+    let current = true;
+    setPolicy(undefined);
+    setPreview(undefined);
+    setRemove(undefined);
+    setBusy(false);
     setError("");
-    void getShareRequestedModelBlocks(shareId)
-      .then((next) => {
-        if (cancelled) return;
-        setPolicy(next);
-        setDraft(next.blockedModelsByApp || {});
+    getShareRequestedModelBlocks(shareId)
+      .then((value) => {
+        if (current) setPolicy(value);
       })
-      .catch((reason) => !cancelled && setError(reason instanceof Error ? reason.message : String(reason)));
+      .catch((reason) => {
+        if (current) setError(String(reason));
+      });
     return () => {
-      cancelled = true;
+      current = false;
     };
   }, [shareId]);
-
-  React.useEffect(() => {
-    onStateChange?.({ dirty });
-  }, [dirty, onStateChange]);
-
-  const add = (app: App) => {
-    const model = (inputs[app] || "").trim();
-    if (!model || model.length > 200 || model.includes("*")) return;
-    setDraft((current) => ({
-      ...current,
-      [app]: Array.from(new Set([...(current[app] || []), model])).sort(),
-    }));
-    setInputs((current) => ({ ...current, [app]: "" }));
-  };
-  const remove = (app: App, model: string) =>
-    setDraft((current) => ({
-      ...current,
-      [app]: (current[app] || []).filter((item) => item !== model),
-    }));
-  const reset = React.useCallback(() => {
-    if (!policy) return;
-    setDraft(policy.blockedModelsByApp || {});
-    setInputs({});
-    setError("");
-  }, [policy]);
-  const save = React.useCallback(async () => {
-    if (!policy || !dirty) return;
+  async function run(task: () => Promise<void>) {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const next = await replaceShareRequestedModelBlocks(shareId, policy.revision, payload);
-      setPolicy(next);
-      setDraft(next.blockedModelsByApp || {});
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-      throw reason;
+      await task();
+    } catch (e) {
+      if (scope.current === shareId) {
+        setError(e instanceof Error ? e.message : String(e));
+        setPreview(undefined);
+        setRemove(undefined);
+        try {
+          const latest = await getShareRequestedModelBlocks(shareId);
+          if (scope.current === shareId) setPolicy(latest);
+        } catch {}
+      }
     } finally {
-      setBusy(false);
+      if (scope.current === shareId) setBusy(false);
     }
-  }, [dirty, payload, policy, shareId]);
-
-  React.useImperativeHandle(ref, () => ({ dirty, reset, save }), [dirty, reset, save]);
-
+  }
+  function save() {
+    if (!policy || (!remove && !preview?.ready)) return;
+    const blocks = { ...policy.blockedModelsByApp };
+    if (remove) blocks[remove.app] = blocks[remove.app]?.filter((id) => id !== remove.model) ?? [];
+    void run(async () => {
+      const updated = await replaceShareRequestedModelBlocks(
+        shareId,
+        policy.revision,
+        blocks,
+        preview ? { app: preview.app, token: preview.token } : undefined,
+      );
+      if (scope.current === shareId) {
+        setPolicy(updated);
+        setPreview(undefined);
+        setRemove(undefined);
+      }
+    });
+  }
+  const rows = Object.entries(policy?.blockedModelsByApp ?? {}).filter(([, ids]) => ids?.length);
+  if (!rows.length && !error) return null;
   return (
-    <div className="grid gap-3">
-      <h3 className="flex min-w-0 items-center gap-1 text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">
-        <span className="truncate">{t("dashboard.requestedModelBlocks.title")}</span>
-        <ShareEditHint label={t("dashboard.requestedModelBlocks.hint")} />
-      </h3>
-      {error ? <div className="text-xs text-danger">{error}</div> : null}
-      {!policy && !error ? <div className="text-xs text-slate-500">{t("common.loading")}</div> : null}
-      {policy ? (
-        <div className="grid grid-cols-3 gap-2">
-          {visibleApps.map((app) => {
-            const models = draft[app] || [];
-            const appEnabled = enabledApps?.[app] !== false;
-            const canEditApp = editable && appEnabled && !busy;
-            return (
-              <div
-                key={app}
-                className={`min-w-0 rounded-xl px-3 py-2.5 ${
-                  appEnabled ? "bg-emerald-50/70" : "bg-slate-50 text-slate-500"
-                }`}
+    <div className="grid gap-2 border-t border-slate-200 pt-3">
+      <ShareEditSubheading hint={t("dashboard.requestedModelBlocks.hint")}>
+        {t("dashboard.requestedModelBlocks.title")}
+      </ShareEditSubheading>
+      {error && (
+        <p role="alert" className="text-sm text-danger">
+          {error}
+        </p>
+      )}
+      {rows.map(([app, ids]) => (
+        <div key={app} className="flex flex-wrap items-center gap-2 text-sm">
+          <strong>{SHARE_APP_LABELS[app as CoreShareApp]}</strong>
+          {ids.map((id) =>
+            editable ? (
+              <Button
+                key={id}
+                size="sm"
+                variant="secondary"
+                isDisabled={busy}
+                aria-label={t("dashboard.providerFilter.revoke", { model: id })}
+                onPress={() => {
+                  setRemove({ app: app as CoreShareApp, model: id });
+                  setPreview(undefined);
+                }}
               >
-                <div className="flex min-w-0 items-start gap-2">
-                  <ShareAppLogo app={app} size={16} className={`mt-0.5 ${appEnabled ? "" : "opacity-60"}`} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <span className={`truncate text-sm font-medium ${appEnabled ? "text-slate-900" : "text-slate-500"}`}>
-                        {SHARE_APP_LABELS[app]}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-slate-400">
-                        {models.length
-                          ? t("dashboard.requestedModelBlocks.count", { count: models.length })
-                          : t("dashboard.requestedModelBlocks.empty")}
-                      </span>
-                    </div>
-                    {!appEnabled ? (
-                      <p className="mt-1 text-[11px] leading-4 text-slate-400">
-                        {editable
-                          ? t("dashboard.requestedModelBlocks.appDisabled")
-                          : t("dashboard.requestedModelBlocks.appDisabledReadonly")}
-                      </p>
-                    ) : null}
-                    {models.length ? (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {models.map((model) => (
-                          <span
-                            key={model}
-                            className={`inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-1 text-xs ${
-                              appEnabled
-                                ? "border border-rose-200 bg-white text-rose-700"
-                                : "border border-slate-200 bg-white/70 text-slate-500"
-                            }`}
-                          >
-                            <span className="truncate">{model}</span>
-                            {canEditApp ? (
-                              <button
-                                type="button"
-                                className="text-rose-500 hover:text-rose-700"
-                                aria-label={`${t("common.delete")} ${model}`}
-                                onClick={() => remove(app, model)}
-                              >
-                                ×
-                              </button>
-                            ) : null}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-                    {canEditApp ? (
-                      <div className="mt-2 flex min-w-0 items-center gap-2">
-                        <Input
-                          className="min-w-0 flex-1 placeholder:text-slate-400"
-                          value={inputs[app] || ""}
-                          maxLength={200}
-                          placeholder={t("dashboard.requestedModelBlocks.placeholder")}
-                          onChange={(event) =>
-                            setInputs((current) => ({ ...current, [app]: event.target.value }))
-                          }
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              add(app);
-                            }
-                          }}
-                        />
-                        <Button size="sm" variant="secondary" onPress={() => add(app)}>
-                          {t("common.add")}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+                {id} ×
+              </Button>
+            ) : (
+              <span key={id} className="break-all">
+                {id}
+              </span>
+            ),
+          )}
+          {editable && (
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={busy}
+              onPress={() =>
+                void run(async () => {
+                  const current = await previewLegacyModelFilter(shareId, app);
+                  if (scope.current === shareId) {
+                    setRemove(undefined);
+                    setPreview(current);
+                  }
+                })
+              }
+            >
+              {t("dashboard.providerFilter.preview")}
+            </Button>
+          )}
         </div>
-      ) : null}
+      ))}
+      {preview && (
+        <div className="grid gap-1 text-sm">
+          <p>
+            {t("dashboard.providerFilter.impact", {
+              count: preview.affectedShares,
+              apps: preview.apps.join(", ") || "—",
+            })}
+          </p>
+          <p className="break-all">
+            {t("dashboard.providerFilter.migrationModels", { models: preview.legacyModels.join(", ") })}
+          </p>
+          <p>
+            {[
+              preview.providerId,
+              t(
+                preview.scope === "global"
+                  ? "dashboard.providerFilter.global"
+                  : preview.scope === "per_app"
+                    ? "dashboard.providerFilter.perApp"
+                    : "dashboard.providerFilter.unknownScope",
+              ),
+              preview.policy?.mode === "single"
+                ? preview.policy.upstreamModel
+                : requestFilterSummary(preview.policy?.requestFilter, t),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+          <p>{t(preview.ready ? "dashboard.providerFilter.ready" : "dashboard.providerFilter.pending")}</p>
+        </div>
+      )}
+      {remove && <p className="text-sm">{t("dashboard.providerFilter.revoke", { model: remove.model })}</p>}
+      {editable && (remove || preview) && (
+        <div className="flex gap-2">
+          {(remove || preview?.ready) && (
+            <Button size="sm" isDisabled={busy} onPress={save}>
+              {t(preview ? "dashboard.providerFilter.complete" : "common.delete")}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            isDisabled={busy}
+            onPress={() => {
+              setRemove(undefined);
+              setPreview(undefined);
+            }}
+          >
+            {t("common.cancel")}
+          </Button>
+        </div>
+      )}
     </div>
   );
-});
+}

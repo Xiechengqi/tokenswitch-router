@@ -36,6 +36,7 @@ function Harness() {
   const { t } = useLocaleText();
   const [share, setShare] = React.useState(initial);
   const [full, setFull] = React.useState(false);
+  const [providerOpen, setProviderOpen] = React.useState(false);
   const onClose = React.useCallback(() => { window.closedCount++; setShare(null); }, []);
   const onSaved = React.useCallback(async result => { if (result.appliedSynchronously) window.savedCount++; }, []);
   const form = useShareEditForm({ share, t, onClose, onSaved });
@@ -57,7 +58,19 @@ function Harness() {
     configuredSupport: { claude: true, codex: true, gemini: false },
     appProviders: { claude: [{ id: "claude-provider", app: "claude", enabled: true, isCurrent: true }] },
   }); setFull(true); };
-  if (full) return <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved} />;
+  window.policyDialog = () => {
+    const policy = { mode: "passthrough", requestFilter: { mode: "denylist", models: ["retired"] } };
+    const provider = app => ({ app, id: app, name: app === "claude" ? "account@example.test" : "Codex supplier", enabled: true, bundleId: "supply",
+      modelPolicyScope: "global", modelPolicy: policy });
+    setShare({ ...structuredClone(initial), shareId: "filter-share", bindings: { claude: "claude", codex: "codex" },
+      support: { claude: true, codex: true }, appProviders: { claude: [provider("claude")], codex: [provider("codex")] } });
+    setFull(true);
+  };
+  if (full) return <>
+    <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved} suspended={providerOpen}
+      onEditProvider={share?.shareId === "filter-share" ? id => { window.editBundle = id; setProviderOpen(true); } : undefined} />
+    {providerOpen && <button onClick={() => setProviderOpen(false)}>Return to Share</button>}
+  </>;
   if (!share || !form) return <div>Closed</div>;
   return <div data-editor>
     <ShareUserGrantsEditor value={form.draft.userGrants} ownerEmail={share.ownerEmail}
@@ -94,6 +107,8 @@ try {
     sessionStorage.setItem("tokenswitch_share_api_email_v1", "owner@example.com");
   });
   const writes = [];
+  const legacyWrites = [];
+  let legacyPolicy = { shareId: "filter-share", revision: 1, blockedModelsByApp: { codex: ["retired"] } };
   let mode = "applied";
   let status = "pending";
   let receipt = "found";
@@ -152,6 +167,17 @@ try {
       return route.fulfill({ json: {
         id: new URL(request.url()).pathname.split("/").at(-1), shareId: "share-1", status, errorMessage: "revision conflict",
       } });
+    }
+    if (request.url().endsWith("/requested-model-blocks/codex/preview")) return route.fulfill({ json: {
+      app: "codex", providerId: "codex", scope: "global", legacyModels: ["retired"], affectedShares: 1,
+      apps: ["claude", "codex"], generation: 2, revision: 1, token: "preview-receipt", ready: true,
+    } });
+    if (request.url().endsWith("/filter-share/requested-model-blocks")) {
+      if (request.method() === "PUT") {
+        legacyWrites.push(request.postDataJSON());
+        legacyPolicy = { ...legacyPolicy, revision: 2, blockedModelsByApp: {} };
+      }
+      return route.fulfill({ json: legacyPolicy });
     }
     if (request.url().endsWith("/requested-model-blocks")) return route.fulfill({ json: { shareId: "share-1", revision: 1, blockedModelsByApp: {} } });
     return route.fulfill({ json: { rows: [], usdCnyRateMicros: 7000000, fxRateFresh: true } });
@@ -281,19 +307,6 @@ try {
 
   await page.evaluate(() => window.form.resetDraft());
   await page.waitForFunction(() => !window.form.isDirty);
-  await page.evaluate(() => { window.form.onBlocksStateChange({ dirty: true }); window.form.onDescriptionChange("Blocked"); });
-  mode = "queued"; status = "pending";
-  await page.getByRole("button", { name: "Persist draft" }).click();
-  await page.waitForFunction(() => !window.form.busy && !!window.form.notice);
-  status = "rejected";
-  await page.clock.runFor(2500);
-  await page.waitForFunction(() => !!window.form.error);
-  assert.equal(await page.evaluate(() => window.form.error),
-    "The blocked models were saved. The other settings were not: revision conflict");
-  await page.evaluate(() => { window.form.onBlocksStateChange({ dirty: false }); window.form.resetDraft(); });
-  console.log("PASS queued rejection after a block-list save says the blocked models were saved");
-
-  await page.waitForFunction(() => !window.form.isDirty);
   await page.evaluate(() => window.form.onDescriptionChange("Lost"));
   mode = "lost-response"; status = "applied"; receipt = "found";
   const lostWrites = writes.length;
@@ -401,6 +414,27 @@ try {
   await page.waitForFunction(() => window.closedCount === 6);
   assert.deepEqual(writes.at(-1).patch, { support: { claude: false, codex: true, gemini: false } });
   console.log("PASS App edits require Client support and preserve a selected Provider-disabled App");
+
+  await page.evaluate(() => window.policyDialog());
+  await page.getByText("Global", { exact: true }).waitFor();
+  await page.getByText(/Denylist · retired/).waitFor();
+  await page.getByText("Codex supplier", { exact: true }).waitFor();
+  assert.equal(await page.getByText("account@example.test", { exact: true }).count(), 0);
+  const description = page.getByPlaceholder("Share description");
+  await description.fill("Unsaved Share description");
+  await page.getByRole("button", { name: "Edit Provider in Client" }).click();
+  assert.equal(await page.evaluate(() => window.editBundle), "supply");
+  await page.getByRole("button", { name: "Return to Share" }).click();
+  assert.equal(await description.inputValue(), "Unsaved Share description");
+  const beforeMigration = writes.length;
+  await page.getByRole("button", { name: "Preview migration" }).click();
+  await page.getByRole("button", { name: "Complete migration" }).click();
+  await page.getByText("Legacy Share model blocks", { exact: true }).waitFor({ state: "hidden" });
+  assert.deepEqual(legacyWrites, [{ expectedRevision: 1, blockedModelsByApp: { codex: ["retired"] },
+    migration: { app: "codex", token: "preview-receipt" } }]);
+  assert.equal(writes.length, beforeMigration);
+  assert.equal(await description.inputValue(), "Unsaved Share description");
+  console.log("PASS global policy links to its bundle, preserves the Share draft and migrates legacy rules independently");
 
   const standalone = await page.evaluate(() => ({ ...window.shareFixture, grantCapabilityPolicy: true }));
   const auth = { authenticated: true, canManage: true, user: { email: standalone.ownerEmail } };

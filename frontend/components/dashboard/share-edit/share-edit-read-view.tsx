@@ -7,7 +7,6 @@ import {
   isOfficialRuntime,
   isUnlimitedParallelLimit,
   isUnlimitedTokenLimit,
-  runtimeModelSummary,
   type TFn,
 } from "@/components/dashboard/share-dashboard-utils";
 import {
@@ -35,6 +34,7 @@ import { AccountResetStatus, ShareAccessModeField, ShareAccessQuotaSection } fro
 import { accountResetInUse } from "@/lib/account-reset-display";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareRecentErrorsPanel } from "./share-recent-errors-panel";
+import { ShareProviderPolicies } from "./share-provider-policies";
 import { ShareRequestedModelBlocksPanel } from "./share-requested-model-blocks-panel";
 
 function activeUserLimitGrants(share: ShareView): ShareUserGrant[] {
@@ -151,7 +151,6 @@ export function ShareEditReadView({
           {boundApps.map((app) => {
             const runtime = share.appRuntimes?.[app as keyof ShareAppRuntimes];
             const hint = providerHint(runtime);
-            const models = runtimeModelSummary(runtime, t("dashboard.shareEdit.passthrough"));
             const enabled = !(share.support && share.support[app] === false);
             return (
               <div
@@ -172,7 +171,7 @@ export function ShareEditReadView({
                       ) : null}
                     </div>
                     <div className={`mt-0.5 whitespace-normal break-all text-[11px] ${enabled ? "text-slate-500" : "text-slate-400"}`}>
-                      {[hint, models].filter(Boolean).join(" · ") || "—"}
+                      {hint}
                     </div>
                   </div>
                 </div>
@@ -180,19 +179,8 @@ export function ShareEditReadView({
             );
           })}
         </div>
-        <div className="border-t border-slate-200/80 pt-3">
-          <ShareRequestedModelBlocksPanel
-            shareId={share.shareId}
-            apps={boundApps}
-            enabledApps={{
-              claude: !(share.support && share.support.claude === false),
-              codex: !(share.support && share.support.codex === false),
-              gemini: !(share.support && share.support.gemini === false),
-            }}
-            editable={false}
-            t={t}
-          />
-        </div>
+        <ShareProviderPolicies share={share} t={t} />
+        <ShareRequestedModelBlocksPanel shareId={share.shareId} editable={false} t={t} />
       </ShareEditSection>
 
       {shareApp ? (

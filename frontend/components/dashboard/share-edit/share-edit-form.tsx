@@ -36,7 +36,6 @@ import { ShareAccessModeField, ShareAccessQuotaSection } from "./share-access-qu
 import { ShareUserGrantsEditor } from "./share-user-grants-editor";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useGrantCapabilityConfirm } from "@/lib/grant-capability-confirm";
-import type { ShareRequestedModelBlocksHandle } from "./share-requested-model-blocks-panel";
 
 function shareUserGrantsFingerprint(share: ShareView | null) {
   if (!share) return "";
@@ -71,7 +70,6 @@ export type ShareEditFormApi = {
   appApiInvalid: boolean;
   formInvalid: boolean;
   settingsDirty: boolean;
-  blocksDirty: boolean;
   isDirty: boolean;
   setError: (value: string) => void;
   setNotice: (value: string) => void;
@@ -79,8 +77,6 @@ export type ShareEditFormApi = {
   onDraftChange: (updater: (current: ShareEditDraft) => ShareEditDraft) => void;
   handleTokenUnlimited: (checked: boolean) => void;
   handleParallelUnlimited: (checked: boolean) => void;
-  onBlocksStateChange: (state: { dirty: boolean }) => void;
-  blocksRef: React.RefObject<ShareRequestedModelBlocksHandle | null>;
   resetDraft: () => void;
   save: () => Promise<void>;
   grantConfirmDialog: React.ReactNode;
@@ -110,11 +106,10 @@ export function useShareEditForm({
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [remoteRefreshPending, setRemoteRefreshPending] = React.useState(false);
-  const [blocksDirty, setBlocksDirty] = React.useState(false);
   // `unconfirmed`: the PATCH outcome is unknown (lost response, 5xx, 408), so
   // the receipt decides whether it landed. `error` is that PATCH failure.
   const [pendingEdit, setPendingEdit] = React.useState<{
-    id: string; shareId: string; auth: AuthState; blocksSaved: boolean; unconfirmed?: boolean; error?: string;
+    id: string; shareId: string; auth: AuthState; unconfirmed?: boolean; error?: string;
   } | null>(null);
   // A receipt already reported terminal; a stale snapshot that still lists
   // this edit as pending must not keep the form locked.
@@ -122,7 +117,6 @@ export function useShareEditForm({
   const draftRef = React.useRef<ShareEditDraft | null>(null);
   const baseDraftRef = React.useRef<ShareEditDraft | null>(null);
   const baseShareRef = React.useRef<ShareView | null>(null);
-  const blocksRef = React.useRef<ShareRequestedModelBlocksHandle | null>(null);
   const savingRef = React.useRef(false);
   const settingsAttempt = React.useRef<SettingsAttempt | undefined>(undefined);
   const sessionRef = React.useRef(0);
@@ -135,9 +129,6 @@ export function useShareEditForm({
     setSettledEditId(null);
     return () => { sessionRef.current += 1; };
   }, [share?.shareId]);
-  const onBlocksStateChange = React.useCallback((state: { dirty: boolean }) => {
-    setBlocksDirty(state.dirty);
-  }, []);
 
   const liveShare = share || baseShare;
   const activeShareApps = React.useMemo(() => shareProviderSupportedApps(liveShare), [liveShare]);
@@ -155,10 +146,6 @@ export function useShareEditForm({
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     let delay = 2000;
-    // The block list has its own write; it stays saved whatever happens to the settings.
-    const failure = (reason: string) => pendingEdit.blocksSaved
-      ? translate("dashboard.shareEditBlocksSavedOnly", { error: reason })
-      : reason;
     // The receipt, or for a PATCH that settled without an answer and left no
     // receipt, the server's verdict after fencing that operation id off.
     const readEdit = async (): Promise<ShareEditView | null> => {
@@ -185,7 +172,7 @@ export function useShareEditForm({
           setSettledEditId(pendingEdit.id);
           setPendingEdit(null);
           setNotice("");
-          setError(pendingEdit.blocksSaved ? failure(reason) : translate("dashboard.shareEditNotSaved", { error: reason }));
+          setError(translate("dashboard.shareEditNotSaved", { error: reason }));
           await onSaved({ appliedSynchronously: false }).catch(() => undefined);
           return;
         }
@@ -202,7 +189,7 @@ export function useShareEditForm({
           setSettledEditId(pendingEdit.id);
           setPendingEdit(null);
           setNotice("");
-          setError(failure(edit.errorMessage || t("dashboard.operationRejected")));
+          setError(edit.errorMessage || t("dashboard.operationRejected"));
           await onSaved({ appliedSynchronously: false }).catch(() => undefined);
           return;
         }
@@ -233,7 +220,6 @@ export function useShareEditForm({
       setRemoteRefreshPending(false);
       setError("");
       setNotice("");
-      setBlocksDirty(false);
       return;
     }
     const incoming = buildShareEditDraft(share);
@@ -354,7 +340,7 @@ export function useShareEditForm({
   const settingsDirty = shareEditPatchFingerprint(currentPatch) !== shareEditPatchFingerprint(basePatch);
   const capabilityReviewNeeded = !!(baseShare || liveShare).grantCapabilityPolicy
     && needsGrantCapabilityReview(currentPatch, baseDraft.userGrants);
-  const isDirty = settingsDirty || blocksDirty;
+  const isDirty = settingsDirty;
 
   const resetDraft = () => {
     if (!baseDraft || busy) return;
@@ -366,7 +352,6 @@ export function useShareEditForm({
     setRemoteRefreshPending(false);
     setError("");
     setNotice("");
-    blocksRef.current?.reset();
   };
 
   const save = async () => {
@@ -379,7 +364,6 @@ export function useShareEditForm({
     setBusy(true);
     setError("");
     setNotice("");
-    let blocksSaved = false;
     let operationId: string | undefined;
     try {
       let attempt: SettingsAttempt | undefined;
@@ -391,10 +375,6 @@ export function useShareEditForm({
         });
         if (!reviewed || session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
         attempt = settingsAttempt.current = reviewed;
-      }
-      if (blocksDirty) {
-        await blocksRef.current?.save();
-        blocksSaved = true;
       }
       if (settingsDirty || capabilityReviewNeeded) {
         attempt ??= prepareSettingsAttempt({
@@ -413,7 +393,7 @@ export function useShareEditForm({
         settingsAttempt.current = undefined;
         if (res.valueQuotaStatuses) publishValueQuotaStatuses(liveShare.shareId, res.valueQuotaStatuses);
         if (!res.appliedSynchronously) {
-          setPendingEdit({ id: res.edit.id, shareId: liveShare.shareId, auth, blocksSaved });
+          setPendingEdit({ id: res.edit.id, shareId: liveShare.shareId, auth });
           setNotice(t("dashboard.shareEditQueued"));
         }
         await onSaved({ appliedSynchronously: res.appliedSynchronously }).catch(() => undefined);
@@ -426,13 +406,12 @@ export function useShareEditForm({
         const message = err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? translate("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err);
         if (outcomeUnknown && operationId && sameLoginContext(auth, readAuthState())) {
           // The server may have stored the edit: let its receipt decide, with the form locked.
-          setPendingEdit({ id: operationId, shareId: liveShare.shareId, auth, blocksSaved, unconfirmed: true, error: message });
+          setPendingEdit({ id: operationId, shareId: liveShare.shareId, auth, unconfirmed: true, error: message });
           setNotice(translate("dashboard.shareEditConfirming"));
           return;
         }
-        // The block list has its own write; it stays saved when the Share update fails.
         const reason = isShareEditAbandoned(err) ? translate("dashboard.shareEditNotSaved", { error: message }) : message;
-        setError(blocksSaved ? translate("dashboard.shareEditBlocksSavedOnly", { error: message }) : reason);
+        setError(reason);
         await onSaved({ appliedSynchronously: false }).catch(() => undefined);
       }
     } finally {
@@ -461,7 +440,6 @@ export function useShareEditForm({
     appApiInvalid,
     formInvalid,
     settingsDirty,
-    blocksDirty,
     isDirty,
     setError,
     setNotice,
@@ -471,8 +449,6 @@ export function useShareEditForm({
     save,
     handleTokenUnlimited,
     handleParallelUnlimited,
-    onBlocksStateChange,
-    blocksRef,
     grantConfirmDialog: grantConfirm.dialog,
   };
 }
@@ -486,7 +462,7 @@ export function ShareEditFormBody({
   t: TFn;
   form: ShareEditFormApi;
 }) {
-  const { activeShareApps, draft, shareApp, liveShare, locked } = form;
+  const { draft, shareApp, liveShare, locked } = form;
   const { locale } = useLocaleText();
   const fieldsDisabled = locked || form.busy;
   const displayShare = liveShare || share;
@@ -632,14 +608,11 @@ export function ShareEditFormBody({
       <ShareEditMarketFields
         t={t}
         share={displayShare}
-        activeShareApps={activeShareApps}
         draft={draft}
         descriptionInvalid={form.descriptionInvalid}
         appApiInvalid={form.appApiInvalid}
         disabled={fieldsDisabled}
         blocksEditable={displayShare.canEditSettings !== false}
-        blocksRef={form.blocksRef}
-        onBlocksStateChange={form.onBlocksStateChange}
         onDescriptionChange={form.onDescriptionChange}
         onDraftChange={form.onDraftChange}
       />

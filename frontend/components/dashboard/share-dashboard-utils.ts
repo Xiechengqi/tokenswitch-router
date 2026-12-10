@@ -1,5 +1,6 @@
 "use client";
 
+import { requestFilterSummary } from "@/lib/provider-request-filter";
 import { buddyQuotaPresentation } from "@/lib/buddy-quota-summary";
 
 import * as React from "react";
@@ -684,11 +685,12 @@ export function isOfficialRuntime(runtime?: ShareUpstreamProvider) {
 export function runtimeModelSummary(
   runtime?: ShareUpstreamProvider,
   passthroughLabel = "passthrough",
+  t?: TFn,
 ) {
   if (runtime?.modelPolicy?.mode === "single") {
     return String(runtime.modelPolicy.upstreamModel || "").trim();
   }
-  if (runtime?.modelPolicy?.mode === "passthrough") return passthroughLabel;
+  if (runtime?.modelPolicy?.mode === "passthrough") return [passthroughLabel, requestFilterSummary(runtime.modelPolicy.requestFilter, t)].filter(Boolean).join(" · ");
   const models = Array.isArray(runtime?.models) ? runtime.models : [];
   return models
     .map((item) => `${item.slot || "model"}:${item.actualModel || ""}`)
@@ -1413,11 +1415,12 @@ export function providerUsageData(
 export function providerActualModelNames(
   runtime?: ShareUpstreamProvider,
   passthroughLabel = "passthrough",
+  t?: TFn,
 ) {
   if (runtime?.modelPolicy?.mode === "single") {
     return String(runtime.modelPolicy.upstreamModel || "").trim() || "-";
   }
-  if (runtime?.modelPolicy?.mode === "passthrough") return passthroughLabel;
+  if (runtime?.modelPolicy?.mode === "passthrough") return runtimeModelSummary(runtime, passthroughLabel, t);
   const models = Array.isArray(runtime?.models) ? runtime.models : [];
   const names = models
     .map((item) => String(item.actualModel || "").trim())

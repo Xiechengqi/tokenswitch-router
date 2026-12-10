@@ -1045,7 +1045,7 @@ fn selected_epoch_input(
         return None;
     }
     let policy_mode = runtime.model_policy.as_ref().map(|policy| match policy {
-        crate::models::ShareProviderModelPolicy::Passthrough => "passthrough".to_string(),
+        crate::models::ShareProviderModelPolicy::Passthrough { .. } => "passthrough".to_string(),
         crate::models::ShareProviderModelPolicy::Single { .. } => "single".to_string(),
     });
     Some(ShareModelProbeEpochInput {

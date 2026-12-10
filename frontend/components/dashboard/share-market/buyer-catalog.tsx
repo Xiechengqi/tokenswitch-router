@@ -1,5 +1,6 @@
 "use client";
 
+import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import Link from "next/link";
 import { Alert, Button, Drawer } from "@heroui/react";
@@ -101,11 +102,16 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
   const price = listingPriceSummary({ seats: prices }, locale, t("shareMarket.free"), t("market.day"), t("market.month"));
   const priceLabel = price.isFrom ? t("shareMarket.catalog.fromPrice", { price: price.price }) : price.price;
   const quotas = [...new Set(prices.map((seat) => seatQuota(seat, locale, t)))];
-  const models = [...new Set(listing.appCapabilities.filter((app) => app.available !== false).flatMap((app) =>
-    app.modelMode === "passthrough"
-      ? [t("shareMarket.modelPassthrough")]
-      : [...(app.models ?? []), app.upstreamModel].filter((model): model is string => !!model),
-  ))].join(" · ");
+  const models = listing.appCapabilities.filter((app) => app.available !== false).map((app) => {
+    const selection = app.modelMode === "passthrough"
+      ? [t("shareMarket.modelPassthrough"), requestFilterSummary(app.requestFilter, t)]
+      : [...new Set([...(app.models ?? []), app.upstreamModel])];
+    if (app.legacyBlockedModels?.length) {
+      selection.push(requestFilterSummary({ mode: "denylist", models: app.legacyBlockedModels }, t));
+    }
+    const label = selection.filter(Boolean).join(" · ");
+    return label && (listing.appCapabilities.length > 1 ? [app.app, label].join(" · ") : label);
+  }).filter(Boolean).join(" / ");
   const status = rentCount
     ? t("shareMarket.catalog.rentableSeats", { count: rentCount })
     : choices.length ? t("shareMarket.catalog.approvalRequired")

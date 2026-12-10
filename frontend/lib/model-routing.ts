@@ -254,6 +254,7 @@ export function modelRoutingShareAccountLines(
   passthroughLabel: string,
   unavailableLabel: string,
   appType?: ModelRoutingApp,
+  t?: (key: MessageKey) => string,
 ): ModelRoutingShareAccountLines {
   const apps = CORE_SHARE_APPS.filter((app) => share.apps.includes(app) && (!appType || app === appType));
   const capabilities = apps.flatMap((app) => {
@@ -266,12 +267,12 @@ export function modelRoutingShareAccountLines(
   }
   const apiProvider = isApiProviderRuntime(primary);
   const models = capabilities
-    .map(({ app, runtime }) => `${SHARE_APP_LABELS[app]}: ${providerActualModelNames(runtime, passthroughLabel)}`)
+    .map(({ app, runtime }) => `${SHARE_APP_LABELS[app]}: ${providerActualModelNames(runtime, passthroughLabel, t)}`)
     .join(" · ");
   return {
     primaryLine: apiProvider ? providerApiEndpoint(primary) : providerQuotaStatusLine(primary, locale),
     identityLine: apiProvider ? "-" : providerStatusIdentity(primary, share.canViewAccountIdentity ?? share.access === "owner"),
-    modelsLine: models || providerActualModelNames(primary, passthroughLabel),
+    modelsLine: models || providerActualModelNames(primary, passthroughLabel, t),
   };
 }
 
@@ -281,7 +282,7 @@ export function modelRoutingShareAccountView(
   share: UserModelRoutingShare,
   app: ModelRoutingApp,
   locale: AppLocale,
-  labels: { passthrough: string; unavailable: string },
+  labels: { passthrough: string; unavailable: string; t?: (key: MessageKey) => string },
   now = Date.now(),
 ): ShareProviderStatusPanelView {
   const capability = share.apps.includes(app)
@@ -296,7 +297,7 @@ export function modelRoutingShareAccountView(
   const health = shareStatus
     ? shareAccountHealthPresentation(shareStatus, observedCapability?.healthFingerprint, locale, now)
     : modelHealthPresentation(legacyApplies ? legacyStatus : undefined, locale, now);
-  const lines = modelRoutingShareAccountLines(share, locale, labels.passthrough, labels.unavailable, app);
+  const lines = modelRoutingShareAccountLines(share, locale, labels.passthrough, labels.unavailable, app, labels.t);
   return {
     ...lines,
     primaryMonospace: !!capability && isApiProviderRuntime(routingCapabilityRuntime(capability)),
@@ -313,11 +314,12 @@ export function modelRoutingShareCompactLine(
   share: UserModelRoutingShare,
   app: ModelRoutingApp,
   passthroughLabel: string,
+  t?: (key: MessageKey) => string,
 ) {
   const capability = share.apps.includes(app)
     ? share.appCapabilities?.find(item => item.app === app) : undefined;
   const provider = capability?.providerName || share.providerIdentity?.displayName || "";
-  const models = capability ? providerActualModelNames(routingCapabilityRuntime(capability), passthroughLabel) : "";
+  const models = capability ? providerActualModelNames(routingCapabilityRuntime(capability), passthroughLabel, t) : "";
   return [provider, models].filter(value => value && value !== "-").join(" · ");
 }
 
