@@ -3733,6 +3733,12 @@ impl AppStore {
                 "shareTerminationV1".into(),
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
+                // Descriptors may carry `configuredSupport` next to `support`.
+                "shareConfiguredSupportV1".into(),
+                // POST /v1/shares/free-access-intent reserves public free
+                // access before the Client commits it.
+                "shareFreeAccessIntentV1".into(),
+                "shareSubdomainIntentV1".into(),
                 "buddyQuotaPresentationV1".into(),
                 "devinPlanPeriodV1".into(),
                 // Unpriced owner-managed usage is metered at $0 and reported
@@ -9291,6 +9297,7 @@ impl AppStore {
             created_at: share.created_at,
             expires_at: share.expires_at,
             support: share.support,
+            configured_support: share.configured_support,
             upstream_provider: None,
             app_runtimes: share.app_runtimes,
             app_providers: share.app_providers,
@@ -11589,24 +11596,13 @@ impl AppStore {
         )?;
         normalize_self_reported_share_owner(&mut share, &installation_owner)?;
         share.subdomain = subdomain;
-        release_reclaimable_subdomain_claim(
+        ensure_share_subdomain_unclaimed_tx(&tx, &share.share_id, &share.subdomain)?;
+        publish_share_subdomain_tx(
             &tx,
             &input.installation_id,
             &share.share_id,
-            share.owner_email.as_deref(),
             &share.subdomain,
         )?;
-        let route_id = format!("share:{}", share.share_id);
-        let host_claim = crate::public_hosts::NewPublicHost {
-            label: &share.subdomain,
-            route_id: &route_id,
-            kind: PublicHostKind::Share,
-            subject_id: &share.share_id,
-            installation_id: Some(&input.installation_id),
-            target_lane_id: &input.installation_id,
-        };
-        crate::public_hosts::reconcile_share_claim_in_transaction(&tx, host_claim)
-            .map_err(map_public_host_error)?;
         upsert_share_tx(&tx, &input.installation_id, share)?;
         tx.commit().map_err(map_share_constraint_error)?;
         Ok(())
@@ -11640,6 +11636,227 @@ impl AppStore {
         retire_share_tx(&tx, &input.share_id, &input.installation_id)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit share delete failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Reserve a Share for public free access before the Client commits it.
+    /// Nothing is published: the reservation only stops Share Market from
+    /// listing the Share until the Client syncs a free descriptor or the
+    /// reservation expires.
+    pub async fn reserve_share_free_access(
+        &self,
+        input: crate::models::ShareFreeAccessIntentRequest,
+    ) -> Result<crate::models::ShareSaveIntentResponse, AppError> {
+        let share_id = input.share_id.trim();
+        if share_id.is_empty() || share_id.len() > 128 || share_id != input.share_id {
+            return Err(AppError::BadRequest(
+                "shareId must be a non-empty trimmed identifier".into(),
+            ));
+        }
+        let conn = self.conn.lock().await;
+        let Some(installation) = get_installation(&conn, &input.installation_id)? else {
+            return Err(AppError::Unauthorized("installation not found".into()));
+        };
+        verify_signed_share_request(
+            &conn,
+            &installation.public_key,
+            &input.installation_id,
+            "share_free_access_intent_v1",
+            &serde_json::json!({ "shareId": share_id }),
+            input.timestamp_ms,
+            &input.nonce,
+            &input.signature,
+        )?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::Internal(format!("begin free access intent tx failed: {e}")))?;
+        crate::online_client_market::check_nonce(
+            &tx,
+            &input.installation_id,
+            "share_free_access_intent",
+            &input.nonce,
+        )?;
+        ensure_share_id_writable_by_installation(&tx, share_id, &input.installation_id)?;
+        ensure_free_access_market_exclusive_tx(&tx, share_id, true)?;
+        let current_share = tx
+            .query_row(
+                "SELECT config_revision, descriptor_generation, COALESCE(free_access,0)
+                 FROM shares WHERE share_id=?1 AND installation_id=?2",
+                params![share_id, input.installation_id],
+                |row| {
+                    Ok(crate::models::ShareSaveVersion {
+                        config_revision: row.get::<_, i64>(0)?.max(0) as u64,
+                        descriptor_generation: row.get::<_, i64>(1)?.max(0) as u64,
+                        free_access: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("read current Share save version: {e}")))?;
+        let now = Utc::now();
+        let created_at = share_fence_time(now);
+        let intent_id = Uuid::new_v4().to_string();
+        let expires_at = share_fence_time(now + Duration::minutes(FREE_ACCESS_INTENT_MINUTES));
+        tx.execute(
+            "DELETE FROM share_free_access_intents WHERE expires_at <= ?1",
+            params![created_at],
+        )
+        .map_err(|e| AppError::Internal(format!("prune free access intents failed: {e}")))?;
+        tx.execute(
+            "INSERT INTO share_free_access_intents (
+                 share_id, installation_id, intent_id, created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(share_id, installation_id) DO UPDATE SET
+                 intent_id = excluded.intent_id,
+                 created_at = excluded.created_at,
+                 expires_at = excluded.expires_at",
+            params![
+                share_id,
+                input.installation_id,
+                intent_id,
+                created_at,
+                expires_at
+            ],
+        )
+        .map_err(|e| AppError::Internal(format!("save free access intent failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("commit free access intent failed: {e}")))?;
+        Ok(crate::models::ShareSaveIntentResponse {
+            ok: true,
+            intent_id,
+            expires_at,
+            current_share,
+        })
+    }
+
+    pub async fn reserve_share_subdomain(
+        &self,
+        input: crate::models::ShareSubdomainIntentRequest,
+    ) -> Result<crate::models::ShareSaveIntentResponse, AppError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload<'a> {
+            share_id: &'a str,
+            subdomain: &'a str,
+        }
+
+        let label = normalize_subdomain(&input.subdomain)?;
+        ensure_subdomain_allowed(&label)?;
+        let conn = self.conn.lock().await;
+        let installation = get_installation(&conn, &input.installation_id)?
+            .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
+        verified_installation_owner_email(&installation)?;
+        const ACTION: &str = "share_subdomain_intent_v1";
+        verify_signed_share_request(
+            &conn,
+            &installation.public_key,
+            &input.installation_id,
+            ACTION,
+            &Payload {
+                share_id: &input.share_id,
+                subdomain: &input.subdomain,
+            },
+            input.timestamp_ms,
+            &input.nonce,
+            &input.signature,
+        )?;
+        let tx = conn.transaction().map_err(map_share_constraint_error)?;
+        crate::online_client_market::check_nonce(
+            &tx,
+            &input.installation_id,
+            ACTION,
+            &input.nonce,
+        )?;
+        ensure_share_id_writable_by_installation(&tx, &input.share_id, &input.installation_id)?;
+        validate_share_namespace_for_installation(&tx, &input.installation_id, &label)
+            .map_err(share_subdomain_save_error)?;
+        ensure_share_subdomain_unclaimed_tx(&tx, &input.share_id, &label)
+            .map_err(share_subdomain_save_error)?;
+        let now = Utc::now();
+        tx.execute(
+            "DELETE FROM share_subdomain_intents WHERE expires_at <= ?1",
+            params![share_fence_time(now)],
+        )
+        .map_err(map_share_constraint_error)?;
+        // A savepoint runs the catalog's real claim checks without publishing
+        // the label or retiring the current address during preflight.
+        tx.execute_batch("SAVEPOINT validate_share_subdomain")
+            .map_err(map_share_constraint_error)?;
+        let validation =
+            publish_share_subdomain_tx(&tx, &input.installation_id, &input.share_id, &label);
+        tx.execute_batch(
+            "ROLLBACK TO SAVEPOINT validate_share_subdomain; RELEASE SAVEPOINT validate_share_subdomain",
+        )
+        .map_err(map_share_constraint_error)?;
+        validation.map_err(share_subdomain_save_error)?;
+        let intent_id = Uuid::new_v4().to_string();
+        let expires_at = share_fence_time(now + Duration::minutes(FREE_ACCESS_INTENT_MINUTES));
+        tx.execute(
+            "INSERT INTO share_subdomain_intents (share_id, installation_id, label, intent_id, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(share_id, installation_id) DO UPDATE SET
+                 label=excluded.label, intent_id=excluded.intent_id, expires_at=excluded.expires_at",
+            params![input.share_id, input.installation_id, label, intent_id, expires_at],
+        )
+        .map_err(map_share_constraint_error)?;
+        tx.commit().map_err(map_share_constraint_error)?;
+        Ok(crate::models::ShareSaveIntentResponse {
+            ok: true,
+            intent_id,
+            expires_at,
+            current_share: None,
+        })
+    }
+
+    pub async fn cancel_share_save_intent(
+        &self,
+        input: crate::models::ShareSaveIntentCancelRequest,
+        kind: ShareSaveIntentKind,
+    ) -> Result<(), AppError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload<'a> {
+            share_id: &'a str,
+            intent_id: &'a str,
+        }
+
+        let conn = self.conn.lock().await;
+        let installation = get_installation(&conn, &input.installation_id)?
+            .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
+        let (action, delete) = match kind {
+            ShareSaveIntentKind::FreeAccess => (
+                "share_free_access_intent_cancel_v1",
+                "DELETE FROM share_free_access_intents WHERE share_id=?1 AND installation_id=?2 AND intent_id=?3",
+            ),
+            ShareSaveIntentKind::Subdomain => (
+                "share_subdomain_intent_cancel_v1",
+                "DELETE FROM share_subdomain_intents WHERE share_id=?1 AND installation_id=?2 AND intent_id=?3",
+            ),
+        };
+        verify_signed_share_request(
+            &conn,
+            &installation.public_key,
+            &input.installation_id,
+            action,
+            &Payload {
+                share_id: &input.share_id,
+                intent_id: &input.intent_id,
+            },
+            input.timestamp_ms,
+            &input.nonce,
+            &input.signature,
+        )?;
+        crate::online_client_market::check_nonce(
+            &conn,
+            &input.installation_id,
+            action,
+            &input.nonce,
+        )?;
+        conn.execute(
+            delete,
+            params![input.share_id, input.installation_id, input.intent_id],
+        )
+        .map_err(|e| AppError::Internal(format!("cancel Share save intent failed: {e}")))?;
         Ok(())
     }
 
@@ -11812,7 +12029,24 @@ impl AppStore {
                         &installation_owner,
                     )?;
                     normalize_self_reported_share_owner(&mut share, &installation_owner)?;
-                    upsert_share_tx(&tx, &input.installation_id, share)?;
+                    let share_id = share.share_id.clone();
+                    let subdomain = share.subdomain.clone();
+                    upsert_share_tx(&tx, &input.installation_id, share).map_err(|error| {
+                        match &error {
+                            AppError::Conflict(message)
+                                if message == "subdomain already claimed" =>
+                            {
+                                share_subdomain_save_error(error)
+                            }
+                            _ => error,
+                        }
+                    })?;
+                    publish_saved_share_subdomain_tx(
+                        &tx,
+                        &input.installation_id,
+                        &share_id,
+                        &subdomain,
+                    )?;
                     if let Some(ack) = ack {
                         acks.push(ack);
                     }
@@ -11878,6 +12112,7 @@ impl AppStore {
             supported_user_token_periods_json,
             app_providers_json,
             version,
+            reports_configured_support,
         ): (
             String,
             String,
@@ -11888,13 +12123,15 @@ impl AppStore {
             String,
             String,
             u16,
+            bool,
         ) = conn
             .query_row(
                 "SELECT installation_id, owner_email, COALESCE(free_access, 0),
                         COALESCE(bindings_json, '{}'), config_revision,
                         COALESCE(user_grants_json, '{}'),
                         COALESCE(supported_user_token_periods_json, '[]'),
-                        COALESCE(app_providers_json, '{}'), share_access_policy_version
+                        COALESCE(app_providers_json, '{}'), share_access_policy_version,
+                        configured_support_json IS NOT NULL
                  FROM shares WHERE share_id = ?1",
                 params![share_id],
                 |row| {
@@ -11908,6 +12145,7 @@ impl AppStore {
                         row.get(6)?,
                         row.get(7)?,
                         row.get(8)?,
+                        row.get(9)?,
                     ))
                 },
             )
@@ -11957,6 +12195,9 @@ impl AppStore {
                     value_quota_statuses: Vec::new(),
                 });
             }
+            if share_settings_edit_abandoned(&conn, share_id, &id)? {
+                return Err(share_settings_edit_abandoned_error(share_id, &id));
+            }
         }
         if base_config_revision.is_some_and(|base| base != current_config_revision.max(0) as u64) {
             return Err(AppError::Conflict(
@@ -11968,6 +12209,11 @@ impl AppStore {
         let current_app_providers = parse_app_providers(Some(app_providers_json))
             .map_err(|e| AppError::Internal(format!("parse share app providers failed: {e}")))?;
         let supported_apps = supported_apps_from_providers(&current_app_providers);
+        // An old Client applies `support` by rewriting Provider surfaces. Only
+        // a Client that reports its selection separately keeps them apart.
+        if patch.support.is_some() && !reports_configured_support {
+            return Err(AppError::Conflict("CAPABILITY_UPGRADE_REQUIRED".into()));
+        }
         let mut patch = patch;
         let grant_policy = version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION;
         if grant_policy {
@@ -12054,15 +12300,19 @@ impl AppStore {
                 || patch.user_quota_conversions.is_some()
                 || patch.capability_consent.is_some())
             .then(|| current_user_email.clone()),
+            requires_configured_support: patch.support.as_ref().map(|_| true),
         });
         let patch_json = serde_json::to_string(&patch).map_err(|e| {
             AppError::Internal(format!("serialize share settings patch failed: {e}"))
         })?;
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO share_edit_requests (
                 id, share_id, installation_id, owner_email, revision, status, patch_json,
                 created_by_email, created_at, updated_at, applied_at, error_message, request_fingerprint
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?8, NULL, NULL, ?9)",
+             ) SELECT ?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?8, NULL, NULL, ?9
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM share_settings_edit_tombstones WHERE share_id = ?2 AND edit_id = ?1
+             )",
             params![
                 id,
                 share_id,
@@ -12076,6 +12326,9 @@ impl AppStore {
             ],
         )
         .map_err(|e| AppError::Internal(format!("insert share settings edit failed: {e}")))?;
+        if inserted == 0 {
+            return Err(share_settings_edit_abandoned_error(share_id, &id));
+        }
         let edit = get_share_edit_by_id(&conn, &id)?
             .ok_or_else(|| AppError::Internal("created share edit is missing".into()))?;
         Ok(ShareSettingsUpdateResponse {
@@ -12318,6 +12571,53 @@ impl AppStore {
             .ok_or_else(|| AppError::NotFound("share edit not found".into()))
     }
 
+    /// Settle a settings save the Dashboard could not find. Returns the edit
+    /// when the PATCH landed; otherwise records a tombstone so a late PATCH
+    /// with the same operationId is refused.
+    pub async fn abandon_share_settings_edit_for_owner(
+        &self,
+        share_id: &str,
+        edit_id: &str,
+        email: &str,
+    ) -> Result<Option<ShareEditView>, AppError> {
+        let edit_id = Uuid::parse_str(edit_id)
+            .map_err(|_| AppError::BadRequest("settings edit id must be a UUID".into()))?
+            .to_string();
+        let conn = self.conn.lock().await;
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT owner_email FROM shares WHERE share_id = ?1",
+                params![share_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+        if owner.as_deref().map(normalize_email).transpose()? != Some(normalize_email(email)?) {
+            return Err(AppError::Forbidden(
+                "only share owner can read settings edits".into(),
+            ));
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::Internal(format!("begin settings abandon tx failed: {e}")))?;
+        if let Some(edit) = get_share_edit_by_id(&tx, &edit_id)? {
+            if edit.share_id != share_id {
+                return Err(AppError::NotFound("share edit not found".into()));
+            }
+            return Ok(Some(edit));
+        }
+        tx.execute(
+            "INSERT INTO share_settings_edit_tombstones (edit_id, share_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(share_id, edit_id) DO NOTHING",
+            params![edit_id, share_id, share_fence_time(Utc::now())],
+        )
+        .map_err(|e| AppError::Internal(format!("save settings edit tombstone failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("commit settings abandon failed: {e}")))?;
+        Ok(None)
+    }
+
     pub async fn pending_share_edit_for_share(
         &self,
         share_id: &str,
@@ -12400,6 +12700,7 @@ impl AppStore {
         };
         let payload = SharePendingEditsPayload {
             share_ids: input.share_ids.clone(),
+            configured_support: input.configured_support,
         };
         verify_signed_share_request(
             &conn,
@@ -12412,11 +12713,14 @@ impl AppStore {
             &input.signature,
         )?;
         touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
-        let edits = list_pending_share_edits_for_installation(
+        let mut edits = list_pending_share_edits_for_installation(
             &conn,
             &input.installation_id,
             &input.share_ids,
         )?;
+        if input.configured_support != Some(true) {
+            edits.retain(|edit| edit.patch.support.is_none());
+        }
         Ok(SharePendingEditsResponse { edits })
     }
 
@@ -13398,6 +13702,7 @@ impl AppStore {
                     created_at: share.created_at,
                     expires_at: share.expires_at,
                     support: share.support,
+                    configured_support: share.configured_support,
                     upstream_provider: share.upstream_provider,
                     app_runtimes: share.app_runtimes,
                     app_providers: share.app_providers,
@@ -17293,21 +17598,27 @@ fn validate_share_descriptor_bindings(share: &ShareDescriptor) -> Result<(), App
             ));
         }
     }
-    let enabled_apps = ["claude", "codex", "gemini"]
-        .into_iter()
-        .filter(|app| share_supports_app(&share.support, app))
-        .collect::<Vec<_>>();
-    if enabled_apps.is_empty() && !has_antigravity_claude_binding(share) {
-        return Err(AppError::BadRequest(
-            "at least one bound app API must stay enabled".into(),
-        ));
-    }
-    for app in &enabled_apps {
-        if !share.bindings.contains_key(*app) {
+    let selected_support = share.configured_support.as_ref().unwrap_or(&share.support);
+    let mut has_selection = false;
+    for app in ["claude", "codex", "gemini"] {
+        let selected = share_supports_app(selected_support, app);
+        let callable = share_supports_app(&share.support, app);
+        has_selection |= selected;
+        if callable && !selected {
+            return Err(AppError::BadRequest(format!(
+                "callable Share app {app} is outside its configured selection"
+            )));
+        }
+        if selected && !share.bindings.contains_key(app) {
             return Err(AppError::BadRequest(format!(
                 "share support includes unbound app {app}"
             )));
         }
+    }
+    if !has_selection && !has_antigravity_claude_binding(share) {
+        return Err(AppError::BadRequest(
+            "at least one bound app API must stay enabled".into(),
+        ));
     }
     if !matches!(share.app_type.as_str(), "claude" | "codex" | "gemini")
         || share.provider_id.as_deref().is_none_or(|provider_id| {
@@ -17373,7 +17684,61 @@ fn retire_antigravity_claude(share: &mut ShareDescriptor) {
     }
 }
 
-fn ensure_free_access_market_exclusive_tx(
+const SHARE_FREE_ACCESS_MARKET_CONFLICT: &str = "SHARE_FREE_ACCESS_MARKET_CONFLICT";
+
+const FREE_ACCESS_INTENT_MINUTES: i64 = 10;
+
+pub(crate) enum ShareSaveIntentKind {
+    FreeAccess,
+    Subdomain,
+}
+
+fn share_settings_edit_abandoned(
+    conn: &Connection,
+    share_id: &str,
+    edit_id: &str,
+) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM share_settings_edit_tombstones WHERE share_id = ?1 AND edit_id = ?2
+         )",
+        params![share_id, edit_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| AppError::Internal(format!("read settings edit tombstone failed: {e}")))
+}
+
+fn share_settings_edit_abandoned_error(share_id: &str, edit_id: &str) -> AppError {
+    AppError::coded_conflict(
+        "SHARE_EDIT_ABANDONED",
+        "this settings save was abandoned; reload and try again",
+        serde_json::json!({ "shareId": share_id, "editId": edit_id }),
+    )
+}
+
+/// Fence rows compare their timestamps as text, so they share one fixed format.
+pub(crate) fn share_fence_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// True while a Client holds an unexpired public free access reservation.
+pub(crate) fn share_free_access_intent_active_tx(
+    conn: &Connection,
+    share_id: &str,
+) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM share_free_access_intents intent
+             JOIN shares s ON s.share_id = intent.share_id AND s.installation_id = intent.installation_id
+             WHERE intent.share_id = ?1 AND intent.expires_at > ?2
+         )",
+        params![share_id, share_fence_time(Utc::now())],
+        |row| row.get(0),
+    )
+    .map_err(|e| AppError::Internal(format!("read free access intent failed: {e}")))
+}
+
+pub(crate) fn ensure_free_access_market_exclusive_tx(
     conn: &Connection,
     share_id: &str,
     free_access: bool,
@@ -17381,29 +17746,39 @@ fn ensure_free_access_market_exclusive_tx(
     if !free_access {
         return Ok(());
     }
-    let conflict = conn
+    let (active_listings, active_rentals) = conn
         .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM share_market_listings
-                  WHERE share_id = ?1 AND status = 'active' AND deleted_at IS NULL
-             ) OR EXISTS(
-                 SELECT 1 FROM share_market_subscriptions
-                  WHERE share_id = ?1 AND status NOT IN ('released', 'grant_failed')
-             )",
+            "SELECT
+                 (SELECT COUNT(*) FROM share_market_listings
+                   WHERE share_id = ?1 AND status = 'active' AND deleted_at IS NULL),
+                 (SELECT COUNT(*) FROM share_market_subscriptions
+                   WHERE share_id = ?1 AND status NOT IN ('released', 'grant_failed'))",
             params![share_id],
-            |row| row.get::<_, bool>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
         .map_err(|error| {
             AppError::Internal(format!(
                 "check public free Share Market conflict failed: {error}"
             ))
         })?;
-    if conflict {
-        return Err(AppError::Conflict(
-            "public free Share cannot have an active Share Market listing or subscription".into(),
-        ));
+    if active_listings > 0 || active_rentals > 0 {
+        return Err(free_access_market_conflict(serde_json::json!({
+            "shareId": share_id,
+            "activeListings": active_listings,
+            "activeRentals": active_rentals,
+        })));
     }
     Ok(())
+}
+
+/// Clients read `code` from the error body to show the market reason next to
+/// the access-mode field instead of a generic sync failure.
+fn free_access_market_conflict(details: serde_json::Value) -> AppError {
+    AppError::coded_conflict(
+        SHARE_FREE_ACCESS_MARKET_CONFLICT,
+        "public free Share cannot have an active Share Market listing or subscription",
+        details,
+    )
 }
 
 fn descriptor_model_probe_epoch_input(
@@ -17999,6 +18374,27 @@ fn upsert_share_tx(
         )
         .map_err(|e| AppError::Internal(format!("save Share termination capability: {e}")))?;
         conn.execute(
+            "UPDATE shares SET configured_support_json = ?2 WHERE share_id = ?1",
+            params![
+                chat_share_id,
+                share
+                    .configured_support
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| AppError::Internal(e.to_string()))?
+            ],
+        )
+        .map_err(|e| AppError::Internal(format!("save Share configured support: {e}")))?;
+        if share.free_access {
+            // The committed free descriptor replaces the Client's reservation.
+            conn.execute(
+                "DELETE FROM share_free_access_intents WHERE share_id = ?1 AND installation_id = ?2",
+                params![chat_share_id, installation_id],
+            )
+            .map_err(|e| AppError::Internal(format!("clear free access intent: {e}")))?;
+        }
+        conn.execute(
             "UPDATE shares SET market_entitlements_json = ?2 WHERE share_id = ?1",
             params![
                 chat_share_id,
@@ -18126,6 +18522,77 @@ fn validate_share_namespace_for_installation(
         ));
     }
     Ok(())
+}
+
+fn publish_share_subdomain_tx(
+    conn: &Connection,
+    installation_id: &str,
+    share_id: &str,
+    label: &str,
+) -> Result<(), AppError> {
+    if get_client_tunnel_by_subdomain(conn, label)?.is_some() {
+        return Err(AppError::Conflict(
+            "subdomain already claimed by client tunnel".into(),
+        ));
+    }
+    let route_id = format!("share:{share_id}");
+    crate::public_hosts::reconcile_share_claim_in_transaction(
+        conn,
+        crate::public_hosts::NewPublicHost {
+            label,
+            route_id: &route_id,
+            kind: PublicHostKind::Share,
+            subject_id: share_id,
+            installation_id: Some(installation_id),
+            target_lane_id: installation_id,
+        },
+    )
+    .map_err(map_public_host_error)?;
+    conn.execute(
+        "DELETE FROM share_subdomain_intents WHERE share_id=?1 AND installation_id=?2 AND label=?3",
+        params![share_id, installation_id, label],
+    )
+    .map_err(map_share_constraint_error)?;
+    Ok(())
+}
+
+fn publish_saved_share_subdomain_tx(
+    conn: &Connection,
+    installation_id: &str,
+    share_id: &str,
+    label: &str,
+) -> Result<(), AppError> {
+    let should_publish: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM shares s WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3
+                   AND (
+                       EXISTS(SELECT 1 FROM share_subdomain_intents i
+                              WHERE i.share_id=s.share_id AND i.installation_id=s.installation_id AND i.label=s.subdomain)
+                       OR EXISTS(SELECT 1 FROM public_hosts h
+                                 WHERE h.kind='share' AND h.subject_id=s.share_id
+                                   AND h.installation_id=s.installation_id AND h.lifecycle!='tombstoned'
+                                   AND h.label!=s.subdomain)
+                   )
+             )",
+            params![share_id, installation_id, label],
+            |row| row.get(0),
+        )
+        .map_err(map_share_constraint_error)?;
+    if should_publish {
+        publish_share_subdomain_tx(conn, installation_id, share_id, label)
+            .map_err(share_subdomain_save_error)?;
+    }
+    Ok(())
+}
+
+fn share_subdomain_save_error(error: AppError) -> AppError {
+    match error {
+        AppError::Conflict(message) => {
+            AppError::coded_conflict("SHARE_SUBDOMAIN_CONFLICT", message, serde_json::Value::Null)
+        }
+        error => error,
+    }
 }
 
 fn collect_stale_installation_subdomains_tx(
@@ -18258,6 +18725,16 @@ fn delete_share_auxiliary_rows_tx(conn: &Connection, share_id: &str) -> Result<(
         params![share_id],
     )
     .map_err(|e| AppError::Internal(format!("delete share edit requests failed: {e}")))?;
+    conn.execute(
+        "DELETE FROM share_free_access_intents WHERE share_id = ?1",
+        params![share_id],
+    )
+    .map_err(|e| AppError::Internal(format!("delete free access intent failed: {e}")))?;
+    conn.execute(
+        "DELETE FROM share_subdomain_intents WHERE share_id = ?1",
+        params![share_id],
+    )
+    .map_err(map_share_constraint_error)?;
     conn.execute(
         "DELETE FROM image_generation_jobs WHERE share_id = ?1",
         params![share_id],
@@ -23484,7 +23961,8 @@ fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppE
                     COALESCE(s.grok_image_generation_enabled, 0),
                     COALESCE(s.grok_image_edit_enabled, 0),
                     COALESCE(s.grok_video_generation_enabled, 0), s.market_entitlements_json,
-                    s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version
+                    s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version,
+                    s.configured_support_json
              FROM shares s
              INNER JOIN installations i ON i.id = s.installation_id
              WHERE i.lifecycle = 'active'
@@ -23530,6 +24008,10 @@ fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppE
                         codex: row.get::<_, i64>(9)? != 0,
                         gemini: row.get::<_, i64>(10)? != 0,
                     },
+                    // A malformed value only loses the display hint.
+                    configured_support: row
+                        .get::<_, Option<String>>(41)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                     token_limit: row.get(11)?,
                     parallel_limit: row.get(12)?,
                     tokens_used: row.get(13)?,
@@ -23967,7 +24449,10 @@ fn validate_returned_share_against_patch(
         }
     }
     if let Some(support) = patch.support.as_ref() {
-        if support != &share.support || (support.claude && has_antigravity_claude_binding(share)) {
+        // The patch is the owner's selection; the effective `support` may
+        // drop Apps whose Provider surface the Client disabled.
+        let selected = share.configured_support.as_ref().unwrap_or(&share.support);
+        if support != selected || (share.support.claude && has_antigravity_claude_binding(share)) {
             return Err("support");
         }
     }
@@ -24571,21 +25056,20 @@ fn normalize_share_support(
             "share app API support requires existing bindings".into(),
         ));
     };
-    let supported = supported_apps
-        .unwrap_or(&[])
-        .iter()
-        .map(|app| app.trim().to_ascii_lowercase())
+    // The owner selects Apps, not callable surfaces: every bound App stays
+    // selectable even while its Provider surface is disabled, and the Client
+    // may bind an unbound App its Provider family declares.
+    let allowed = bindings
+        .keys()
+        .cloned()
+        .chain(
+            supported_apps
+                .unwrap_or(&[])
+                .iter()
+                .map(|app| app.trim().to_ascii_lowercase()),
+        )
         .filter(|app| matches!(app.as_str(), "claude" | "codex" | "gemini"))
         .collect::<std::collections::BTreeSet<_>>();
-    let allowed = if supported.is_empty() {
-        bindings
-            .keys()
-            .filter(|app| app.as_str() != "gemini")
-            .cloned()
-            .collect()
-    } else {
-        supported
-    };
     for (app, enabled) in [
         ("claude", support.claude),
         ("codex", support.codex),
@@ -27633,29 +28117,18 @@ fn find_share_claim_by_subdomain(
     .map_err(|e| AppError::Internal(format!("query subdomain claim failed: {e}")))
 }
 
-fn release_reclaimable_subdomain_claim(
+fn ensure_share_subdomain_unclaimed_tx(
     conn: &Connection,
-    incoming_installation_id: &str,
     incoming_share_id: &str,
-    _incoming_owner_email: Option<&str>,
     subdomain: &str,
 ) -> Result<(), AppError> {
-    let Some((existing_share_id, existing_installation_id, _existing_owner_email)) =
-        find_share_claim_by_subdomain(conn, subdomain)?
-    else {
-        return Ok(());
-    };
-
-    if existing_share_id == incoming_share_id {
-        return Ok(());
+    if let Some((existing_share_id, _, _)) = find_share_claim_by_subdomain(conn, subdomain)?
+        && existing_share_id != incoming_share_id
+    {
+        return Err(AppError::Conflict(format!(
+            "subdomain {subdomain} is already assigned to another Share"
+        )));
     }
-
-    let same_installation = existing_installation_id == incoming_installation_id;
-    if !same_installation {
-        return Ok(());
-    }
-
-    retire_share_tx(conn, &existing_share_id, &existing_installation_id)?;
     Ok(())
 }
 
@@ -27666,10 +28139,7 @@ fn map_share_constraint_error(err: crate::db::Error) -> AppError {
     {
         AppError::Conflict("subdomain already claimed".into())
     } else if text.contains("public free Share cannot") {
-        AppError::Conflict(
-            "public free Share conflicts with an active Share Market listing or subscription"
-                .into(),
-        )
+        free_access_market_conflict(serde_json::json!({}))
     } else {
         AppError::Internal(format!("upsert share failed: {text}"))
     }
@@ -31641,6 +32111,7 @@ pub(crate) mod tests {
 
         let pending = SharePendingEditsPayload {
             share_ids: vec!["share-alpha".to_string(), "share-beta".to_string()],
+            configured_support: None,
         };
         assert_eq!(
             serde_json::to_string(&pending).unwrap(),
@@ -37358,6 +37829,586 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn free_access_intent_reserves_without_publishing_until_free_upsert() {
+        let (store, config) = setup_store("share-free-access-intent").await;
+        let installation_id = "inst-free-intent";
+        let share_id = "share-free-intent";
+        let signing_key = insert_signed_installation(&store, installation_id).await;
+        {
+            let conn = store.conn.lock().await;
+            upsert_share_tx(
+                &conn,
+                installation_id,
+                test_share_descriptor(share_id, "free-intent-sub"),
+            )
+            .expect("store private Share");
+        }
+        let reserve = |share_id: &str| {
+            let payload = serde_json::json!({ "shareId": share_id });
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &signing_key,
+                installation_id,
+                "share_free_access_intent_v1",
+                &payload,
+                timestamp_ms,
+                &nonce,
+            );
+            crate::models::ShareFreeAccessIntentRequest {
+                installation_id: installation_id.into(),
+                timestamp_ms,
+                nonce,
+                signature,
+                share_id: share_id.into(),
+            }
+        };
+
+        let reserved = store
+            .reserve_share_free_access(reserve(share_id))
+            .await
+            .expect("reserve public free access");
+        assert!(reserved.ok);
+        assert!(!reserved.intent_id.is_empty());
+        assert!(!reserved.current_share.as_ref().unwrap().free_access);
+        // A Share the Router has not seen yet cannot be listed, so it is fine.
+        store
+            .reserve_share_free_access(reserve("share-not-synced-yet"))
+            .await
+            .expect("reserve an unsynced Share");
+
+        let cancel = |intent_id: &str| {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SignedPayload<'a> {
+                share_id: &'a str,
+                intent_id: &'a str,
+            }
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &signing_key,
+                installation_id,
+                "share_free_access_intent_cancel_v1",
+                &SignedPayload {
+                    share_id,
+                    intent_id,
+                },
+                timestamp_ms,
+                &nonce,
+            );
+            crate::models::ShareSaveIntentCancelRequest {
+                installation_id: installation_id.into(),
+                timestamp_ms,
+                nonce,
+                signature,
+                share_id: share_id.into(),
+                intent_id: intent_id.into(),
+            }
+        };
+        let newer = store
+            .reserve_share_free_access(reserve(share_id))
+            .await
+            .expect("reserve public free access again");
+        store
+            .cancel_share_save_intent(cancel(&reserved.intent_id), ShareSaveIntentKind::FreeAccess)
+            .await
+            .expect("cancel the superseded reservation");
+        {
+            let conn = store.conn.lock().await;
+            assert!(share_free_access_intent_active_tx(&conn, share_id).unwrap());
+        }
+        for _ in 0..2 {
+            store
+                .cancel_share_save_intent(cancel(&newer.intent_id), ShareSaveIntentKind::FreeAccess)
+                .await
+                .expect("cancel the current reservation idempotently");
+        }
+        {
+            let conn = store.conn.lock().await;
+            assert!(!share_free_access_intent_active_tx(&conn, share_id).unwrap());
+        }
+        store
+            .reserve_share_free_access(reserve(share_id))
+            .await
+            .expect("reserve before committing");
+
+        let conn = store.conn.lock().await;
+        let published: bool = conn
+            .query_row(
+                "SELECT COALESCE(free_access, 0) != 0 FROM shares WHERE share_id = ?1",
+                params![share_id],
+                |row| row.get(0),
+            )
+            .expect("read free access");
+        assert!(!published, "the reservation publishes nothing");
+        assert!(share_free_access_intent_active_tx(&conn, share_id).unwrap());
+
+        let mut private = test_share_descriptor(share_id, "free-intent-sub");
+        private.config_revision = 1;
+        upsert_share_tx(&conn, installation_id, private).expect("commit a private save");
+        assert!(
+            share_free_access_intent_active_tx(&conn, share_id).unwrap(),
+            "a private save keeps the reservation until it expires"
+        );
+
+        let mut free = test_share_descriptor(share_id, "free-intent-sub");
+        free.free_access = true;
+        free.config_revision = 2;
+        upsert_share_tx(&conn, installation_id, free).expect("commit the free save");
+        assert!(!share_free_access_intent_active_tx(&conn, share_id).unwrap());
+        drop(conn);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[test]
+    fn returned_support_is_checked_against_the_configured_selection() {
+        let selected = ShareSupport {
+            claude: true,
+            codex: true,
+            gemini: false,
+        };
+        let patch = ShareSettingsPatch {
+            support: Some(selected.clone()),
+            ..Default::default()
+        };
+        let mut returned = test_share_descriptor("configured-ack", "configured-ack-sub");
+        returned
+            .bindings
+            .insert("claude".into(), "provider-claude".into());
+        // The Client disabled the Claude Provider surface.
+        returned.support = ShareSupport {
+            claude: false,
+            codex: true,
+            gemini: false,
+        };
+        assert_eq!(
+            validate_returned_share_against_patch(&patch, &returned),
+            Err("support")
+        );
+        returned.configured_support = Some(selected);
+        assert!(validate_returned_share_against_patch(&patch, &returned).is_ok());
+    }
+
+    #[tokio::test]
+    async fn subdomain_intent_keeps_the_old_host_until_a_saved_descriptor_syncs() {
+        use crate::public_hosts::{PublicHostLifecycle, get_by_label};
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReservePayload<'a> {
+            share_id: &'a str,
+            subdomain: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CancelPayload<'a> {
+            share_id: &'a str,
+            intent_id: &'a str,
+        }
+
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        let installation = "inst-subdomain-intent";
+        let share_id = "share-subdomain-intent";
+        let old_label = "former--test-client";
+        let new_label = "current--test-client";
+        let key = insert_signed_installation(&store, installation).await;
+        insert_client_tunnel(&store, installation, "owner@example.com", "test-client").await;
+        {
+            let conn = store.conn.lock().await;
+            publish_share_subdomain_tx(&conn, installation, share_id, old_label).unwrap();
+            let mut descriptor = test_share_descriptor(share_id, old_label);
+            descriptor.descriptor_generation = 1;
+            descriptor.descriptor_fingerprint = "a".repeat(64);
+            descriptor.config_revision = 1;
+            upsert_share_tx(&conn, installation, descriptor).unwrap();
+        }
+        let reserve = |share_id: &str| {
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &key,
+                installation,
+                "share_subdomain_intent_v1",
+                &ReservePayload {
+                    share_id,
+                    subdomain: new_label,
+                },
+                timestamp_ms,
+                &nonce,
+            );
+            crate::models::ShareSubdomainIntentRequest {
+                installation_id: installation.into(),
+                timestamp_ms,
+                nonce,
+                signature,
+                share_id: share_id.into(),
+                subdomain: new_label.into(),
+            }
+        };
+        let abandoned = store
+            .reserve_share_subdomain(reserve(share_id))
+            .await
+            .unwrap();
+        {
+            let conn = store.conn.lock().await;
+            assert_eq!(
+                get_by_label(&conn, old_label).unwrap().unwrap().lifecycle,
+                PublicHostLifecycle::Active
+            );
+            assert!(get_by_label(&conn, new_label).unwrap().is_none());
+            assert!(
+                publish_share_subdomain_tx(&conn, installation, "other-share", new_label).is_err()
+            );
+        }
+        let error = store
+            .reserve_share_subdomain(reserve("other-share"))
+            .await
+            .unwrap_err();
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "SHARE_SUBDOMAIN_CONFLICT");
+        let timestamp_ms = Utc::now().timestamp_millis();
+        let nonce = Uuid::new_v4().to_string();
+        let signature = sign_test_payload(
+            &key,
+            installation,
+            "share_subdomain_intent_cancel_v1",
+            &CancelPayload {
+                share_id,
+                intent_id: &abandoned.intent_id,
+            },
+            timestamp_ms,
+            &nonce,
+        );
+        store
+            .cancel_share_save_intent(
+                crate::models::ShareSaveIntentCancelRequest {
+                    installation_id: installation.into(),
+                    timestamp_ms,
+                    nonce,
+                    signature,
+                    share_id: share_id.into(),
+                    intent_id: abandoned.intent_id,
+                },
+                ShareSaveIntentKind::Subdomain,
+            )
+            .await
+            .unwrap();
+        {
+            let conn = store.conn.lock().await;
+            assert_eq!(
+                get_by_label(&conn, old_label).unwrap().unwrap().lifecycle,
+                PublicHostLifecycle::Active
+            );
+            assert!(get_by_label(&conn, new_label).unwrap().is_none());
+        }
+
+        store
+            .reserve_share_subdomain(reserve(share_id))
+            .await
+            .unwrap();
+        let mut saved = test_share_descriptor(share_id, new_label);
+        saved.descriptor_generation = 2;
+        saved.descriptor_fingerprint = "b".repeat(64);
+        saved.config_revision = 2;
+        let ops = vec![crate::models::ShareSyncOperation {
+            kind: "upsert".into(),
+            share_id: None,
+            share: Some(saved),
+        }];
+        let timestamp_ms = Utc::now().timestamp_millis();
+        let nonce = Uuid::new_v4().to_string();
+        let signature = sign_test_payload(
+            &key,
+            installation,
+            "share_descriptor_batch_sync",
+            &ops,
+            timestamp_ms,
+            &nonce,
+        );
+        let request =
+            ShareBatchSyncRequest::from_ops(installation, timestamp_ms, &nonce, &signature, ops);
+        let acks = store
+            .batch_sync_share_descriptors(
+                request,
+                ClientMetadata {
+                    ip: None,
+                    country_code: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(acks[0].applied);
+        let conn = store.conn.lock().await;
+        assert_eq!(
+            get_by_label(&conn, new_label).unwrap().unwrap().lifecycle,
+            PublicHostLifecycle::Active
+        );
+        assert_eq!(
+            get_by_label(&conn, old_label).unwrap().unwrap().lifecycle,
+            PublicHostLifecycle::Tombstoned
+        );
+        let holds: i64 = conn
+            .query_row("SELECT count(*) FROM share_subdomain_intents", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(holds, 0);
+    }
+
+    #[tokio::test]
+    async fn share_with_no_callable_app_is_accepted_when_its_selection_is_bound() {
+        let (store, config) = setup_store("share-no-callable-app").await;
+        insert_installation(&store, "inst-no-callable").await;
+        let conn = store.conn.lock().await;
+        let mut share = test_share_descriptor("share-no-callable", "no-callable-sub");
+        share.support = ShareSupport::default();
+        let error = upsert_share_tx(&conn, "inst-no-callable", share.clone()).unwrap_err();
+        assert!(error.to_string().contains("at least one bound app API"));
+
+        share.configured_support = Some(ShareSupport {
+            claude: true,
+            codex: false,
+            gemini: false,
+        });
+        assert!(
+            upsert_share_tx(&conn, "inst-no-callable", share.clone()).is_err(),
+            "the selection must be bound"
+        );
+
+        let selected = ShareSupport {
+            claude: false,
+            codex: true,
+            gemini: false,
+        };
+        share.configured_support = Some(selected.clone());
+        upsert_share_tx(&conn, "inst-no-callable", share)
+            .expect("a bound selection without a callable App is valid");
+        let (_, stored) = list_shares(&conn)
+            .expect("list Shares")
+            .into_iter()
+            .find(|(_, share)| share.share_id == "share-no-callable")
+            .expect("stored Share");
+        assert_eq!(stored.support, ShareSupport::default());
+        assert_eq!(stored.configured_support, Some(selected));
+        drop(conn);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn support_edit_requires_a_client_that_reports_its_selection() {
+        let (store, config) = setup_store("share-support-edit-gate").await;
+        let installation_id = "inst-1";
+        let signing_key = insert_signed_installation(&store, installation_id).await;
+        insert_share(
+            &store,
+            "inst-1",
+            "share-support-gate",
+            "support-gate-sub",
+            "active",
+        )
+        .await;
+        let patch = ShareSettingsPatch {
+            support: Some(ShareSupport {
+                claude: false,
+                codex: true,
+                gemini: false,
+            }),
+            ..ShareSettingsPatch::default()
+        };
+        let error = store
+            .create_share_settings_edit("share-support-gate", "owner@example.com", patch.clone())
+            .await
+            .expect_err("an old Client would rewrite Provider surfaces");
+        assert!(
+            matches!(&error, AppError::Conflict(message) if message == "CAPABILITY_UPGRADE_REQUIRED")
+        );
+
+        {
+            let conn = store.conn.lock().await;
+            let mut descriptor = test_share_descriptor("share-support-gate", "support-gate-sub");
+            descriptor.configured_support = Some(descriptor.support.clone());
+            upsert_share_tx(&conn, installation_id, descriptor)
+                .expect("store a reported selection");
+        }
+        let app_edit = store
+            .create_share_settings_edit("share-support-gate", "owner@example.com", patch)
+            .await
+            .expect("a new Client can take the support edit")
+            .edit;
+        assert_eq!(
+            app_edit
+                .patch
+                .edit_context
+                .unwrap()
+                .requires_configured_support,
+            Some(true)
+        );
+        insert_share(
+            &store,
+            installation_id,
+            "share-support-other",
+            "support-other-sub",
+            "active",
+        )
+        .await;
+        let ordinary_edit = store
+            .create_share_settings_edit(
+                "share-support-other",
+                "owner@example.com",
+                ShareSettingsPatch {
+                    description: Some(Some("ordinary edit".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("queue an ordinary Share edit")
+            .edit;
+
+        for configured_support in [None, Some(true)] {
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &signing_key,
+                installation_id,
+                "share_pending_edits",
+                &SharePendingEditsPayload {
+                    share_ids: Vec::new(),
+                    configured_support,
+                },
+                timestamp_ms,
+                &nonce,
+            );
+            let pending = store
+                .pending_share_edits(
+                    SharePendingEditsRequest {
+                        installation_id: installation_id.into(),
+                        timestamp_ms,
+                        nonce,
+                        signature,
+                        share_ids: Vec::new(),
+                        configured_support,
+                    },
+                    ClientMetadata {
+                        ip: None,
+                        country_code: None,
+                    },
+                )
+                .await
+                .expect("read pending Share edits");
+            assert!(pending.edits.iter().any(|edit| edit.id == ordinary_edit.id));
+            assert_eq!(
+                pending.edits.iter().any(|edit| edit.id == app_edit.id),
+                configured_support == Some(true)
+            );
+        }
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn abandoned_settings_operation_fences_a_late_patch() {
+        let (store, config) = setup_store("share-edit-abandon").await;
+        insert_installation(&store, "inst-1").await;
+        insert_share(&store, "inst-1", "share-abandon", "abandon-sub", "active").await;
+        let patch = ShareSettingsPatch {
+            description: Some(Some("saved".into())),
+            ..ShareSettingsPatch::default()
+        };
+
+        let landed = Uuid::new_v4();
+        let created = store
+            .create_share_settings_edit_at_revision(
+                "share-abandon",
+                "owner@example.com",
+                patch.clone(),
+                None,
+                Some(landed),
+            )
+            .await
+            .expect("record the landed save");
+        let found = store
+            .abandon_share_settings_edit_for_owner(
+                "share-abandon",
+                &landed.to_string(),
+                "owner@example.com",
+            )
+            .await
+            .expect("abandon a landed save");
+        assert_eq!(found.map(|edit| edit.id), Some(created.edit.id));
+        assert!(matches!(
+            store
+                .abandon_share_settings_edit_for_owner(
+                    "share-abandon",
+                    &Uuid::new_v4().to_string(),
+                    "stranger@example.com",
+                )
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        let lost = Uuid::new_v4();
+        for _ in 0..2 {
+            let outcome = store
+                .abandon_share_settings_edit_for_owner(
+                    "share-abandon",
+                    &lost.to_string(),
+                    "owner@example.com",
+                )
+                .await
+                .expect("abandon a lost save");
+            assert!(outcome.is_none(), "abandoning is idempotent");
+        }
+        let error = store
+            .create_share_settings_edit_at_revision(
+                "share-abandon",
+                "owner@example.com",
+                patch.clone(),
+                None,
+                Some(lost),
+            )
+            .await
+            .expect_err("the late PATCH must not land");
+        assert_eq!(error.code(), Some("SHARE_EDIT_ABANDONED"));
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        assert!(
+            store
+                .share_settings_edit_for_owner(
+                    "share-abandon",
+                    &lost.to_string(),
+                    "owner@example.com"
+                )
+                .await
+                .is_err(),
+            "the refused PATCH records no edit"
+        );
+        insert_share(
+            &store,
+            "inst-1",
+            "share-abandon-other",
+            "abandon-other-sub",
+            "active",
+        )
+        .await;
+        store
+            .create_share_settings_edit_at_revision(
+                "share-abandon-other",
+                "owner@example.com",
+                patch,
+                None,
+                Some(lost),
+            )
+            .await
+            .expect("an abandoned id only fences the original Share");
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
     fn test_share_descriptor(share_id: &str, subdomain: &str) -> ShareDescriptor {
         let subdomain = if subdomain.contains("--") {
             subdomain.to_string()
@@ -37390,6 +38441,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -51233,6 +52285,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52119,6 +53172,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52221,6 +53275,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52319,6 +53374,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52454,6 +53510,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52732,6 +53789,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -52852,6 +53910,7 @@ pub(crate) mod tests {
                 codex: true,
                 gemini: false,
             },
+            configured_support: None,
             upstream_provider: None,
             app_runtimes: ShareAppRuntimes::default(),
             app_providers: ShareAppProviders::default(),
@@ -54223,6 +55282,7 @@ pub(crate) mod tests {
             "share_pending_edits",
             &SharePendingEditsPayload {
                 share_ids: requested_share_ids.clone(),
+                configured_support: None,
             },
             timestamp_ms,
             &nonce,
@@ -54235,6 +55295,7 @@ pub(crate) mod tests {
                     nonce,
                     signature,
                     share_ids: requested_share_ids,
+                    configured_support: None,
                 },
                 ClientMetadata {
                     ip: None,
@@ -57507,6 +58568,7 @@ pub(crate) mod tests {
             "share_pending_edits",
             &SharePendingEditsPayload {
                 share_ids: requested_share_ids.clone(),
+                configured_support: None,
             },
             timestamp_ms,
             &nonce,
@@ -57519,6 +58581,7 @@ pub(crate) mod tests {
                     nonce,
                     signature,
                     share_ids: requested_share_ids,
+                    configured_support: None,
                 },
                 ClientMetadata {
                     ip: None,

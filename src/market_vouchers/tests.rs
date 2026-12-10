@@ -4,6 +4,24 @@ use ed25519_dalek::{Signer, SigningKey};
 
 const AT: &str = "2026-11-29T23:55:00Z";
 const MIDNIGHT: &str = "2026-11-30T00:05:00Z";
+/// The Owner, who is party to no test order unless a test says so: every
+/// order has someone independent to settle a dispute.
+const OWNER: Option<&str> = Some("owner@example.test");
+
+fn resolvers(owner: Option<&str>) -> trust::Resolvers<'_> {
+    static ADMINS: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            [
+                "owner@example.test",
+                "issuer@example.test",
+                "handler@example.test",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        });
+    trust::Resolvers::new(owner, &ADMINS)
+}
 
 fn actor(c: &Connection, user: &str) -> AuthSession {
     let mut a = crate::market_finance_auth::test_session(c, user);
@@ -17,6 +35,7 @@ fn actor(c: &Connection, user: &str) -> AuthSession {
 }
 fn fixture(minor: i64) -> (Connection, AuthSession, AuthSession) {
     let c = crate::test_support::database().unwrap();
+    crate::market_finance_auth::test_session(&c, "owner");
     let seller = actor(&c, "issuer");
     let buyer = actor(&c, "buyer");
     crate::market_wallet::credit_verified_topup_tx(
@@ -52,12 +71,12 @@ fn view(
     time: &str,
 ) -> Result<Value, AppError> {
     let query = serde_json::from_value(json!({"view":name,"id":id})).unwrap();
-    read::get(c, a, &query, false, &Default::default(), time)
+    read::get(c, a, &resolvers(OWNER), &query, false, None, time)
 }
 /// The caller's cards one by one; `state` "" is what they hold now.
 fn own_cards(c: &Connection, a: &AuthSession, state: &str, face: i64) -> Value {
     let query = serde_json::from_value(json!({"view":"cards","state":state,"face":face})).unwrap();
-    read::get(c, a, &query, false, &Default::default(), AT).unwrap()
+    read::get(c, a, &resolvers(OWNER), &query, false, None, AT).unwrap()
 }
 /// One key ring for the whole test binary, so tags and seals agree.
 fn vault() -> &'static Vault {
@@ -116,7 +135,7 @@ fn reveal(
     ids: &[String],
     time: &str,
 ) -> Result<Vec<String>, AppError> {
-    let shown = transaction(c, |tx| cards::reveal(tx, vault(), a, ids, time))?;
+    let shown = transaction(c, |tx| cards::reveal(tx, vault(), a, ids, false, time))?;
     Ok(shown["codes"]
         .as_array()
         .unwrap()
@@ -157,7 +176,17 @@ fn unit(c: &Connection, listing: &str) -> i64 {
 fn buy(c: &Connection, a: &AuthSession, listing: &str) -> String {
     let price = unit(c, listing);
     transaction(c, |tx| {
-        orders::buy(tx, a, listing, 1, 1, price, "192.0.2.7", AT)
+        orders::buy(
+            tx,
+            a,
+            &resolvers(OWNER),
+            listing,
+            1,
+            1,
+            price,
+            "192.0.2.7",
+            AT,
+        )
     })
     .unwrap()["id"]
         .as_str()
@@ -226,6 +255,7 @@ fn discounted_sale_reserves_across_midnight_and_credits_only_on_redemption() {
         transaction(&c, |tx| orders::buy(
             tx,
             &buyer,
+            &resolvers(OWNER),
             &item,
             1,
             2,
@@ -255,7 +285,17 @@ fn discounted_sale_reserves_across_midnight_and_credits_only_on_redemption() {
         units_from_minor(1000).unwrap()
     );
     assert!(reveal(&c, &seller, std::slice::from_ref(&card), MIDNIGHT).is_err());
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, MIDNIGHT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        MIDNIGHT,
+    )
+    .unwrap();
     orders::expire_orders(&c, "2026-12-02T00:00:00Z").unwrap();
     assert_eq!(
         view(&c, &buyer, "order", &oid, MIDNIGHT).unwrap()["state"],
@@ -295,12 +335,13 @@ fn a_shown_code_redeems_for_anyone_and_a_replay_never_repeats_it() {
     let card = issue(&c, &seller, 100);
     let command = Action::RevealCodes {
         card_ids: vec![card.clone()],
+        hand_off: false,
     };
     let key = "flip-card-intent";
     let show = || {
         transaction(&c, |tx| {
             http::apply_once(tx, &seller, key, "user", &command, AT, |tx, t| {
-                cards::reveal(tx, vault(), &seller, std::slice::from_ref(&card), t)
+                cards::reveal(tx, vault(), &seller, std::slice::from_ref(&card), false, t)
             })
         })
     };
@@ -452,8 +493,28 @@ fn listing_replaces_a_seen_code_and_hides_codes_until_delivery() {
     assert_eq!(result["id"], json!(one));
     // The buyer receives the listed card and may view its new code.
     let oid = buy(&c, &buyer, &item);
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, AT).unwrap();
-    orders::act(&c, &seller, &oid, 2, orders::Operation::Deliver, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
+    orders::act(
+        &c,
+        &seller,
+        &resolvers(OWNER),
+        &oid,
+        2,
+        orders::Operation::Deliver,
+        None,
+        AT,
+    )
+    .unwrap();
     assert_eq!(state(&c, &ten), "held");
     let delivered = reveal(&c, &buyer, std::slice::from_ref(&ten), AT).unwrap();
     assert_ne!(delivered[0], codes[0]);
@@ -510,6 +571,7 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
     orders::act(
         &c,
         &buyer,
+        &resolvers(OWNER),
         &oid,
         2,
         orders::Operation::Late,
@@ -539,10 +601,21 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
     let card = issue(&c, &seller, 1000);
     let item = listing(&c, &seller, &card);
     let oid = buy(&c, &buyer, &item);
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
     orders::act(
         &c,
         &seller,
+        &resolvers(OWNER),
         &oid,
         2,
         orders::Operation::Dispute,
@@ -567,6 +640,7 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
         transaction(&c, |tx| orders::buy(
             tx,
             &buyer,
+            &resolvers(OWNER),
             &item,
             1,
             1,
@@ -652,6 +726,7 @@ fn owner_delegates_disputes_and_a_suspended_seller_cannot_sell() {
         transaction(&c, |tx| orders::buy(
             tx,
             &buyer,
+            &resolvers(OWNER),
             &item,
             1,
             1,
@@ -683,36 +758,75 @@ fn public_listings_show_terms_but_never_payment_details() {
     listing(&c, &seller, &large);
     let query = |value: Value| -> read::PublicQuery { serde_json::from_value(value).unwrap() };
 
-    let anonymous = read::public_listings(&c, None, &query(json!({})), AT).unwrap();
+    let anonymous =
+        read::public_listings(&c, None, &resolvers(OWNER), &query(json!({})), AT).unwrap();
     assert_eq!(anonymous["trading"], json!(true));
     assert_eq!(anonymous["items"].as_array().unwrap().len(), 2);
     let text = anonymous.to_string();
     assert!(!text.contains("Reference account A") && !text.contains(&seller.user_id));
     assert_eq!(anonymous["items"][0]["sellerTag"], json!(""));
 
-    let one_face =
-        read::public_listings(&c, Some(&buyer.user_id), &query(json!({"face":100})), AT).unwrap();
+    let one_face = read::public_listings(
+        &c,
+        Some(&buyer.user_id),
+        &resolvers(OWNER),
+        &query(json!({"face":100})),
+        AT,
+    )
+    .unwrap();
     assert_eq!(one_face["items"].as_array().unwrap().len(), 1);
     assert_eq!(one_face["items"][0]["faceMinor"], json!(100));
     assert_ne!(one_face["items"][0]["sellerTag"], json!(""));
     assert_eq!(one_face["items"][0]["mine"], json!(false));
     // Sellers see their own listings exactly as buyers do, marked as theirs.
-    let own = read::public_listings(&c, Some(&seller.user_id), &query(json!({})), AT).unwrap();
+    let own = read::public_listings(
+        &c,
+        Some(&seller.user_id),
+        &resolvers(OWNER),
+        &query(json!({})),
+        AT,
+    )
+    .unwrap();
     let own = own["items"].as_array().unwrap();
     assert_eq!(own.len(), 2);
     assert!(own.iter().all(|item| item["mine"] == json!(true)));
-    assert!(read::public_listings(&c, None, &query(json!({"face":200})), AT).is_err());
+    assert!(
+        read::public_listings(&c, None, &resolvers(OWNER), &query(json!({"face":200})), AT)
+            .is_err()
+    );
 
     // One listing by ID ignores the face filter; one off the market is empty.
     let small_id = one_face["items"][0]["id"].as_str().unwrap().to_owned();
-    let one =
-        read::public_listings(&c, None, &query(json!({"id":small_id,"face":10_000})), AT).unwrap();
+    let one = read::public_listings(
+        &c,
+        None,
+        &resolvers(OWNER),
+        &query(json!({"id":small_id,"face":10_000})),
+        AT,
+    )
+    .unwrap();
     assert_eq!(one["items"].as_array().unwrap().len(), 1);
     assert_eq!(one["items"][0]["id"], json!(small_id));
     assert_eq!(one["items"][0]["purchasable"], json!(true));
-    let none = read::public_listings(&c, None, &query(json!({"id":"missing"})), AT).unwrap();
+    let none = read::public_listings(
+        &c,
+        None,
+        &resolvers(OWNER),
+        &query(json!({"id":"missing"})),
+        AT,
+    )
+    .unwrap();
     assert!(none["items"].as_array().unwrap().is_empty());
-    assert!(read::public_listings(&c, None, &query(json!({"id":"x".repeat(101)})), AT).is_err());
+    assert!(
+        read::public_listings(
+            &c,
+            None,
+            &resolvers(OWNER),
+            &query(json!({"id":"x".repeat(101)})),
+            AT
+        )
+        .is_err()
+    );
     // A card that would not fit the seller's outflow cap stays listed but is
     // not purchasable; the cap itself is never shown.
     c.execute(
@@ -720,7 +834,7 @@ fn public_listings_show_terms_but_never_payment_details() {
         [],
     )
     .unwrap();
-    let capped = read::public_listings(&c, None, &query(json!({})), AT).unwrap();
+    let capped = read::public_listings(&c, None, &resolvers(OWNER), &query(json!({})), AT).unwrap();
     let purchasable = |face: i64| {
         capped["items"]
             .as_array()
@@ -739,7 +853,7 @@ fn public_listings_show_terms_but_never_payment_details() {
     // Pausing wallet transfers is the voucher market's emergency stop.
     c.execute("UPDATE market_wallet_policy SET transfers_paused=1", [])
         .unwrap();
-    let closed = read::public_listings(&c, None, &query(json!({})), AT).unwrap();
+    let closed = read::public_listings(&c, None, &resolvers(OWNER), &query(json!({})), AT).unwrap();
     assert_eq!(closed["trading"], json!(false));
     assert!(closed["items"].as_array().unwrap().is_empty());
 }
@@ -880,7 +994,17 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
     let profile = view(&c, &seller, "paymentProfile", "", AT).unwrap();
     assert_eq!(profile["payment"]["version"], json!(2));
     // The open order keeps the account it was placed under.
-    orders::act(&c, &buyer, &order, 1, orders::Operation::Paid, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &order,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
     let detail = view(&c, &buyer, "order", &order, AT).unwrap();
     assert_eq!(detail["instructions"], json!("Reference account A"));
 
@@ -924,6 +1048,7 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
         transaction(&c, |tx| orders::buy(
             tx,
             &buyer,
+            &resolvers(OWNER),
             &large_listing,
             version,
             1,
@@ -955,6 +1080,7 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
         transaction(&c, |tx| orders::buy(
             tx,
             &buyer,
+            &resolvers(OWNER),
             &large_listing,
             version,
             1,
@@ -1099,7 +1225,17 @@ fn a_dispute_does_not_hide_the_seller_but_an_unanswered_payment_does() {
     let second = issue(&c, &seller, 100);
     assert_eq!(listing(&c, &seller, &second), item);
     let oid = buy(&c, &buyer, &item);
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
     let later = "2026-11-30T01:30:00Z";
     let visible = |who: &AuthSession| {
         view(&c, who, "myListings", "", later).unwrap()["items"][0]["hiddenReason"].clone()
@@ -1108,6 +1244,7 @@ fn a_dispute_does_not_hide_the_seller_but_an_unanswered_payment_does() {
     orders::act(
         &c,
         &seller,
+        &resolvers(OWNER),
         &oid,
         2,
         orders::Operation::Dispute,
@@ -1124,7 +1261,17 @@ fn an_order_escalated_by_silence_still_hides_the_seller() {
     let card = issue(&c, &seller, 100);
     let item = listing(&c, &seller, &card);
     let oid = buy(&c, &buyer, &item);
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
     let later = "2026-12-01T01:00:00Z";
     orders::expire_orders(&c, later).unwrap();
     assert_eq!(
@@ -1139,10 +1286,21 @@ fn a_handler_delivers_even_when_the_buyer_can_no_longer_trade() {
     let card = issue(&c, &seller, 100);
     let item = listing(&c, &seller, &card);
     let oid = buy(&c, &buyer, &item);
-    orders::act(&c, &buyer, &oid, 1, orders::Operation::Paid, None, AT).unwrap();
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &oid,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
     orders::act(
         &c,
         &seller,
+        &resolvers(OWNER),
         &oid,
         2,
         orders::Operation::Dispute,
@@ -1171,4 +1329,621 @@ fn a_handler_delivers_even_when_the_buyer_can_no_longer_trade() {
         "delivered"
     );
     assert_eq!(state(&c, &card), "held");
+}
+
+/// Shows the codes of unused cards and marks them handed to a third party.
+fn hand_off(c: &Connection, a: &AuthSession, ids: &[String]) -> Vec<String> {
+    let shown = transaction(c, |tx| cards::reveal(tx, vault(), a, ids, true, AT)).unwrap();
+    shown["codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+fn ids(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_handed_off_card_cannot_be_listed_or_taken_back_by_its_holder() {
+    let (c, seller, buyer) = fixture(200);
+    let card = issue(&c, &seller, 100);
+    let other = issue(&c, &seller, 100);
+    let code = hand_off(&c, &seller, std::slice::from_ref(&card)).remove(0);
+    // "held" (and the wallet's redeem picker) leave it out; it has its own view.
+    assert_eq!(ids(&own_cards(&c, &seller, "held", 0)), vec![other.clone()]);
+    let handed = own_cards(&c, &seller, "handedOff", 0);
+    assert_eq!(ids(&handed), vec![card.clone()]);
+    assert!(handed["items"][0]["handedOffAt"].is_string());
+    assert_eq!(handed["items"][0]["hasCode"], json!(true));
+    let all = own_cards(&c, &seller, "", 0);
+    assert!(ids(&all).contains(&card));
+    assert_eq!(all["summary"][0]["held"], json!(1));
+    assert_eq!(all["summary"][0]["handedOff"], json!(1));
+    // Listing would replace the code the third party holds: refused by name.
+    save_payment(&c, &seller, 0, &payment("USD")).unwrap();
+    let refused = transaction(&c, |tx| {
+        listings::list_cards(
+            tx,
+            vault(),
+            &seller,
+            &[other.clone(), card.clone()],
+            5_000,
+            AT,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(refused.code(), Some("VOUCHER_HANDED_OFF"));
+    assert_eq!(state(&c, &card), "held");
+    assert_eq!(state(&c, &other), "held");
+    assert!(matches!(
+        transaction(&c, |tx| cards::assign_code(tx, vault(), &card))
+            .unwrap_err()
+            .code(),
+        Some("VOUCHER_HANDED_OFF")
+    ));
+    // Showing the code again is fine and shows the same code.
+    assert_eq!(
+        reveal(&c, &seller, std::slice::from_ref(&card), AT).unwrap(),
+        vec![code.clone()]
+    );
+    // The holder cannot take the value back, by card or by code.
+    assert_eq!(
+        redeem_own(&c, &seller, &card, AT).unwrap_err().code(),
+        Some("VOUCHER_HANDED_OFF")
+    );
+    assert_eq!(
+        redeem_code(&c, &seller, &code, AT).unwrap_err().code(),
+        Some("VOUCHER_HANDED_OFF")
+    );
+    // The third party redeems it, and the holder is told it was handed off.
+    assert_eq!(
+        redeem_code(&c, &buyer, &code, AT).unwrap()["id"],
+        json!(card)
+    );
+    assert_eq!(balance(&c, &buyer), units_from_minor(100).unwrap());
+    let payload: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE recipient_user_id=?1 AND event_kind='voucher_card_redeemed' AND object_id=?2",
+            params![seller.user_id, card],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["handedOff"], json!(true));
+    assert!(ids(&own_cards(&c, &seller, "handedOff", 0)).is_empty());
+    assert_eq!(audit::audit_tx(&c, AT).unwrap(), 0);
+}
+
+#[test]
+fn a_reclaimed_card_lists_again_with_a_new_code() {
+    let (c, seller, buyer) = fixture(100);
+    let card = issue(&c, &seller, 100);
+    let code = hand_off(&c, &seller, std::slice::from_ref(&card)).remove(0);
+    let reclaim = |a: &AuthSession| {
+        transaction(&c, |tx| {
+            cards::reclaim(tx, a, std::slice::from_ref(&card), AT)
+        })
+    };
+    // Only the holder may take it back; doing it twice is harmless.
+    assert!(reclaim(&buyer).is_err());
+    assert_eq!(reclaim(&seller).unwrap()["reclaimed"], json!(1));
+    assert_eq!(reclaim(&seller).unwrap()["reclaimed"], json!(0));
+    assert_eq!(ids(&own_cards(&c, &seller, "held", 0)), vec![card.clone()]);
+    // A reclaim of $500 or more asks for the password, as a reveal does.
+    let action = Action::ReclaimCards {
+        card_ids: vec![card.clone()],
+    };
+    assert!(matches!(action.risk(&c, &seller).unwrap(), Risk::None));
+    // Listing now replaces the code: the third party's copy stops working.
+    listing(&c, &seller, &card);
+    assert_eq!(state(&c, &card), "listed");
+    assert!(matches!(
+        redeem_code(&c, &buyer, &code, AT),
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(audit::audit_tx(&c, AT).unwrap(), 0);
+}
+
+#[test]
+fn the_database_keeps_handed_off_cards_unused() {
+    let (c, seller, _) = fixture(200);
+    let listed = issue(&c, &seller, 100);
+    listing(&c, &seller, &listed);
+    assert!(
+        c.execute(
+            "UPDATE market_voucher_cards SET handed_off_at=?2 WHERE id=?1",
+            params![listed, AT],
+        )
+        .is_err()
+    );
+    let held = issue(&c, &seller, 100);
+    hand_off(&c, &seller, std::slice::from_ref(&held));
+    let listing_id: String = c
+        .query_row(
+            "SELECT listing_id FROM market_voucher_cards WHERE id=?1",
+            params![listed],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        c.execute(
+            "UPDATE market_voucher_cards SET state='listed',listing_id=?2 WHERE id=?1",
+            params![held, listing_id],
+        )
+        .is_err()
+    );
+    assert_eq!(state(&c, &held), "held");
+}
+
+#[test]
+fn the_buyer_allowance_matches_what_an_order_may_take() {
+    let (c, seller, buyer) = fixture(10_000);
+    let check = |minor: i64| {
+        trust::check_buyer_tx(
+            &c,
+            &resolvers(OWNER),
+            &buyer.user_id,
+            &seller.user_id,
+            minor,
+            AT,
+        )
+    };
+    let allowance = trust::buyer_allowance_tx(&c, &buyer.user_id, AT).unwrap();
+    // A new account: $100 per order, one order at a time.
+    assert_eq!(allowance.per_order_minor, 10_000);
+    assert_eq!(allowance.available_minor(), 10_000);
+    assert!(check(10_000).is_ok());
+    assert_eq!(
+        check(10_100).unwrap_err().code(),
+        Some("VOUCHER_ORDER_LIMIT")
+    );
+    let policy = view(&c, &buyer, "policy", "", AT).unwrap();
+    assert_eq!(
+        policy["buyer"],
+        json!({"availableMinor": 10_000, "perOrderMinor": 10_000, "restriction": null})
+    );
+    // The checkout reads the same limit for one listing.
+    let card = issue(&c, &seller, 100);
+    let item = listing(&c, &seller, &card);
+    let spare = issue(&c, &seller, 100);
+    assert_eq!(listing(&c, &seller, &spare), item);
+    let limit = view(&c, &buyer, "buyLimit", &item, AT).unwrap();
+    assert_eq!(
+        (&limit["maxMinor"], &limit["reason"], &limit["openOrders"]),
+        (&json!(10_000), &json!("perOrder"), &json!([]))
+    );
+    // With one order open, nothing more fits until it closes, and the
+    // checkout can lead back to that order.
+    let oid = buy(&c, &buyer, &item);
+    let limit = view(&c, &buyer, "buyLimit", &item, AT).unwrap();
+    assert_eq!(
+        (&limit["maxMinor"], &limit["reason"]),
+        (&json!(0), &json!("openOrders"))
+    );
+    assert_eq!(
+        limit["openOrders"],
+        json!([{"id": oid, "listingId": item, "state": "awaiting_payment"}])
+    );
+    assert!(view(&c, &buyer, "buyLimit", "missing", AT).is_err());
+    let allowance = trust::buyer_allowance_tx(&c, &buyer.user_id, AT).unwrap();
+    assert_eq!((allowance.open_count, allowance.open_minor), (1, 100));
+    assert_eq!(allowance.available_minor(), 0);
+    assert_eq!(check(100).unwrap_err().code(), Some("VOUCHER_ORDER_LIMIT"));
+    assert_eq!(
+        view(&c, &buyer, "policy", "", AT).unwrap()["buyer"]["availableMinor"],
+        json!(0)
+    );
+    // Two slots: what is left of the total, never more than one order's cap.
+    let two = trust::Allowance {
+        per_order_minor: 50_000,
+        slots: 2,
+        open_count: 1,
+        open_minor: 30_000,
+        restriction: None,
+    };
+    assert_eq!(two.available_minor(), 50_000);
+    let two = trust::Allowance {
+        open_minor: 80_000,
+        ..two
+    };
+    assert_eq!(two.available_minor(), 20_000);
+    let restricted = trust::Allowance {
+        restriction: Some(trust::Restriction::FalsePayment),
+        open_count: 0,
+        open_minor: 0,
+        ..two
+    };
+    assert_eq!(restricted.available_minor(), 0);
+    assert_eq!(
+        restricted.view()["restriction"]["reason"],
+        json!("falsePayment")
+    );
+}
+
+#[test]
+fn checkout_and_buy_share_the_wallet_limits_of_both_parties() {
+    let (c, seller, buyer) = fixture(10_000);
+    let mut item = String::new();
+    for _ in 0..3 {
+        let card = issue(&c, &seller, 100);
+        item = listing(&c, &seller, &card);
+    }
+    let checkout = || view(&c, &buyer, "buyLimit", &item, AT).unwrap();
+    let reserve = |quantity| {
+        transaction(&c, |tx| {
+            orders::buy(
+                tx,
+                &buyer,
+                &resolvers(OWNER),
+                &item,
+                1,
+                quantity,
+                unit(&c, &item),
+                "192.0.2.7",
+                AT,
+            )
+        })
+    };
+    c.execute(
+        "UPDATE market_wallet_policy SET transfer_max_minor=200,transfer_daily_max_minor=200",
+        [],
+    )
+    .unwrap();
+    let limit = checkout();
+    assert_eq!(
+        (&limit["stock"], &limit["maxMinor"], &limit["reason"]),
+        (&json!(3), &json!(200), &json!("sellerOutflow"))
+    );
+    assert_eq!(
+        reserve(3).unwrap_err().to_string(),
+        "Shared wallet outflow limit exceeded"
+    );
+    c.execute(
+        "UPDATE market_financial_risk_policy SET incoming_user_day_minor=100",
+        [],
+    )
+    .unwrap();
+    let limit = checkout();
+    assert_eq!(
+        (&limit["maxMinor"], &limit["reason"]),
+        (&json!(100), &json!("buyerIncoming"))
+    );
+    assert_eq!(
+        reserve(2).unwrap_err().code(),
+        Some("WALLET_INCOMING_LIMIT")
+    );
+    assert!(reserve(1).is_ok());
+}
+
+#[test]
+fn each_open_order_says_who_it_waits_on() {
+    let (c, seller, first) = fixture(300);
+    let second = actor(&c, "second-buyer");
+    let third = actor(&c, "third-buyer");
+    let cards: Vec<String> = (0..3).map(|_| issue(&c, &seller, 100)).collect();
+    let item = listing(&c, &seller, &cards[0]);
+    for card in &cards[1..] {
+        listing(&c, &seller, card);
+    }
+    let stage =
+        |oid: &str, time: &str| view(&c, &seller, "order", oid, time).unwrap()["stage"].clone();
+    // The buyer's payment, then the seller's check.
+    let checked = buy(&c, &first, &item);
+    assert_eq!(stage(&checked, AT), json!("awaiting_payment"));
+    orders::act(
+        &c,
+        &first,
+        &resolvers(OWNER),
+        &checked,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(stage(&checked, AT), json!("seller_check"));
+    // A dispute a party opens waits on an independent handler.
+    let disputed = buy(&c, &second, &item);
+    orders::act(
+        &c,
+        &second,
+        &resolvers(OWNER),
+        &disputed,
+        1,
+        orders::Operation::Paid,
+        None,
+        AT,
+    )
+    .unwrap();
+    orders::act(
+        &c,
+        &seller,
+        &resolvers(OWNER),
+        &disputed,
+        2,
+        orders::Operation::Dispute,
+        Some("Bank found no matching receipt"),
+        AT,
+    )
+    .unwrap();
+    assert_eq!(stage(&disputed, AT), json!("handler"));
+    // A late payment reported on a cancelled order waits on a handler's review.
+    let late = buy(&c, &third, &item);
+    orders::act(
+        &c,
+        &third,
+        &resolvers(OWNER),
+        &late,
+        1,
+        orders::Operation::Cancel,
+        None,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(stage(&late, AT), Value::Null);
+    orders::act(
+        &c,
+        &third,
+        &resolvers(OWNER),
+        &late,
+        2,
+        orders::Operation::Late,
+        Some("Paid just after the deadline"),
+        AT,
+    )
+    .unwrap();
+    assert_eq!(stage(&late, AT), json!("late_review"));
+    // An unanswered check is overdue an hour after payment, as `overdue_sql`
+    // counts it, before housekeeping escalates anything.
+    let later = "2026-12-01T01:00:00Z";
+    assert_eq!(stage(&checked, later), json!("seller_overdue"));
+    let overdue = |oid: &str, time: &str| {
+        view(&c, &seller, "order", oid, time).unwrap()["sellerOverdue"].clone()
+    };
+    assert_eq!(overdue(&checked, later), json!(true));
+    // A day of seller silence escalates to a handler; the order still counts
+    // as the seller's lapse, as `overdue_sql` counts it.
+    orders::expire_orders(&c, later).unwrap();
+    assert_eq!(stage(&checked, later), json!("handler"));
+    assert_eq!(overdue(&checked, later), json!(true));
+    // A dispute a party opened waits on the handler, not on a late seller.
+    assert_eq!(stage(&disputed, later), json!("handler"));
+    assert_eq!(overdue(&disputed, later), json!(false));
+    // The list view carries the same stage.
+    let listed = view(&c, &seller, "orders", "", later).unwrap();
+    let staged: Vec<_> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["id"].as_str().unwrap().to_owned(), o["stage"].clone()))
+        .collect();
+    assert!(staged.contains(&(checked.clone(), json!("handler"))));
+    assert!(staged.contains(&(late.clone(), json!("late_review"))));
+}
+
+/// Runs migration 0156's backfill, as the upgrade did for cards whose code
+/// was shown before hand-offs were recorded.
+fn backfill_handoff_reviews(c: &Connection) {
+    let sql = include_str!("../../schema/0156_voucher_handoff.sql");
+    let start = sql
+        .find("UPDATE market_voucher_cards SET handoff_review_at")
+        .unwrap();
+    let end = start + sql[start..].find(';').unwrap();
+    c.execute(&sql[start..end], []).unwrap();
+}
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+#[test]
+fn codes_shown_before_the_upgrade_wait_for_the_holder_to_say_where_they_went() {
+    let (c, seller, buyer) = fixture(500);
+    let shown: Vec<String> = (0..4).map(|_| issue(&c, &seller, 100)).collect();
+    let unseen = issue(&c, &seller, 100);
+    let codes = reveal(&c, &seller, &shown, AT).unwrap();
+    backfill_handoff_reviews(&c);
+    // Only the cards whose code was shown wait, in their own view.
+    let review = own_cards(&c, &seller, "handoffReview", 0);
+    assert_eq!(sorted(ids(&review)), sorted(shown.clone()));
+    assert!(review["items"][0]["handoffReviewAt"].is_string());
+    assert_eq!(
+        ids(&own_cards(&c, &seller, "held", 0)),
+        vec![unseen.clone()]
+    );
+    let all = own_cards(&c, &seller, "", 0);
+    assert_eq!(all["summary"][0]["held"], json!(1));
+    assert_eq!(all["summary"][0]["handoffReview"], json!(4));
+    // Listing (a new code) or the holder's own redemption could void a code
+    // someone else holds: both wait for the holder's answer.
+    save_payment(&c, &seller, 0, &payment("USD")).unwrap();
+    let refused = transaction(&c, |tx| {
+        listings::list_cards(tx, vault(), &seller, &shown[..1], 5_000, AT)
+    })
+    .unwrap_err();
+    assert_eq!(refused.code(), Some("VOUCHER_HANDOFF_UNCONFIRMED"));
+    assert_eq!(
+        redeem_own(&c, &seller, &shown[0], AT).unwrap_err().code(),
+        Some("VOUCHER_HANDOFF_UNCONFIRMED")
+    );
+    assert_eq!(
+        redeem_code(&c, &seller, &codes[0], AT).unwrap_err().code(),
+        Some("VOUCHER_HANDOFF_UNCONFIRMED")
+    );
+    let resolve = |a: &AuthSession, cards: &[String], handed_off: bool| {
+        transaction(&c, |tx| {
+            cards::resolve_handoff(tx, a, cards, handed_off, AT)
+        })
+    };
+    // Only the holder answers. "Still mine" returns the card to ordinary
+    // stock; answering twice is harmless.
+    assert!(resolve(&buyer, &shown[..1], false).is_err());
+    assert_eq!(
+        resolve(&seller, &shown[..1], false).unwrap()["resolved"],
+        json!(1)
+    );
+    assert_eq!(
+        resolve(&seller, &shown[..1], false).unwrap()["resolved"],
+        json!(0)
+    );
+    assert!(resolve(&seller, &shown[..1], true).is_err());
+    assert!(redeem_own(&c, &seller, &shown[0], AT).is_ok());
+    // "Handed off" marks the card as a hand-off reveal would.
+    assert_eq!(
+        resolve(&seller, &shown[1..2], true).unwrap()["handedOff"],
+        json!(true)
+    );
+    assert_eq!(
+        ids(&own_cards(&c, &seller, "handedOff", 0)),
+        vec![shown[1].clone()]
+    );
+    assert!(resolve(&seller, &shown[1..2], false).is_err());
+    // Showing a code again as a hand-off settles it too, and the receipt says
+    // the cards are now marked; a plain view says they are not.
+    let receipt = transaction(&c, |tx| {
+        cards::reveal(tx, vault(), &seller, &shown[2..3], true, AT)
+    })
+    .unwrap();
+    assert_eq!(receipt["handedOff"], json!(true));
+    let plain = transaction(&c, |tx| {
+        cards::reveal(
+            tx,
+            vault(),
+            &seller,
+            std::slice::from_ref(&unseen),
+            false,
+            AT,
+        )
+    })
+    .unwrap();
+    assert_eq!(plain["handedOff"], json!(false));
+    // Whoever holds a code still under review redeems it; the review ends.
+    assert_eq!(
+        redeem_code(&c, &buyer, &codes[3], AT).unwrap()["id"],
+        json!(shown[3])
+    );
+    assert!(ids(&own_cards(&c, &seller, "handoffReview", 0)).is_empty());
+    // Settling a review asks for the password at the same amounts a reveal does.
+    let action = Action::ResolveHandoff {
+        card_ids: vec![shown[1].clone()],
+        handed_off: false,
+    };
+    assert!(matches!(action.risk(&c, &seller).unwrap(), Risk::None));
+    assert_eq!(audit::audit_tx(&c, AT).unwrap(), 0);
+}
+
+#[test]
+fn an_order_needs_someone_independent_to_settle_a_dispute() {
+    let (c, seller, buyer) = fixture(100);
+    let card = issue(&c, &seller, 100);
+    let item = listing(&c, &seller, &card);
+    let price = unit(&c, &item);
+    // The Owner is selling: no one else could decide a dispute.
+    let owner = Some("issuer@example.test");
+    assert!(
+        !trust::has_independent_resolver_tx(&c, &resolvers(owner), &buyer.user_id, &seller.user_id)
+            .unwrap()
+    );
+    let order = |owner: Option<&str>| {
+        transaction(&c, |tx| {
+            orders::buy(
+                tx,
+                &buyer,
+                &resolvers(owner),
+                &item,
+                1,
+                1,
+                price,
+                "192.0.2.7",
+                AT,
+            )
+        })
+    };
+    assert_eq!(
+        order(owner).unwrap_err().code(),
+        Some("VOUCHER_NO_INDEPENDENT_HANDLER")
+    );
+    // The market and the checkout say so before the buyer tries.
+    let public = |owner: Option<&str>| {
+        let query = serde_json::from_value(json!({})).unwrap();
+        read::public_listings(&c, Some(&buyer.user_id), &resolvers(owner), &query, AT).unwrap()
+    };
+    assert_eq!(public(owner)["items"][0]["purchasable"], json!(false));
+    assert_eq!(public(OWNER)["items"][0]["purchasable"], json!(true));
+    let limit = |owner: Option<&str>| {
+        let query = serde_json::from_value(json!({"view": "buyLimit", "id": item})).unwrap();
+        read::get(&c, &buyer, &resolvers(owner), &query, false, None, AT).unwrap()
+    };
+    assert_eq!(
+        (&limit(owner)["maxMinor"], &limit(owner)["reason"]),
+        (&json!(0), &json!("noResolver"))
+    );
+    c.execute(
+        "UPDATE users SET email_verified_at=NULL WHERE email_normalized='owner@example.test'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(public(OWNER)["items"][0]["purchasable"], json!(false));
+    assert_eq!(limit(OWNER)["reason"], json!("noResolver"));
+    assert_eq!(
+        order(OWNER).unwrap_err().code(),
+        Some("VOUCHER_NO_INDEPENDENT_HANDLER")
+    );
+    c.execute(
+        "UPDATE users SET email_verified_at=?1 WHERE email_normalized='owner@example.test'",
+        params![AT],
+    )
+    .unwrap();
+    // An independent dispute handler can decide it instead.
+    actor(&c, "handler");
+    trust::set_dispute_handler_tx(&c, &seller.user_id, "handler@example.test", 0, true, AT)
+        .unwrap();
+    assert_eq!(limit(owner)["reason"], json!("perOrder"));
+    let oid = order(owner).unwrap()["id"].as_str().unwrap().to_owned();
+    let flagged = |owner: Option<&str>| {
+        let query = serde_json::from_value(json!({"view": "order", "id": oid})).unwrap();
+        read::get(&c, &buyer, &resolvers(owner), &query, false, None, AT).unwrap()["noResolver"]
+            .clone()
+    };
+    assert_eq!(flagged(owner), json!(false));
+    let current_admins = std::collections::HashSet::from(["issuer@example.test".into()]);
+    let without_handler = trust::Resolvers::new(owner, &current_admins);
+    let query = serde_json::from_value(json!({"view": "order", "id": oid})).unwrap();
+    assert_eq!(
+        read::get(&c, &buyer, &without_handler, &query, false, None, AT).unwrap()["noResolver"],
+        json!(true)
+    );
+    // Once the handler steps down the open order is flagged, and its buyer
+    // may cancel it past the free-cancel window without an unpaid strike.
+    trust::set_dispute_handler_tx(&c, &seller.user_id, "handler@example.test", 1, false, AT)
+        .unwrap();
+    assert_eq!(flagged(owner), json!(true));
+    assert_eq!(flagged(OWNER), json!(false));
+    let late = "2026-11-30T00:20:00Z";
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(owner),
+        &oid,
+        1,
+        orders::Operation::Cancel,
+        None,
+        late,
+    )
+    .unwrap();
+    let strikes: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM market_financial_risk_events WHERE subject_id=?1 AND kind=?2",
+            params![buyer.user_id, trust::UNPAID_STRIKE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(strikes, 0);
 }

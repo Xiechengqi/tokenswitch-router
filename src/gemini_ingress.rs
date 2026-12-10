@@ -117,7 +117,11 @@ pub fn normalize_descriptor(share: &mut ShareDescriptor) {
         share.model_health.gemini.clear();
     }
     if active.is_none() {
-        share.bindings.remove("gemini");
+        if share.bindings.remove("gemini").is_some()
+            && let Some(configured) = share.configured_support.as_mut()
+        {
+            configured.gemini = false;
+        }
         if share.app_type == "gemini"
             && let Some((app, id)) = share.bindings.iter().next()
         {

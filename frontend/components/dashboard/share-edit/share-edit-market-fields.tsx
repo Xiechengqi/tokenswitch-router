@@ -5,10 +5,8 @@ import * as React from "react";
 import { isOfficialRuntime, runtimeModelSummary, type TFn } from "@/components/dashboard/share-dashboard-utils";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import type { ShareAppRuntimes, ShareUpstreamProvider, ShareView } from "@/lib/types";
-import { SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
-import {
-  type ShareEditDraft,
-} from "./share-edit-draft";
+import { SHARE_APP_LABELS, shareSelectableApps, type CoreShareApp } from "@/lib/share-app";
+import { shareAppsUpgradeRequired, type ShareEditDraft } from "./share-edit-draft";
 import { ShareEditSection } from "./share-edit-section";
 import {
   ShareRequestedModelBlocksPanel,
@@ -32,6 +30,15 @@ function providerTitle(runtime?: ShareUpstreamProvider) {
   const title = String(runtime?.providerName || runtime?.kind || runtime?.providerType || "").trim();
   if (!title || looksLikeEmail(title)) return "";
   return title;
+}
+
+// Selected on the Share but not callable: the Client turned this App off on
+// the Provider. Effective Apps = Share Apps ∩ Provider-available Apps.
+function clientDisabledApp(share: ShareView, app: CoreShareApp) {
+  if (share.configuredSupport?.[app] && share.support?.[app] === false) return true;
+  const providers = share.appProviders?.[app] || [];
+  const current = providers.find((provider) => provider.isCurrent) ?? providers[0];
+  return current?.enabled === false;
 }
 
 export type ShareEditMarketFieldsProps = {
@@ -63,6 +70,8 @@ export function ShareEditMarketFields({
   onDescriptionChange,
   onDraftChange,
 }: ShareEditMarketFieldsProps) {
+  const appsUpgradeRequired = shareAppsUpgradeRequired(share);
+  const selectableApps = shareSelectableApps(share);
   return (
     <>
       <div className="grid gap-1">
@@ -82,14 +91,15 @@ export function ShareEditMarketFields({
 
       <ShareEditSection title={t("dashboard.shareEdit.section.market")}>
         <div className="grid grid-cols-3 gap-2">
-          {activeShareApps.map((app) => {
+          {selectableApps.map((app) => {
             const runtime = share.appRuntimes?.[app as keyof ShareAppRuntimes];
             const title = providerTitle(runtime);
             const hint = providerHint(runtime);
             const models = runtimeModelSummary(runtime, t("dashboard.shareEdit.passthrough"));
             const enabled = Boolean(draft.enabledApps[app]);
             const lastEnabled =
-              enabled && !activeShareApps.some((other) => other !== app && draft.enabledApps[other]);
+              enabled && !selectableApps.some((other) => other !== app && draft.enabledApps[other]);
+            const disabledOnClient = enabled && clientDisabledApp(share, app);
             return (
               <Checkbox
                 key={app}
@@ -97,11 +107,11 @@ export function ShareEditMarketFields({
                   enabled ? "bg-emerald-50 text-slate-900" : "bg-slate-50 text-slate-500"
                 }`}
                 isSelected={enabled}
-                isDisabled={disabled || lastEnabled}
+                isDisabled={disabled || lastEnabled || appsUpgradeRequired}
                 aria-label={t("dashboard.shareEdit.appApiToggle", { app: SHARE_APP_LABELS[app] })}
                 onChange={(value: boolean) => {
                   onDraftChange((current) => {
-                    if (!value && !activeShareApps.some((other) => other !== app && current.enabledApps[other])) {
+                    if (!value && !selectableApps.some((other) => other !== app && current.enabledApps[other])) {
                       return current;
                     }
                     return {
@@ -123,6 +133,11 @@ export function ShareEditMarketFields({
                           {SHARE_APP_LABELS[app]} API
                         </span>
                         {title ? <span className="truncate text-xs text-slate-500">{title}</span> : null}
+                        {disabledOnClient ? (
+                          <span className="text-xs font-medium text-amber-700">
+                            {t("dashboard.shareEdit.appDisabledOnClient")}
+                          </span>
+                        ) : null}
                       </div>
                       <div className={`mt-0.5 whitespace-normal break-all text-[11px] ${enabled ? "text-slate-500" : "text-slate-400"}`}>
                         {[hint, models].filter(Boolean).join(" · ") || t("dashboard.noCurrentNode")}
@@ -135,6 +150,9 @@ export function ShareEditMarketFields({
           })}
           {appApiInvalid ? (
             <span className="col-span-3 text-xs text-red-600">{t("dashboard.shareEdit.appApiRequired")}</span>
+          ) : null}
+          {appsUpgradeRequired ? (
+            <span className="col-span-3 text-xs text-amber-700">{t("dashboard.shareEdit.appUpgradeRequired")}</span>
           ) : null}
         </div>
         <div className="border-t border-slate-200/80 pt-3">

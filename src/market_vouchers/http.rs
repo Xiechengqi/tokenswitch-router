@@ -1,7 +1,7 @@
 use super::*;
 use crate::{ServerState, market_finance_auth as auth};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, header},
     routing::get,
@@ -42,29 +42,41 @@ async fn public_read(
         .await
         .ok()
         .flatten();
+    let admins = s.dynamic.read().await.admin_emails.clone();
+    let resolvers = trust::Resolvers::new(s.config.router_owner_email.as_deref(), &admins);
     let c = s.store.conn.lock().await;
     reply(read::public_listings(
         &c,
         a.as_ref().map(|a| a.user_id.as_str()),
+        &resolvers,
         &q,
         &crate::market_wallet::now(),
     )?)
 }
 async fn user_read(
     State(s): State<ServerState>,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     h: HeaderMap,
     Query(q): Query<read::Query>,
 ) -> Reply {
     let a = crate::api::resolve_router_session(&s, &h)
         .await?
         .ok_or_else(|| AppError::Unauthorized("Login required".into()))?;
+    let ip = peer.map(|Extension(ConnectInfo(peer))| {
+        crate::client_meta::extract_client_metadata(&h, peer)
+            .ip
+            .unwrap_or_else(|| peer.ip().to_string())
+    });
+    let admins = s.dynamic.read().await.admin_emails.clone();
+    let resolvers = trust::Resolvers::new(s.config.router_owner_email.as_deref(), &admins);
     let c = s.store.conn.lock().await;
     reply(read::get(
         &c,
         &a,
+        &resolvers,
         &q,
         false,
-        &Default::default(),
+        ip.as_deref(),
         &crate::market_wallet::now(),
     )?)
 }
@@ -75,11 +87,8 @@ async fn admin_read(
 ) -> Reply {
     let a = crate::api::require_admin_session(&s, &h).await?;
     let owner = crate::api::is_finance_owner(&s.config, &a.email);
-    let admins = if owner && q.view == "handlers" {
-        s.dynamic.read().await.admin_emails.clone()
-    } else {
-        Default::default()
-    };
+    let admins = s.dynamic.read().await.admin_emails.clone();
+    let resolvers = trust::Resolvers::new(s.config.router_owner_email.as_deref(), &admins);
     let c = s.store.conn.lock().await;
     if !owner {
         let allowed = trust::dispute_handler_tx(&c, &a.user_id)?;
@@ -100,9 +109,10 @@ async fn admin_read(
     reply(read::get(
         &c,
         &a,
+        &resolvers,
         &q,
         true,
-        &admins,
+        None,
         &crate::market_wallet::now(),
     )?)
 }
@@ -191,6 +201,8 @@ async fn user_write(
         .ip
         .unwrap_or_else(|| peer.ip().to_string());
     let vault = &s.market_payments;
+    let admins = s.dynamic.read().await.admin_emails.clone();
+    let resolvers = trust::Resolvers::new(s.config.router_owner_email.as_deref(), &admins);
     // Checking the QR image is the costly part of a payment setup; do it
     // before queueing for the database lock.
     let payment = match &input {
@@ -238,7 +250,14 @@ async fn user_write(
                 }
                 Action::RedeemCode { code } => cards::redeem_code(c, vault, &a, code, &ip, t),
                 Action::RedeemCards { card_ids } => cards::redeem_cards(c, &a, card_ids, t),
-                Action::RevealCodes { card_ids } => cards::reveal(c, vault, &a, card_ids, t),
+                Action::RevealCodes { card_ids, hand_off } => {
+                    cards::reveal(c, vault, &a, card_ids, *hand_off, t)
+                }
+                Action::ReclaimCards { card_ids } => cards::reclaim(c, &a, card_ids, t),
+                Action::ResolveHandoff {
+                    card_ids,
+                    handed_off,
+                } => cards::resolve_handoff(c, &a, card_ids, *handed_off, t),
                 Action::SavePayment { version, .. } => {
                     let payment = payment
                         .as_ref()
@@ -259,13 +278,32 @@ async fn user_write(
                     version,
                     quantity,
                     price_minor,
-                } => orders::buy(c, &a, listing_id, *version, *quantity, *price_minor, &ip, t),
+                } => orders::buy(
+                    c,
+                    &a,
+                    &resolvers,
+                    listing_id,
+                    *version,
+                    *quantity,
+                    *price_minor,
+                    &ip,
+                    t,
+                ),
                 Action::Order {
                     order_id,
                     version,
                     operation,
                     note,
-                } => orders::act(c, &a, order_id, *version, *operation, note.as_deref(), t),
+                } => orders::act(
+                    c,
+                    &a,
+                    &resolvers,
+                    order_id,
+                    *version,
+                    *operation,
+                    note.as_deref(),
+                    t,
+                ),
             }
         },
         miss,

@@ -133,6 +133,15 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       else if (path === "/v1/notifications") body = { items: [], nextCursor: null, unread: 0, readThrough: null };
       else if (path === "/v1/client-market/online/listings") body = {listings:[listing]};
       else if (path === "/v1/client-market/online/leases") body = {leases};
+      else if (path === "/v1/clients/online-client/online-calendar") {
+        body = {
+          installationId: listing.installationId,
+          timezone: "UTC",
+          startDate: "2026-10-01",
+          endDate: "2026-10-01",
+          days: [{ date: "2026-10-01", onlineMinutes: 79, observedMinutes: 80, onlineRate: 98.75 }],
+        };
+      }
       else if (path === "/v1/client-market/online/installations/online-client/quote") {
         const input = req.postDataJSON();
         assert.equal(input.revision,listing.revision);
@@ -242,7 +251,8 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     await checkout.getByText(/8 min 18 sec/).first().waitFor();
     assert.equal(await checkout.getByRole("checkbox", { name: /renew/i }).count(), 0);
     await checkout.getByRole("button", { name: "Start trial" }).waitFor();
-    await checkout.getByRole("radio", { name: /Keep after trial/ }).check();
+    await checkout.getByText("Keep after trial", { exact: true }).click();
+    assert.equal(await checkout.getByRole("radio", { name: /Keep after trial/ }).isChecked(), true);
     await checkout.getByText(/short\.$/).waitFor();
     assert.equal(await checkout.getByText(/Add .* to continue/).count(), 0);
     if (captureScreenshots) await checkout.screenshot({ path: artifacts + "/paid-checkout.png" });
@@ -252,8 +262,9 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       page.waitForResponse(
         (r) => r.url().endsWith("/quote") && r.request().postDataJSON().autoRenew === true,
       ),
-      renewal.check(),
+      renewal.press("Space"),
     ]);
+    assert.equal(await renewal.isChecked(), true);
     assert.equal(commits.length, 0);
     await checkout.getByRole("button", { name: "Cover shortfall" }).click();
     await checkout.getByText(/Add .* to continue/).waitFor();

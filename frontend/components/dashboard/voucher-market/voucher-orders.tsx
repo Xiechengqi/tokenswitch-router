@@ -12,12 +12,15 @@ import {
   multiplierText,
   rateText,
   voucherNow,
+  voucherOrderLane,
   voucherRead,
+  voucherWaiting,
   type Order,
   type OrderDetail,
   type OrderEvent,
   type VoucherCommand,
   type VoucherPage,
+  type VoucherWaiting,
 } from "@/lib/market-vouchers";
 import { Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -36,24 +39,7 @@ import {
   type Actions,
 } from "./voucher-controls";
 
-const OPEN_ORDER = ["awaiting_payment", "paid", "disputed"];
-const WAITING: Record<"buyer" | "seller", string[]> = {
-  buyer: ["awaiting_payment"],
-  seller: ["paid", "disputed"],
-};
-/** For a tab badge: orders on a page that wait on the caller (a buyer's
- * unpaid ones, a seller's paid or disputed ones), and whether any order is
- * still moving (either side may act next). */
-export type VoucherWaiting = { waiting: number; open: boolean };
-export function voucherWaiting(
-  items: readonly Order[],
-  role: "buyer" | "seller",
-): VoucherWaiting {
-  return {
-    waiting: items.filter((o) => WAITING[role].includes(o.state)).length,
-    open: items.some((o) => OPEN_ORDER.includes(o.state)),
-  };
-}
+export { voucherWaiting, type VoucherWaiting };
 
 export function VoucherOrders({
   work,
@@ -95,6 +81,8 @@ export function VoucherOrders({
   const ids = React.useId();
   const allId = `${ids}-all`,
     attentionId = `${ids}-attention`,
+    handlerId = `${ids}-handler`,
+    lateId = `${ids}-late`,
     restId = `${ids}-rest`;
   const [query, setQuery] = React.useState(""),
     [search, setSearch] = React.useState(""),
@@ -152,13 +140,19 @@ export function VoucherOrders({
       : [opened, ...list.items]
     : list.items;
   // Orders waiting on this user come first: a buyer who still has to pay, a
-  // seller who has to check a payment. Handlers see every case as theirs.
-  const needsMe = (o: Order) =>
-    !admin &&
-    ((o.role === "buyer" && o.state === "awaiting_payment") ||
-      (o.role === "seller" && ["paid", "disputed"].includes(o.state)));
+  // seller who has to check a payment (overdue ones marked). Disputes an
+  // independent handler decides and late payments under review follow in
+  // their own groups. Handlers see every case as theirs, ungrouped.
+  const lane = (o: Order) => (admin ? null : voucherOrderLane(o));
+  const needsMe = (o: Order) => {
+    const at = lane(o);
+    return at === "pay" || at === "check";
+  };
   const attention = rows.filter(needsMe);
-  const rest = admin ? rows : rows.filter((o) => !needsMe(o));
+  const withHandler = rows.filter((o) => lane(o) === "handler");
+  const lateReview = rows.filter((o) => lane(o) === "late");
+  const rest = rows.filter((o) => lane(o) === null);
+  const grouped = rows.length - rest.length > 0;
   const title = casesOnly
     ? t("Cases", "争议案件")
     : role === "buyer"
@@ -173,6 +167,8 @@ export function VoucherOrders({
         ? t("Check the payment", "待你确认收款")
         : t("Needs you", "待你处理");
   const restTitle = t("Other orders", "其他订单");
+  const handlerTitle = t("With an independent handler", "待独立处理人");
+  const lateTitle = t("Late payment review", "迟付核对");
   const empty = !list.loading && !rows.length && !list.error && !id;
   const hidden = hideEmpty && empty && !query;
   if (hidden && children === undefined) return null;
@@ -213,6 +209,11 @@ export function VoucherOrders({
           )}
         >
           {status(o.state)}
+          {!admin && (o.sellerOverdue ?? o.stage === "seller_overdue") ? (
+            <span className="block text-xs font-semibold text-rose-700">
+              {t("Overdue", "已逾期")}
+            </span>
+          ) : null}
         </span>
       ),
     },
@@ -285,7 +286,15 @@ export function VoucherOrders({
       <h2 id={allId} className={heading}>
         {title}
         {/* With a lane above, this toolbar heads the other orders only. */}
-        <Count value={list.next ? 0 : children !== undefined ? rest.length : list.items.length} />
+        <Count
+          value={
+            list.next
+              ? 0
+              : children !== undefined
+                ? rows.length - attention.length
+                : list.items.length
+          }
+        />
       </h2>
       <label className="ml-auto flex h-9 w-56 min-w-0 shrink grow items-center gap-1.5 rounded-md border border-input bg-white px-2.5 text-sm shadow-sm hover:border-slate-400 focus-within:outline focus-within:outline-2 focus-within:outline-offset-[-2px] focus-within:outline-ring sm:grow-0">
         <Search className="size-3.5 shrink-0 text-slate-400" aria-hidden />
@@ -327,6 +336,43 @@ export function VoucherOrders({
       {table(attention, attentionTitle)}
     </section>
   ) : null;
+  /** A group of orders that wait on someone else, under its own heading. */
+  const group = (items: Order[], headingId: string, label: string) =>
+    items.length ? (
+      <section aria-labelledby={headingId} className="grid gap-2">
+        <h3 id={headingId} className={heading}>
+          {label}
+          <Count value={list.next ? 0 : items.length} />
+        </h3>
+        {table(items, label)}
+      </section>
+    ) : null;
+  const pendingGroups =
+    withHandler.length || lateReview.length ? (
+      <>
+        {group(withHandler, handlerId, handlerTitle)}
+        {group(lateReview, lateId, lateTitle)}
+      </>
+    ) : null;
+  /** The rest after the pending groups; titled only when groups sit above. */
+  const restGroup = (divided: boolean) =>
+    rest.length ? (
+      <section
+        aria-labelledby={grouped ? restId : allId}
+        className={cn(
+          "grid min-w-0 gap-2",
+          divided && grouped && "border-t border-slate-200 pt-5",
+        )}
+      >
+        {grouped ? (
+          <h3 id={restId} className={heading}>
+            {restTitle}
+            <Count value={list.next ? 0 : rest.length} />
+          </h3>
+        ) : null}
+        {table(rest, grouped ? restTitle : title)}
+      </section>
+    ) : null;
   const emptyNote = empty && (
     <div className={emptyState}>
       <p>
@@ -353,9 +399,10 @@ export function VoucherOrders({
           >
             {toolbar}
             {linkStatus}
-            {table(rest, title)}
+            {pendingGroups}
+            {pendingGroups ? restGroup(false) : table(rest, title)}
             {emptyNote}
-            {!rest.length && attention.length > 0 && !list.loading ? (
+            {!rest.length && !pendingGroups && attention.length > 0 && !list.loading ? (
               <p className="text-sm text-slate-500">
                 {t(
                   "Every order is waiting on you above.",
@@ -373,23 +420,17 @@ export function VoucherOrders({
       {toolbar}
       {linkStatus}
       {attentionLane}
-      {rest.length ? (
-        <section
-          aria-labelledby={attention.length ? restId : allId}
+      {pendingGroups ? (
+        <div
           className={cn(
-            "grid min-w-0 gap-2",
+            "grid min-w-0 gap-4",
             attention.length > 0 && "border-t border-slate-200 pt-5",
           )}
         >
-          {attention.length ? (
-            <h3 id={restId} className={heading}>
-              {restTitle}
-              <Count value={list.next ? 0 : rest.length} />
-            </h3>
-          ) : null}
-          {table(rest, attention.length ? restTitle : title)}
-        </section>
+          {pendingGroups}
+        </div>
       ) : null}
+      {restGroup(true)}
       {emptyNote}
       <PageEnd list={list} />
     </div>
@@ -652,14 +693,21 @@ function OrderView({
           ) : null}
         </p>
       )}
-      {!admin && buyer && awaiting && (
+      {!admin && buyer && awaiting && order.noResolver ? (
+        <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+          {t(
+            "Pause payment. This order has no independent dispute handler. If you have not paid, you can cancel without an unpaid-order record. If you already paid, declare it and keep your receipt.",
+            "请暂缓转账。本单暂缺独立处理人。未付款可直接取消，不计入未付款记录。若已转账，请点击「我已付款」并保留凭证。",
+          )}
+        </p>
+      ) : !admin && buyer && awaiting ? (
         <p className="text-xs leading-5 text-slate-500">
           {t(
             "Cancelling within 5 minutes of ordering is free. Later cancellations and expired orders count as unpaid; 5 within 24 hours pause buying for 3 hours.",
             "下单 5 分钟内取消不计入记录；之后取消或超时未付款计为未付款，24 小时内累计 5 笔将暂停下单 3 小时。",
           )}
         </p>
-      )}
+      ) : null}
       {awaiting && clock >= deadline && (
         <p
           role="status"
@@ -677,7 +725,7 @@ function OrderView({
         </p>
       )}
       {order.instructions &&
-        ((awaiting && clock < deadline) || reviewable || late) && (
+        ((awaiting && clock < deadline && !order.noResolver) || reviewable || late) && (
           <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <h3 className="min-w-0 font-semibold text-slate-900">

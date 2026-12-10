@@ -1,6 +1,7 @@
 import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
 import { ServerClock } from "@/lib/server-clock";
 import { ApiError, parseJson } from "@/lib/api";
+import { sameLoginContext } from "@/lib/password-auth";
 
 const USER = "/v1/market-wallet/vouchers";
 const ADMIN = "/v1/admin/market-finance/vouchers";
@@ -27,6 +28,40 @@ export type VoucherAccess = {
   remainingIssueMinor: number;
   outflowsOpen: boolean;
   pricing: VoucherPricing;
+  /** What the caller may buy now. Missing from servers older than this field. */
+  buyer?: VoucherBuyerAllowance;
+};
+/** Why the account may not place new orders now (`VOUCHER_BUYER_RESTRICTED`). */
+export type VoucherBuyerRestriction =
+  | { reason: "falsePayment" }
+  | { reason: "unpaid"; limit: number; until: string };
+/**
+ * The face value the caller may reserve in their next order: the per-order
+ * cap less what their open orders already hold, 0 while every order slot is
+ * taken or buying is restricted. Checkout also reads the listing's limits.
+ */
+export type VoucherBuyerAllowance = {
+  availableMinor: number;
+  perOrderMinor: number;
+  restriction: VoucherBuyerRestriction | null;
+};
+export type VoucherOrderLimitReason =
+  | "perOrder"
+  | "openOrders"
+  | "restricted"
+  | "sellerExposure"
+  | "noResolver"
+  | "sellerOutflow"
+  | "buyerIncoming"
+  | "unavailable"
+  | "orderSlots"
+  | "attempts";
+export type VoucherCheckout = {
+  maxMinor: number;
+  stock: number;
+  reason: VoucherOrderLimitReason;
+  restriction: VoucherBuyerRestriction | null;
+  openOrders: { id: string; listingId: string; state: string }[];
 };
 export type VoucherCardState = "held" | "listed" | "locked" | "redeemed" | "exported";
 export type Card = {
@@ -55,11 +90,21 @@ export type Card = {
   effectiveBps?: number;
   /** The delivered order the caller bought it in. */
   sourceOrderId?: string | null;
+  /**
+   * The holder marked its code as handed to someone off the platform. Until
+   * taken back (`reclaimCards`) it cannot be listed or redeemed by the holder.
+   */
+  handedOffAt?: string | null;
+  /** An old export whose holder still needs to confirm where the code went. */
+  handoffReviewAt?: string | null;
 };
-/** Cards the caller holds now, per face (`held`/`listed` exclude frozen). */
+/** Cards the caller holds now, per face (`held`/`listed` exclude frozen;
+ * `held` also excludes cards handed off, counted in `handedOff`). */
 export type VoucherCardSummary = {
   faceMinor: number;
   held: number;
+  handedOff: number;
+  handoffReview?: number;
   listed: number;
   locked: number;
   frozen: number;
@@ -96,6 +141,7 @@ export type Listing = Pick<VoucherPayment, "currency" | "method"> & {
   hiddenReason?: ListingHiddenReason | null;
   /** Public listings: false while the seller temporarily cannot sell (shown, not buyable). Missing means true. */
   purchasable?: boolean;
+  noResolver?: boolean;
 };
 export type Order = {
   id: string;
@@ -113,7 +159,26 @@ export type Order = {
   version: number;
   lateState: string | null;
   role: "buyer" | "seller" | "handler";
+  /** Who an open order waits on; null once nothing is pending. */
+  stage: VoucherOrderStage | null;
+  /** Paid order left unanswered, including one that moved to a handler. */
+  sellerOverdue?: boolean;
+  /** An unpaid order with no dispute handler eligible to act. */
+  noResolver?: boolean;
 };
+/**
+ * - `awaiting_payment`: the buyer has to pay.
+ * - `seller_check`: the buyer declared payment; the seller checks it.
+ * - `seller_overdue`: the seller's check is overdue; it pauses new orders.
+ * - `handler`: an independent handler decides a dispute.
+ * - `late_review`: a late payment case on a closed order.
+ */
+export type VoucherOrderStage =
+  | "awaiting_payment"
+  | "seller_check"
+  | "seller_overdue"
+  | "handler"
+  | "late_review";
 export type OrderDetail = Order & {
   restricted: boolean;
   instructions: string | null;
@@ -145,6 +210,8 @@ export type Receipt = {
   quantity?: number;
   /** `revealCodes`; a replayed receipt has none, so show the codes again. */
   codes?: VoucherCode[];
+  /** `revealCodes`: every returned card is marked as handed off. */
+  handedOff?: boolean;
   /** `listCards`: the price tiers the cards joined. */
   listings?: string[];
 };
@@ -162,15 +229,21 @@ export type VoucherCommand =
   /** Any card's code, the caller's or not; held, listed and exported cards redeem. */
   | { action: "redeemCode"; code: string }
   | { action: "redeemCards"; cardIds: string[] }
-  /** Unused cards only: one flip, or an export (≥ $500 asks for the password). */
-  | { action: "revealCodes"; cardIds: string[] }
+  /**
+   * Unused cards only: one flip, or an export (≥ $500 asks for the password).
+   * `handOff` marks the cards as handed to someone off the platform.
+   */
+  | { action: "revealCodes"; cardIds: string[]; handOff?: boolean }
+  | { action: "resolveHandoff"; cardIds: string[]; handedOff: boolean }
+  /** Handed-off cards back into ordinary stock; listing them then voids the old code. */
+  | { action: "reclaimCards"; cardIds: string[] }
   | { action: "savePayment"; version: number; payment: VoucherPayment }
   /** Unused cards go on sale at a price tier; each gets a new code. */
   | { action: "listCards"; cardIds: string[]; multiplierBps: number }
   | { action: "repriceCards"; cardIds: string[]; multiplierBps: number }
   | { action: "unlistCards"; cardIds: string[] }
   /** `priceMinor`: the unit price the buyer saw; a rate move since refuses the order. */
-  | { action: "buy"; listingId: string; version: number; quantity: number; priceMinor: number }
+  | VoucherBuy
   | {
       action: "order";
       orderId: string;
@@ -189,6 +262,13 @@ export type VoucherCommand =
     }
   | { action: "handler"; email: string; version: number; enabled: boolean }
   | { action: "suspend"; userId: string; version: number; suspended: boolean; reason: string };
+export type VoucherBuy = {
+  action: "buy";
+  listingId: string;
+  version: number;
+  quantity: number;
+  priceMinor: number;
+};
 /** Owner-only: independent administrators allowed to resolve voucher disputes. */
 export type VoucherHandler = {
   userId: string;
@@ -246,8 +326,14 @@ function validReceipt(value: Receipt, command?: VoucherCommand) {
       ))
   )
     throw new Error("Incomplete codes. Flip the card again.");
+  if (command?.action === "revealCodes" && command.handOff && !value.replayed && value.handedOff !== true)
+    throw new Error("The handoff could not be confirmed. Check your cards before giving out the codes.");
   return value;
 }
+const buyLimitReasons = new Set<VoucherOrderLimitReason>([
+  "perOrder", "openOrders", "restricted", "sellerExposure", "noResolver",
+  "sellerOutflow", "buyerIncoming", "unavailable", "orderSlots", "attempts",
+]);
 export async function voucherRead<T>(
   view: string,
   query: Record<string, string> = {},
@@ -274,6 +360,15 @@ export async function voucherRead<T>(
       !/^\d+$/.test(data.mintableUnits))
   )
     throw new Error("Invalid voucher settings");
+  if (
+    view === "buyLimit" &&
+    (!Number.isSafeInteger(data.maxMinor) || data.maxMinor < 0 ||
+      !Number.isSafeInteger(data.stock) || data.stock < 0 || !buyLimitReasons.has(data.reason) ||
+      !Array.isArray(data.openOrders) ||
+      !data.openOrders.every((o: VoucherCheckout["openOrders"][number]) =>
+        voucherId(o?.id) && voucherId(o.listingId)))
+  )
+    throw new Error("Invalid voucher checkout");
   if (
     ["listings", "myListings", "cards", "orders", "cases", "exports", "events", "handlers", "sellers"].includes(view) &&
     (!Array.isArray(data.items) || (data.next !== null && typeof data.next !== "string"))
@@ -326,26 +421,96 @@ export async function voucherPublicListings(face = 0, before = "", id = ""): Pro
     throw new Error("Invalid voucher page");
   return data;
 }
-export async function voucherWrite(actor: string, command: VoucherCommand, admin = false): Promise<Receipt> {
-  const context = readAuthState();
+function pendingBuySlot(actor: string, listingId: string) {
+  return `walletVoucher.buy.${actor}.${listingId}`;
+}
+/** A reservation's original terms while its outcome is unknown. */
+export function pendingVoucherBuy(actor: string, listingId: string): VoucherBuy | null {
+  try {
+    const stored = sessionStorage.getItem(pendingBuySlot(actor, listingId));
+    if (!stored) return null;
+    const command: VoucherBuy = JSON.parse(stored);
+    return command?.action === "buy" && command.listingId === listingId &&
+      Number.isSafeInteger(command.version) && Number.isSafeInteger(command.priceMinor) &&
+      Number.isSafeInteger(command.quantity) && command.quantity >= 1 && command.quantity <= voucherMaxBatch
+      ? command : null;
+  } catch {
+    return null;
+  }
+}
+
+export function pendingVoucherBuys(actor: string): VoucherBuy[] {
+  if (!actor) return [];
+  const prefix = pendingBuySlot(actor, "");
+  try {
+    return Object.keys(sessionStorage).flatMap((key) => {
+      if (!key.startsWith(prefix)) return [];
+      const listingId = key.slice(prefix.length);
+      const command = voucherId(listingId) ? pendingVoucherBuy(actor, listingId) : null;
+      return command ? [command] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function voucherWriteRequest(actor: string, command: VoucherCommand, admin: boolean) {
   const body = JSON.stringify({ actor, command });
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
   const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  // Only opaque intent IDs are persisted. Payment instructions, activation
-  // secrets and bearer codes never enter browser storage.
-  const slot = ["walletVoucher", actor, admin ? "owner" : "user", hash].join(".");
+  return { body, slot: ["walletVoucher", actor, admin ? "owner" : "user", hash].join(".") };
+}
+
+async function readVoucherReceipt(key: string, command: VoucherCommand, context: AuthState) {
+  try {
+    return validReceipt(await voucherRead<Receipt>("receipt", { id: key }, false, context), command);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+export async function checkVoucherReservations(actor: string): Promise<Receipt | null> {
+  const context = readAuthState();
+  for (const command of pendingVoucherBuys(actor)) {
+    const { slot } = await voucherWriteRequest(actor, command, false);
+    const key = sessionStorage.getItem(slot);
+    if (!key) continue;
+    const receipt = await readVoucherReceipt(key, command, context);
+    if (!receipt) continue;
+    if (!sameLoginContext(context, readAuthState()))
+      throw new DOMException("Sign-in session changed", "AbortError");
+    sessionStorage.removeItem(slot);
+    sessionStorage.removeItem(pendingBuySlot(actor, command.listingId));
+    return receipt;
+  }
+  return null;
+}
+
+export async function voucherWrite(actor: string, command: VoucherCommand, admin = false): Promise<Receipt> {
+  const context = readAuthState();
+  const { body, slot } = await voucherWriteRequest(actor, command, admin);
+  // The purchase terms keep a retry on its original command. Sensitive
+  // commands retain only an opaque intent ID.
+  const buySlot = command.action === "buy" ? pendingBuySlot(actor, command.listingId) : null;
+  const pending = command.action === "buy" ? pendingVoucherBuy(actor, command.listingId) : null;
+  if (pending && JSON.stringify(pending) !== JSON.stringify(command))
+    throw new Error("Check the previous reservation before changing its terms.");
+  const clear = () => {
+    sessionStorage.removeItem(slot);
+    if (buySlot) sessionStorage.removeItem(buySlot);
+  };
   const prior = sessionStorage.getItem(slot);
   const key = prior || crypto.randomUUID();
   if (prior) {
-    try {
-      const receipt = validReceipt(await voucherRead<Receipt>("receipt", { id: key }, false, context), command);
-      sessionStorage.removeItem(slot);
+    const receipt = await readVoucherReceipt(key, command, context);
+    if (receipt) {
+      clear();
       return receipt;
-    } catch (error) {
-      if (!(error instanceof ApiError && error.status === 404)) throw error;
     }
   }
   sessionStorage.setItem(slot, key);
+  if (buySlot) sessionStorage.setItem(buySlot, JSON.stringify(command));
   const response = await authFetch(
     (admin ? ADMIN : USER) + "/actions",
     {
@@ -356,9 +521,9 @@ export async function voucherWrite(actor: string, command: VoucherCommand, admin
     },
     context,
   );
-  if ([400, 401, 403, 404, 409, 410, 422, 429].includes(response.status)) sessionStorage.removeItem(slot);
+  if ([400, 401, 403, 404, 409, 410, 422, 429].includes(response.status)) clear();
   const result = validReceipt(await parseJson<Receipt>(response), command);
-  sessionStorage.removeItem(slot);
+  clear();
   return result;
 }
 const currencySymbol: Record<string, string> = { USD: "$", CNY: "¥" };
@@ -459,4 +624,82 @@ export function downloadText(name: string, text: string, type = "text/plain") {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+/**
+ * What binds the number of cards one order may take:
+ * - `batch`: the per-command maximum (`voucherMaxBatch`);
+ * - `stock`: the cards left in the listing;
+ * - `perOrder`: the account's per-order face-value cap;
+ * - `openOrders`: the account's open orders already hold part of its cap,
+ *   or every order slot is taken;
+ * - `restricted`: buying is paused (`VoucherBuyerAllowance.restriction`).
+ */
+export type VoucherBuyLimitReason = "batch" | "stock" | "checking" | VoucherOrderLimitReason;
+/**
+ * The most cards one order may take after the listing's allowance is known.
+ */
+export function buyQuantityLimit(
+  faceMinor: number,
+  stock: number,
+  allowance?: Pick<VoucherCheckout, "maxMinor" | "reason"> | null,
+): { max: number; reason: VoucherBuyLimitReason } {
+  if (!allowance) return { max: 0, reason: "checking" };
+  const left = Math.max(0, Math.floor(stock));
+  const cap = Math.min(left, voucherMaxBatch);
+  const available = faceMinor > 0 ? Math.floor(Math.max(0, allowance.maxMinor) / faceMinor) : 0;
+  if (available <= cap) return { max: available, reason: allowance.reason };
+  return left <= voucherMaxBatch ? { max: cap, reason: "stock" } : { max: cap, reason: "batch" };
+}
+/** Stages in which an order still waits on someone. */
+export const voucherOpenStages: readonly VoucherOrderStage[] = [
+  "awaiting_payment",
+  "seller_check",
+  "seller_overdue",
+  "handler",
+  "late_review",
+];
+/** Whether an order still waits on someone (any open stage). */
+export function voucherOrderOpen(order: Pick<Order, "stage">) {
+  return order.stage !== null && voucherOpenStages.includes(order.stage);
+}
+/**
+ * The group an order sits in on the caller's order list; null for the rest.
+ * - `pay`: the caller bought it and has to pay;
+ * - `check`: the caller sold it and has to check the payment (`overdue` too);
+ * - `handler`: an independent handler can decide a dispute;
+ * - `late`: a late payment is being checked.
+ */
+export type VoucherOrderLane = "pay" | "check" | "handler" | "late";
+export function voucherOrderLane(order: Pick<Order, "role" | "stage">): VoucherOrderLane | null {
+  switch (order.stage) {
+    case "awaiting_payment":
+      return order.role === "buyer" ? "pay" : null;
+    case "seller_check":
+    case "seller_overdue":
+      return order.role === "seller" ? "check" : null;
+    case "handler":
+      return "handler";
+    case "late_review":
+      return "late";
+    default:
+      return null;
+  }
+}
+/**
+ * For a tab badge: how many orders on a page wait on the caller as `role`
+ * (a buyer's unpaid ones, a seller's payments to check, overdue included;
+ * handler disputes are not the seller's to act on), how many of those are
+ * overdue, and whether any order is still open.
+ */
+export type VoucherWaiting = { waiting: number; overdue: number; open: boolean };
+export function voucherWaiting(items: readonly Pick<Order, "role" | "stage" | "sellerOverdue">[], role: "buyer" | "seller"): VoucherWaiting {
+  const lane = role === "buyer" ? "pay" : "check";
+  const mine = items.filter((o) => o.role === role && voucherOrderLane(o) === lane);
+  return {
+    waiting: mine.length,
+    overdue: role === "seller"
+      ? items.filter((o) => o.role === "seller" && (o.sellerOverdue ?? o.stage === "seller_overdue")).length
+      : 0,
+    open: items.some(voucherOrderOpen),
+  };
 }

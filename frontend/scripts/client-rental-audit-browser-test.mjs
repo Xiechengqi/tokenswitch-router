@@ -91,8 +91,7 @@ try {
   const rows = () => panel().locator("tbody tr[data-record-key]");
   const detail = () => page.getByTestId("rental-audit-detail");
   const toggle = () => rows().first().locator("[data-record-expand]");
-  // The audit is an Owner-only tab beside "My listings"; it reads only while selected.
-  const auditTab = () => page.getByRole("tab", { name: /^(Rental audit|租用审计)$/ });
+  const auditTab = () => page.getByRole("tab", { name: /^(Audit|审计)$/ });
   const openAudit = async () => {
     await auditTab().waitFor();
     if (await auditTab().getAttribute("aria-selected") !== "true") await auditTab().click();
@@ -109,7 +108,7 @@ try {
   assert.equal(requests.length, 0, "an unselected audit tab must not prefetch lists, details or counts");
   await openAudit(); await panel().getByText("53 matching records · page 1 / 11", { exact: true }).waitFor();
   const initialReads = requests.length;
-  await page.getByRole("tab", { name: "Shop for a Client", exact: true }).click();
+  await page.getByRole("tab", { name: "Shop", exact: true }).click();
   assert.equal(await panel().count(), 0, "leaving the tab clears the visible private records");
   assert.equal(requests.length, initialReads, "leaving the tab must not issue an audit read");
   await openAudit(); await panel().getByText("53 matching records · page 1 / 11", { exact: true }).waitFor();
@@ -197,7 +196,7 @@ try {
   });
   await switchActor("buyer"); await panel().waitFor({ state: "hidden" }); await detail().waitFor({ state: "hidden" });
   releaseDetail?.(); holdDetail = false;
-  await switchActor("admin"); await page.getByRole("tab", { name: "Shop for a Client", exact: true }).waitFor();
+  await switchActor("admin"); await page.getByRole("tab", { name: "Shop", exact: true }).waitFor();
   assert.equal(await panel().count(), 0);
   await switchActor(""); await goto(undefined, false); assert.equal(await panel().count(), 0);
   await switchActor("owner"); await openAudit(); await panel().getByText("53 matching records · page 1 / 11", { exact: true }).waitFor();

@@ -21,9 +21,12 @@ import type { ClientTerminationHostSummary } from "@/lib/client-termination";
 import type { MessageKey } from "@/lib/i18n";
 import { getClientSellerHistory, matchesClientSellerItem, type ClientSellerHistoryPage } from "@/lib/client-seller-summary";
 import { formatUsdMoney } from "@/lib/market-money";
+import { trialDuration } from "@/lib/client-checkout";
 import {
   cancelOnlineReclaim,
   clientDisplayName,
+  clientLeaseTerm,
+  clientLeaseTermText,
   onlineMarketError,
   onlineRequest,
   setOnlineListingPaused,
@@ -266,6 +269,7 @@ export function SellerWorkspace({
     const pendingReclaim = item.reclaimEffectiveAt != null && ["starting", "active"].includes(item.state);
     const cancellable = pendingReclaim && (item.reclaimEffectiveAt ?? 0) * 1000 > Date.now();
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
+    const term = rented ? clientLeaseTermText(clientLeaseTerm(item), t, date, (seconds) => trialDuration(seconds, locale)) : "";
     const status = pendingReclaim
       ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
       : !rented && item.hostSyncPending
@@ -287,7 +291,7 @@ export function SellerWorkspace({
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
             <ViolationBadge count={item.violations30d} />
-            {item.expiresAt ? <span>{t("clientMarket.shop.expires", { date: date(item.expiresAt) })}</span> : null}
+            {term ? <span>{term}</span> : null}
             {billed(item)}
             {item.incomeUnits != null ? <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })}</span> : null}
             {item.paused ? <span className="text-amber-700">{t("online.paused")}</span> : null}

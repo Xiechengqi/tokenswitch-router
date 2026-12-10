@@ -59,8 +59,34 @@ test("unchanged settings send no grants, runtime snapshots, or market tombstones
       entitlementId: "entitlement-revoked",
     }),
   });
-  const patch = buildShareEditPatch(buildShareEditDraft(share), share, ["claude"]);
+  const patch = buildShareEditPatch(buildShareEditDraft(share), share);
   assert.deepEqual(patch, {});
+});
+
+test("App choice follows configuredSupport and is sent only when the owner changes it", () => {
+  const share: ShareView = {
+    ...shareView({}),
+    bindings: { claude: "provider-claude", codex: "provider-codex" },
+    support: { claude: true, codex: false, gemini: false },
+    configuredSupport: { claude: true, codex: true, gemini: false },
+  };
+  const draft = buildShareEditDraft(share);
+  assert.deepEqual(draft.enabledApps, { claude: true, codex: true, gemini: false },
+    "an App the Client disabled on the Provider stays selected");
+  assert.equal(buildShareEditPatch(draft, share).support, undefined);
+  draft.description = "Renamed";
+  assert.equal(buildShareEditPatch(draft, share).support, undefined, "other edits never carry support");
+  draft.enabledApps = { ...draft.enabledApps, claude: false };
+  assert.deepEqual(buildShareEditPatch(draft, share).support, { claude: false, codex: true, gemini: false },
+    "an App edit keeps the disabled-but-kept App selected");
+});
+
+test("legacy Clients receive no App selection edits", () => {
+  const share = shareView({});
+  const draft = buildShareEditDraft(share);
+  draft.enabledApps = { claude: false, codex: true, gemini: false };
+  draft.description = "Renamed";
+  assert.deepEqual(buildShareEditPatch(draft, share), { description: "Renamed" });
 });
 
 test("opening USD usage travels with only a new active ordinary USD grant, never as Token usage", () => {
@@ -70,15 +96,15 @@ test("opening USD usage travels with only a new active ordinary USD grant, never
   draft.userGrants["new@example.com"] = grant("new@example.com", {policy: {tokenPeriod: "day", valueQuota}});
   const opening = {targetPicos: "123456789123", windowId: "Day:1:2", reason: "Opening amount"};
   draft.userValueUsageInitializations = {"new@example.com": opening, "existing@example.com": opening, "removed@example.com": opening};
-  const patch = buildShareEditPatch(draft, share, ["claude"]);
+  const patch = buildShareEditPatch(draft, share);
   assert.deepEqual(patch.userValueUsageInitializations, {"new@example.com": opening});
   assert.equal(patch.userGrantEdits?.["new@example.com"].expectedRevision, 0);
   assert.equal(patch.userUsageEdits, undefined);
   draft.userGrants["new@example.com"].policy = {tokenPeriod: "day", tokenLimit: 100};
-  assert.equal(buildShareEditPatch(draft, share, ["claude"]).userValueUsageInitializations, undefined);
+  assert.equal(buildShareEditPatch(draft, share).userValueUsageInitializations, undefined);
   assert.deepEqual(buildShareEditDraft(share).userValueUsageInitializations, {});
   draft.userGrants["existing@example.com"].policy = {tokenPeriod: "day", valueQuota};
-  assert.deepEqual(buildShareEditPatch(draft, share, ["claude"]).userValueUsageInitializations,
+  assert.deepEqual(buildShareEditPatch(draft, share).userValueUsageInitializations,
     {"existing@example.com": opening}, "never silently drop a stale initialization; the Server must reject it");
 });
 
@@ -94,9 +120,9 @@ test("account quota background updates do not dirty an open draft; usage edits k
   refreshed.userGrants!["owner@example.com"].accountQuotaCycle = { ...cycle, cycleRevision: 2, startsAtMs: 4124 };
   refreshed.userGrants!["owner@example.com"].usageQuota = { period: "accountReset", windowStartsAtMs: 4124,
     effectiveTokensUsed: 50, observedTokensUsed: 50, manualOffsetTokens: 0, observedRequestsCount: 1, rebaseApplies: false, usageWatermark: 10 };
-  assert.deepEqual(buildShareEditPatch(draft, refreshed, ["claude"]), {});
+  assert.deepEqual(buildShareEditPatch(draft, refreshed), {});
   draft.userUsageEdits = { "owner@example.com": { action: "set", targetTokens: 5, expectedGrantRevision: 3, expectedAccountCycle: cycle } };
-  const patch = buildShareEditPatch(draft, refreshed, ["claude"]);
+  const patch = buildShareEditPatch(draft, refreshed);
   assert.equal(patch.userUsageEdits?.["owner@example.com"].expectedAccountCycle?.cycleRevision, 1);
   assert.equal(patch.expectedAccountCycle?.cycleRevision, 1);
 });
@@ -122,7 +148,7 @@ test("buildShareEditPatch writes a manual shareto over a revoked market tombston
     manager: "manual",
     policy: { tokenPeriod: "lifetime", tokenLimit: 800 },
   });
-  const patch = buildShareEditPatch(draft, share, ["claude"]);
+  const patch = buildShareEditPatch(draft, share);
   const restored = patch.userGrantEdits?.["renter@example.com"];
   assert.equal(patch.userGrants, undefined);
   assert.equal(restored?.expectedRevision, 7);
@@ -139,7 +165,7 @@ test("multi-user edits are sparse and never include observed usage", () => {
   for (const email of ["a@example.com", "b@example.com"]) {
     draft.userGrants[email] = { ...draft.userGrants[email], policy: { tokenPeriod: "lifetime", parallelLimit: 8 } };
   }
-  const patch = buildShareEditPatch(draft, share, ["claude"]);
+  const patch = buildShareEditPatch(draft, share);
   assert.deepEqual(Object.keys(patch), ["userGrantEdits"]);
   assert.deepEqual(Object.keys(patch.userGrantEdits!), ["a@example.com", "b@example.com"]);
   assert.equal(patch.userGrantEdits?.["a@example.com"].expectedRevision, 3);

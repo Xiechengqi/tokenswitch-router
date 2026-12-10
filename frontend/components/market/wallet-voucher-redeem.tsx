@@ -78,7 +78,9 @@ export function WalletVoucherRedeem({ actor, disabled = false, onBusyChange, emb
     try {
       for (let round = 0; round < rounds; round++) {
         const page = await voucherRead<VoucherCardPage>("cards", { state: "held", face: String(row.faceMinor), before: "" });
-        const ids = page.items.filter((card) => card.state === "held" && !card.frozen).map((card) => card.id);
+        const ids = page.items
+          .filter((card) => card.state === "held" && !card.frozen && !card.handedOffAt && !card.handoffReviewAt)
+          .map((card) => card.id);
         if (!ids.length) break;
         const receipt = await work.run({ action: "redeemCards", cardIds: ids }, undefined, { success: "", quiet: true });
         if (!receipt) break;

@@ -45,6 +45,8 @@ const dot: Record<string, string> = {
   redeemed: "bg-slate-400",
   exported: "bg-slate-500",
   frozen: "bg-rose-500",
+  handedOff: "bg-orange-500",
+  handoffReview: "bg-amber-500",
 };
 const shell = "aspect-[8/5] min-h-[11.5rem] w-full";
 /** A date on the card's back: short, with the full time on hover. */
@@ -200,7 +202,9 @@ export function VoucherListingCard({
                 isDisabled={busy || listing.purchasable === false}
                 onPress={onBuy}
               >
-                {listing.purchasable === false
+                {listing.noResolver
+                  ? t("No dispute handler", "暂缺独立处理人")
+                  : listing.purchasable === false
                   ? t("Temporarily unavailable", "暂不可购")
                   : authed
                     ? t("Buy", "购买")
@@ -302,8 +306,17 @@ export function VoucherCard({
   const status = useStatus();
   const tier = voucherTier(card.faceMinor);
   const frozen = !!card.frozen;
-  const key = frozen ? "frozen" : card.state;
-  const stateText = frozen ? t("Frozen", "已冻结") : status(card.state);
+  // An unused card whose code went to someone off the platform.
+  const handedOff = card.state === "held" && !!card.handedOffAt;
+  const review = card.state === "held" && !!card.handoffReviewAt;
+  const key = frozen ? "frozen" : handedOff ? "handedOff" : review ? "handoffReview" : card.state;
+  const stateText = frozen
+    ? t("Frozen", "已冻结")
+    : handedOff
+      ? t("Handed off", "已交付第三方")
+      : review
+        ? t("Confirm old export", "待确认去向")
+        : status(card.state);
   const spent = card.state === "redeemed" || card.state === "exported";
   const priced =
     (card.state === "listed" || card.state === "locked") &&
@@ -385,7 +398,14 @@ export function VoucherCard({
             <CopyCode code={code.code} />
           </div>
           <span className="voucher-muted text-xs">
-            {t("Listing this card replaces the code.", "挂售后此卡密将更换")}
+            {handedOff
+              ? t(
+                  "Handed off: take it back before listing or redeeming.",
+                  "已交付第三方：收回后才能挂售或兑入",
+                )
+              : review
+                ? t("Confirm where this code went before listing or redeeming the card.", "确认卡密去向后才能挂售或兑入。")
+                : t("Listing this card replaces the code.", "挂售后此卡密将更换")}
           </span>
         </div>
       ) : code.kind === "error" ? (

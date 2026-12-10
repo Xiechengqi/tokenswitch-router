@@ -33,6 +33,8 @@ import {
   ExportCodesDialog,
   faceTotal,
   PriceCardsDialog,
+  ReviewHandoffDialog,
+  ReclaimCardsDialog,
   RedeemCardsDialog,
 } from "./voucher-card-dialogs";
 import { VOUCHER_CARD_GRID } from "./voucher-shop";
@@ -45,21 +47,24 @@ import { VOUCHER_CARD_GRID } from "./voucher-shop";
  * unused codes and redeem them into the balance. Codes live only in this
  * component's memory and are dropped as soon as a card stops being unused. */
 
-/** `frozen` and `spent` (redeemed or exported) are filters, not states:
- * frozen cards keep theirs (unused or on sale). */
-type StateFilter = "" | VoucherCardState | "frozen" | "spent";
+/** `frozen`, `handedOff` and `spent` (redeemed or exported) are filters, not
+ * states: frozen cards keep theirs (unused or on sale), and handed-off cards
+ * are unused cards whose code went to someone off the platform. */
+type StateFilter = "" | VoucherCardState | "frozen" | "handedOff" | "handoffReview" | "spent";
 const stateTabs: [StateFilter, [string, string]][] = [
   ["", ["In hand", "全部在库"]],
   ["held", ["Unused", "未使用"]],
   ["listed", ["On sale", "挂售中"]],
   ["locked", ["Reserved", "订单锁定"]],
   ["frozen", ["Frozen", "已冻结"]],
+  ["handedOff", ["Handed off", "已交付第三方"]],
+  ["handoffReview", ["Confirm old exports", "待确认去向"]],
   ["redeemed", ["Redeemed", "已兑换"]],
   ["exported", ["Exported", "已导出"]],
 ];
 
 type Dialog = {
-  kind: "list" | "reprice" | "export" | "redeem";
+  kind: "list" | "reprice" | "export" | "redeem" | "reclaim" | "reviewHandoff";
   cards: Card[];
 };
 
@@ -146,7 +151,12 @@ export function VoucherCardGrid({
   const canPick = (c: Card) =>
     !c.frozen && (c.state === "held" || (selling && c.state === "listed"));
   const chosen = list.items.filter((c) => picked.has(c.id) && canPick(c));
-  const held = chosen.filter((c) => c.state === "held");
+  // Unused cards: handed-off ones may be exported again or taken back, but
+  // not listed or redeemed until they are.
+  const unused = chosen.filter((c) => c.state === "held");
+  const held = unused.filter((c) => !c.handedOffAt && !c.handoffReviewAt);
+  const handedOff = unused.filter((c) => c.handedOffAt);
+  const handoffReview = unused.filter((c) => c.handoffReviewAt);
   const listed = chosen.filter((c) => c.state === "listed");
   const full = chosen.length >= voucherMaxBatch;
 
@@ -253,20 +263,39 @@ export function VoucherCardGrid({
       listed: a.listed + s.listed,
       locked: a.locked + s.locked,
       frozen: a.frozen + s.frozen,
+      handedOff: a.handedOff + (s.handedOff ?? 0),
+      handoffReview: a.handoffReview + (s.handoffReview ?? 0),
       heldMinor: a.heldMinor + s.held * s.faceMinor,
       listedMinor: a.listedMinor + s.listed * s.faceMinor,
     }),
-    { held: 0, listed: 0, locked: 0, frozen: 0, heldMinor: 0, listedMinor: 0 },
+    {
+      held: 0,
+      listed: 0,
+      locked: 0,
+      frozen: 0,
+      handedOff: 0,
+      handoffReview: 0,
+      heldMinor: 0,
+      listedMinor: 0,
+    },
   );
   // The state tabs count within the chosen face.
   const scoped = summary.filter((s) => !face || s.faceMinor === face);
-  const count = (key: "held" | "listed" | "locked" | "frozen") =>
-    scoped.reduce((n, s) => n + s[key], 0);
+  type Counted = "held" | "listed" | "locked" | "frozen" | "handedOff" | "handoffReview";
+  const counted: Counted[] = ["held", "listed", "locked", "frozen", "handedOff", "handoffReview"];
+  const count = (key: Counted) =>
+    scoped.reduce((n, s) => n + (s[key] ?? 0), 0);
   const perFace = (f: number) => {
     const s = summary.find((x) => x.faceMinor === f);
-    return s ? s.held + s.listed + s.locked + s.frozen : 0;
+    return s ? counted.reduce((n, key) => n + (s[key] ?? 0), 0) : 0;
   };
-  const inHand = totals.held + totals.listed + totals.locked + totals.frozen;
+  const inHand =
+    totals.held +
+    totals.listed +
+    totals.locked +
+    totals.frozen +
+    totals.handedOff +
+    totals.handoffReview;
   const filtered = selling ? !!face || !!state : history;
   const marketOpen = !access || access.outflowsOpen;
   const pickable = list.items.some(canPick);
@@ -305,18 +334,11 @@ export function VoucherCardGrid({
           aria-label={t("Card state", "卡片状态")}
         >
           {stateTabs.map(([value, label]) => {
-            const n =
-              value === "held" ||
-              value === "listed" ||
-              value === "locked" ||
-              value === "frozen"
-                ? count(value)
-                : value === ""
-                  ? count("held") +
-                    count("listed") +
-                    count("locked") +
-                    count("frozen")
-                  : 0;
+            const n = counted.includes(value as Counted)
+              ? count(value as Counted)
+              : value === ""
+                ? counted.reduce((sum, key) => sum + count(key), 0)
+                : 0;
             return (
               <button
                 key={value || "all"}
@@ -396,6 +418,18 @@ export function VoucherCardGrid({
             : ""}
           {totals.frozen
             ? t(` · Frozen ${totals.frozen}`, ` · 已冻结 ${totals.frozen} 张`)
+            : ""}
+          {totals.handedOff
+            ? t(
+                ` · Handed off ${totals.handedOff}`,
+                ` · 已交付第三方 ${totals.handedOff} 张`,
+              )
+            : ""}
+          {totals.handoffReview
+            ? t(
+                ` · Confirm ${totals.handoffReview} old exports`,
+                ` · 待确认去向 ${totals.handoffReview} 张`,
+              )
             : ""}
         </p>
       ) : null}
@@ -582,11 +616,33 @@ export function VoucherCardGrid({
               size="sm"
               variant={selling ? "outline" : "primary"}
               className="h-9"
-              isDisabled={!held.length || work.busy}
-              onPress={() => setDialog({ kind: "export", cards: seen(held) })}
+              isDisabled={!unused.length || work.busy}
+              onPress={() => setDialog({ kind: "export", cards: seen(unused) })}
             >
-              {t(`Export ${held.length}`, `导出 ${held.length}`)}
+              {t(`Export ${unused.length}`, `导出 ${unused.length}`)}
             </Button>
+            {handedOff.length ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                isDisabled={work.busy}
+                onPress={() => setDialog({ kind: "reclaim", cards: handedOff })}
+              >
+                {t(`Take back ${handedOff.length}`, `收回 ${handedOff.length}`)}
+              </Button>
+            ) : null}
+            {handoffReview.length ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                isDisabled={work.busy}
+                onPress={() => setDialog({ kind: "reviewHandoff", cards: handoffReview })}
+              >
+                {t(`Confirm ${handoffReview.length} old exports`, `确认 ${handoffReview.length} 张去向`)}
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="outline"
@@ -641,6 +697,22 @@ export function VoucherCardGrid({
           cards={dialog.cards}
           work={work}
           onCodes={keepCodes}
+          onCancel={() => setDialog(null)}
+          onDone={done}
+        />
+      ) : null}
+      {dialog?.kind === "reclaim" ? (
+        <ReclaimCardsDialog
+          cards={dialog.cards}
+          work={work}
+          onCancel={() => setDialog(null)}
+          onDone={done}
+        />
+      ) : null}
+      {dialog?.kind === "reviewHandoff" ? (
+        <ReviewHandoffDialog
+          cards={dialog.cards}
+          work={work}
           onCancel={() => setDialog(null)}
           onDone={done}
         />

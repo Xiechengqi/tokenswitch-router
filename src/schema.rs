@@ -531,6 +531,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         155,
         include_str!("../schema/0155_antigravity_gemini_only.sql"),
     ),
+    (156, include_str!("../schema/0156_voucher_handoff.sql")),
+    (
+        157,
+        include_str!("../schema/0157_share_configured_support.sql"),
+    ),
+    (158, include_str!("../schema/0158_share_save_fences.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

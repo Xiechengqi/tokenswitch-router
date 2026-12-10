@@ -7,15 +7,22 @@ import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
 import {
+  buyQuantityLimit,
+  checkVoucherReservations,
   faceLabel,
   money,
   multiplierText,
+  pendingVoucherBuy,
+  pendingVoucherBuys,
   rateText,
   voucherFaces,
   voucherMaxBatch,
   voucherPublicListings,
+  voucherRead,
   type Listing,
   type PublicVoucherMarket,
+  type VoucherBuy,
+  type VoucherCheckout,
   type VoucherPricing,
 } from "@/lib/market-vouchers";
 import { cn } from "@/lib/utils";
@@ -27,6 +34,7 @@ import {
   LoadMore,
   QuantityStepper,
   useClaimedError,
+  useVoucherErrorText,
   useVText,
   type Actions,
 } from "./voucher-controls";
@@ -165,6 +173,7 @@ export function VoucherShop({
   };
 }) {
   const t = useVText();
+  const voucherErrorText = useVoucherErrorText();
   const [face, setFace] = React.useState(0);
   const showMine = !!mine?.selected;
   // "Mine" stays mounted once opened, so its pages and filters survive a switch.
@@ -173,6 +182,12 @@ export function VoucherShop({
     if (showMine) setVisitedMine(true);
   }, [showMine]);
   const [buying, setBuying] = React.useState<Listing | null>(null);
+  const [hasPendingBuy, setHasPendingBuy] = React.useState(false);
+  const [receiptCheck, setReceiptCheck] = React.useState<"idle" | "checking" | "missing">("idle");
+  const checkingReceipt = React.useRef(false);
+  React.useEffect(() => {
+    setHasPendingBuy(authed && pendingVoucherBuys(work.actor).length > 0);
+  }, [authed, buying, work.actor, work.revision]);
   // The listings do not poll while "Mine" replaces them.
   const { market, error, loading, loadingMore, load, retry } = useShopListings(
     face,
@@ -183,12 +198,34 @@ export function VoucherShop({
   const faces = [0, ...voucherFaces];
 
   const buy = (listing: Listing) => {
+    if (checkingReceipt.current) return;
     if (!authed) {
       window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT));
       return;
     }
     work.setError("");
     setBuying(listing);
+  };
+
+  const checkReservations = async () => {
+    if (checkingReceipt.current || work.busy) return;
+    checkingReceipt.current = true;
+    setReceiptCheck("checking");
+    work.setError("");
+    try {
+      const receipt = await checkVoucherReservations(work.actor);
+      if (receipt) {
+        work.refresh();
+        onOrdered(receipt.id);
+      } else {
+        setReceiptCheck("missing");
+      }
+    } catch (error) {
+      work.setError(voucherErrorText(error));
+    } finally {
+      checkingReceipt.current = false;
+      setReceiptCheck((state) => state === "checking" ? "idle" : state);
+    }
   };
 
   return (
@@ -244,6 +281,27 @@ export function VoucherShop({
           ))}
         </div>
       </div>
+
+      {authed && !buying && hasPendingBuy ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+          <span role="status">
+            {receiptCheck === "missing"
+              ? t("No reservation receipt has arrived yet. Check again shortly.", "还未收到锁卡回执，请稍后再检查。")
+              : t("Some reservation results are still unknown.", "有锁卡结果尚未确认。")}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className={actionButton}
+            isDisabled={work.busy || receiptCheck === "checking"}
+            onPress={() => void checkReservations()}
+          >
+            {receiptCheck === "checking"
+              ? t("Checking reservations…", "正在检查锁卡结果…")
+              : t("Check reservations", "检查锁卡结果")}
+          </Button>
+        </div>
+      ) : null}
 
       {mine && visitedMine ? (
         <div hidden={!showMine} className="grid min-w-0">
@@ -318,7 +376,7 @@ export function VoucherShop({
               key={listing.id}
               listing={listing}
               authed={authed}
-              busy={work.busy}
+              busy={work.busy || receiptCheck === "checking"}
               onBuy={() => buy(listing)}
             />
           ))}
@@ -385,13 +443,41 @@ function VoucherBuyDialog({
   /** The pricing behind the price on screen; a recheck brings the current one. */
   const [pricing, setPricing] = React.useState(openedPricing);
   const [checking, setChecking] = React.useState(false);
-  const max = Math.min(voucherMaxBatch, listing.stock);
+  const [checkout, setCheckout] = React.useState<VoucherCheckout | null>(null);
+  const [limitError, setLimitError] = React.useState("");
+  const [pending, setPending] = React.useState<VoucherBuy | null>(
+    () => pendingVoucherBuy(work.actor, opened.id),
+  );
+  const submitting = React.useRef(false);
+  const alive = React.useRef(true);
+  React.useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const readLimit = React.useCallback(async () => {
+    setCheckout(null);
+    setLimitError("");
+    try {
+      const next = await voucherRead<VoucherCheckout>("buyLimit", { id: opened.id });
+      if (alive.current) setCheckout(next);
+    } catch (e) {
+      if (alive.current) setLimitError(e instanceof Error ? e.message : String(e));
+    }
+  }, [opened.id]);
+  React.useEffect(() => {
+    void readLimit();
+  }, [readLimit]);
+  const limit = buyQuantityLimit(listing.faceMinor, checkout?.stock ?? listing.stock, checkout);
+  const max = limit.max;
   const [quantity, setN] = React.useState(1);
   const n = Math.min(quantity, Math.max(1, max));
   const gone =
     changed === "gone" || changed === "rate" || changed === "unavailable";
   const price = listing.priceMinor;
   const valid = !gone && !checking && price !== null && n >= 1 && n <= max;
+  const limitText = buyLimitText(limit.reason, max, checkout, t);
   const rate = listing.currency === "CNY" ? pricing.usdCnyRateMicros : null;
   const close = () => {
     if (!work.busy) onClose();
@@ -433,19 +519,24 @@ function VoucherBuyDialog({
   };
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!valid || work.busy) return;
+    if (submitting.current || work.busy || (!pending && !valid)) return;
+    submitting.current = true;
     setChanged(null);
-    const receipt = await work.run(
-      {
-        action: "buy",
-        listingId: listing.id,
-        version: listing.version,
-        quantity: n,
-        priceMinor: price,
-      },
-      (r) => onOrdered(r.id),
-    );
-    if (!receipt) await recheck();
+    try {
+      const command = pending ?? (price === null ? null : {
+        action: "buy" as const, listingId: listing.id, version: listing.version,
+        quantity: n, priceMinor: price,
+      });
+      if (!command) return;
+      const receipt = await work.run(command, (r) => onOrdered(r.id));
+      if (receipt || !alive.current) return;
+      const unresolved = pendingVoucherBuy(work.actor, command.listingId);
+      setPending(unresolved);
+      // Only a conclusive refusal releases the original terms for repricing.
+      if (!unresolved) await Promise.all([recheck(), readLimit()]);
+    } finally {
+      submitting.current = false;
+    }
   };
   return (
     <Modal.Backdrop
@@ -468,117 +559,159 @@ function VoucherBuyDialog({
               </Modal.Heading>
             </Modal.Header>
             <Modal.Body className="grid min-h-0 content-start gap-4 overflow-y-auto">
-              <div className="grid gap-1.5">
-                <span className="text-sm font-medium text-slate-700">
-                  {t("Number of cards", "购买张数")}
-                </span>
-                <QuantityStepper
-                  value={n}
-                  max={max}
-                  total={listing.stock}
-                  onChange={setN}
-                  label={t("Number of cards", "购买张数")}
-                  disabled={work.busy || gone}
-                />
-                {listing.stock > voucherMaxBatch ? (
-                  <span className="text-xs text-slate-500">
-                    {t(
-                      `${voucherMaxBatch} per order`,
-                      `每单最多 ${voucherMaxBatch} 张`,
-                    )}
-                  </span>
-                ) : null}
-              </div>
-              <dl className="grid gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm">
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="text-slate-600">
-                    {t("Balance you get", "到账余额")}
-                  </dt>
-                  <dd className="font-semibold tabular-nums text-slate-900">
-                    {valid ? money(listing.faceMinor * n) : "—"}
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="text-slate-600">
-                    {t("You pay the seller", "向卖家支付")}
-                  </dt>
-                  <dd className="font-semibold tabular-nums text-slate-900">
-                    {valid ? money(price * n, listing.currency) : "—"}
-                  </dd>
-                </div>
-                {rate !== null && valid ? (
-                  <div className="flex items-baseline justify-between gap-3 text-xs">
-                    <dt className="shrink-0 text-slate-500">
-                      {t("Priced at", "计价")}
-                    </dt>
-                    <dd className="min-w-0 break-words text-right tabular-nums text-slate-600">
-                      {t(
-                        `USD/CNY ${rateText(rate)} × ${multiplierText(listing.effectiveBps)}`,
-                        `汇率 ${rateText(rate)} × 倍率 ${multiplierText(listing.effectiveBps)}`,
-                      )}
-                    </dd>
-                  </div>
-                ) : null}
-                <div className="flex items-baseline justify-between gap-3 text-xs">
-                  <dt className="shrink-0 text-slate-500">
-                    {t("Pay by", "付款方式")}
-                  </dt>
-                  <dd className="min-w-0 break-words text-right text-slate-600">
-                    {listing.method}
-                  </dd>
-                </div>
-              </dl>
-              <ol className="grid list-decimal gap-1 pl-5 text-xs leading-5 text-slate-500">
-                <li>
+              {pending ? (
+                <p role="status" className="text-sm text-slate-700">
                   {t(
-                    "Reserving locks this price and shows the seller’s payment details on the order.",
-                    "锁卡即锁定当前售价，订单里会显示卖家的收款资料。",
+                    "The reservation result is still unknown. Check the original request before starting another.",
+                    "锁卡结果尚未确认。请先检查原请求的结果，再提交新的锁卡。",
                   )}
-                </li>
-                <li>
-                  {t(
-                    `Pay within ${paymentMinutes} minutes, then mark the order as paid.`,
-                    `请在 ${paymentMinutes} 分钟内付款，并在订单中点击「我已付款」。`,
-                  )}
-                </li>
-                <li>
-                  {t(
-                    "Once the seller confirms the payment, the cards are yours to redeem.",
-                    "卖家确认收款后交卡，兑换后余额立即到账。",
-                  )}
-                </li>
-              </ol>
-              {changed ? (
-                <p
-                  role="alert"
-                  className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800"
-                >
-                  {changed === "rate"
-                    ? t(
-                        "The exchange rate could not be updated, so CNY listings are paused. Nothing was reserved; try again later.",
-                        "人民币汇率暂时无法更新，人民币挂售暂停出售，未锁定任何卡密，请稍后再试。",
-                      )
-                    : changed === "price"
-                      ? t(
-                          "The exchange rate just updated. The price above is current; check it and reserve again.",
-                          "汇率刚刚更新，上方已是最新售价，请核对后重新锁卡。",
-                        )
-                      : changed === "unavailable"
-                        ? t(
-                            "This listing is not open to buyers right now. Nothing was reserved; try again later.",
-                            "该挂售暂不可购，未锁定任何卡密，请稍后再试。",
-                          )
-                        : gone
-                          ? t(
-                              "This listing has just sold out or been taken down. Nothing was reserved.",
-                              "该挂售刚刚售罄或已下架，未锁定任何卡密。",
-                            )
-                          : t(
-                              "Another buyer or the seller just changed this listing. The stock and price above are current; check them and reserve again.",
-                              "该挂售刚被其他买家或卖家更新，上方已是最新库存和售价，请核对后重新锁卡。",
-                            )}
                 </p>
-              ) : null}
+              ) : (
+                <>
+                  <div className="grid gap-1.5">
+                    <span className="text-sm font-medium text-slate-700">
+                      {t("Number of cards", "购买张数")}
+                    </span>
+                    <QuantityStepper
+                      value={n}
+                      max={max}
+                      total={checkout?.stock ?? listing.stock}
+                      onChange={setN}
+                      label={t("Number of cards", "购买张数")}
+                      disabled={work.busy || gone || !checkout || checking}
+                    />
+                    {!checkout && !gone ? limitError ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span role="alert" className={errorLine}>
+                          {t("Could not read the purchase limit.", "暂无法读取本单可购额度。")} {limitError}
+                        </span>
+                        <Button size="sm" variant="outline" className={actionButton} onPress={() => void readLimit()}>
+                          {t("Retry", "重试")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <span role="status" className="text-xs text-slate-500">
+                        {t("Checking your purchase limit…", "正在核对本单可购额度…")}
+                      </span>
+                    ) : null}
+                    {limitText && !gone ? (
+                      <span
+                        role={max < 1 ? "alert" : undefined}
+                        className={cn(
+                          "text-xs",
+                          max < 1 ? "font-medium text-amber-700" : "text-slate-500",
+                        )}
+                      >
+                        {limitText}
+                      </span>
+                    ) : null}
+                  </div>
+                  <dl className="grid gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <dt className="text-slate-600">
+                        {t("Balance you get", "到账余额")}
+                      </dt>
+                      <dd className="font-semibold tabular-nums text-slate-900">
+                        {valid ? money(listing.faceMinor * n) : "—"}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <dt className="text-slate-600">
+                        {t("You pay the seller", "向卖家支付")}
+                      </dt>
+                      <dd className="font-semibold tabular-nums text-slate-900">
+                        {valid && price !== null ? money(price * n, listing.currency) : "—"}
+                      </dd>
+                    </div>
+                    {rate !== null && valid ? (
+                      <div className="flex items-baseline justify-between gap-3 text-xs">
+                        <dt className="shrink-0 text-slate-500">
+                          {t("Priced at", "计价")}
+                        </dt>
+                        <dd className="min-w-0 break-words text-right tabular-nums text-slate-600">
+                          {t(
+                            `USD/CNY ${rateText(rate)} × ${multiplierText(listing.effectiveBps)}`,
+                            `汇率 ${rateText(rate)} × 倍率 ${multiplierText(listing.effectiveBps)}`,
+                          )}
+                        </dd>
+                      </div>
+                    ) : null}
+                    <div className="flex items-baseline justify-between gap-3 text-xs">
+                      <dt className="shrink-0 text-slate-500">
+                        {t("Pay by", "付款方式")}
+                      </dt>
+                      <dd className="min-w-0 break-words text-right text-slate-600">
+                        {listing.method}
+                      </dd>
+                    </div>
+                  </dl>
+                  <ol className="grid list-decimal gap-1 pl-5 text-xs leading-5 text-slate-500">
+                    <li>
+                      {t(
+                        "Reserving locks this price and shows the seller’s payment details on the order.",
+                        "锁卡即锁定当前售价，订单里会显示卖家的收款资料。",
+                      )}
+                    </li>
+                    <li>
+                      {t(
+                        `Pay within ${paymentMinutes} minutes, then mark the order as paid.`,
+                        `请在 ${paymentMinutes} 分钟内付款，并在订单中点击「我已付款」。`,
+                      )}
+                    </li>
+                    <li>
+                      {t(
+                        "Once the seller confirms the payment, the cards are yours to redeem.",
+                        "卖家确认收款后交卡，兑换后余额立即到账。",
+                      )}
+                    </li>
+                  </ol>
+                  {checkout?.openOrders.filter((order) => order.listingId === listing.id).slice(0, 3).map((order) => (
+                    <Button
+                      key={order.id}
+                      size="sm"
+                      variant="outline"
+                      className={cn(actionButton, "justify-self-start")}
+                      onPress={() => onOrdered(order.id)}
+                    >
+                      {order.state === "awaiting_payment"
+                        ? t("Open unpaid order", "查看本挂售的待付款订单")
+                        : t("Open existing order", "查看本挂售的进行中订单")}
+                      {order.id.slice(-8)}
+                    </Button>
+                  ))}
+                  {changed ? (
+                    <p
+                      role="alert"
+                      className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+                    >
+                      {changed === "rate"
+                        ? t(
+                            "The exchange rate could not be updated, so CNY listings are paused. Nothing was reserved; try again later.",
+                            "人民币汇率暂时无法更新，人民币挂售暂停出售，未锁定任何卡密，请稍后再试。",
+                          )
+                        : changed === "price"
+                          ? t(
+                              "The exchange rate just updated. The price above is current; check it and reserve again.",
+                              "汇率刚刚更新，上方已是最新售价，请核对后重新锁卡。",
+                            )
+                          : changed === "unavailable"
+                            ? t(
+                                "This listing is not open to buyers right now. Nothing was reserved; try again later.",
+                                "该挂售暂不可购，未锁定任何卡密，请稍后再试。",
+                              )
+                            : gone
+                              ? t(
+                                  "This listing has just sold out or been taken down. Nothing was reserved.",
+                                  "该挂售刚刚售罄或已下架，未锁定任何卡密。",
+                                )
+                              : t(
+                                  "Another buyer or the seller just changed this listing. The stock and price above are current; check them and reserve again.",
+                                  "该挂售刚被其他买家或卖家更新，上方已是最新库存和售价，请核对后重新锁卡。",
+                                )}
+                    </p>
+                  ) : null}
+                </>
+              )}
               {work.error ? (
                 <p role="alert" className={cn(errorLine, "break-words")}>
                   {work.error}
@@ -594,15 +727,19 @@ function VoucherBuyDialog({
               >
                 {gone ? t("Close", "关闭") : t("Cancel", "取消")}
               </Button>
-              {gone ? null : (
+              {gone && !pending ? null : (
                 <Button
                   type="submit"
                   variant="primary"
                   className="min-h-11"
-                  isDisabled={!valid || work.busy}
+                  isDisabled={(!pending && !valid) || work.busy}
                 >
-                  {work.busy
-                    ? t("Reserving…", "正在锁卡…")
+                  {pending
+                    ? work.busy
+                      ? t("Checking the reservation…", "正在检查锁卡结果…")
+                      : t("Check the reservation", "检查锁卡结果")
+                    : work.busy
+                      ? t("Reserving…", "正在锁卡…")
                     : checking
                       ? t("Checking the listing…", "正在核对挂售…")
                       : t("Reserve cards", "确认锁卡")}
@@ -614,4 +751,73 @@ function VoucherBuyDialog({
       </Modal.Container>
     </Modal.Backdrop>
   );
+}
+
+/** Why the order cannot take more cards; "" when the listing's stock is all
+ * that limits it (the stepper shows that). */
+function buyLimitText(
+  reason: ReturnType<typeof buyQuantityLimit>["reason"],
+  max: number,
+  checkout: VoucherCheckout | null,
+  t: (en: string, zh: string) => string,
+) {
+  switch (reason) {
+    case "batch":
+      return t(`${voucherMaxBatch} per order`, `每单最多 ${voucherMaxBatch} 张`);
+    case "perOrder":
+      return checkout
+        ? t(
+            `Your account’s limit is ${money(checkout.maxMinor)} per order, so up to ${max} of these.`,
+            `账户单笔上限 ${money(checkout.maxMinor)}，本单最多 ${max} 张。`,
+          )
+        : "";
+    case "openOrders":
+      if (!checkout) return "";
+      return max < 1
+        ? checkout.maxMinor > 0
+          ? t(
+              `Your open orders leave ${money(checkout.maxMinor)} of your purchase limit, less than one of these cards.`,
+              `未完成的订单已占用大部分购入额度，仅剩 ${money(checkout.maxMinor)}，不足一张。`,
+            )
+          : t(
+              "Your open orders already use your purchase limit. Pay or cancel an order to buy more.",
+              "未完成的订单已占满购入额度。付款完成或取消订单后可再买。",
+            )
+        : t(
+            `Your open orders use part of your purchase limit, leaving room for ${max} of these cards.`,
+            `未完成的订单已占用部分购入额度，本单最多 ${max} 张。`,
+          );
+    case "sellerExposure":
+      return max < 1
+        ? t("This seller has no reservation capacity for new buyers right now.", "该卖家暂时用满了新买家预留额度。")
+        : t(`This seller can reserve up to ${max} card(s) for you right now.`, `该卖家现在最多可为你预留 ${max} 张。`);
+    case "noResolver":
+      return t("No independent handler can resolve a dispute for this listing.", "该挂售暂缺可裁决争议的独立处理人。");
+    case "sellerOutflow":
+      return t(`The seller's current wallet outflow limit allows up to ${max} card(s).`, `受卖家当前钱包转出额度限制，本单最多 ${max} 张。`);
+    case "buyerIncoming":
+      return t(`Your current wallet incoming limit allows up to ${max} card(s).`, `受你当前钱包转入额度限制，本单最多 ${max} 张。`);
+    case "orderSlots":
+      return t("There are too many unfinished purchases for this transaction.", "相关未完成订单过多，暂无法锁卡。");
+    case "attempts":
+      return t("Too many purchase attempts. Try again later.", "锁卡操作过于频繁，请稍后重试。");
+    case "unavailable":
+      return t("This listing is temporarily unavailable.", "该挂售暂不可购。");
+    case "restricted": {
+      const restriction = checkout?.restriction;
+      if (restriction?.reason === "unpaid") {
+        const at = new Date(restriction.until).toLocaleString();
+        return t(
+          `${restriction.limit} orders were cancelled or left unpaid within 24 hours. You can buy again after ${at}.`,
+          `24 小时内已有 ${restriction.limit} 笔订单取消或超时未付款，${at} 后可再下单。`,
+        );
+      }
+      return t(
+        "New purchases are restricted after a verified false payment.",
+        "因已核实的虚假付款记录，当前账户暂时无法下新单。",
+      );
+    }
+    default:
+      return "";
+  }
 }

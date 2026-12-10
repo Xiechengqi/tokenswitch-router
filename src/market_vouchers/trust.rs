@@ -48,6 +48,48 @@ pub(super) fn independent_handlers_tx(
         .query_map(params![buyer, seller], |r| r.get::<_, String>(0)).storage()?
         .collect::<crate::db::Result<Vec<_>>>().storage()
 }
+pub(super) struct Resolvers<'a> {
+    pub owner: Option<&'a str>,
+    pub admins: &'a std::collections::HashSet<String>,
+    pub admins_json: String,
+}
+
+impl<'a> Resolvers<'a> {
+    pub fn new(owner: Option<&'a str>, admins: &'a std::collections::HashSet<String>) -> Self {
+        Self {
+            owner: owner.filter(|email| admins.contains(*email)),
+            admins,
+            admins_json: json!(admins).to_string(),
+        }
+    }
+}
+
+/// SQL expressions for the parties and the current set of administrators
+/// eligible to serve as Owner or delegated handler.
+pub(super) fn resolver_sql(buyer: &str, seller: &str, owner: &str, admins: &str) -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM users ru WHERE ru.email_normalized=({owner})
+              AND ru.status='active' AND ru.email_verified_at IS NOT NULL AND ru.id NOT IN({buyer},{seller}))
+          OR EXISTS(SELECT 1 FROM market_voucher_dispute_handlers rh JOIN users ru ON ru.id=rh.user_id
+              WHERE rh.enabled=1 AND ru.status='active' AND ru.email_verified_at IS NOT NULL AND rh.user_id NOT IN({buyer},{seller})
+              AND ru.email_normalized IN(SELECT value FROM json_each({admins}))))"
+    )
+}
+/// Whether a dispute between `buyer` and `seller` would have someone to
+/// decide it: without one, a party's claim could never be settled.
+pub(super) fn has_independent_resolver_tx(
+    c: &Connection,
+    resolvers: &Resolvers<'_>,
+    buyer: &str,
+    seller: &str,
+) -> Result<bool, AppError> {
+    c.query_row(
+        &format!("SELECT {}", resolver_sql("?1", "?2", "?3", "?4")),
+        params![buyer, seller, resolvers.owner, resolvers.admins_json],
+        |r| r.get(0),
+    )
+    .storage()
+}
 /// The Owner delegates dispute decisions to another administrator; the grant
 /// carries no other finance authority. `version` is 0 for a first grant.
 pub(super) fn set_dispute_handler_tx(
@@ -167,9 +209,27 @@ pub(super) const UNPAID_COOLDOWN_HOURS: i64 = 3;
 /// they did not expect) has not left an order unpaid; no strike.
 pub(super) const FREE_CANCEL_MINUTES: i64 = 5;
 
-enum Restriction {
+pub(super) enum Restriction {
     FalsePayment,
     Unpaid { until: String },
+}
+impl Restriction {
+    /// The refusal `check_buyer_tx` returns, and its details for the policy view.
+    fn details(&self) -> Value {
+        match self {
+            Self::FalsePayment => json!({ "reason": "falsePayment" }),
+            Self::Unpaid { until } => {
+                json!({ "reason": "unpaid", "limit": UNPAID_LIMIT, "until": until })
+            }
+        }
+    }
+    fn error(&self) -> AppError {
+        let message = match self {
+            Self::FalsePayment => "New purchases are restricted after a verified false payment",
+            Self::Unpaid { .. } => "New purchases are paused after too many unpaid orders",
+        };
+        AppError::coded_conflict("VOUCHER_BUYER_RESTRICTED", message, self.details())
+    }
 }
 
 /// An unresolved false-payment decision stops new purchases until it is
@@ -228,70 +288,200 @@ fn tier(age_days: f64, volume_minor: i64, trades: i64, peers: i64) -> (i64, i64)
         (10_000, 1)
     }
 }
-/// An order reserves the buyer's exposure before payment. A new buyer's open
-/// orders also count against the seller's bounded new-buyer exposure.
+/// What a buyer may order now: the tier's per-order cap and concurrent
+/// order slots, what their open orders already use, and any restriction.
+pub(super) struct Allowance {
+    pub(super) per_order_minor: i64,
+    pub(super) slots: i64,
+    pub(super) open_count: i64,
+    pub(super) open_minor: i64,
+    pub(super) restriction: Option<Restriction>,
+}
+impl Allowance {
+    /// The largest face total one new order may have now; 0 when none fits.
+    pub(super) fn available_minor(&self) -> i64 {
+        if self.restriction.is_some() || self.open_count >= self.slots {
+            return 0;
+        }
+        let total = self.per_order_minor.saturating_mul(self.slots);
+        self.per_order_minor
+            .min(total.saturating_sub(self.open_minor))
+            .max(0)
+    }
+    /// The caller's purchase allowance as the policy view shows it.
+    pub(super) fn view(&self) -> Value {
+        json!({
+            "availableMinor": self.available_minor(),
+            "perOrderMinor": self.per_order_minor,
+            "restriction": self.restriction.as_ref().map(Restriction::details),
+        })
+    }
+}
+/// What stops one more order from taking more face value: the binding limit
+/// `order_allowance_tx` reports, and the refusal for an order above it.
+pub(super) enum Limit {
+    /// The buyer is restricted (see `Restriction`).
+    Restricted(Restriction),
+    /// No one independent of buyer and seller could settle a dispute.
+    NoResolver,
+    /// The buyer's open orders fill their slots or their total.
+    OpenOrders,
+    /// The account tier's per-order cap.
+    PerOrder,
+    /// The seller's open reservations for new buyers are full.
+    SellerExposure,
+    SellerOutflow,
+    BuyerIncoming,
+    OrderSlots,
+    Attempts,
+    Unavailable,
+}
+impl Limit {
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Restricted(_) => "restricted",
+            Self::NoResolver => "noResolver",
+            Self::OpenOrders => "openOrders",
+            Self::PerOrder => "perOrder",
+            Self::SellerExposure => "sellerExposure",
+            Self::SellerOutflow => "sellerOutflow",
+            Self::BuyerIncoming => "buyerIncoming",
+            Self::OrderSlots => "orderSlots",
+            Self::Attempts => "attempts",
+            Self::Unavailable => "unavailable",
+        }
+    }
+    pub(super) fn error(&self) -> AppError {
+        match self {
+            Self::Restricted(restriction) => restriction.error(),
+            Self::NoResolver => problem(
+                "VOUCHER_NO_INDEPENDENT_HANDLER",
+                "No independent dispute handler is available for this seller",
+            ),
+            Self::OpenOrders | Self::PerOrder => problem(
+                "VOUCHER_ORDER_LIMIT",
+                "Purchase exceeds the account's available order limit",
+            ),
+            Self::SellerExposure => problem(
+                "VOUCHER_NEW_BUYER_EXPOSURE",
+                "Seller's pending reservations for new buyers are full",
+            ),
+            Self::SellerOutflow => conflict("Shared wallet outflow limit exceeded"),
+            Self::BuyerIncoming => problem(
+                "WALLET_INCOMING_LIMIT",
+                "recipient's rolling incoming credit limit would be exceeded",
+            ),
+            Self::OrderSlots => conflict("Too many unfinished purchases"),
+            Self::Attempts => AppError::TooManyRequests("Too many purchase attempts".into()),
+            Self::Unavailable => conflict("This listing is temporarily unavailable"),
+        }
+    }
+    /// The limit as the buy-limit view shows it: its name, and a buyer
+    /// restriction's details (as the policy view gives them).
+    pub(super) fn view(&self) -> Value {
+        let restriction = match self {
+            Self::Restricted(restriction) => restriction.details(),
+            _ => Value::Null,
+        };
+        json!({ "reason": self.name(), "restriction": restriction })
+    }
+}
+/// The buyer's allowance; `check_buyer_tx` refuses any order above it.
+pub(super) fn buyer_allowance_tx(
+    c: &Connection,
+    user: &str,
+    time: &str,
+) -> Result<Allowance, AppError> {
+    let restriction = restricted_tx(c, user, time)?;
+    let (age,trades,peers,volume):(f64,i64,i64,i64)=c.query_row("SELECT MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)),COUNT(DISTINCT p.order_id),COUNT(DISTINCT p.seller),COALESCE(SUM(p.minor),0)
+        FROM users u LEFT JOIN market_voucher_redeemed_purchases p ON p.buyer=u.id WHERE u.id=?1 GROUP BY u.id",params![user,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().storage()?.unwrap_or((0.0,0,0,0));
+    let (per_order_minor, slots) = tier(age, volume, trades, peers);
+    let (open_count,open_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(face_minor*quantity),0) FROM market_voucher_orders WHERE buyer=?1 AND state IN {OPEN}"),params![user],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+    Ok(Allowance {
+        per_order_minor,
+        slots,
+        open_count,
+        open_minor,
+        restriction,
+    })
+}
+/// The largest face total `user` may order from `seller` now, and the limit
+/// that sets it. An order reserves the buyer's exposure before payment; a new
+/// buyer's (one slot) open orders also count against the seller's bounded
+/// new-buyer exposure; and an order needs someone independent of both
+/// parties who could settle a dispute. On a tie the buyer's own limit is
+/// named. The checkout shows this and `check_buyer_tx` enforces it.
+pub(super) fn order_allowance_tx(
+    c: &Connection,
+    resolvers: &Resolvers<'_>,
+    user: &str,
+    seller: &str,
+    time: &str,
+) -> Result<(i64, Limit), AppError> {
+    let mut allowance = buyer_allowance_tx(c, user, time)?;
+    if let Some(restriction) = allowance.restriction.take() {
+        return Ok((0, Limit::Restricted(restriction)));
+    }
+    if !has_independent_resolver_tx(c, resolvers, user, seller)? {
+        return Ok((0, Limit::NoResolver));
+    }
+    let available = allowance.available_minor();
+    let buyer_limit =
+        if allowance.open_count >= allowance.slots || available < allowance.per_order_minor {
+            Limit::OpenOrders
+        } else {
+            Limit::PerOrder
+        };
+    if allowance.slots == 1 {
+        let (new_count,new_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(o.face_minor*o.quantity),0) FROM market_voucher_orders o WHERE o.seller=?1 AND o.state IN {OPEN} AND NOT EXISTS(
+            SELECT 1 FROM users u WHERE u.id=o.buyer AND julianday(?2)-julianday(u.created_at)>=7 AND
+            EXISTS(SELECT 1 FROM market_voucher_redeemed_purchases p WHERE p.buyer=u.id GROUP BY p.buyer HAVING SUM(p.minor)>=50000 AND COUNT(DISTINCT p.order_id)>=3 AND COUNT(DISTINCT p.seller)>=2))"),params![seller,time],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+        let posted = wallet_snapshot_tx(c, seller)?.posted_units;
+        let cap = (crate::market_common::floor_minor_units(posted) / 4).clamp(10_000, 100_000);
+        let room = if new_count >= 3 {
+            0
+        } else {
+            cap.saturating_sub(new_minor).max(0)
+        };
+        if room < available {
+            return Ok((room, Limit::SellerExposure));
+        }
+    }
+    Ok((available, buyer_limit))
+}
+/// Refuses an order of `minor` face value above `order_allowance_tx`.
+#[cfg(test)]
 pub(super) fn check_buyer_tx(
     c: &Connection,
+    resolvers: &Resolvers<'_>,
     user: &str,
     seller: &str,
     minor: i64,
     time: &str,
 ) -> Result<(), AppError> {
-    match restricted_tx(c, user, time)? {
-        Some(Restriction::FalsePayment) => {
-            return Err(AppError::coded_conflict(
-                "VOUCHER_BUYER_RESTRICTED",
-                "New purchases are restricted after a verified false payment",
-                json!({ "reason": "falsePayment" }),
-            ));
-        }
-        Some(Restriction::Unpaid { until }) => {
-            return Err(AppError::coded_conflict(
-                "VOUCHER_BUYER_RESTRICTED",
-                "New purchases are paused after too many unpaid orders",
-                json!({ "reason": "unpaid", "limit": UNPAID_LIMIT, "until": until }),
-            ));
-        }
-        None => {}
-    }
-    let (age,trades,peers,volume):(f64,i64,i64,i64)=c.query_row("SELECT MAX(0,COALESCE(julianday(?2)-julianday(u.created_at),0)),COUNT(DISTINCT p.order_id),COUNT(DISTINCT p.seller),COALESCE(SUM(p.minor),0)
-        FROM users u LEFT JOIN market_voucher_redeemed_purchases p ON p.buyer=u.id WHERE u.id=?1 GROUP BY u.id",params![user,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().storage()?.unwrap_or((0.0,0,0,0));
-    let (cap, slots) = tier(age, volume, trades, peers);
-    let (count,exposure):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(face_minor*quantity),0) FROM market_voucher_orders WHERE buyer=?1 AND state IN {OPEN}"),params![user],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
-    if minor > cap || count >= slots || exposure.saturating_add(minor) > cap * slots {
-        return Err(problem(
-            "VOUCHER_ORDER_LIMIT",
-            "Purchase exceeds the account's available order limit",
-        ));
-    }
-    if slots == 1 {
-        let (new_count,new_minor):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(o.face_minor*o.quantity),0) FROM market_voucher_orders o WHERE o.seller=?1 AND o.state IN {OPEN} AND NOT EXISTS(
-            SELECT 1 FROM users u WHERE u.id=o.buyer AND julianday(?2)-julianday(u.created_at)>=7 AND
-            EXISTS(SELECT 1 FROM market_voucher_redeemed_purchases p WHERE p.buyer=u.id GROUP BY p.buyer HAVING SUM(p.minor)>=50000 AND COUNT(DISTINCT p.order_id)>=3 AND COUNT(DISTINCT p.seller)>=2))"),params![seller,time],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
-        let posted = wallet_snapshot_tx(c, seller)?.posted_units;
-        let max = (crate::market_common::floor_minor_units(posted) / 4).clamp(10_000, 100_000);
-        if new_count >= 3 || new_minor.saturating_add(minor) > max {
-            return Err(problem(
-                "VOUCHER_NEW_BUYER_EXPOSURE",
-                "Seller's pending reservations for new buyers are full",
-            ));
-        }
+    let (max, limit) = order_allowance_tx(c, resolvers, user, seller, time)?;
+    if minor > max {
+        return Err(limit.error());
     }
     Ok(())
 }
-/// Purchase attempts per account or IP in the last hour, recorded on success.
+/// Whether the buyer and address may place an order now.
+pub(super) fn attempt_available_tx(
+    c: &Connection,
+    user: &str,
+    ip: Option<&str>,
+    time: &str,
+) -> Result<bool, AppError> {
+    let count:i64=c.query_row("SELECT COUNT(*) FROM market_voucher_attempts WHERE (user_id=?1 OR ip=?2) AND julianday(created_at)>=julianday(?3)-1.0/24",params![user,ip,time],|r|r.get(0)).storage()?;
+    Ok(count < 10)
+}
+
 pub(super) fn record_attempt_tx(
     c: &Connection,
     user: &str,
     ip: &str,
     time: &str,
 ) -> Result<(), AppError> {
-    let count:i64=c.query_row("SELECT COUNT(*) FROM market_voucher_attempts WHERE (user_id=?1 OR ip=?2) AND julianday(created_at)>=julianday(?3)-1.0/24",params![user,ip,time],|r|r.get(0)).storage()?;
-    if count >= 10 {
-        return Err(AppError::TooManyRequests(
-            "Too many purchase attempts".into(),
-        ));
-    }
     c.execute(
         "INSERT INTO market_voucher_attempts(id,user_id,ip,created_at) VALUES(?1,?2,?3,?4)",
         params![id(), user, ip, time],

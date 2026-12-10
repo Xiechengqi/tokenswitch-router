@@ -82,12 +82,27 @@ export async function reviewGrantCapabilities(
   return { credential: preview.previewCredential, acceptUncovered: conditions.map(ack => ack.condition) };
 }
 
-export type GrantSettingsAttempt = { key: string; operationId: string; patch: ShareSettingsPatch };
+/**
+ * One Share settings write. The operation id is the server's idempotency key:
+ * retrying the same draft (same share, revision, sign-in and patch) reuses it,
+ * so a replay after a lost response can never apply twice.
+ */
+export type SettingsAttempt = { key: string; operationId: string; patch: ShareSettingsPatch };
+
+const settingsAttemptKey = (shareId: string, revision: number, login: string, patch: ShareSettingsPatch) =>
+  JSON.stringify([shareId, revision, login, patch]);
+
+export function prepareSettingsAttempt({ previous, shareId, revision, patch, login }: {
+  previous?: SettingsAttempt; shareId: string; revision: number; patch: ShareSettingsPatch; login: string;
+}): SettingsAttempt {
+  const key = settingsAttemptKey(shareId, revision, login, patch);
+  return previous?.key === key ? previous : { key, operationId: crypto.randomUUID(), patch };
+}
 
 export async function prepareGrantSettingsAttempt({
   previous, request, shareId, revision, patch, login, zh, confirm,
 }: {
-  previous?: GrantSettingsAttempt;
+  previous?: SettingsAttempt;
   request: GrantCapabilityRequest;
   shareId: string;
   revision: number;
@@ -95,8 +110,8 @@ export async function prepareGrantSettingsAttempt({
   login: string;
   zh: boolean;
   confirm: GrantCapabilityConfirm;
-}): Promise<GrantSettingsAttempt | null> {
-  const key = JSON.stringify([shareId, revision, login, patch]);
+}): Promise<SettingsAttempt | null> {
+  const key = settingsAttemptKey(shareId, revision, login, patch);
   if (previous?.key === key) return previous;
   const consent = await reviewGrantCapabilities(request, shareId, revision, patch, zh, confirm);
   return consent ? {

@@ -12,7 +12,8 @@ import type { ClientTerminationAction } from "@/lib/client-termination";
 import { ApiError } from "@/lib/api";
 import { clientMarketMineHref } from "@/lib/dashboard-nav";
 import { formatUsdMoney } from "@/lib/market-money";
-import { cancelOnlineReclaim, clientDisplayName, onlineMarketError, onlineRequest, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
+import { trialDuration } from "@/lib/client-checkout";
+import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTermText, onlineMarketError, onlineRequest, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-market/client-reclaim-dialog";
 import { AccountInlineLoading, AccountSectionError } from "./account-section";
 import type { AccountMarketRole } from "./account-share-section";
@@ -110,7 +111,7 @@ function SellerInventory({ actor, focusKey }: { actor: string; focusKey?: string
                 },
                 {
                   label: t("account.market.col.term"),
-                  value: date(entry.expiresAt),
+                  value: clientLeaseTermText(clientLeaseTerm(entry), t, date, (seconds) => trialDuration(seconds, locale)) || "—",
                 },
                 ...(billedTime(entry) ? [{ label: t("clientRentals.billedHours"), value: billedTime(entry) }] : []),
                 ...(entry.incomeUnits != null ? [{ label: t("clientMarket.seller.income"), value: formatWalletUnits(entry.incomeUnits, "$", locale) }] : []),

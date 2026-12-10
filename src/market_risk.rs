@@ -106,6 +106,18 @@ pub(crate) fn settlement_review_tx(
     )?;
     Ok(Some("topup_velocity_exceeded"))
 }
+pub(crate) fn incoming_remaining_tx(
+    conn: &Connection,
+    user: &str,
+    time: &str,
+    include_reservations: bool,
+) -> Result<i64, AppError> {
+    let p = policy_tx(conn)?;
+    let used:i64=conn.query_row("SELECT (SELECT COALESCE(SUM(minor),0)*86400 FROM market_voucher_flow WHERE recipient=?1 AND ((?3=1 AND settled_at IS NULL) OR julianday(settled_at)>julianday(?2)-1))+(SELECT COALESCE(SUM(amount_units),0) FROM market_wallet_transfer_commitments WHERE recipient_user_id=?1 AND julianday(created_at)>julianday(?2)-1)",params![user,time,include_reservations],|r|r.get(0)).map_err(db_error("sum wallet incoming risk"))?;
+    let max = crate::market_wallet::units_from_minor(p.incoming_user_day_minor)?;
+    Ok(max.saturating_sub(used))
+}
+
 pub(crate) fn require_incoming_tx(
     conn: &Connection,
     user: &str,
@@ -113,10 +125,7 @@ pub(crate) fn require_incoming_tx(
     time: &str,
     include_reservations: bool,
 ) -> Result<(), AppError> {
-    let p = policy_tx(conn)?;
-    let used:i64=conn.query_row("SELECT (SELECT COALESCE(SUM(minor),0)*86400 FROM market_voucher_flow WHERE recipient=?1 AND ((?3=1 AND settled_at IS NULL) OR julianday(settled_at)>julianday(?2)-1))+(SELECT COALESCE(SUM(amount_units),0) FROM market_wallet_transfer_commitments WHERE recipient_user_id=?1 AND julianday(created_at)>julianday(?2)-1)",params![user,time,include_reservations],|r|r.get(0)).map_err(db_error("sum wallet incoming risk"))?;
-    let max = crate::market_wallet::units_from_minor(p.incoming_user_day_minor)?;
-    if used.checked_add(units).is_none_or(|v| v > max) {
+    if units > incoming_remaining_tx(conn, user, time, include_reservations)? {
         return Err(limit(
             "WALLET_INCOMING_LIMIT",
             "recipient's rolling incoming credit limit would be exceeded",

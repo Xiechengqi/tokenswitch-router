@@ -451,7 +451,7 @@ export const messages = {
     "shareMarket.rentConfirm.servicePermanent":
       "This service has no fixed end date and continues until either party returns or reclaims the seat.",
     "shareMarket.rentConfirm.serviceMonthly":
-      "After any trial, the first paid calendar month starts when healthy service begins. The same day anchors later renewals; leaving early does not refund the current month.",
+      "After any trial, the first paid calendar month starts when healthy service begins. The same day anchors later renewals.",
 
     "shareMarket.status": "Status",
     "shareMarket.shareStatus.active": "Active",
@@ -2953,6 +2953,9 @@ export const messages = {
       "Saved. The client is offline, so the change is queued and will take effect once it reconnects.",
     "dashboard.shareEditBlocksSavedOnly":
       "The blocked models were saved. The other settings were not: {error}",
+    "dashboard.shareEditConfirming": "Checking whether the save went through…",
+    "dashboard.shareEditNotSaved": "The settings were not saved: {error}",
+    "dashboard.shareEditRefreshing": "Saved. Loading the latest settings…",
     "dashboard.shareEditApplied": "Saved. The change is in effect.",
     "dashboard.shareSettings.invalidDescription":
       "Description must be 200 characters or fewer.",
@@ -2981,6 +2984,8 @@ export const messages = {
     "dashboard.requestedModelBlocks.count": "{count} blocked",
     "dashboard.shareEdit.appApiToggle": "{app} API",
     "dashboard.shareEdit.appApiRequired": "Keep at least one app API enabled.",
+    "dashboard.shareEdit.appDisabledOnClient": "Disabled on the client",
+    "dashboard.shareEdit.appUpgradeRequired": "Upgrade the Client to change Apps",
     "dashboard.shareEdit.appApiUnbound": "Not bound",
     "dashboard.shareEdit.passthrough": "passthrough",
     "dashboard.shareEditNoAppType":
@@ -3665,7 +3670,7 @@ export const messages = {
     "shareMarket.rentConfirm.servicePermanent":
       "该服务没有固定到期时间，直至任一方归还或回收拼车位。",
     "shareMarket.rentConfirm.serviceMonthly":
-      "试用结束后，首个付费日历月从健康服务开始时起算，该日期作为后续每月续费锚点；提前退出不退当期费用。",
+      "试用结束后，首个付费日历月从健康服务开始时起算，该日期作为后续每月续费锚点。",
 
     "shareMarket.status": "状态",
     "shareMarket.shareStatus.active": "已启用",
@@ -6113,6 +6118,9 @@ export const messages = {
       "已保存。客户端当前离线，修改已入队，将在其重新连接后生效。",
     "dashboard.shareEditBlocksSavedOnly":
       "禁用模型已保存，其余设置未保存：{error}",
+    "dashboard.shareEditConfirming": "正在确认是否已保存…",
+    "dashboard.shareEditNotSaved": "设置未保存：{error}",
+    "dashboard.shareEditRefreshing": "已保存，正在读取最新设置…",
     "dashboard.shareEditApplied": "已保存，修改已生效。",
     "dashboard.shareSettings.invalidDescription": "描述最多 200 字。",
     "dashboard.shareSettings.invalidToken":
@@ -6138,6 +6146,8 @@ export const messages = {
     "dashboard.requestedModelBlocks.count": "已禁用 {count} 个",
     "dashboard.shareEdit.appApiToggle": "{app} API",
     "dashboard.shareEdit.appApiRequired": "至少保留一个 App API 开启。",
+    "dashboard.shareEdit.appDisabledOnClient": "Client 已停用此 API",
+    "dashboard.shareEdit.appUpgradeRequired": "升级 Client 后可修改 App",
     "dashboard.shareEdit.appApiUnbound": "未绑定",
     "dashboard.shareEdit.passthrough": "透传",
     "dashboard.shareEditNoAppType": "此 share 未配置 app 绑定。",

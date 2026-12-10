@@ -50,6 +50,13 @@ function Harness() {
   window.replaceSession = () => setShare(current => ({ ...initial, shareId: "share-2" }));
   window.fullDialog = () => { setShare(structuredClone(initial)); setFull(true); };
   window.capabilityDialog = () => { setShare({...structuredClone(initial), grantCapabilityPolicy:true}); setFull(true); };
+  window.appDialog = () => { setShare({
+    ...structuredClone(initial),
+    bindings: { claude: "claude-provider", codex: "codex-provider" },
+    support: { claude: true, codex: false, gemini: false },
+    configuredSupport: { claude: true, codex: true, gemini: false },
+    appProviders: { claude: [{ id: "claude-provider", app: "claude", enabled: true, isCurrent: true }] },
+  }); setFull(true); };
   if (full) return <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved} />;
   if (!share || !form) return <div>Closed</div>;
   return <div data-editor>
@@ -89,6 +96,21 @@ try {
   const writes = [];
   let mode = "applied";
   let status = "pending";
+  let receipt = "found";
+  let receiptReads = 0;
+  // Verdicts the abandon endpoint gives, in order; "fail" is an unreadable reply.
+  const abandonReplies = [];
+  const abandons = [];
+  // The fake clock only fires timers that exist, and each receipt poll arms the
+  // next one after its response lands, so step the clock until the check holds.
+  const runUntil = async (check, label) => {
+    for (let i = 0; i < 40; i++) {
+      if (await check()) return;
+      await page.clock.runFor(500);
+      await page.waitForTimeout(20);
+    }
+    assert.fail("timed out waiting for " + label);
+  };
   let release;
   let reviews = 0;
   await page.route("**/v1/**", async route => {
@@ -118,7 +140,19 @@ try {
         })),
       } });
     }
-    if (request.url().includes("/settings-edits/")) return route.fulfill({ json: { id: "edit-1", status, errorMessage: "revision conflict" } });
+    if (request.method() === "POST" && request.url().endsWith("/abandon")) {
+      abandons.push(new URL(request.url()).pathname);
+      const reply = abandonReplies.shift() ?? "abandoned";
+      if (reply === "fail") return route.fulfill({ status: 503, json: { message: "try again" } });
+      return route.fulfill({ json: { ok: true, outcome: "abandoned" } });
+    }
+    if (request.url().includes("/settings-edits/")) {
+      receiptReads++;
+      if (receipt === "missing") return route.fulfill({ status: 404, json: { message: "settings edit not found" } });
+      return route.fulfill({ json: {
+        id: new URL(request.url()).pathname.split("/").at(-1), shareId: "share-1", status, errorMessage: "revision conflict",
+      } });
+    }
     if (request.url().endsWith("/requested-model-blocks")) return route.fulfill({ json: { shareId: "share-1", revision: 1, blockedModelsByApp: {} } });
     return route.fulfill({ json: { rows: [], usdCnyRateMicros: 7000000, fxRateFresh: true } });
   });
@@ -245,6 +279,34 @@ try {
   assert.equal(await page.evaluate(() => window.closedCount), 2);
   console.log("PASS queued rejection preserves the editable draft and never closes the dialog");
 
+  await page.evaluate(() => window.form.resetDraft());
+  await page.waitForFunction(() => !window.form.isDirty);
+  await page.evaluate(() => { window.form.onBlocksStateChange({ dirty: true }); window.form.onDescriptionChange("Blocked"); });
+  mode = "queued"; status = "pending";
+  await page.getByRole("button", { name: "Persist draft" }).click();
+  await page.waitForFunction(() => !window.form.busy && !!window.form.notice);
+  status = "rejected";
+  await page.clock.runFor(2500);
+  await page.waitForFunction(() => !!window.form.error);
+  assert.equal(await page.evaluate(() => window.form.error),
+    "The blocked models were saved. The other settings were not: revision conflict");
+  await page.evaluate(() => { window.form.onBlocksStateChange({ dirty: false }); window.form.resetDraft(); });
+  console.log("PASS queued rejection after a block-list save says the blocked models were saved");
+
+  await page.waitForFunction(() => !window.form.isDirty);
+  await page.evaluate(() => window.form.onDescriptionChange("Lost"));
+  mode = "lost-response"; status = "applied"; receipt = "found";
+  const lostWrites = writes.length;
+  await page.getByRole("button", { name: "Persist draft" }).click();
+  await page.waitForFunction(() => window.form?.notice === "Checking whether the save went through…");
+  assert.equal(await page.evaluate(() => window.form.error), "");
+  assert.equal(await page.evaluate(() => window.form.locked), true);
+  assert.ok(writes.at(-1).operationId);
+  await runUntil(() => page.evaluate(() => window.closedCount === 3), "lost-response receipt to close the editor");
+  assert.equal(writes.length, lostWrites + 1);
+  assert.equal(await page.evaluate(() => window.savedCount), 3);
+  console.log("PASS lost response with an applied receipt closes once and never shows an error");
+
   mode = "applied";
   await page.evaluate(() => window.fullDialog());
   await page.getByRole("dialog").waitFor();
@@ -265,11 +327,11 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 1);
   const beforeSave = writes.length;
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await page.waitForFunction(() => window.closedCount === 3);
+  await page.waitForFunction(() => window.closedCount === 4);
   await page.clock.runFor(5000);
   assert.equal(writes.length, beforeSave + 1);
   assert.equal(await page.getByRole("dialog").count(), 0);
-  assert.equal(await page.evaluate(() => window.closedCount), 3);
+  assert.equal(await page.evaluate(() => window.closedCount), 4);
   console.log("PASS actual nested Share dialogs apply locally and close once on persistence");
   await page.evaluate(() => window.capabilityDialog());
   await page.clock.runFor(1000);
@@ -287,6 +349,8 @@ try {
   const countBeforeCapabilities = writes.length;
   const reviewsBeforeCapabilities = reviews;
   mode = "lost-response";
+  receipt = "missing";
+  abandonReplies.push("fail", "abandoned");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const confirm = page.getByRole("alertdialog");
   await confirm.waitFor();
@@ -294,13 +358,27 @@ try {
   assert.match(confirmationText, /a@example.com/);
   assert.doesNotMatch(confirmationText, /b@example.com/);
   await confirm.getByRole("button", { name: "Allow and save", exact: true }).click();
-  await page.getByText("Failed to fetch", { exact: true }).waitFor();
+  await page.getByText("Checking whether the save went through…", { exact: true }).waitFor();
+  const readsBeforeMissing = receiptReads;
+  // A missing receipt is not a verdict: the form asks the server to fence the
+  // id off, and an unreadable answer keeps it locked and asking.
+  await runUntil(async () => abandons.length === 1, "first abandon");
+  await page.clock.runFor(1000);
+  await page.getByText("Checking whether the save went through…", { exact: true }).waitFor();
+  assert.equal(await page.getByText("The settings were not saved: Failed to fetch", { exact: true }).count(), 0);
+  await runUntil(() => page.getByText("The settings were not saved: Failed to fetch", { exact: true }).count(), "not-saved message");
+  assert.equal(receiptReads, readsBeforeMissing + 2);
+  assert.equal(abandons.length, 2);
+  for (const path of abandons) assert.ok(path.endsWith(`/v1/shares/share-1/settings-edits/${writes.at(-1).operationId}/abandon`), path);
+  receipt = "found";
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await page.waitForFunction(() => window.closedCount === 4);
+  await page.waitForFunction(() => window.closedCount === 5);
   assert.equal(writes.length, countBeforeCapabilities + 2);
   assert.equal(reviews, reviewsBeforeCapabilities + 1);
-  assert.deepEqual(writes.at(-1), writes.at(-2));
+  // The abandoned id is spent: the retry keeps the consent under a new id.
+  assert.deepEqual(writes.at(-1).patch, writes.at(-2).patch);
   assert.ok(writes.at(-1).operationId);
+  assert.notEqual(writes.at(-1).operationId, writes.at(-2).operationId);
   assert.deepEqual(writes.at(-1).patch.grantCapabilityEdits["a@example.com"].operations, ["tool.web_search"]);
   assert.equal(Object.keys(writes.at(-1).patch.grantCapabilityEdits).length, 1);
   assert.equal(writes.at(-1).patch.userGrantEdits, undefined);
@@ -308,14 +386,62 @@ try {
   assert.equal(await confirm.count(), 0);
   console.log("PASS Dashboard authorizes only the selected grant and replays after one confirmation");
 
+  await page.evaluate(() => window.fullDialog());
+  const codexBox = page.getByRole("checkbox", { name: "Codex API", exact: true });
+  await codexBox.waitFor();
+  assert.equal(await codexBox.isDisabled(), true);
+  await page.getByText("Upgrade the Client to change Apps", { exact: true }).waitFor();
+  await page.evaluate(() => window.appDialog());
+  await page.getByText("Disabled on the client", { exact: true }).waitFor();
+  const claudeBox = page.getByRole("checkbox", { name: "Claude API", exact: true });
+  assert.equal(await codexBox.isChecked(), true);
+  assert.equal(await claudeBox.isDisabled(), false);
+  await claudeBox.evaluate(element => element.click());
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.waitForFunction(() => window.closedCount === 6);
+  assert.deepEqual(writes.at(-1).patch, { support: { claude: false, codex: true, gemini: false } });
+  console.log("PASS App edits require Client support and preserve a selected Provider-disabled App");
+
   const standalone = await page.evaluate(() => ({ ...window.shareFixture, grantCapabilityPolicy: true }));
   const auth = { authenticated: true, canManage: true, user: { email: standalone.ownerEmail } };
   const directWrites = [];
+  let shareReads = 0;
+  let standaloneBeforeSave = {};
+  let failNextShareRead = false;
+  let loseAcceptedStandaloneSave = false;
+  let lostStandaloneReceipt;
+  const standaloneAbandons = [];
+  // Replies for the next snapshot reads, in order: "fail" (503) or "stale" (the revision before the last save).
+  const shareLoads = [];
   await page.route("**/share-api/**", async route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
     if (pathname === "/share-api/context") return route.fulfill({ json: { subdomain: standalone.subdomain } });
-    if (pathname === "/share-api/share") return route.fulfill({ json: { share: standalone, auth } });
+    if (pathname === "/share-api/share") {
+      shareReads++;
+      const load = failNextShareRead ? "fail" : shareLoads.shift();
+      failNextShareRead = false;
+      if (load === "fail") return route.fulfill({ status: 503, json: { message: "Share temporarily unavailable" } });
+      if (load === "stale") return route.fulfill({ json: { share: { ...standalone, ...standaloneBeforeSave }, auth } });
+      return route.fulfill({ json: { share: standalone, auth } });
+    }
+    if (pathname === "/share-api/share/settings-edits/edit-s") {
+      // The queued edit lands, but the refresh right after it fails once.
+      if (standalone.activeEdit) {
+        standalone.configRevision++;
+        standalone.description = "Saved remotely";
+        delete standalone.activeEdit;
+        failNextShareRead = true;
+      }
+      return route.fulfill({ json: { id: "edit-s", status: "applied" } });
+    }
+    if (pathname.startsWith("/share-api/share/settings-edits/")) {
+      if (pathname.endsWith("/abandon")) {
+        standaloneAbandons.push(pathname);
+        return route.fulfill({ json: { ok: true, outcome: "exists", edit: lostStandaloneReceipt } });
+      }
+      return route.fulfill({ status: 404, json: { message: "settings edit not found" } });
+    }
     if (pathname.endsWith("/requested-model-blocks")) return route.fulfill({ json: {
       shareId: standalone.shareId, revision: 1, blockedModelsByApp: {},
     } });
@@ -331,9 +457,20 @@ try {
     if (pathname.endsWith("/settings")) {
       const input = request.postDataJSON();
       directWrites.push(input);
+      standaloneBeforeSave = { configRevision: standalone.configRevision, description: standalone.description };
       standalone.configRevision++;
+      if (input.patch.description !== undefined) standalone.description = input.patch.description;
       standalone.userGrants["a@example.com"].policy.allowedOperations = [];
-      return route.fulfill({ json: { ok: true, appliedSynchronously: true, edit: { id: input.operationId, status: "applied" } } });
+      const edit = {
+        id: input.operationId ?? "edit-sync", status: "applied",
+        patch: { ...input.patch, editContext: { operationId: input.operationId ?? "edit-sync", expectedConfigRevision: input.baseConfigRevision } },
+      };
+      if (loseAcceptedStandaloneSave) {
+        loseAcceptedStandaloneSave = false;
+        lostStandaloneReceipt = edit;
+        return route.abort("connectionreset");
+      }
+      return route.fulfill({ json: { ok: true, appliedSynchronously: true, edit } });
     }
     return route.fulfill({ json: {} });
   });
@@ -362,6 +499,56 @@ try {
   assert.equal(directWrites.length, 1);
   assert.deepEqual(directWrites[0].patch.grantCapabilityEdits, { "a@example.com": { expectedRevision: 3, operations: [] } });
   console.log("PASS standalone Share revokes the selected grant");
+
+  // A synchronous save lands, but the read after it fails and the next one
+  // still predates it: the form stays locked until a snapshot reaches the
+  // saved revision, so the old values are never editable again.
+  const syncFieldset = page.locator("fieldset");
+  await page.getByText("Saved. The change is in effect.", { exact: true }).waitFor();
+  await page.locator("textarea").fill("Saved now");
+  const readsBeforeSync = shareReads;
+  shareLoads.push("fail", "stale");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("Saved. Loading the latest settings…", { exact: true }).waitFor();
+  assert.equal(directWrites.length, 2);
+  assert.equal(await syncFieldset.evaluate(element => element.disabled), true);
+  await runUntil(async () => shareReads >= readsBeforeSync + 2, "stale snapshot read");
+  assert.equal(await syncFieldset.evaluate(element => element.disabled), true);
+  await page.getByText("Saved. Loading the latest settings…", { exact: true }).waitFor();
+  await runUntil(async () => !(await syncFieldset.evaluate(element => element.disabled)), "saved revision read");
+  assert.equal(shareReads, readsBeforeSync + 3);
+  assert.equal(await page.locator("textarea").inputValue(), "Saved now");
+  assert.equal(await page.getByText("Saved. Loading the latest settings…", { exact: true }).count(), 0);
+  console.log("PASS standalone Share stays locked after a synchronous save until the saved revision loads");
+
+  loseAcceptedStandaloneSave = true;
+  await page.locator("textarea").fill("Recovered after the response was lost");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("Checking whether the save went through…", { exact: true }).waitFor();
+  assert.equal(await syncFieldset.evaluate(element => element.disabled), true);
+  await runUntil(() => page.getByText("Saved. The change is in effect.", { exact: true }).count(), "existing receipt from abandon");
+  await runUntil(async () => !(await syncFieldset.evaluate(element => element.disabled)), "recovered saved revision");
+  assert.deepEqual(standaloneAbandons, [
+    `/share-api/share/settings-edits/${directWrites.at(-1).operationId}/abandon`,
+  ]);
+  assert.equal(await page.locator("textarea").inputValue(), "Recovered after the response was lost");
+  console.log("PASS standalone Share takes the applied receipt returned by the abandon endpoint");
+
+  standalone.activeEdit = { id: "edit-s", status: "pending" };
+  await page.goto(`http://127.0.0.1:${server.address().port}/?standalone`);
+  const fieldset = page.locator("fieldset");
+  await fieldset.waitFor();
+  assert.equal(await fieldset.evaluate(element => element.disabled), true);
+  await runUntil(() => page.getByText("Share temporarily unavailable", { exact: true }).count(), "failed refresh");
+  await page.getByText("Saved. Loading the latest settings…", { exact: true }).waitFor();
+  const readsAfterFailure = shareReads;
+  await runUntil(async () => shareReads > readsAfterFailure, "snapshot re-read");
+  await page.clock.runFor(5000);
+  assert.equal(shareReads, readsAfterFailure + 1);
+  assert.equal(await fieldset.evaluate(element => element.disabled), false);
+  assert.equal(await page.locator("textarea").inputValue(), "Saved remotely");
+  assert.equal(await page.getByText("Share temporarily unavailable", { exact: true }).count(), 0);
+  console.log("PASS standalone Share re-reads a stale snapshot after an applied receipt and unlocks");
   assert.deepEqual(pageErrors, []);
 } finally {
   await browser?.close();

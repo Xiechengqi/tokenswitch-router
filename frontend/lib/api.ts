@@ -380,10 +380,41 @@ export async function updateAnnouncement(update: AnnouncementSettingsUpdate) {
   );
 }
 
-export async function getShareSettingsEdit(shareId: string, editId: string) {
-  return parseJson<ShareEditView>(await authFetch(
+export async function getShareSettingsEdit(shareId: string, editId: string, auth?: AuthState) {
+  const edit = await parseJson<ShareEditView>(await authFetch(
     `/v1/shares/${encodeURIComponent(shareId)}/settings-edits/${encodeURIComponent(editId)}`,
+    { cache: "no-store" },
+    auth,
   ));
+  if (edit?.id !== editId || edit.shareId !== shareId) throw new Error("Invalid Share settings receipt");
+  return edit;
+}
+
+/** Server verdict on an edit whose PATCH settled without an answer. */
+export type ShareEditAbandonOutcome = { outcome: "exists"; edit: ShareEditView } | { outcome: "abandoned" };
+
+/**
+ * Fences `editId` off: if the edit was stored, it is returned; otherwise a late
+ * PATCH with that operation id gets 409 SHARE_EDIT_ABANDONED and never lands.
+ */
+export async function abandonShareSettingsEdit(shareId: string, editId: string, auth?: AuthState): Promise<ShareEditAbandonOutcome> {
+  return parseShareEditAbandon(editId, await parseJson<unknown>(await authFetch(
+    `/v1/shares/${encodeURIComponent(shareId)}/settings-edits/${encodeURIComponent(editId)}/abandon`,
+    { method: "POST" },
+    auth,
+  )));
+}
+
+export function parseShareEditAbandon(editId: string, body: unknown): ShareEditAbandonOutcome {
+  const value = body as { outcome?: unknown; edit?: ShareEditView } | null;
+  if (value?.outcome === "abandoned") return { outcome: "abandoned" };
+  if (value?.outcome === "exists" && value.edit?.id === editId) return { outcome: "exists", edit: value.edit };
+  throw new Error("Invalid Share settings abandon response");
+}
+
+export function isShareEditAbandoned(error: unknown) {
+  return error instanceof ApiError && error.status === 409
+    && (error.code === "SHARE_EDIT_ABANDONED" || error.message === "SHARE_EDIT_ABANDONED");
 }
 
 export async function getShareAccountResetDetails(shareId: string, expectedConfigRevision: number) {

@@ -208,7 +208,9 @@ function SignedOutMarket({
 type Role = "buyer" | "seller";
 /**
  * Orders waiting on the caller, for the tab badges: unpaid orders they bought
- * and paid (or disputed) orders they sold. Counts the newest page only.
+ * and payments they have to check on orders they sold (overdue ones too;
+ * disputes with an independent handler are not theirs). Counts the newest
+ * page only.
  * `open`: some order of theirs is still moving (either side may act next).
  * A side whose order list is on screen (`shown`) reports through `report`
  * from that list's own reads; only the other side is read here.
@@ -218,13 +220,15 @@ function useWaitingOrders(
   shown: Record<Role, boolean>,
 ) {
   const [waiting, setWaiting] = React.useState<Record<Role, VoucherWaiting>>({
-    buyer: { waiting: 0, open: false },
-    seller: { waiting: 0, open: false },
+    buyer: { waiting: 0, overdue: 0, open: false },
+    seller: { waiting: 0, overdue: 0, open: false },
   });
   const set = React.useCallback(
     (role: Role, value: VoucherWaiting) =>
       setWaiting((old) =>
-        old[role].waiting === value.waiting && old[role].open === value.open
+        old[role].waiting === value.waiting &&
+        old[role].overdue === value.overdue &&
+        old[role].open === value.open
           ? old
           : { ...old, [role]: value },
       ),
@@ -274,6 +278,7 @@ function useWaitingOrders(
   return {
     buying: waiting.buyer.waiting,
     selling: waiting.seller.waiting,
+    sellingOverdue: waiting.seller.overdue,
     open: waiting.buyer.open || waiting.seller.open,
     reportBuyer,
     reportSeller,
@@ -394,17 +399,27 @@ function SignedInMarket({
         <>
           {sellingLabel}
           {waiting.selling ? (
-            <span className="ml-1.5 tabular-nums text-amber-600">
+            <span
+              className={cn(
+                "ml-1.5 tabular-nums",
+                waiting.sellingOverdue ? "text-rose-600" : "text-amber-600",
+              )}
+            >
               {waiting.selling}
             </span>
           ) : null}
         </>
       ),
       ariaLabel: waiting.selling
-        ? t(
-            `${sellingLabel}, ${waiting.selling} payments to check`,
-            `${sellingLabel}，${waiting.selling} 笔待确认收款`,
-          )
+        ? waiting.sellingOverdue
+          ? t(
+              `${sellingLabel}, ${waiting.selling} payments to check, ${waiting.sellingOverdue} overdue`,
+              `${sellingLabel}，${waiting.selling} 笔待确认收款，其中 ${waiting.sellingOverdue} 笔已逾期`,
+            )
+          : t(
+              `${sellingLabel}, ${waiting.selling} payments to check`,
+              `${sellingLabel}，${waiting.selling} 笔待确认收款`,
+            )
         : undefined,
     },
     ...(canAudit

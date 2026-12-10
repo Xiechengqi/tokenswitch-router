@@ -368,8 +368,13 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 - Server 将成功操作的 `settingsReceipt = { operationId, patchFingerprint, configRevision }` 与 Share 一同持久化；同 ID、同载荷的重试只返回已有结果，不再执行。指纹为递归排序对象键后的紧凑 JSON `[shareId, patch]` 的 SHA-256 小写 hex。回执缓存最多 4096 条；缓存淘汰后，旧操作的冻结配置版本仍会阻止重放。
 - RPC 响应及 applied ACK 必须附带匹配回执，不能只凭当前动态用量判断校准是否执行。回执版本的 descriptor 必须满足补丁；若期间已出现更高版本，回执证明历史操作成功，而 descriptor 表达最新状态。晚到的已 applied 响应幂等返回，不覆盖新配置。
 - owner 可通过 `GET /v1/shares/:share_id/settings-edits/:edit_id` 查询确切任务；独立 Share 页面对应 `GET /share-api/share/settings-edits/:edit_id`。前端仅跟踪本次 edit，不用路由健康或任意 dashboard 刷新冒充成功，不重开已关闭的编辑器。
+- 提交响应丢失时，两条回执路径均可在末尾加 `/abandon` 并用 POST 确认结果。已有记录返回 `outcome=exists` 及原回执。尚无记录时 Router 按 Share 和操作 ID 记下放弃，返回 `outcome=abandoned`，同 ID 的迟到保存会收到 `SHARE_EDIT_ABANDONED`。
+- Router 宣告 `shareConfiguredSupportV1` 后，支持独立 App 设置的 Client 在描述中带 `configuredSupport`，即使它与 `support` 相同。前者是 owner 的选择，后者是其中 Provider 已启用且可调用的 App。Router 在 App 设置编辑的 `editContext` 中标记 `requiresConfiguredSupport=true`。签名的 `share_pending_edits` 请求追加 `configuredSupport=true`，声明 Client 能读取并应用这类编辑。未声明的 Client 仍可领取普通设置及市场授权编辑。
+- Router 宣告 `shareFreeAccessIntentV1` 后，Client 为已有 Share 开启公开免费前调用 `POST /v1/shares/free-access-intent`。签名 action 为 `share_free_access_intent_v1`，payload 只含 `shareId`。Router 在同一事务检查在售挂售和未结束租约，成功后返回 `intentId` 和 `expiresAt`。预留有效十分钟，在此期间市场无法为该 Share 发布车位，只有 Client 落盘后的描述同步才会公开免费设置。放弃保存时可调用 `POST /v1/shares/free-access-intent/cancel`，用 action `share_free_access_intent_cancel_v1` 签名，payload 按 `shareId`、`intentId` 顺序序列化。重复取消成功，较新的预留照常生效。
+- 已有 Router 记录时，公开免费预留附带 `currentShare`，包含 `configRevision`、`descriptorGeneration` 和 `freeAccess`。Client 用该快照核对从旧备份恢复的公开设置，并重新同步获准恢复的配置。
+- Router 宣告 `shareSubdomainIntentV1` 后，Client 修改已有 Share 地址前调用 `POST /v1/shares/subdomain-intent`。签名 action 为 `share_subdomain_intent_v1`，payload 按 `shareId`、`subdomain` 顺序序列化，其中 `subdomain` 是包含 Client 后缀的完整地址标签。Router 预留新地址十分钟，原地址继续有效。Client 落盘后的描述同步与地址切换在同一事务提交。放弃保存时用 `POST /v1/shares/subdomain-intent/cancel`、action `share_subdomain_intent_cancel_v1` 和同样的取消 payload 释放预留。
 
-部署顺序：先升级 Server，再升级 Router。旧 Server 不识别新补丁时明确失败，不降级成无版本校验的整表覆盖。已有不带 editContext 的历史队列仍按原契约处理。
+旧 Server 不识别新的设置补丁时会明确拒绝。已有不带 `editContext` 的普通历史编辑仍按原契约处理。含 App 选择的历史编辑等支持独立 App 设置的 Client 领取。
 
 ### 7.1 Share Market managed grants
 

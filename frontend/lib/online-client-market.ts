@@ -119,7 +119,6 @@ export type OnlineLease = {
   alias: string;
   clientUrl: string;
   state: string;
-  expiresAt: number;
   createdAt: number;
   activatedAt: number | null;
   cutoffAt?: number | null;
@@ -127,7 +126,6 @@ export type OnlineLease = {
   cyclePriceMinor: number;
   country: string | null;
   autoRenew: boolean;
-  periodEnd: number | null;
   holdStatus: "active" | "captured" | "released" | null;
   events: { kind: string; at: number; count?: number }[];
   title?: string | null;
@@ -138,7 +136,6 @@ export type OnlineLease = {
   reclaimReason?: ReclaimReason | null;
   contractId?: string | null;
   afterTrial?: "continue" | "end" | null;
-  trialSecondsRemaining?: number | null;
   contractStatus?: string | null;
   paidStarted?: boolean;
   /** First Share created in this workspace, for the setup checklist. */
@@ -150,9 +147,7 @@ export type OnlineLease = {
   /** The rental ended because the seller reclaimed it. */
   reclaimed?: boolean;
   egressDiffers?: boolean;
-  /** Free with no term: the access grant rolls forward and has no end date. */
-  openEnded?: boolean;
-};
+} & ClientLeaseTermFields;
 export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
 export type OnlineSellerItem = {
   terminationId: string | null;
@@ -162,7 +157,6 @@ export type OnlineSellerItem = {
   state: string;
   cyclePriceMinor: number;
   tenantEmail: string | null;
-  expiresAt: number | null;
   title?: string | null;
   paused?: boolean;
   hostSyncPending?: boolean;
@@ -171,7 +165,6 @@ export type OnlineSellerItem = {
   reclaimMode?: "notice" | "immediate" | null;
   reclaimable?: boolean;
   startedAt?: number | null;
-  endedAt?: number | null;
   endReason?: string | null;
   /** Service time of the current period, as settlement recorded it. */
   availableSeconds?: number | null;
@@ -181,7 +174,68 @@ export type OnlineSellerItem = {
   incomeUnits?: string | null;
   /** Tenant account's blocked requests in the last 30 days; omitted at 0. */
   violations30d?: number;
+} & Partial<ClientLeaseTermFields>;
+
+/**
+ * Business dates of a rental, as the Router derives them. None of them is the
+ * access window (`grant_until`), which runs past a trial, rolls forward for
+ * open-ended free rentals and adds grace to a paid month.
+ */
+export type ClientLeaseTermFields = {
+  /** End of the paid month, once one is paid and the contract still runs. */
+  paidThrough?: number | null;
+  /** The next wallet charge: only a running rental set to renew. */
+  nextChargeAt?: number | null;
+  /** Real end of a fixed free term. */
+  termEndsAt?: number | null;
+  /** When a leaving rental stopped serving. */
+  endedAt?: number | null;
+  /** Trial time left, only while the rental is in its trial. */
+  trialSecondsRemaining?: number | null;
 };
+
+export type ClientLeaseTerm =
+  | { labelKey: "clientMarket.term.trial"; params: { seconds: number } }
+  | { labelKey: "clientMarket.term.ended" | "clientMarket.term.nextCharge" | "clientMarket.term.paidThrough" | "clientMarket.term.ends"; params: { date: number } }
+  | { labelKey: "clientMarket.term.ending" | "clientMarket.term.billingOnActivation" | "clientMarket.term.noEnd"; params: Record<string, never> };
+
+const LEASE_STATES = new Set(["starting", "active", "ending", "cleaning", "released"]);
+
+/**
+ * The one date line of a rental, for the tenant and the seller alike. "Next
+ * charge" appears only while an active rental renews; a leaving rental never
+ * shows a future date. Null for a row that is not a rental.
+ */
+export function clientLeaseTerm(lease: ClientLeaseTermFields & { state: string; cyclePriceMinor: number }): ClientLeaseTerm | null {
+  if (!LEASE_STATES.has(lease.state)) return null;
+  if (lease.endedAt || !["starting", "active"].includes(lease.state)) {
+    return lease.endedAt
+      ? { labelKey: "clientMarket.term.ended", params: { date: lease.endedAt } }
+      : { labelKey: "clientMarket.term.ending", params: {} };
+  }
+  if ((lease.trialSecondsRemaining ?? 0) > 0) return { labelKey: "clientMarket.term.trial", params: { seconds: lease.trialSecondsRemaining! } };
+  if (lease.nextChargeAt) return { labelKey: "clientMarket.term.nextCharge", params: { date: lease.nextChargeAt } };
+  if (lease.paidThrough) return { labelKey: "clientMarket.term.paidThrough", params: { date: lease.paidThrough } };
+  if (lease.termEndsAt) return { labelKey: "clientMarket.term.ends", params: { date: lease.termEndsAt } };
+  return lease.cyclePriceMinor > 0
+    ? { labelKey: "clientMarket.term.billingOnActivation", params: {} }
+    : { labelKey: "clientMarket.term.noEnd", params: {} };
+}
+
+/** `clientLeaseTerm` as text, with the caller's own date and duration formats. */
+export function clientLeaseTermText(
+  term: ClientLeaseTerm | null,
+  t: (key: MessageKey, values?: Record<string, string | number>) => string,
+  formatDate: (seconds: number) => string,
+  formatDuration: (seconds: number) => string,
+) {
+  if (!term) return "";
+  const params = term.params as { date?: number; seconds?: number };
+  return t(term.labelKey, {
+    ...(params.date != null ? { date: formatDate(params.date) } : {}),
+    ...(params.seconds != null ? { duration: formatDuration(params.seconds) } : {}),
+  });
+}
 
 export type OnlineQuote = {
   id: string;

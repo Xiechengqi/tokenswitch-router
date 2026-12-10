@@ -218,7 +218,10 @@ const today = () => new Date().toISOString().slice(0, 10).replaceAll("-", "");
 /**
  * Bulk reveal of unused cards' codes, as plain text grouped by face or as
  * JSON. The codes are shown once here (and handed back to the grid); they
- * are not stored in the browser.
+ * are not stored in the browser. The seller says what the codes are for: a
+ * backup keeps the cards in ordinary stock; handing them off (to a
+ * third-party shop or buyer) moves them under "Handed off", where they
+ * cannot be listed or redeemed until taken back, so the code keeps working.
  */
 export function ExportCodesDialog({
   cards,
@@ -235,7 +238,14 @@ export function ExportCodesDialog({
 }) {
   const t = useVText();
   const [format, setFormat] = React.useState<"text" | "json">("text");
-  const [codes, setCodes] = React.useState<VoucherCode[] | null>(null);
+  const [purpose, setPurpose] = React.useState<"backup" | "handOff">(() =>
+    cards.length > 0 && cards.every((c) => c.handedOffAt) ? "handOff" : "backup",
+  );
+  const handOff = purpose === "handOff";
+  const [result, setResult] = React.useState<{
+    codes: VoucherCode[];
+    handedOff: boolean;
+  } | null>(null);
   const total = faceTotal(cards);
   const unseen = cards.filter((c) => !c.revealedAt);
 
@@ -243,23 +253,26 @@ export function ExportCodesDialog({
     const command = {
       action: "revealCodes" as const,
       cardIds: cards.map((c) => c.id),
+      ...(handOff ? { handOff: true } : {}),
     };
-    let receipt = await work.run(command, undefined, { success: "" });
+    const options = { success: "" };
+    let receipt = await work.run(command, undefined, options);
     // A replayed receipt carries no codes; one more request returns them.
     if (receipt && !receipt.codes)
-      receipt = await work.run(command, undefined, { success: "" });
-    if (!receipt?.codes) {
+      receipt = await work.run(command, undefined, options);
+    if (!receipt?.codes || (command.handOff && receipt.handedOff !== true)) {
       if (receipt)
         work.setError(
-          t("The codes did not come back; try again.", "未取回卡密，请重试。"),
+          t("The export could not be confirmed. Try again.", "未能确认卡密导出结果，请重试。"),
         );
       return;
     }
-    setCodes(receipt.codes);
+    setResult({ codes: receipt.codes, handedOff: receipt.handedOff === true });
     onCodes(receipt.codes);
   }
 
-  if (codes) {
+  if (result) {
+    const { codes, handedOff } = result;
     const groups = byFace(codes);
     const json = JSON.stringify(
       codes.map((c) => ({
@@ -278,10 +291,15 @@ export function ExportCodesDialog({
         cancelLabel={t("Done", "完成")}
       >
         <p role="status" className={amberNote}>
-          {t(
-            "Anyone with a code can redeem it. Keep them private; listing these cards later replaces the codes.",
-            "持有卡密的任何人都能兑换，请妥善保管。之后挂售这些卡片会更换卡密，已导出的卡密随之失效。",
-          )}
+          {handedOff
+            ? t(
+                "These cards are now under “Handed off”: they cannot be listed or redeemed by you, so the codes keep working for whoever you give them to.",
+                "这些卡已移到「已交付第三方」：你不能再挂售或兑入，交出去的卡密会一直有效。",
+              )
+            : t(
+                "Keep backup codes private. Listing a card after its release to unused stock replaces its code.",
+                "请妥善保管备份卡密。卡片回到未使用库存后，重新挂售会更换卡密。",
+              )}
         </p>
         {format === "json" ? (
           <div className="grid gap-2">
@@ -364,8 +382,52 @@ export function ExportCodesDialog({
       onCancel={onCancel}
       canSubmit={cards.length > 0}
       onSubmit={() => void reveal()}
-      submit={t("Show codes", "显示卡密")}
+      submit={
+        handOff
+          ? t("Mark handed off and show codes", "标记并显示卡密")
+          : t("Show codes", "显示卡密")
+      }
     >
+      <div className="grid gap-1.5">
+        <span className="text-sm font-medium text-slate-700">
+          {t("What the codes are for", "用途")}
+        </span>
+        <div
+          className="flex flex-wrap gap-1"
+          role="group"
+          aria-label={t("What the codes are for", "用途")}
+        >
+          <button
+            type="button"
+            aria-pressed={!handOff}
+            disabled={work.busy}
+            className={chip(!handOff)}
+            onClick={() => setPurpose("backup")}
+          >
+            {t("Copy as a backup", "复制备份")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={handOff}
+            disabled={work.busy}
+            className={chip(handOff)}
+            onClick={() => setPurpose("handOff")}
+          >
+            {t("Mark as handed off", "标记已对外交付")}
+          </button>
+        </div>
+        <p className="text-xs leading-5 text-slate-500">
+          {handOff
+            ? t(
+                "For codes you sell or give away off the platform. The cards move to “Handed off”: you cannot list or redeem them, so the buyer’s code keeps working. Take them back there if the deal falls through.",
+                "用于在第三方平台出售或送出的卡密。卡片移到「已交付第三方」，你不能再挂售或兑入，对方手里的卡密一直有效；交易取消时可在那里收回。",
+              )
+            : t(
+                "Show the codes for safekeeping. Listing an unused card replaces its code. Keep backups private.",
+                "查看卡密以便备份。挂售未使用的卡片会更换卡密，请妥善保管备份。",
+              )}
+        </p>
+      </div>
       <div className="grid gap-1.5">
         <span className="text-sm font-medium text-slate-700">
           {t("Format", "格式")}
@@ -428,13 +490,88 @@ export function ExportCodesDialog({
             "持有卡密的任何人都能兑换，导出后请妥善保管。",
           )}
         </li>
-        <li>
-          {t(
-            "Listing these cards later gives them new codes; exported ones stop working.",
-            "之后挂售这些卡片会更换卡密，已导出的卡密随之失效。",
-          )}
-        </li>
+        {handOff ? null : (
+          <li>
+            {t(
+              "Listing these cards later gives them new codes; exported ones stop working.",
+              "之后挂售这些卡片会更换卡密，已导出的卡密随之失效。",
+            )}
+          </li>
+        )}
       </ul>
+    </SellingDialog>
+  );
+}
+
+export function ReviewHandoffDialog({
+  cards,
+  work,
+  onCancel,
+  onDone,
+}: {
+  cards: Card[];
+  work: Actions;
+  onCancel: () => void;
+  onDone: () => void;
+}) {
+  const t = useVText();
+  const [handedOff, setHandedOff] = React.useState<boolean | null>(null);
+  return (
+    <SellingDialog
+      title={t("Confirm where the codes went", "确认历史导出的卡密去向")}
+      work={work}
+      onCancel={onCancel}
+      canSubmit={handedOff !== null}
+      onSubmit={() => {
+        if (handedOff !== null)
+          void work.run(
+            { action: "resolveHandoff", cardIds: cards.map((c) => c.id), handedOff },
+            onDone,
+          );
+      }}
+      submit={t("Confirm", "确认去向")}
+    >
+      <p className="text-sm text-slate-700">
+        {t(
+          `${cards.length} code(s) were shown before handoff tracking. Choose where they went. Choose separately if they went to different people.`,
+          `这 ${cards.length} 张卡密在交付记录上线前已导出。请选择去向。如果去向不同，请分开确认。`,
+        )}
+      </p>
+      <div role="group" aria-label={t("Where the codes went", "卡密去向")} className="flex flex-wrap gap-1">
+        <button
+          type="button"
+          aria-pressed={handedOff === false}
+          disabled={work.busy}
+          className={chip(handedOff === false)}
+          onClick={() => setHandedOff(false)}
+        >
+          {t("Still with me", "仍由我保管")}
+        </button>
+        <button
+          type="button"
+          aria-pressed={handedOff === true}
+          disabled={work.busy}
+          className={chip(handedOff === true)}
+          onClick={() => setHandedOff(true)}
+        >
+          {t("Handed off", "已交给第三方")}
+        </button>
+      </div>
+      {handedOff === false ? (
+        <p className="text-sm text-slate-700">
+          {t(
+            "These cards return to unused stock. Listing them replaces their codes.",
+            "这些卡片将回到未使用库存。重新挂售会更换卡密。",
+          )}
+        </p>
+      ) : handedOff === true ? (
+        <p className="text-sm text-slate-700">
+          {t(
+            "These cards move to Handed off. The recipient can redeem the same codes.",
+            "这些卡片将移到「已交付第三方」，收卡人可以继续用原卡密兑换。",
+          )}
+        </p>
+      ) : null}
     </SellingDialog>
   );
 }
@@ -483,6 +620,65 @@ export function RedeemCardsDialog({
         {t(
           "The cards are used up and their codes stop working. The balance can issue new cards later.",
           "兑换后卡片作废、卡密失效；余额之后仍可重新制卡。",
+        )}
+      </p>
+    </SellingDialog>
+  );
+}
+
+/**
+ * Takes handed-off cards back into ordinary unused stock. Confirms first:
+ * once back, listing a card replaces its code and redeeming uses it up, so
+ * the copy the third party holds stops working either way.
+ */
+export function ReclaimCardsDialog({
+  cards,
+  work,
+  onCancel,
+  onDone,
+}: {
+  cards: Card[];
+  work: Actions;
+  onCancel: () => void;
+  onDone: () => void;
+}) {
+  const t = useVText();
+  return (
+    <SellingDialog
+      title={t(`Take back ${cards.length} card(s)`, `收回 ${cards.length} 张卡`)}
+      work={work}
+      onCancel={onCancel}
+      canSubmit={cards.length > 0}
+      onSubmit={() =>
+        void work.run(
+          { action: "reclaimCards", cardIds: cards.map((c) => c.id) },
+          onDone,
+        )
+      }
+      submit={t("Take back", "确认收回")}
+    >
+      <Summary
+        rows={[
+          ...byFace(cards).map(
+            ({ faceMinor, items }) =>
+              [
+                `${faceLabel(faceMinor)} × ${items.length}`,
+                money(faceMinor * items.length),
+              ] as [React.ReactNode, React.ReactNode],
+          ),
+          [t("Face value", "面额合计"), money(faceTotal(cards)), true],
+        ]}
+      />
+      <p className={amberNote}>
+        {t(
+          "Only take cards back if the third-party sale fell through or the codes were returned. Once back, listing a card replaces its code and redeeming uses it up: either way the code the third party holds stops working.",
+          "仅在第三方交易已取消或卡密已退回时收回。收回后再挂售会更换卡密，自己兑入会用掉这张卡，第三方手里的卡密都会随之失效。",
+        )}
+      </p>
+      <p className="text-xs text-slate-500">
+        {t(
+          "The cards return to Unused with the same code until you list them.",
+          "卡片回到「未使用」，挂售前卡密不变。",
         )}
       </p>
     </SellingDialog>

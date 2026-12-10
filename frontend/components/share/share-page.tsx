@@ -1,6 +1,6 @@
 "use client";
 
-import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, type GrantSettingsAttempt } from "@/lib/share-grant-capabilities";
+import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, prepareSettingsAttempt, type SettingsAttempt } from "@/lib/share-grant-capabilities";
 import { ShareRequestLogs } from "@/components/dashboard/drawer-panels";
 import {getSharePageRequestLogs, getSharePageRequestMetering, previewSharePageGrantCapabilities} from "@/lib/share-api";
 
@@ -10,8 +10,8 @@ import { KeyRound, Loader2, LogOut, Save } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useGrantCapabilityConfirm } from "@/lib/grant-capability-confirm";
 import { ShareUserGrantsEditor } from "@/components/dashboard/share-edit/share-user-grants-editor";
-import { getSharePageAccountResetDetails, previewSharePageAccountReset, getShareApiAuth, getShareContext, getSharePageShare, getSharePageSettingsEdit, updateSharePageSettings, readShareApiCredentials, writeShareApiCredentials, clearShareApiCredentials, ShareApiError } from "@/lib/share-api";
-import type { ShareApiAuthResponse, ShareApiContextResponse, ShareView } from "@/lib/types";
+import { abandonSharePageSettingsEdit, getSharePageAccountResetDetails, previewSharePageAccountReset, getShareApiAuth, getShareContext, getSharePageShare, getSharePageSettingsEdit, updateSharePageSettings, readShareApiCredentials, writeShareApiCredentials, clearShareApiCredentials, ShareApiError } from "@/lib/share-api";
+import type { ShareApiAuthResponse, ShareApiContextResponse, ShareEditView, ShareView } from "@/lib/types";
 import {
   buildShareSettingsPatch,
   draftFromShare,
@@ -50,7 +50,7 @@ function AuthPanel({
 }: {
   auth: ShareApiAuthResponse | null;
   ownerEmail?: string;
-  onAuthenticated: () => Promise<void>;
+  onAuthenticated: () => Promise<unknown>;
 }) {
   const initial = readShareApiCredentials();
   const [email, setEmail] = React.useState(initial.email || ownerEmail || "");
@@ -158,6 +158,14 @@ function SharePageRequestLogs({ shareId, login }: { shareId: string; login: stri
   </details>;
 }
 
+/** The config revision an applied edit produced. The server stamps the base revision on the stored patch. */
+function appliedConfigRevision(edit: ShareEditView, sentBase?: number) {
+  const base = edit.patch?.editContext?.expectedConfigRevision ?? sentBase;
+  return base === undefined ? undefined : base + 1;
+}
+
+type PendingShareEdit = { id: string; baseConfigRevision?: number; unconfirmedMessage?: string };
+
 function ShareSettingsForm({
   share,
   editable,
@@ -165,7 +173,7 @@ function ShareSettingsForm({
 }: {
   share: ShareView;
   editable: boolean;
-  onSaved: () => Promise<void>;
+  onSaved: () => Promise<boolean | void>;
 }) {
   const { locale, t } = useLocaleText();
   const grantConfirm = useGrantCapabilityConfirm({
@@ -178,11 +186,16 @@ function ShareSettingsForm({
   const dirtyRef = React.useRef(false);
   const [reloadKey, setReloadKey] = React.useState(0);
   const savingRef = React.useRef(false);
-  const grantSaveAttempt = React.useRef<GrantSettingsAttempt | undefined>(undefined);
+  const settingsAttempt = React.useRef<SettingsAttempt | undefined>(undefined);
   // Set when the next Share snapshot must replace the draft: after a save
   // lands, or when the user resets onto the remote version.
   const replaceDraftRef = React.useRef(false);
-  const [pendingEditId, setPendingEditId] = React.useState<string | null>(null);
+  const [pendingEdit, setPendingEdit] = React.useState<PendingShareEdit | null>(null);
+  // The last edit that reached a terminal state, with the config revision it
+  // produced when applied. Until a snapshot shows that revision the form stays
+  // locked, so a failed refresh never leaves the old values editable. A
+  // snapshot that still lists a rejected edit as pending is merely stale.
+  const [settledEdit, setSettledEdit] = React.useState<{ id: string; configRevision?: number } | null>(null);
   const [expiryPermanent, setExpiryPermanent] = React.useState(() => draft.expiresAt === PERMANENT_EXPIRES_AT_ISO || new Date(draft.expiresAt).getUTCFullYear() >= 2099);
   const [expiryLocal, setExpiryLocal] = React.useState(() => toDateTimeLocal(draft.expiresAt));
   const [tokenUnlimited, setTokenUnlimited] = React.useState(draft.tokenLimit === UNLIMITED_TOKEN_LIMIT);
@@ -212,36 +225,107 @@ function ShareSettingsForm({
   // An edit queued earlier (another tab, or before a reload) still locks the
   // form, so follow its receipt as if this page had queued it.
   const sharePendingEditId = share.activeEdit?.status === "pending" ? share.activeEdit.id : null;
+  const settledEditId = settledEdit?.id;
   React.useEffect(() => {
-    if (sharePendingEditId) setPendingEditId((current) => current ?? sharePendingEditId);
-  }, [sharePendingEditId]);
+    if (sharePendingEditId && sharePendingEditId !== settledEditId) {
+      setPendingEdit((current) => current ?? { id: sharePendingEditId });
+    }
+  }, [sharePendingEditId, settledEditId]);
+  const staleSnapshot = !!settledEditId && sharePendingEditId === settledEditId;
+  const savedRevision = settledEdit?.configRevision;
+  const behindSavedRevision = savedRevision !== undefined && (share.configRevision ?? 0) < savedRevision;
+  const awaitingRefresh = staleSnapshot || behindSavedRevision;
+  const awaitingBaseline = savedRevision !== undefined && (baseline.configRevision ?? 0) < savedRevision;
+  const locked = busy || !!pendingEdit || (!!sharePendingEditId && !staleSnapshot) || awaitingBaseline;
 
   React.useEffect(() => {
-    if (!pendingEditId) return;
+    if (!pendingEdit) return;
+    const { id, baseConfigRevision, unconfirmedMessage } = pendingEdit;
+    const auth = readShareApiCredentials();
     let active = true;
+    let delay = 2000;
     let timer: ReturnType<typeof setTimeout>;
+    const readEdit = async (): Promise<ShareEditView | null> => {
+      try {
+        return await getSharePageSettingsEdit(id, auth);
+      } catch (err) {
+        if (!active || unconfirmedMessage === undefined || !(err instanceof ShareApiError) || err.status !== 404) throw err;
+      }
+      const verdict = await abandonSharePageSettingsEdit(id, auth);
+      return verdict.outcome === "exists" ? verdict.edit : null;
+    };
     const check = async () => {
       try {
-        const edit = await getSharePageSettingsEdit(pendingEditId);
+        const edit = await readEdit();
         if (!active) return;
-        if (edit.status !== "pending") {
-          setPendingEditId(null);
-          if (edit.status === "applied") {
-            replaceDraftRef.current = true;
-            setNotice(t("dashboard.shareEditApplied"));
-          } else {
-            setNotice("");
-            setError(edit.errorMessage || t("dashboard.operationRejected"));
-          }
-          await onSaved();
+        if (!edit) {
+          const attempt = settingsAttempt.current;
+          settingsAttempt.current = attempt?.operationId === id ? { ...attempt, operationId: crypto.randomUUID() } : undefined;
+          setSettledEdit({ id });
+          setPendingEdit(null);
+          setNotice("");
+          setError(t("dashboard.shareEditNotSaved", { error: unconfirmedMessage ?? t("dashboard.operationRejected") }));
+          await onSaved().catch(() => false);
           return;
         }
-      } catch { /* An unreadable status is not a rejected write. */ }
-      if (active) timer = setTimeout(check, 2000);
+        if (edit.status === "applied") {
+          settingsAttempt.current = undefined;
+          replaceDraftRef.current = true;
+          setSettledEdit({ id, configRevision: appliedConfigRevision(edit, baseConfigRevision) });
+          setPendingEdit(null);
+          setNotice(t("dashboard.shareEditApplied"));
+          await onSaved().catch(() => false);
+          return;
+        }
+        if (edit.status === "rejected") {
+          settingsAttempt.current = undefined;
+          setSettledEdit({ id });
+          setPendingEdit(null);
+          setNotice("");
+          setError(edit.errorMessage || t("dashboard.operationRejected"));
+          await onSaved().catch(() => false);
+          return;
+        }
+        if (edit.status === "pending" && unconfirmedMessage !== undefined) {
+          setPendingEdit({ id, baseConfigRevision });
+          setNotice(t("dashboard.shareEditQueued"));
+          return;
+        }
+        delay = 2000;
+      } catch {
+        delay = Math.min(delay * 2, 30000);
+      }
+      if (active) timer = setTimeout(check, delay);
     };
     timer = setTimeout(check, 1000);
     return () => { active = false; clearTimeout(timer); };
-  }, [pendingEditId, onSaved, t]);
+  }, [pendingEdit, onSaved, t]);
+
+  // The snapshot predates the settled edit: re-read it (2s, doubling to 30s,
+  // and when the tab becomes visible) until it catches up, which also lets
+  // the saved values replace the draft.
+  React.useEffect(() => {
+    if (!awaitingRefresh) return;
+    let active = true;
+    let refreshing = false;
+    let delay = 2000;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      if (!active || refreshing) return;
+      clearTimeout(timer);
+      refreshing = true;
+      await onSaved().catch(() => false);
+      refreshing = false;
+      if (!active) return;
+      timer = setTimeout(refresh, delay);
+      delay = Math.min(delay * 2, 30000);
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
+    timer = setTimeout(refresh, delay);
+    delay *= 2;
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { active = false; clearTimeout(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, [awaitingRefresh, onSaved]);
 
   const effectiveDraft = React.useMemo<ShareSettingsDraft>(() => {
     const expiresAt = expiryPermanent
@@ -289,43 +373,54 @@ function ShareSettingsForm({
   };
 
   const save = async () => {
-    if (!editable || busy || savingRef.current || pendingEditId || formInvalid || !dirty || share.activeEdit?.status === "pending") return;
+    if (!editable || locked || savingRef.current || formInvalid || !dirty) return;
     savingRef.current = true;
     const auth = readShareApiCredentials();
     setBusy(true);
     setError("");
     setNotice("");
+    const baseConfigRevision = baseline.configRevision;
+    let operationId: string | undefined;
     try {
-      let patch = settingsPatch;
-      let operationId: string | undefined;
-      if (capabilityReviewNeeded) {
-        const reviewed = await prepareGrantSettingsAttempt({
-          previous: grantSaveAttempt.current, request: previewSharePageGrantCapabilities,
-          shareId: share.shareId, revision: baseline.configRevision ?? 0, patch,
-          login: JSON.stringify(auth), zh: locale.startsWith("zh"),
+      const attemptParams = {
+        previous: settingsAttempt.current,
+        shareId: share.shareId, revision: baseConfigRevision ?? 0, patch: settingsPatch,
+        login: JSON.stringify(auth),
+      };
+      const attempt = capabilityReviewNeeded
+        ? await prepareGrantSettingsAttempt({
+          ...attemptParams, request: previewSharePageGrantCapabilities, zh: locale.startsWith("zh"),
           confirm: grantConfirm.confirm,
-        });
-        if (!reviewed) return;
-        grantSaveAttempt.current = reviewed;
-        patch = reviewed.patch;
-        operationId = reviewed.operationId;
-      }
-      const result = await updateSharePageSettings(patch, baseline.configRevision, operationId, auth);
-      grantSaveAttempt.current = undefined;
-      if (result.appliedSynchronously) replaceDraftRef.current = true;
-      else setPendingEditId(result.edit.id);
+        })
+        : prepareSettingsAttempt(attemptParams);
+      if (!attempt) return;
+      settingsAttempt.current = attempt;
+      operationId = attempt.operationId;
+      const result = await updateSharePageSettings(attempt.patch, baseConfigRevision, operationId, auth);
+      settingsAttempt.current = undefined;
+      if (result.appliedSynchronously) {
+        replaceDraftRef.current = true;
+        setSettledEdit({ id: result.edit.id, configRevision: appliedConfigRevision(result.edit, baseConfigRevision) });
+      } else setPendingEdit({ id: result.edit.id, baseConfigRevision });
       setNotice(
         result.appliedSynchronously
           ? t("dashboard.shareEditApplied")
           : t("dashboard.shareEditQueued"),
       );
-      await onSaved();
+      await onSaved().catch(() => false);
     } catch (err) {
-      if (err instanceof ShareApiError && err.status < 500 && err.status !== 408) {
-        grantSaveAttempt.current = undefined;
+      const current = readShareApiCredentials();
+      if (auth.email !== current.email || auth.token !== current.token) return;
+      const message = err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? t("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err);
+      const outcomeUnknown = !(err instanceof ShareApiError) || err.status >= 500 || err.status === 408;
+      if (outcomeUnknown && operationId) {
+        setPendingEdit({ id: operationId, baseConfigRevision, unconfirmedMessage: message });
+        setNotice(t("dashboard.shareEditConfirming"));
+        return;
       }
-      setError(err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? t("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err));
-      await onSaved().catch(() => undefined);
+      settingsAttempt.current = undefined;
+      setError(message);
+      await onSaved().catch(() => false);
     } finally {
       savingRef.current = false;
       setBusy(false);
@@ -333,14 +428,15 @@ function ShareSettingsForm({
   };
 
   return (
-    <fieldset className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4" disabled={busy || !!pendingEditId || share.activeEdit?.status === "pending"}>
+    <fieldset className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4" disabled={locked}>
       {grantConfirm.dialog}
-      {notice ? <Alert status="success" className="!text-slate-900">{notice}</Alert> : null}
+      {awaitingRefresh && !error ? <Alert status="warning">{t("dashboard.shareEditRefreshing")}</Alert>
+        : notice ? <Alert status="success" className="!text-slate-900">{notice}</Alert> : null}
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {dirty && baseline.configRevision !== share.configRevision ? (
         <Alert status="warning">
           {t("dashboard.shareEditRemoteChanged")}
-          <Button variant="ghost" onClick={() => { grantSaveAttempt.current = undefined; replaceDraftRef.current = true; setReloadKey((value) => value + 1); }} isDisabled={busy}>
+          <Button variant="ghost" onClick={() => { settingsAttempt.current = undefined; replaceDraftRef.current = true; setReloadKey((value) => value + 1); }} isDisabled={busy}>
             {t("common.reset")}
           </Button>
         </Alert>
@@ -455,7 +551,7 @@ function ShareSettingsForm({
               supportedPeriods={share.supportedUserTokenPeriods}
               t={t}
               shareId={share.shareId}
-              disabled={busy || !!pendingEditId || share.activeEdit?.status === "pending"}
+              disabled={locked}
               usageEdits={draft.userUsageEdits}
               savedGrants={baseline.userGrants}
               valueUsageInitializations={draft.userValueUsageInitializations}
@@ -485,7 +581,7 @@ function ShareSettingsForm({
 
       {editable ? (
         <div className="flex justify-end">
-          <Button variant="primary" isDisabled={busy || !!pendingEditId || formInvalid || !dirty || share.activeEdit?.status === "pending"} onClick={() => void save()}>
+          <Button variant="primary" isDisabled={locked || formInvalid || !dirty} onClick={() => void save()}>
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
             {t("common.save")}
           </Button>
@@ -506,7 +602,8 @@ export function SharePage() {
   const loadedCredentials = React.useRef(readShareApiCredentials());
   const editable = Boolean(auth?.canManage && share?.canEditSettings);
 
-  const load = React.useCallback(async () => {
+  // Resolves true only when this call stored a fresh snapshot.
+  const load = React.useCallback(async (): Promise<boolean> => {
     const sequence = ++loadSequence.current;
     const credentials = readShareApiCredentials();
     if (credentials.email !== loadedCredentials.current.email || credentials.token !== loadedCredentials.current.token) {
@@ -517,15 +614,16 @@ export function SharePage() {
     setLoading(true);
     try {
       const shareContext = await getShareContext();
-      if (sequence !== loadSequence.current) return;
+      if (sequence !== loadSequence.current) return false;
       setContext(shareContext);
       const shareResponse = await getSharePageShare();
-      if (sequence !== loadSequence.current) return;
+      if (sequence !== loadSequence.current) return false;
       setShare(shareResponse.share);
       setAuth(shareResponse.auth);
       setError("");
+      return true;
     } catch (err) {
-      if (sequence !== loadSequence.current || (err instanceof DOMException && err.name === "AbortError")) return;
+      if (sequence !== loadSequence.current || (err instanceof DOMException && err.name === "AbortError")) return false;
       if (err instanceof ShareApiError && (err.status === 401 || err.status === 403)) {
         setShare(null);
         setAuth({ authenticated: false, canManage: false });
@@ -533,6 +631,7 @@ export function SharePage() {
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
+      return false;
     } finally {
       if (sequence === loadSequence.current) setLoading(false);
     }

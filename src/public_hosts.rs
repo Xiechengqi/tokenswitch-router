@@ -74,6 +74,7 @@ pub fn claim(
 ) -> Result<PublicHostRecord, PublicHostCatalogError> {
     validate_claim(&input)?;
     let label = input.label.trim().to_ascii_lowercase();
+    ensure_share_label_available(conn, &label, &input)?;
     if let Some(existing) = get_by_label(conn, &label)? {
         if same_claim(&existing, &input) && existing.lifecycle != PublicHostLifecycle::Tombstoned {
             return Ok(existing);
@@ -129,6 +130,7 @@ pub(crate) fn reconcile_share_claim_in_transaction(
     }
 
     let label = input.label.trim().to_ascii_lowercase();
+    ensure_share_label_available(conn, &label, &input)?;
     if let Some(existing) = get_by_label(conn, &label)?
         && existing.lifecycle == PublicHostLifecycle::Tombstoned
         && !same_claim(&existing, &input)
@@ -277,6 +279,7 @@ pub(crate) fn takeover_rebind(
 ) -> Result<PublicHostRecord, PublicHostCatalogError> {
     validate_claim(&input)?;
     let label = input.label.trim().to_ascii_lowercase();
+    ensure_share_label_available(conn, &label, &input)?;
     if let Some(subject_host) = get_live_by_subject(conn, input.kind, input.subject_id)?
         && subject_host.label != label
     {
@@ -325,6 +328,34 @@ pub(crate) fn takeover_rebind(
     get_by_label(conn, &label)?.ok_or_else(|| {
         PublicHostCatalogError::Corrupt("rebound public host cannot be read back".into())
     })
+}
+
+fn ensure_share_label_available(
+    conn: &Connection,
+    label: &str,
+    input: &NewPublicHost<'_>,
+) -> Result<(), PublicHostCatalogError> {
+    if input.kind != PublicHostKind::Share {
+        return Ok(());
+    }
+    let reserved: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM share_subdomain_intents
+                       WHERE label=?1 AND expires_at>?2
+                         AND (share_id!=?3 OR installation_id IS NOT ?4))",
+        params![
+            label,
+            crate::store::share_fence_time(Utc::now()),
+            input.subject_id,
+            input.installation_id
+        ],
+        |row| row.get(0),
+    )?;
+    if reserved {
+        return Err(PublicHostCatalogError::Conflict(format!(
+            "label {label} is reserved for another Share save"
+        )));
+    }
+    Ok(())
 }
 
 /// Frees a tombstoned label for reuse: the row moves to
@@ -793,11 +824,11 @@ mod tests {
         assert!(tombstone_subject(&conn, PublicHostKind::Client, "installation-1").unwrap());
         assert!(release_tombstoned_label(&conn, &label, "test").unwrap());
         assert!(get_by_label(&conn, &label).unwrap().is_none());
-        let archived: i64 = conn
+        let (archived, archived_revision): (i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*) FROM public_host_label_history WHERE label = ?1",
+                "SELECT COUNT(*), MAX(revision) FROM public_host_label_history WHERE label = ?1",
                 params![label],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(archived, 1);
@@ -809,7 +840,7 @@ mod tests {
             target_lane_id: "installation-2",
             ..client_claim(&label)
         };
-        assert_eq!(claim(&conn, next).unwrap().revision, 1);
+        assert_eq!(claim(&conn, next).unwrap().revision, archived_revision + 1);
     }
 
     #[test]

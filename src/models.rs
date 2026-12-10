@@ -1218,6 +1218,58 @@ pub struct ShareDeleteRequest {
     pub share_id: String,
 }
 
+/// Signed by the Client before it commits public free access locally. The
+/// Router only reserves the Share; it publishes nothing until the Client syncs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFreeAccessIntentRequest {
+    pub installation_id: String,
+    pub timestamp_ms: i64,
+    pub nonce: String,
+    pub signature: String,
+    pub share_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSaveIntentResponse {
+    pub ok: bool,
+    pub intent_id: String,
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_share: Option<ShareSaveVersion>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSaveVersion {
+    pub config_revision: u64,
+    pub descriptor_generation: u64,
+    pub free_access: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSubdomainIntentRequest {
+    pub installation_id: String,
+    pub timestamp_ms: i64,
+    pub nonce: String,
+    pub signature: String,
+    pub share_id: String,
+    pub subdomain: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSaveIntentCancelRequest {
+    pub installation_id: String,
+    pub timestamp_ms: i64,
+    pub nonce: String,
+    pub signature: String,
+    pub share_id: String,
+    pub intent_id: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePruneRequest {
@@ -1484,6 +1536,9 @@ pub struct ShareSettingsEditContext {
     pub expected_config_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Older Clients would write these App switches back to the Provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_configured_support: Option<bool>,
 }
 
 /// One-shot opening balance, never a replacement for observed usage.
@@ -2038,12 +2093,16 @@ pub struct SharePendingEditsRequest {
     pub signature: String,
     #[serde(default)]
     pub share_ids: Vec<String>,
+    #[serde(default)]
+    pub configured_support: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePendingEditsPayload {
     pub share_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_support: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3740,6 +3799,10 @@ pub struct ShareDescriptor {
     pub expires_at: String,
     #[serde(default)]
     pub support: ShareSupport,
+    /// Apps the owner selected. Presence announces that the Client can edit
+    /// this selection independently of the Provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_support: Option<ShareSupport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]
@@ -4553,6 +4616,9 @@ pub struct ShareView {
     pub created_at: String,
     pub expires_at: String,
     pub support: ShareSupport,
+    /// Owner-selected Apps, reported by Clients with Share-only App settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_support: Option<ShareSupport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]

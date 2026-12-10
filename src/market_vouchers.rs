@@ -12,6 +12,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// SQL: the order aliased `o` was escalated by housekeeping after a day of
+/// seller silence. It counts against the seller's overdue limit while an
+/// independent handler reviews it.
+macro_rules! escalated_sql {
+    () => {
+        "EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=o.id AND e.action='escalated')"
+    };
+}
+
 mod audit;
 mod cards;
 mod http;
@@ -138,7 +147,24 @@ enum Action {
     /// Redeems the caller's own unused cards into their wallet.
     RedeemCards { card_ids: Vec<String> },
     /// Shows the codes of the caller's unused cards (one flip or an export).
-    RevealCodes { card_ids: Vec<String> },
+    /// `hand_off` marks the cards as handed to someone off the platform: they
+    /// can no longer be listed or redeemed by the holder until reclaimed.
+    RevealCodes {
+        card_ids: Vec<String>,
+        // Left out when false, so receipts of earlier requests still match.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hand_off: bool,
+    },
+    /// Takes handed-off cards back into ordinary stock. Listing one later
+    /// replaces its code, voiding the copy the third party holds.
+    ReclaimCards { card_ids: Vec<String> },
+    /// Settles the hand-off review of cards whose code was shown before
+    /// hand-offs were recorded: `handed_off` marks them handed to someone off
+    /// the platform, otherwise they return to ordinary stock.
+    ResolveHandoff {
+        card_ids: Vec<String>,
+        handed_off: bool,
+    },
     /// Creates or replaces the seller's payment setup (version 0 creates it)
     /// and copies it onto their active listings.
     SavePayment { version: i64, payment: Payment },
@@ -384,14 +410,6 @@ fn outflow_remaining(
 fn outflow_fits(policy: &WalletPolicy, minor: i64, remaining: i64) -> Result<bool, AppError> {
     Ok(minor <= policy.transfer_max_minor && units_from_minor(minor)? <= remaining)
 }
-fn allow_outgoing(c: &Connection, user: &str, minor: i64, time: &str) -> Result<(), AppError> {
-    let policy = transferable(c)?;
-    let remaining = outflow_remaining(c, &policy, user, time)?;
-    if !outflow_fits(&policy, minor, remaining)? {
-        return Err(conflict("Shared wallet outflow limit exceeded"));
-    }
-    Ok(())
-}
 /// SQL for "the seller left a paid order unanswered for over an hour", with
 /// the seller and the current time as SQL expressions. A dispute either party
 /// opened waits on a dispute handler, not on the seller, so it doesn't count.
@@ -399,8 +417,9 @@ fn allow_outgoing(c: &Connection, user: &str, minor: i64, time: &str) -> Result<
 /// waiting it out must not lift the block.
 fn overdue_sql(seller: &str, time: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM market_voucher_orders p WHERE p.seller={seller} AND p.state IN('paid','disputed') AND julianday(p.paid_at)<=julianday({time})-1.0/24
-            AND (p.state='paid' OR EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=p.id AND e.action='escalated')))"
+        "EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.seller={seller} AND o.state IN('paid','disputed') AND julianday(o.paid_at)<=julianday({time})-1.0/24
+            AND (o.state='paid' OR {}))",
+        escalated_sql!()
     )
 }
 fn record(
@@ -432,8 +451,12 @@ impl Action {
                 ..
             } => amount_risk(face_minor.saturating_mul(*quantity), Risk::None),
             // A bulk reveal of $500 or more needs the password; a smaller one
-            // (a single flip) only the device signature.
-            Self::RevealCodes { card_ids } => {
+            // (a single flip) only the device signature. Taking handed-off
+            // cards back can void a third party's codes, so it asks the same,
+            // and so does settling a hand-off review.
+            Self::RevealCodes { card_ids, .. }
+            | Self::ReclaimCards { card_ids }
+            | Self::ResolveHandoff { card_ids, .. } => {
                 let ids = card_ids.iter().take(MAX_BATCH).collect::<Vec<_>>();
                 let ids = serde_json::to_string(&ids).map_err(|_| invalid("Invalid card list"))?;
                 let total: i64 = c.query_row("SELECT COALESCE(SUM(v.face_minor),0) FROM market_voucher_cards v WHERE v.id IN(SELECT DISTINCT value FROM json_each(?1)) AND v.holder=?2 AND v.state='held'",params![ids,actor.user_id],|r|r.get(0)).storage()?;

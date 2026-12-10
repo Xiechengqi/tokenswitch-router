@@ -111,8 +111,27 @@ fn new_code() -> Result<String, AppError> {
 pub(super) fn is_code(code: &str) -> bool {
     code.len() == CODE_LEN && code.bytes().all(|b| CODE_ALPHABET.contains(&b))
 }
+/// The refusal for a card whose code was shown before hand-offs were
+/// recorded: until its holder says where the code went, listing or their own
+/// redemption could void a code a third party holds.
+pub(super) fn handoff_unconfirmed_error(card: &str) -> AppError {
+    AppError::coded_conflict(
+        "VOUCHER_HANDOFF_UNCONFIRMED",
+        "Confirm whether this card's code went to someone else first",
+        json!({"cardId": card}),
+    )
+}
+/// The refusal for a card whose code went to someone off the platform.
+pub(super) fn handed_off_error(card: &str) -> AppError {
+    AppError::coded_conflict(
+        "VOUCHER_HANDED_OFF",
+        "This card was handed to someone off the platform; take it back first",
+        json!({"cardId": card}),
+    )
+}
 /// Gives the card a fresh code, replacing any earlier one; the new code has
-/// not been viewed yet.
+/// not been viewed yet. A handed-off card keeps its code: the third party
+/// holding it would lose the value.
 pub(super) fn assign_code(c: &Connection, vault: &Vault, card: &str) -> Result<(), AppError> {
     for _ in 0..8 {
         let code = new_code()?;
@@ -129,13 +148,24 @@ pub(super) fn assign_code(c: &Connection, vault: &Vault, card: &str) -> Result<(
             .execute(
                 "UPDATE market_voucher_cards SET code_lookup=?2,code_cipher=?3,code_nonce=?4,
                     code_key_version=?5,code_revealed_at=NULL
-                 WHERE id=?1 AND state IN('held','listed','locked')",
+                 WHERE id=?1 AND state IN('held','listed','locked') AND handed_off_at IS NULL",
                 params![card, tag, cipher, nonce, key],
             )
             .storage()?;
+        if count == 0 && handed_off(c, card)? {
+            return Err(handed_off_error(card));
+        }
         return changed(count, 1);
     }
     Err(AppError::Internal("Voucher code space exhausted".into()))
+}
+fn handed_off(c: &Connection, card: &str) -> Result<bool, AppError> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_voucher_cards WHERE id=?1 AND handed_off_at IS NOT NULL)",
+        params![card],
+        |r| r.get(0),
+    )
+    .storage()
 }
 fn code_card(c: &Connection, tags: &[String]) -> Result<Option<String>, AppError> {
     for tag in tags {
@@ -174,11 +204,17 @@ pub(super) fn backfill_codes(c: &Connection, vault: &Vault) -> Result<usize, App
 /// Shows the codes of the caller's unused cards. Cards keep their state;
 /// the first view of each code uses the holder's daily outflow budget, since
 /// whoever has the code can redeem the card. Each view is recorded.
+/// `hand_off` also marks the cards as handed to someone off the platform:
+/// until reclaimed they cannot be listed (which would replace the code) or
+/// redeemed by the holder; whoever has the code still redeems them. It also
+/// settles a pending hand-off review. The receipt's `handedOff` says whether
+/// every shown card is now marked handed off.
 pub(super) fn reveal(
     c: &Connection,
     vault: &Vault,
     a: &AuthSession,
     ids: &[String],
+    hand_off: bool,
     time: &str,
 ) -> Result<Value, AppError> {
     selection(ids)?;
@@ -258,7 +294,114 @@ pub(super) fn reveal(
         &ids.join(","),
         time,
     )?;
-    Ok(json!({"id": reveal, "codes": codes}))
+    if hand_off {
+        // Cards already handed off keep the time they first left.
+        c.execute(
+            "UPDATE market_voucher_cards SET handed_off_at=COALESCE(handed_off_at,?3),handoff_review_at=NULL,version=version+1
+             WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held'",
+            params![list, a.user_id, time],
+        )
+        .storage()?;
+        record(
+            c,
+            "reveal",
+            &reveal,
+            "handoff",
+            Some(a),
+            &ids.join(","),
+            time,
+        )?;
+    }
+    let marked: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1)) AND handed_off_at IS NOT NULL",
+            params![list],
+            |r| r.get(0),
+        )
+        .storage()?;
+    Ok(json!({"id": reveal, "codes": codes, "handedOff": marked as usize == ids.len()}))
+}
+/// Settles the hand-off review of cards whose code was shown before
+/// hand-offs were recorded. `handed_off` marks them handed to someone off
+/// the platform (as a hand-off reveal would); otherwise they return to
+/// ordinary stock. A previous answer can be replayed, and a different answer
+/// requires a fresh look at the card.
+pub(super) fn resolve_handoff(
+    c: &Connection,
+    a: &AuthSession,
+    ids: &[String],
+    handed_off: bool,
+    time: &str,
+) -> Result<Value, AppError> {
+    selection(ids)?;
+    let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
+    let held: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1))
+             AND holder=?2 AND state='held' AND frozen=0
+             AND (handoff_review_at IS NOT NULL OR (handed_off_at IS NOT NULL)=?3)",
+            params![list, a.user_id, handed_off],
+            |r| r.get(0),
+        )
+        .storage()?;
+    changed(held as usize, ids.len())?;
+    let resolved = c
+        .execute(
+            "UPDATE market_voucher_cards SET handoff_review_at=NULL,
+                handed_off_at=CASE WHEN ?3 THEN COALESCE(handed_off_at,?4) ELSE handed_off_at END,version=version+1
+             WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held' AND frozen=0 AND handoff_review_at IS NOT NULL",
+            params![list, a.user_id, handed_off, time],
+        )
+        .storage()?;
+    let event = id();
+    record(
+        c,
+        "reveal",
+        &event,
+        if handed_off { "handoff" } else { "kept" },
+        Some(a),
+        &ids.join(","),
+        time,
+    )?;
+    Ok(json!({"id": event, "resolved": resolved, "handedOff": handed_off}))
+}
+/// Takes handed-off cards back into the caller's ordinary stock. Their code
+/// is unchanged until they are listed, which replaces it and voids the copy
+/// the third party holds. Cards already back count as done.
+pub(super) fn reclaim(
+    c: &Connection,
+    a: &AuthSession,
+    ids: &[String],
+    time: &str,
+) -> Result<Value, AppError> {
+    selection(ids)?;
+    let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
+    let held: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held'",
+            params![list, a.user_id],
+            |r| r.get(0),
+        )
+        .storage()?;
+    changed(held as usize, ids.len())?;
+    let reclaimed = c
+        .execute(
+            "UPDATE market_voucher_cards SET handed_off_at=NULL,version=version+1
+             WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held' AND handed_off_at IS NOT NULL",
+            params![list, a.user_id],
+        )
+        .storage()?;
+    let event = id();
+    record(
+        c,
+        "reclaim",
+        &event,
+        "reclaim",
+        Some(a),
+        &ids.join(","),
+        time,
+    )?;
+    Ok(json!({"id": event, "reclaimed": reclaimed}))
 }
 /// The shared daily outflow budget, without the single-transfer cap: codes
 /// may be viewed in bulk, and each card's value counts once.
@@ -282,6 +425,8 @@ struct Found {
     holder: Option<String>,
     listing: Option<String>,
     frozen: bool,
+    handed_off: bool,
+    review: bool,
 }
 fn found(r: &crate::db::Row<'_>) -> crate::db::Result<Found> {
     Ok(Found {
@@ -291,11 +436,15 @@ fn found(r: &crate::db::Row<'_>) -> crate::db::Result<Found> {
         holder: r.get(3)?,
         listing: r.get(4)?,
         frozen: r.get(5)?,
+        handed_off: r.get(6)?,
+        review: r.get(7)?,
     })
 }
-const FOUND: &str = "SELECT id,face_minor,state,holder,listing_id,frozen FROM market_voucher_cards";
+const FOUND: &str = "SELECT id,face_minor,state,holder,listing_id,frozen,handed_off_at IS NOT NULL,handoff_review_at IS NOT NULL FROM market_voucher_cards";
 
-/// Redeems the caller's own unused cards into their wallet.
+/// Redeems the caller's own unused cards into their wallet. A card handed to
+/// someone off the platform is refused: its value belongs to whoever has
+/// the code. So is a card whose hand-off review is still open.
 pub(super) fn redeem_cards(
     c: &Connection,
     a: &AuthSession,
@@ -320,6 +469,12 @@ pub(super) fn redeem_cards(
     let mut credited = 0i64;
     for card in ids {
         let f = cards.remove(card).ok_or_else(missing)?;
+        if f.handed_off {
+            return Err(handed_off_error(card));
+        }
+        if f.review {
+            return Err(handoff_unconfirmed_error(card));
+        }
         credited += redeem(c, a, &f, time)?;
     }
     let redemption = id();
@@ -371,7 +526,9 @@ pub(super) fn prune_failures(c: &Connection, time: &str) -> Result<(), AppError>
 
 /// Redeems whatever card the code belongs to: an unused or listed card (a
 /// listed card leaves its listing), or a card exported before codes were
-/// shown on site. Cards reserved by an order or frozen are refused. Another
+/// shown on site. Cards reserved by an order or frozen are refused, and so is
+/// the holder's own card they handed to someone off the platform or have not
+/// yet said whether they did. Another
 /// account's card checks the caller's incoming limit, and its holder is told.
 pub(super) fn redeem_code(
     c: &Connection,
@@ -438,8 +595,14 @@ pub(super) fn redeem_code(
             json!({}),
         ));
     }
-    safe(c, &a.user_id)?;
     let other = f.holder.as_deref() != Some(a.user_id.as_str());
+    if f.handed_off && !other {
+        return Err(handed_off_error(&f.id));
+    }
+    if f.review && !other {
+        return Err(handoff_unconfirmed_error(&f.id));
+    }
+    safe(c, &a.user_id)?;
     // An on-site card still belongs to its holder: while their finances are
     // under review, a code they handed out cannot move the value away either.
     // (Legacy exports were activated for third parties and keep redeeming.)
@@ -467,7 +630,7 @@ pub(super) fn redeem_code(
             "voucher_card",
             &f.id,
             &format!("voucher-card:{}:redeemed", f.id),
-            json!({"cardId": f.id, "amountUnits": units_from_minor(f.face)?.to_string(), "wasListed": f.state == "listed"}),
+            json!({"cardId": f.id, "amountUnits": units_from_minor(f.face)?.to_string(), "wasListed": f.state == "listed", "handedOff": f.handed_off}),
             time,
         )?;
     }
@@ -499,7 +662,8 @@ fn redeem(c: &Connection, a: &AuthSession, f: &Found, time: &str) -> Result<i64,
         .execute(
             "UPDATE market_voucher_cards SET state='redeemed', holder=NULL, listing_id=NULL,
                 redeemed_from=holder, redeemed_journal=?2, redeemed_by=?3, redeemed_at=?4,
-                code_cipher=NULL, code_nonce=NULL, code_key_version=NULL, version=version+1
+                code_cipher=NULL, code_nonce=NULL, code_key_version=NULL, handoff_review_at=NULL,
+                version=version+1
              WHERE id=?1 AND state IN('held','listed','exported') AND frozen=0",
             params![f.id, result.id, a.user_id, time],
         )

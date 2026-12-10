@@ -16,11 +16,22 @@ pub(super) struct Query {
     /// reserved); otherwise one of `CARD_STATES`.
     state: String,
 }
-/// "held" and "listed" leave frozen cards out; "frozen" is the caller's frozen
-/// unused or listed cards; "spent" is "redeemed" and "exported" together (the
-/// buyer's history under "My cards").
-const CARD_STATES: [&str; 7] = [
-    "held", "listed", "locked", "frozen", "redeemed", "exported", "spent",
+/// "held" and "listed" leave frozen cards out; "held" also leaves out cards
+/// handed to someone off the platform, which "handedOff" lists (unfrozen),
+/// and cards whose shown code awaits the holder's word on where it went,
+/// which "handoffReview" lists (unfrozen); "frozen" is the caller's frozen
+/// unused or listed cards; "spent" is "redeemed" and "exported" together
+/// (the buyer's history under "My cards").
+const CARD_STATES: [&str; 9] = [
+    "held",
+    "listed",
+    "locked",
+    "frozen",
+    "handedOff",
+    "handoffReview",
+    "redeemed",
+    "exported",
+    "spent",
 ];
 fn json_rows<P: Params>(c: &Connection, sql: &str, args: P) -> Result<Vec<Value>, AppError> {
     let rows = c
@@ -80,8 +91,32 @@ pub(super) fn saved_receipt(
         },
     ).optional().storage()
 }
-const CARD_FIELDS: &str = "'id',v.id,'batchId',v.batch_id,'faceMinor',v.face_minor,'state',v.state,'version',v.version,'frozen',v.frozen,'listingId',v.listing_id,'orderId',v.order_id,'exportId',v.export_id";
-const ORDER_FIELDS: &str = "'id',o.id,'faceMinor',o.face_minor,'quantity',o.quantity,'priceMinor',o.price_minor,'currency',o.currency,'multiplierBps',o.multiplier_bps,'fxRateMicros',o.fx_rate_micros,'method',o.method,'state',o.state,'deadline',o.deadline,'createdAt',o.created_at,'version',o.version,'lateState',o.late_state,'role',CASE WHEN o.buyer=?1 THEN 'buyer' WHEN o.seller=?1 THEN 'seller' ELSE 'handler' END";
+const CARD_FIELDS: &str = "'id',v.id,'batchId',v.batch_id,'faceMinor',v.face_minor,'state',v.state,'version',v.version,'frozen',v.frozen,'listingId',v.listing_id,'orderId',v.order_id,'exportId',v.export_id,'handedOffAt',v.handed_off_at,'handoffReviewAt',v.handoff_review_at";
+/// The JSON fields of one order; `time` and `owner` are the SQL placeholders
+/// holding the current time and the Owner's email (NULL when none is set).
+/// `stage` says who an open order waits on: the buyer's payment
+/// (`awaiting_payment`), the seller's check of a declared payment
+/// (`seller_check`), the seller once that check is an hour overdue
+/// (`seller_overdue`), an independent handler for any dispute, opened by a
+/// party or escalated by housekeeping (`handler`), or a handler's review of a
+/// late payment (`late_review`). Null once nothing is pending.
+/// `sellerOverdue` is exactly what `overdue_sql` counts against the seller
+/// (paid over an hour ago, or an escalated dispute), so a handler-stage card
+/// can say the seller already let it lapse. `noResolver` marks an unpaid
+/// order no one independent of both parties could adjudicate: its buyer may
+/// cancel it freely.
+fn order_fields(time: &str, owner: &str, admins: &str) -> String {
+    format!(
+        "'id',o.id,'faceMinor',o.face_minor,'quantity',o.quantity,'priceMinor',o.price_minor,'currency',o.currency,'multiplierBps',o.multiplier_bps,'fxRateMicros',o.fx_rate_micros,'method',o.method,'state',o.state,'deadline',o.deadline,'createdAt',o.created_at,'version',o.version,'lateState',o.late_state,'role',CASE WHEN o.buyer=?1 THEN 'buyer' WHEN o.seller=?1 THEN 'seller' ELSE 'handler' END,\
+'stage',CASE WHEN o.state='paid' AND julianday(o.paid_at)<=julianday({time})-1.0/24 THEN 'seller_overdue' \
+WHEN o.state='awaiting_payment' THEN 'awaiting_payment' WHEN o.state='paid' THEN 'seller_check' WHEN o.state='disputed' THEN 'handler' \
+WHEN o.late_state='open' THEN 'late_review' END,\
+'sellerOverdue',json(CASE WHEN o.state IN('paid','disputed') AND julianday(o.paid_at)<=julianday({time})-1.0/24 AND (o.state='paid' OR {escalated}) THEN 'true' ELSE 'false' END),\
+'noResolver',json(CASE WHEN o.state='awaiting_payment' AND NOT {resolver} THEN 'true' ELSE 'false' END)",
+        escalated = escalated_sql!(),
+        resolver = trust::resolver_sql("o.buyer", "o.seller", owner, admins)
+    )
+}
 /// New orders need wallet outflows open; pausing transfers is the voucher
 /// market's emergency stop.
 fn market_open(w: &WalletPolicy) -> bool {
@@ -106,11 +141,14 @@ enum Scope<'a> {
 /// `priceMinor` null on the seller's own view). On the market each listing
 /// also says whether one card can be bought now (`purchasable`): false while
 /// the seller's account is under a finance hold or one card would not fit the
-/// seller's wallet outflow limits. The limits themselves stay private.
+/// seller's wallet outflow limits, or while no one independent of the
+/// caller and the seller (the Owner, `owner`, or an enabled handler) could
+/// settle a dispute. The limits themselves stay private.
 fn listing_rows(
     c: &Connection,
     pricing: &Pricing,
     wallet: &WalletPolicy,
+    resolvers: &trust::Resolvers<'_>,
     user: &str,
     own: bool,
     scope: Scope<'_>,
@@ -137,8 +175,9 @@ fn listing_rows(
          FROM inventory WHERE ?3 OR (seller_hidden IS NULL AND stock>0 AND (currency!='CNY' OR ?6)) ORDER BY id DESC LIMIT 51"),
         params![user, cursor, own, time, face, pricing.rate_micros.is_some()],
     )?;
-    // Per seller: (no finance hold, daily outflow budget left in money units).
-    let mut sellers = std::collections::HashMap::<String, (bool, i64)>::new();
+    // Per seller: finance eligibility, dispute coverage and daily outflow
+    // budget in money units.
+    let mut sellers = std::collections::HashMap::<String, (bool, bool, i64)>::new();
     for row in &mut rows {
         let face = row["faceMinor"].as_i64().ok_or_else(missing)?;
         let bps = row["multiplierBps"].as_i64().ok_or_else(missing)?;
@@ -148,21 +187,24 @@ fn listing_rows(
         row["effectiveBps"] = json!(pricing.effective(bps));
         let seller = row["sellerTag"].as_str().ok_or_else(missing)?.to_owned();
         if !own {
-            let purchasable = market_open(wallet) && {
-                let (safe, remaining) = match sellers.get(&seller) {
-                    Some(&known) => known,
-                    None => {
-                        let known = (
-                            unheld(c, &seller)?,
-                            outflow_remaining(c, wallet, &seller, time)?,
-                        );
-                        sellers.insert(seller.clone(), known);
-                        known
-                    }
-                };
-                safe && outflow_fits(wallet, face, remaining)?
+            let (safe, has_resolver, remaining) = match sellers.get(&seller) {
+                Some(&known) => known,
+                None => {
+                    let known = (
+                        unheld(c, &seller)?,
+                        trust::has_independent_resolver_tx(c, resolvers, user, &seller)?,
+                        outflow_remaining(c, wallet, &seller, time)?,
+                    );
+                    sellers.insert(seller.clone(), known);
+                    known
+                }
             };
+            let purchasable = market_open(wallet)
+                && safe
+                && has_resolver
+                && outflow_fits(wallet, face, remaining)?;
             row["purchasable"] = json!(purchasable);
+            row["noResolver"] = json!(!has_resolver);
         }
         row["sellerTag"] = json!(digest(format!("voucher-seller:{seller}"))[..12].to_uppercase());
     }
@@ -195,6 +237,7 @@ pub(super) struct PublicQuery {
 pub(super) fn public_listings(
     c: &Connection,
     user: Option<&str>,
+    resolvers: &trust::Resolvers<'_>,
     q: &PublicQuery,
     time: &str,
 ) -> Result<Value, AppError> {
@@ -218,6 +261,7 @@ pub(super) fn public_listings(
             c,
             &pricing,
             &wallet,
+            resolvers,
             user.unwrap_or(""),
             false,
             scope,
@@ -248,7 +292,9 @@ pub(super) fn public_listings(
 /// only, through `revealCodes`). `sourceOrderId` is the delivered order the
 /// caller bought the card in. `search` narrows to one order the caller
 /// bought, with its used cards too. The first page adds `summary`, per face
-/// value, of the cards the caller holds now.
+/// value, of the cards the caller holds now: `held` is what they may still
+/// list or redeem, `handedOff` the unused cards whose code went elsewhere,
+/// `handoffReview` the unused cards whose shown code awaits the holder's word.
 fn own_cards(
     c: &Connection,
     user: &str,
@@ -282,7 +328,10 @@ fn own_cards(
             WHEN 'spent' THEN (v.state='redeemed' AND (v.redeemed_by=?1 OR v.redeemed_from=?1))
                 OR (v.state='exported' AND EXISTS(SELECT 1 FROM market_voucher_exports x WHERE x.id=v.export_id AND x.holder=?1))
             WHEN 'frozen' THEN v.holder=?1 AND v.frozen=1 AND v.state IN('held','listed')
-            ELSE v.holder=?1 AND v.state=?4 AND (?4='locked' OR v.frozen=0) END
+            WHEN 'handedOff' THEN v.holder=?1 AND v.state='held' AND v.frozen=0 AND v.handed_off_at IS NOT NULL
+            WHEN 'handoffReview' THEN v.holder=?1 AND v.state='held' AND v.frozen=0 AND v.handoff_review_at IS NOT NULL
+            ELSE v.holder=?1 AND v.state=?4 AND (?4='locked' OR v.frozen=0)
+                AND (?4!='held' OR (v.handed_off_at IS NULL AND v.handoff_review_at IS NULL)) END
          ORDER BY v.id DESC LIMIT 51"
     );
     let mut rows = json_rows(c, &sql, params![user, before, q.face, q.state, q.search])?;
@@ -301,8 +350,10 @@ fn own_cards(
     if before == "~" {
         out["summary"] = json!(json_rows(
             c,
-            "SELECT json_object('faceMinor',face_minor,'held',SUM(state='held' AND frozen=0),'listed',SUM(state='listed' AND frozen=0),
-                'locked',SUM(state='locked'),'frozen',SUM(frozen=1 AND state IN('held','listed')))
+            "SELECT json_object('faceMinor',face_minor,'held',SUM(state='held' AND frozen=0 AND handed_off_at IS NULL AND handoff_review_at IS NULL),'listed',SUM(state='listed' AND frozen=0),
+                'locked',SUM(state='locked'),'frozen',SUM(frozen=1 AND state IN('held','listed')),
+                'handedOff',SUM(state='held' AND frozen=0 AND handed_off_at IS NOT NULL),
+                'handoffReview',SUM(state='held' AND frozen=0 AND handoff_review_at IS NOT NULL))
              FROM market_voucher_cards WHERE holder=?1 AND state IN('held','listed','locked') GROUP BY face_minor ORDER BY face_minor",
             params![user],
         )?);
@@ -319,9 +370,10 @@ fn pricing_json(p: &Pricing) -> Value {
 pub(super) fn get(
     c: &Connection,
     a: &AuthSession,
+    resolvers: &trust::Resolvers<'_>,
     q: &Query,
     admin: bool,
-    admins: &std::collections::HashSet<String>,
+    ip: Option<&str>,
     time: &str,
 ) -> Result<Value, AppError> {
     if q.id.len() > 128
@@ -338,10 +390,54 @@ pub(super) fn get(
             let w = crate::market_wallet_policy::policy_tx(c)?;
             let p = policy(c)?;
             let pricing = Pricing::with_policy(c, &p, time)?;
+            // `buyer`: the largest face total one new order may have now, the
+            // account's per-order cap, and why buying is stopped, if it is.
+            let buyer = trust::buyer_allowance_tx(c, user, time)?.view();
             Ok(
                 json!({"remainingIssueMinor":cards::remaining_issue_minor(c,user,&p)?,"policy":p,"mintableUnits":mintable(c,user,time)?.to_string(),"facesMinor":FACES,
-            "outflowsOpen":market_open(&w),"pricing":pricing_json(&pricing)}),
+            "outflowsOpen":market_open(&w),"pricing":pricing_json(&pricing),"buyer":buyer}),
             )
+        }
+        // One listing's checkout: the largest face total an order from its
+        // seller may have now and the limit that sets it (`trust::Limit`), as
+        // `buy` enforces it, with the caller's open orders so a checkout can
+        // lead back to an unpaid one.
+        "buyLimit" => {
+            verified(c, user)?;
+            let (seller, active, currency, stock): (String, bool, String, i64) = c
+                .query_row(
+                    "SELECT l.seller,l.active,l.currency,(SELECT COUNT(*) FROM market_voucher_cards v
+                        WHERE v.listing_id=l.id AND v.state='listed' AND v.frozen=0)
+                     FROM market_voucher_listings l WHERE l.id=?1",
+                    params![q.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .storage()?
+                .ok_or_else(missing)?;
+            let unavailable = (0, trust::Limit::Unavailable);
+            let (max, limit) = if !active || stock == 0 || seller == *user
+                || (currency == "CNY" && Pricing::load(c, time)?.rate_micros.is_none())
+            {
+                unavailable
+            } else {
+                match listings::seller_open(c, &seller, time).and_then(|_| safe(c, user)) {
+                    Ok(()) => orders::purchase_allowance(c, resolvers, user, &seller, ip, time)?,
+                    Err(AppError::Forbidden(_) | AppError::Conflict(_)) => unavailable,
+                    Err(e) if crate::market_reconcile::is_finance_hold(&e) => unavailable,
+                    Err(e) => return Err(e),
+                }
+            };
+            let mut out = limit.view();
+            out["maxMinor"] = json!(max);
+            out["stock"] = json!(stock);
+            out["openOrders"] = json!(json_rows(
+                c,
+                "SELECT json_object('id',id,'listingId',listing_id,'state',state) FROM market_voucher_orders
+                 WHERE buyer=?1 AND state IN('awaiting_payment','paid','disputed') ORDER BY id DESC LIMIT 20",
+                params![user],
+            )?);
+            Ok(out)
         }
         "receipt" => saved_receipt(c, user, &q.id)?
             .map(|(_, receipt)| receipt)
@@ -373,7 +469,7 @@ pub(super) fn get(
             }
             let pricing = Pricing::load(c, time)?;
             let scope = Scope::Page { before, face: 0 };
-            let mut rows = listing_rows(c, &pricing, &wallet, user, own, scope, time)?;
+            let mut rows = listing_rows(c, &pricing, &wallet, resolvers, user, own, scope, time)?;
             // A paused market hides every listing; the seller's own problems come first.
             if !open {
                 for row in &mut rows {
@@ -406,9 +502,10 @@ pub(super) fn get(
             Ok(page(json_rows(
                 c,
                 &format!(
-                    "SELECT json_object({ORDER_FIELDS}) FROM market_voucher_orders o WHERE {access} AND o.id<?2 AND (?3='' OR o.id=?3 OR o.listing_id=?3 OR EXISTS(SELECT 1 FROM market_voucher_order_items i WHERE i.order_id=o.id AND i.card_id=?3)) AND (?4='' OR (?4='buyer' AND o.buyer=?1) OR (?4='seller' AND o.seller=?1)) ORDER BY o.id DESC LIMIT 51"
+                    "SELECT json_object({}) FROM market_voucher_orders o WHERE {access} AND o.id<?2 AND (?3='' OR o.id=?3 OR o.listing_id=?3 OR EXISTS(SELECT 1 FROM market_voucher_order_items i WHERE i.order_id=o.id AND i.card_id=?3)) AND (?4='' OR (?4='buyer' AND o.buyer=?1) OR (?4='seller' AND o.seller=?1)) ORDER BY o.id DESC LIMIT 51",
+                    order_fields("?5", "?6", "?7")
                 ),
-                params![user, before, q.search, q.role],
+                params![user, before, q.search, q.role, time, resolvers.owner, resolvers.admins_json],
             )?))
         }
         "order" => {
@@ -418,7 +515,7 @@ pub(super) fn get(
                 "(o.buyer=?1 OR o.seller=?1)"
             };
             let payment_visible = "(o.state='awaiting_payment' AND julianday(o.deadline)>julianday(?3)) OR o.state IN('paid','disputed') OR o.late_state='open'";
-            let mut value=json_rows(c,&format!("SELECT json_object({ORDER_FIELDS},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END,'reference','VP'||upper(substr(o.id,-14))) FROM market_voucher_orders o WHERE {access} AND o.id=?2"),params![user,q.id,time])?.into_iter().next().ok_or_else(missing)?;
+            let mut value=json_rows(c,&format!("SELECT json_object({},'instructions',CASE WHEN {payment_visible} THEN o.instructions END,'qr',CASE WHEN {payment_visible} THEN o.qr END,'reference','VP'||upper(substr(o.id,-14))) FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5")),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
             value["restricted"] = json!(orders::restriction(c, &q.id)?.is_some());
             if admin {
                 value["parties"]=json_rows(c,"SELECT json_object('buyer',b.email_normalized,'seller',s.email_normalized) FROM market_voucher_orders o JOIN users b ON b.id=o.buyer JOIN users s ON s.id=o.seller WHERE o.id=?1",params![q.id])?.into_iter().next().ok_or_else(missing)?;
@@ -473,7 +570,7 @@ pub(super) fn get(
             )?;
             for row in &mut rows {
                 let email = row["email"].as_str().unwrap_or_default().to_owned();
-                row["isAdmin"] = json!(admins.contains(&email));
+                row["isAdmin"] = json!(resolvers.admins.contains(&email));
             }
             Ok(page_by(rows, "userId"))
         }

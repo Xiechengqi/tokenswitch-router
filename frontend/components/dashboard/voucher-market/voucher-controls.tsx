@@ -115,6 +115,16 @@ function codedErrorText(
         )
       : undefined;
   }
+  if (e.code === "VOUCHER_HANDED_OFF")
+    return t(
+      "A selected card was handed to someone off the platform. Take it back under “Handed off” first; listing it then voids the code they hold.",
+      "所选卡片中有一张已标记为交付第三方。请先在「已交付第三方」中收回；收回后再挂售，第三方手里的卡密会失效。",
+    );
+  if (e.code === "VOUCHER_HANDOFF_UNCONFIRMED")
+    return t(
+      "A selected card has an old export. Find it in your cards and confirm where the code went first.",
+      "所选卡片中有历史导出的卡密。请先在库存中确认卡密去向。",
+    );
   if (e.code === "VOUCHER_CODE_UNAVAILABLE")
     return t(
       "A selected card is no longer unused, so its code cannot be shown. Refresh and review.",
@@ -153,6 +163,17 @@ function successText(
             `已制卡 ${faceLabel(command.faceMinor)} × ${command.quantity} 张`,
           );
     case "revealCodes":
+      return command.handOff
+        ? t(
+            `Marked ${command.cardIds.length} card(s) as handed off`,
+            `已将 ${command.cardIds.length} 张标记为已对外交付`,
+          )
+        : "";
+    case "reclaimCards":
+      return t(
+        `Took ${command.cardIds.length} card(s) back into your stock`,
+        `已收回 ${command.cardIds.length} 张到未使用`,
+      );
     case "buy":
       return "";
     case "savePayment":
@@ -186,6 +207,10 @@ const buyingErrors: Record<string, [string, string]> = {
   VOUCHER_NEW_BUYER_EXPOSURE: [
     "This seller’s reservation limit for new buyers is full.",
     "该卖家可为新买家预留的额度已满。",
+  ],
+  VOUCHER_NO_INDEPENDENT_HANDLER: [
+    "No independent handler can resolve a dispute for this order.",
+    "这笔交易暂缺可裁决争议的独立处理人。",
   ],
   VOUCHER_BUYER_RESTRICTED: [
     "New purchases are restricted after a verified false payment.",

@@ -556,6 +556,9 @@ export type ShareView = {
   healthTimeline?: HealthTimelineBucket[];
   recentModelHealthChecks?: ShareModelHealthCheck[];
   support?: ShareSupport;
+  /** Apps the owner exposes on this Share, before the Client drops Apps it
+   *  has disabled. Absent for a Client too old to report it. */
+  configuredSupport?: ShareSupport;
   upstreamProvider?: ShareUpstreamProvider;
   appRuntimes?: ShareAppRuntimes;
   appProviders?: ShareAppProviders;
@@ -670,7 +673,9 @@ export type ShareEditView = {
   installationId: string;
   revision: number;
   status: "pending" | "applied" | "rejected" | string;
-  patch: ShareSettingsPatch;
+  /** As stored: the server adds `editContext`, whose base revision + 1 is the
+   *  config revision the edit produces. */
+  patch: ShareSettingsPatch & { editContext?: { operationId: string; expectedConfigRevision: number } };
   createdByEmail: string;
   createdAt: string;
   updatedAt: string;

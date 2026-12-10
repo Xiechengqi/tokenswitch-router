@@ -1,7 +1,7 @@
 import { parseRequestMetering } from "./share-request-metering";
 import { parseGrantCapabilityPreview, type GrantCapabilityInput } from "./share-grant-capabilities";
 import { parseCapabilityPreview } from "./share-capabilities";
-import { parseJson } from "@/lib/api";
+import { parseJson, parseShareEditAbandon } from "@/lib/api";
 import type { ShareApiAuthResponse, ShareApiContextResponse, ShareApiShareResponse, ShareSettingsPatch, ShareEditView } from "@/lib/types";
 
 const TOKEN_KEY = "tokenswitch_share_api_token_v1";
@@ -133,12 +133,25 @@ export async function previewSharePageAccountReset(shareId: string, expectedConf
   return result;
 }
 
-export async function getSharePageSettingsEdit(editId: string) {
-  const { email } = readShareApiCredentials();
-  return parseShareJson<ShareEditView>(await fetch(
-    `/share-api/share/settings-edits/${encodeURIComponent(editId)}${shareEmailParam(email)}`,
-    { headers: shareAuthHeaders(), cache: "no-store" },
+export async function getSharePageSettingsEdit(editId: string, started = readShareApiCredentials()) {
+  assertCurrentShareCredentials(started);
+  const edit = await parseShareJson<ShareEditView>(await fetch(
+    `/share-api/share/settings-edits/${encodeURIComponent(editId)}${shareEmailParam(started.email)}`,
+    { headers: shareAuthHeaders(started.token), cache: "no-store" },
   ));
+  assertCurrentShareCredentials(started);
+  if (edit?.id !== editId) throw new Error("Invalid Share settings receipt");
+  return edit;
+}
+
+export async function abandonSharePageSettingsEdit(editId: string, started = readShareApiCredentials()) {
+  assertCurrentShareCredentials(started);
+  const result = await parseShareJson<unknown>(await fetch(
+    `/share-api/share/settings-edits/${encodeURIComponent(editId)}/abandon${shareEmailParam(started.email)}`,
+    { method: "POST", headers: shareAuthHeaders(started.token), cache: "no-store" },
+  ));
+  assertCurrentShareCredentials(started);
+  return parseShareEditAbandon(editId, result);
 }
 
 async function fetchCapabilityPreview(_shareId:string,input:unknown,signal?:AbortSignal):Promise<unknown> {

@@ -17,7 +17,7 @@ import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/component
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
-import { clientDisplayName, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
+import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { CLIENT_MARKET_POLL_MS } from "./host-utils";
@@ -155,13 +155,11 @@ function RentalCard({
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
   const tone = reclaimAt || leaving ? "attention" : starting ? "pending" : "good";
-  // A trial's access grant runs at least a day past the trial, and an
-  // open-ended free grant rolls forward, so neither date is a real end. The
-  // status line already shows the trial time left.
-  const until = trial || lease.openEnded ? null : lease.periodEnd ?? lease.expiresAt;
-  const untilLabel = lease.autoRenew && lease.cyclePriceMinor > 0
-    ? "clientMarket.mine.nextCharge"
-    : "clientMarket.mine.until";
+  // The status line already shows the trial time left and that a rental is ending.
+  const leaseTerm = clientLeaseTerm(lease);
+  const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
+    ? ""
+    : clientLeaseTermText(leaseTerm, t, date, (seconds) => trialDuration(seconds, locale));
   const price = lease.cyclePriceMinor > 0 ? formatUsdMoney(lease.cyclePriceMinor, locale) : t("online.free");
   const showAfterTrial = trial && !reclaimAt && !!lease.contractId;
   return (
@@ -217,9 +215,9 @@ function RentalCard({
         <p className="text-[11px] leading-5 text-slate-500">{t("clientMarket.mine.provisioning")}</p>
       ) : null}
 
-      {until || showAfterTrial ? (
+      {term || showAfterTrial ? (
         <dl className="grid grid-cols-2 gap-2">
-          {until ? <MarketShareCardMetric label={t(untilLabel)} value={date(until)} /> : null}
+          {term ? <MarketShareCardMetric label={t("account.market.col.term")} value={term} title={term} /> : null}
           {showAfterTrial ? (
             <div className="min-w-0">
               <dt className="truncate text-[11px] text-muted-foreground">{t("clientMarket.mine.afterTrial")}</dt>

@@ -21,6 +21,7 @@ import type { MarketEligibility, ShareMarketListing, ShareMarketRentAppService, 
 import { formatTokenMillions } from "@/lib/token-units";
 import { formatUsdLimit } from "@/lib/share-value-quota";
 import { cn } from "@/lib/utils";
+import { seatCheckoutTerms } from "@/lib/share-seat-terms";
 import { formatSeatPrice, formatSeatQuota, isCoreShareApp, shareMarketMutationError } from "./market-utils";
 import { providerCategory, providerCategoryLabel } from "@/lib/provider-presentation";
 import { USD_SEAT_PARALLEL_CAP, UsdSeatRentTerms } from "./seat-value-quota";
@@ -348,6 +349,7 @@ export function useShareSeatCheckout({
     })
     : "";
   const termSummary = !offer ? ""
+    : trialOnly ? t("shareRent.mode.trialOnly")
     : offer.pricingModel === "prepaid_calendar_month" ? t("shareMarket.rentConfirm.termMonthlyCompact")
     : offer.serviceDurationDays == null ? t("shareMarket.rentConfirm.termPermanentCompact")
     : t("shareMarket.rentConfirm.termFixedCompact", { days: offer.serviceDurationDays });
@@ -367,12 +369,14 @@ export function useShareSeatCheckout({
     if (showAutoRenew) timeline.push(t(rentAutoRenew ? "shareRent.step.renewOn" : "shareRent.step.renewOff"));
   }
   const policy = offer?.terminationPolicy;
-  const termsLine = !offer ? null
-    : trialOnly ? { tone: "calm" as const, text: t("shareRent.terms.trialOnly") }
-    : isFree ? { tone: "calm" as const, text: t("shareRent.terms.free") }
-    : !policy ? { tone: "calm" as const, text: t("shareTermination.legacy") }
-    : policy.earlyTermination === "forbidden" ? { tone: "warn" as const, text: t("shareRent.terms.forbidden") }
-    : { tone: "calm" as const, text: t("shareRent.terms.allowed", { rate: policy.rateBps / 100 }) };
+  const terms = offer ? seatCheckoutTerms({
+    trialOnly, isFree, policy, pricingModel: offer.pricingModel, serviceDurationDays: offer.serviceDurationDays,
+  }) : null;
+  const termsLine = terms ? { tone: terms.summary.tone, text: t(terms.summary.key, terms.summary.params) } : null;
+  const paidTermsText = terms?.paidTerms ? t(terms.paidTerms.key, terms.paidTerms.params) : "";
+  const paidTermsDetail = !paidTermsText ? ""
+    : terms?.trialOnly ? t("shareRent.details.ifKept", { terms: paidTermsText })
+    : paidTermsText;
 
   const action: "retry" | "topup" | "confirm" = unknown ? "confirm"
     : stale || checkout.unsupported ? "retry" : shortfall ? "topup" : "confirm";
@@ -426,7 +430,9 @@ export function useShareSeatCheckout({
             <>
               <section className="grid gap-1.5 rounded-xl border border-border bg-muted/40 px-4 py-3">
                 <div className="flex min-w-0 items-baseline justify-between gap-3">
-                  <strong className="break-words text-2xl font-semibold tracking-tight tabular-nums">{price}</strong>
+                  <strong className="break-words text-2xl font-semibold tracking-tight tabular-nums">
+                    {trialOnly ? t("shareMarket.free") : price}
+                  </strong>
                   <span className="shrink-0 text-xs text-muted-foreground">{termSummary}</span>
                 </div>
                 <p className="truncate text-sm font-medium" title={appsSummary}>{appsSummary}</p>
@@ -508,13 +514,9 @@ export function useShareSeatCheckout({
                 <div className="grid gap-5 pb-3 pt-2 text-xs leading-5">
                   <section className="grid gap-2">
                     <h3 className="text-sm font-semibold">{t("shareMarket.rentConfirm.billingDetails")}</h3>
-                    {!isFree ? <p className="text-muted-foreground">{t("marketWallet.serviceBilling")}</p> : null}
-                    <p className="text-muted-foreground">{
-                      offer.pricingModel === "prepaid_calendar_month" ? t("shareMarket.rentConfirm.serviceMonthly")
-                        : offer.serviceDurationDays == null ? t("shareMarket.rentConfirm.servicePermanent")
-                        : t("shareMarket.rentConfirm.serviceFixed", { days: offer.serviceDurationDays })
-                    }</p>
-                    {policy && !isFree ? <p className="text-muted-foreground">{policy.earlyTermination === "forbidden" ? t("shareRent.terms.forbidden") : t("shareTermination.quote", { rate: policy.rateBps / 100 })}</p> : null}
+                    {terms?.billing ? <p className="text-muted-foreground">{t(terms.billing.key, terms.billing.params)}</p> : null}
+                    {terms ? <p className="text-muted-foreground">{t(terms.service.key, terms.service.params)}</p> : null}
+                    {paidTermsDetail ? <p className="text-muted-foreground">{paidTermsDetail}</p> : null}
                     {offer.trial?.unitLocked ? <p className="text-muted-foreground">{t("shareMarket.rentConfirm.trialUnitLocked")}</p> : null}
                   </section>
                   {offer.valueQuota ? <UsdSeatRentTerms offer={offer} /> : null}

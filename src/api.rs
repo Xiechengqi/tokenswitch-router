@@ -495,6 +495,10 @@ pub fn router(state: ServerState) -> Router {
             "/share-api/share/settings-edits/:edit_id",
             get(share_api_get_settings_edit),
         )
+        .route(
+            "/share-api/share/settings-edits/:edit_id/abandon",
+            post(share_api_abandon_settings_edit),
+        )
         .route("/v1/me/api-token", get(get_default_api_token))
         .route("/v1/me/api-token/reset", post(reset_default_api_token))
         .route(
@@ -568,6 +572,10 @@ pub fn router(state: ServerState) -> Router {
         .route(
             "/v1/shares/:share_id/settings-edits/:edit_id",
             get(get_share_settings_edit),
+        )
+        .route(
+            "/v1/shares/:share_id/settings-edits/:edit_id/abandon",
+            post(abandon_share_settings_edit),
         )
         .route(
             "/v1/shares/:share_id/requested-model-blocks",
@@ -668,6 +676,19 @@ pub fn router(state: ServerState) -> Router {
         )
         .route("/v1/shares/heartbeat", post(share_heartbeat))
         .route("/v1/shares/delete", post(delete_share))
+        .route(
+            "/v1/shares/free-access-intent",
+            post(reserve_share_free_access),
+        )
+        .route(
+            "/v1/shares/free-access-intent/cancel",
+            post(cancel_share_free_access_intent),
+        )
+        .route("/v1/shares/subdomain-intent", post(reserve_share_subdomain))
+        .route(
+            "/v1/shares/subdomain-intent/cancel",
+            post(cancel_share_subdomain_intent),
+        )
         .route("/v1/shares/prune", post(prune_shares))
         .route("/v1/chat/rooms/lookup", post(lookup_chat_rooms))
         .route("/v1/chat/rooms", get(list_visited_chat_rooms))
@@ -2311,6 +2332,10 @@ fn dashboard_machine_write_path(path: &str) -> bool {
         "/v1/shares/edit-ack",
         "/v1/shares/heartbeat",
         "/v1/shares/delete",
+        "/v1/shares/free-access-intent",
+        "/v1/shares/free-access-intent/cancel",
+        "/v1/shares/subdomain-intent",
+        "/v1/shares/subdomain-intent/cancel",
         "/v1/shares/prune",
         "/v1/share-request-logs/batch-sync",
         "/v1/chat/rooms/lookup",
@@ -2517,6 +2542,36 @@ async fn share_api_get_settings_edit(
             .share_settings_edit_for_owner(share_id, &edit_id, &email)
             .await?,
     ))
+}
+
+async fn share_api_abandon_settings_edit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ShareApiAuthQuery>,
+    Path(edit_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let route = share_route_from_headers(&state, &headers).await?;
+    let share_id = route
+        .share_id()
+        .ok_or_else(|| AppError::NotFound("share route not found".into()))?;
+    let auth = share_api_auth_response(&state, &headers, share_id, query.email.as_deref()).await?;
+    if !auth.can_manage {
+        return Err(AppError::Forbidden(
+            "only share owner can read settings edits".into(),
+        ));
+    }
+    let email = auth
+        .user
+        .ok_or_else(|| AppError::Unauthorized("api token required".into()))?
+        .email;
+    let edit = state
+        .store
+        .abandon_share_settings_edit_for_owner(share_id, &edit_id, &email)
+        .await?;
+    Ok(Json(match edit {
+        Some(edit) => serde_json::json!({ "ok": true, "outcome": "exists", "edit": edit }),
+        None => serde_json::json!({ "ok": true, "outcome": "abandoned" }),
+    }))
 }
 
 async fn share_api_update_settings(
@@ -7015,6 +7070,42 @@ async fn delete_share(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn reserve_share_free_access(
+    State(state): State<ServerState>,
+    Json(input): Json<crate::models::ShareFreeAccessIntentRequest>,
+) -> Result<Json<crate::models::ShareSaveIntentResponse>, AppError> {
+    Ok(Json(state.store.reserve_share_free_access(input).await?))
+}
+
+async fn cancel_share_free_access_intent(
+    State(state): State<ServerState>,
+    Json(input): Json<crate::models::ShareSaveIntentCancelRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state
+        .store
+        .cancel_share_save_intent(input, crate::store::ShareSaveIntentKind::FreeAccess)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn reserve_share_subdomain(
+    State(state): State<ServerState>,
+    Json(input): Json<crate::models::ShareSubdomainIntentRequest>,
+) -> Result<Json<crate::models::ShareSaveIntentResponse>, AppError> {
+    Ok(Json(state.store.reserve_share_subdomain(input).await?))
+}
+
+async fn cancel_share_subdomain_intent(
+    State(state): State<ServerState>,
+    Json(input): Json<crate::models::ShareSaveIntentCancelRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state
+        .store
+        .cancel_share_save_intent(input, crate::store::ShareSaveIntentKind::Subdomain)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn prune_shares(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -7064,15 +7155,46 @@ async fn get_share_settings_edit(
         .store
         .share_settings_edit_for_owner(&share_id, &edit_id, &email)
         .await?;
+    Ok(Json(
+        share_settings_edit_receipt(&state, &share_id, &email, edit).await?,
+    ))
+}
+
+async fn abandon_share_settings_edit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((share_id, edit_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let email = require_user_email(&state, &headers, "share:write").await?;
+    let edit = state
+        .store
+        .abandon_share_settings_edit_for_owner(&share_id, &edit_id, &email)
+        .await?;
+    Ok(Json(match edit {
+        Some(edit) => serde_json::json!({
+            "ok": true,
+            "outcome": "exists",
+            "edit": share_settings_edit_receipt(&state, &share_id, &email, edit).await?,
+        }),
+        None => serde_json::json!({ "ok": true, "outcome": "abandoned" }),
+    }))
+}
+
+/// The edit view the Dashboard polls, with its quota conversion receipts.
+async fn share_settings_edit_receipt(
+    state: &ServerState,
+    share_id: &str,
+    email: &str,
+    edit: crate::models::ShareEditView,
+) -> Result<serde_json::Value, AppError> {
+    let quota_conversions = state
+        .store
+        .share_quota_conversion_receipts_for_owner(share_id, &edit.id, email)
+        .await?;
     let mut response = serde_json::to_value(edit).map_err(|e| AppError::Internal(e.to_string()))?;
-    response["quotaConversions"] = serde_json::to_value(
-        state
-            .store
-            .share_quota_conversion_receipts_for_owner(&share_id, &edit_id, &email)
-            .await?,
-    )
-    .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(Json(response))
+    response["quotaConversions"] =
+        serde_json::to_value(quota_conversions).map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -7920,7 +8042,15 @@ async fn update_share_settings_with_email(
         .await
         .unwrap_or(None);
 
-    if let (Some(route), Some(secret)) = (route, control_secret) {
+    let patch = &response.edit.patch;
+    // Pending edits from before the App selection protocol can be picked up
+    // by a capable Client. Sending them directly could reach an older one.
+    let direct_delivery_safe = patch.support.is_none()
+        || patch
+            .edit_context
+            .as_ref()
+            .is_some_and(|context| context.requires_configured_support == Some(true));
+    if direct_delivery_safe && let (Some(route), Some(secret)) = (route, control_secret) {
         match crate::ctl_client::apply_share_settings(
             route.route_target(),
             &installation_id,

@@ -1,5 +1,5 @@
 import type {ShareCapabilityPolicy, CapabilityConsent} from "@/lib/share-capabilities";
-import { shareProviderSupportedApps, SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
+import { shareSelectableApps, SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
 import type {
   ShareSettingsPatch,
   ShareUserGrantMap,
@@ -76,8 +76,13 @@ function defaultUserPolicy(share: ShareView): ShareUserPolicy {
   };
 }
 
+/** A Client too old to report the owner's App choice; Router refuses `support` edits for it. */
+export function shareAppsUpgradeRequired(share: ShareView) {
+  return share.configuredSupport === undefined;
+}
+
 export function buildShareEditDraft(share: ShareView): ShareEditDraft {
-  const activeShareApps = shareProviderSupportedApps(share);
+  const apps = shareSelectableApps(share);
 
   const userGrants: ShareUserGrantMap = { ...(share.userGrants || {}) };
   const ownerEmail = (share.ownerEmail || "").trim().toLowerCase();
@@ -89,6 +94,9 @@ export function buildShareEditDraft(share: ShareView): ShareEditDraft {
   const tokenUnlimited = isUnlimitedTokenLimit(tokenLimit);
   const parallelUnlimited = isUnlimitedParallelLimit(parallelLimit);
   const permanent = isPermanentExpiryDate(share.expiresAt) || isUnlimitedExpiry(share.expiresAt);
+  const selected = (app: PriceApp) => apps.includes(app) && (
+    share.configuredSupport ? share.configuredSupport[app] === true : share.support?.[app] !== false
+  );
   return {
     capabilityPolicy: share.capabilityPolicy,
     description: share.description || "",
@@ -105,14 +113,14 @@ export function buildShareEditDraft(share: ShareView): ShareEditDraft {
     userUsageEdits: {},
     userValueUsageInitializations: {},
     enabledApps: {
-      claude: activeShareApps.includes("claude") && (share.support ? share.support.claude !== false : true),
-      codex: activeShareApps.includes("codex") && (share.support ? share.support.codex !== false : true),
-      gemini: activeShareApps.includes("gemini") && (share.support ? share.support.gemini !== false : true),
+      claude: selected("claude"),
+      codex: selected("codex"),
+      gemini: selected("gemini"),
     },
   };
 }
 
-export function buildShareEditPatch(draft: ShareEditDraft, share: ShareView, activeShareApps: PriceApp[]): ShareSettingsPatch {
+export function buildShareEditPatch(draft: ShareEditDraft, share: ShareView): ShareSettingsPatch {
   const baseline = fullShareEditPatch(buildShareEditDraft(share), share);
   baseline.userGrants = { ...share.userGrants, ...baseline.userGrants };
   return changedShareSettings(fullShareEditPatch(draft, share), baseline, draft.userUsageEdits, draft.userValueUsageInitializations, share.grantCapabilityPolicy);
@@ -142,8 +150,8 @@ function fullShareEditPatch(draft: ShareEditDraft, share: ShareView): ShareSetti
     freeAccess: draft.freeAccess,
     tokenLimit,
     parallelLimit,
-    support: { claude: Boolean(draft.enabledApps.claude), codex: Boolean(draft.enabledApps.codex), gemini: Boolean(draft.enabledApps.gemini) },
   };
+  if (!shareAppsUpgradeRequired(share)) patch.support = { ...draft.enabledApps };
   patch.userGrants = userGrants;
   if (Object.keys(draft.userUsageEdits).length > 0) {
     patch.userUsageEdits = draft.userUsageEdits;

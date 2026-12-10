@@ -152,7 +152,8 @@ fn tally(counts: &mut Vec<(String, usize)>, listing: String) {
     }
 }
 /// The caller's unfrozen cards in `state`, as (id, face, listing), in the
-/// order given.
+/// order given. Cards handed to someone off the platform, or awaiting the
+/// holder's word on whether they were, are left out.
 fn own_cards(
     c: &Connection,
     a: &AuthSession,
@@ -162,7 +163,7 @@ fn own_cards(
     selection(ids)?;
     let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
     let mut found = c
-        .prepare("SELECT id,face_minor,listing_id FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state=?3 AND frozen=0")
+        .prepare("SELECT id,face_minor,listing_id FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state=?3 AND frozen=0 AND handed_off_at IS NULL AND handoff_review_at IS NULL")
         .storage()?
         .query_map(params![list, a.user_id, state], |r| {
             Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))
@@ -178,6 +179,27 @@ fn own_cards(
             Ok((card.clone(), face, listing))
         })
         .collect()
+}
+/// Listing replaces a card's code, so a card whose code went to someone off
+/// the platform is refused by name until its holder takes it back, and so is
+/// a card whose holder has not yet said whether its shown code went to
+/// someone.
+fn refuse_handed_off(c: &Connection, a: &AuthSession, ids: &[String]) -> Result<(), AppError> {
+    let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
+    let card = c
+        .query_row(
+            "SELECT id,handed_off_at IS NOT NULL FROM market_voucher_cards WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2
+                AND (handed_off_at IS NOT NULL OR handoff_review_at IS NOT NULL) ORDER BY id LIMIT 1",
+            params![list, a.user_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .storage()?;
+    match card {
+        Some((card, true)) => Err(cards::handed_off_error(&card)),
+        Some((card, false)) => Err(cards::handoff_unconfirmed_error(&card)),
+        None => Ok(()),
+    }
 }
 /// The seller's active listing for one face at one multiplier (a price
 /// tier), opened from the payment setup when there is none.
@@ -262,11 +284,12 @@ fn list(
     seller_open(c, &a.user_id, time)?;
     let payment = seller_payment(c, &a.user_id)?
         .ok_or_else(|| conflict("Set up how buyers pay you before listing"))?;
+    refuse_handed_off(c, a, ids)?;
     let cards = own_cards(c, a, ids, "held")?;
     let mut listings: Vec<(String, usize)> = Vec::new();
     for (card, face, _) in &cards {
         let listing = tier(c, a, &pricing, &payment, *face, multiplier_bps, time)?;
-        changed(c.execute("UPDATE market_voucher_cards SET state='listed',listing_id=?3,version=version+1 WHERE id=?1 AND holder=?2 AND state='held' AND frozen=0",params![card,a.user_id,listing]).storage()?,1)?;
+        changed(c.execute("UPDATE market_voucher_cards SET state='listed',listing_id=?3,version=version+1 WHERE id=?1 AND holder=?2 AND state='held' AND frozen=0 AND handed_off_at IS NULL AND handoff_review_at IS NULL",params![card,a.user_id,listing]).storage()?,1)?;
         if let Some(vault) = recode {
             cards::assign_code(c, vault, card)?;
         }

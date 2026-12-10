@@ -91,9 +91,50 @@ fn updated(
     notice(c, &order(c, id)?, event, time)?;
     Ok(json!({"id":id}))
 }
+/// The financial and account limits shared by the checkout and reservation.
+pub(super) fn purchase_allowance(
+    c: &Connection,
+    resolvers: &trust::Resolvers<'_>,
+    buyer: &str,
+    seller: &str,
+    ip: Option<&str>,
+    time: &str,
+) -> Result<(i64, trust::Limit), AppError> {
+    use trust::Limit;
+    let (mut max, mut limit) = trust::order_allowance_tx(c, resolvers, buyer, seller, time)?;
+    if max == 0 {
+        return Ok((max, limit));
+    }
+    let wallet = transferable(c)?;
+    let outgoing = outflow_remaining(c, &wallet, seller, time)?;
+    let incoming = crate::market_risk::incoming_remaining_tx(c, buyer, time, true)?;
+    let floor = crate::market_common::floor_minor_units;
+    for (remaining, reason) in [
+        (
+            wallet.transfer_max_minor.min(floor(outgoing)),
+            Limit::SellerOutflow,
+        ),
+        (floor(incoming), Limit::BuyerIncoming),
+    ] {
+        if remaining < max {
+            max = remaining;
+            limit = reason;
+        }
+    }
+    let (seller_active,ip_active):(i64,i64)=c.query_row("SELECT COALESCE(SUM(seller=?1),0),COALESCE(SUM(created_ip=?2),0) FROM market_voucher_orders WHERE state IN('awaiting_payment','paid','disputed') AND (seller=?1 OR created_ip=?2)",params![seller,ip],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
+    if seller_active >= 10 || ip_active >= 6 {
+        return Ok((0, Limit::OrderSlots));
+    }
+    if !trust::attempt_available_tx(c, buyer, ip, time)? {
+        return Ok((0, Limit::Attempts));
+    }
+    Ok((max, limit))
+}
+
 pub(super) fn buy(
     c: &Connection,
     a: &AuthSession,
+    resolvers: &trust::Resolvers<'_>,
     listing: &str,
     version: i64,
     quantity: i64,
@@ -123,12 +164,9 @@ pub(super) fn buy(
     let policy = listings::seller_open(c, &seller, time)?;
     safe(c, &a.user_id)?;
     let minor = face * quantity;
-    allow_outgoing(c, &seller, minor, time)?;
-    crate::market_risk::require_incoming_tx(c, &a.user_id, units_from_minor(minor)?, time, true)?;
-    trust::check_buyer_tx(c, &a.user_id, &seller, minor, time)?;
-    let (seller_active,ip_active):(i64,i64)=c.query_row("SELECT COALESCE(SUM(seller=?1),0),COALESCE(SUM(created_ip=?2),0) FROM market_voucher_orders WHERE state IN('awaiting_payment','paid','disputed') AND (seller=?1 OR created_ip=?2)",params![seller,ip],|r|Ok((r.get(0)?,r.get(1)?))).storage()?;
-    if seller_active >= 10 || ip_active >= 6 {
-        return Err(conflict("Too many unfinished purchases"));
+    let (max, limit) = purchase_allowance(c, resolvers, &a.user_id, &seller, Some(ip), time)?;
+    if minor > max {
+        return Err(limit.error());
     }
     trust::record_attempt_tx(c, &a.user_id, ip, time)?;
     let oid = id();
@@ -180,9 +218,13 @@ fn finish(c: &Connection, o: &Order, next: &str, by: Closer, time: &str) -> Resu
     }
     changed(c.execute("UPDATE market_voucher_orders SET state=?2,version=version+1,delivered_at=CASE WHEN ?2='delivered' THEN ?3 END WHERE id=?1 AND version=?4",params![o.id,next,time,o.version]).storage()?,1)
 }
+/// A party's step on their order. `owner` (as for `buy`) decides whether the
+/// order still has an independent resolver: an unpaid order without one may
+/// be cancelled at any time without an unpaid strike.
 pub(super) fn act(
     c: &Connection,
     a: &AuthSession,
+    resolvers: &trust::Resolvers<'_>,
     id: &str,
     version: i64,
     op: Operation,
@@ -221,9 +263,11 @@ pub(super) fn act(
         }
         Operation::Cancel if buyer && o.state == "awaiting_payment" => {
             finish(c, &o, "cancelled", Closer::Party, time)?;
-            // Backing out right after locking is a change of mind, not an unpaid order.
+            // Backing out right after locking is a change of mind, not an
+            // unpaid order; nor is leaving an order no one could adjudicate.
             if parse_time(time)?
                 > parse_time(&o.created_at)? + Duration::minutes(trust::FREE_CANCEL_MINUTES)
+                && trust::has_independent_resolver_tx(c, resolvers, &o.buyer, &o.seller)?
             {
                 strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
             }

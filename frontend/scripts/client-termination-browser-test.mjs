@@ -73,7 +73,7 @@ try {
     if (path === "/v1/auth/session/me") return json(route, { authenticated: !!actor, isAdmin: false, user: actor ? { id: actor, email: `${actor}@example.test` } : null, password: { hasPassword: true, version: 1 } });
     if (path === "/v1/client-market/online/leases") return json(route,{leases:[]});
     if (path === "/v1/client-market/online/seller-inventory") return json(route,{items:hostPresent && actor==="provider" ?
-      [{id:"current-lease",listingId:record.hostId,label:"Online rental fixture",state:"active",cyclePriceMinor:100,tenantEmail:"new-tenant@example.test",expiresAt:null,terminationId:null}]:[]});
+      [{id:"current-lease",listingId:record.hostId,label:"Online rental fixture",state:"active",cyclePriceMinor:100,tenantEmail:"new-tenant@example.test",terminationId:null}]:[]});
     if (path === "/v1/client-market/online/listings") return json(route,{listings:hostPresent ? [{
       installationId:record.hostId, providerId:"provider", label:"Online rental fixture", revision:1,state:"listed",owned:actor === "provider",
       cyclePriceMinor:100,freeDays:null,trialHours:0,country:"JP",egressIp:null,egressDiffers:false,
@@ -194,6 +194,10 @@ try {
   await page.waitForURL(url => !url.searchParams.has("terminationId"));
   assert.equal(new URL(page.url()).searchParams.has("terminationId"), false);
   await page.evaluate(() => window.history.pushState(null, "", "/client-market/?terminationId=old-termination"));
+  await loaded(dialog());
+  await page.goBack();
+  await dialog().waitFor({ state: "hidden" });
+  await page.goForward();
   await loaded(dialog()); await close();
   await page.waitForURL(url => !url.searchParams.has("terminationId"));
 
@@ -264,9 +268,11 @@ try {
   await page.goto(`${base}/client-market/?terminationId=old-termination`); await loaded(dialog());
   assert.equal(await dialog().getByRole("button", { name: "Reduce / waive compensation", exact: true }).count(), 0); await close();
   workspaceFailure = true; await goto();
-  await page.getByRole("alert").filter({ hasText: "Termination tasks could not be loaded" }).waitFor();
-  workspaceFailure = false; await page.getByRole("alert").filter({hasText:"Termination tasks could not be loaded"}).locator("..").getByRole("button", { name: "Reload", exact: true }).click();
-  await page.getByRole("alert").filter({ hasText: "Termination tasks could not be loaded" }).waitFor({ state: "hidden" });
+  const workspaceAlert = page.getByRole("alert").filter({ hasText: "Termination tasks could not be loaded" });
+  await workspaceAlert.waitFor();
+  workspaceFailure = false;
+  await workspaceAlert.getByRole("button", { name: "Retry", exact: true }).click();
+  await workspaceAlert.waitFor({ state: "hidden" });
   assert.equal(await rowAction().count(), 0);
 
   // Localised dialog geometry, keyboard dismissal, no horizontal page overflow.

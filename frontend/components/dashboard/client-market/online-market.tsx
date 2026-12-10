@@ -35,8 +35,16 @@ type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[] };
 export function OnlineClientMarket() {
   const { session, loading } = useAuth();
   const { remembered, remember, hydrated } = useMarketTabPreference("client");
-  if (loading || !hydrated) return null;
   const actor = session?.authenticated ? session.user?.id : undefined;
+  const [pageActor, setPageActor] = React.useState(actor);
+  React.useEffect(() => {
+    if (loading || pageActor === actor) return;
+    if (pageActor && new URLSearchParams(window.location.search).has("terminationId")) {
+      replaceCurrentSearch((params) => params.delete("terminationId"));
+    }
+    setPageActor(actor);
+  }, [actor, loading, pageActor]);
+  if (loading || !hydrated || pageActor !== actor) return null;
   return (
     <OnlineMarketView
       key={actor || "guest"}
@@ -62,8 +70,19 @@ function OnlineMarketView({
   const { t } = useLocaleText();
   const router = useRouter();
   const incomingQuery = useSearchParams().toString();
-  const [localQuery, setLocalQuery] = React.useState<{ source: string; value: string } | null>(null);
-  const query = localQuery?.source === incomingQuery ? localQuery.value : incomingQuery;
+  const [query, setQuery] = React.useState(() =>
+    typeof window === "undefined" ? incomingQuery : window.location.search.slice(1),
+  );
+  React.useEffect(() => {
+    const sync = () => setQuery(window.location.search.slice(1));
+    sync();
+    window.addEventListener("popstate", sync);
+    window.navigation?.addEventListener("currententrychange", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.navigation?.removeEventListener("currententrychange", sync);
+    };
+  }, [incomingQuery]);
   const params = new URLSearchParams(query);
   const authenticated = Boolean(actor);
   const [catalog, setCatalog] = React.useState<OnlineListing[] | null>(null);
@@ -90,9 +109,9 @@ function OnlineMarketView({
     replaceCurrentSearch((next) => {
       next.set("view", view);
       update(next);
-      setLocalQuery({ source: incomingQuery, value: next.toString() });
+      setQuery(next.toString());
     });
-  }, [incomingQuery, view]);
+  }, [view]);
 
   React.useEffect(() => {
     if (!authenticated) return;

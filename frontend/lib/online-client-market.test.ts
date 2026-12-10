@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { clientLeaseTerm, clientLeaseTermText, type ClientLeaseTermFields } from "./online-client-market";
+import { clientMarketShopMessagesEn, clientMarketShopMessagesZh } from "./client-market-shop-messages";
+
+const paidEnd = 1_769_904_000;
+const ended = 1_767_229_200;
+type Lease = ClientLeaseTermFields & { state: string; cyclePriceMinor: number };
+const paid = (fields: Partial<Lease> = {}): Lease => ({ state: "active", cyclePriceMinor: 500, ...fields });
+const free = (fields: Partial<Lease> = {}): Lease => ({ state: "active", cyclePriceMinor: 0, ...fields });
+
+test("each rental kind gets one business date line", () => {
+  const cases: [string, Lease, ReturnType<typeof clientLeaseTerm>][] = [
+    ["trial", paid({ trialSecondsRemaining: 3600 }), { labelKey: "clientMarket.term.trial", params: { seconds: 3600 } }],
+    ["trial while opening", paid({ state: "starting", trialSecondsRemaining: 60 }), { labelKey: "clientMarket.term.trial", params: { seconds: 60 } }],
+    ["open-ended free", free(), { labelKey: "clientMarket.term.noEnd", params: {} }],
+    ["fixed free", free({ termEndsAt: paidEnd }), { labelKey: "clientMarket.term.ends", params: { date: paidEnd } }],
+    ["pending activation", paid({ state: "starting" }), { labelKey: "clientMarket.term.billingOnActivation", params: {} }],
+    ["active, renews", paid({ paidThrough: paidEnd, nextChargeAt: paidEnd }), { labelKey: "clientMarket.term.nextCharge", params: { date: paidEnd } }],
+    ["active, renewal off", paid({ paidThrough: paidEnd }), { labelKey: "clientMarket.term.paidThrough", params: { date: paidEnd } }],
+    ["ending", paid({ state: "ending", paidThrough: paidEnd, endedAt: ended }), { labelKey: "clientMarket.term.ended", params: { date: ended } }],
+    ["cleaning without a date", paid({ state: "cleaning", paidThrough: paidEnd }), { labelKey: "clientMarket.term.ending", params: {} }],
+    ["released free", free({ state: "released", termEndsAt: paidEnd, endedAt: ended }), { labelKey: "clientMarket.term.ended", params: { date: ended } }],
+    ["cut off while still active", paid({ endedAt: ended, nextChargeAt: paidEnd }), { labelKey: "clientMarket.term.ended", params: { date: ended } }],
+    ["unrented listing", { state: "available", cyclePriceMinor: 500 }, null],
+  ];
+  for (const [name, lease, expected] of cases) assert.deepEqual(clientLeaseTerm(lease), expected, name);
+});
+
+test("a leaving rental never shows a next charge, even with a stale renewal date", () => {
+  for (const state of ["ending", "cleaning", "released"]) {
+    const term = clientLeaseTerm(paid({ state, paidThrough: paidEnd, nextChargeAt: paidEnd }));
+    assert.notEqual(term?.labelKey, "clientMarket.term.nextCharge", state);
+  }
+});
+
+test("term text formats dates and trial time with the caller's formats", () => {
+  const t = (key: string, values?: Record<string, string | number>) =>
+    (clientMarketShopMessagesEn as Record<string, string>)[key].replace(/\{(\w+)\}/g, (_, name) => String(values?.[name]));
+  const date = (seconds: number) => `@${seconds}`;
+  const duration = (seconds: number) => `${seconds / 3600}h`;
+  assert.equal(clientLeaseTermText(clientLeaseTerm(paid({ paidThrough: paidEnd, nextChargeAt: paidEnd })), t, date, duration), `Next charge @${paidEnd}`);
+  assert.equal(clientLeaseTermText(clientLeaseTerm(paid({ trialSecondsRemaining: 7200 })), t, date, duration), "Trial · 2h left");
+  assert.equal(clientLeaseTermText(clientLeaseTerm(free()), t, date, duration), "No end date");
+  assert.equal(clientLeaseTermText(null, t, date, duration), "");
+});
+
+test("every term key exists in both languages", () => {
+  const keys = Object.keys(clientMarketShopMessagesEn).filter((key) => key.startsWith("clientMarket.term."));
+  assert.equal(keys.length, 8);
+  for (const key of keys) assert.ok(key in clientMarketShopMessagesZh, key);
+});

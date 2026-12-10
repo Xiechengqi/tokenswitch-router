@@ -4805,9 +4805,7 @@ fn listing_reopen_capability_tx(
             Some(state) if !state.1.eq_ignore_ascii_case(&state.2) => Some("owner_changed"),
             Some(state) if state.3 != "active" => Some("share_inactive"),
             Some(state) if state.4 => Some("public_access_enabled"),
-            Some(state) if pending_edit_enables_free_access_tx(conn, &state.0)? => {
-                Some("pending_share_edit")
-            }
+            Some(state) if pending_free_access_tx(conn, &state.0)? => Some("pending_share_edit"),
             Some(state) if state.5 < i64::from(MIN_SHARE_MARKET_CONTRACT_VERSION) => {
                 Some("client_upgrade_required")
             }
@@ -5590,14 +5588,21 @@ impl AppStore {
                          WHERE edit.share_id = s.share_id AND edit.status = 'pending'
                            AND edit.retired_at IS NULL
                          ORDER BY edit.revision DESC LIMIT 1),
-                        s.expires_at, s.app_runtimes_json, s.app_providers_json
+                        s.expires_at, s.app_runtimes_json, s.app_providers_json,
+                        EXISTS (
+                            SELECT 1 FROM share_free_access_intents intent
+                            WHERE intent.share_id = s.share_id
+                              AND intent.installation_id = s.installation_id
+                              AND intent.expires_at > ?3
+                        )
                  FROM shares s
                  WHERE lower(s.owner_email) = lower(?1)
                  ORDER BY s.share_name, s.share_id",
             )
             .map_err(map_db("prepare owned Share list"))?;
+        let now = crate::store::share_fence_time(Utc::now());
         let rows = statement
-            .query_map(params![session.email, session.user_id], |row| {
+            .query_map(params![session.email, session.user_id, now], |row| {
                 let app_type: String = row.get(2)?;
                 let bindings_json: String = row.get(5)?;
                 let share_status: String = row.get(6)?;
@@ -5609,12 +5614,13 @@ impl AppStore {
                 let reopen_listing_id: Option<String> = row.get(16)?;
                 let has_active_rentals = row.get::<_, i64>(17)? != 0;
                 let contract_version: i64 = row.get(18)?;
-                let pending_free_access = row
-                    .get::<_, Option<String>>(19)?
-                    .as_deref()
-                    .and_then(|value| serde_json::from_str::<ShareSettingsPatch>(value).ok())
-                    .and_then(|patch| patch.free_access)
-                    .unwrap_or(false);
+                let pending_free_access = row.get::<_, bool>(23)?
+                    || row
+                        .get::<_, Option<String>>(19)?
+                        .as_deref()
+                        .and_then(|value| serde_json::from_str::<ShareSettingsPatch>(value).ok())
+                        .and_then(|patch| patch.free_access)
+                        .unwrap_or(false);
                 let expires_at: String = row.get(20)?;
                 let app_runtimes_json: Option<String> = row.get(21)?;
                 let app_providers_json: Option<String> = row.get(22)?;
@@ -6959,7 +6965,7 @@ fn ensure_no_pending_free_access_edit_tx(
     conn: &Connection,
     share_id: &str,
 ) -> Result<(), AppError> {
-    if pending_edit_enables_free_access_tx(conn, share_id)? {
+    if pending_free_access_tx(conn, share_id)? {
         return Err(AppError::Conflict(
             "wait for the pending public free access edit before listing this Share".into(),
         ));
@@ -6967,10 +6973,10 @@ fn ensure_no_pending_free_access_edit_tx(
     Ok(())
 }
 
-fn pending_edit_enables_free_access_tx(
-    conn: &Connection,
-    share_id: &str,
-) -> Result<bool, AppError> {
+fn pending_free_access_tx(conn: &Connection, share_id: &str) -> Result<bool, AppError> {
+    if crate::store::share_free_access_intent_active_tx(conn, share_id)? {
+        return Ok(true);
+    }
     let patch_json = conn
         .query_row(
             "SELECT patch_json FROM share_edit_requests
@@ -17358,6 +17364,85 @@ mod tests {
         assert!(error.to_string().contains("pending public free access"));
     }
 
+    async fn insert_free_access_intent(store: &AppStore, share_id: &str, expires_in: Duration) {
+        let now = Utc::now();
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO share_free_access_intents (
+                     share_id, installation_id, intent_id, created_at, expires_at
+                 ) VALUES (?1, ?2, 'intent-test', ?3, ?4)",
+                params![
+                    share_id,
+                    format!("installation-{share_id}"),
+                    crate::store::share_fence_time(now),
+                    crate::store::share_fence_time(now + expires_in),
+                ],
+            )
+            .expect("insert free access intent");
+    }
+
+    #[tokio::test]
+    async fn free_access_intent_blocks_share_market_listing() {
+        let store = AppStore::new_in_memory_for_tests().expect("test store");
+        let owner = session("owner-free-intent", "owner-free-intent@example.com");
+        insert_share(
+            &store,
+            "share-free-intent",
+            &owner.email,
+            &[ShareTokenPeriod::Day],
+        )
+        .await;
+        insert_free_access_intent(&store, "share-free-intent", Duration::minutes(10)).await;
+
+        let owned = store.share_market_owned_shares(&owner).await.unwrap();
+        assert!(!owned[0].can_create_listing);
+        assert_eq!(
+            owned[0].create_blocked_reason.as_deref(),
+            Some("pending_share_edit")
+        );
+
+        let error = store
+            .share_market_create_listing(
+                &owner,
+                CreateListingRequest {
+                    share_id: "share-free-intent".to_string(),
+                    seats: vec![free_seat()],
+                },
+            )
+            .await
+            .expect_err("an unexpired free access intent must block listing");
+        assert!(matches!(error, AppError::Conflict(_)));
+        assert!(error.to_string().contains("pending public free access"));
+    }
+
+    #[tokio::test]
+    async fn expired_free_access_intent_does_not_block_share_market_listing() {
+        let store = AppStore::new_in_memory_for_tests().expect("test store");
+        let owner = session("owner-free-intent-old", "owner-free-intent-old@example.com");
+        insert_share(
+            &store,
+            "share-free-intent-old",
+            &owner.email,
+            &[ShareTokenPeriod::Day],
+        )
+        .await;
+        insert_free_access_intent(&store, "share-free-intent-old", Duration::minutes(-1)).await;
+
+        store
+            .share_market_create_listing(
+                &owner,
+                CreateListingRequest {
+                    share_id: "share-free-intent-old".to_string(),
+                    seats: vec![free_seat()],
+                },
+            )
+            .await
+            .expect("an expired free access intent is ignored");
+    }
+
     #[tokio::test]
     async fn finite_subscription_does_not_consume_service_term_before_grant_dispatch() {
         let store = AppStore::new_in_memory_for_tests().expect("test store");
@@ -21905,6 +21990,19 @@ mod tests {
             .await
             .expect("close empty listing");
 
+        insert_free_access_intent(&store, "share-relist", Duration::minutes(10)).await;
+        {
+            let conn = store.conn.lock().await;
+            let reopen = listing_reopen_capability_tx(&conn, &listing_id, "closed", true).unwrap();
+            assert!(!reopen.can_reopen);
+            assert_eq!(reopen.blocked_reason, Some("pending_share_edit"));
+            conn.execute(
+                "DELETE FROM share_free_access_intents WHERE share_id='share-relist'",
+                [],
+            )
+            .unwrap();
+        }
+
         let owned = store
             .share_market_owned_shares(&owner)
             .await
@@ -23401,6 +23499,46 @@ mod tests {
                 .await,
             Err(AppError::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn public_free_upsert_with_market_rental_is_a_coded_conflict() {
+        let store = AppStore::new_in_memory_for_tests().expect("test store");
+        let owner = session("owner-free-coded", "owner-free-coded@example.com");
+        let renter = session("renter-free-coded", "renter-free-coded@example.com");
+        create_active_paid_fixed_subscription(&store, &owner, &renter, "share-free-coded").await;
+
+        let conn = store.conn.lock().await;
+        crate::store::ensure_free_access_market_exclusive_tx(&conn, "share-free-coded", false)
+            .expect("private access never conflicts with the market");
+        let error =
+            crate::store::ensure_free_access_market_exclusive_tx(&conn, "share-free-coded", true)
+                .expect_err("an active listing and rental block public free access");
+        let AppError::Coded {
+            status,
+            code,
+            details,
+            ..
+        } = &error
+        else {
+            panic!("expected a coded conflict, got {error:?}");
+        };
+        assert_eq!(*status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(*code, "SHARE_FREE_ACCESS_MARKET_CONFLICT");
+        assert_eq!(details["shareId"], "share-free-coded");
+        assert_eq!(details["activeRentals"], 1);
+        assert!(details["activeListings"].as_i64().is_some());
+        drop(conn);
+
+        // The Client reads the code from the HTTP error body.
+        let response = axum::response::IntoResponse::into_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON error body");
+        assert_eq!(body["code"], "SHARE_FREE_ACCESS_MARKET_CONFLICT");
+        assert_eq!(body["details"]["activeRentals"], 1);
     }
 
     #[tokio::test]

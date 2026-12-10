@@ -94,6 +94,17 @@ export function shareProviderSupportedApps(share: ShareView | null | undefined):
     (app !== "claude" || !retiredClaude) && (app !== "gemini" || hasGeminiProvider(share, false)));
 }
 
+/** Apps the owner can select, including bound surfaces disabled on the Client. */
+export function shareSelectableApps(share: ShareView): CoreShareApp[] {
+  const apps = new Set(shareProviderSupportedApps(share));
+  for (const app of shareAccessApps(share)) {
+    if (app === "claude" && hasAntigravityClaudeBinding(share)) continue;
+    if (app === "gemini" && !share.configuredSupport?.gemini && !hasGeminiProvider(share, false)) continue;
+    apps.add(app);
+  }
+  return CORE_SHARE_APPS.filter((app) => apps.has(app));
+}
+
 export function boundProviderIdForShareApp(share: ShareView | null | undefined, app: CoreShareApp) {
   if (!share) return undefined;
   return share.bindings?.[app] || (share.appType === app ? share.providerId : undefined);

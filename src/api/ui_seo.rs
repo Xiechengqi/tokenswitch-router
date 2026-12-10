@@ -94,12 +94,10 @@ fn classify_route(path: &str) -> Option<RouteClass> {
     Some(class)
 }
 
-/// The fixed shell strings the injection relies on. All three come from the
+/// The fixed shell strings the injection relies on. Both come from the
 /// exported `index.html`; a build that changes them fails the unit tests.
 const SHELL_TITLE: &str = "<title>TokenSwitch Router</title>";
 const SHELL_DESCRIPTION: &str = "<meta name=\"description\" content=\"tokenswitch-router dashboard and administration console\"/>";
-const SHELL_MAIN_OPEN: &str =
-    "<main class=\"grid min-h-dvh place-items-center px-4\" aria-busy=\"true\">";
 
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
@@ -184,6 +182,15 @@ impl DocumentRequest {
     }
 }
 
+/// A page path, as opposed to a static asset. `ui_document_fallback_path`
+/// also admits `*.txt`, because the static export's RSC payloads
+/// (`/share-market/index.txt`, `__next.*.txt`) live there; those belong to the
+/// asset server. Treating them as documents 404s every payload the Next router
+/// fetches on a navbar click, and it falls back to a full page load.
+fn is_document_path(path: &str) -> bool {
+    super::ui_document_fallback_path(path) && !path.ends_with(".txt")
+}
+
 /// Document-aware serving for GET/HEAD requests. Returns:
 /// - `None` when the path is not document-like, so the caller falls through
 ///   to static assets and the tunnel proxy;
@@ -193,7 +200,7 @@ impl DocumentRequest {
 /// - a real 404 (with the shell, for the SPA not-found view) otherwise.
 pub(super) async fn serve_document(state: &ServerState, doc: DocumentRequest) -> Option<Response> {
     let path = doc.path.as_str();
-    if !super::ui_document_fallback_path(path) {
+    if !is_document_path(path) {
         return None;
     }
     let trimmed = path.trim_matches('/');
@@ -312,9 +319,11 @@ fn head_injection(
     out
 }
 
-/// Rewrite the exported shell for one document request. The loading markup
-/// inside `<main>` is replaced with the semantic rendering; React hydration
-/// replaces it again client-side, exactly like any server-rendered content.
+/// Rewrite the exported shell for one document request. The shell's loading
+/// view stays untouched, so people only ever see "Loading…" before the app
+/// mounts. The semantic rendering goes in a `hidden` block appended to
+/// `<body>`: crawlers that read raw HTML still get the text, it never paints,
+/// and React 19 hydration skips unexpected direct children of `<body>`.
 fn inject_shell(
     shell: &str,
     title: &str,
@@ -323,7 +332,7 @@ fn inject_shell(
     body_html: &str,
 ) -> Option<String> {
     let mut out = shell.to_string();
-    if !out.contains(SHELL_TITLE) || !out.contains(SHELL_MAIN_OPEN) {
+    if !out.contains(SHELL_TITLE) || !out.contains("</body>") {
         return None;
     }
     out = out.replacen(
@@ -342,12 +351,8 @@ fn inject_shell(
         out = out.replacen("</head>", &format!("{description_tag}</head>"), 1);
     }
     out = out.replacen("</head>", &format!("{head_extra}</head>"), 1);
-    let main_start = out.find(SHELL_MAIN_OPEN)?;
-    let inner_start = main_start + SHELL_MAIN_OPEN.len();
-    let main_end = out[inner_start..]
-        .find("</main>")
-        .map(|i| inner_start + i)?;
-    out.replace_range(inner_start..main_end, body_html);
+    let body_end = out.rfind("</body>")?;
+    out.insert_str(body_end, &format!("<div hidden>{body_html}</div>"));
     Some(out)
 }
 
@@ -929,10 +934,9 @@ mod tests {
 
     #[test]
     fn injection_rewrites_shell() {
-        // Build the exact shape: <main ...><div>loading</div></main>
         let shell = format!(
-            "<html><head>{}{}</head><body>{}<div>loading</div></main></body></html>",
-            SHELL_TITLE, SHELL_DESCRIPTION, SHELL_MAIN_OPEN
+            "<html><head>{}{}</head><body><main><div>loading</div></main></body></html>",
+            SHELL_TITLE, SHELL_DESCRIPTION
         );
         let out = inject_shell(
             &shell,
@@ -945,8 +949,20 @@ mod tests {
         assert!(out.contains("<title>Test title</title>"));
         assert!(out.contains("content=\"Test description\""));
         assert!(out.contains("<link rel=\"canonical\""));
-        assert!(out.contains("<h1>Hello</h1>"));
-        assert!(!out.contains("<div>loading</div>"));
+        // The loading view stays as the only visible content.
+        assert!(out.contains("<main><div>loading</div></main>"));
+        assert!(out.contains("<div hidden><h1>Hello</h1></div></body>"));
+    }
+
+    #[test]
+    fn rsc_payloads_are_not_documents() {
+        assert!(is_document_path("/"));
+        assert!(is_document_path("/share-market/"));
+        assert!(is_document_path("/share-market"));
+        assert!(!is_document_path("/index.txt"));
+        assert!(!is_document_path("/share-market/index.txt"));
+        assert!(!is_document_path("/share-market/__next._tree.txt"));
+        assert!(!is_document_path("/_next/static/chunks/a.js"));
     }
 
     #[test]

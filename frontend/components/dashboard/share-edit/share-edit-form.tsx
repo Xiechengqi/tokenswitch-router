@@ -1,5 +1,5 @@
 "use client";
-import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, type GrantSettingsAttempt } from "@/lib/share-grant-capabilities";
+import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, prepareSettingsAttempt, type SettingsAttempt } from "@/lib/share-grant-capabilities";
 
 import { Checkbox, Input } from "@heroui/react";
 import * as React from "react";
@@ -11,9 +11,9 @@ import {
   type TFn,
 } from "@/components/dashboard/share-dashboard-utils";
 import { resolveShareCoreApp, shareProviderSupportedApps } from "@/lib/share-app";
-import type { ShareView } from "@/lib/types";
-import { ApiError, getShareSettingsEdit, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
-import { readAuthState } from "@/lib/auth";
+import type { ShareEditView, ShareView } from "@/lib/types";
+import { abandonShareSettingsEdit, ApiError, getShareSettingsEdit, isShareEditAbandoned, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
+import { readAuthState, type AuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { publishValueQuotaStatuses } from "@/lib/use-share-value-quota";
 import { millionsInputToTokens, tokensToMillionsInput } from "@/lib/token-units";
@@ -111,20 +111,28 @@ export function useShareEditForm({
   const [notice, setNotice] = React.useState("");
   const [remoteRefreshPending, setRemoteRefreshPending] = React.useState(false);
   const [blocksDirty, setBlocksDirty] = React.useState(false);
-  const [pendingEdit, setPendingEdit] = React.useState<{ id: string; shareId: string } | null>(null);
+  // `unconfirmed`: the PATCH outcome is unknown (lost response, 5xx, 408), so
+  // the receipt decides whether it landed. `error` is that PATCH failure.
+  const [pendingEdit, setPendingEdit] = React.useState<{
+    id: string; shareId: string; auth: AuthState; blocksSaved: boolean; unconfirmed?: boolean; error?: string;
+  } | null>(null);
+  // A receipt already reported terminal; a stale snapshot that still lists
+  // this edit as pending must not keep the form locked.
+  const [settledEditId, setSettledEditId] = React.useState<string | null>(null);
   const draftRef = React.useRef<ShareEditDraft | null>(null);
   const baseDraftRef = React.useRef<ShareEditDraft | null>(null);
   const baseShareRef = React.useRef<ShareView | null>(null);
   const blocksRef = React.useRef<ShareRequestedModelBlocksHandle | null>(null);
   const savingRef = React.useRef(false);
-  const grantSaveAttempt = React.useRef<GrantSettingsAttempt | undefined>(undefined);
+  const settingsAttempt = React.useRef<SettingsAttempt | undefined>(undefined);
   const sessionRef = React.useRef(0);
   React.useEffect(() => {
     sessionRef.current += 1;
     savingRef.current = false;
-    grantSaveAttempt.current = undefined;
+    settingsAttempt.current = undefined;
     setBusy(false);
     setPendingEdit(null);
+    setSettledEditId(null);
     return () => { sessionRef.current += 1; };
   }, [share?.shareId]);
   const onBlocksStateChange = React.useCallback((state: { dirty: boolean }) => {
@@ -135,7 +143,9 @@ export function useShareEditForm({
   const activeShareApps = React.useMemo(() => shareProviderSupportedApps(liveShare), [liveShare]);
   const shareApp = activeShareApps[0] ?? resolveShareCoreApp(liveShare);
   const applyDraft = React.useCallback((next: ShareEditDraft) => setDraft(next), []);
-  const locked = Boolean(pendingEdit || liveShare?.activeEdit?.status === "pending" || liveShare?.canEditSettings === false);
+  const activeEdit = liveShare?.activeEdit;
+  const stalePending = activeEdit?.status === "pending" && activeEdit.id === settledEditId;
+  const locked = Boolean(pendingEdit || (!stalePending && (activeEdit?.status === "pending" || liveShare?.canEditSettings === false)));
   draftRef.current = draft;
   baseDraftRef.current = baseDraft;
   baseShareRef.current = baseShare;
@@ -144,31 +154,76 @@ export function useShareEditForm({
     if (!pendingEdit || pendingEdit.shareId !== share?.shareId) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
+    let delay = 2000;
+    // The block list has its own write; it stays saved whatever happens to the settings.
+    const failure = (reason: string) => pendingEdit.blocksSaved
+      ? translate("dashboard.shareEditBlocksSavedOnly", { error: reason })
+      : reason;
+    // The receipt, or for a PATCH that settled without an answer and left no
+    // receipt, the server's verdict after fencing that operation id off.
+    const readEdit = async (): Promise<ShareEditView | null> => {
+      try {
+        return await getShareSettingsEdit(pendingEdit.shareId, pendingEdit.id, pendingEdit.auth);
+      } catch (err) {
+        if (disposed || !pendingEdit.unconfirmed || !(err instanceof ApiError) || err.status !== 404) throw err;
+      }
+      const verdict = await abandonShareSettingsEdit(pendingEdit.shareId, pendingEdit.id, pendingEdit.auth);
+      return verdict.outcome === "exists" ? verdict.edit : null;
+    };
     const check = async () => {
       try {
-        const edit = await getShareSettingsEdit(pendingEdit.shareId, pendingEdit.id);
+        const edit = await readEdit();
         if (disposed) return;
+        if (!edit) {
+          // Abandoned: that id is fenced off for good. Keep the reviewed
+          // consent so a retry is not asked again, under a new id.
+          const abandoned = settingsAttempt.current;
+          settingsAttempt.current = abandoned?.operationId === pendingEdit.id
+            ? { ...abandoned, operationId: crypto.randomUUID() }
+            : undefined;
+          const reason = pendingEdit.error || t("dashboard.operationRejected");
+          setSettledEditId(pendingEdit.id);
+          setPendingEdit(null);
+          setNotice("");
+          setError(pendingEdit.blocksSaved ? failure(reason) : translate("dashboard.shareEditNotSaved", { error: reason }));
+          await onSaved({ appliedSynchronously: false }).catch(() => undefined);
+          return;
+        }
         if (edit.status === "applied") {
+          settingsAttempt.current = undefined;
+          setSettledEditId(pendingEdit.id);
           setPendingEdit(null);
           onClose();
-          await onSaved({ appliedSynchronously: true });
+          await onSaved({ appliedSynchronously: true }).catch(() => undefined);
           return;
         }
         if (edit.status === "rejected") {
+          settingsAttempt.current = undefined;
+          setSettledEditId(pendingEdit.id);
           setPendingEdit(null);
           setNotice("");
-          setError(edit.errorMessage || t("dashboard.operationRejected"));
-          await onSaved({ appliedSynchronously: false });
+          setError(failure(edit.errorMessage || t("dashboard.operationRejected")));
+          await onSaved({ appliedSynchronously: false }).catch(() => undefined);
           return;
         }
+        if (pendingEdit.unconfirmed) {
+          // The server stored the edit; it is queued for an offline client.
+          setPendingEdit({ ...pendingEdit, unconfirmed: false });
+          setNotice(t("dashboard.shareEditQueued"));
+          return;
+        }
+        delay = 2000;
       } catch {
-        // A failed status read is not a failed write. Keep the draft and retry.
+        if (disposed) return;
+        // An unreadable receipt or verdict is not a failed write: keep the
+        // form locked and ask again, backing off to 30s.
+        delay = Math.min(delay * 2, 30000);
       }
-      if (!disposed) timer = setTimeout(check, 2000);
+      if (!disposed) timer = setTimeout(check, delay);
     };
     timer = setTimeout(check, 1000);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [pendingEdit, share?.shareId, onSaved, onClose, t]);
+  }, [pendingEdit, share?.shareId, onSaved, onClose, t, translate]);
 
   React.useEffect(() => {
     if (!share) {
@@ -194,21 +249,21 @@ export function useShareEditForm({
       setNotice("");
       return;
     }
-    const currentApps = shareProviderSupportedApps(currentBaseShare);
     const sameRevision = (currentBaseShare.configRevision ?? 0) === (share.configRevision ?? 0);
     const sameFingerprint = Object.keys(
-      buildShareEditPatch(incoming, currentBaseShare, currentApps),
+      buildShareEditPatch(incoming, currentBaseShare),
     ).length === 0;
+    const sameApps = JSON.stringify(incoming.enabledApps) === JSON.stringify(currentBaseDraft?.enabledApps);
     const sameGrants = shareUserGrantsFingerprint(share) === shareUserGrantsFingerprint(currentBaseShare);
-    if (sameRevision && sameFingerprint && sameGrants) {
+    if (sameRevision && sameFingerprint && sameApps && sameGrants) {
       setBaseShare(share);
       return;
     }
     const dirty = Boolean(
       currentDraft &&
         currentBaseDraft &&
-        shareEditPatchFingerprint(buildShareEditPatch(currentDraft, currentBaseShare, currentApps)) !==
-          shareEditPatchFingerprint(buildShareEditPatch(currentBaseDraft, currentBaseShare, currentApps)),
+        shareEditPatchFingerprint(buildShareEditPatch(currentDraft, currentBaseShare)) !==
+          shareEditPatchFingerprint(buildShareEditPatch(currentBaseDraft, currentBaseShare)),
     );
     if (!dirty) {
       setBaseShare(share);
@@ -287,15 +342,15 @@ export function useShareEditForm({
   const parallelInvalid =
     !draft.parallelLimitUnlimited && (!Number.isFinite(parallelParsed) || parallelParsed <= 0);
   const expiryInvalid = !draft.expiresPermanent && !draft.expiresAtInput.trim();
-  const appApiInvalid = !activeShareApps.some((app) => draft.enabledApps[app]);
+  const currentPatch = buildShareEditPatch(draft, baseShare || liveShare);
+  const appApiInvalid = currentPatch.support !== undefined && !Object.values(currentPatch.support).some(Boolean);
   const formInvalid =
     descriptionInvalid ||
     tokenInvalid ||
     parallelInvalid ||
     expiryInvalid || appApiInvalid;
 
-  const currentPatch = buildShareEditPatch(draft, baseShare || liveShare, activeShareApps);
-  const basePatch = buildShareEditPatch(baseDraft, baseShare || liveShare, activeShareApps);
+  const basePatch = buildShareEditPatch(baseDraft, baseShare || liveShare);
   const settingsDirty = shareEditPatchFingerprint(currentPatch) !== shareEditPatchFingerprint(basePatch);
   const capabilityReviewNeeded = !!(baseShare || liveShare).grantCapabilityPolicy
     && needsGrantCapabilityReview(currentPatch, baseDraft.userGrants);
@@ -303,7 +358,7 @@ export function useShareEditForm({
 
   const resetDraft = () => {
     if (!baseDraft || busy) return;
-    grantSaveAttempt.current = undefined;
+    settingsAttempt.current = undefined;
     const latest = share ? buildShareEditDraft(share) : baseDraft;
     if (share) setBaseShare(share);
     setBaseDraft(latest);
@@ -325,52 +380,59 @@ export function useShareEditForm({
     setError("");
     setNotice("");
     let blocksSaved = false;
+    let operationId: string | undefined;
     try {
-      let patch = currentPatch;
-      let operationId: string | undefined;
+      let attempt: SettingsAttempt | undefined;
       if (capabilityReviewNeeded) {
         const reviewed = await prepareGrantSettingsAttempt({
-          previous: grantSaveAttempt.current, request: previewShareGrantCapabilities,
-          shareId: liveShare.shareId, revision: revision ?? 0, patch, login, zh: locale.startsWith("zh"),
+          previous: settingsAttempt.current, request: previewShareGrantCapabilities,
+          shareId: liveShare.shareId, revision: revision ?? 0, patch: currentPatch, login, zh: locale.startsWith("zh"),
           confirm: grantConfirm.confirm,
         });
         if (!reviewed || session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
-        grantSaveAttempt.current = reviewed;
-        patch = reviewed.patch;
-        operationId = reviewed.operationId;
+        attempt = settingsAttempt.current = reviewed;
       }
       if (blocksDirty) {
         await blocksRef.current?.save();
         blocksSaved = true;
       }
       if (settingsDirty || capabilityReviewNeeded) {
+        attempt ??= prepareSettingsAttempt({
+          previous: settingsAttempt.current, shareId: liveShare.shareId, revision: revision ?? 0, patch: currentPatch, login,
+        });
+        settingsAttempt.current = attempt;
+        operationId = attempt.operationId;
         const res = await updateShareSettings(
           liveShare.shareId,
-          patch,
+          attempt.patch,
           revision,
           operationId,
           auth,
         );
         if (session !== sessionRef.current) return;
-        grantSaveAttempt.current = undefined;
+        settingsAttempt.current = undefined;
         if (res.valueQuotaStatuses) publishValueQuotaStatuses(liveShare.shareId, res.valueQuotaStatuses);
-        await onSaved({ appliedSynchronously: res.appliedSynchronously });
-        if (session !== sessionRef.current) return;
-        if (res.appliedSynchronously) {
-          onClose();
-        } else {
-          setPendingEdit({ id: res.edit.id, shareId: liveShare.shareId });
+        if (!res.appliedSynchronously) {
+          setPendingEdit({ id: res.edit.id, shareId: liveShare.shareId, auth, blocksSaved });
           setNotice(t("dashboard.shareEditQueued"));
         }
+        await onSaved({ appliedSynchronously: res.appliedSynchronously }).catch(() => undefined);
+        if (res.appliedSynchronously && session === sessionRef.current) onClose();
       }
     } catch (err) {
       if (session === sessionRef.current) {
-        if (err instanceof ApiError && err.status < 500 && err.status !== 408) {
-          grantSaveAttempt.current = undefined;
-        }
+        const outcomeUnknown = !(err instanceof ApiError) || err.status >= 500 || err.status === 408;
+        if (!outcomeUnknown) settingsAttempt.current = undefined;
         const message = err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? translate("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err);
+        if (outcomeUnknown && operationId && sameLoginContext(auth, readAuthState())) {
+          // The server may have stored the edit: let its receipt decide, with the form locked.
+          setPendingEdit({ id: operationId, shareId: liveShare.shareId, auth, blocksSaved, unconfirmed: true, error: message });
+          setNotice(translate("dashboard.shareEditConfirming"));
+          return;
+        }
         // The block list has its own write; it stays saved when the Share update fails.
-        setError(blocksSaved ? translate("dashboard.shareEditBlocksSavedOnly", { error: message }) : message);
+        const reason = isShareEditAbandoned(err) ? translate("dashboard.shareEditNotSaved", { error: message }) : message;
+        setError(blocksSaved ? translate("dashboard.shareEditBlocksSavedOnly", { error: message }) : reason);
         await onSaved({ appliedSynchronously: false }).catch(() => undefined);
       }
     } finally {
