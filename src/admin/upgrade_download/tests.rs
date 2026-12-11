@@ -111,6 +111,7 @@ async fn local_chunked_download_finishes_with_two_log_lines_and_no_fake_percenta
     assert_eq!(snapshot.logs.len(), 2);
     assert!(snapshot.logs[0].message.contains("unlimited"));
     assert!(snapshot.logs[1].message.contains("download complete"));
+    assert!(snapshot.logs[1].message.ends_with(" MB/s)"));
     assert_eq!(tokio::fs::read(&path).await.unwrap(), b"\x7fELFtest");
     tokio::fs::remove_file(path).await.unwrap();
 }
@@ -243,6 +244,12 @@ async fn cancellation_during_a_limited_download_preserves_the_last_bytes_and_nev
     );
     let state = handle.snapshot().await;
     assert!(state.downloaded_bytes > 0 && state.downloaded_bytes < 4096);
+    assert!(
+        state
+            .logs
+            .iter()
+            .any(|log| log.message.ends_with("speed limit 0.001024 MB/s"))
+    );
     assert_eq!(
         state.downloaded_bytes,
         tokio::fs::metadata(&path).await.unwrap().len()

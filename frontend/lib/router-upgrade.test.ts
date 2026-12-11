@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions } from "./router-upgrade";
+import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeRateInput } from "./router-upgrade";
 import type { RouterUpgradeLog, RouterUpgradeTask } from "./types";
 
 function task(id: string, revision = 1, startedAt = "2026-11-27T00:00:00Z"): RouterUpgradeTask {
@@ -39,19 +39,33 @@ test("a late previous-task response cannot replace the next upgrade", () => {
   assert.equal(mergeRouterUpgradeTask(task("old"), newer).taskId, "new");
 });
 
-test("upgrade settings distinguish defaults, units and normalized proxy prefixes", () => {
-  assert.deepEqual(upgradeDownloadOptions("", "MiB/s", null), { options: {}, invalidRate: false, invalidProxy: false });
-  assert.deepEqual(upgradeDownloadOptions("256", "KiB/s", SINA_GITHUB_PROXY).options,
-    { maxDownloadBytesPerSecond: 262144, githubProxyBaseUrl: "https://sina.dev" });
-  assert.deepEqual(upgradeDownloadOptions("2", "MiB/s", " https://MIRROR.example:8443/gh/ ").options,
-    { maxDownloadBytesPerSecond: 2097152, githubProxyBaseUrl: "https://mirror.example:8443/gh" });
-  for (const rate of ["0", "-1", "2.5", "1e2", "9007199254740991"]) {
-    assert.equal(upgradeDownloadOptions(rate, "KiB/s", null).invalidRate, true, rate);
+test("upgrade settings use decimal MB/s and normalized proxy prefixes", () => {
+  assert.deepEqual(upgradeDownloadOptions("", null), { options: {}, invalidRate: false, invalidProxy: false });
+  assert.deepEqual(upgradeDownloadOptions("1", SINA_GITHUB_PROXY).options,
+    { maxDownloadBytesPerSecond: 1_000_000, githubProxyBaseUrl: "https://sina.dev" });
+  assert.deepEqual(upgradeDownloadOptions(".5", " https://MIRROR.example:8443/gh/ ").options,
+    { maxDownloadBytesPerSecond: 500_000, githubProxyBaseUrl: "https://mirror.example:8443/gh" });
+  for (const rate of [".", "0", "-1", "1e2", "1.0000001", "0.0000001", "9007199254.740992"]) {
+    assert.equal(upgradeDownloadOptions(rate, null).invalidRate, true, rate);
   }
   for (const proxy of ["", "https:mirror.test", "https:///mirror.test", "http://mirror.test", "https://@mirror.test",
     "https://me:pw@mirror.test", "https://mirror.test/gh?", "https://mirror.test/#", "https://mirror.test:0",
     "https://mirror.test/" + "镜".repeat(230)]) {
-    assert.equal(upgradeDownloadOptions("", "KiB/s", proxy).invalidProxy, true, proxy);
+    assert.equal(upgradeDownloadOptions("", proxy).invalidProxy, true, proxy);
+  }
+});
+
+test("stored download limits round-trip through MB/s to the same byte per second", () => {
+  assert.equal(upgradeRateInput({ value: null, unit: "KiB/s" }), "");
+  const cases = [
+    [{ value: 256, unit: "KiB/s" }, "0.262144", 262_144],
+    [{ value: 1, unit: "MiB/s" }, "1.048576", 1_048_576],
+    [{ value: 1, unit: "B/s" }, "0.000001", 1],
+    [{ value: Number.MAX_SAFE_INTEGER, unit: "B/s" }, "9007199254.740991", Number.MAX_SAFE_INTEGER],
+  ] as const;
+  for (const [stored, mb, bytes] of cases) {
+    assert.equal(upgradeRateInput(stored), mb);
+    assert.equal(upgradeDownloadOptions(mb, null).options.maxDownloadBytesPerSecond, bytes);
   }
 });
 

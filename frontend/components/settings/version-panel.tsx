@@ -181,8 +181,8 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
             </div>
           ) : null}
         </Card.Content>
-        {confirmAction === "upgrade" ? (
-          <RouterUpgradeDialog disabled={serviceLocked} onClose={() => setConfirmAction(null)} onStart={(options) => {
+        {confirmAction === "upgrade" && isAdmin && session?.user ? (
+          <RouterUpgradeDialog key={session.user.id} disabled={serviceLocked} onClose={() => setConfirmAction(null)} onStart={(options) => {
             setConfirmAction(null);
             setError("");
             upgradeState.start(options);

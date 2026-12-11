@@ -4,11 +4,14 @@ use serde_json::json;
 #[tokio::test]
 async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_lock() {
     let mut config = proxy_test_config("upgrade-http");
+    config.data_dir = config.database.path.with_extension("upgrade-data");
+    std::fs::create_dir(&config.data_dir).unwrap();
     config.admin_emails.insert("operator@example.test".into());
+    config.admin_emails.insert("operator2@example.test".into());
     let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
     {
         let conn = state.store.conn.lock().await;
-        for actor in ["operator", "visitor"] {
+        for actor in ["operator", "operator2", "visitor"] {
             let session = crate::market_finance_auth::test_session(&conn, actor);
             conn.execute(
                 "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
@@ -40,6 +43,20 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         .unwrap();
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let settings_url = format!("http://{addr}/v1/admin/upgrade/settings");
+    let get = |actor| {
+        client
+            .get(&settings_url)
+            .header("host", "router.test")
+            .bearer_auth(actor)
+    };
+    let patch = |actor, body: serde_json::Value| {
+        client
+            .patch(&settings_url)
+            .header("host", "router.test")
+            .bearer_auth(actor)
+            .json(&body)
+    };
     let post = |path, actor| {
         client
             .post(format!("http://{addr}/v1/admin/upgrade{path}"))
@@ -50,6 +67,15 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         ("unknown", StatusCode::UNAUTHORIZED),
         ("visitor", StatusCode::FORBIDDEN),
     ] {
+        assert_eq!(get(actor).send().await.unwrap().status(), expected);
+        assert_eq!(
+            patch(actor, json!({"rate":{"unit":"B/s","value":1_000_000}}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
         assert_eq!(
             post("/start", actor)
                 .json(&json!({}))
@@ -60,6 +86,105 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
             expected
         );
     }
+    let defaults =
+        json!({"rate":{"value":null,"unit":"B/s"},"proxy":{"mode":"direct","customUrl":null}});
+    let mut expected_defaults = defaults.clone();
+    expected_defaults["revision"] = json!(0);
+    let response = get("operator").send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        expected_defaults
+    );
+    let path = config.data_dir.join("upgrade-download-settings.json");
+    let mut legacy = expected_defaults.clone();
+    legacy["rate"] = json!({"value":2,"unit":"MiB/s"});
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        get("operator")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        legacy
+    );
+    let (rate, proxy) = tokio::join!(
+        patch("operator", json!({"rate":{"value":500_000,"unit":"B/s"}})).send(),
+        patch(
+            "operator2",
+            json!({"proxy":{"mode":"custom","customUrl":"https://MIRROR.example:8443/cache/"}})
+        )
+        .send()
+    );
+    assert_eq!(rate.unwrap().status(), StatusCode::OK);
+    assert_eq!(proxy.unwrap().status(), StatusCode::OK);
+    let configured = json!({"revision":2,"rate":{"value":500_000,"unit":"B/s"},"proxy":{"mode":"custom","customUrl":"https://mirror.example:8443/cache"}});
+    let outdated = patch(
+        "operator",
+        json!({"expectedRevision":0, "rate":{"value":1_000_000,"unit":"B/s"}}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(outdated.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        outdated.json::<serde_json::Value>().await.unwrap()["details"]["revision"],
+        2
+    );
+    for invalid in [
+        json!({"rate":{"value":0,"unit":"B/s"}}),
+        json!({"rate":{"value":9007199254740992_u64,"unit":"B/s"}}),
+        json!({"rate":{"value":9007199254740991_u64,"unit":"MiB/s"}}),
+        json!({"rate":{"value":null,"unit":"KiB/s"},"proxy":{"mode":"custom","customUrl":"http://invalid.test"}}),
+        json!({"proxy":{"mode":"custom","customUrl":null}}),
+    ] {
+        assert_eq!(
+            patch("operator", invalid).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        get("operator2")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        configured
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        configured
+    );
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions())
+            & 0o777,
+        0o600
+    );
+    expected_defaults["revision"] = json!(3);
+    assert_eq!(
+        patch("operator", defaults.clone())
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        expected_defaults
+    );
+    std::fs::write(&path, b"damaged settings").unwrap();
+    assert_eq!(
+        get("operator").send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        patch("operator", defaults).send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"damaged settings");
     for options in [
         json!({"maxDownloadBytesPerSecond": 0}),
         json!({"githubProxyBaseUrl": "http://example.test"}),
@@ -92,4 +217,5 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
     server.abort();
     drop(state);
     let _ = std::fs::remove_file(config.database.path);
+    std::fs::remove_dir_all(config.data_dir).unwrap();
 }

@@ -14,9 +14,11 @@ use super::upgrade_task::{UpgradeHandle, UpgradeLogLevel, UpgradePhase, cancelle
 use super::version::RELEASE_BINARY_URL;
 use crate::error::AppError;
 
+pub mod settings;
 #[cfg(test)]
 mod tests;
 
+const MAX_BYTES_PER_SECOND: u64 = (1_u64 << 53) - 1;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const NETWORK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PACE_INTERVAL: Duration = Duration::from_millis(100);
@@ -90,7 +92,7 @@ impl UpgradeDownloadOptions {
             .max_download_bytes_per_second
             .map(|n| {
                 NonZeroU64::new(n)
-                    .filter(|n| n.get() <= (1_u64 << 53) - 1)
+                    .filter(|n| n.get() <= MAX_BYTES_PER_SECOND)
                     .ok_or_else(|| {
                         AppError::BadRequest(
                             "download speed limit must be a positive safe integer in bytes/s"
@@ -161,6 +163,17 @@ fn byte_size(bytes: f64) -> String {
     }
 }
 
+fn format_download_rate(bytes_per_second: u64) -> String {
+    const BYTES_PER_MB: u64 = 1_000_000;
+    let whole = bytes_per_second / BYTES_PER_MB;
+    let remainder = bytes_per_second % BYTES_PER_MB;
+    if remainder == 0 {
+        return format!("{whole} MB/s");
+    }
+    let fraction = format!("{remainder:06}");
+    format!("{whole}.{} MB/s", fraction.trim_end_matches('0'))
+}
+
 impl ReleaseDownload {
     async fn response(&self, url: Url) -> Result<Response, AppError> {
         let response = timeout(
@@ -212,7 +225,7 @@ impl ReleaseDownload {
     ) -> Result<Option<VerifiedRelease>, AppError> {
         let limit = self.rate.map_or_else(
             || "unlimited".to_owned(),
-            |rate| format!("{}/s", byte_size(rate.get() as f64)),
+            |rate| format_download_rate(rate.get()),
         );
         let proof = if let Some(host) = &self.proxy_host {
             handle
@@ -281,13 +294,14 @@ impl ReleaseDownload {
         handle.check_cancelled()?;
         let seconds = started.elapsed().as_secs_f64();
         let bytes = progress.bytes as f64;
+        let average_bytes_per_second = (bytes / seconds.max(0.001)).round() as u64;
         progress
             .publish(
                 handle,
                 Some(format!(
-                    "download complete: {} in {seconds:.1}s ({}/s)",
+                    "download complete: {} in {seconds:.1}s ({})",
                     byte_size(bytes),
-                    byte_size(bytes / seconds.max(0.001))
+                    format_download_rate(average_bytes_per_second)
                 )),
             )
             .await?;

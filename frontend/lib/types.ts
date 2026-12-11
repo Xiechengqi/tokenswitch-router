@@ -2058,6 +2058,10 @@ export type RouterUpgradeOptions = {
   maxDownloadBytesPerSecond?: number;
   githubProxyBaseUrl?: string;
 };
+export type RouterUpgradeSettings = {
+  rate: { value: number | null; unit: "B/s" | "KiB/s" | "MiB/s" };
+  proxy: { mode: "direct" | "sina" | "custom"; customUrl: string | null };
+};
 export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "hashing" | "installing" | "restarting" | "verifying" | "complete";
 
 export type RouterUpgradeLog = {

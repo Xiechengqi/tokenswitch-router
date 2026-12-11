@@ -33,7 +33,7 @@ use crate::admin::{
         validate_and_diff_with_runtime, validation_response_with_runtime, write_env_file_atomic,
     },
     upgrade::{UpgradeLogEntry, UpgradeStatus, UpgradeTaskSnapshot},
-    upgrade_download::UpgradeDownloadOptions,
+    upgrade_download::{UpgradeDownloadOptions, settings as upgrade_settings},
     version::{
         BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, SERVICE_LOG_PATH, SERVICE_UNIT, ServiceManager,
         VersionResponse, build_info, detect_service_status, ensure_binary_writable,
@@ -743,6 +743,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/restart", post(admin_restart))
         .route("/v1/admin/upgrade", post(admin_upgrade_start))
         .route("/v1/admin/upgrade/start", post(admin_upgrade_with_options))
+        .route(
+            "/v1/admin/upgrade/settings",
+            get(admin_upgrade_settings_get).patch(admin_upgrade_settings_update),
+        )
         .route("/v1/admin/rollback", post(admin_rollback))
         .route("/v1/admin/upgrade/stream", get(admin_upgrade_stream))
         .route("/v1/admin/upgrade/status", get(admin_upgrade_status))
@@ -9552,6 +9556,25 @@ async fn admin_rollback(
         )
         .await;
     Ok(Json(response))
+}
+
+async fn admin_upgrade_settings_get(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    require_admin_session(&state, &headers).await?;
+    let settings = upgrade_settings::load(state.config.data_dir).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(settings)))
+}
+
+async fn admin_upgrade_settings_update(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(patch): Json<upgrade_settings::SettingsPatch>,
+) -> Result<impl IntoResponse, AppError> {
+    require_admin_session(&state, &headers).await?;
+    let settings = upgrade_settings::update(state.config.data_dir, patch).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(settings)))
 }
 
 async fn admin_upgrade_start(

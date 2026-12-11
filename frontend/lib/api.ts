@@ -51,6 +51,7 @@ import type {
   UpdateUsageCardSettingsRequest,
   VersionResponse,
   RouterUpgradeOptions,
+  RouterUpgradeSettings,
   RouterUpgradeTask,
   MetricsSnapshot,
   HostMetricsInfo,
@@ -1129,6 +1130,28 @@ export async function rollbackService() {
   );
 }
 
+const upgradeSettingsPath = "/v1/admin/upgrade/settings";
+
+function unsupportedUpgradeEndpoint(response: Response) {
+  return [404, 405].includes(response.status) ||
+    (response.ok && !response.headers.get("content-type")?.includes("application/json"));
+}
+
+export async function getRouterUpgradeSettings(signal: AbortSignal, context: AuthState) {
+  const response = await authFetch(upgradeSettingsPath, { cache: "no-store", signal }, context);
+  if (unsupportedUpgradeEndpoint(response)) return null;
+  const settings = await parseJson<RouterUpgradeSettings & { revision: number }>(response);
+  if (!settings.rate || !settings.proxy || !Number.isSafeInteger(settings.revision)) throw new Error("Invalid Router upgrade settings");
+  return settings;
+}
+
+export async function saveRouterUpgradeSettings(patch: Partial<RouterUpgradeSettings>, context: AuthState, expectedRevision?: number) {
+  return parseJson<RouterUpgradeSettings & { revision: number }>(await authFetch(upgradeSettingsPath, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...patch, expectedRevision }),
+    keepalive: true, signal: AbortSignal.timeout(10000),
+  }, context));
+}
+
 export async function startUpgrade(options: RouterUpgradeOptions, signal?: AbortSignal, context?: AuthState) {
   const configured = options.maxDownloadBytesPerSecond !== undefined || options.githubProxyBaseUrl !== undefined;
   const response = configured
@@ -1136,8 +1159,7 @@ export async function startUpgrade(options: RouterUpgradeOptions, signal?: Abort
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options), signal,
     }, context)
     : await authFetch("/v1/admin/upgrade", { method: "POST", signal }, context);
-  if (configured && ([404, 405].includes(response.status) ||
-    (response.ok && !response.headers.get("content-type")?.includes("application/json")))) {
+  if (configured && unsupportedUpgradeEndpoint(response)) {
     throw new ApiError(response.status, "UPGRADE_DOWNLOAD_OPTIONS_UNSUPPORTED");
   }
   return parseJson<{ taskId: string; task: RouterUpgradeTask }>(response);

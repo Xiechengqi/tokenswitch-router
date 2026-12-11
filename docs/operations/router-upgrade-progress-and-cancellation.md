@@ -6,9 +6,13 @@
 
 Operations → 服务中的升级在「版本」卡片下方显示独立浅色面板，取消旧的深色日志弹窗。日志区固定高度（窄屏 200px、640px 起 280px）并独立滚动，不随顶部提示、下载进度或底部错误信息伸缩；面板总高由状态、日志和操作三段自然叠加。只有下载阶段显示实际下载量和已知的下载百分比，不将阶段序号伪装成整体完成比例。用户向上阅读时暂停自动滚动，可点击「回到最新」。
 
-确认升级时可展开「高级设置」。下载速率留空表示不限速，填写正整数后按选定的 KiB/s 或 MiB/s 生效。GitHub 下载代理默认直连，预设为 `https://sina.dev`。自定义项接受可带端口和子路径的 HTTPS 前缀。收起设置保留本次输入，关闭后重新打开恢复默认。版本卡片的直连 HEAD 探测独立于升级任务。
+确认升级时可展开「高级设置」。下载限速固定使用 MB/s，1 MB/s = 1,000,000 字节/秒 = 8 Mbps。留空表示不限速，支持最多 6 位小数，例如输入 `0.5` 表示每秒 500,000 字节。GitHub 下载代理默认直连，可选择 `https://sina.dev` 或自定义 HTTPS 前缀。自定义地址可带端口和子路径。
 
-成功下载只写开始、完成两条下载日志，完成行包含大小、耗时和平均速率。下载中的字节数及已知百分比仍随快照更新。中断或失败记录原因和已下载字节。历史日志保留原始条目。
+每次打开弹窗都会从当前 Router 读取设置。有效改动自动保存，取消本次升级也会保留已保存的设置。所有管理员在不同浏览器看到相同的限速、代理选项和已保存的自定义地址。已有 KiB/s 和 MiB/s 限速按原字节数换算显示，例如 256 KiB/s 显示为 0.262144 MB/s。确认升级会先等待设置保存，再使用弹窗中显示的选项创建任务。读取或写入失败时，弹窗显示错误并提供重试。连接到尚无设置接口的旧 Router 时，弹窗会提示选项仅用于本次升级。
+
+服务端将设置原子写入 `data_dir/upgrade-download-settings.json`（权限 `0600`）。第一次使用沿用不限速、直连。速率和代理分组更新，两位管理员同时调整不同组时都会保留，同一组以最后一次成功写入为准。正在进行的任务继续使用启动时的配置。版本卡片的直连 HEAD 探测独立于升级任务。
+
+成功下载只写开始、完成两条下载日志。开始行显示配置的限速，完成行记录大小、耗时和平均速率，两处速率均使用 MB/s。下载中的字节数及已知百分比仍随快照更新。中断或失败记录原因和已下载字节。历史日志保留原始条目。
 
 页面挂载、刷新及重新可见时查询最近任务。运行中始终显示；结束后保留结果和日志，并出现「关闭」。浏览器仅在 `tokenswitch_router_upgrade_dismissed_v1:<accountId>` 中记录该账号关闭的任务 ID，不保存日志或凭据。其他账号和新任务不受影响，同账号标签页同步关闭记录。最近任务在下一次升级开始时被替换，不提供无限增长的历史列表。
 
@@ -64,6 +68,8 @@ Router 使用内置的 Sigstore 公共信任根离线验证 GitHub Actions OIDC 
 
 | 接口 | 请求／响应 |
 | --- | --- |
+| `GET /v1/admin/upgrade/settings` | 读取本机共享设置，返回 `revision`、`rate: {value,unit}`、`proxy: {mode,customUrl}` |
+| `PATCH /v1/admin/upgrade/settings` | 管理员提交一个或两个完整分组。弹窗以整数 B/s 保存限速，`null` 表示不限速。代理模式为 `direct/sina/custom`。可附带 `expectedRevision`，版本过期时返回 `409 UPGRADE_SETTINGS_CHANGED` 和当前版本。成功后返回新的设置和版本 |
 | `POST /v1/admin/upgrade` | 默认直连、不限速，兼容无请求体调用，返回 `{taskId,task}` |
 | `POST /v1/admin/upgrade/start` | JSON 可选字段 `maxDownloadBytesPerSecond`（1 到 9007199254740991 的整数）和 `githubProxyBaseUrl`（HTTPS 前缀），返回同一任务结构 |
 | `GET /v1/admin/upgrade/status?taskId=...` | 返回 `{task}`；不传 ID 发现最近任务，无任务为 `null`，旧 ID 为 404 |
@@ -76,6 +82,6 @@ SSE 在读取快照前订阅唤醒信号，每次从 journal 内存快照按序�
 
 ## 验证
 
-`cargo test --locked --bin tokenswitch-router admin::upgrade` 覆盖下载、中断与安装边界、任务互斥、journal 恢复和就绪探测。前端使用 `npm run test:router-upgrade` 验证输入与状态合并。运行 `npm run build` 后，`npm run test:router-upgrade-browser` 用本地模拟 API 检查中英文确认、桌面和窄屏、旧后端响应及刷新恢复。
+`cargo test --locked --bin tokenswitch-router upgrade` 覆盖下载、中断与安装边界、任务互斥、journal 恢复、共享设置的管理员鉴权和并发写入。前端使用 `npm run test:router-upgrade` 验证输入与状态合并。运行 `npm run build` 后，`npm run test:router-upgrade-browser` 用本地模拟 API 检查中英文确认、桌面和窄屏、设置保存重试、跨浏览器加载及旧后端响应。
 
 发布作业对本次最终产物执行 `tokenswitch-router verify-release-attestation ASSET PROOF`，成功后上传这一对文件。该命令也可在本地使用，仅校验证明和文件。

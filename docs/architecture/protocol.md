@@ -603,7 +603,9 @@ Router Web 的升级按钮只把进行中的任务写入 `sessionStorage`（`tok
 
 本机管理员接口独立于上一节的 Client 升级上报：`POST /v1/admin/upgrade` 返回 `{taskId,task}`，`GET /v1/admin/upgrade/status?taskId=...` 返回 `{task}`（不传 ID 发现最近任务，无任务为 `null`），`POST /v1/admin/upgrade/cancel` 接受 `{taskId}` 并返回任务。接口均要求管理员会话；状态读为 `no-store`。任务状态为 `running/cancelling/restarting/success/failed/cancelled/interrupted`，阶段独立，`canCancel` 由 Router 计算。
 
-带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond` 和 HTTPS 下载前缀 `githubProxyBaseUrl`。返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计，代理路径仅用于本次下载。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
+管理员通过 `GET /v1/admin/upgrade/settings` 读取本机共享的升级下载设置，通过 `PATCH` 更新速率分组 `rate: {value,unit}` 或代理分组 `proxy: {mode,customUrl}`。弹窗固定使用十进制 MB/s，提交时将限速换算为整数 B/s，例如 1 MB/s 对应 `{"value":1000000,"unit":"B/s"}`。留空使用 `null`。两组可一起提交，校验通过后原子写入 Router 数据目录。各浏览器打开弹窗时读取最新值。
+
+带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond` 和 HTTPS 下载前缀 `githubProxyBaseUrl`。任务使用提交时的选项，返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
 
 `GET /v1/admin/upgrade/stream?taskId=...&afterSeq=...` 发送 `log/state/done`，日志 `id=<taskId>:<seq>`，支持同任务的 `Last-Event-ID`。state 含 revision、不重复日志正文；广播只是唤醒，快照负责历史及 lag 补发。重启交接的 state 发出后结束旧 SSE，由浏览器轮询新进程，避免流阻塞优雅退出；仅任务终态发送 done。浏览器按 taskId、revision、seq 合并，不能让旧任务或迟到读请求回退结果。
 

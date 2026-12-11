@@ -1,12 +1,24 @@
-import type { RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
+import type { RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeSettings, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
 
 export const SINA_GITHUB_PROXY = "https://sina.dev";
-export type DownloadRateUnit = "KiB/s" | "MiB/s";
-export function upgradeDownloadOptions(rate: string, unit: DownloadRateUnit, proxy: string | null) {
+const BYTES_PER_MB = 1_000_000;
+const bytesPerStoredUnit = { "B/s": 1, "KiB/s": 1024, "MiB/s": 1024 * 1024 };
+
+export function upgradeRateInput({ value, unit }: RouterUpgradeSettings["rate"]): string {
+  if (value === null) return "";
+  const bytes = value * bytesPerStoredUnit[unit];
+  const whole = Math.floor(bytes / BYTES_PER_MB);
+  const fraction = String(bytes % BYTES_PER_MB).padStart(6, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : String(whole);
+}
+
+export function upgradeDownloadOptions(rate: string, proxy: string | null) {
   const options: RouterUpgradeOptions = {};
   const value = rate.trim();
-  const bytes = Number(value) * (unit === "KiB/s" ? 1024 : 1024 * 1024);
-  const invalidRate = !!value && (!/^\d+$/.test(value) || !Number.isSafeInteger(bytes) || bytes < 1);
+  // Parse whole MB and fractional bytes separately to keep the byte limit exact.
+  const decimal = /^(\d*)(?:\.(\d{0,6}))?$/.exec(value);
+  const bytes = decimal ? Number(decimal[1]) * BYTES_PER_MB + Number((decimal[2] ?? "").padEnd(6, "0")) : NaN;
+  const invalidRate = !!value && (!Number.isSafeInteger(bytes) || bytes < 1);
   if (value && !invalidRate) options.maxDownloadBytesPerSecond = bytes;
   let invalidProxy = false;
   if (proxy !== null) {

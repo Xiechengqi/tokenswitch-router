@@ -1,10 +1,13 @@
 "use client";
 
 import * as React from "react";
+import { Button } from "@heroui/react";
+import { CompactSelect } from "@/components/common/compact-select";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { SINA_GITHUB_PROXY, upgradeDownloadOptions, type DownloadRateUnit } from "@/lib/router-upgrade";
-import type { RouterUpgradeOptions } from "@/lib/types";
+import { SINA_GITHUB_PROXY, upgradeDownloadOptions } from "@/lib/router-upgrade";
+import type { RouterUpgradeOptions, RouterUpgradeSettings } from "@/lib/types";
+import { useRouterUpgradeSettings } from "./use-router-upgrade-settings";
 
 const fieldClass = "h-9 min-w-0 rounded-lg border border-input bg-white px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
@@ -15,17 +18,28 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
 }) {
   const { t } = useLocaleText();
   const id = React.useId();
-  const [rate, setRate] = React.useState("");
-  const [unit, setUnit] = React.useState<DownloadRateUnit>("KiB/s");
-  const [source, setSource] = React.useState("direct");
-  const [custom, setCustom] = React.useState("");
+  const settings = useRouterUpgradeSettings();
+  const { rate, source, custom } = settings.form;
+  const loaded = settings.load === "ready" || settings.load === "legacy";
+  const starting = React.useRef(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  React.useEffect(() => () => { starting.current = false; }, []);
   const proxy = source === "direct" ? null : source === "custom" ? custom : SINA_GITHUB_PROXY;
-  const { options, invalidRate, invalidProxy } = upgradeDownloadOptions(rate, unit, proxy);
+  const { options, invalidRate, invalidProxy } = upgradeDownloadOptions(rate, proxy);
   const invalid = invalidRate || invalidProxy;
   const summary = [
-    options.maxDownloadBytesPerSecond && `${rate.trim()} ${unit}`,
+    options.maxDownloadBytesPerSecond && `${rate.trim()} MB/s`,
     options.githubProxyBaseUrl && new URL(options.githubProxyBaseUrl).host,
   ].filter(Boolean).join(" · ");
+
+  async function confirm() {
+    if (disabled || invalid || !loaded || starting.current) return;
+    starting.current = true;
+    setSubmitting(true);
+    if (await settings.flush() && starting.current) onStart(options);
+    if (starting.current) setSubmitting(false);
+    starting.current = false;
+  }
 
   const advancedSettings = (
     <details className="group min-w-0 rounded-lg border border-input">
@@ -40,35 +54,33 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
       <div className="grid gap-3 px-3 pb-3">
         <div className="grid gap-1">
           <label htmlFor={id + "-rate"}>{t("version.upgradeRate")}</label>
-          <div className="flex gap-2">
-            <input id={id + "-rate"} inputMode="numeric" className={fieldClass + " w-0 flex-1"}
-              placeholder={t("version.upgradeUnlimited")} value={rate} onChange={(e) => setRate(e.target.value)}
-              aria-invalid={invalidRate} aria-describedby={invalidRate ? id + "-rate-error" : undefined}
-            />
-            <select className={fieldClass} aria-label={t("version.upgradeRateUnit")} value={unit}
-              onChange={(e) => setUnit(e.target.value as DownloadRateUnit)}
-            >
-              <option>KiB/s</option>
-              <option>MiB/s</option>
-            </select>
-          </div>
+          <input id={id + "-rate"} inputMode="decimal" className={fieldClass}
+            placeholder={t("version.upgradeUnlimited")} value={rate} disabled={submitting}
+            onChange={(e) => settings.edit({ rate: e.target.value })} onBlur={() => void settings.flush()}
+            aria-invalid={invalidRate} aria-describedby={invalidRate ? id + "-rate-error" : undefined}
+          />
           {invalidRate ? (
             <p id={id + "-rate-error"} className="text-xs text-destructive">{t("version.upgradeInvalidRate")}</p>
           ) : null}
         </div>
         <div className="grid gap-1">
-          <label htmlFor={id + "-source"}>{t("version.upgradeProxy")}</label>
-          <select id={id + "-source"} value={source} onChange={(e) => setSource(e.target.value)} className={fieldClass}>
-            <option value="direct">{t("version.upgradeDirect")}</option>
-            <option value="sina">{SINA_GITHUB_PROXY}</option>
-            <option value="custom">{t("version.upgradeCustom")}</option>
-          </select>
+          <span>{t("version.upgradeProxy")}</span>
+          <CompactSelect ariaLabel={t("version.upgradeProxy")} value={source} disabled={submitting}
+            className="w-full" triggerClassName="h-9 border-input"
+            options={[
+              { value: "direct", label: t("version.upgradeDirect") },
+              { value: "sina", label: SINA_GITHUB_PROXY },
+              { value: "custom", label: t("version.upgradeCustom") },
+            ]}
+            onChange={(source) => settings.edit({ source: source as RouterUpgradeSettings["proxy"]["mode"] }, true)}
+          />
         </div>
         {source === "custom" ? (
           <div className="grid gap-1">
             <label htmlFor={id + "-proxy"}>{t("version.upgradeProxyPrefix")}</label>
             <input type="url" id={id + "-proxy"} className={fieldClass} value={custom} autoComplete="off"
-              spellCheck={false} onChange={(e) => setCustom(e.target.value)} placeholder="https://mirror.example.com/github"
+              disabled={submitting} spellCheck={false} onChange={(e) => settings.edit({ custom: e.target.value })}
+              onBlur={() => void settings.flush()} placeholder="https://mirror.example.com/github"
               aria-invalid={invalidProxy} aria-describedby={invalidProxy ? id + "-proxy-error" : undefined}
             />
             {invalidProxy ? (
@@ -76,6 +88,10 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
             ) : null}
           </div>
         ) : null}
+        <p role="status" className="text-xs text-muted-foreground">
+          {t(settings.load === "legacy" ? "version.upgradeSettingsLegacy" : settings.saving
+            ? "version.upgradeSettingsSaving" : "version.upgradeSettingsShared")}
+        </p>
       </div>
     </details>
   );
@@ -87,10 +103,25 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
       description={t("version.confirmUpgrade")}
       confirmLabel={t("common.upgrade")}
       cancelLabel={t("common.cancel")}
-      confirmDisabled={disabled || invalid}
-      extra={advancedSettings}
-      onConfirm={() => { if (!disabled && !invalid) onStart(options); }}
-      onOpenChange={(open) => { if (!open) onClose(); }}
+      busy={submitting}
+      confirmDisabled={disabled || invalid || !loaded}
+      extra={<div className="grid gap-2">
+        {loaded ? advancedSettings : settings.load === "loading" ? <p role="status">{t("common.loading")}</p> : null}
+        {settings.error ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2">
+            <p className="min-w-0 flex-1 text-sm text-destructive [overflow-wrap:anywhere]">
+              {t(settings.load === "error" ? "version.upgradeSettingsLoadError" : "version.upgradeSettingsSaveError", { error: settings.error })}
+            </p>
+            <Button size="sm" variant="outline" onClick={settings.retry}>{t("common.retry")}</Button>
+          </div>
+        ) : null}
+      </div>}
+      onConfirm={() => void confirm()}
+      onOpenChange={(open) => {
+        if (open || submitting) return;
+        if (settings.saving) void settings.flush().then(saved => { if (saved) onClose(); });
+        else onClose();
+      }}
     />
   );
 }
