@@ -90,8 +90,8 @@ impl UpgradePhase {
         match self {
             Self::Preparing => 1,
             Self::Downloading => 2,
-            Self::Validating => 3,
-            Self::Hashing => 4,
+            Self::Hashing => 3,
+            Self::Validating => 4,
             Self::Installing => 5,
             Self::Restarting => 6,
             Self::Verifying | Self::Complete => 7,
@@ -339,7 +339,14 @@ impl UpgradeHandle {
                     UpgradeStatus::Failed | UpgradeStatus::Interrupted => UpgradeLogLevel::Error,
                     _ => UpgradeLogLevel::Warn,
                 },
-                message,
+                if matches!(
+                    next.phase,
+                    UpgradePhase::Downloading | UpgradePhase::Hashing
+                ) {
+                    format!("{message} ({} bytes downloaded)", next.downloaded_bytes)
+                } else {
+                    message.to_owned()
+                },
             );
             Ok(())
         };

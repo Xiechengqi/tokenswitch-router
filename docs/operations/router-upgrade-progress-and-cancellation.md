@@ -1,10 +1,14 @@
 # Router 升级进度与中断
 
-2026-11-27。已接入实现；验证范围为 Rust 编译、TypeScript 类型检查、静态契约检查及源码 review，不包含部署、启动服务、运行测试或 UI 测试。
+适用于管理员在运维页发起的 Router 本机升级。
 
 ## 界面与交互
 
 Operations → 服务中的升级在「版本」卡片下方显示独立浅色面板，取消旧的深色日志弹窗。日志区固定高度（窄屏 200px、640px 起 280px）并独立滚动，不随顶部提示、下载进度或底部错误信息伸缩；面板总高由状态、日志和操作三段自然叠加。只有下载阶段显示实际下载量和已知的下载百分比，不将阶段序号伪装成整体完成比例。用户向上阅读时暂停自动滚动，可点击「回到最新」。
+
+确认升级时可展开「高级设置」。下载速率留空表示不限速，填写正整数后按选定的 KiB/s 或 MiB/s 生效。GitHub 下载代理默认直连，预设为 `https://sina.dev`。自定义项接受可带端口和子路径的 HTTPS 前缀。收起设置保留本次输入，关闭后重新打开恢复默认。版本卡片的直连 HEAD 探测独立于升级任务。
+
+成功下载只写开始、完成两条下载日志，完成行包含大小、耗时和平均速率。下载中的字节数及已知百分比仍随快照更新。中断或失败记录原因和已下载字节。历史日志保留原始条目。
 
 页面挂载、刷新及重新可见时查询最近任务。运行中始终显示；结束后保留结果和日志，并出现「关闭」。浏览器仅在 `tokenswitch_router_upgrade_dismissed_v1:<accountId>` 中记录该账号关闭的任务 ID，不保存日志或凭据。其他账号和新任务不受影响，同账号标签页同步关闭记录。最近任务在下一次升级开始时被替换，不提供无限增长的历史列表。
 
@@ -24,9 +28,9 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 | `cancelled` | 中断结束且暂存文件已清理 | 是 |
 | `interrupted` | 原进程意外停止，未完成升级 | 是 |
 
-阶段独立为 `preparing/downloading/validating/hashing/installing/restarting/verifying/complete`；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
+阶段独立为 `preparing/downloading/hashing/validating/installing/restarting/verifying/complete`；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
 
-最近任务写入 `data_dir/upgrade/current.json`，目录为 `0700`、新文件为 `0600`。临时文件写入、文件 fsync、同目录 rename、目录 fsync 后才发布新快照。任务和日志同一快照提交，避免状态与日志序号不一致。日志保留最近 1000 条，每条消息最多 1024 字符；journal 读取和写入均限制为 8 MiB。下载进度至多每秒记录一次，阶段切换和结果立即落盘。日志使用 `seq`，快照使用 `revision`。落盘失败时内存快照的 `revision` 仍会递增并被浏览器看到，因此新进程加载 journal 时把 `revision` 抬到不低于当前毫秒时间戳，保证恢复后发布的状态不会被已打开页面当作旧状态丢弃。
+最近任务写入 `data_dir/upgrade/current.json`，目录为 `0700`、新文件为 `0600`。临时文件写入、文件 fsync、同目录 rename、目录 fsync 后才发布新快照。任务和日志同一快照提交，避免状态与日志序号不一致。日志保留最近 1000 条，每条消息最多 1024 字符；journal 读取和写入均限制为 8 MiB。传输中至多每秒发布一次字节状态，只递增 revision。下载结束、阶段切换和结果立即落盘。日志使用 `seq`，快照使用 `revision`。落盘失败时内存快照的 `revision` 仍会递增并被浏览器看到，因此新进程加载 journal 时把 `revision` 抬到不低于当前毫秒时间戳，保证恢复后发布的状态不会被已打开页面当作旧状态丢弃。
 
 落盘失败时停止替换前的执行，并禁止新升级、重启和回滚，保留实时故障提示；不得因为任务“失败”就绕过持久化故障。损坏或未知版本 journal 只隔离维护动作，不阻塞 Router 为已有用户提供服务。排查服务日志、保留故障文件并恢复正确状态后重启，重新核对 journal。不要通过删除业务数据库或更换 Client 身份处理此问题。
 
@@ -42,7 +46,11 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 
 ## 安装与重启确认
 
-候选程序的 `build-info` 必须声明 `upgradeProtocolVersion=1`，未知或旧协议在替换前拒绝。下载仍使用 GitHub `latest` 的 AMD64 binary 和既有 180 秒下载期限，目标 SHA-256 用于运行程序核对，不是新增的发布方 checksum 校验。
+升级目标为固定官方 GitHub 仓库 `latest` 下的 Linux AMD64 程序。直连走 GitHub HTTPS。选择代理时，Router 在完整官方 URL 前加上所选前缀，先读取同名的 `.sigstore.json` 签名证明，再下载二进制。证明和程序均计入限速。重定向最多五次，接受原 HTTPS 源和官方 GitHub 发布资产主机。若代理尚未同步证明，任务在请求二进制前结束。管理员可以等代理同步后重试，也可以在新的升级任务中选择直连。
+
+Router 使用内置的 Sigstore 公共信任根离线验证 GitHub Actions OIDC 签发者和本仓库 master 发布工作流的精确身份。签名声明绑定文件名、大小、SHA-256 和工作流运行序号。正式构建拒绝低于自身运行序号的代理发布物。执行任何候选程序前先核对暂存文件的 SHA-256，镜像更新期间遇到文件与证明不一致可稍后重试。经过兼容自检的摘要也用于重启后核对运行程序。候选的 `build-info` 须声明 `upgradeProtocolVersion=1`。
+
+不限速的二进制下载保留 180 秒总时限。限速下载按已消费字节的目标耗时或实际节流等待（取较大值）延长总时限，支持未报告 Content-Length 的传输。建立连接最多等待 10 秒，响应头与等待读取数据各有 30 秒期限，主动限速等待可随时中断。
 
 旧程序先复制到同目录暂存备份，文件 fsync 后原子覆盖 `.bak` 并同步目录，再原子覆盖安装目标；不再先将安装路径移走。大文件备份放入 blocking worker。替换事实与重启交接先写 journal，再创建既有 systemd/nohup 重启子进程；成功创建子进程只表示 `restarting`。
 
@@ -56,7 +64,8 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 
 | 接口 | 请求／响应 |
 | --- | --- |
-| `POST /v1/admin/upgrade` | 创建任务，返回 `{taskId,task}` |
+| `POST /v1/admin/upgrade` | 默认直连、不限速，兼容无请求体调用，返回 `{taskId,task}` |
+| `POST /v1/admin/upgrade/start` | JSON 可选字段 `maxDownloadBytesPerSecond`（1 到 9007199254740991 的整数）和 `githubProxyBaseUrl`（HTTPS 前缀），返回同一任务结构 |
 | `GET /v1/admin/upgrade/status?taskId=...` | 返回 `{task}`；不传 ID 发现最近任务，无任务为 `null`，旧 ID 为 404 |
 | `POST /v1/admin/upgrade/cancel` | 请求 `{taskId}`；返回已接受的任务状态，或明确冲突 |
 | `GET /v1/admin/upgrade/stream?taskId=...&afterSeq=...` | SSE `log/state/done`；日志 ID 为 `<taskId>:<seq>`，支持同任务的 `Last-Event-ID` |
@@ -65,8 +74,8 @@ SSE 在读取快照前订阅唤醒信号，每次从 journal 内存快照按序�
 
 进入重启交接时发送最后的 state 并结束旧 SSE，浏览器改为轮询状态，避免该流拖住旧进程的优雅 HTTP drain；这不是任务终态，也不会解锁服务操作。新进程仍在验证时可重新订阅，确认后按正常终态处理。
 
-## Review 与后续验收
+## 验证
 
-本次新增源码回归用例覆盖中断／安装边界、journal 恢复及日志上限、落盘失败隔离、服务操作互斥、旧任务取消隔离、损坏 journal、SSE 终态以及浏览器日志／状态合并。用例只参与编译／类型检查，本次未执行。
+`cargo test --locked --bin tokenswitch-router admin::upgrade` 覆盖下载、中断与安装边界、任务互斥、journal 恢复和就绪探测。前端使用 `npm run test:router-upgrade` 验证输入与状态合并。运行 `npm run build` 后，`npm run test:router-upgrade-browser` 用本地模拟 API 检查中英文确认、桌面和窄屏、旧后端响应及刷新恢复。
 
-已完成源码 review；真实升级、刷新／重连、不同账号／标签页、各阶段中断、systemd/nohup 重启和故障注入仍属于后续获准运行时的验收事项，本次未部署或执行这些行为。
+发布作业对本次最终产物执行 `tokenswitch-router verify-release-attestation ASSET PROOF`，成功后上传这一对文件。该命令也可在本地使用，仅校验证明和文件。

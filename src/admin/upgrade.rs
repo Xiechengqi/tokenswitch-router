@@ -3,33 +3,31 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::admin::release_attestation::{self, MAX_BUNDLE_BYTES, VerifiedRelease};
 use crate::admin::restart::{RestartStrategy, schedule_restart};
+use crate::admin::upgrade_download::ReleaseDownload;
 use crate::admin::upgrade_task::{
     UPGRADE_PROTOCOL_VERSION, UpgradeBuild, UpgradePhase, cancelled_error, load_snapshot,
 };
 pub use crate::admin::upgrade_task::{
     UpgradeHandle, UpgradeLogEntry, UpgradeLogLevel, UpgradeStatus, UpgradeTaskSnapshot,
 };
-use crate::admin::version::{
-    BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, RELEASE_BINARY_URL, detect_service_status,
-};
+use crate::admin::version::{BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, detect_service_status};
 use crate::error::AppError;
 
 const SANITY_TIMEOUT: Duration = Duration::from_secs(5);
 const DATABASE_SANITY_TIMEOUT: Duration = Duration::from_secs(30);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Probe a wildcard listen address through loopback.
@@ -364,7 +362,7 @@ impl UpgradeRegistry {
 
     pub async fn start(
         &self,
-        client: reqwest::Client,
+        download: ReleaseDownload,
         actor: Option<String>,
     ) -> Result<UpgradeHandle, AppError> {
         let operation = self.reserve_service_action().await?;
@@ -388,7 +386,7 @@ impl UpgradeRegistry {
         let worker = handle.clone();
         tokio::spawn(async move {
             let _operation = operation;
-            let outcome = run_upgrade(client, &worker).await;
+            let outcome = run_upgrade(download, &worker).await;
             let cleanup = remove_task_staging(&worker.task_id).await;
             let outcome = cleanup.and(outcome);
             if let Err(error) = outcome {
@@ -497,7 +495,7 @@ impl Drop for StagingFile {
     }
 }
 
-async fn run_upgrade(client: reqwest::Client, handle: &UpgradeHandle) -> Result<(), AppError> {
+async fn run_upgrade(download: ReleaseDownload, handle: &UpgradeHandle) -> Result<(), AppError> {
     let target = Path::new(BINARY_INSTALL_PATH);
     let parent = target
         .parent()
@@ -505,14 +503,11 @@ async fn run_upgrade(client: reqwest::Client, handle: &UpgradeHandle) -> Result<
     tokio::fs::create_dir_all(parent).await.map_err(io_error)?;
     let staging = StagingFile(staging_path(&handle.task_id));
     handle.check_cancelled()?;
+    let proof = download.download(&staging.0, handle).await?;
     handle
-        .phase(
-            UpgradePhase::Downloading,
-            "downloading the latest Router binary",
-        )
+        .phase(UpgradePhase::Hashing, "checking staged binary SHA-256")
         .await?;
-    download_with_progress(&client, &staging.0, handle).await?;
-
+    let sha = verify_staged_binary(&staging.0, proof.as_ref(), &handle.cancel).await?;
     handle
         .phase(
             UpgradePhase::Validating,
@@ -537,21 +532,11 @@ async fn run_upgrade(client: reqwest::Client, handle: &UpgradeHandle) -> Result<
     handle
         .update(|next| {
             next.target = Some(build);
+            next.target_sha256 = Some(sha);
             next.append_log(
                 UpgradeLogLevel::Success,
                 "binary and database compatibility checks passed",
             );
-            Ok(())
-        })
-        .await?;
-
-    handle
-        .phase(UpgradePhase::Hashing, "computing target binary SHA-256")
-        .await?;
-    let sha = sha256_of_file(&staging.0, &handle.cancel).await?;
-    handle
-        .update(|next| {
-            next.target_sha256 = Some(sha);
             Ok(())
         })
         .await?;
@@ -613,94 +598,38 @@ async fn run_upgrade(client: reqwest::Client, handle: &UpgradeHandle) -> Result<
     Ok(())
 }
 
-async fn download_with_progress(
-    client: &reqwest::Client,
-    target: &Path,
-    handle: &UpgradeHandle,
-) -> Result<(), AppError> {
-    let request = client
-        .get(RELEASE_BINARY_URL)
-        .timeout(DOWNLOAD_TIMEOUT)
-        .send();
-    let response = tokio::select! {
-        biased;
-        _ = handle.cancel.cancelled() => return Err(cancelled_error()),
-        response = request => response.map_err(|error| AppError::Internal(format!("download request failed: {error}")))?,
-    };
-    if !response.status().is_success() {
-        return Err(AppError::Internal(format!(
-            "download HTTP {}",
-            response.status()
-        )));
-    }
-    let total = response.content_length().filter(|total| *total > 0);
-    handle
-        .update(|next| {
-            next.total_bytes = total;
-            Ok(())
-        })
+/// Release CI runs the installed updater's offline verifier on the exact pair it publishes.
+pub async fn verify_release_files(asset: &Path, bundle: &Path) -> anyhow::Result<()> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(bundle)
+        .await?
+        .take(MAX_BUNDLE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .await?;
-    let mut file = tokio::fs::File::create(target).await.map_err(io_error)?;
-    let mut stream = response.bytes_stream();
-    let mut downloaded = 0;
-    let mut last_tick = Instant::now();
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = handle.cancel.cancelled() => return Err(cancelled_error()),
-            chunk = stream.next() => chunk,
-        };
-        let Some(chunk) = chunk else {
-            break;
-        };
-        let chunk =
-            chunk.map_err(|error| AppError::Internal(format!("download chunk failed: {error}")))?;
-        tokio::select! {
-            biased;
-            _ = handle.cancel.cancelled() => return Err(cancelled_error()),
-            result = file.write_all(&chunk) => result.map_err(io_error)?,
-        }
-        downloaded += chunk.len() as u64;
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            record_download(handle, downloaded, total).await?;
-            last_tick = Instant::now();
-        }
-    }
-    handle.check_cancelled()?;
-    file.flush().await.map_err(io_error)?;
-    file.sync_all().await.map_err(io_error)?;
-    if downloaded == 0 {
-        return Err(AppError::Internal("downloaded binary is empty".into()));
-    }
-    record_download(handle, downloaded, total).await
+    let proof = release_attestation::verify(&bytes)?;
+    verify_staged_binary(asset, Some(&proof), &CancellationToken::new()).await?;
+    Ok(())
 }
 
-async fn record_download(
-    handle: &UpgradeHandle,
-    downloaded: u64,
-    total: Option<u64>,
-) -> Result<(), AppError> {
-    handle
-        .update(|next| {
-            next.downloaded_bytes = downloaded;
-            next.total_bytes = total;
-            next.progress = total
-                .map(|total| ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as u8);
-            next.append_log(
-                UpgradeLogLevel::Progress,
-                match total {
-                    Some(total) => format!(
-                        "downloaded {:.1} MiB / {:.1} MiB",
-                        downloaded as f64 / 1048576.0,
-                        total as f64 / 1048576.0
-                    ),
-                    None => format!("downloaded {:.1} MiB", downloaded as f64 / 1048576.0),
-                },
-            );
-            Ok(())
-        })
-        .await?;
-    Ok(())
+async fn verify_staged_binary(
+    path: &Path,
+    proof: Option<&VerifiedRelease>,
+    cancel: &CancellationToken,
+) -> Result<String, AppError> {
+    if let Some(proof) = proof
+        && tokio::fs::metadata(path).await.map_err(io_error)?.len() != proof.size
+    {
+        return Err(AppError::Internal(
+            "staged file differs from the signed release size".into(),
+        ));
+    }
+    let sha = sha256_of_file(path, cancel).await?;
+    if let Some(proof) = proof {
+        proof
+            .check_digest(&sha)
+            .map_err(|err| AppError::Internal(err.to_string()))?;
+    }
+    Ok(sha)
 }
 
 fn chmod_exec(path: &Path) -> Result<(), AppError> {
@@ -861,6 +790,47 @@ pub type SharedUpgradeRegistry = Arc<UpgradeRegistry>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_candidate_size_and_digest_are_checked_while_the_file_is_still_nonexecutable() {
+        let path = std::env::temp_dir().join(format!("router-staged-proof-{}", Uuid::new_v4()));
+        let staging = StagingFile(path.clone());
+        let bytes = b"\x7fELFfixture";
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let proof = VerifiedRelease {
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            verify_staged_binary(&path, Some(&proof), &cancel)
+                .await
+                .unwrap(),
+            proof.sha256
+        );
+        tokio::fs::write(&path, b"\x7fELFchanged").await.unwrap();
+        assert!(
+            verify_staged_binary(&path, Some(&proof), &cancel)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        tokio::fs::write(&path, b"\x7fELF").await.unwrap();
+        assert!(
+            verify_staged_binary(&path, Some(&proof), &cancel)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("size")
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        drop(staging);
+        assert!(!path.exists());
+    }
 
     /// A loopback port nothing listens on: probes are refused at once.
     async fn closed_port() -> std::net::SocketAddr {

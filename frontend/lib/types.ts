@@ -2054,6 +2054,10 @@ export type CaptureFixture = {
 // ---- end Agent detection (admin) ----
 
 export type RouterUpgradeStatus = "running" | "cancelling" | "restarting" | "success" | "failed" | "cancelled" | "interrupted";
+export type RouterUpgradeOptions = {
+  maxDownloadBytesPerSecond?: number;
+  githubProxyBaseUrl?: string;
+};
 export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "hashing" | "installing" | "restarting" | "verifying" | "complete";
 
 export type RouterUpgradeLog = {

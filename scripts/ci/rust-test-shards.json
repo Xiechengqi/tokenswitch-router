@@ -27,6 +27,9 @@
     "proxy::tests::model_routing::request_body": []
   },
   "service-contracts": {
+    "admin::upgrade": [],
+    "router_upgrade_http_": [],
+    "api::tests::emit_done_if_finished": [],
     "api::tests::ui_": [],
     "db::tests": [],
     "test_support::tests": [],

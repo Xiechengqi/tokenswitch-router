@@ -50,6 +50,7 @@ import type {
   UsageCardSettingsResponse,
   UpdateUsageCardSettingsRequest,
   VersionResponse,
+  RouterUpgradeOptions,
   RouterUpgradeTask,
   MetricsSnapshot,
   HostMetricsInfo,
@@ -1128,10 +1129,18 @@ export async function rollbackService() {
   );
 }
 
-export async function startUpgrade(signal?: AbortSignal, context?: AuthState) {
-  return parseJson<{ taskId: string; task: RouterUpgradeTask }>(
-    await authFetch("/v1/admin/upgrade", { method: "POST", signal }, context),
-  );
+export async function startUpgrade(options: RouterUpgradeOptions, signal?: AbortSignal, context?: AuthState) {
+  const configured = options.maxDownloadBytesPerSecond !== undefined || options.githubProxyBaseUrl !== undefined;
+  const response = configured
+    ? await authFetch("/v1/admin/upgrade/start", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options), signal,
+    }, context)
+    : await authFetch("/v1/admin/upgrade", { method: "POST", signal }, context);
+  if (configured && ([404, 405].includes(response.status) ||
+    (response.ok && !response.headers.get("content-type")?.includes("application/json")))) {
+    throw new ApiError(response.status, "UPGRADE_DOWNLOAD_OPTIONS_UNSUPPORTED");
+  }
+  return parseJson<{ taskId: string; task: RouterUpgradeTask }>(response);
 }
 
 export async function getRouterUpgradeStatus(signal?: AbortSignal, context?: AuthState) {

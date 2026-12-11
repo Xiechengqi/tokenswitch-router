@@ -39,6 +39,10 @@ test("parallel CI retains every existing financial gate and separates profile ca
     assert.doesNotMatch(job(name), /contents: write/);
   }
   assert.match(job("release"), /cancel-in-progress: false/);
+  assert.match(job("release"), /id-token: write/);
+  assert.match(job("release"), /uses: actions\/attest@[a-f0-9]{40}/);
+  assert.match(job("release"), /verify-release-attestation "\$asset"[\s\S]+scripts\/ci\/publish-release\.sh/);
+  assert.match(job("frontend"), /npm run test:router-upgrade\n/);
   const compile = job("rust-test-build");
   const runner = job("rust-tests");
   assert.match(compile, /shared-key: router-tests/);
@@ -203,6 +207,7 @@ function publication(t, options = {}) {
   mkdirSync(bin);
   mkdirSync(join(directory, "release-files"));
   writeFileSync(join(directory, "release-files/tokenswitch-router-linux-amd64"), "fixture, not executable");
+  if (!options.missingProof) writeFileSync(join(directory, "release-files/tokenswitch-router-linux-amd64.sigstore.json"), "{}");
   const log = join(directory, "calls");
   writeFileSync(join(directory, "edit-errors"), (options.editErrors ?? []).join("\n"));
   writeFileSync(join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -226,7 +231,7 @@ if (command === "release" && action === "edit") {
 }
 `, { mode: 0o755 });
   const result = spawnSync("bash", [join(root, "scripts/ci/publish-release.sh")], {
-    cwd: directory, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: "owner/router", GITHUB_SHA: sha, ROUTER_RELEASE_VERSION: "0.1.0", TEST_REMOTE_SHA: options.stale ? "a".repeat(40) : sha, TEST_CALLS: log, TEST_NEW: options.new ? "1" : "", TEST_GIT_FAIL: options.gitFail ? "1" : "", TEST_UPLOAD_FAIL: options.uploadFail ? "1" : "", TEST_ASSETS: (options.assets ?? ["tokenswitch-router-linux-amd64"]).join("\n") },
+    cwd: directory, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: options.repository ?? "Xiechengqi/tokenswitch-router", GITHUB_SHA: sha, ROUTER_RELEASE_VERSION: "0.1.0", TEST_REMOTE_SHA: options.stale ? "a".repeat(40) : sha, TEST_CALLS: log, TEST_NEW: options.new ? "1" : "", TEST_GIT_FAIL: options.gitFail ? "1" : "", TEST_UPLOAD_FAIL: options.uploadFail ? "1" : "", TEST_ASSETS: (options.assets ?? ["tokenswitch-router-linux-amd64"]).join("\n") },
   });
   let calls = [];
   try { calls = readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)); } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -250,6 +255,7 @@ test("publication updates latest in place and fails if the asset upload fails", 
   assert.ok(existing.calls.some(args => args[0] === "release" && args[1] === "upload" && args.includes("--clobber")));
   assert.ok(existing.calls.every(args => !args.includes("delete")));
   const uploaded = existing.calls.findIndex(args => args[0] === "release" && args[1] === "upload");
+  assert.ok(existing.calls[uploaded].includes("release-files/tokenswitch-router-linux-amd64.sigstore.json"));
   assert.ok(existing.calls.findIndex(args => args.includes("PATCH")) > uploaded);
   assert.ok(existing.calls.findIndex(args => args[0] === "release" && args[1] === "edit") > uploaded);
   const initial = publication(t, { new: true });
@@ -263,12 +269,22 @@ test("publication updates latest in place and fails if the asset upload fails", 
   }
 });
 
+test("official publication requires the release proof and forks can publish their original asset", t => {
+  const missing = publication(t, { missingProof: true });
+  assert.notEqual(missing.result.status, 0);
+  assert.deepEqual(missing.calls, []);
+  const fork = publication(t, { missingProof: true, repository: "owner/router" });
+  assert.equal(fork.result.status, 0, fork.result.stderr);
+  const upload = fork.calls.find(args => args[0] === "release" && args[1] === "upload");
+  assert.deepEqual(upload.filter(arg => arg.startsWith("release-files/")), ["release-files/tokenswitch-router-linux-amd64"]);
+});
+
 test("publication removes only the assets the current build did not upload", t => {
   const current = publication(t);
   assert.equal(current.result.status, 0, current.result.stderr);
   assert.ok(current.calls.every(args => args[1] !== "delete-asset"));
   for (const fresh of [false, true]) {
-    const { result, calls } = publication(t, { new: fresh, assets: ["legacy-router-linux-amd64", "tokenswitch-router-linux-amd64", "notes.txt"] });
+    const { result, calls } = publication(t, { new: fresh, assets: ["legacy-router-linux-amd64", "tokenswitch-router-linux-amd64", "tokenswitch-router-linux-amd64.sigstore.json", "notes.txt"] });
     assert.equal(result.status, 0, result.stderr);
     const deletions = calls.filter(args => args[0] === "release" && args[1] === "delete-asset");
     assert.deepEqual(deletions.map(args => args[3]), ["legacy-router-linux-amd64", "notes.txt"]);

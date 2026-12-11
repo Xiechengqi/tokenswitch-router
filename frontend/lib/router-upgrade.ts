@@ -1,4 +1,27 @@
-import type { RouterUpgradeLog, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
+import type { RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
+
+export const SINA_GITHUB_PROXY = "https://sina.dev";
+export type DownloadRateUnit = "KiB/s" | "MiB/s";
+export function upgradeDownloadOptions(rate: string, unit: DownloadRateUnit, proxy: string | null) {
+  const options: RouterUpgradeOptions = {};
+  const value = rate.trim();
+  const bytes = Number(value) * (unit === "KiB/s" ? 1024 : 1024 * 1024);
+  const invalidRate = !!value && (!/^\d+$/.test(value) || !Number.isSafeInteger(bytes) || bytes < 1);
+  if (value && !invalidRate) options.maxDownloadBytesPerSecond = bytes;
+  let invalidProxy = false;
+  if (proxy !== null) {
+    const raw = proxy.trim();
+    try {
+      const url = new URL(raw);
+      const prefix = url.href.replace(/\/+$/, "");
+      invalidProxy = !/^https:\/\/[^/]/i.test(raw) || /[\\\s\p{Cc}?#]/u.test(raw) ||
+        raw.length > 2048 || prefix.length > 2048 || !url.hostname || !!url.username || !!url.password || url.port === "0" ||
+        raw.slice(8).split("/")[0].includes("@");
+      if (!invalidProxy) options.githubProxyBaseUrl = prefix;
+    } catch { invalidProxy = true; }
+  }
+  return { options, invalidRate, invalidProxy };
+}
 
 export const ROUTER_UPGRADE_DISMISSED_PREFIX = "tokenswitch_router_upgrade_dismissed_v1:";
 export const ROUTER_UPGRADE_LOG_LIMIT = 1000;

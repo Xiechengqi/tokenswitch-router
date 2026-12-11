@@ -1649,6 +1649,15 @@ async fn try_handle_cli() -> Result<bool> {
             );
             Ok(true)
         }
+        "verify-release-attestation" => {
+            let [asset, proof]: [String; 2] = args
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected an asset path and a release proof path"))?;
+            crate::admin::upgrade::verify_release_files(asset.as_ref(), proof.as_ref()).await?;
+            println!("release identity, size and SHA-256 verified");
+            Ok(true)
+        }
         "help" | "--help" | "-h" => {
             print_help();
             Ok(true)
@@ -1716,6 +1725,7 @@ Usage:
   tokenswitch-router check-config
   tokenswitch-router check-db
   tokenswitch-router build-info
+  tokenswitch-router verify-release-attestation ASSET PROOF
   tokenswitch-router user password status --email EMAIL [--env-file PATH] [--offline]
   tokenswitch-router user password set --email EMAIL [--env-file PATH] [--offline]
   tokenswitch-router user password set --email EMAIL --password-stdin --yes

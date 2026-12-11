@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey } from "./router-upgrade";
+import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions } from "./router-upgrade";
 import type { RouterUpgradeLog, RouterUpgradeTask } from "./types";
 
 function task(id: string, revision = 1, startedAt = "2026-11-27T00:00:00Z"): RouterUpgradeTask {
@@ -37,6 +37,31 @@ test("a late previous-task response cannot replace the next upgrade", () => {
   const newer = task("new", 1, "2026-11-27T00:01:00Z");
   assert.equal(mergeRouterUpgradeTask(newer, task("old", 99)).taskId, "new");
   assert.equal(mergeRouterUpgradeTask(task("old"), newer).taskId, "new");
+});
+
+test("upgrade settings distinguish defaults, units and normalized proxy prefixes", () => {
+  assert.deepEqual(upgradeDownloadOptions("", "MiB/s", null), { options: {}, invalidRate: false, invalidProxy: false });
+  assert.deepEqual(upgradeDownloadOptions("256", "KiB/s", SINA_GITHUB_PROXY).options,
+    { maxDownloadBytesPerSecond: 262144, githubProxyBaseUrl: "https://sina.dev" });
+  assert.deepEqual(upgradeDownloadOptions("2", "MiB/s", " https://MIRROR.example:8443/gh/ ").options,
+    { maxDownloadBytesPerSecond: 2097152, githubProxyBaseUrl: "https://mirror.example:8443/gh" });
+  for (const rate of ["0", "-1", "2.5", "1e2", "9007199254740991"]) {
+    assert.equal(upgradeDownloadOptions(rate, "KiB/s", null).invalidRate, true, rate);
+  }
+  for (const proxy of ["", "https:mirror.test", "https:///mirror.test", "http://mirror.test", "https://@mirror.test",
+    "https://me:pw@mirror.test", "https://mirror.test/gh?", "https://mirror.test/#", "https://mirror.test:0",
+    "https://mirror.test/" + "镜".repeat(230)]) {
+    assert.equal(upgradeDownloadOptions("", "KiB/s", proxy).invalidProxy, true, proxy);
+  }
+});
+
+test("progress-only revisions advance bytes and keep the same last log sequence across replays", () => {
+  const first = { ...task("a", 1), logs: [log("a", 1)], lastSeq: 1 };
+  const second = { ...task("a", 2), downloadedBytes: 2048, lastSeq: 1 };
+  const merged = mergeRouterUpgradeTask(first, second);
+  assert.equal(merged.downloadedBytes, 2048);
+  assert.deepEqual(merged.logs, first.logs);
+  assert.deepEqual(mergeRouterUpgradeTask(merged, first), merged);
 });
 
 test("only final results can be dismissed and dismissal scopes are per account", () => {

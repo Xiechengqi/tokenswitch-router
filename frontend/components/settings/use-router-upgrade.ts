@@ -1,13 +1,14 @@
 "use client";
 
 import * as React from "react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, cancelRouterUpgrade, getRouterUpgradeStatus, startUpgrade } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import {
   isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey,
 } from "@/lib/router-upgrade";
-import type { RouterUpgradeLog, RouterUpgradeTask } from "@/lib/types";
+import type { RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeTask } from "@/lib/types";
 
 type UpgradeView = {
   scope: string;
@@ -22,7 +23,7 @@ type UpgradeView = {
   dismissedId: string;
 };
 
-type UpgradeCommands = { start: () => void; cancel: () => void; retry: () => void; dismiss: () => void };
+type UpgradeCommands = { start: (options: RouterUpgradeOptions) => void; cancel: () => void; retry: () => void; dismiss: () => void };
 
 function initialView(scope: string): UpgradeView {
   return { scope, task: null, discovering: true, unavailable: false, creating: false,
@@ -32,6 +33,7 @@ function initialView(scope: string): UpgradeView {
 /** The server owns the operation. Unmounting aborts only HTTP/subscriptions,
  * never the upgrade, and every late callback is fenced to its login context. */
 export function useRouterUpgrade(enabled: boolean, accountId: string, accountEmail: string) {
+  const { t } = useLocaleText();
   const [, updateAuthScope] = React.useReducer((value: number) => value + 1, 0);
   const auth = readAuthState();
   const authorized = enabled && !!accountId && !!accountEmail
@@ -197,12 +199,12 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
       }
     }
 
-    async function start() {
+    async function start(options: RouterUpgradeOptions) {
       if (!current() || actionPending || (latest && !isRouterUpgradeTerminal(latest.status))) return;
       actionPending = true;
       patch({ creating: true, actionError: "" });
       try {
-        const { task } = await request((signal) => startUpgrade(signal, context), 30_000);
+        const { task } = await request((signal) => startUpgrade(options, signal, context), 30_000);
         if (!current()) return;
         adopt(task);
         patch({ unavailable: false });
@@ -244,7 +246,7 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
       if (event.key === storageKey) patch({ dismissedId: event.newValue || "" });
     };
     const onVisible = () => { if (document.visibilityState === "visible") schedule(0); };
-    const controller: UpgradeCommands = { start: () => void start(), cancel: () => void cancel(), retry: () => schedule(0), dismiss };
+    const controller: UpgradeCommands = { start: (options) => void start(options), cancel: () => void cancel(), retry: () => schedule(0), dismiss };
     commands.current = controller;
     window.addEventListener("storage", onStorage);
     document.addEventListener("visibilitychange", onVisible);
@@ -264,10 +266,11 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
   const active = !!state.task && !isRouterUpgradeTerminal(state.task.status);
   return {
     ...state,
+    actionError: state.actionError === "UPGRADE_DOWNLOAD_OPTIONS_UNSUPPORTED" ? t("version.upgradeOptionsUnsupported") : state.actionError,
     active,
     locked: enabled && (!authorized || state.discovering || state.unavailable || state.creating || state.cancelling || active || !!state.task?.persistenceError),
     visible: authorized && (state.creating || (!!state.task && (active || state.dismissedId !== state.task.taskId))),
-    start: () => commands.current?.start(),
+    start: (options: RouterUpgradeOptions) => commands.current?.start(options),
     cancel: () => commands.current?.cancel(),
     retry: () => commands.current?.retry(),
     dismiss: () => commands.current?.dismiss(),

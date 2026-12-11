@@ -76,6 +76,7 @@ jobs:
           npm run test:client-share-home
           npm run test:client-market
           npm run test:client-upgrade-state
+          npm run test:router-upgrade
           npm run test:providers
           npm run test:share-model-probe
           npm run test:share-model-health-heatmap
@@ -217,6 +218,7 @@ jobs:
       - name: Build release binary
         env:
           TOKENSWITCH_ROUTER_BUILD_COMMIT: ${{ github.sha }}
+          TOKENSWITCH_ROUTER_RELEASE_RUN_NUMBER: ${{ github.repository == 'Xiechengqi/tokenswitch-router' && github.run_number || '' }}
           # Keep function names for the separate diagnostic artifact.
           CARGO_PROFILE_RELEASE_STRIP: debuginfo
         run: bash scripts/ci/timed.sh 'Rust release compilation' cargo build --locked --release --target x86_64-unknown-linux-gnu --message-format=json-render-diagnostics > "$RUNNER_TEMP/router-build.log"
@@ -260,8 +262,12 @@ jobs:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     timeout-minutes: 10
+    env:
+      OFFICIAL_ROUTER_RELEASE: ${{ github.repository == 'Xiechengqi/tokenswitch-router' }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     # Never cancel a publication in the middle of moving a tag/uploading an
     # asset. The script rejects old commits after acquiring this serial slot.
     concurrency:
@@ -276,6 +282,33 @@ jobs:
         with:
           name: tokenswitch-router-linux-amd64
           path: release-files
+
+      - name: Describe the verified release asset
+        if: env.OFFICIAL_ROUTER_RELEASE == 'true'
+        run: |
+          asset=release-files/tokenswitch-router-linux-amd64
+          jq -cn --argjson size "$(stat -c %s "$asset")" --argjson runNumber "$GITHUB_RUN_NUMBER" \
+            '{size:$size,runNumber:$runNumber}' > "$RUNNER_TEMP/release-predicate.json"
+
+      - name: Sign the Router release asset
+        if: env.OFFICIAL_ROUTER_RELEASE == 'true'
+        id: release-proof
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: tokenswitch-router-linux-amd64
+          subject-path: release-files/tokenswitch-router-linux-amd64
+          predicate-type: https://github.com/Xiechengqi/tokenswitch-router/attestations/release-asset/v1
+          predicate-path: ${{ runner.temp }}/release-predicate.json
+
+      - name: Verify the signed pair with the Router offline verifier
+        if: env.OFFICIAL_ROUTER_RELEASE == 'true'
+        env:
+          BUNDLE_PATH: ${{ steps.release-proof.outputs.bundle-path }}
+        run: |
+          asset=release-files/tokenswitch-router-linux-amd64
+          cp "$BUNDLE_PATH" "$asset.sigstore.json"
+          chmod +x "$asset"
+          "$asset" verify-release-attestation "$asset" "$asset.sigstore.json"
 
       - name: Publish only the current master without deleting latest
         env:

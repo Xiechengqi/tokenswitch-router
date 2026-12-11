@@ -8,6 +8,15 @@ set -euo pipefail
 [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
 asset=tokenswitch-router-linux-amd64
 test -s "release-files/$asset"
+uploads=("release-files/$asset")
+proof=
+# Router's updater trusts the official repository's workflow identity. Forks
+# can still publish their own builds without access to GitHub attestations.
+if [[ ${GITHUB_REPOSITORY,,} == xiechengqi/tokenswitch-router ]]; then
+  proof="$asset.sigstore.json"
+  test -s "release-files/$proof"
+  uploads+=("release-files/$proof")
+fi
 
 # Publication has its own non-cancelling concurrency group. Check freshness
 # inside that group, not before waiting for it. API/network failures fail closed.
@@ -31,7 +40,7 @@ if ! gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null; then
 fi
 # GitHub's --clobber replaces a same-named asset non-atomically. Keep the release
 # itself in place; a failed upload must fail CI and must not claim new metadata.
-gh release upload latest "release-files/$asset" --repo "$GITHUB_REPOSITORY" --clobber
+gh release upload latest "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
   -f "sha=$GITHUB_SHA" -F force=true --silent
 
@@ -59,6 +68,6 @@ done
 # published, remove every asset this build did not upload.
 release_assets=$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
 while IFS= read -r stale; do
-  [[ -z $stale || $stale == "$asset" ]] && continue
+  [[ -z $stale || $stale == "$asset" || $stale == "$proof" ]] && continue
   gh release delete-asset latest "$stale" --repo "$GITHUB_REPOSITORY" --yes
 done <<<"$release_assets"

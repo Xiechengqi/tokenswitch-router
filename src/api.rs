@@ -33,6 +33,7 @@ use crate::admin::{
         validate_and_diff_with_runtime, validation_response_with_runtime, write_env_file_atomic,
     },
     upgrade::{UpgradeLogEntry, UpgradeStatus, UpgradeTaskSnapshot},
+    upgrade_download::UpgradeDownloadOptions,
     version::{
         BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, SERVICE_LOG_PATH, SERVICE_UNIT, ServiceManager,
         VersionResponse, build_info, detect_service_status, ensure_binary_writable,
@@ -741,6 +742,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/version", get(admin_version))
         .route("/v1/admin/restart", post(admin_restart))
         .route("/v1/admin/upgrade", post(admin_upgrade_start))
+        .route("/v1/admin/upgrade/start", post(admin_upgrade_with_options))
         .route("/v1/admin/rollback", post(admin_rollback))
         .route("/v1/admin/upgrade/stream", get(admin_upgrade_stream))
         .route("/v1/admin/upgrade/status", get(admin_upgrade_status))
@@ -9557,18 +9559,35 @@ async fn admin_upgrade_start(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let session = require_admin_session(&state, &headers).await?;
+    start_router_upgrade(&state, &headers, addr, UpgradeDownloadOptions::default()).await
+}
+
+async fn admin_upgrade_with_options(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(options): Json<UpgradeDownloadOptions>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    start_router_upgrade(&state, &headers, addr, options).await
+}
+
+async fn start_router_upgrade(
+    state: &ServerState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+    options: UpgradeDownloadOptions,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let session = require_admin_session(state, headers).await?;
+    let download = options.prepare()?;
     ensure_binary_writable()?;
-    let client = reqwest::Client::builder()
-        .user_agent("tokenswitch-router/0.1 upgrade")
-        .build()
-        .map_err(|e| AppError::Internal(format!("upgrade client failed: {e}")))?;
+    let limit = download.rate;
+    let proxy_host = download.proxy_host.clone();
     let handle = state
         .upgrade_registry
-        .start(client, Some(session.email.clone()))
+        .start(download, Some(session.email.clone()))
         .await?;
-    let metadata = extract_client_metadata(&headers, addr);
-    let payload = serde_json::json!({ "taskId": handle.task_id });
+    let metadata = extract_client_metadata(headers, addr);
+    let payload = serde_json::json!({ "taskId": handle.task_id, "maxDownloadBytesPerSecond": limit, "proxyHost": proxy_host });
     let _ = state
         .store
         .record_admin_audit(

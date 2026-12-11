@@ -8921,6 +8921,7 @@ mod tests {
 
     mod client_web_login;
     mod model_routing;
+    mod router_upgrade;
 
     #[tokio::test]
     async fn financial_http_signatures_fence_tampering_replay_and_share_control_hosts() {

@@ -65,6 +65,8 @@ release 构建通过 `TOKENSWITCH_ROUTER_BUILD_COMMIT` 显式传入完整 workfl
 
 发布脚本在串行发布槽内检查 `master`，已被更新提交取代的运行直接跳过，无法查询远端则失败。更新 `latest` 使用 GitHub API，不删除已有 release/tag。新建 release 先作为 draft；只有文件上传成功后才移动 tag、更新说明并正式发布。上传错误向上传递，不能显示为成功。
 
+发布作业使用 GitHub Actions OIDC 对最终 ELF 的 SHA-256、文件大小和运行序号签名，生成同名 `.sigstore.json`。先用本次 Router 二进制离线验证签名、资产和工作流身份，再将这两个文件上传到 `latest`。清理过期资产时保留该证明。
+
 GitHub 同名 asset 的 `--clobber` 替换并非原子操作，仍可能存在短暂下载窗口；本实现不承诺零中断，也不会用删除整个 release 的方式扩大窗口。
 
 ## 验证与后续观察

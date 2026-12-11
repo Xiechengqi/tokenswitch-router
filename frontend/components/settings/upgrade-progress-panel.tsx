@@ -19,7 +19,11 @@ const LOG_TONES = {
   warn: "text-[var(--color-upgrade-warning)]", error: "text-destructive",
 };
 
-function downloadSize(bytes: number) { return `${(bytes / 1048576).toFixed(1)} MiB`; }
+function downloadSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
+}
 
 export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting, unavailable, actionError, onCancel, onClose, onRetry }: {
   task: RouterUpgradeTask | null;
@@ -37,6 +41,7 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
   const descriptionId = React.useId();
   const scroller = React.useRef<HTMLDivElement>(null);
   const following = React.useRef(true);
+  const lastLogSeq = task?.logs.at(-1)?.seq;
   const [atBottom, setAtBottom] = React.useState(true);
   const terminal = !!task && isRouterUpgradeTerminal(task.status);
   const failed = task?.status === "failed" || task?.status === "interrupted";
@@ -51,7 +56,7 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
   }, [task?.taskId]);
   React.useEffect(() => {
     if (following.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-  }, [task?.logs, task?.taskId]);
+  }, [lastLogSeq, task?.taskId]);
 
   const status = creating ? t("version.upgradePreparing")
     : task?.status === "success" ? t("version.upgradeSucceeded")

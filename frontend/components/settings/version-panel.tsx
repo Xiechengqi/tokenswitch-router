@@ -8,6 +8,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useRouterUpgrade } from "./use-router-upgrade";
 import { UpgradeProgressPanel } from "./upgrade-progress-panel";
+import { RouterUpgradeDialog } from "./router-upgrade-dialog";
 import { getVersion, restartService, rollbackService } from "@/lib/api";
 import type { VersionResponse } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
@@ -67,12 +68,6 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
-  function upgrade() {
-    setConfirmAction(null);
-    setError("");
-    upgradeState.start();
-  }
-
   async function rollback() {
     setConfirmAction(null);
     setBusy("rollback");
@@ -92,10 +87,6 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
       restart().catch(console.error);
       return;
     }
-    if (confirmAction === "upgrade") {
-      upgrade();
-      return;
-    }
     if (confirmAction === "rollback") {
       setConfirmAction("rollbackAgain");
       return;
@@ -112,13 +103,6 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
           title: t("common.restart"),
           description: t("version.confirmRestart"),
           confirmLabel: t("common.restart"),
-          tone: "primary" as const,
-        };
-      case "upgrade":
-        return {
-          title: t("common.upgrade"),
-          description: t("version.confirmUpgrade"),
-          confirmLabel: t("common.upgrade"),
           tone: "primary" as const,
         };
       case "rollback":
@@ -197,7 +181,13 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
             </div>
           ) : null}
         </Card.Content>
-        {confirmCopy ? (
+        {confirmAction === "upgrade" ? (
+          <RouterUpgradeDialog disabled={serviceLocked} onClose={() => setConfirmAction(null)} onStart={(options) => {
+            setConfirmAction(null);
+            setError("");
+            upgradeState.start(options);
+          }} />
+        ) : confirmCopy ? (
           <ConfirmAlertDialog
             open={!!confirmAction}
             title={confirmCopy.title}
