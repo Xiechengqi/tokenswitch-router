@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 
 // Exercises current source, not a potentially stale static export. No screenshots,
 // external calls, or real quota mutations.
@@ -111,8 +111,11 @@ const server = createServer((request, response) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
-  browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
-  const page = await browser.newPage();
+  browser = process.env.SHARE_TEST_BROWSER === "webkit"
+    ? await webkit.launch({ executablePath: process.env.WEBKIT_BIN })
+    : await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
+  const context = await browser.newContext();
+  const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", error => { pageErrors.push(error.message); console.error(error.message); });
   await page.clock.install();
@@ -282,6 +285,7 @@ try {
   await page.evaluate(() => window.form.resetDraft());
   mode = "queued"; status = "pending";
   await page.evaluate(() => window.form.onDescriptionChange("Queued"));
+  await page.waitForFunction(() => window.form.draft.description === "Queued" && window.form.isDirty);
   await page.evaluate(() => { void window.form.save(); void window.form.save(); });
   await page.waitForFunction(() => !window.form.busy && !!window.form.notice);
   const count = writes.length;
@@ -394,8 +398,9 @@ try {
   await runUntil(async () => abandons.length === 1, "first abandon");
   await page.clock.runFor(1000);
   await page.getByText("Checking whether the save went through…", { exact: true }).waitFor();
-  assert.equal(await page.getByText("The settings were not saved: Failed to fetch", { exact: true }).count(), 0);
-  await runUntil(() => page.getByText("The settings were not saved: Failed to fetch", { exact: true }).count(), "not-saved message");
+  const notSaved = page.getByText(/^The settings were not saved: (Failed to fetch|Load failed)$/);
+  assert.equal(await notSaved.count(), 0);
+  await runUntil(() => notSaved.count(), "not-saved message");
   assert.equal(receiptReads, readsBeforeMissing + 2);
   assert.equal(abandons.length, 2);
   for (const path of abandons) assert.ok(path.endsWith(`/v1/shares/share-1/settings-edits/${writes.at(-1).operationId}/abandon`), path);

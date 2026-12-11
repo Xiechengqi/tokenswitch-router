@@ -3,6 +3,98 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { basename, join, resolve } from "node:path";
 
+async function checkMergeLayout(iframe, frame) {
+  for (const width of [320, 375, 414, 768]) {
+    await iframe.evaluate((element, size) => { element.style.width = size + "px"; }, width);
+    const rows = await frame.getByRole("radio").evaluateAll((radios) => radios.map((input) => {
+      const row = input.closest("label").getBoundingClientRect();
+      const radio = input.getBoundingClientRect();
+      const text = input.nextElementSibling.getBoundingClientRect();
+      return {
+        radioWidth: radio.width, radioHeight: radio.height, textWidth: text.width,
+        available: row.width, gap: text.left - radio.right, right: row.right - text.right,
+        fits: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+      };
+    }));
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.ok(row.radioWidth >= 14 && row.radioWidth <= 20 && row.radioHeight === row.radioWidth);
+      assert.ok(row.gap >= 4 && row.right >= -1 && row.textWidth >= row.available - 40 && row.fits,
+        "Merge summary clipped at " + width + "px: " + JSON.stringify(row));
+    }
+  }
+  await iframe.evaluate((element) => element.style.removeProperty("width"));
+}
+
+async function checkPolicyScrolling(page, frame) {
+  const body = page.locator(".share-edit-surface .modal__body");
+  const scrollTop = () => body.evaluate((element) => element.scrollTop);
+  const readPage = () => page.evaluate(() => window.scrollY);
+  const behindDialog = await readPage();
+  const waitForModalScroll = (previous) => page.waitForFunction(
+    (start) => document.querySelector(".share-edit-surface .modal__body").scrollTop > start,
+    previous, { timeout: 4000 },
+  );
+  const choose = frame.getByRole("button", { name: "Choose a Devin model" });
+  await choose.hover();
+  const before = await scrollTop();
+  await page.mouse.wheel(0, 120);
+  await waitForModalScroll(before);
+  assert.equal(await readPage(), behindDialog);
+
+  await choose.click();
+  const list = frame.getByRole("listbox");
+  await list.getByRole("option").first().waitFor();
+  await list.hover();
+  const beforeList = await scrollTop();
+  assert.ok(await list.evaluate((el) => el.scrollHeight > el.clientHeight));
+  await page.mouse.wheel(0, 100);
+  await list.evaluate((list) => new Promise((resolve, reject) => {
+    if (list.scrollTop > 0) return resolve();
+    const timer = setTimeout(() => reject(new Error("Candidate list did not scroll")), 4000);
+    list.addEventListener("scroll", () => { clearTimeout(timer); resolve(); }, { once: true });
+  }));
+  assert.equal(await scrollTop(), beforeList);
+  // At the end of the candidate list the next wheel gesture belongs to the dialog.
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await list.getByRole("option").last().hover();
+  const atBoundary = await scrollTop();
+  await page.mouse.wheel(0, 120);
+  await waitForModalScroll(atBoundary);
+  assert.equal(await readPage(), behindDialog);
+  await frame.getByRole("textbox", { name: /search/i }).press("Escape");
+  await list.waitFor({ state: "hidden" });
+}
+
+async function checkClientRefresh(context, clientOrigin, clientRoute, preferenceKey) {
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.route(clientOrigin + "/**", clientRoute);
+    await page.goto(clientOrigin + "/policy-frame?view=providers");
+    const edit = page.getByTitle("Edit", { exact: true });
+    const surfaces = page.locator("#bundle-card-surfaces");
+    const codex = page.getByRole("button", { name: "Codex API", exact: true });
+    await edit.click();
+    assert.equal(await surfaces.getAttribute("aria-expanded"), "false");
+    await surfaces.click();
+    assert.equal(await codex.getAttribute("aria-expanded"), "false");
+    await codex.click();
+    await surfaces.click();
+    await page.reload();
+    await edit.click();
+    assert.equal(await surfaces.getAttribute("aria-expanded"), "false");
+    await surfaces.click();
+    assert.equal(await codex.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
+    assert.deepEqual(errors, []);
+    return await page.evaluate((key) => localStorage.getItem(key), preferenceKey);
+  } finally {
+    await page.close();
+  }
+}
+
 // Called by share-settings-browser-test with a built Client web-dist as its argument.
 // Only the HTTP services are fixtures. Both applications, including the ticket handshake,
 // model editor, host checkboxes and outer save button, run in separate browser origins.
@@ -12,8 +104,9 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   const styles = (await readdir(cssDir)).filter((name) => name.endsWith(".css"));
   assert.ok(styles.length, "Build the Router frontend before running the paired browser check");
   const css = await Promise.all(styles.map((name) => readFile(join(cssDir, name), "utf8")));
-  const style = await page.addStyleTag({ content: css.join("\n") });
+  const style = await page.addStyleTag({ content: css.join("\n") + "\n#root { min-height: 180vh; }" });
   const clientOrigin = "http://localhost:" + new URL(page.url()).port;
+  const preferenceKey = 'provider-disclosures:v1:["owner","supply"]';
   const appNames = ["claude", "codex"];
   const providerWrites = [];
   const surfaces = Object.fromEntries(
@@ -65,13 +158,14 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await page.route("**/v1/auth/client-web-tickets", (route) =>
     route.fulfill({ json: { ticket: "test", origin: clientOrigin } }),
   );
-  await page.route(clientOrigin + "/**", async (route) => {
+  const clientRoute = async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/policy-frame") return route.fulfill({ path: join(dist, "index.html") });
     if (path.startsWith("/assets/")) return route.fulfill({ path: join(dist, "assets", basename(path)) });
     if (path === "/web-api/auth/router-exchange")
       return route.fulfill({ json: { token: "test-session", expiresAt: "2099-01-01T00:00:00Z" } });
     if (path === "/web-api/context") return route.fulfill({ json: { mode: "local-admin" } });
+    if (path.endsWith("/get_provider_bundles")) return route.fulfill({ json: [bundle] });
     if (path.endsWith("/get_provider_bundle")) return route.fulfill({ json: bundle });
     if (path.endsWith("/get_provider_bundle_delete_preview"))
       return route.fulfill({ json: { bundleId: bundle.id, shareIds: ["filter-share"] } });
@@ -79,7 +173,8 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
       return route.fulfill({ json: [{ id: "test-account", provider: "devin_oauth", authIdentityGeneration: 1 }] });
     if (path.endsWith("/fetch_devin_account_models"))
       return route.fulfill({
-        json: { ...route.request().postDataJSON(), models: [], stale: false, fetchedAtMs: 1 },
+        json: { ...route.request().postDataJSON(), stale: false, fetchedAtMs: Date.now(),
+          models: Array.from({ length: 32 }, (_, i) => ({ id: "swe-fixture-" + i, displayName: "SWE " + i })) },
       });
     if (path.endsWith("/upsert_provider_bundle")) {
       const { bundle: write } = route.request().postDataJSON();
@@ -98,7 +193,15 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
       return route.fulfill({ json: bundle });
     }
     return route.fulfill({ status: 404, json: {} });
-  });
+  };
+  await page.route(clientOrigin + "/**", clientRoute);
+  const preference = await checkClientRefresh(page.context(), clientOrigin, clientRoute, preferenceKey);
+  assert.equal(JSON.parse(preference).activeApp, "codex");
+  // Browsers can partition iframe storage. Give the child the same manual
+  // preference in either case so the isolation check exercises both engines.
+  await page.addInitScript(({ origin, key, value }) => {
+    if (location.origin === origin && localStorage.getItem(key) === null) localStorage.setItem(key, value);
+  }, { origin: clientOrigin, key: preferenceKey, value: preference });
   const overrides = {
     configuredSupport: { claude: true, codex: true, gemini: false },
     appProviders: Object.fromEntries(
@@ -121,6 +224,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   };
   const open = (extra = {}) => page.evaluate((config) => window.policyDialog(config), { ...overrides, ...extra });
   const frame = page.frameLocator('iframe[title="Provider model policy · supply"]');
+  const iframe = page.locator('iframe[title="Provider model policy · supply"]');
   const save = page.getByRole("button", { name: "Save", exact: true });
   const cancel = page.getByRole("button", { name: "Cancel", exact: true });
   const codexOpen = frame.getByRole("switch", { name: "Codex API · Open on this Share" });
@@ -128,12 +232,13 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await open();
   await codexOpen.waitFor();
   assert.equal(await page.getByRole("checkbox", { name: "Codex API", exact: true }).count(), 0);
+  await checkPolicyScrolling(page, frame);
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   assert.equal(await codexOpen.isChecked(), true);
   await frame.getByRole("tab", { name: "Allowlist", exact: true }).click();
-  await frame.getByRole("combobox", { name: /exact model ID/i }).fill("unsaved");
+  const longModel = "unsaved-" + "model".repeat(45);
+  await frame.getByRole("combobox", { name: /exact model ID/i }).fill(longModel);
   for (const width of [320, 375, 414, 768]) {
-    const iframe = page.locator('iframe[title="Provider model policy · supply"]');
     await iframe.evaluate((el, w) => {
       el.style.width = w + "px";
     }, width);
@@ -143,6 +248,13 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
       "Client editor overflows at " + width,
     );
   }
+  await frame.getByRole("tab", { name: "Shared (global)", exact: true }).click();
+  const longOption = frame.getByRole("radio", { name: new RegExp(longModel) });
+  await longOption.waitFor();
+  await frame.getByRole("radio").first().focus();
+  await frame.getByRole("radio").first().press("ArrowDown");
+  assert.equal(await longOption.isChecked(), true);
+  await checkMergeLayout(iframe, frame);
   await cancel.click();
   await open();
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
@@ -216,6 +328,14 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await frame.getByRole("tab", { name: "Shared (global)" }).click();
   assert.equal(await frame.getByRole("radio").count(), 2);
   await frame.getByRole("button", { name: "Cancel", exact: true }).click();
+  await iframe.evaluate((el) => {
+    const url = new URL(el.src);
+    url.searchParams.set("policyLocale", "zh");
+    el.src = url.href;
+  });
+  await frame.getByRole("tab", { name: "全局共用", exact: true }).click();
+  await frame.getByText("统一模型策略", { exact: true }).waitFor();
+  await checkMergeLayout(iframe, frame);
   await cancel.click();
 
   // The last-open check spans groups even when the second Client editor cannot be loaded.
@@ -260,6 +380,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await oldHostToggle.waitFor();
   await frame.getByRole("tab", { name: "Per interface" }).waitFor();
   assert.equal(await frame.getByRole("switch").count(), 0);
+  assert.equal(await frame.locator("html").evaluate((el, key) => el.ownerDocument.defaultView.localStorage.getItem(key), preferenceKey), preference);
   await page.locator("label").filter({ has: oldHostToggle }).click();
   assert.equal(await oldHostToggle.isChecked(), false);
   await cancel.click();
@@ -285,6 +406,6 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await page.getByRole("button", { name: "Close", exact: true }).last().click();
   await style.evaluate((el) => el.remove());
   console.log(
-    "PASS real Client/Router interface rows, merge and split, partial save retry, partial bindings and legacy host controls",
+    "PASS real Client/Router policy scrolling, bilingual merge layout, scope changes, partial save retry and legacy host controls",
   );
 }
