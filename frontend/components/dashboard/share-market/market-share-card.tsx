@@ -7,6 +7,7 @@ import { MarketProviderLogos } from "@/components/dashboard/share-market/market-
 import { SubdomainCopyButton } from "@/components/dashboard/subdomain-copy-button";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { VerifiedClientsLine } from "./verified-clients";
 import type { ShareMarketListing, ShareMarketSeat } from "@/lib/types";
 import { formatTokenMillions } from "@/lib/token-units";
 import { formatUsdLimit } from "@/lib/share-value-quota";
@@ -419,6 +420,7 @@ export function MarketShareCard({
             warning={performanceWarning}
           />
         </dl>
+        <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
       {footer}
       <ShareTerminationRowAction shareId={listing.shareId} />

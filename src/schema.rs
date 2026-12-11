@@ -541,6 +541,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         159,
         include_str!("../schema/0159_share_model_filter_intents.sql"),
     ),
+    (
+        160,
+        include_str!("../schema/0160_share_request_log_client_identity.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

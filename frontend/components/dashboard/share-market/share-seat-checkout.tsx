@@ -6,6 +6,7 @@ import { Button, Modal } from "@heroui/react";
 import { CheckCircle2, ChevronDown, CircleSlash, Info, Loader2, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { VerifiedClientsDetail } from "./verified-clients";
 import { marketEligibilityFromError } from "@/components/common/seller-approval-dialog";
 import { ShareConnectCredentials } from "@/components/dashboard/share-connect-dialog";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
@@ -535,6 +536,7 @@ export function useShareSeatCheckout({
                             <strong className="font-medium">{rentAppLabel(service.app)}</strong>
                             <span className="break-words text-muted-foreground">{providerCategoryLabel(providerCategory(rentTarget.listing.providerIdentity), locale)}{service.providerType ? ` · ${service.providerType}` : ""}</span>
                             <span className="break-words text-muted-foreground">{rentAppModel(service, t)}</span>
+                            <VerifiedClientsDetail app={service} />
                           </div>
                         ))}
                       </dd>

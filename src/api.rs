@@ -6318,6 +6318,8 @@ mod tests {
             user_country_iso3: None,
             user_email: None,
             agent_key: None,
+            client_family: None,
+            client_version: None,
             media_task_id: None,
             media_status: None,
             video_duration_seconds: None,

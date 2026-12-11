@@ -1040,6 +1040,9 @@ export type ShareRequestLog = {
   requestAgent: string;
   /** Agent CLI the Router recognised; display only, absent when unknown. */
   agentKey?: AgentKey | null;
+  /** Agent client the seller's Server recognised from request headers; display only. */
+  clientFamily?: string | null;
+  clientVersion?: string | null;
   requestedModel?: string;
   actualModel?: string;
   actualModelSource?: string;

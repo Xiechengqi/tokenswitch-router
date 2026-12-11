@@ -53,6 +53,7 @@ import { formatTokenAmount, formatTokenMillions, formatTokenMillionsFixed } from
 import { valueQuotaView, type ValueQuotaStatus } from "@/lib/share-value-quota";
 import { EnforcedValueQuotaCell, ScheduledValueQuotaLine } from "@/components/dashboard/share-value-quota-cell";
 import { isPermanentUserPolicyExpiry } from "@/lib/share-settings";
+import { ReportedClient } from "@/components/dashboard/share-market/verified-clients";
 import {
   formatUsdMicros,
   formatUsdMicrosPerMillion,
@@ -2301,6 +2302,7 @@ export function ShareRequestLogs({
                   {log.userEmail ? <span>{log.userEmail}</span> : null}
                   <span>{log.providerName || log.providerId || "-"}</span>
                   <span>{log.requestedModel || log.requestModel || "-"}</span>
+                  <ReportedClient family={log.clientFamily} version={log.clientVersion} />
                   {log.requestedReasoningEffort ||
                   log.effectiveReasoningEffort ? (
                     <span>

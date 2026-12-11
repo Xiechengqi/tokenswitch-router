@@ -2221,6 +2221,34 @@ pub struct ShareServiceTerminal {
     pub completed_at_ms: i64,
 }
 
+/// Keeps a Server-reported client identity only when both parts have the
+/// shape the Server writes: a lowercase family key, and a version that starts
+/// with a digit. A version never survives without its family. Anything else
+/// is dropped rather than truncated, as the Server does.
+pub(crate) fn reported_client_identity(
+    family: &Option<String>,
+    version: &Option<String>,
+) -> (Option<String>, Option<String>) {
+    let family = family.as_deref().map(str::trim).filter(|value| {
+        (1..=32).contains(&value.len())
+            && value.starts_with(|c: char| c.is_ascii_lowercase())
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    });
+    let Some(family) = family else {
+        return (None, None);
+    };
+    let version = version.as_deref().map(str::trim).filter(|value| {
+        (1..=32).contains(&value.len())
+            && value.starts_with(|c: char| c.is_ascii_digit())
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
+    });
+    (Some(family.to_string()), version.map(str::to_string))
+}
+
 /// Stable Client error codes for a Devin restriction on this specific request.
 pub(crate) fn is_devin_request_rejection(code: &str) -> bool {
     matches!(
@@ -2312,6 +2340,13 @@ pub struct ShareRequestLogEntry {
     /// display only, so a Client can never set it (`skip_deserializing`).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub agent_key: Option<String>,
+    /// Agent client the seller's Server recognised from request headers
+    /// (`shareRequestClientIdentityV1`). Self-reported by the caller, so it is
+    /// display and diagnosis only; invalid values are dropped on ingest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4931,4 +4966,46 @@ pub struct ClientChatDeliveryView {
 #[serde(rename_all = "camelCase")]
 pub struct ClientChatDeliveriesResponse {
     pub deliveries: Vec<ClientChatDeliveryView>,
+}
+
+#[cfg(test)]
+mod reported_client_identity_tests {
+    use super::reported_client_identity;
+
+    fn check(family: Option<&str>, version: Option<&str>) -> (Option<String>, Option<String>) {
+        reported_client_identity(&family.map(String::from), &version.map(String::from))
+    }
+
+    #[test]
+    fn keeps_well_formed_identity() {
+        assert_eq!(
+            check(Some("workbuddy"), Some("5.11.3")),
+            (Some("workbuddy".into()), Some("5.11.3".into()))
+        );
+        assert_eq!(
+            check(Some("gemini-cli"), Some("0.9.0-beta+1")),
+            (Some("gemini-cli".into()), Some("0.9.0-beta+1".into()))
+        );
+        assert_eq!(check(Some("codex"), None), (Some("codex".into()), None));
+    }
+
+    #[test]
+    fn drops_malformed_parts() {
+        assert_eq!(check(None, Some("1.0.0")), (None, None));
+        assert_eq!(check(Some("Codex"), Some("1.0.0")), (None, None));
+        assert_eq!(check(Some("a b"), Some("1.0.0")), (None, None));
+        assert_eq!(check(Some(&"x".repeat(33)), None), (None, None));
+        assert_eq!(
+            check(Some("codex"), Some("v1.0")),
+            (Some("codex".into()), None)
+        );
+        assert_eq!(
+            check(Some("codex"), Some("1.0 (linux)")),
+            (Some("codex".into()), None)
+        );
+        assert_eq!(
+            check(Some("codex"), Some(&"1".repeat(33))),
+            (Some("codex".into()), None)
+        );
+    }
 }

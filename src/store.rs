@@ -3795,6 +3795,9 @@ impl AppStore {
                 "valueQuotaWatermarkBatchV1".into(),
                 // `valueQuota.unpricedUsage` (`zero` | `reject`) is accepted.
                 "valueQuotaUnpricedPolicyV1".into(),
+                // Request logs may carry the Server-recognised
+                // `clientFamily` / `clientVersion`.
+                "shareRequestClientIdentityV1".into(),
             ],
         };
         if pending_filters {
@@ -8993,7 +8996,7 @@ impl AppStore {
                         request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                         video_duration_seconds, video_resolution, video_aspect_ratio,
                         cache_usage_observed, usage_estimated,
-                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key
+                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
                  FROM share_request_logs
                  WHERE share_id = ?1
                    AND COALESCE(is_health_check, 0) = 0
@@ -19078,6 +19081,8 @@ fn upsert_share_request_log_tx(
     installation_id: &str,
     log: ShareRequestLogEntry,
 ) -> Result<bool, AppError> {
+    let (client_family, client_version) =
+        crate::models::reported_client_identity(&log.client_family, &log.client_version);
     let (cache_creation_5m_tokens, cache_creation_1h_tokens) =
         match (log.cache_creation_5m_tokens, log.cache_creation_1h_tokens) {
             (None, None) => (None, None),
@@ -19112,8 +19117,8 @@ fn upsert_share_request_log_tx(
             is_streaming, session_id, user_country, user_country_iso3, user_email, is_health_check, created_at,
             request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
             video_duration_seconds, video_resolution, video_aspect_ratio,
-            cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51)
+            cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53)
         ON CONFLICT(request_id) DO UPDATE SET
             installation_id = excluded.installation_id,
             share_id = excluded.share_id,
@@ -19151,6 +19156,11 @@ fn upsert_share_request_log_tx(
             user_country_iso3 = COALESCE(excluded.user_country_iso3, share_request_logs.user_country_iso3),
             user_email = COALESCE(excluded.user_email, share_request_logs.user_email),
             agent_key = COALESCE(excluded.agent_key, share_request_logs.agent_key),
+            client_family = COALESCE(excluded.client_family, share_request_logs.client_family),
+            client_version = CASE
+                WHEN excluded.client_family IS NULL THEN share_request_logs.client_version
+                ELSE excluded.client_version
+            END,
             is_health_check = excluded.is_health_check,
             created_at = excluded.created_at
             , request_kind = excluded.request_kind
@@ -19223,6 +19233,8 @@ fn upsert_share_request_log_tx(
             cache_creation_1h_tokens.map(i64::from),
             log.service_terminal.as_ref().map(serde_json::to_string).transpose().map_err(|e| AppError::Internal(e.to_string()))?,
             log.agent_key,
+            client_family,
+            client_version,
         ],
     )
     .map_err(|e| AppError::Internal(format!("upsert share request log failed: {e}")))?;
@@ -23254,6 +23266,8 @@ mod token_period_window_tests {
                 user_country_iso3: None,
                 user_email: Some(email.to_string()),
                 agent_key: None,
+                client_family: None,
+                client_version: None,
                 media_task_id: None,
                 media_status: None,
                 video_duration_seconds: None,
@@ -26791,7 +26805,7 @@ fn list_global_recent_share_request_logs(
                     request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                     video_duration_seconds, video_resolution, video_aspect_ratio,
                     cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key
+                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
              FROM share_request_logs
              WHERE COALESCE(is_health_check, 0) = 0
              ORDER BY created_at DESC, request_id DESC
@@ -26820,7 +26834,7 @@ fn list_recent_share_request_logs(
                     request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                     video_duration_seconds, video_resolution, video_aspect_ratio,
                     cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key
+                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
              FROM (
                  SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
                         request_model, request_agent, requested_model, actual_model, actual_model_source,
@@ -26832,7 +26846,7 @@ fn list_recent_share_request_logs(
                         request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                         video_duration_seconds, video_resolution, video_aspect_ratio,
                         cache_usage_observed, usage_estimated,
-                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key,
+                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version,
                         ROW_NUMBER() OVER (
                             PARTITION BY share_id
                             ORDER BY created_at DESC, request_id DESC
@@ -26935,6 +26949,8 @@ fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<Shar
             })?,
         usage_estimated: row.get::<_, i64>(45)? != 0,
         agent_key: row.get(53)?,
+        client_family: row.get(54)?,
+        client_version: row.get(55)?,
     })
 }
 
@@ -39822,6 +39838,8 @@ pub(crate) mod tests {
             user_country_iso3: None,
             user_email: None,
             agent_key: None,
+            client_family: None,
+            client_version: None,
             media_task_id: None,
             media_status: None,
             video_duration_seconds: None,
@@ -39830,6 +39848,50 @@ pub(crate) mod tests {
             created_at,
             is_health_check: false,
         }
+    }
+
+    #[test]
+    fn share_request_log_keeps_valid_reported_client_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let now = Utc::now().timestamp();
+        let installation_id = "installation-client";
+
+        let mut log = test_share_request_log_entry("req-client", "share-client", now);
+        log.client_family = Some("workbuddy".into());
+        log.client_version = Some("5.11.3".into());
+        upsert_share_request_log_tx(&conn, installation_id, log.clone()).unwrap();
+        // A later revision without client identity keeps what was reported.
+        let mut later = log.clone();
+        later.client_family = None;
+        later.client_version = None;
+        later.usage_revision = 1;
+        upsert_share_request_log_tx(&conn, installation_id, later).unwrap();
+        let mut malformed = test_share_request_log_entry("req-bad-client", "share-client", now);
+        malformed.client_family = Some("Work Buddy".into());
+        malformed.client_version = Some("5.11.3".into());
+        upsert_share_request_log_tx(&conn, installation_id, malformed).unwrap();
+
+        let stored = |request_id: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT client_family, client_version FROM share_request_logs WHERE request_id = ?1",
+                params![request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            stored("req-client"),
+            (Some("workbuddy".into()), Some("5.11.3".into()))
+        );
+        assert_eq!(stored("req-bad-client"), (None, None));
+        let listed = list_global_recent_share_request_logs(&conn, 10).unwrap();
+        let entry = listed
+            .iter()
+            .find(|entry| entry.request_id == "req-client")
+            .unwrap();
+        assert_eq!(entry.client_family.as_deref(), Some("workbuddy"));
+        assert_eq!(entry.client_version.as_deref(), Some("5.11.3"));
     }
 
     #[test]
@@ -56251,6 +56313,8 @@ pub(crate) mod tests {
                     user_country_iso3: None,
                     user_email: None,
                     agent_key: None,
+                    client_family: None,
+                    client_version: None,
                     media_task_id: None,
                     media_status: None,
                     video_duration_seconds: None,
@@ -56444,6 +56508,8 @@ pub(crate) mod tests {
             user_country_iso3: None,
             user_email: Some("stale@example.com".into()),
             agent_key: None,
+            client_family: None,
+            client_version: None,
             media_task_id: None,
             media_status: None,
             video_duration_seconds: None,
