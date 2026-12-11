@@ -665,8 +665,8 @@ mod tests {
         conn.execute(
             "INSERT INTO installations (
                 id, public_key, platform, app_version, owner_email, owner_verified_at,
-                created_at, last_seen_at
-             ) VALUES (?1, ?1, 'linux', '1.0.0', ?2, ?3, ?3, ?3)",
+                created_at, last_seen_at, control_secret_b64
+             ) VALUES (?1, ?1, 'linux', '1.0.0', ?2, ?3, ?3, ?3, 'fixture')",
             params![id, owner, now],
         )
         .unwrap();

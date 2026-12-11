@@ -53146,7 +53146,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_installation_cannot_reclaim_an_old_tombstone() {
+    async fn a_fresh_installation_can_reuse_a_tombstoned_name() {
         let (store, config) = setup_store("released-client-reclaim-claim").await;
         let old_installation = "inst-released-old";
         let new_installation = "inst-released-new";
@@ -53159,10 +53159,15 @@ pub(crate) mod tests {
             "released-alpha",
         )
         .await;
+        let tombstoned_revision;
         {
             let conn = store.conn.lock().await;
             crate::public_hosts::tombstone_subject(&conn, PublicHostKind::Client, old_installation)
                 .expect("tombstone released Client label");
+            tombstoned_revision = crate::public_hosts::get_by_label(&conn, "released-alpha")
+                .expect("read tombstoned label")
+                .expect("tombstoned label")
+                .revision;
             conn.execute(
                 "DELETE FROM installation_client_tunnels WHERE installation_id = ?1",
                 params![old_installation],
@@ -53176,6 +53181,16 @@ pub(crate) mod tests {
         }
 
         let signing_key = insert_signed_installation(&store, new_installation).await;
+        assert!(
+            store
+                .check_client_tunnel_subdomain_availability(
+                    "released-alpha",
+                    Some(new_installation)
+                )
+                .await
+                .unwrap()
+                .available
+        );
         let tunnel = ClientTunnelConfig {
             owner_email: "owner@example.com".into(),
             subdomain: "released-alpha".into(),
@@ -53207,17 +53222,20 @@ pub(crate) mod tests {
                 },
             )
             .await;
-        assert!(matches!(result, Err(AppError::Conflict(_))));
-        assert!(
-            !store
-                .check_client_tunnel_subdomain_availability(
-                    "released-alpha",
-                    Some(new_installation)
-                )
-                .await
-                .unwrap()
-                .available
+        // Only a tombstone is left, so the name is free again (docs/architecture/overview.md).
+        result.expect("a tombstoned Client name can be claimed again");
+        let conn = store.conn.lock().await;
+        let host = crate::public_hosts::get_by_label(&conn, "released-alpha")
+            .expect("read reused label")
+            .expect("reused label");
+        assert_eq!(host.subject_id, new_installation);
+        assert_ne!(
+            host.lifecycle,
+            crate::public_hosts::PublicHostLifecycle::Tombstoned
         );
+        // The revision continues past the tombstone so old web grants cannot revive.
+        assert!(host.revision > tombstoned_revision);
+        drop(conn);
         let _ = std::fs::remove_file(&config.database.path);
     }
 
@@ -56783,7 +56801,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_snapshot_masks_client_ip_except_for_the_router_owner() {
+    async fn dashboard_snapshot_masks_client_ip_except_for_owners() {
         let (store, mut config) = setup_store("dashboard-client-ip").await;
         config.router_owner_email = Some("router-owner@example.com".into());
         insert_installation(&store, "inst-ip").await;
@@ -56805,17 +56823,33 @@ pub(crate) mod tests {
         };
         let proxy = ProxyRegistry::default();
         let masked = store
+            .dashboard_snapshot(&config, &server_geo, &proxy, Some("visitor@example.com"))
+            .await
+            .expect("visitor snapshot");
+        let visitor_client = masked
+            .clients
+            .iter()
+            .find(|client| client.installation.id == "inst-ip")
+            .expect("visitor client");
+        assert_eq!(
+            visitor_client.installation.public_ip.as_deref(),
+            Some("203.0.113.xx")
+        );
+        assert!(!visitor_client.can_open_client_terminal);
+        assert!(!visitor_client.can_open_client_console);
+        // The Client's own owner already knows its address and may operate it.
+        let own = store
             .dashboard_snapshot(&config, &server_geo, &proxy, Some("renter@example.com"))
             .await
-            .expect("renter snapshot");
-        let client = masked
+            .expect("Client owner snapshot");
+        let client = own
             .clients
             .iter()
             .find(|client| client.installation.id == "inst-ip")
             .expect("client");
         assert_eq!(
             client.installation.public_ip.as_deref(),
-            Some("203.0.113.xx")
+            Some("203.0.113.10")
         );
         assert!(client.can_open_client_terminal);
         assert!(client.can_open_client_console);

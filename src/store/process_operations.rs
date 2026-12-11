@@ -535,8 +535,8 @@ mod tests {
         {
             let conn = store.conn.lock().await;
             conn.execute(
-                "INSERT INTO installations (id, public_key, platform, app_version, created_at, last_seen_at)
-                 VALUES ('inst-1', 'pk', 'linux', '1.0.0', ?1, ?1)",
+                "INSERT INTO installations (id, public_key, platform, app_version, created_at, last_seen_at, control_secret_b64)
+                 VALUES ('inst-1', 'pk', 'linux', '1.0.0', ?1, ?1, 'fixture')",
                 params![Utc::now().to_rfc3339()],
             )
             .unwrap();
