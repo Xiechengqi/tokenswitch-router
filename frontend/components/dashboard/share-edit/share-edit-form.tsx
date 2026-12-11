@@ -25,6 +25,7 @@ import {
   type PriceApp,
   type ShareEditDraft,
 } from "./share-edit-draft";
+import type { useSharePolicyEditors } from "./share-policy-editors";
 import { ShareEditMarketFields } from "./share-edit-market-fields";
 import {
   formatShareCeilingParallel,
@@ -87,7 +88,9 @@ export function useShareEditForm({
   t,
   onSaved,
   onClose,
+  policies,
 }: {
+  policies?: ReturnType<typeof useSharePolicyEditors>;
   share: ShareView | null;
   t: TFn;
   onSaved: (result: { appliedSynchronously: boolean }) => Promise<void>;
@@ -334,16 +337,17 @@ export function useShareEditForm({
     descriptionInvalid ||
     tokenInvalid ||
     parallelInvalid ||
-    expiryInvalid || appApiInvalid;
+    expiryInvalid || appApiInvalid || !!policies?.invalid;
 
   const basePatch = buildShareEditPatch(baseDraft, baseShare || liveShare);
   const settingsDirty = shareEditPatchFingerprint(currentPatch) !== shareEditPatchFingerprint(basePatch);
   const capabilityReviewNeeded = !!(baseShare || liveShare).grantCapabilityPolicy
     && needsGrantCapabilityReview(currentPatch, baseDraft.userGrants);
-  const isDirty = settingsDirty;
+  const isDirty = settingsDirty || !!policies?.dirty;
 
   const resetDraft = () => {
     if (!baseDraft || busy) return;
+    policies?.reset();
     settingsAttempt.current = undefined;
     const latest = share ? buildShareEditDraft(share) : baseDraft;
     if (share) setBaseShare(share);
@@ -375,6 +379,17 @@ export function useShareEditForm({
         });
         if (!reviewed || session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
         attempt = settingsAttempt.current = reviewed;
+      }
+      if (policies?.dirty) {
+        await policies.save((bundles) => {
+          if (session === sessionRef.current) setNotice(translate("dashboard.providerFilter.saved", { bundles: bundles.join(", ") }));
+        });
+        if (session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
+        if (!settingsDirty) {
+          onClose();
+          await onSaved({ appliedSynchronously: true }).catch(() => undefined);
+          return;
+        }
       }
       if (settingsDirty || capabilityReviewNeeded) {
         attempt ??= prepareSettingsAttempt({

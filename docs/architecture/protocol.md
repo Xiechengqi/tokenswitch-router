@@ -378,9 +378,9 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 ### 供应商模型策略与 Share 请求准入
 
-Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定展示这些字段，Owner 可以选择开放的 API，并从有管理权限的 Client 控制台进入供应商编辑器。
+Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定展示这些字段，Owner 可以选择开放的 API，并在 Share 弹窗内编辑绑定供应商的完整模型策略。每个 Bundle 使用一个仅显示策略字段的 Client 内嵌表单，沿用控制台票据和工作区权限。父子窗口校验对端窗口、origin、Share 与 Bundle，保存回执另绑定请求 ID。供应商按自身版本保存，再提交独立的 Share 设置补丁。只读访问、旧版或离线 Client 展示最近发布的策略。
 
-透传可包含 `requestFilter`，例如 `{"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["gpt-5"]}}`。省略规则和空黑名单均允许所有 ID。白名单至少包含一个 ID。模型 ID 去除首尾空白、区分大小写、精确匹配，每个最多 256 字节，每份名单最多 100 个不同 ID，禁止通配符和控制字符。Gemini 的资源路径使用 `models/` 后的 ID。固定上游使用 `{"mode":"single","upstreamModel":"…"}`。名单在模型别名和上游映射之前执行。
+透传可包含 `requestFilter`，例如 `{"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["gpt-5"]}}`。编辑时默认显示黑名单；两种名单留空都会省略规则，表示全透传。在线协议中，省略规则和空黑名单均允许所有 ID，显式白名单至少包含一个 ID。模型 ID 去除首尾空白、区分大小写、精确匹配，每个最多 256 字节，每份名单最多 100 个不同 ID，禁止通配符和控制字符。Gemini 的资源路径使用 `models/` 后的 ID。固定上游使用 `{"mode":"single","upstreamModel":"…"}`。名单在模型别名和上游映射之前执行。
 
 Client 对模型限制返回 HTTP 403、`x-tokenswitch-error-code: provider_requested_model_filtered`、`x-tokenswitch-error-scope: provider` 和 `x-tokenswitch-upstream-sent: 0`。最后一个标记表示该模型请求尚未发往供应商。Router 收到完整标记后继续尝试同一路由的候选，熔断器保持中立。目录按各合格目标的实际规则裁剪。WebSocket 建连后的拒绝通过当前连接中的错误事件报告。
 

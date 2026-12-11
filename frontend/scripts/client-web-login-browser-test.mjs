@@ -16,6 +16,23 @@ const temporary = await mkdtemp(resolve(tmpdir(), "client-web-login-"));
 const tickets = new Map();
 const tokens = new Set();
 const calls = [];
+const policyWrites = [];
+let shareIds = ["share"];
+const apps = ["claude", "codex", "gemini"];
+const bundle = {
+  id: "supplier", familyId: "family.custom_http", revision: 1, name: "Supplier", modelPolicyScope: "global",
+  testApp: "codex", surfaceTestModels: {}, transport: {}, supportedApps: apps, enabledApps: ["codex"],
+  credentialConfigured: true, credentialSlots: [], surfaces: Object.fromEntries(apps.map(app => [app, {
+    app, profileId: app + ".custom_http", revision: 1, providerType: "custom", providerTypeId: "custom",
+    provider: { id: "supplier", name: "Supplier", settingsConfig: {
+      env: app === "codex" ? { OPENAI_BASE_URL: "https://example.invalid/v1" } : {}, modelMapping: { mode: "passthrough" },
+    } },
+    customBinding: { upstreamProtocol: {codex:"open_ai_responses", claude:"anthropic_messages", gemini:"gemini_native"}[app],
+      authScheme: app === "gemini" ? "api_key" : "bearer" },
+    identity: { status: "bound" }, credentialConfigured: app === "codex",
+    credentialSlots: app === "codex" ? ["/settingsConfig/apiKey"] : [],
+  } ])),
+};
 let clientOrigin;
 let providerOrigin;
 let browser;
@@ -70,6 +87,24 @@ const client = createServer(async (request, response) => {
         providerContract: { version: 2, minSupported: 2, maxSupported: 2 },
         runtime: { enableWebTerminal: true }, auth: { authenticated: true },
       });
+      if (path === "/web-api/invoke/get_provider_bundle") return json(response, 200, bundle);
+      if (path === "/web-api/invoke/get_provider_bundle_delete_preview") return json(response, 200, {
+        bundleId: bundle.id, revision: bundle.revision, shareIds, blocked: shareIds.length > 0,
+      });
+      if (path === "/web-api/invoke/upsert_provider_bundle") {
+        const { bundle: write } = await body(request);
+        if (write.expectedRevision !== bundle.revision) return json(response, 409, {message:"Provider revision conflict"});
+        policyWrites.push(write);
+        bundle.revision++;
+        bundle.modelPolicyScope = write.modelPolicyScope;
+        for (const surface of Object.values(bundle.surfaces)) {
+          const policy = write.modelPolicyScope === "global" ? write : write.surfaces.find(row => row.app === surface.app);
+          surface.revision = bundle.revision;
+          surface.provider.settingsConfig.modelMapping = { mode: policy.modelPolicy,
+            upstreamModel: policy.upstreamModel, requestFilter: policy.requestFilter };
+        }
+        return json(response, 200, bundle);
+      }
       if (path === "/web-api/terminal/stream") {
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.write('event: terminal\ndata: {"t":"rb"}\n\nevent: terminal\ndata: {"t":"re"}\n\n');
@@ -83,8 +118,9 @@ const client = createServer(async (request, response) => {
     }
     const file = resolve(clientDist, `.${path === "/" ? "/index.html" : path}`);
     if (!file.startsWith(`${resolve(clientDist)}${sep}`)) return response.writeHead(404).end();
+    const asset = await readFile(file);
     response.writeHead(200, { "content-type": contentTypes[extname(file)] || "application/octet-stream" });
-    response.end(await readFile(file));
+    response.end(asset);
   } catch { response.writeHead(500).end(); }
 });
 const parent = createServer(async (request, response) => {
@@ -108,10 +144,19 @@ try {
   const parentOrigin = `http://router.test:${await listen(parent)}`;
   const entry = `import React from 'react'; import {createRoot} from 'react-dom/client';
     import {ClientConsoleIframe} from ${JSON.stringify(resolve(frontend, "components/dashboard/client-console/client-console-iframe.tsx"))};
+    import {ShareEditDialog} from "@/components/dashboard/share-edit-dialog";
+    function PolicyDialog() {
+      const [open, setOpen] = React.useState(true);
+      const share = {shareId:"share", shareName:"Supplier", installationId:"client", canManage:true, canEditSettings:true,
+        bindings:{codex:"supplier"}, support:{codex:true}, appType:"codex", expiresAt:"2099-12-31T23:59:59Z", parallelLimit:-1, tokenLimit:-1,
+        appProviders:{codex:[{id:"supplier", app:"codex", bundleId:"supplier", name:"Supplier", enabled:true, modelPolicyScope:"global", modelPolicy:{mode:"passthrough"}}]}};
+      return open ? <ShareEditDialog share={share} policyClient={{clientId:"client",url:${JSON.stringify(clientOrigin)}}}
+        onClose={()=>setOpen(false)} onSaved={async()=>{}}/> : <button onClick={()=>setOpen(true)}>Reopen</button>;
+    }
     localStorage.setItem('tokenswitch_router_auth_v2',JSON.stringify({accessToken:'router-long-lived-token',email:'owner@example.test',expiresAt:'2100-01-01',loginEpoch:'login'}));
     const terminal = location.pathname !== '/console';
     const url = new URL(terminal ? '/?view=terminal&embed=1' : '/oauth-link', ${JSON.stringify(clientOrigin)}).href;
-    createRoot(document.getElementById('root')).render(React.createElement(ClientConsoleIframe,{window:{id:'one',clientId:'client',kind:terminal?'terminal':'console',url,title:'Client',reloadKey:0}}));`;
+    createRoot(document.getElementById('root')).render(location.pathname === "/policy" ? <PolicyDialog/> : React.createElement(ClientConsoleIframe,{window:{id:'one',clientId:'client',kind:terminal?'terminal':'console',url,title:'Client',reloadKey:0}}));`;
   await build({ stdin: { contents: entry, resolveDir: frontend, loader: "tsx" }, outfile: resolve(temporary, "app.js"), bundle: true,
     define: { "process.env.NODE_ENV": '"production"' }, jsx: "automatic", plugins: [{ name: "fixture-contexts", setup(builder) {
       builder.onResolve({ filter: /^@\// }, (args) => {
@@ -119,7 +164,7 @@ try {
         return builder.resolve(`./${args.path.slice(2)}`, { resolveDir: frontend, kind: args.kind });
       });
       builder.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({ contents: args.path.includes("locale-provider")
-        ? "export function useLocaleText(){return {t:(key)=>key}}"
+        ? "export function useLocaleText(){return {locale:'en',t:(key)=>key}}"
         : "export function consoleWindowKindLabelKey(kind){return kind}" }));
     } }] });
   browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox", "--no-proxy-server",
@@ -157,6 +202,68 @@ try {
   assert.equal(await popup.evaluate(() => window.opener === null && document.referrer === ""), true);
   assert.equal(page.url(), parentOrigin + "/console");
   assert.ok(await link.isVisible());
+  await page.goto(parentOrigin + "/policy");
+  const dialog = page.getByRole("dialog");
+  const policy = dialog.frameLocator("iframe");
+  const filters = policy.getByRole("tablist", { name: "Request model filter" });
+  await filters.waitFor();
+  assert.equal(await filters.getByRole("tab").count(), 2);
+  assert.equal(await filters.getByRole("tab", {name:"Denylist"}).getAttribute("aria-selected"), "true");
+  await filters.getByRole("tab", {name:"Allowlist"}).click();
+  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).fill("model-A");
+  await dialog.getByRole("button", {name:"common.save",exact:true}).click();
+  const reopen = page.getByRole("button", {name:"Reopen"});
+  await reopen.waitFor();
+  assert.equal(page.url(), parentOrigin + "/policy");
+  assert.deepEqual(policyWrites.map(write => [write.id, write.expectedRevision, write.requestFilter]), [
+    ["supplier", 1, {mode:"allowlist",models:["model-A"]}],
+  ]);
+  await reopen.click();
+  assert.equal(await filters.getByRole("tab", { name:"Allowlist" }).getAttribute("aria-selected"), "true");
+  await policy.getByRole("button", {name:/model-A/}).click();
+  await dialog.getByRole("button", {name:"common.save",exact:true}).click();
+  await reopen.waitFor();
+  assert.equal(policyWrites.length, 2);
+  assert.equal(policyWrites[1].requestFilter, undefined);
+  await reopen.click();
+  assert.equal(await filters.getByRole("tab", {name:"Denylist"}).getAttribute("aria-selected"), "true");
+  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).fill("discard");
+  await dialog.getByRole("button", {name:"common.cancel",exact:true}).click();
+  await reopen.waitFor();
+  assert.equal(policyWrites.length, 2);
+  await reopen.click();
+  await policy.getByRole("tab", {name:"Per App",exact:true}).click();
+  await filters.nth(2).waitFor();
+  assert.equal(await filters.count(), 3);
+  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).nth(1).fill("codex-only");
+  await dialog.getByRole("button", {name:"common.save",exact:true}).click();
+  await reopen.waitFor();
+  assert.equal(policyWrites[2].modelPolicyScope, "per_app");
+  assert.deepEqual(policyWrites[2].surfaces.find(s => s.app === "codex").requestFilter, {mode:"denylist", models:["codex-only"]});
+  assert.equal(policyWrites[2].surfaces.find(s => s.app === "claude").requestFilter, undefined);
+  await reopen.click();
+  await policy.getByRole("tab", {name:"Global",exact:true}).click();
+  const merge = policy.getByRole("group", {name:"Unify model policies"});
+  await merge.getByRole("radio", {name:/codex-only/}).check();
+  await merge.getByRole("button", {name:"Use global policy"}).click();
+  await policy.getByRole("tab", {name:"Fixed model",exact:true}).click();
+  await policy.getByRole("textbox", {name:"Actual upstream model"}).fill("upstream-X");
+  await dialog.getByRole("button", {name:"common.save",exact:true}).click();
+  await reopen.waitFor();
+  assert.deepEqual([policyWrites[3].modelPolicyScope, policyWrites[3].modelPolicy, policyWrites[3].upstreamModel,
+    policyWrites[3].requestFilter], ["global", "single", "upstream-X", undefined]);
+  await reopen.click();
+  await policy.getByRole("textbox", {name:"Actual upstream model"}).fill("unbound-model");
+  shareIds = [];
+  await dialog.getByRole("button", {name:"common.save",exact:true}).click();
+  await dialog.getByText("The bound Provider is unavailable. Reload the policy to check the current binding.").waitFor();
+  assert.equal(policyWrites.length, 4);
+  assert.equal(await policy.getByRole("textbox", {name:"Actual upstream model"}).inputValue(), "unbound-model");
+  await dialog.getByRole("button", {name:"common.cancel",exact:true}).click();
+  await reopen.click();
+  await dialog.getByText("dashboard.providerFilter.unavailable").waitFor();
+  assert.equal(await dialog.locator("iframe").isVisible(), false);
+  console.log("PASS inline Share editing preserves filter and scope choices, and rejects a changed provider binding");
   assert.deepEqual(errors, []);
   console.log("Client owner login, terminal stream, logout and manually opening the provider sign-in tab passed.");
 } finally {

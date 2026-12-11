@@ -36,7 +36,6 @@ function Harness() {
   const { t } = useLocaleText();
   const [share, setShare] = React.useState(initial);
   const [full, setFull] = React.useState(false);
-  const [providerOpen, setProviderOpen] = React.useState(false);
   const onClose = React.useCallback(() => { window.closedCount++; setShare(null); }, []);
   const onSaved = React.useCallback(async result => { if (result.appliedSynchronously) window.savedCount++; }, []);
   const form = useShareEditForm({ share, t, onClose, onSaved });
@@ -66,11 +65,8 @@ function Harness() {
       support: { claude: true, codex: true }, appProviders: { claude: [provider("claude")], codex: [provider("codex")] } });
     setFull(true);
   };
-  if (full) return <>
-    <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved} suspended={providerOpen}
-      onEditProvider={share?.shareId === "filter-share" ? id => { window.editBundle = id; setProviderOpen(true); } : undefined} />
-    {providerOpen && <button onClick={() => setProviderOpen(false)}>Return to Share</button>}
-  </>;
+  if (full) return <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved}
+    policyClient={share?.shareId === "filter-share" ? { clientId: "client", url: "http://localhost:" + location.port + "/policy-frame" } : undefined} />;
   if (!share || !form) return <div>Closed</div>;
   return <div data-editor>
     <ShareUserGrantsEditor value={form.draft.userGrants} ownerEmail={share.ownerEmail}
@@ -89,6 +85,26 @@ const bundle = await build({ stdin: { contents: source, loader: "tsx", resolveDi
   define: { "process.env.NODE_ENV": '"production"' }, tsconfig: root + "tsconfig.json" });
 const server = createServer((request, response) => {
   response.setHeader("Content-Type", request.url === "/app.js" ? "text/javascript" : "text/html");
+  if (request.url.startsWith("/policy-frame?")) {
+    return response.end(`<input aria-label="Model ID"><script>
+      const p = new URLSearchParams(location.search);
+      const origin = p.get("routerOrigin"), channel = "cc-share-model-policy-v1";
+      const shareId = p.get("policyShare"), bundleId = p.get("policyBundle");
+      const send = msg => parent.postMessage({channel, shareId, bundleId, ...msg}, origin);
+      const state = () => send({ type: "state", dirty: !!document.querySelector("input").value, valid: true, height: 55 });
+      document.querySelector("input").oninput = state;
+      window.onmessage = e => {
+        if (e.source !== parent || e.origin !== origin || e.data.channel !== channel || e.data.type !== "save") return;
+        const input = document.querySelector("input");
+        if (input.value === "reject") return send({type:"result", requestId:e.data.requestId, ok:false, message:"Provider revision conflict"});
+        localStorage.setItem("savedPolicy", input.value);
+        input.value = "";
+        state();
+        send({type:"result", requestId:e.data.requestId, ok:true});
+      };
+      state();
+    </script>`);
+  }
   response.end(request.url === "/app.js" ? bundle.outputFiles[0].text
     : '<html><body><div id="root"></div><script src="/app.js"></script></body></html>');
 });
@@ -416,16 +432,19 @@ try {
   console.log("PASS App edits require Client support and preserve a selected Provider-disabled App");
 
   await page.evaluate(() => window.policyDialog());
-  await page.getByText("Global", { exact: true }).waitFor();
-  await page.getByText(/Denylist · retired/).waitFor();
+  const policyFrame = page.frameLocator('iframe[title="Provider model policy · supply"]');
+  const policyInput = policyFrame.getByRole("textbox", { name: "Model ID" });
+  await policyInput.waitFor();
+  assert.equal(await page.locator('iframe[title^="Provider model policy"]').count(), 1);
   await page.getByText("Codex supplier", { exact: true }).waitFor();
   assert.equal(await page.getByText("account@example.test", { exact: true }).count(), 0);
   const description = page.getByPlaceholder("Share description");
   await description.fill("Unsaved Share description");
-  await page.getByRole("button", { name: "Edit Provider in Client" }).click();
-  assert.equal(await page.evaluate(() => window.editBundle), "supply");
-  await page.getByRole("button", { name: "Return to Share" }).click();
+  await policyInput.fill("reject");
+  await page.getByRole("button", { name: "Save", exact:true }).click();
+  await page.getByText("Provider revision conflict", { exact:true }).waitFor();
   assert.equal(await description.inputValue(), "Unsaved Share description");
+  await policyInput.fill("chosen-model");
   const beforeMigration = writes.length;
   await page.getByRole("button", { name: "Preview migration" }).click();
   await page.getByRole("button", { name: "Complete migration" }).click();
@@ -434,7 +453,26 @@ try {
     migration: { app: "codex", token: "preview-receipt" } }]);
   assert.equal(writes.length, beforeMigration);
   assert.equal(await description.inputValue(), "Unsaved Share description");
-  console.log("PASS global policy links to its bundle, preserves the Share draft and migrates legacy rules independently");
+  await page.getByRole("button", { name: "Save", exact:true }).click();
+  await description.waitFor({state:"hidden"});
+  assert.equal(writes.length, beforeMigration + 1);
+  assert.deepEqual(writes.at(-1).patch, {description:"Unsaved Share description"});
+  await page.evaluate(() => window.policyDialog());
+  await policyInput.fill("policy-only");
+  assert.equal(await policyInput.evaluate((el) => el.ownerDocument.defaultView.localStorage.getItem("savedPolicy")), "chosen-model");
+  await page.getByRole("button", { name: "Save", exact:true }).click();
+  await policyInput.waitFor({state:"hidden"});
+  assert.equal(writes.length, beforeMigration + 1, "policy-only save must not send an empty Share patch");
+  await page.evaluate(() => window.policyDialog());
+  await policyInput.fill("discard");
+  await page.getByRole("button", { name: "Reset", exact:true }).click();
+  await page.waitForFunction(() => document.querySelector('iframe[title^="Provider model policy"]') && !document.querySelector('iframe[title^="Provider model policy"]').hidden);
+  assert.equal(await policyInput.inputValue(), "");
+  assert.equal(await policyInput.evaluate((el) => el.ownerDocument.defaultView.localStorage.getItem("savedPolicy")), "policy-only");
+  await policyInput.fill("cancel");
+  await page.getByRole("button", { name: "Cancel", exact:true }).click();
+  await policyInput.waitFor({state:"hidden"});
+  console.log("PASS the inline model policy saves and resets with the Share form and keeps rejected drafts open");
 
   const standalone = await page.evaluate(() => ({ ...window.shareFixture, grantCapabilityPolicy: true }));
   const auth = { authenticated: true, canManage: true, user: { email: standalone.ownerEmail } };

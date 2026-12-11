@@ -23,8 +23,7 @@ import {
 } from "@/components/dashboard/board-share-view";
 import { ClientShareRecoveryCards, useClientShareRecoveryCount } from "./client-share-market";
 import { ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
-import { clientOpsAccess } from "@/components/dashboard/client-ops";
-import { useClientConsole } from "@/components/dashboard/client-console";
+import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
 import { ClientRemovalSchedule, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
@@ -623,14 +622,6 @@ export function ClientBoard({
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
   const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
-  const { windows, openConsole } = useClientConsole();
-  const [providerConsoleId, setProviderConsoleId] = React.useState("");
-  const editingProvider = !!providerConsoleId && windows.some((window) =>
-    window.clientId === providerConsoleId && window.kind === "console" && window.activated && window.state !== "minimized"
-  );
-  React.useEffect(() => {
-    if (providerConsoleId && !editingProvider) setProviderConsoleId("");
-  }, [providerConsoleId, editingProvider]);
   const [connectShare, setConnectShare] = React.useState<ShareView | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
@@ -1049,22 +1040,7 @@ export function ClientBoard({
   const policyClient = currentEditingShare?.installationId
     ? clientById.get(currentEditingShare.installationId)
     : undefined;
-  const editProvider = policyClient && clientOpsAccess(policyClient, false).console
-    ? (bundleId: string) => {
-        const clientId = policyClient.rental?.controlId || policyClient.installation.id;
-        const url = new URL(clientTunnelDisplayUrl(policyClient.clientTunnel?.tunnelUrl));
-        url.searchParams.set("view", "providers");
-        url.searchParams.set("editBundle", bundleId);
-        setProviderConsoleId(clientId);
-        openConsole({
-          clientId,
-          kind: "console",
-          reloadOnOpen: true,
-          url: url.toString(),
-          title: policyClient.clientTunnel?.subdomain || bundleId,
-        });
-      }
-    : undefined;
+  const policyEditorClient = policyClientForShare(policyClient);
   const connectShareId = connectShare?.shareId || "";
   const currentConnectShare = connectShareId ? shareById.get(connectShareId) || null : null;
   const selectedClientUrl = clientTunnelDisplayUrl(selectedClient?.clientTunnel?.tunnelUrl);
@@ -1469,7 +1445,7 @@ export function ClientBoard({
         </div>
       ) : null}
 
-      <Drawer.Backdrop isOpen={!!selectedClient && !editingProvider} onOpenChange={closeClientDrawer}>
+      <Drawer.Backdrop isOpen={!!selectedClient} onOpenChange={closeClientDrawer}>
         <Drawer.Content placement="right">
           <Drawer.Dialog className={drawerDialogClassName}>
             <Drawer.CloseTrigger />
@@ -1572,7 +1548,7 @@ export function ClientBoard({
         </Drawer.Content>
       </Drawer.Backdrop>
 
-      <Drawer.Backdrop isOpen={!!selectedShare && !editingProvider} onOpenChange={closeShareDrawer}>
+      <Drawer.Backdrop isOpen={!!selectedShare} onOpenChange={closeShareDrawer}>
         <Drawer.Content placement="right">
           <Drawer.Dialog className={drawerDialogClassName}>
             <Drawer.CloseTrigger />
@@ -1619,8 +1595,7 @@ export function ClientBoard({
 
       <ShareEditDialog
         share={currentEditingShare}
-        onEditProvider={editProvider}
-        suspended={editingProvider}
+        policyClient={policyEditorClient}
         onClose={closeEditShare}
         onSaved={handleSaved}
       />
