@@ -4,7 +4,6 @@ import * as React from "react";
 import { EmptyBlock, ShareUserLimitsTable } from "@/components/dashboard/drawer-panels";
 import {
   expiryTitle,
-  isOfficialRuntime,
   isUnlimitedParallelLimit,
   isUnlimitedTokenLimit,
   type TFn,
@@ -16,11 +15,8 @@ import {
 } from "./share-ceiling-bar";
 import { getShareUserLimitStatus } from "@/lib/api";
 import { useShareUserUsageBreakdown } from "@/lib/use-share-user-usage-breakdown";
-import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { shareProviderSupportedApps, resolveShareCoreApp, SHARE_APP_LABELS } from "@/lib/share-app";
+import { shareProviderSupportedApps, resolveShareCoreApp } from "@/lib/share-app";
 import type {
-  ShareAppRuntimes,
-  ShareUpstreamProvider,
   ShareUserGrant,
   ShareUserLimitStatusRow,
   ShareView,
@@ -45,19 +41,6 @@ function activeUserLimitGrants(share: ShareView): ShareUserGrant[] {
       if (right.role === "owner") return 1;
       return left.email.localeCompare(right.email);
     });
-}
-
-function looksLikeEmail(value: string) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
-}
-
-function providerHint(runtime?: ShareUpstreamProvider) {
-  if (!runtime) return "";
-  if (isOfficialRuntime(runtime)) return "Official";
-  if (runtime.providerName?.trim()) return "";
-  const hint = String(runtime.apiUrl || runtime.kind || "").trim();
-  if (!hint || looksLikeEmail(hint)) return "";
-  return hint;
 }
 
 export function ShareEditReadView({
@@ -147,38 +130,6 @@ export function ShareEditReadView({
       ) : null}
 
       <ShareEditSection title={t("dashboard.shareEdit.section.market")}>
-        <div className="grid grid-cols-3 gap-2">
-          {boundApps.map((app) => {
-            const runtime = share.appRuntimes?.[app as keyof ShareAppRuntimes];
-            const hint = providerHint(runtime);
-            const enabled = !(share.support && share.support[app] === false);
-            return (
-              <div
-                key={app}
-                className={`min-w-0 rounded-xl px-3 py-2.5 ${
-                  enabled ? "bg-emerald-50 text-slate-900" : "bg-slate-50 text-slate-500"
-                }`}
-              >
-                <div className="flex min-w-0 items-start gap-2">
-                  <ShareAppLogo app={app} size={16} className={enabled ? undefined : "opacity-60"} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <span className={`text-sm font-medium ${enabled ? "text-slate-900" : "text-slate-500"}`}>
-                        {SHARE_APP_LABELS[app]} API
-                      </span>
-                      {runtime?.providerName && !looksLikeEmail(runtime.providerName) ? (
-                        <span className="truncate text-xs text-slate-500">{runtime.providerName}</span>
-                      ) : null}
-                    </div>
-                    <div className={`mt-0.5 whitespace-normal break-all text-[11px] ${enabled ? "text-slate-500" : "text-slate-400"}`}>
-                      {hint}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
         <ShareProviderPolicies share={share} t={t} />
         <ShareRequestedModelBlocksPanel shareId={share.shareId} editable={false} t={t} />
       </ShareEditSection>

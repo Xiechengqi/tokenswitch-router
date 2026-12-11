@@ -57,12 +57,12 @@ function Harness() {
     configuredSupport: { claude: true, codex: true, gemini: false },
     appProviders: { claude: [{ id: "claude-provider", app: "claude", enabled: true, isCurrent: true }] },
   }); setFull(true); };
-  window.policyDialog = () => {
+  window.policyDialog = (overrides = {}) => {
     const policy = { mode: "passthrough", requestFilter: { mode: "denylist", models: ["retired"] } };
     const provider = app => ({ app, id: app, name: app === "claude" ? "account@example.test" : "Codex supplier", enabled: true, bundleId: "supply",
       modelPolicyScope: "global", modelPolicy: policy });
     setShare({ ...structuredClone(initial), shareId: "filter-share", bindings: { claude: "claude", codex: "codex" },
-      support: { claude: true, codex: true }, appProviders: { claude: [provider("claude")], codex: [provider("codex")] } });
+      support: { claude: true, codex: true }, appProviders: { claude: [provider("claude")], codex: [provider("codex")] }, ...overrides });
     setFull(true);
   };
   if (full) return <ShareEditDialog share={share} onClose={onClose} onSaved={onSaved}
@@ -473,6 +473,11 @@ try {
   await page.getByRole("button", { name: "Cancel", exact:true }).click();
   await policyInput.waitFor({state:"hidden"});
   console.log("PASS the inline model policy saves and resets with the Share form and keeps rejected drafts open");
+  // Pass a built tokenswitch-client web-dist to exercise both Web applications together.
+  if (process.argv[2]) {
+    const { testShareInterfaces } = await import("./share-interfaces-browser-fixture.mjs");
+    await testShareInterfaces(page, process.argv[2], writes);
+  }
 
   const standalone = await page.evaluate(() => ({ ...window.shareFixture, grantCapabilityPolicy: true }));
   const auth = { authenticated: true, canManage: true, user: { email: standalone.ownerEmail } };

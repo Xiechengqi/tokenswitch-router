@@ -108,6 +108,7 @@ export function useShareEditForm({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
+  const [savedPolicyBundles, setSavedPolicyBundles] = React.useState<string[]>([]);
   const [remoteRefreshPending, setRemoteRefreshPending] = React.useState(false);
   // `unconfirmed`: the PATCH outcome is unknown (lost response, 5xx, 408), so
   // the receipt decides whether it landed. `error` is that PATCH failure.
@@ -125,6 +126,7 @@ export function useShareEditForm({
   const sessionRef = React.useRef(0);
   React.useEffect(() => {
     sessionRef.current += 1;
+    setSavedPolicyBundles([]);
     savingRef.current = false;
     settingsAttempt.current = undefined;
     setBusy(false);
@@ -348,6 +350,7 @@ export function useShareEditForm({
   const resetDraft = () => {
     if (!baseDraft || busy) return;
     policies?.reset();
+    setSavedPolicyBundles([]);
     settingsAttempt.current = undefined;
     const latest = share ? buildShareEditDraft(share) : baseDraft;
     if (share) setBaseShare(share);
@@ -382,7 +385,7 @@ export function useShareEditForm({
       }
       if (policies?.dirty) {
         await policies.save((bundles) => {
-          if (session === sessionRef.current) setNotice(translate("dashboard.providerFilter.saved", { bundles: bundles.join(", ") }));
+          if (session === sessionRef.current) setSavedPolicyBundles((previous) => Array.from(new Set([...previous, ...bundles])));
         });
         if (session !== sessionRef.current || !sameLoginContext(auth, readAuthState())) return;
         if (!settingsDirty) {
@@ -446,7 +449,7 @@ export function useShareEditForm({
     locked,
     remoteRefreshPending,
     error,
-    notice,
+    notice: [savedPolicyBundles.length > 0 && translate("dashboard.providerFilter.saved", { bundles: savedPolicyBundles.join(", ") }), notice].filter(Boolean).join(" "),
     descriptionLength,
     descriptionInvalid,
     tokenInvalid,
