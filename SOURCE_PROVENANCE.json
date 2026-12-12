@@ -20,7 +20,8 @@
     {
       "id": "tokenswitch-provider-presentation-v1",
       "repository": "tokenswitch-client (reviewed, explicit frozen release export)",
-      "license": "MIT",
+      "license": "MIT (catalog and LobeHub assets)",
+      "assetSources": { "muse": "https://muse.ai/images/favicon/app-squiggle.svg" },
       "copyright": "Copyright LobeHub; Copyright (c) 2025 Jason Young (historical collection adaptations); repository-owned Custom Provider icon",
       "scope": ["assets/provider-presentation.json", "frontend/lib/generated/provider-presentation.json"],
       "technicalInput": false,

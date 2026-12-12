@@ -14,6 +14,10 @@ hash; no build, test or runtime reads another checkout or fetches icon URLs.
 Historical MIT-licensed icon collection adaptations retain
 Copyright (c) 2025 Jason Young; this attribution does not add a technical input.
 
+Muse Code uses the Meta mark displayed on its subscription product page. The
+`muse` asset for Muse Web is the favicon published by Meta on muse.ai.
+[Muse Code product page](https://dev.meta.ai/products/muse-code) · [Muse Web favicon](https://muse.ai/images/favicon/app-squiggle.svg)
+
 Some built-in request moderation rules in `src/request_moderation/builtin.rs`
 are adapted from two MIT-licensed projects, and each adapted rule names its
 source in its `source` field:

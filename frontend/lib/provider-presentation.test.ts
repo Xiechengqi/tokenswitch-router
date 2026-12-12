@@ -39,6 +39,23 @@ test("one Bundle exposes one logo and one market category with multiple App APIs
   assert.deepEqual(listingFamilyTabs([listing]).map((tab) => tab.value), ["minimax"]);
 });
 
+test("Muse Code and Muse Web use distinct logos and one Muse market filter", () => {
+  const [code, web] = ["family.muse_oauth", "family.muse_web"].map((familyId): PublicProviderIdentity => {
+    const fixture = fixtures.find((item: { name: string }) => item.name === familyId);
+    assert.ok(fixture, familyId);
+    return fixture.appProviders.codex[0].providerIdentity;
+  });
+  const render = (id: PublicProviderIdentity) =>
+    renderToStaticMarkup(createElement(ShareProviderLogo, { provider: { providerIdentity: id } }));
+  assert.equal(providerLogo(code)?.key, "meta");
+  assert.match(render(code), /<title>Meta<\/title>/);
+  assert.equal(providerLogo(web)?.key, "muse");
+  assert.match(render(web), /<img[^>]+src="data:image\/svg\+xml;base64,/);
+  const listings = [code, web].map((providerIdentity) => ({ providerIdentity }) as ShareMarketListing);
+  assert.deepEqual(listingFamilyTabs(listings), [{ value: "muse", count: 2 }]);
+  assert.equal(providerCategoryIdentity("muse", "zh-CN").icon, "muse");
+});
+
 test("saved logo/color override never changes category, unknown icon is neutral", () => {
   const override = { ...identity, icon: "OpenAI", iconColor: "#123456" };
   assert.equal(providerLogo(override)?.key, "openai");

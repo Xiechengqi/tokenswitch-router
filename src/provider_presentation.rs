@@ -144,14 +144,20 @@ pub fn aggregate(
     }) {
         return neutral("unknown");
     }
+    let use_family_icon = match identity.family_id.as_str() {
+        "family.muse_oauth" | "family.muse_web" => identity
+            .icon
+            .as_deref()
+            .is_none_or(|icon| icon.trim().is_empty()),
+        "family.devin_oauth" => identity.icon.as_deref().is_none_or(|icon| icon == "custom"),
+        _ => false,
+    };
     PublicProviderIdentity {
         schema_version: 1,
         family_id: Some(identity.family_id.clone()),
         category: identity.category.clone(),
         display_name: identity.display_name.clone(),
-        icon: if identity.family_id == "family.devin_oauth"
-            && identity.icon.as_deref().is_none_or(|icon| icon == "custom")
-        {
+        icon: if use_family_icon {
             catalog()
                 .families
                 .get(&identity.family_id)
@@ -281,6 +287,35 @@ mod tests {
             let identity = aggregate(&bindings, &apps);
             assert_eq!(identity.category, "devin");
             assert_eq!(identity.icon.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn muse_shares_default_missing_icons_and_keep_explicit_choices() {
+        let fixtures = fixtures();
+        for (family, default_icon) in [("family.muse_oauth", "meta"), ("family.muse_web", "muse")] {
+            let fixture = fixtures.iter().find(|f| f["name"] == family).unwrap();
+            let bindings = serde_json::from_value(fixture["bindings"].clone()).unwrap();
+            let mut apps: ShareAppProviders =
+                serde_json::from_value(fixture["appProviders"].clone()).unwrap();
+            for (saved, expected) in [
+                (None, default_icon),
+                (Some("  "), default_icon),
+                (Some("custom"), "custom"),
+                (Some("openai"), "openai"),
+            ] {
+                for p in apps
+                    .claude
+                    .iter_mut()
+                    .chain(&mut apps.codex)
+                    .chain(&mut apps.gemini)
+                {
+                    p.provider_identity.as_mut().unwrap().icon = saved.map(str::to_owned);
+                }
+                let public = aggregate(&bindings, &apps);
+                assert_eq!(public.category, "muse");
+                assert_eq!(public.icon.as_deref(), Some(expected));
+            }
         }
     }
 

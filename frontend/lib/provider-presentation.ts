@@ -16,7 +16,8 @@ export function providerCategoryLabel(category: ShareProviderCategory, locale: A
 
 /** A stand-in identity for a whole category, so its filter tab can show the category's logo. */
 export function providerCategoryIdentity(category: ShareProviderCategory, locale: AppLocale): PublicProviderIdentity {
-  const family = Object.values(catalog.families).find((item) => item.category === category);
+  const families = Object.values(catalog.families).filter((item) => item.category === category);
+  const family = families.find((item) => item.icon === category) ?? families[0];
   return {
     schemaVersion: 1,
     category,
