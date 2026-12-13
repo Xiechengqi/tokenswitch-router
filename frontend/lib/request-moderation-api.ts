@@ -16,7 +16,10 @@ export type GuardKeyAction = "keep" | "set" | "clear";
 export type RuleTier = "strict" | "signal";
 export type RuleStatus = "disabled" | "trial" | "active";
 export type SampleExpect = "block" | "signal" | "allow";
-export type EventStatusFilter = "counted" | "revoked" | "appeal_pending" | "observed" | "blocked";
+export const COUNT_POLICIES = ["auto", "manual", "none"] as const;
+export type CountPolicy = (typeof COUNT_POLICIES)[number];
+export type CountStatus = "counted" | "pending" | "duplicate" | "exempt" | "observed" | "expired" | "revoked" | "legacy";
+export type EventStatusFilter = "pending" | "duplicate" | "exempt" | "counted" | "revoked" | "appeal_pending" | "observed" | "blocked";
 
 export const MODERATION_MODES = ["off", "observe", "enforce"] as const satisfies readonly ModerationMode[];
 export const CATEGORY_MODES = ["inherit", "observe", "enforce"] as const satisfies readonly CategoryMode[];
@@ -24,7 +27,16 @@ export const GUARD_SCOPES = ["signal", "all"] as const satisfies readonly GuardS
 export const RULE_TIERS = ["strict", "signal"] as const satisfies readonly RuleTier[];
 export const RULE_STATUSES = ["active", "trial", "disabled"] as const satisfies readonly RuleStatus[];
 export const SAMPLE_EXPECTS = ["block", "signal", "allow"] as const satisfies readonly SampleExpect[];
-export const EVENT_STATUS_FILTERS = ["blocked", "observed", "counted", "revoked", "appeal_pending"] as const satisfies readonly EventStatusFilter[];
+export const EVENT_STATUS_FILTERS = [
+  "blocked",
+  "observed",
+  "counted",
+  "pending",
+  "duplicate",
+  "exempt",
+  "revoked",
+  "appeal_pending",
+] as const satisfies readonly EventStatusFilter[];
 
 /** Server limits (src/request_moderation/{rules,manage,events,api}.rs). */
 export const MODERATION_LIMITS = {
@@ -68,7 +80,46 @@ export type ModerationMetrics = {
   eventWriteFailures: number;
 };
 
+export type ModerationOverview = {
+  days: number;
+  since: number;
+  totals: Record<string, number>;
+  trend: [number, number, number][];
+  dimensions: Record<string, Record<string, number>>;
+  categories: Record<string, number>;
+  sources: Record<string, number>;
+  revoked: number;
+  pendingCounts: number;
+  pendingAppeals: number;
+};
+
+export type ModerationRuntime = {
+  storedVersion: number;
+  activeVersion: number;
+  lastReloadAt: number | null;
+  reloadError: string | null;
+  degraded: boolean;
+  evidenceBacklog: number;
+  oldestExpiredMs: number | null;
+  queue: { blocks: number; observations: number; dropped: number; retries: number; lastWaitMs: number };
+  metrics: ModerationMetrics;
+};
+
+export async function getModerationOverview(days: 1 | 7 | 30, signal?: AbortSignal) {
+  return parseJson<ModerationOverview>(await authFetch(`${BASE}/overview?days=${days}`, { cache: "no-store", signal }));
+}
+
+export async function getModerationRuntime(signal?: AbortSignal) {
+  return parseJson<ModerationRuntime>(await authFetch(`${BASE}/runtime`, { cache: "no-store", signal }));
+}
+
 export type ModerationSettings = {
+  forceObserve: boolean;
+  canManage: boolean;
+  guardReady: boolean;
+  redactGuardText: boolean;
+  enforcedCategories: number;
+  categoryCount: number;
   mode: ModerationMode;
   guardUrl: string;
   guardModel: string;
@@ -90,6 +141,7 @@ export type ModerationSettings = {
 };
 
 export type ModerationSettingsInput = {
+  forceObserve: boolean;
   expectedRevision: number;
   mode: ModerationMode;
   guardUrl: string;
@@ -103,12 +155,10 @@ export type ModerationSettingsInput = {
 
 export type GuardVerdict = { safety: "Safe" | "Controversial" | "Unsafe"; categories: string[] };
 
-export type GuardTestResult =
-  | { ok: true; verdict: GuardVerdict; latencyMs: number }
-  | { ok: false; error: string };
+export type GuardTestResult = { ok: true; verdict: GuardVerdict; latencyMs: number } | { ok: false; error: string };
 
-export async function getModerationSettings() {
-  return parseJson<ModerationSettings>(await authFetch(`${BASE}/settings`, { cache: "no-store" }));
+export async function getModerationSettings(signal?: AbortSignal) {
+  return parseJson<ModerationSettings>(await authFetch(`${BASE}/settings`, { cache: "no-store", signal }));
 }
 
 /** 409 `request_moderation_conflict` (details.currentRevision) when another admin saved first. */
@@ -120,13 +170,7 @@ export async function saveModerationSettings(input: ModerationSettingsInput) {
  * Omit `guardKey` to use the saved key; it is only sent to the saved URL.
  * `noKey` tests without any key (the key is about to be cleared).
  */
-export async function testModerationGuard(input: {
-  guardUrl: string;
-  guardModel: string;
-  guardKey?: string;
-  noKey?: boolean;
-  timeoutMs: number;
-}) {
+export async function testModerationGuard(input: { guardUrl: string; guardModel: string; guardKey?: string; noKey?: boolean; timeoutMs: number }) {
   return parseJson<GuardTestResult>(await authFetch(`${BASE}/settings/test`, json("POST", input)));
 }
 
@@ -145,6 +189,10 @@ export type ModerationCategory = {
   revision: number;
   /** Compiled rules in the category (any status). */
   liveRules: number;
+  strictRules: number;
+  signalRules: number;
+  ruleCountPolicy: CountPolicy;
+  modelCountPolicy: CountPolicy;
 };
 
 export async function listModerationCategories() {
@@ -157,7 +205,14 @@ export async function createModerationCategory(input: { key: string; name: strin
 
 export async function updateModerationCategory(
   key: string,
-  input: { expectedRevision: number; name?: string; mode?: CategoryMode; modelBlockable?: boolean },
+  input: {
+    expectedRevision: number;
+    name?: string;
+    mode?: CategoryMode;
+    modelBlockable?: boolean;
+    ruleCountPolicy?: CountPolicy;
+    modelCountPolicy?: CountPolicy;
+  },
 ) {
   return parseJson<{ items: ModerationCategory[] }>(await authFetch(`${BASE}/categories/${encodeURIComponent(key)}`, json("PUT", input)));
 }
@@ -172,9 +227,7 @@ export async function deleteModerationCategory(key: string, expectedRevision: nu
 // ---- rules ----
 
 export type MatchSpec =
-  | { kind: "combo"; actions: string[]; objects: string[]; window: number }
-  | { kind: "terms"; terms: string[] }
-  | { kind: "regex"; pattern: string };
+  { kind: "combo"; actions: string[]; objects: string[]; window: number } | { kind: "terms"; terms: string[] } | { kind: "regex"; pattern: string };
 
 export type Exclusions = { terms?: string[]; patterns?: string[] };
 
@@ -194,11 +247,17 @@ export type RuleStats = {
   blocks7d: number;
   blocks30d: number;
   events30d: number;
+  counted30d: number;
+  observed30d: number;
+  relatedBlocks30d: number;
   revoked30d: number;
   appeals30d: number;
 };
 
 export type ModerationRule = {
+  liveRevision: number | null;
+  trial: RuleDraft | null;
+  trialStats: { added: number; lost: number; same: number } | null;
   id: number;
   key: string;
   name: string;
@@ -250,9 +309,13 @@ export async function createModerationRule(rule: RuleDraft, activate = false) {
   return parseJson<ModerationRule>(await authFetch(`${BASE}/rules`, json("POST", { rule, activate })));
 }
 
-/** A changed active rule returns to trial unless `activate`. */
+/** A changed active rule keeps serving alongside a trial unless `activate`. */
 export async function updateModerationRule(id: number, expectedRevision: number, rule: RuleDraft, activate = false) {
   return parseJson<ModerationRule>(await authFetch(`${BASE}/rules/${id}`, json("PUT", { expectedRevision, rule, activate })));
+}
+
+export async function transitionModerationTrial(id: number, expectedRevision: number, action: "publish" | "discard") {
+  return parseJson<ModerationRule>(await authFetch(`${BASE}/rules/${id}/${action}`, json("POST", { expectedRevision })));
 }
 
 export async function setModerationRuleStatus(id: number, expectedRevision: number, status: RuleStatus) {
@@ -287,6 +350,7 @@ export async function rollbackModerationRule(id: number, expectedRevision: numbe
 export type TextRange = { start: number; end: number };
 
 export type RuleTestHit = {
+  revision: number;
   ruleId: number;
   ruleName: string;
   category: string;
@@ -306,6 +370,8 @@ export type RuleTestResult = {
   truncated: boolean;
   /** What active rules decide; trial hits are recorded only. */
   outcome: SampleExpect;
+  simulation: "off" | "allow" | "observe" | "review" | "block";
+  countPolicy: CountPolicy | null;
   hits: RuleTestHit[];
 };
 
@@ -344,6 +410,8 @@ export async function checkModerationSamples(rule: RuleDraft, ruleId?: number) {
 export type ReplayResult = {
   total: number;
   stillMatch: number;
+  insufficient: number;
+  truncated: number;
   noLongerMatch: number;
   /** Up to 50 events the draft would no longer match. */
   items: { eventId: number; requestId: string; createdMs: number; action: string }[];
@@ -363,9 +431,20 @@ export type EventHit = {
   ruleRevision: number;
   tier: string;
   ruleStatus: string;
+  role: "primary" | "co_block" | "observe" | "signal" | "trial" | "legacy";
+  effectiveMode: ModerationMode | null;
 };
 
 export type ModerationEvent = {
+  decisionRuleId: number | null;
+  decisionRuleRevision: number | null;
+  decisionReason: "strict" | "model" | "trial" | "multiple" | "legacy";
+  appType: string | null;
+  categoryNameSnapshot: string | null;
+  policy: { defaultMode: ModerationMode; forceObserve: boolean; countPolicy: CountPolicy; guardScope: GuardScope; modelBlockable: boolean } | null;
+  countStatus: CountStatus;
+  duplicateOfEventId: number | null;
+  evidenceState: string;
   id: number;
   requestId: string;
   createdMs: number;
@@ -403,6 +482,11 @@ export type ModerationEvent = {
 };
 
 export type EventFilter = {
+  requestId?: string;
+  ingress?: string;
+  appType?: string;
+  decisionRuleId?: number;
+  decisionRuleRevision?: number;
   category?: string;
   shareId?: string;
   /** Account id or email. */
@@ -418,16 +502,16 @@ export type EventFilter = {
 
 export type EventPage = { items: ModerationEvent[]; nextCursor: string | null; pendingAppeals: number };
 
-export type EvidenceSnippet = { ruleId: number; text: string };
+export type EvidenceSnippet = { ruleId: number; text: string; revisions?: [number, number][]; redacted?: boolean };
 export type Evidence = { snippets: EvidenceSnippet[]; truncated?: boolean };
 
-export async function listModerationEvents(filter: EventFilter = {}) {
+export async function listModerationEvents(filter: EventFilter = {}, signal?: AbortSignal) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(filter)) {
     if (value !== undefined && value !== "" && value !== null) query.set(key, String(value));
   }
   const suffix = query.size ? `?${query}` : "";
-  return parseJson<EventPage>(await authFetch(`${BASE}/events${suffix}`, { cache: "no-store" }));
+  return parseJson<EventPage>(await authFetch(`${BASE}/events${suffix}`, { cache: "no-store", signal }));
 }
 
 export async function getModerationEvent(id: number) {
@@ -435,8 +519,12 @@ export async function getModerationEvent(id: number) {
 }
 
 /** Audited. 404 `request_moderation_evidence_expired` after 30 days. */
-export async function getModerationEvidence(id: number) {
-  return parseJson<{ eventId: number; evidence: Evidence }>(await authFetch(`${BASE}/events/${id}/evidence`, { cache: "no-store" }));
+export async function getModerationEvidence(id: number, signal?: AbortSignal) {
+  return parseJson<{ eventId: number; evidence: Evidence }>(await authFetch(`${BASE}/events/${id}/evidence`, { cache: "no-store", signal }));
+}
+
+export async function confirmModerationCount(id: number, expectedVersion: number) {
+  return parseJson<ModerationEvent>(await authFetch(`${BASE}/events/${id}/confirm-count`, json("POST", { expectedVersion })));
 }
 
 export async function revokeModerationEvent(id: number, expectedVersion: number, reason: string) {
@@ -448,11 +536,18 @@ export async function resolveModerationAppeal(id: number, expectedVersion: numbe
 }
 
 export type RevokeByRuleResult =
-  | { preview: true; total: number; counted: number }
-  | { preview: false; revoked: number };
+  { preview: true; total: number; counted: number; excluded: number; previewToken: string; expiresMs: number } | { preview: false; revoked: number };
 
 /** `confirm: false` only counts what would be revoked. */
-export async function revokeModerationEventsByRule(input: { ruleId: number; fromMs: number; toMs: number; reason: string; confirm: boolean }) {
+export async function revokeModerationEventsByRule(input: {
+  ruleId: number;
+  revision: number;
+  previewToken?: string;
+  fromMs: number;
+  toMs: number;
+  reason: string;
+  confirm: boolean;
+}) {
   return parseJson<RevokeByRuleResult>(await authFetch(`${BASE}/events/revoke-by-rule`, json("POST", input)));
 }
 
@@ -479,7 +574,14 @@ export async function listModerationSamples() {
 }
 
 /** Give `text`, or `eventId` to copy that event's redacted evidence. */
-export async function createModerationSample(input: { category: string; expect: SampleExpect; text?: string; eventId?: number; note?: string }) {
+export async function createModerationSample(input: {
+  category: string;
+  expect: SampleExpect;
+  text?: string;
+  eventId?: number;
+  retainEvent?: boolean;
+  note?: string;
+}) {
   return parseJson<{ id: number }>(await authFetch(`${BASE}/samples`, json("POST", input)));
 }
 
@@ -491,6 +593,7 @@ export async function deleteModerationSample(id: number) {
 
 /** A block on one Share. No content, no rule details. */
 export type ShareModerationEvent = {
+  countStatus: CountStatus;
   id: number;
   requestId: string;
   createdMs: number;
@@ -503,7 +606,10 @@ export type ShareModerationEvent = {
   revoked: boolean;
 };
 
+export type ShareModerationSummary = { blocks: number; accounts: number; revoked: number; mode: ModerationMode; forceObserve: boolean; guard: boolean };
 export type OwnModerationEvent = {
+  countStatus: CountStatus;
+  duplicateOfEventId: number | null;
   id: number;
   requestId: string;
   createdMs: number;
@@ -530,7 +636,7 @@ function pageQuery(cursor?: string | null, limit?: number) {
 
 /** Share owner, Router owner or admin. */
 export async function listShareModerationEvents(shareId: string, cursor?: string | null, limit?: number) {
-  return parseJson<CursorPage<ShareModerationEvent>>(
+  return parseJson<CursorPage<ShareModerationEvent> & { summary: ShareModerationSummary }>(
     await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/moderation-events${pageQuery(cursor, limit)}`, { cache: "no-store" }),
   );
 }

@@ -8,14 +8,14 @@ import { EmptyBlock } from "@/components/dashboard/drawer-panels";
 import { ShareEditSection } from "@/components/dashboard/share-edit/share-edit-section";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
-import { listShareModerationEvents, type ShareModerationEvent } from "@/lib/request-moderation-api";
+import { listShareModerationEvents, type ShareModerationEvent, type ShareModerationSummary } from "@/lib/request-moderation-api";
 import { cn, formatDateTime } from "@/lib/utils";
 
 type TFn = ReturnType<typeof useLocaleText>["t"];
 
 function countLabel(event: ShareModerationEvent, t: TFn) {
   if (event.revoked) return t("moderation.revoked");
-  return t(event.counted ? "moderation.counted" : "moderation.notCounted");
+  return t(`moderation.review.count.${event.countStatus}`);
 }
 
 function CountBadge({ event, t }: { event: ShareModerationEvent; t: TFn }) {
@@ -23,7 +23,11 @@ function CountBadge({ event, t }: { event: ShareModerationEvent; t: TFn }) {
     <span
       className={cn(
         "inline-flex max-w-full items-center rounded-md px-1.5 py-0.5 text-xs font-medium",
-        event.revoked ? "bg-slate-100 text-slate-500 line-through decoration-slate-400" : event.counted ? "bg-rose-50 text-rose-700" : "bg-slate-100 text-slate-600",
+        event.revoked
+          ? "bg-slate-100 text-slate-500 line-through decoration-slate-400"
+          : event.countStatus === "counted"
+            ? "bg-rose-50 text-rose-700"
+            : "bg-slate-100 text-slate-600",
       )}
     >
       <span className="truncate">{countLabel(event, t)}</span>
@@ -41,6 +45,7 @@ export function ShareModerationEvents({ shareId }: { shareId: string }) {
   const { t, locale } = useLocaleText();
   const regionId = React.useId();
   const [open, setOpen] = React.useState(false);
+  const [summary, setSummary] = React.useState<ShareModerationSummary>();
   const [items, setItems] = React.useState<ShareModerationEvent[]>([]);
   const [nextCursor, setNextCursor] = React.useState<string | null>(null);
   const [loaded, setLoaded] = React.useState(false);
@@ -54,6 +59,7 @@ export function ShareModerationEvents({ shareId }: { shareId: string }) {
 
   const reset = React.useCallback(() => {
     generation.current += 1;
+    setSummary(undefined);
     setItems([]);
     setNextCursor(null);
     setLoaded(false);
@@ -71,6 +77,7 @@ export function ShareModerationEvents({ shareId }: { shareId: string }) {
       try {
         const page = await listShareModerationEvents(shareId, cursor);
         if (current !== generation.current) return;
+        setSummary(page.summary);
         setItems((previous) => (cursor ? [...previous, ...page.items] : page.items));
         setNextCursor(page.nextCursor);
         setLoaded(true);
@@ -191,6 +198,15 @@ export function ShareModerationEvents({ shareId }: { shareId: string }) {
               </span>
             </Alert>
           ) : null}
+          {summary && !hidden && loaded ? (
+            <div className="grid gap-1 text-xs text-slate-600">
+              <p>{t("moderation.review.shareStats", { blocks: summary.blocks, accounts: summary.accounts, revoked: summary.revoked })}</p>
+              <p>
+                {t(summary.mode === "off" ? "moderation.mode.off" : summary.forceObserve ? "moderation.review.force" : "moderation.review.policy")} ·{" "}
+                {t(summary.guard ? "moderation.review.guardOn" : "moderation.review.guardOff")}
+              </p>
+            </div>
+          ) : null}
           {hidden ? (
             // 403/404: not this account's Share, or moderation is off on this
             // Router. Say so instead of an empty "no blocks" table.
@@ -211,7 +227,9 @@ export function ShareModerationEvents({ shareId }: { shareId: string }) {
               rowLabel={(event) => t("shareModeration.rowLabel", { time: formatDateTime(event.createdMs, locale) })}
               ariaLabel={t("shareModeration.table")}
               columns={columns}
-              empty={<p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareModeration.empty")}</p>}
+              empty={
+                <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareModeration.empty")}</p>
+              }
               renderDetail={(event) => (
                 <RecordDetailList
                   items={[

@@ -11,7 +11,6 @@ import type { MessageKey } from "@/lib/i18n";
 import {
   GUARD_SCOPES,
   MODERATION_LIMITS,
-  MODERATION_MODES,
   getModerationSettings,
   saveModerationSettings,
   testModerationGuard,
@@ -32,7 +31,8 @@ const FIELD_CLASS =
   "h-9 w-full min-w-0 rounded-md border border-input bg-white px-2.5 text-sm shadow-sm transition-colors hover:border-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-[invalid=true]:border-rose-400 disabled:cursor-not-allowed disabled:opacity-50 placeholder:text-slate-400";
 
 type Draft = {
-  mode: ModerationMode;
+  mode: Exclude<ModerationMode, "off">;
+  operation: "off" | "force" | "policy";
   guardUrl: string;
   guardModel: string;
   guardScope: GuardScope;
@@ -48,7 +48,8 @@ const FAILURE_KINDS = ["busy", "breaker_open", "timeout", "http", "transport", "
 
 function draftFrom(settings: ModerationSettings): Draft {
   return {
-    mode: settings.mode,
+    operation: settings.mode === "off" ? "off" : settings.forceObserve ? "force" : "policy",
+    mode: settings.mode === "enforce" ? "enforce" : "observe",
     guardUrl: settings.guardUrl,
     guardModel: settings.guardModel,
     guardScope: settings.guardScope,
@@ -77,6 +78,14 @@ function validate(draft: Draft, keyAction: GuardKeyAction, key: string, fields: 
   const url = draft.guardUrl.trim();
   const model = draft.guardModel.trim();
   if ([...url].length > MODERATION_LIMITS.guardUrl || (url && !/^https?:\/\/[^\s/?#]+/i.test(url))) errors.guardUrl = invalidKey("guardUrl");
+  if (url) {
+    try {
+      const endpoint = new URL(url);
+      if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) errors.guardUrl = invalidKey("guardUrl");
+    } catch {
+      errors.guardUrl = invalidKey("guardUrl");
+    }
+  }
   if ([...model].length > MODERATION_LIMITS.guardModel) errors.guardModel = invalidKey("guardModel");
   if (!url && model) errors.guardUrl = invalidKey("guardUrl");
   if (url && !model) errors.guardModel = invalidKey("guardModel");
@@ -103,7 +112,7 @@ function serverField(cause: unknown): FieldName | null {
   return FIELD_NAMES.find((name) => name === field) ?? null;
 }
 
-export function RequestModerationSettings({ active }: { active: boolean }) {
+export function RequestModerationSettings({ active, onSaved }: { active: boolean; onSaved?: (settings: ModerationSettings) => void }) {
   const { t, locale } = useLocaleText();
   const baseId = React.useId();
   // `base` is what the draft was read from (its revision is sent on save);
@@ -216,7 +225,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (!base || !draft || busy || conflict || !dirty) return;
+    if (!base?.canManage || !draft || busy || conflict || !dirty) return;
     const errors = validate(draft, keyAction, keyInput);
     // Mirrors put_settings: the saved key stays with the saved URL.
     if (keyAction === "keep" && base.guardKeySet && draft.guardUrl.trim() !== base.guardUrl.trim()) {
@@ -233,7 +242,8 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
     try {
       const next = await saveModerationSettings({
         expectedRevision: base.revision,
-        mode: draft.mode,
+        mode: draft.operation === "off" ? "off" : draft.mode,
+        forceObserve: draft.operation === "force",
         guardUrl: draft.guardUrl.trim(),
         guardModel: draft.guardModel.trim(),
         guardKeyAction: keyAction,
@@ -245,6 +255,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
       generation.current += 1;
       adopt(next);
       setSaved(true);
+      onSaved?.(next);
     } catch (cause) {
       if (cause instanceof ApiError && cause.code === "request_moderation_conflict") {
         setConflict(true);
@@ -266,7 +277,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
   }
 
   async function runTest() {
-    if (!draft || testing) return;
+    if (!base?.canManage || !draft || testing) return;
     const url = draft.guardUrl.trim();
     const model = draft.guardModel.trim();
     if (!url || !model) {
@@ -316,7 +327,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
         {t(fieldErrors[field])}
       </p>
     ) : null;
-  const disabled = busy || conflict;
+  const disabled = busy || conflict || !base?.canManage;
 
   return (
     <Card className="rounded-lg">
@@ -359,15 +370,46 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
             <form className="grid min-w-0 gap-6" aria-labelledby={`${baseId}-title`} noValidate onSubmit={(event) => void save(event)}>
               <section className="grid gap-2" aria-labelledby={fieldId("mode")}>
                 <SectionHeading id={fieldId("mode")}>{t("settings.requestModeration.mode")}</SectionHeading>
+                {!base.canManage ? <Alert status="warning">{t("moderation.review.owner")}</Alert> : null}
                 <RadioTabs
-                  value={draft.mode}
+                  value={draft.operation}
                   ariaLabelledby={fieldId("mode")}
                   disabled={disabled}
                   selectOnFocus
-                  options={MODERATION_MODES.map((mode) => ({ value: mode, label: t(`moderation.mode.${mode}`) }))}
-                  onSelect={(mode) => edit("mode", mode)}
+                  options={[
+                    { value: "off", label: t("moderation.mode.off") },
+                    { value: "force", label: t("moderation.review.force") },
+                    { value: "policy", label: t("moderation.review.policy") },
+                  ]}
+                  onSelect={(value) => edit("operation", value)}
                 />
-                <p className="text-xs leading-5 text-slate-500">{t(`settings.requestModeration.mode.${draft.mode}.help`)}</p>
+                {draft.operation === "policy" ? (
+                  <>
+                    <span id={fieldId("default")} className="text-xs font-medium text-slate-700">
+                      {t("moderation.review.default")}
+                    </span>
+                    <RadioTabs
+                      value={draft.mode}
+                      ariaLabelledby={fieldId("default")}
+                      disabled={disabled}
+                      selectOnFocus
+                      options={[
+                        { value: "observe", label: t("moderation.mode.observe") },
+                        { value: "enforce", label: t("moderation.mode.enforce") },
+                      ]}
+                      onSelect={(mode) => edit("mode", mode)}
+                    />
+                  </>
+                ) : null}
+                <p className="text-xs leading-5 text-slate-600">
+                  {t(
+                    draft.operation === "off"
+                      ? "settings.requestModeration.mode.off.help"
+                      : draft.operation === "force"
+                        ? "moderation.review.forceHelp"
+                        : "moderation.review.policyHelp",
+                  )}
+                </p>
               </section>
 
               <section className="grid gap-4 border-t border-slate-200 pt-5" aria-labelledby={fieldId("guard")}>
@@ -375,7 +417,12 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
                   <SectionHeading id={fieldId("guard")}>{t("settings.requestModeration.guard")}</SectionHeading>
                   <InfoHint>{t("settings.requestModeration.guard.help")}</InfoHint>
                 </span>
-                {base.guardKeyError ? <Alert status="danger">{t("settings.requestModeration.guardKey.error")}</Alert> : null}
+                <p className="text-xs text-slate-600">{t("moderation.review.redact")}</p>
+                {base.guardKeyError ? (
+                  <Alert status="danger">
+                    {t(base.guardKeyError === "key_unreadable" ? "settings.requestModeration.guardKey.error" : "moderation.review.paused")}
+                  </Alert>
+                ) : null}
 
                 <div className="grid min-w-0 gap-4 sm:grid-cols-2">
                   <div className="grid min-w-0 gap-1 sm:col-span-2">
@@ -534,7 +581,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
                       size="sm"
                       variant="outline"
                       className="h-9"
-                      isDisabled={testing || busy || !draft.guardUrl.trim() || !draft.guardModel.trim()}
+                      isDisabled={testing || disabled || !draft.guardUrl.trim() || !draft.guardModel.trim()}
                       onPress={() => void runTest()}
                     >
                       {testing ? <Loader2 aria-hidden className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : null}
@@ -579,7 +626,7 @@ export function RequestModerationSettings({ active }: { active: boolean }) {
                   {saved ? t("settings.requestModeration.saved") : ""}
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button type="submit" size="sm" variant="primary" className="h-9" isDisabled={busy || conflict || !dirty}>
+                  <Button type="submit" size="sm" variant="primary" className="h-9" isDisabled={disabled || !dirty}>
                     {busy ? <Loader2 aria-hidden className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : null}
                     {t("common.save")}
                   </Button>
@@ -658,14 +705,10 @@ function RuntimeStatus({ settings, baseId }: { settings: ModerationSettings; bas
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <SectionHeading id={`${baseId}-status`}>{t("settings.requestModeration.status")}</SectionHeading>
         <span className="text-xs text-slate-400">{t("settings.requestModeration.status.help")}</span>
-        <span className="text-xs tabular-nums text-slate-400">
-          · {t("settings.requestModeration.rulesetVersion", { version: settings.rulesetVersion })}
-        </span>
+        <span className="text-xs tabular-nums text-slate-400">· {t("settings.requestModeration.rulesetVersion", { version: settings.rulesetVersion })}</span>
       </div>
       {settings.breakerOpen ? <Alert status="warning">{t("settings.requestModeration.breakerOpen")}</Alert> : null}
-      {settings.ruleErrors > 0 ? (
-        <Alert status="warning">{t("settings.requestModeration.ruleErrors", { count: settings.ruleErrors })}</Alert>
-      ) : null}
+      {settings.ruleErrors > 0 ? <Alert status="warning">{t("settings.requestModeration.ruleErrors", { count: settings.ruleErrors })}</Alert> : null}
       <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-3 rounded-lg border border-slate-300 bg-slate-50 p-4 sm:grid-cols-3 lg:grid-cols-4">
         {rows.map((row) => (
           <div key={row.key} className="grid min-w-0 content-start gap-0.5">

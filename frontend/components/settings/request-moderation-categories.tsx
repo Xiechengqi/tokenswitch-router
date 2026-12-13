@@ -19,6 +19,7 @@ import {
 import type { MessageKey } from "@/lib/i18n";
 import {
   CATEGORY_MODES,
+  COUNT_POLICIES,
   MODERATION_LIMITS,
   createModerationCategory,
   deleteModerationCategory,
@@ -57,13 +58,12 @@ function modeLabel(t: Translate, mode: ModerationMode) {
 
 function guardLabel(t: Translate, category: ModerationCategory) {
   if (!category.guardCategory) return t("operations.requestModeration.categories.guard.none");
-  return t(
-    category.modelBlockable ? "operations.requestModeration.categories.guard.blocks" : "operations.requestModeration.categories.guard.records",
-    { category: category.guardCategory },
-  );
+  return t(category.modelBlockable ? "operations.requestModeration.categories.guard.blocks" : "operations.requestModeration.categories.guard.records", {
+    category: category.guardCategory,
+  });
 }
 
-export function RequestModerationCategories() {
+export function RequestModerationCategories({ onChange }: { onChange: () => void }) {
   const { t } = useLocaleText();
   const [items, setItems] = React.useState<ModerationCategory[] | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -109,12 +109,16 @@ export function RequestModerationCategories() {
   }, [load]);
 
   /** Mutations return the whole list; take it, and drop any in-flight reload that would overwrite it. */
-  const applyItems = React.useCallback((next: ModerationCategory[]) => {
-    loadSeq.current += 1;
-    setItems(next);
-    setLoading(false);
-    setListError(null);
-  }, []);
+  const applyItems = React.useCallback(
+    (next: ModerationCategory[]) => {
+      loadSeq.current += 1;
+      setItems(next);
+      onChange();
+      setLoading(false);
+      setListError(null);
+    },
+    [onChange],
+  );
 
   const onStale = React.useCallback(
     (cause: unknown) => {
@@ -300,6 +304,12 @@ function CategoryRow({ category, onEdit, onDelete }: { category: ModerationCateg
             <dt className="text-slate-400">{t("operations.requestModeration.categories.rules")}</dt>
             <dd className="tabular-nums">{category.liveRules}</dd>
           </div>
+          {(["ruleCountPolicy", "modelCountPolicy"] as const).map((field, index) => (
+            <div key={field} className="flex gap-1">
+              <dt className="text-slate-600">{t(index ? "moderation.review.modelCount" : "moderation.review.ruleCount")}</dt>
+              <dd>{t(`moderation.review.policy.${category[field]}`)}</dd>
+            </div>
+          ))}
         </dl>
       </div>
       <div className="flex shrink-0 items-center gap-2">
@@ -345,6 +355,8 @@ function EditCategoryDialog({
   const id = React.useId();
   const [name, setName] = React.useState(category.name);
   const [mode, setMode] = React.useState<CategoryMode>(category.mode);
+  const [ruleCountPolicy, setRuleCountPolicy] = React.useState(category.ruleCountPolicy);
+  const [modelCountPolicy, setModelCountPolicy] = React.useState(category.modelCountPolicy);
   const [modelBlockable, setModelBlockable] = React.useState(category.modelBlockable);
   const [busy, setBusy] = React.useState(false);
   const [tried, setTried] = React.useState(false);
@@ -361,7 +373,12 @@ function EditCategoryDialog({
   const trimmed = name.trim();
   const nameInvalid = !trimmed || charCount(trimmed) > max;
   const canToggleGuard = category.guardCategory !== null;
-  const unchanged = trimmed === category.name && mode === category.mode && modelBlockable === category.modelBlockable;
+  const unchanged =
+    ruleCountPolicy === category.ruleCountPolicy &&
+    modelCountPolicy === category.modelCountPolicy &&
+    trimmed === category.name &&
+    mode === category.mode &&
+    modelBlockable === category.modelBlockable;
 
   async function submit() {
     setTried(true);
@@ -377,7 +394,8 @@ function EditCategoryDialog({
         expectedRevision: category.revision,
         name: trimmed,
         mode,
-        ...(canToggleGuard ? { modelBlockable } : {}),
+        ruleCountPolicy,
+        ...(canToggleGuard ? { modelBlockable, modelCountPolicy } : {}),
       });
       if (!mounted.current) return;
       onSaved(result.items);
@@ -397,9 +415,7 @@ function EditCategoryDialog({
       title={t("operations.requestModeration.categories.editTitle")}
       onClose={onClose}
       onSubmit={() => void submit()}
-      footer={
-        <DialogFooterButtons busy={busy} cancelLabel={t("common.cancel")} submitLabel={t("common.save")} onCancel={onClose} />
-      }
+      footer={<DialogFooterButtons busy={busy} cancelLabel={t("common.cancel")} submitLabel={t("common.save")} onCancel={onClose} />}
     >
       <p className="text-sm text-slate-600">
         <span className="font-mono text-xs text-slate-500">{category.key}</span>
@@ -464,6 +480,24 @@ function EditCategoryDialog({
             : t("operations.requestModeration.categories.modelBlockableNone")}
         </span>
       </div>
+      {(["ruleCount", "modelCount"] as const).map((field, i) =>
+        i && !canToggleGuard ? null : (
+          <div key={field} className="grid gap-1">
+            <span id={`${id}-${field}`} className="text-xs font-medium text-slate-700">
+              {t(`moderation.review.${field}`)}
+            </span>
+            <RadioTabs
+              value={i ? modelCountPolicy : ruleCountPolicy}
+              disabled={busy || (!!i && !modelBlockable)}
+              options={COUNT_POLICIES.map((value) => ({ value, label: t(`moderation.review.policy.${value}`) }))}
+              ariaLabelledby={`${id}-${field}`}
+              onSelect={i ? setModelCountPolicy : setRuleCountPolicy}
+              selectOnFocus
+            />
+          </div>
+        ),
+      )}
+      <p className="text-xs text-slate-600">{t("moderation.review.impact", { strict: category.strictRules, signal: category.signalRules })}</p>
       <Feedback error={error ? moderationErrorText(t, error, "categories") : undefined} />
     </ModerationDialog>
   );

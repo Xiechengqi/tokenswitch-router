@@ -23,10 +23,7 @@ import { cn } from "@/lib/utils";
 
 // Fields sit on white cards and in white dialogs, so their edge is slate-300 (CLAUDE.md,
 // "Contrast traps"); the focus outline is drawn inside the border.
-export const FIELD_CLASS = cn(
-  COMPACT_INPUT_CLASS,
-  "w-full border-slate-300 hover:border-slate-400 focus-visible:outline-offset-[-2px]",
-);
+export const FIELD_CLASS = cn(COMPACT_INPUT_CLASS, "w-full border-slate-300 hover:border-slate-400 focus-visible:outline-offset-[-2px]");
 export const TEXTAREA_CLASS =
   "block w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-2 text-sm leading-relaxed shadow-sm hover:border-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-[invalid=true]:border-rose-400 disabled:cursor-not-allowed disabled:opacity-50 placeholder:text-slate-400";
 export const CHECKBOX_CLASS =
@@ -157,19 +154,27 @@ export function MatchSummary({ match, exclusions, className }: { match: MatchSpe
       <dt className="text-slate-400">{t("operations.requestModeration.rules.field.kind")}</dt>
       <dd>
         {t(`operations.requestModeration.rules.kind.${match.kind}`)}
-        {match.kind === "combo" ? <span className="text-slate-500"> · {t("operations.requestModeration.rules.windowValue", { window: match.window })}</span> : null}
+        {match.kind === "combo" ? (
+          <span className="text-slate-500"> · {t("operations.requestModeration.rules.windowValue", { window: match.window })}</span>
+        ) : null}
       </dd>
       {match.kind === "combo" ? (
         <>
           <dt className="text-slate-400">{t("operations.requestModeration.rules.field.actions")}</dt>
-          <dd><WordList words={match.actions} /></dd>
+          <dd>
+            <WordList words={match.actions} />
+          </dd>
           <dt className="text-slate-400">{t("operations.requestModeration.rules.field.objects")}</dt>
-          <dd><WordList words={match.objects} /></dd>
+          <dd>
+            <WordList words={match.objects} />
+          </dd>
         </>
       ) : match.kind === "terms" ? (
         <>
           <dt className="text-slate-400">{t("operations.requestModeration.rules.field.terms")}</dt>
-          <dd><WordList words={match.terms} /></dd>
+          <dd>
+            <WordList words={match.terms} />
+          </dd>
         </>
       ) : (
         <>
@@ -180,7 +185,9 @@ export function MatchSummary({ match, exclusions, className }: { match: MatchSpe
       {excludedTerms.length ? (
         <>
           <dt className="text-slate-400">{t("operations.requestModeration.rules.field.exclusions")}</dt>
-          <dd><WordList words={excludedTerms} /></dd>
+          <dd>
+            <WordList words={excludedTerms} />
+          </dd>
         </>
       ) : null}
       {excludedPatterns.length ? (
@@ -188,7 +195,9 @@ export function MatchSummary({ match, exclusions, className }: { match: MatchSpe
           <dt className="text-slate-400">{t("operations.requestModeration.rules.field.exclusionPatterns")}</dt>
           <dd className="grid gap-0.5 font-mono text-[11px]">
             {excludedPatterns.map((pattern, index) => (
-              <span key={index} className="break-all">{pattern}</span>
+              <span key={index} className="break-all">
+                {pattern}
+              </span>
             ))}
           </dd>
         </>
@@ -265,13 +274,11 @@ const OUTCOME_TONE = { block: "text-rose-700", signal: "text-amber-700", allow: 
 /** What the rules found in a text: the normalized text with highlights, the outcome and each rule's hit. */
 export function TestResultView({ result, draft = false }: { result: RuleTestResult; draft?: boolean }) {
   const { t } = useLocaleText();
-  const [focus, setFocus] = React.useState<number | null>(null);
+  const hitKey = (hit: RuleTestHit) => `${hit.ruleId}:${hit.revision}`;
+  const [focus, setFocus] = React.useState<string | null>(null);
   React.useEffect(() => setFocus(null), [result]);
-  const shown = focus === null ? result.hits : result.hits.filter((hit) => hit.ruleId === focus);
-  const hitRanges = React.useMemo(
-    () => shown.flatMap((hit) => hit.spans.map((span) => ({ ...span, label: hit.ruleName }))),
-    [shown],
-  );
+  const shown = focus === null ? result.hits : result.hits.filter((hit) => hitKey(hit) === focus);
+  const hitRanges = React.useMemo(() => shown.flatMap((hit) => hit.spans.map((span) => ({ ...span, label: hit.ruleName }))), [shown]);
   const excludedRanges = React.useMemo(
     () =>
       shown.flatMap((hit) =>
@@ -282,9 +289,11 @@ export function TestResultView({ result, draft = false }: { result: RuleTestResu
   const outcomeKey = draft ? "draftOutcome" : "outcome";
   return (
     <div className="grid min-w-0 gap-3" role="status">
-      <p className={cn("text-sm font-semibold", OUTCOME_TONE[result.outcome])}>
-        {t(`operations.requestModeration.tryIt.${outcomeKey}.${result.outcome}`)}
+      <p className="text-sm text-slate-700">
+        {t("moderation.review.simulation")} · {t(`moderation.review.sim.${result.simulation}`)}
+        {result.countPolicy ? ` · ${t(`moderation.review.policy.${result.countPolicy}`)}` : null}
       </p>
+      <p className={cn("text-sm font-semibold", OUTCOME_TONE[result.outcome])}>{t(`operations.requestModeration.tryIt.${outcomeKey}.${result.outcome}`)}</p>
       {result.truncated ? <p className="text-xs text-amber-700">{t("operations.requestModeration.tryIt.truncated")}</p> : null}
       <div className="grid min-w-0 gap-1.5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
@@ -305,12 +314,12 @@ export function TestResultView({ result, draft = false }: { result: RuleTestResu
         <ul className="grid min-w-0 gap-1.5" aria-label={t("operations.requestModeration.tryIt.hits")}>
           {result.hits.map((hit) => (
             <TestHitRow
-              key={hit.ruleId}
+              key={hitKey(hit)}
               hit={hit}
               text={result.normalized}
               draft={draft}
-              focused={focus === hit.ruleId}
-              onFocus={() => setFocus((current) => (current === hit.ruleId ? null : hit.ruleId))}
+              focused={focus === hitKey(hit)}
+              onFocus={() => setFocus((current) => (current === hitKey(hit) ? null : hitKey(hit)))}
             />
           ))}
         </ul>
@@ -326,15 +335,16 @@ function TestHitRow({ hit, text, draft, focused, onFocus }: { hit: RuleTestHit; 
   return (
     <li className="grid min-w-0 gap-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="min-w-0 truncate font-medium text-slate-800">{hit.ruleName}</span>
+        <span className="min-w-0 truncate font-medium text-slate-800">
+          {hit.ruleName}
+          {!draft ? ` · v${hit.revision}` : null}
+        </span>
         <span className="text-slate-500">
           {hit.categoryName} · {t(`moderation.tier.${hit.tier}`)}
           {draft ? null : <> · {t(`moderation.status.${hit.status}`)}</>}
         </span>
         <span className={cn("font-medium", hit.matched ? "text-amber-700" : "text-sky-700")}>
-          {hit.matched
-            ? t("operations.requestModeration.tryIt.matched", { count: hit.spans.length })
-            : t("operations.requestModeration.tryIt.cleared")}
+          {hit.matched ? t("operations.requestModeration.tryIt.matched", { count: hit.spans.length }) : t("operations.requestModeration.tryIt.cleared")}
         </span>
         {hit.spans.length || hit.excluded.length ? (
           <button
@@ -438,9 +448,7 @@ export function ModerationTryIt({
       <Feedback error={error} />
       {result ? (
         <>
-          {getDraft && result.key !== draftKey ? (
-            <p className="text-xs text-amber-700">{t("operations.requestModeration.rules.editor.stale")}</p>
-          ) : null}
+          {getDraft && result.key !== draftKey ? <p className="text-xs text-amber-700">{t("operations.requestModeration.rules.editor.stale")}</p> : null}
           <TestResultView result={result.value} draft={!!getDraft} />
         </>
       ) : null}

@@ -15,13 +15,7 @@ import {
   useModerationCategories,
   useModerationErrorText,
 } from "@/components/settings/request-moderation-rule-shared";
-import {
-  RULE_STATUSES,
-  listModerationRules,
-  type ModerationRule,
-  type RuleList,
-  type RuleStatus,
-} from "@/lib/request-moderation-api";
+import { RULE_STATUSES, listModerationRules, type EventFilter, type ModerationRule, type RuleList, type RuleStatus } from "@/lib/request-moderation-api";
 import { cn } from "@/lib/utils";
 
 type StatusFilter = "all" | RuleStatus;
@@ -43,6 +37,10 @@ function needsAttention(rule: ModerationRule) {
   return !!rule.error || rule.builtinUpdate;
 }
 
+function matchesStatus(rule: ModerationRule, filter: StatusFilter) {
+  return filter === "all" || rule.status === filter || (filter === "trial" && rule.status === "active" && !!rule.trial);
+}
+
 /** Highest revoke rate first (the rules that misfire most), then the busiest. */
 function compareRules(a: ModerationRule, b: ModerationRule) {
   return b.revokeRate - a.revokeRate || (b.stats?.hits30d ?? 0) - (a.stats?.hits30d ?? 0) || a.name.localeCompare(b.name);
@@ -54,7 +52,7 @@ function mergeSaved(previous: ModerationRule | undefined, saved: ModerationRule)
   return { ...saved, stats: previous.stats, revokeRate: previous.revokeRate };
 }
 
-export function RequestModerationRules() {
+export function RequestModerationRules({ openEvents, onChange }: { openEvents: (filter: EventFilter) => void; onChange: () => void }) {
   const { t } = useLocaleText();
   const errorText = useModerationErrorText();
   const baseId = React.useId();
@@ -89,7 +87,8 @@ export function RequestModerationRules() {
     void load();
   }, [load]);
 
-  const replaceRule = React.useCallback((saved: ModerationRule) => {
+  const replaceRule = (saved: ModerationRule) => {
+    onChange();
     setList((current) => {
       if (!current) return current;
       const index = current.items.findIndex((item) => item.id === saved.id);
@@ -98,11 +97,12 @@ export function RequestModerationRules() {
       items[index] = mergeSaved(items[index], saved);
       return { ...current, items };
     });
-  }, []);
+  };
 
-  const removeRule = React.useCallback((id: number) => {
+  const removeRule = (id: number) => {
+    onChange();
     setList((current) => (current ? { ...current, items: current.items.filter((item) => item.id !== id) } : current));
-  }, []);
+  };
 
   const loadLatest = React.useCallback(async (id: number) => {
     const next = await listModerationRules();
@@ -112,15 +112,15 @@ export function RequestModerationRules() {
 
   const items = list?.items ?? [];
   const needle = query.trim().toLowerCase();
-  const scoped = items.filter(
-    (rule) =>
-      (!category || rule.category === category) &&
-      (!needle || rule.name.toLowerCase().includes(needle) || rule.key.toLowerCase().includes(needle)),
-  );
-  const statusCounts = Object.fromEntries(
-    STATUS_FILTERS.map((filter) => [filter, filter === "all" ? scoped.length : scoped.filter((rule) => rule.status === filter).length]),
-  ) as Record<StatusFilter, number>;
-  const shown = scoped.filter((rule) => status === "all" || rule.status === status).sort(compareRules);
+  const scoped = items.filter((rule) => {
+    if (category && rule.category !== category && rule.trial?.category !== category) return false;
+    return !needle || [rule.name, rule.key, rule.trial?.name].some((value) => value?.toLowerCase().includes(needle));
+  });
+  const statusCounts = Object.fromEntries(STATUS_FILTERS.map((filter) => [filter, scoped.filter((rule) => matchesStatus(rule, filter)).length])) as Record<
+    StatusFilter,
+    number
+  >;
+  const shown = scoped.filter((rule) => matchesStatus(rule, status)).sort(compareRules);
   const attention = shown.filter(needsAttention);
   const healthy = shown.filter((rule) => !needsAttention(rule));
   const atLimit = !!list && items.length >= list.maxRules;
@@ -162,6 +162,7 @@ export function RequestModerationRules() {
           categoryName={categoryNames.get(rule.category) ?? rule.category}
           expanded={expanded.has(rule.id)}
           onToggle={() => toggleExpanded(rule.id)}
+          onEvents={() => openEvents({ decisionRuleId: rule.id })}
           onEdit={() => openEditor(rule)}
           onSaved={(saved) => replaceRule(saved)}
           onDeleted={() => removeRule(rule.id)}
@@ -346,9 +347,11 @@ export function RequestModerationRules() {
           onSaved={(saved, created) => {
             replaceRule(saved);
             setNotice(
-              created
-                ? t("operations.requestModeration.rules.notice.created", { name: saved.name, status: t(`moderation.status.${saved.status}`) })
-                : t("operations.requestModeration.rules.notice.saved", { name: saved.name, status: t(`moderation.status.${saved.status}`) }),
+              saved.trial
+                ? t("moderation.review.updated")
+                : created
+                  ? t("operations.requestModeration.rules.notice.created", { name: saved.name, status: t(`moderation.status.${saved.status}`) })
+                  : t("operations.requestModeration.rules.notice.saved", { name: saved.name, status: t(`moderation.status.${saved.status}`) }),
             );
           }}
         />
@@ -362,6 +365,7 @@ function RuleRow({
   categoryName,
   expanded,
   onToggle,
+  onEvents,
   onEdit,
   onSaved,
   onDeleted,
@@ -371,6 +375,7 @@ function RuleRow({
   categoryName: string;
   expanded: boolean;
   onToggle: () => void;
+  onEvents: () => void;
   onEdit: () => void;
   onSaved: (rule: ModerationRule) => void;
   onDeleted: () => void;
@@ -379,7 +384,7 @@ function RuleRow({
   const { t, locale } = useLocaleText();
   const detailsId = React.useId();
   const stats = rule.stats;
-  const highRevoke = rule.revokeRate >= HIGH_REVOKE_RATE && (stats?.events30d ?? 0) > 0;
+  const highRevoke = rule.revokeRate >= HIGH_REVOKE_RATE && (stats?.blocks30d ?? 0) > 0;
   const markers = [
     rule.builtin ? t("operations.requestModeration.rules.builtin") : t("operations.requestModeration.rules.custom"),
     rule.builtinModified ? t("operations.requestModeration.rules.modified") : null,
@@ -417,13 +422,15 @@ function RuleRow({
         </div>
         <div className={cn(ROW_META, "font-medium", STATUS_TONE[rule.status])}>{t(`moderation.status.${rule.status}`)}</div>
         <div className={cn(ROW_META, "tabular-nums text-slate-600")}>
-          {stats
-            ? t("operations.requestModeration.rules.hitsValue", { hits: stats.hits30d, blocks: stats.blocks30d })
-            : <span className="text-slate-400">-</span>}
+          {stats ? (
+            t("operations.requestModeration.rules.hitsValue", { hits: stats.hits30d, blocks: stats.blocks30d })
+          ) : (
+            <span className="text-slate-400">-</span>
+          )}
         </div>
         <div className={cn(ROW_META, "tabular-nums", highRevoke ? "font-semibold text-amber-700" : "text-slate-500")}>
           <span className="md:hidden">{t("operations.requestModeration.rules.column.revokeRate")} </span>
-          {stats?.events30d ? `${rule.revokeRate.toFixed(rule.revokeRate % 1 ? 1 : 0)}%` : "-"}
+          {stats?.blocks30d ? `${rule.revokeRate.toFixed(rule.revokeRate % 1 ? 1 : 0)}%` : "-"}
         </div>
         <div className={cn(ROW_META, "text-slate-500")}>
           <span className="block truncate" title={rule.updatedBy ?? undefined}>
@@ -459,6 +466,15 @@ function RuleRow({
       {highRevoke ? (
         <p className="mt-1.5 text-xs font-medium text-amber-700">{t("operations.requestModeration.rules.highRevoke", { rate: Math.round(rule.revokeRate) })}</p>
       ) : null}
+      {rule.trial ? (
+        <p className="mt-1.5 break-words text-xs font-medium text-amber-800">
+          {t(rule.status === "disabled" ? "moderation.review.trialPaused" : "moderation.review.trial", {
+            live: rule.liveRevision ?? rule.revision,
+            revision: rule.revision,
+            name: rule.trial.name,
+          })}
+        </p>
+      ) : null}
       {rule.error ? (
         <p className="mt-1.5 break-words text-xs text-rose-700 [overflow-wrap:anywhere]">
           {t("operations.requestModeration.rules.errorLine", { error: rule.error })}
@@ -466,10 +482,12 @@ function RuleRow({
       ) : null}
       {expanded ? (
         <div id={detailsId} className="mt-3 border-t border-slate-100 pt-3">
+          <Button className="mb-2 h-9" variant="outline" size="sm" onPress={onEvents}>
+            {t("moderation.review.related")}
+          </Button>
           <RuleDetails rule={rule} onSaved={onSaved} onDeleted={onDeleted} onStale={onStale} onEdit={onEdit} />
         </div>
       ) : null}
     </div>
   );
 }
-

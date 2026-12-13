@@ -64,7 +64,8 @@ type Form = {
   note: string;
 };
 
-function formOf(rule: ModerationRule | null, defaultCategory: string): Form {
+function formOf(existing: ModerationRule | null, defaultCategory: string): Form {
+  const rule = existing?.trial ?? existing;
   const match = rule?.match;
   return {
     name: rule?.name ?? "",
@@ -114,7 +115,8 @@ type Translate = (key: MessageKey, values?: Record<string, string | number>) => 
 function wordListError(text: string, t: Translate, required: boolean) {
   const words = parseWordList(text);
   if (required && !words.length) return t("operations.requestModeration.rules.validation.listEmpty");
-  if (words.length > MODERATION_LIMITS.wordsPerList) return t("operations.requestModeration.rules.validation.listTooMany", { max: MODERATION_LIMITS.wordsPerList });
+  if (words.length > MODERATION_LIMITS.wordsPerList)
+    return t("operations.requestModeration.rules.validation.listTooMany", { max: MODERATION_LIMITS.wordsPerList });
   const long = words.find((word) => charCount(word.replace(/\*$/, "")) > MODERATION_LIMITS.wordChars);
   if (long) return t("operations.requestModeration.rules.validation.wordTooLong", { word: long, max: MODERATION_LIMITS.wordChars });
   return "";
@@ -122,14 +124,16 @@ function wordListError(text: string, t: Translate, required: boolean) {
 
 function patternError(pattern: string, t: Translate) {
   if (!pattern.trim()) return t("operations.requestModeration.rules.validation.patternEmpty");
-  if (utf8Bytes(pattern) > MODERATION_LIMITS.patternBytes) return t("operations.requestModeration.rules.validation.patternTooLong", { max: MODERATION_LIMITS.patternBytes });
+  if (utf8Bytes(pattern) > MODERATION_LIMITS.patternBytes)
+    return t("operations.requestModeration.rules.validation.patternTooLong", { max: MODERATION_LIMITS.patternBytes });
   return "";
 }
 
 function validateForm(form: Form, categories: ModerationCategory[], t: Translate) {
   const errors: Partial<Record<RuleField, string>> = {};
   const name = form.name.trim();
-  if (!name || charCount(name) > MODERATION_LIMITS.ruleName) errors.name = t("operations.requestModeration.rules.validation.name", { max: MODERATION_LIMITS.ruleName });
+  if (!name || charCount(name) > MODERATION_LIMITS.ruleName)
+    errors.name = t("operations.requestModeration.rules.validation.name", { max: MODERATION_LIMITS.ruleName });
   if (!form.category || (categories.length && !categories.some((category) => category.key === form.category))) {
     errors.category = t("operations.requestModeration.rules.validation.category");
   }
@@ -158,7 +162,8 @@ function validateForm(form: Form, categories: ModerationCategory[], t: Translate
     const bad = patterns.map((pattern) => patternError(pattern, t)).find(Boolean);
     if (bad) errors.exclusionPatterns = bad;
   }
-  if (charCount(form.note.trim()) > MODERATION_LIMITS.note) errors.note = t("operations.requestModeration.rules.validation.note", { max: MODERATION_LIMITS.note });
+  if (charCount(form.note.trim()) > MODERATION_LIMITS.note)
+    errors.note = t("operations.requestModeration.rules.validation.note", { max: MODERATION_LIMITS.note });
   return errors;
 }
 
@@ -230,10 +235,7 @@ export function RequestModerationRuleEditor({
     exclusionPatterns: true,
     note: true,
   };
-  const dirty = React.useMemo(
-    () => JSON.stringify(buildDraft(formOf(base, categories[0]?.key ?? ""))) !== draftKey,
-    [base, categories, draftKey],
-  );
+  const dirty = React.useMemo(() => JSON.stringify(buildDraft(formOf(base, categories[0]?.key ?? ""))) !== draftKey, [base, categories, draftKey]);
 
   const [confirmDiscard, setConfirmDiscard] = React.useState(false);
   /** Backdrop, Esc, the close button and Cancel all come here: unsaved edits are not dropped silently. */
@@ -463,7 +465,13 @@ export function RequestModerationRuleEditor({
                 </Alert>
               ) : null}
 
-              <div id={`${baseId}-panel-definition`} role="tabpanel" aria-labelledby={`${baseId}-tab-definition`} hidden={tab !== "definition"} className="grid min-w-0 gap-4">
+              <div
+                id={`${baseId}-panel-definition`}
+                role="tabpanel"
+                aria-labelledby={`${baseId}-tab-definition`}
+                hidden={tab !== "definition"}
+                className="grid min-w-0 gap-4"
+              >
                 {base?.builtin ? <p className="text-xs leading-relaxed text-slate-500">{t("operations.requestModeration.rules.editor.builtinNote")}</p> : null}
                 <Field id={`${baseId}-name`} label={t("operations.requestModeration.rules.field.name")} error={fieldError("name")}>
                   <input
@@ -489,7 +497,9 @@ export function RequestModerationRuleEditor({
                     />
                   </Field>
                   <div className="grid min-w-0 content-start gap-1.5">
-                    <span id={`${baseId}-tier`} className="text-xs font-semibold text-slate-700">{t("operations.requestModeration.rules.field.tier")}</span>
+                    <span id={`${baseId}-tier`} className="text-xs font-semibold text-slate-700">
+                      {t("operations.requestModeration.rules.field.tier")}
+                    </span>
                     <RadioTabs
                       value={form.kind === "terms" ? "signal" : form.tier}
                       ariaLabelledby={`${baseId}-tier`}
@@ -509,7 +519,9 @@ export function RequestModerationRuleEditor({
                 </div>
 
                 <div className="grid min-w-0 gap-1.5">
-                  <span id={`${baseId}-kind`} className="text-xs font-semibold text-slate-700">{t("operations.requestModeration.rules.field.kind")}</span>
+                  <span id={`${baseId}-kind`} className="text-xs font-semibold text-slate-700">
+                    {t("operations.requestModeration.rules.field.kind")}
+                  </span>
                   <RadioTabs
                     value={form.kind}
                     ariaLabelledby={`${baseId}-kind`}
@@ -659,7 +671,13 @@ export function RequestModerationRuleEditor({
                 <ModerationTryIt getDraft={draftForTools} draftKey={draftKey} />
               </div>
 
-              <div id={`${baseId}-panel-samples`} role="tabpanel" aria-labelledby={`${baseId}-tab-samples`} hidden={tab !== "samples"} className="grid min-w-0 gap-3">
+              <div
+                id={`${baseId}-panel-samples`}
+                role="tabpanel"
+                aria-labelledby={`${baseId}-tab-samples`}
+                hidden={tab !== "samples"}
+                className="grid min-w-0 gap-3"
+              >
                 <p className="text-xs leading-relaxed text-slate-500">{t("operations.requestModeration.rules.editor.samplesHelp")}</p>
                 <div>
                   <Button size="sm" variant="outline" className="h-9" isDisabled={sampleBusy} onPress={() => void runSampleCheck()}>
@@ -677,7 +695,13 @@ export function RequestModerationRuleEditor({
               </div>
 
               {base ? (
-                <div id={`${baseId}-panel-replay`} role="tabpanel" aria-labelledby={`${baseId}-tab-replay`} hidden={tab !== "replay"} className="grid min-w-0 gap-3">
+                <div
+                  id={`${baseId}-panel-replay`}
+                  role="tabpanel"
+                  aria-labelledby={`${baseId}-tab-replay`}
+                  hidden={tab !== "replay"}
+                  className="grid min-w-0 gap-3"
+                >
                   <p className="text-xs leading-relaxed text-slate-500">{t("operations.requestModeration.rules.editor.replayHelp")}</p>
                   <div>
                     <Button size="sm" variant="outline" className="h-9" isDisabled={replayBusy} onPress={() => void runReplay()}>
@@ -750,8 +774,14 @@ export function RequestModerationRuleEditor({
             <span>{t("operations.requestModeration.rules.editor.checkFailedBody", { error: risk.message })}</span>
           ) : risk?.kind === "samples" ? (
             <span className="grid gap-1">
-              {risk.falseBlocks ? <span className="font-semibold text-rose-700">{t("operations.requestModeration.rules.editor.riskFalseBlocks", { count: risk.falseBlocks })}</span> : null}
-              {risk.misses ? <span className="font-semibold text-rose-700">{t("operations.requestModeration.rules.editor.riskMisses", { count: risk.misses })}</span> : null}
+              {risk.falseBlocks ? (
+                <span className="font-semibold text-rose-700">
+                  {t("operations.requestModeration.rules.editor.riskFalseBlocks", { count: risk.falseBlocks })}
+                </span>
+              ) : null}
+              {risk.misses ? (
+                <span className="font-semibold text-rose-700">{t("operations.requestModeration.rules.editor.riskMisses", { count: risk.misses })}</span>
+              ) : null}
               <span>{t("operations.requestModeration.rules.editor.riskBody")}</span>
             </span>
           ) : null
@@ -845,7 +875,9 @@ export function SampleCheckView({ result, categoryNames }: { result: SampleCheck
       <p className="text-sm text-slate-700">
         {t("operations.requestModeration.rules.check.summary", { total: result.total, hits: result.draftHits, wrong: result.wrongAfter })}
       </p>
-      {result.unreadable ? <p className="text-xs text-amber-700">{t("operations.requestModeration.samples.unreadable", { count: result.unreadable })}</p> : null}
+      {result.unreadable ? (
+        <p className="text-xs text-amber-700">{t("operations.requestModeration.samples.unreadable", { count: result.unreadable })}</p>
+      ) : null}
       {groups.length ? (
         groups.map((group) => (
           <section key={group.kind} className="grid min-w-0 gap-2" aria-labelledby={`${baseId}-${group.kind}`}>
@@ -861,7 +893,9 @@ export function SampleCheckView({ result, categoryNames }: { result: SampleCheck
           </section>
         ))
       ) : (
-        <p className="rounded-md border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">{t("operations.requestModeration.rules.check.noChanges")}</p>
+        <p className="rounded-md border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
+          {t("operations.requestModeration.rules.check.noChanges")}
+        </p>
       )}
     </div>
   );
@@ -896,9 +930,16 @@ function ReplayView({ result }: { result: ReplayResult }) {
       <p className="text-sm text-slate-700">
         {t("operations.requestModeration.rules.replay.summary", { total: result.total, still: result.stillMatch, lost: result.noLongerMatch })}
       </p>
-      {result.unreadable ? <p className="text-xs text-amber-700">{t("operations.requestModeration.rules.replay.unreadable", { count: result.unreadable })}</p> : null}
+      {result.insufficient || result.truncated ? (
+        <p className="text-xs text-amber-700">{t("moderation.review.replay", { insufficient: result.insufficient, truncated: result.truncated })}</p>
+      ) : null}
+      {result.unreadable ? (
+        <p className="text-xs text-amber-700">{t("operations.requestModeration.rules.replay.unreadable", { count: result.unreadable })}</p>
+      ) : null}
       {result.total === 0 ? (
-        <p className="rounded-md border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">{t("operations.requestModeration.rules.replay.empty")}</p>
+        <p className="rounded-md border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
+          {t("operations.requestModeration.rules.replay.empty")}
+        </p>
       ) : result.items.length ? (
         <div className="grid min-w-0 gap-1.5">
           <SectionHeading tone="attention" count={result.noLongerMatch}>
@@ -909,7 +950,9 @@ function ReplayView({ result }: { result: ReplayResult }) {
               <li key={item.eventId} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-2">
                 <span className="tabular-nums font-medium text-slate-800">#{item.eventId}</span>
                 <span className="text-slate-500">{formatMs(item.createdMs, locale)}</span>
-                <span className="text-slate-600">{item.action === "blocked" ? t("moderation.action.block") : item.action === "observed" ? t("moderation.action.observe") : item.action}</span>
+                <span className="text-slate-600">
+                  {item.action === "blocked" ? t("moderation.action.block") : item.action === "observed" ? t("moderation.action.observe") : item.action}
+                </span>
                 <span className="min-w-0 truncate font-mono text-[11px] text-slate-400" title={item.requestId}>
                   {item.requestId}
                 </span>
@@ -917,12 +960,14 @@ function ReplayView({ result }: { result: ReplayResult }) {
             ))}
           </ul>
           {result.noLongerMatch > result.items.length ? (
-            <p className="text-xs text-slate-400">{t("operations.requestModeration.rules.replay.more", { shown: result.items.length, total: result.noLongerMatch })}</p>
+            <p className="text-xs text-slate-400">
+              {t("operations.requestModeration.rules.replay.more", { shown: result.items.length, total: result.noLongerMatch })}
+            </p>
           ) : null}
         </div>
-      ) : (
+      ) : result.stillMatch === result.total && !result.unreadable ? (
         <p className="text-sm text-emerald-700">{t("operations.requestModeration.rules.replay.allStill")}</p>
-      )}
+      ) : null}
     </div>
   );
 }

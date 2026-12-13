@@ -10,13 +10,7 @@ import { AccountSectionError } from "@/components/dashboard/account-section";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import type { MessageKey } from "@/lib/i18n";
-import {
-  APPEAL_WINDOW_DAYS,
-  MODERATION_LIMITS,
-  appealModerationEvent,
-  listOwnModerationEvents,
-  type OwnModerationEvent,
-} from "@/lib/request-moderation-api";
+import { APPEAL_WINDOW_DAYS, MODERATION_LIMITS, appealModerationEvent, listOwnModerationEvents, type OwnModerationEvent } from "@/lib/request-moderation-api";
 import { cn, formatDateTime } from "@/lib/utils";
 
 const DAY_MS = 86_400_000;
@@ -33,7 +27,11 @@ const BADGE_TONE: Record<Badge["tone"], string> = {
 function statusBadges(event: OwnModerationEvent): Badge[] {
   const badges: Badge[] = [];
   if (event.revokedMs) badges.push({ key: "moderation.revoked", tone: "muted" });
-  else badges.push(event.counted ? { key: "moderation.counted", tone: "danger" } : { key: "moderation.notCounted", tone: "muted" });
+  else
+    badges.push({
+      key: `moderation.review.count.${event.countStatus}`,
+      tone: event.countStatus === "counted" ? "danger" : event.countStatus === "pending" ? "attention" : "muted",
+    });
   if (event.appealResolution === "revoked") badges.push({ key: "moderation.appealRevoked", tone: "success" });
   else if (event.appealResolution === "upheld") badges.push({ key: "moderation.appealUpheld", tone: "muted" });
   else if (event.appealMs) badges.push({ key: "moderation.appealPending", tone: "attention" });
@@ -118,22 +116,19 @@ export function AccountModerationEvents() {
     };
   }, [actor, load]);
 
-  const onAppealed = React.useCallback(
-    (updated: OwnModerationEvent | null, id: number, message: string) => {
-      setItems((current) =>
-        current.map((item) =>
-          item.id !== id
-            ? item
-            : updated
-              ? // The appeal reply carries no category name; keep the one we have.
-                { ...item, ...updated, categoryName: updated.categoryName || item.categoryName }
-              : { ...item, canAppeal: false },
-        ),
-      );
-      setNotice(message);
-    },
-    [],
-  );
+  const onAppealed = React.useCallback((updated: OwnModerationEvent | null, id: number, message: string) => {
+    setItems((current) =>
+      current.map((item) =>
+        item.id !== id
+          ? item
+          : updated
+            ? // The appeal reply carries no category name; keep the one we have.
+              { ...item, ...updated, categoryName: updated.categoryName || item.categoryName }
+            : { ...item, canAppeal: false },
+      ),
+    );
+    setNotice(message);
+  }, []);
 
   if (!actor) return null;
   if (error && !loaded) {
@@ -222,7 +217,18 @@ export function AccountModerationEvents() {
               { label: t("accountModeration.category"), value: event.categoryName },
               { label: t("accountModeration.share"), value: event.shareName || "—" },
               { label: t("accountModeration.model"), value: event.model || "—" },
-              { label: t("accountModeration.status"), value: <StatusBadges event={event} /> },
+              {
+                label: t("accountModeration.status"),
+                value: (
+                  <div className="grid gap-1">
+                    <StatusBadges event={event} />
+                    <span>
+                      #{event.id}
+                      {event.duplicateOfEventId ? ` · ${t("moderation.review.original", { id: event.duplicateOfEventId })}` : null}
+                    </span>
+                  </div>
+                ),
+              },
               { label: t("accountModeration.requestId"), value: <span className="break-all font-mono text-xs text-slate-700">{event.requestId}</span> },
               ...(event.appealMs ? [{ label: t("accountModeration.appealedAt"), value: formatDateTime(event.appealMs, locale) }] : []),
               ...(event.appealResolvedMs ? [{ label: t("accountModeration.resolvedAt"), value: formatDateTime(event.appealResolvedMs, locale) }] : []),
@@ -354,7 +360,13 @@ function AppealDialog({
                 {t("accountModeration.appeal.help")}
               </p>
             </form>
-            <div aria-live="assertive">{error ? <p role="alert" className="text-destructive">{error}</p> : null}</div>
+            <div aria-live="assertive">
+              {error ? (
+                <p role="alert" className="text-destructive">
+                  {error}
+                </p>
+              ) : null}
+            </div>
           </Modal.Body>
           <Modal.Footer className="flex-wrap justify-between gap-2 border-t border-border pt-3">
             <Button className="min-h-11" variant="ghost" isDisabled={busy} onPress={onClose}>

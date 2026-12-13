@@ -6,13 +6,7 @@ import * as React from "react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Feedback, RadioTabs, SectionHeading } from "@/components/settings/agent-detection-shared";
-import {
-  EMPTY_STATE_CLASS,
-  MatchSummary,
-  formatMs,
-  isConflict,
-  useModerationErrorText,
-} from "@/components/settings/request-moderation-rule-shared";
+import { EMPTY_STATE_CLASS, MatchSummary, formatMs, isConflict, useModerationErrorText } from "@/components/settings/request-moderation-rule-shared";
 import type { MessageKey } from "@/lib/i18n";
 import {
   RULE_STATUSES,
@@ -22,6 +16,7 @@ import {
   restoreModerationRuleDefault,
   rollbackModerationRule,
   setModerationRuleStatus,
+  transitionModerationTrial,
   type Exclusions,
   type MatchSpec,
   type ModerationRule,
@@ -38,6 +33,7 @@ const REVISION_ACTIONS = [
   "delete",
   "restore_default",
   "adopt_builtin",
+  "rollback",
   "builtin_install",
   "builtin_update",
 ] as const;
@@ -72,12 +68,11 @@ function snapshotMatch(snapshot: Record<string, unknown>): { match: MatchSpec; e
 }
 
 type Pending =
-  | { kind: "delete" }
-  | { kind: "restore" }
-  | { kind: "adopt" }
-  | { kind: "rollback"; revision: number };
+  { kind: "publish" } | { kind: "discard" } | { kind: "delete" } | { kind: "restore" } | { kind: "adopt" } | { kind: "rollback"; revision: number };
 
 const CONFIRM_KEYS: Record<Pending["kind"], { title: MessageKey; body: MessageKey; confirm: MessageKey }> = {
+  publish: { title: "moderation.review.publish", body: "moderation.review.publishBody", confirm: "moderation.review.publish" },
+  discard: { title: "moderation.review.discard", body: "moderation.review.discardBody", confirm: "moderation.review.discard" },
   delete: {
     title: "operations.requestModeration.rules.confirm.deleteTitle",
     body: "operations.requestModeration.rules.confirm.deleteBody",
@@ -153,13 +148,24 @@ export function RuleDetails({
 
   const confirmPending = () => {
     if (!pending) return;
-    if (pending.kind === "delete") {
+    if (pending.kind === "publish" || pending.kind === "discard") {
+      const action = pending.kind;
+      void run(
+        action,
+        async () => onSaved(await transitionModerationTrial(rule.id, rule.revision, action)),
+        t(action === "publish" ? "moderation.review.published" : "moderation.review.discarded"),
+      );
+    } else if (pending.kind === "delete") {
       void run("delete", async () => {
         await deleteModerationRule(rule.id, rule.revision);
         onDeleted();
       });
     } else if (pending.kind === "restore") {
-      void run("restore", async () => onSaved(await restoreModerationRuleDefault(rule.id, rule.revision)), t("operations.requestModeration.rules.notice.restored"));
+      void run(
+        "restore",
+        async () => onSaved(await restoreModerationRuleDefault(rule.id, rule.revision)),
+        t("operations.requestModeration.rules.notice.restored"),
+      );
     } else if (pending.kind === "adopt") {
       void run("adopt", async () => onSaved(await adoptModerationRuleBuiltin(rule.id, rule.revision)), t("operations.requestModeration.rules.notice.adopted"));
     } else {
@@ -180,7 +186,24 @@ export function RuleDetails({
         <div className="grid min-w-0 content-start gap-2">
           <MatchSummary match={rule.match} exclusions={rule.exclusions} />
           {rule.note ? <p className="whitespace-pre-wrap break-words text-xs text-slate-600 [overflow-wrap:anywhere]">{rule.note}</p> : null}
-          {rule.builtinModified && rule.shipped ? (
+          {rule.trial ? (
+            <div className="grid gap-2 rounded-md border border-amber-300 bg-amber-50 p-3">
+              <p className="break-words text-sm font-medium">
+                {rule.trial.name} · {rule.trial.category} · {t(`moderation.tier.${rule.trial.tier}`)} · v{rule.revision}
+              </p>
+              <MatchSummary match={rule.trial.match} exclusions={rule.trial.exclusions} />
+              <p className="text-xs">{t("moderation.review.comparison", rule.trialStats ?? { added: 0, lost: 0, same: 0 })}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" isDisabled={!!busy || rule.status === "disabled"} onPress={() => setPending({ kind: "publish" })}>
+                  {t("moderation.review.publish")}
+                </Button>
+                <Button variant="outline" size="sm" isDisabled={!!busy} onPress={() => setPending({ kind: "discard" })}>
+                  {t("moderation.review.discard")}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {(rule.builtinModified || rule.builtinUpdate) && rule.shipped ? (
             <details className="group grid gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
               <summary className="cursor-pointer text-xs font-medium text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary">
                 {rule.builtinUpdate
@@ -224,6 +247,9 @@ export function RuleDetails({
         </dl>
       </div>
 
+      <p className="text-xs text-slate-600">
+        {t("moderation.review.stats", { counted: stats?.counted30d ?? 0, observed: stats?.observed30d ?? 0, related: stats?.relatedBlocks30d ?? 0 })}
+      </p>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span id={`${baseId}-status`} className="text-xs font-semibold text-slate-700">
           {t("operations.requestModeration.rules.field.status")}
@@ -235,7 +261,7 @@ export function RuleDetails({
           onSelect={(status) => {
             if (status !== rule.status) changeStatus(status);
           }}
-          options={RULE_STATUSES.map((status) => ({ value: status, label: t(`moderation.status.${status}`) }))}
+          options={RULE_STATUSES.map((status) => ({ value: status, disabled: !!rule.trial && status === "trial", label: t(`moderation.status.${status}`) }))}
         />
         {busy === "status" ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none text-slate-400" /> : null}
       </div>
@@ -271,7 +297,13 @@ export function RuleDetails({
         {rule.builtin ? (
           <span className="text-xs text-slate-400">{t("operations.requestModeration.rules.builtinNoDelete")}</span>
         ) : (
-          <Button size="sm" variant="ghost" className="h-9 text-rose-700 hover:text-rose-800" isDisabled={!!busy} onPress={() => setPending({ kind: "delete" })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-9 text-rose-700 hover:text-rose-800"
+            isDisabled={!!busy}
+            onPress={() => setPending({ kind: "delete" })}
+          >
             <Trash2 className="h-4 w-4" />
             {t("common.delete")}
           </Button>
@@ -282,12 +314,7 @@ export function RuleDetails({
 
       {showRevisions ? (
         <div id={`${baseId}-revisions`}>
-          <RuleRevisions
-            key={revisionsNonce}
-            rule={rule}
-            busy={!!busy}
-            onRollback={(revision) => setPending({ kind: "rollback", revision })}
-          />
+          <RuleRevisions key={revisionsNonce} rule={rule} busy={!!busy} onRollback={(revision) => setPending({ kind: "rollback", revision })} />
         </div>
       ) : null}
 
@@ -297,9 +324,7 @@ export function RuleDetails({
         title={confirmKeys ? t(confirmKeys.title, { name: rule.name }) : ""}
         description={
           confirmKeys ? (
-            <span>
-              {t(confirmKeys.body, { name: rule.name, revision: pending?.kind === "rollback" ? pending.revision : rule.revision })}
-            </span>
+            <span>{t(confirmKeys.body, { name: rule.name, revision: pending?.kind === "rollback" ? pending.revision : rule.revision })}</span>
           ) : null
         }
         confirmLabel={confirmKeys ? t(confirmKeys.confirm) : ""}
@@ -358,11 +383,13 @@ function RuleRevisions({ rule, busy, onRollback }: { rule: ModerationRule; busy:
       ) : (
         <ol className="grid min-w-0 divide-y divide-slate-100 rounded-md border border-slate-200 bg-white text-xs">
           {items.map((item) => {
-            const definition = snapshotMatch(item.snapshot);
+            const trial = item.snapshot.trial;
+            const snapshot = trial && typeof trial === "object" ? (trial as Record<string, unknown>) : item.snapshot;
+            const definition = snapshotMatch(snapshot);
             const current = item.revision === rule.revision;
-            const snapshotStatus = item.snapshot.status;
-            const name = typeof item.snapshot.name === "string" ? item.snapshot.name : "";
-            const tier = item.snapshot.tier === "strict" || item.snapshot.tier === "signal" ? item.snapshot.tier : null;
+            const snapshotStatus = trial ? "trial" : item.snapshot.status;
+            const name = typeof snapshot.name === "string" ? snapshot.name : "";
+            const tier = snapshot.tier === "strict" || snapshot.tier === "signal" ? snapshot.tier : null;
             const expanded = open === item.revision;
             return (
               <li key={`${item.revision}-${item.createdMs}`} className="grid min-w-0 gap-1.5 px-3 py-2">
@@ -371,7 +398,11 @@ function RuleRevisions({ rule, busy, onRollback }: { rule: ModerationRule; busy:
                     {t("operations.requestModeration.rules.revisionValue", { revision: item.revision })}
                   </span>
                   <span className="text-slate-600">
-                    {isRevisionAction(item.action) ? t(`operations.requestModeration.rules.revisions.action.${item.action}`) : item.action}
+                    {isRevisionAction(item.action)
+                      ? t(`operations.requestModeration.rules.revisions.action.${item.action}`)
+                      : item.action === "publish" || item.action === "discard"
+                        ? t(`moderation.review.${item.action}`)
+                        : item.action}
                   </span>
                   {current ? <span className="text-emerald-700">{t("operations.requestModeration.rules.revisions.current")}</span> : null}
                   <span className="text-slate-400">
@@ -379,14 +410,10 @@ function RuleRevisions({ rule, busy, onRollback }: { rule: ModerationRule; busy:
                   </span>
                   <span className="ml-auto flex shrink-0 items-center gap-1">
                     {definition ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-9"
-                        aria-expanded={expanded}
-                        onPress={() => setOpen(expanded ? null : item.revision)}
-                      >
-                        {expanded ? t("operations.requestModeration.rules.revisions.hideDefinition") : t("operations.requestModeration.rules.revisions.showDefinition")}
+                      <Button size="sm" variant="ghost" className="h-9" aria-expanded={expanded} onPress={() => setOpen(expanded ? null : item.revision)}>
+                        {expanded
+                          ? t("operations.requestModeration.rules.revisions.hideDefinition")
+                          : t("operations.requestModeration.rules.revisions.showDefinition")}
                       </Button>
                     ) : null}
                     {definition && !current ? (

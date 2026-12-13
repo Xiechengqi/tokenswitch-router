@@ -23,6 +23,8 @@ import {
   EVENT_STATUS_FILTERS,
   MODERATION_LIMITS,
   SAMPLE_EXPECTS,
+  confirmModerationCount,
+  type RevokeByRuleResult,
   createModerationSample,
   getModerationEvent,
   getModerationEvidence,
@@ -57,7 +59,7 @@ const GUARD_RULE_ID = 0;
 // Also used by request-moderation-categories.tsx.
 
 /** Compact field for dialogs: slate-300 edge so it stays visible on a white dialog. */
-export const MODERATION_FIELD_CLASS = cn(COMPACT_INPUT_CLASS, "w-full border-slate-300 hover:border-slate-400");
+export const MODERATION_FIELD_CLASS = cn(COMPACT_INPUT_CLASS, "w-full border-input hover:border-slate-400");
 
 /** Inset ring for links and buttons inside the table, which clips anything drawn outside. */
 const INSET_FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -74,6 +76,7 @@ export function moderationErrorCode(cause: unknown) {
 /** Localised text for a request-moderation API failure; falls back to the server message. */
 export function moderationErrorText(t: Translate, cause: unknown, scope: "events" | "categories"): string {
   const code = moderationErrorCode(cause);
+  if (code === "request_moderation_preview_stale") return t("moderation.review.stale");
   if (code === "request_moderation_conflict") return t(`operations.requestModeration.${scope}.error.conflict`);
   if (code === "request_moderation_evidence_expired") return t("moderation.evidenceExpired");
   if (code === "request_moderation_evidence_unreadable") return t("operations.requestModeration.events.evidence.unreadable");
@@ -252,6 +255,10 @@ function statusTabLabel(t: Translate, status: StatusTab) {
       return t("moderation.action.block");
     case "observed":
       return t("moderation.action.observe");
+    case "pending":
+    case "duplicate":
+    case "exempt":
+      return t(`moderation.review.count.${status}`);
     case "counted":
       return t("moderation.counted");
     case "revoked":
@@ -319,10 +326,10 @@ function StatusBadges({ event }: { event: ModerationEvent }) {
     <div className="flex min-w-0 flex-wrap gap-1">
       {event.revokedMs !== null ? (
         <span className={cn(BADGE, "bg-slate-100 text-slate-600 line-through decoration-slate-400")}>{t("moderation.revoked")}</span>
-      ) : event.counted ? (
+      ) : event.countStatus === "counted" ? (
         <span className={cn(BADGE, "bg-rose-50 text-rose-700")}>{t("moderation.counted")}</span>
       ) : (
-        <span className={cn(BADGE, "bg-slate-100 text-slate-500")}>{t("moderation.notCounted")}</span>
+        <span className={cn(BADGE, "bg-slate-100 text-slate-500")}>{t(`moderation.review.count.${event.countStatus}`)}</span>
       )}
       {appealPending(event) ? (
         <span className={cn(BADGE, "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200")}>{t("moderation.appealPending")}</span>
@@ -344,17 +351,121 @@ type EvidenceState =
   | { id: number; kind: "error"; cause: unknown };
 
 type DialogState =
+  | { kind: "confirm"; event: ModerationEvent }
   | { kind: "revoke"; event: ModerationEvent }
   | { kind: "appeal"; event: ModerationEvent }
   | { kind: "sample"; event: ModerationEvent; text: string }
   | { kind: "bulk" };
 
-export function RequestModerationEvents() {
+type ExtraFilters = Pick<EventFilter, "source" | "requestId" | "ingress" | "appType" | "decisionRuleId" | "decisionRuleRevision" | "fromMs" | "toMs">;
+
+function MoreFilters({ value, onApply }: { value: ExtraFilters; onApply: (value: ExtraFilters) => void }) {
+  const { t } = useLocaleText();
+  const [fields, setFields] = React.useState(value);
+  const rangeError = fields.fromMs !== undefined && fields.toMs !== undefined && fields.fromMs >= fields.toMs;
+  const update = (field: keyof ExtraFilters, next: string | number | undefined) => setFields((prev) => ({ ...prev, [field]: next || undefined }));
+  const active = Object.values(value).filter((v) => v !== undefined).length;
+  return (
+    <details className="min-w-0 rounded-md border border-slate-300 px-3 py-2" open={active > 0 || undefined}>
+      <summary className="cursor-pointer rounded text-sm font-medium text-slate-700 focus-visible:outline-offset-[-2px]">
+        {t("moderation.review.advanced")}
+        {active ? ` · ${active}` : ""}
+      </summary>
+      <form
+        className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!rangeError) onApply(fields);
+        }}
+      >
+        <label className="grid min-w-0 gap-1 text-xs">
+          {t("moderation.review.request")}
+          <input
+            type="search"
+            className={MODERATION_FIELD_CLASS}
+            value={fields.requestId ?? ""}
+            onChange={(e) => update("requestId", e.target.value)}
+            autoComplete="off"
+          />
+        </label>
+        {(["ingress", "appType", "source"] as const).map((field) => {
+          const choices =
+            field === "ingress" ? ["share", "unified", "image", "gateway"] : field === "appType" ? ["claude", "codex", "gemini"] : ["rule", "model", "trial"];
+          const label = t(`moderation.review.${field}`);
+          return (
+            <div key={field} className="grid min-w-0 gap-1 text-xs">
+              <span>{label}</span>
+              <CompactSelect
+                value={fields[field] || ""}
+                ariaLabel={label}
+                className="w-full"
+                triggerClassName="h-9 w-full"
+                onChange={(v) => update(field, v)}
+                options={[{ value: "", label }, ...choices.map((v) => ({ value: v, label: field === "source" ? sourceLabel(t, v) : v }))]}
+              />
+            </div>
+          );
+        })}
+        {(["decisionRuleId", "decisionRuleRevision"] as const).map((field) => (
+          <label key={field} className="grid min-w-0 gap-1 text-xs">
+            {t(field === "decisionRuleId" ? "moderation.review.primary" : "moderation.review.revision")}
+            <input
+              type="number"
+              min="1"
+              className={MODERATION_FIELD_CLASS}
+              value={fields[field] ?? ""}
+              onChange={(e) => update(field, Number(e.target.value))}
+            />
+          </label>
+        ))}
+        {(["fromMs", "toMs"] as const).map((field) => (
+          <label key={field} className="grid min-w-0 gap-1 text-xs">
+            {t(field === "fromMs" ? "operations.requestModeration.events.bulk.from" : "operations.requestModeration.events.bulk.to")}
+            <input
+              type="datetime-local"
+              className={MODERATION_FIELD_CLASS}
+              value={fields[field] ? toLocalInput(fields[field]) : ""}
+              onChange={(e) => update(field, fromLocalInput(e.target.value) ?? undefined)}
+            />
+          </label>
+        ))}
+        <div className="col-span-full flex flex-wrap items-center gap-2">
+          <Button type="submit" size="sm" variant="outline" isDisabled={rangeError}>
+            {t("moderation.review.apply")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onPress={() => {
+              setFields({});
+              onApply({});
+            }}
+          >
+            {t("moderation.review.reset")}
+          </Button>
+          {rangeError ? <span className="text-xs text-rose-700">{t("operations.requestModeration.events.error.request_moderation_range_invalid")}</span> : null}
+        </div>
+      </form>
+    </details>
+  );
+}
+
+export function RequestModerationEvents({ initial, canManage }: { initial: EventFilter; canManage: boolean }) {
   const { t, locale } = useLocaleText();
   const baseId = React.useId();
 
-  const [status, setStatus] = React.useState<StatusTab>("all");
-  const [category, setCategory] = React.useState("");
+  const [status, setStatus] = React.useState<StatusTab>(initial.status ?? "all");
+  const [category, setCategory] = React.useState(initial.category ?? "");
+  const [extra, setExtra] = React.useState<ExtraFilters>({
+    decisionRuleId: initial.decisionRuleId,
+    decisionRuleRevision: initial.decisionRuleRevision,
+    fromMs: initial.fromMs,
+    toMs: initial.toMs,
+    source: initial.source,
+  });
+  const [confirming, setConfirming] = React.useState(false);
+  const [confirmError, setConfirmError] = React.useState("");
   const [ruleId, setRuleId] = React.useState("");
   const [search, setSearch] = React.useState("");
   const [user, setUser] = React.useState("");
@@ -378,12 +489,16 @@ export function RequestModerationEvents() {
   const mounted = React.useRef(true);
   const listSeq = React.useRef(0);
   const evidenceSeq = React.useRef(0);
+  const evidenceController = React.useRef<AbortController | null>(null);
+  const listController = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => {
     mounted.current = true;
     return () => {
       // Drop in-flight list and evidence reads; their results are never shown.
       mounted.current = false;
+      evidenceController.current?.abort();
+      listController.current?.abort();
       listSeq.current += 1;
       evidenceSeq.current += 1;
     };
@@ -406,16 +521,18 @@ export function RequestModerationEvents() {
 
   const filter = React.useMemo<EventFilter>(
     () => ({
+      ...extra,
       status: status === "all" ? undefined : status,
       category: category || undefined,
       ruleId: ruleId ? Number(ruleId) : undefined,
       user: user || undefined,
       shareId: share?.id,
     }),
-    [status, category, ruleId, user, share],
+    [status, category, ruleId, user, share, extra],
   );
 
   const clearEvidence = React.useCallback(() => {
+    evidenceController.current?.abort();
     evidenceSeq.current += 1;
     setExpandedId(null);
     setEvidence(null);
@@ -424,6 +541,8 @@ export function RequestModerationEvents() {
   const load = React.useCallback(
     async (cursor?: string) => {
       const seq = ++listSeq.current;
+      listController.current?.abort();
+      listController.current = new AbortController();
       if (cursor) {
         setLoadingMore(true);
       } else {
@@ -431,7 +550,7 @@ export function RequestModerationEvents() {
         clearEvidence();
       }
       try {
-        const page = await listModerationEvents({ ...filter, cursor });
+        const page = await listModerationEvents({ ...filter, cursor }, listController.current.signal);
         if (seq !== listSeq.current) return;
         setItems((current) => {
           if (!cursor) return page.items;
@@ -457,10 +576,7 @@ export function RequestModerationEvents() {
     void load();
   }, [load]);
 
-  const categoryName = React.useCallback(
-    (key: string) => categories.find((item) => item.key === key)?.name ?? key,
-    [categories],
-  );
+  const categoryName = React.useCallback((key: string) => categories.find((item) => item.key === key)?.name ?? key, [categories]);
 
   const ruleName = React.useCallback(
     (event: ModerationEvent, id: number) => {
@@ -495,33 +611,28 @@ export function RequestModerationEvents() {
       if (appealPending(before) && !appealPending(after)) setPendingAppeals((count) => Math.max(0, count - 1));
       setNotice(message);
       setDialog(null);
+      if (status !== "all") void load();
     },
-    [replaceRow],
+    [replaceRow, status, load],
   );
 
   const expand = (key: string | null) => {
-    evidenceSeq.current += 1;
-    const seq = evidenceSeq.current;
-    const id = key === null ? null : Number(key);
-    setExpandedId(id);
-    setEvidence(null);
-    if (id === null) return;
-    const event = items.find((item) => item.id === id);
-    if (!event) return;
-    if (!event.hasEvidence) {
-      setEvidence({ id, kind: "missing" });
-      return;
-    }
+    clearEvidence();
+    setExpandedId(key === null ? null : Number(key));
+  };
+
+  const readEvidence = (id: number) => {
+    evidenceController.current?.abort();
+    evidenceController.current = new AbortController();
+    const seq = ++evidenceSeq.current;
     setEvidence({ id, kind: "loading" });
-    getModerationEvidence(id).then(
+    getModerationEvidence(id, evidenceController.current.signal).then(
       (response) => {
         if (seq === evidenceSeq.current) setEvidence({ id, kind: "ready", evidence: response.evidence });
       },
       (cause: unknown) => {
         if (seq !== evidenceSeq.current) return;
-        setEvidence(
-          moderationErrorCode(cause) === "request_moderation_evidence_expired" ? { id, kind: "missing" } : { id, kind: "error", cause },
-        );
+        setEvidence(moderationErrorCode(cause) === "request_moderation_evidence_expired" ? { id, kind: "missing" } : { id, kind: "error", cause });
       },
     );
   };
@@ -556,7 +667,7 @@ export function RequestModerationEvents() {
           <span className="truncate tabular-nums text-slate-900">{formatMs(event.createdMs, locale)}</span>
           <span className="truncate text-xs text-slate-500 md:hidden">
             <span className="sm:hidden">{actionLabel(t, event)} · </span>
-            {categoryName(event.category)}
+            {event.categoryNameSnapshot ?? categoryName(event.category)}
           </span>
         </div>
       ),
@@ -578,7 +689,7 @@ export function RequestModerationEvents() {
       header: t("operations.requestModeration.events.col.category"),
       minWidth: "md",
       className: "w-28",
-      cell: (event) => <span className="block truncate text-slate-700">{categoryName(event.category)}</span>,
+      cell: (event) => <span className="block truncate text-slate-700">{event.categoryNameSnapshot ?? categoryName(event.category)}</span>,
     },
     {
       id: "who",
@@ -633,7 +744,7 @@ export function RequestModerationEvents() {
         value: `${actionLabel(t, event)} · ${sourceLabel(t, event.source)}`,
       },
       { label: t("operations.requestModeration.events.detail.mode"), value: modeLabel(t, event.mode) },
-      { label: t("operations.requestModeration.events.col.category"), value: categoryName(event.category) },
+      { label: t("operations.requestModeration.events.col.category"), value: event.categoryNameSnapshot ?? categoryName(event.category) },
       {
         label: t("operations.requestModeration.events.detail.account"),
         value: (
@@ -661,11 +772,7 @@ export function RequestModerationEvents() {
           <span className="grid justify-items-start gap-0.5">
             <span className="break-words">{event.shareName || event.shareId || "-"}</span>
             {event.shareId && share?.id !== event.shareId ? (
-              <button
-                type="button"
-                className={TEXT_LINK_CLASS}
-                onClick={() => setShare({ id: event.shareId!, name: event.shareName || event.shareId! })}
-              >
+              <button type="button" className={TEXT_LINK_CLASS} onClick={() => setShare({ id: event.shareId!, name: event.shareName || event.shareId! })}>
                 {t("operations.requestModeration.events.filterShare")}
               </button>
             ) : null}
@@ -679,7 +786,7 @@ export function RequestModerationEvents() {
         label: t("operations.requestModeration.events.detail.request"),
         value: (
           <span className="break-all">
-            {event.ingress} · {event.method} {event.path}
+            #{event.id} · {event.ingress} · {event.appType ?? "—"} · {event.method} {event.path}
           </span>
         ),
       },
@@ -689,7 +796,31 @@ export function RequestModerationEvents() {
       ...(event.guard ? [{ label: t("operations.requestModeration.events.detail.guard"), value: guardText(t, event.guard) }] : []),
       {
         label: t("operations.requestModeration.events.detail.counting"),
-        value: event.counted ? t("moderation.counted") : t("moderation.notCounted"),
+        value: (
+          <>
+            {t(`moderation.review.count.${event.countStatus}`)}
+            {event.duplicateOfEventId ? ` · ${t("moderation.review.original", { id: event.duplicateOfEventId })}` : null}
+          </>
+        ),
+      },
+      {
+        label: t("moderation.review.decision"),
+        value: (
+          <>
+            {t(`moderation.review.reason.${event.decisionReason}`)}
+            {event.decisionRuleId ? ` · #${event.decisionRuleId} v${event.decisionRuleRevision}` : ""}
+          </>
+        ),
+      },
+      {
+        label: t("moderation.review.snapshot"),
+        value: event.policy
+          ? [
+              event.policy.forceObserve ? t("moderation.review.force") : t("moderation.review.defaultAction", { mode: modeLabel(t, event.policy.defaultMode) }),
+              t(`moderation.review.policy.${event.policy.countPolicy}`),
+              t(`settings.requestModeration.guardScope.${event.policy.guardScope}`),
+            ].join(" · ")
+          : "—",
       },
     ];
     if (event.revokedMs !== null) {
@@ -748,7 +879,7 @@ export function RequestModerationEvents() {
             <ul className="grid min-w-0 gap-1.5">
               {event.hits.map((hit) => (
                 <li
-                  key={hit.ruleId}
+                  key={`${hit.ruleId}-${hit.ruleRevision}`}
                   className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md border border-slate-300 bg-white px-3 py-2"
                 >
                   <span className="grid min-w-0 gap-0.5">
@@ -757,6 +888,10 @@ export function RequestModerationEvents() {
                       <span className="ml-1.5 text-xs font-normal tabular-nums text-slate-400">#{hit.ruleId}</span>
                     </span>
                     <span className="text-xs text-slate-500">
+                      {t(`moderation.review.role.${hit.role}`)} ·{" "}
+                      {hit.effectiveMode && hit.ruleStatus !== "trial"
+                        ? `${t("moderation.review.categoryAction", { mode: modeLabel(t, hit.effectiveMode) })} · `
+                        : null}
                       {t("operations.requestModeration.events.hits.meta", {
                         tier: tierLabel(t, hit.tier),
                         status: ruleStatusLabel(t, hit.ruleStatus),
@@ -782,15 +917,29 @@ export function RequestModerationEvents() {
               {t("operations.requestModeration.events.evidence.audited")} {t("operations.requestModeration.events.evidence.redacted")}
             </InfoHint>
           </span>
-          {!state || state.kind === "loading" ? (
+          {state?.kind === "ready" ? (
+            <button type="button" className={cn(TEXT_LINK_CLASS, "justify-self-start")} onClick={() => setEvidence(null)}>
+              {t("moderation.review.hide")}
+            </button>
+          ) : null}
+          {!state || state.kind === "error" ? (
+            <>
+              {event.hasEvidence ? (
+                <Button size="sm" variant="outline" className="h-9 justify-self-start" onPress={() => readEvidence(event.id)}>
+                  {t("moderation.review.load")}
+                </Button>
+              ) : (
+                <p className="text-sm text-slate-600">{t(event.evidenceState === "expired" ? "moderation.evidenceExpired" : "moderation.review.missing")}</p>
+              )}
+              {state?.kind === "error" ? <Feedback error={moderationErrorText(t, state.cause, "events")} /> : null}
+            </>
+          ) : state.kind === "loading" ? (
             <p className="inline-flex items-center gap-2 text-sm text-slate-500">
               <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden />
               {t("operations.requestModeration.events.evidence.loading")}
             </p>
           ) : state.kind === "missing" ? (
             <p className="text-sm text-slate-500">{t("moderation.evidenceExpired")}</p>
-          ) : state.kind === "error" ? (
-            <Feedback error={moderationErrorText(t, state.cause, "events")} />
           ) : state.evidence.snippets.length === 0 ? (
             <p className="text-sm text-slate-500">{t("operations.requestModeration.events.evidence.empty")}</p>
           ) : (
@@ -800,7 +949,9 @@ export function RequestModerationEvents() {
                   <li key={index} className="grid min-w-0 gap-1 rounded-md border border-slate-300 bg-white p-3">
                     <span className="text-xs font-medium text-slate-600">
                       {ruleName(event, snippet.ruleId)}
-                      {snippet.ruleId !== GUARD_RULE_ID ? (
+                      {snippet.revisions?.length ? (
+                        snippet.revisions.map(([id, v]) => ` · #${id} v${v}`).join("")
+                      ) : snippet.ruleId !== GUARD_RULE_ID ? (
                         <span className="ml-1.5 font-normal tabular-nums text-slate-400">#{snippet.ruleId}</span>
                       ) : null}
                     </span>
@@ -809,21 +960,27 @@ export function RequestModerationEvents() {
                   </li>
                 ))}
               </ul>
-              {state.evidence.truncated ? (
-                <p className="text-xs text-slate-500">{t("operations.requestModeration.events.evidence.truncated")}</p>
-              ) : null}
+              {state.evidence.truncated ? <p className="text-xs text-slate-500">{t("operations.requestModeration.events.evidence.truncated")}</p> : null}
             </>
           )}
         </section>
 
         <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-200 pt-3">
-          {canRevoke(event) ? (
+          {event.countStatus === "pending" && !appealPending(event) ? (
             <Button
               size="sm"
               variant="outline"
-              className="h-9 focus-visible:outline-offset-[-2px]"
-              onPress={() => setDialog({ kind: "revoke", event })}
+              className="h-9"
+              onPress={() => {
+                setConfirmError("");
+                setDialog({ kind: "confirm", event });
+              }}
             >
+              {t("moderation.review.confirm")}
+            </Button>
+          ) : null}
+          {canRevoke(event) ? (
+            <Button size="sm" variant="outline" className="h-9 focus-visible:outline-offset-[-2px]" onPress={() => setDialog({ kind: "revoke", event })}>
               <Undo2 className="h-4 w-4" aria-hidden />
               {t("operations.requestModeration.events.action.revoke")}
             </Button>
@@ -855,11 +1012,7 @@ export function RequestModerationEvents() {
     );
   };
 
-  const countLabel = items.length
-    ? nextCursor
-      ? t("operations.requestModeration.events.countMore", { count: items.length })
-      : String(items.length)
-    : "";
+  const countLabel = items.length ? (nextCursor ? t("operations.requestModeration.events.countMore", { count: items.length }) : String(items.length)) : "";
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -928,24 +1081,19 @@ export function RequestModerationEvents() {
           ) : null}
         </label>
         <div className="flex shrink-0 items-center gap-2">
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            className="h-9 w-9"
-            aria-label={t("common.reload")}
-            isDisabled={loading}
-            onPress={() => void load()}
-          >
+          <Button size="sm" variant="ghost" isIconOnly className="h-9 w-9" aria-label={t("common.reload")} isDisabled={loading} onPress={() => void load()}>
             <RefreshCw className={cn("h-4 w-4", loading && "animate-spin motion-reduce:animate-none")} aria-hidden />
           </Button>
-          <Button size="sm" variant="outline" className="h-9" onPress={() => setDialog({ kind: "bulk" })}>
-            <Undo2 className="h-4 w-4" aria-hidden />
-            {t("operations.requestModeration.events.bulkRevoke")}
-          </Button>
+          {canManage ? (
+            <Button size="sm" variant="outline" className="h-9" onPress={() => setDialog({ kind: "bulk" })}>
+              <Undo2 className="h-4 w-4" aria-hidden />
+              {t("operations.requestModeration.events.bulkRevoke")}
+            </Button>
+          ) : null}
         </div>
       </div>
 
+      <MoreFilters value={extra} onApply={setExtra} />
       {share ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <button
@@ -1009,6 +1157,39 @@ export function RequestModerationEvents() {
         </div>
       )}
 
+      {dialog?.kind === "confirm" ? (
+        <ModerationDialog
+          open
+          busy={confirming}
+          title={t("moderation.review.confirm")}
+          onClose={() => setDialog(null)}
+          onSubmit={() => {
+            setConfirming(true);
+            void confirmModerationCount(dialog.event.id, dialog.event.version)
+              .then((after) => {
+                onEventSaved(dialog.event, after, t("moderation.review.confirmed"));
+              })
+              .catch((cause) => {
+                setConfirmError(moderationErrorText(t, cause, "events"));
+                void refreshRow(dialog.event.id);
+              })
+              .finally(() => setConfirming(false));
+          }}
+          footer={
+            <DialogFooterButtons
+              busy={confirming}
+              submitDisabled={!!confirmError}
+              cancelLabel={t("common.cancel")}
+              submitLabel={t("moderation.review.confirm")}
+              onCancel={() => setDialog(null)}
+            />
+          }
+        >
+          <EventSummary event={dialog.event} categoryName={categoryName(dialog.event.category)} />
+          <p className="text-sm">{t("moderation.review.confirmBody")}</p>
+          <Feedback error={confirmError} />
+        </ModerationDialog>
+      ) : null}
       {dialog?.kind === "revoke" ? (
         <RevokeDialog
           event={dialog.event}
@@ -1042,7 +1223,8 @@ export function RequestModerationEvents() {
       {dialog?.kind === "bulk" ? (
         <BulkRevokeDialog
           rules={rules}
-          initialRuleId={ruleId}
+          initialRuleId={extra.decisionRuleId ? String(extra.decisionRuleId) : ruleId}
+          initialRevision={extra.decisionRuleRevision}
           categoryName={categoryName}
           onClose={() => setDialog(null)}
           onDone={(count) => {
@@ -1258,10 +1440,9 @@ function AppealDialog({
       <DialogField
         id={`${id}-reason`}
         label={t("operations.requestModeration.events.reason")}
-        hint={t(
-          reasonRequired ? "operations.requestModeration.events.reasonHint" : "operations.requestModeration.events.reasonOptionalHint",
-          { max: MODERATION_LIMITS.reason },
-        )}
+        hint={t(reasonRequired ? "operations.requestModeration.events.reasonHint" : "operations.requestModeration.events.reasonOptionalHint", {
+          max: MODERATION_LIMITS.reason,
+        })}
         error={tried && reasonInvalid ? t("operations.requestModeration.events.error.request_moderation_reason_invalid") : undefined}
         counter={{ value: length, max: MODERATION_LIMITS.reason }}
       >
@@ -1301,6 +1482,7 @@ function SampleDialog({
   const [category, setCategory] = React.useState(event.category);
   // A revoked block was a false positive; anything else is kept as a block.
   const [expect, setExpect] = React.useState<SampleExpect>(event.revokedMs !== null ? "allow" : "block");
+  const [retain, setRetain] = React.useState(false);
   const [text, setText] = React.useState(initialText.slice(0, MODERATION_LIMITS.sampleText * 2));
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -1311,14 +1493,12 @@ function SampleDialog({
   const textInvalid = textLength === 0 || textLength > MODERATION_LIMITS.sampleText;
   const noteInvalid = noteLength > MODERATION_LIMITS.note;
 
-  const options = categories.length
-    ? categories.map((item) => ({ value: item.key, label: item.name }))
-    : [{ value: event.category, label: event.category }];
+  const options = categories.length ? categories.map((item) => ({ value: item.key, label: item.name })) : [{ value: event.category, label: event.category }];
   if (!options.some((option) => option.value === category)) options.push({ value: category, label: category });
 
   const submit = async () => {
     setTried(true);
-    if (textInvalid || noteInvalid) return;
+    if (!retain || textInvalid || noteInvalid) return;
     setBusy(true);
     setError(null);
     try {
@@ -1327,6 +1507,7 @@ function SampleDialog({
         expect,
         text: text.trim(),
         eventId: event.id,
+        retainEvent: retain,
         note: note.trim() || undefined,
       });
       onSaved(created.id);
@@ -1350,12 +1531,17 @@ function SampleDialog({
           busy={busy}
           cancelLabel={t("common.cancel")}
           submitLabel={t("operations.requestModeration.events.sample.submit")}
+          submitDisabled={!retain}
           submitIcon={<FlaskConical className="h-4 w-4" aria-hidden />}
           onCancel={onClose}
         />
       }
     >
       <p className="text-sm leading-6 text-slate-600">{t("operations.requestModeration.events.sample.body")}</p>
+      <label className="flex items-start gap-2 text-sm text-slate-700">
+        <input type="checkbox" disabled={busy} className="mt-1" checked={retain} onChange={(e) => setRetain(e.target.checked)} />
+        {t("moderation.review.retain")}
+      </label>
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="grid min-w-0 content-start gap-1">
           <span className="text-xs font-medium text-slate-700">{t("operations.requestModeration.events.sample.category")}</span>
@@ -1428,12 +1614,14 @@ function SampleDialog({
 function BulkRevokeDialog({
   rules,
   initialRuleId,
+  initialRevision,
   categoryName,
   onClose,
   onDone,
 }: {
   rules: ModerationRule[];
   initialRuleId: string;
+  initialRevision?: number;
   categoryName: (key: string) => string;
   onClose: () => void;
   onDone: (count: number) => void;
@@ -1441,11 +1629,16 @@ function BulkRevokeDialog({
   const { t } = useLocaleText();
   const id = React.useId();
   const [ruleId, setRuleId] = React.useState(initialRuleId);
+  const currentRevision = (key: string) => {
+    const rule = rules.find((r) => String(r.id) === key);
+    return String(rule?.liveRevision ?? rule?.revision ?? "");
+  };
+  const [revision, setRevision] = React.useState(() => (initialRevision ? String(initialRevision) : currentRevision(initialRuleId)));
   const [from, setFrom] = React.useState(() => toLocalInput(Date.now() - APPEAL_WINDOW_DAYS * DAY_MS));
   // `to` is exclusive: round up to the next minute so a block from just now is included.
   const [to, setTo] = React.useState(() => toLocalInput(Date.now() + 60_000));
   const [reason, setReason] = React.useState("");
-  const [preview, setPreview] = React.useState<{ total: number; counted: number } | null>(null);
+  const [preview, setPreview] = React.useState<Extract<RevokeByRuleResult, { preview: true }> | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<unknown>(null);
   const [tried, setTried] = React.useState(false);
@@ -1453,15 +1646,17 @@ function BulkRevokeDialog({
   const fromMs = fromLocalInput(from);
   const toMs = fromLocalInput(to);
   const length = charCount(reason.trim());
-  const ruleInvalid = !ruleId;
+  const ruleInvalid = !ruleId || !/^[1-9][0-9]*$/.test(revision) || !Number.isSafeInteger(Number(revision));
   const rangeInvalid = fromMs === null || toMs === null || fromMs >= toMs;
   const reasonInvalid = length === 0 || length > MODERATION_LIMITS.reason;
 
-  const edit = <T,>(setter: (value: T) => void) => (value: T) => {
-    setter(value);
-    setPreview(null);
-    setError(null);
-  };
+  const edit =
+    <T,>(setter: (value: T) => void) =>
+    (value: T) => {
+      setter(value);
+      setPreview(null);
+      setError(null);
+    };
 
   const options = [
     { value: "", label: t("operations.requestModeration.events.bulk.pickRule") },
@@ -1479,16 +1674,17 @@ function BulkRevokeDialog({
     if (preview && preview.total === 0) return;
     setBusy(true);
     setError(null);
-    const input = { ruleId: Number(ruleId), fromMs, toMs, reason: reason.trim() };
+    const input = { ruleId: Number(ruleId), revision: Number(revision), fromMs, toMs, reason: reason.trim() };
     try {
       if (!preview) {
         const result = await revokeModerationEventsByRule({ ...input, confirm: false });
-        if (result.preview) setPreview({ total: result.total, counted: result.counted });
+        if (result.preview) setPreview(result);
       } else {
-        const result = await revokeModerationEventsByRule({ ...input, confirm: true });
+        const result = await revokeModerationEventsByRule({ ...input, confirm: true, previewToken: preview.previewToken });
         onDone(result.preview ? 0 : result.revoked);
       }
     } catch (cause) {
+      setPreview(null);
       setError(cause);
     } finally {
       setBusy(false);
@@ -1509,9 +1705,7 @@ function BulkRevokeDialog({
           tone="primary"
           submitDisabled={preview?.total === 0}
           submitLabel={
-            preview
-              ? t("operations.requestModeration.events.bulk.confirm", { count: preview.total })
-              : t("operations.requestModeration.events.bulk.preview")
+            preview ? t("operations.requestModeration.events.bulk.confirm", { count: preview.total }) : t("operations.requestModeration.events.bulk.preview")
           }
           submitIcon={preview ? <Undo2 className="h-4 w-4" aria-hidden /> : undefined}
           onCancel={onClose}
@@ -1529,13 +1723,28 @@ function BulkRevokeDialog({
             className="w-full"
             triggerClassName={cn("h-9 w-full", tried && ruleInvalid && "border-rose-400")}
             options={options}
-            onChange={edit(setRuleId)}
+            onChange={(v) => {
+              edit(setRuleId)(v);
+              setRevision(currentRevision(v));
+            }}
           />
         ) : (
           <p className="text-sm text-slate-500">{t("operations.requestModeration.events.bulk.noRules")}</p>
         )}
         {tried && ruleInvalid ? <span className="text-xs text-rose-700">{t("operations.requestModeration.events.bulk.pickRule")}</span> : null}
       </div>
+      <label className="grid gap-1 text-xs text-slate-700">
+        {t("moderation.review.revision")}
+        <input
+          type="number"
+          min="1"
+          step="1"
+          className={MODERATION_FIELD_CLASS}
+          value={revision}
+          disabled={busy}
+          onChange={(e) => edit(setRevision)(e.target.value)}
+        />
+      </label>
       <div className="grid gap-4 sm:grid-cols-2">
         <DialogField
           id={`${id}-from`}
@@ -1594,7 +1803,8 @@ function BulkRevokeDialog({
         >
           {preview.total
             ? t("operations.requestModeration.events.bulk.previewResult", { total: preview.total, counted: preview.counted })
-            : t("operations.requestModeration.events.bulk.previewEmpty")}
+            : t("operations.requestModeration.events.bulk.previewEmpty")}{" "}
+          {t("moderation.review.excluded", { excluded: preview.excluded, time: new Date(preview.expiresMs).toLocaleTimeString() })}
         </p>
       ) : null}
       <Feedback error={error ? moderationErrorText(t, error, "events") : undefined} />

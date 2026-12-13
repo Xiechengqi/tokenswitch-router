@@ -35,6 +35,7 @@ import { agentDetectionMessagesEn, agentDetectionMessagesZh } from "@/lib/agent-
 import { modelHubAgentMessagesEn, modelHubAgentMessagesZh } from "@/lib/model-hub-agent-messages";
 import { binancePayMessagesEn, binancePayMessagesZh } from "@/lib/binance-pay-messages";
 import { agentClientMessagesEn, agentClientMessagesZh } from "@/lib/agent-client-messages";
+import { requestModerationReviewMessagesEn, requestModerationReviewMessagesZh } from "@/lib/request-moderation-review-messages";
 import { requestModerationMessagesEn, requestModerationMessagesZh } from "@/lib/request-moderation-messages";
 import { requestModerationSettingsMessagesEn, requestModerationSettingsMessagesZh } from "@/lib/request-moderation-settings-messages";
 import { requestModerationOpsMessagesEn, requestModerationOpsMessagesZh } from "@/lib/request-moderation-ops-messages";
@@ -3315,6 +3316,7 @@ export const messages = {
     ...agentDetectionMessagesEn,
     ...modelHubAgentMessagesEn,
     ...binancePayMessagesEn,
+    ...requestModerationReviewMessagesEn,
     ...agentClientMessagesEn,
     ...requestModerationMessagesEn,
     ...requestModerationSettingsMessagesEn,
@@ -6518,6 +6520,7 @@ export const messages = {
     ...agentDetectionMessagesZh,
     ...modelHubAgentMessagesZh,
     ...binancePayMessagesZh,
+    ...requestModerationReviewMessagesZh,
     ...agentClientMessagesZh,
     ...requestModerationMessagesZh,
     ...requestModerationSettingsMessagesZh,

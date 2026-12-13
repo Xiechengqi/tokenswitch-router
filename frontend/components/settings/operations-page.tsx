@@ -95,7 +95,7 @@ export function OperationsPage() {
           {active === "logs" ? <LogsPanel /> : null}
           {active === "deliveries" ? <ClientNotificationDeliveriesPanel /> : null}
           {active === "agentDetection" ? <AgentDetectionPanel /> : null}
-          {active === "requestModeration" ? <RequestModerationPanel /> : null}
+          {active === "requestModeration" ? <RequestModerationPanel key={session.user?.id ?? "admin"} /> : null}
           {active === "audit" ? <AdminAuditPanel /> : null}
         </div>
       </section>
