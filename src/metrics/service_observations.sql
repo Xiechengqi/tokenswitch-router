@@ -33,3 +33,26 @@ SELECT *, COALESCE(service_ended_at, timestamp + CASE WHEN usage_state IS NOT NU
         ELSE 'unknown'
     END AS service_reason
 FROM llm_request_metrics;
+
+
+-- NULL flags on pre-migration rows are deliberately unknown until canonical
+-- backfill confirms whether the client supplied measured or estimated counts.
+CREATE INDEX IF NOT EXISTS idx_llm_attempts ON llm_request_metrics(attempt_group,attempt_number)
+    WHERE attempt_group IS NOT NULL;
+CREATE VIEW IF NOT EXISTS llm_analytics AS
+SELECT *,
+    CASE
+        WHEN usage_state='pending' OR (usage_state IS NULL AND service_reason='pending') THEN 'pending'
+        WHEN usage_estimated=1 OR usage_state='estimated' THEN 'estimated'
+        WHEN usage_state='observed' AND usage_estimated=0 AND total_tokens IS NOT NULL THEN 'confirmed'
+        WHEN usage_state IN ('missing','parse_error','interrupted','not_applicable') THEN 'missing'
+        ELSE 'unknown'
+    END AS coverage,
+    CASE WHEN error_kind='concurrency_limited' OR stream_status='concurrency_limited' THEN 'concurrency'
+         WHEN http_status=429 OR error_kind='rate_limited' THEN 'rate' END AS limitation,
+    CASE WHEN service_reason='success' THEN 1
+         WHEN service_reason NOT IN ('cancelled','policy_rejected','client_error','pending','unknown') THEN 0
+    END AS service_ok,
+    (actual_model!='' AND requested_model!='' AND actual_model!=requested_model) AS substituted
+FROM llm_service_observations_v2
+WHERE COALESCE(terminal_outcome,'')!='not_inference' AND COALESCE(request_kind,'text')='text';

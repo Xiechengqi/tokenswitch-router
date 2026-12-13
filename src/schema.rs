@@ -546,6 +546,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0160_share_request_log_client_identity.sql"),
     ),
     (161, include_str!("../schema/0161_moderation_decisions.sql")),
+    (162, include_str!("../schema/0162_metrics_usage_outbox.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1400,7 +1401,8 @@ mod tests {
     // Binance Pay tables (accounts, orders, slots, transfers, payers).
     // Migration 158 adds the free-access intent, subdomain intent, and abandoned edit tables.
     // Migration 161 adds moderation trial comparisons, hourly metrics and revocation previews.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 343;
+    // Migration 162 adds the usage outbox and the Gateway request bindings.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 345;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

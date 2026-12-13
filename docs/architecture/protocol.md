@@ -177,6 +177,9 @@ Gateway 不是 Client，也不是旧 Token Market 注册。它是一个外部容
 
 Gateway observation 的 active payload 只接收 request ID、Router/Share/model、请求 agent、状态/HTTP 状态、错误、延迟、token 数、时间与地域。它使用 `deny_unknown_fields`，明确拒绝旧 `userEmail`、`apiKeyPrefix`、`usageAmountUsd`、`settledAt` 以及尚未定义的 `tenantId`/`consumerRef`；`settled` 也不是合法 active 状态。Router 的 metrics 只投影 `gateway_id`，不写 USD cost 或 legacy `market_email`；兼容观测视图也只保留专属 `gateway_id` 列，Gateway 行的 `user_email` 固定为 `NULL`，因此不会进入用户用量或配额身份聚合。
 
+Gateway 转发文本推理请求时，Router 生成 `req_gwrouter_` 前缀的请求 ID，通过 `X-TokenSwitch-Request-Id` 同时传给上游和 Gateway。Gateway 应在上报时原样使用此 ID 和对应的 `shareId`。Router 校验已认证的 Gateway 和 Share 绑定，仍接受既有独立 `req_` 观测。Codex Gateway 输入含缓存读，Router 先扣除缓存读再汇总。Share 日志中的输入已经扣过缓存读。Gateway 协议未标记零值是否由上游明确提供，全零观测按用量缺失处理。
+
+
 Gateway inventory wire 不序列化 Share owner email、installation owner email、Provider account email 或 Provider API URL。`shareName` 是由 Share ID 派生的稳定 opaque label，不是 Server 的 owner-derived display name；Owner email 仅可作为 Router 进程内的 owner-scope feedback 分组键，不得成为外部 inventory 字段。这条边界必须在未来启用 tenant/seat grant 时继续保持。
 
 Gateway proxy 的当前签名只绑定 Gateway ID、固定 action、原始 body hash、时间戳和 nonce；method/path/share ID 未进入签名域，后续版本必须在 contract review 中决定是否补强。Router 不为 Gateway 伪造终端用户邮箱，因此非免费 Share 的最终用户授权仍由未来平台/新 contract 解决；当前不能宣称跨 Router Token Market 已可用。
@@ -701,6 +704,17 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - `not_applicable` 不代表 token 为零；Image/Video 卡片不得渲染 token grid。`GET /v1/shares/:id/request-logs?requestKind=text|image|video` 在分页前过滤，并排除 `isHealthCheck=true` 记录。Dashboard 侧边栏以三个 Tab 读取同一接口；Image Tab 可用同一个 canonical `requestId` 关联旧图片结果表中的受控预览 URL。
 - `GET /v1/shares/:id/recent-errors` 是公开只读接口，返回该 Share 最近 3 条已提交 HTTP 状态的非 2xx 快照（文本/图片共用槽位）。响应体按原样保存，截断仅发生在 8192 字节并追加 `...`。Owner/admin 看到完整 caller email；匿名与非 owner 看到 `mask_email` 后的邮箱。本接口不返回请求体、Authorization 或 IP，也不改写 `share_request_logs`。
 
+#### 管理端 LLM 指标
+
+`/v1/admin/metrics/llm/snapshot`、`/v1/admin/metrics/series`、`/v1/admin/metrics/llm/top` 和 `/v1/admin/metrics/llm/failover` 共用以下约定。
+
+- 可传相同的 Unix 秒 `end`，区间为 `[end - range, end)`。默认包含服务端当前秒。时长为正整数加 `s`、`m`、`h` 或 `d`，最大 366 天。序列请求的时间桶上限为 4,096 个，支持按 `domain` 选择 `llm`、`system`、`host`、`clock`、`router` 或 `clients`。各接口独立读取，刷新期间可能有新修订到达。
+- RPM 统计窗口内开始的文本推理尝试，TPM 统计窗口内完成的实测 Token。完成时刻优先取因果明确的代理终止时间或签名终态时间，旧日志以开始时间加耗时推算。边界桶按 `bucketSecs` 实际覆盖秒数折算。长流的 Token 一次记入完成桶，无法据此还原流内每秒生成量。
+- Share 仅计 `requestKind=text`、`usageState=observed` 且 `usageEstimated=false` 的实测用量。总量包含输入、输出、实测缓存读写。分项均为零且存在正的 `quotaTokens` 时保留实测总量，分项留空。缓存读写的兼容零值不进入缓存命中率。健康检查、非推理和媒体请求排除在文本统计之外。
+- `usage` 给出 `confirmed`、`pending`、`estimated`、`missing`、`unknown`、有分项的 `breakdown` 和已确认合计 `totalTokens`。无实测时 `tpm` 和 `totalTokens` 返回 `null`，明确零值返回 0。部分覆盖时仅计算已确认总量。无分项时 `inputTpm`、`outputTpm` 返回 `null`。
+- 错误率以可判定服务成功与失败为分母。流在 HTTP 200 后超时仍计服务失败。取消、策略拒绝、待定及未知单列。TTFT 仅统计成功完成的流，TPS 用实测输出除以首 Token 后的秒数。限流与本地并发拒绝互斥，趋势分别读取 `rateLimitPerMinute` 和 `concurrencyPerMinute`。
+- `substitutionSuccessRate` 按请求模型名与实际模型名的差异统计。`retriedRequests` 和 `failoverSuccessRate` 按统一入口实际转发的重试组及最后一次可判定的服务结果统计，包含同模型跨 Share 重试。旧记录没有尝试组时不推断重试。独立快照和总览的 `inflight` 都是当前推理在途数。
+
 **该命名空间对公网封闭**:`/_share-router/*` 的入站 GET 必须携带合法控制签名,否则返回 404(`authorize_internal_share_router_get`,`src/proxy.rs:8080`)。`/_ctl/*` 在 Gateway 与 Share/Client 入口一律 404,不经路由(`src/proxy.rs:2107, 4206`)。
 
 ---
@@ -797,7 +811,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 队列最多 6 个目标，每个目标每次请求最多实际转发一次，不另设次数上限，普通转发与图像流式提交均在上游发送点记账。被延后的探测目标仅在其后所有目标都未能锁定响应时才按原顺序依次尝试，attempts 按实际执行顺序记录，每个目标一项：延后时先记 `breaker_open`，回头尝试时该项移到末尾。`testCapabilities.maxAttempts` 为 6。队列走完后优先返回最后一次真实尝试的响应；无真实响应但有未禁用目标离线/熔断时为 503；只有模型禁用及资格失效时为模型禁用 403；全部资格失效保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
 
-实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该字段，显示未知，不补 0，不变更 metrics schema。
+实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。计数表示可切换失败后实际开始的下一次上游转发；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 

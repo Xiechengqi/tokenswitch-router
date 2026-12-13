@@ -1,6 +1,7 @@
 pub mod collector;
 pub mod models;
 pub mod store;
+mod writer;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -22,8 +23,8 @@ use crate::{alerting::AlertingService, alerting::models::AlertCondition};
 
 use self::collector::{HostSampler, host_info};
 use self::models::{
-    ClientMetricsSnapshot, HostMetricsInfo, HostMetricsStatus, LlmMetricsSnapshot,
-    LlmRequestMetric, MetricEvent, MetricsHealth, MetricsSnapshot, RouterMetricsStatus,
+    HostMetricsInfo, HostMetricsStatus, LlmMetricsSnapshot, LlmRequestMetric, MetricEvent,
+    MetricsHealth, MetricsSnapshot, RouterMetricsStatus,
 };
 use self::store::MetricsStore;
 
@@ -106,10 +107,12 @@ pub struct MetricsRegistry {
     enabled: bool,
     sample_interval_secs: u64,
     store: MetricsStore,
-    sampler: Mutex<HostSampler>,
+    sampler: Arc<std::sync::Mutex<HostSampler>>,
     sample_cycle: Mutex<()>,
     last_host: Mutex<Option<HostMetricsStatus>>,
     alert_router_baseline: Mutex<AlertRouterBaselineState>,
+    writer: writer::Writer,
+    llm_inflight: AtomicU64,
     proxy_inflight: AtomicU64,
     proxy_requests_total: AtomicU64,
     proxy_upstream_errors_total: AtomicU64,
@@ -163,10 +166,12 @@ impl MetricsRegistry {
             enabled: config.enabled,
             sample_interval_secs,
             store: MetricsStore::new(config.db_path, config.retention_days),
-            sampler: Mutex::new(HostSampler::default()),
+            sampler: Default::default(),
             sample_cycle: Mutex::new(()),
             last_host: Mutex::new(None),
             alert_router_baseline: Mutex::new(AlertRouterBaselineState::default()),
+            writer: Default::default(),
+            llm_inflight: AtomicU64::new(0),
             proxy_inflight: AtomicU64::new(0),
             proxy_requests_total: AtomicU64::new(0),
             proxy_upstream_errors_total: AtomicU64::new(0),
@@ -224,14 +229,40 @@ impl MetricsRegistry {
         Ok(())
     }
 
-    pub async fn host_info(&self, config: &Config) -> HostMetricsInfo {
-        host_info(config, self.store.path())
+    pub async fn host_info(&self, config: &Config) -> Result<HostMetricsInfo, AppError> {
+        let config = config.clone();
+        let path = self.store.path().clone();
+        tokio::task::spawn_blocking(move || host_info(&config, &path))
+            .await
+            .map_err(|e| AppError::Internal(format!("read host info: {e}")))
     }
 
-    pub async fn current_host_status(&self, config: &Config) -> HostMetricsStatus {
-        let host = self.sampler.lock().await.sample(config, self.store.path());
+    async fn sample_host(&self, config: &Config) -> Result<HostMetricsStatus, AppError> {
+        let config = config.clone();
+        let path = self.store.path().clone();
+        let sampler = self.sampler.clone();
+        let host =
+            tokio::task::spawn_blocking(move || sampler.lock().unwrap().sample(&config, &path))
+                .await
+                .map_err(|e| AppError::Internal(format!("sample host: {e}")))?;
         *self.last_host.lock().await = Some(host.clone());
-        host
+        Ok(host)
+    }
+
+    pub async fn current_host_status(&self) -> Result<HostMetricsStatus, AppError> {
+        self.last_host
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| AppError::Internal("no host sample available".into()))
+    }
+
+    pub async fn clear(&self) -> Result<models::ClearMetricsResponse, AppError> {
+        let _cycle = self.sample_cycle.lock().await;
+        let cleared = self.store.clear().await?;
+        *self.last_host.lock().await = None;
+        self.wake_writer();
+        Ok(cleared)
     }
 
     pub async fn sample_and_store(
@@ -242,7 +273,7 @@ impl MetricsRegistry {
         alerting: &AlertingService,
     ) -> Result<(), AppError> {
         let _cycle = self.sample_cycle.lock().await;
-        let host = self.current_host_status(config).await;
+        let host = self.sample_host(config).await?;
         let router = self.router_status(proxy).await;
         if !self.enabled {
             return Ok(());
@@ -253,24 +284,23 @@ impl MetricsRegistry {
         };
         let (clients, client_metrics_error) =
             match app_store.client_metrics_snapshot(chrono::Utc::now()).await {
-                Ok(clients) => (clients, None),
-                Err(error) => (
-                    ClientMetricsSnapshot {
-                        timestamp: host.timestamp,
-                        ..Default::default()
-                    },
-                    Some(error.to_string()),
-                ),
+                Ok(clients) => (Some(clients), None),
+                Err(error) => (None, Some(error.to_string())),
             };
-        let llm = self
-            .store
-            .llm_snapshot(5 * 60)
-            .await
-            .map_err(|error| {
-                warn!(%error, "LLM service window unavailable");
-                error
-            })
-            .ok();
+        // Stalled or incomplete projection must not clear an open service incident.
+        let projection = self.writer.status();
+        let llm = if projection.is_current(host.timestamp) && !projection.backfilling {
+            self.store
+                .llm_snapshot(300)
+                .await
+                .inspect_err(|error| {
+                    self.record_db_error();
+                    warn!(%error,"LLM service window unavailable");
+                })
+                .ok()
+        } else {
+            None
+        };
         let empty = LlmMetricsSnapshot::default();
         let conditions = build_alert_conditions(
             &host,
@@ -309,33 +339,55 @@ impl MetricsRegistry {
         if !self.enabled {
             return Ok(());
         }
-        self.store.insert_clock_sample(sample).await
+        self.store
+            .insert_clock_sample(sample)
+            .await
+            .inspect_err(|_| self.record_db_error())
     }
 
     pub async fn snapshot(
         &self,
-        config: &Config,
+        include_llm: bool,
         proxy: &ProxyRegistry,
         app_store: &AppStore,
         alerting: &AlertingService,
         clock_health: &ClockHealthService,
     ) -> Result<MetricsSnapshot, AppError> {
-        let host = self.current_host_status(config).await;
-        let router = self.router_status(proxy).await;
-        let mut llm = if self.enabled {
-            self.store.llm_snapshot(5 * 60).await.unwrap_or_default()
-        } else {
-            LlmMetricsSnapshot::default()
+        let mut unavailable = Vec::new();
+        let host = self.last_host.lock().await.clone();
+        let now = chrono::Utc::now().timestamp();
+        let stale = |t: i64| {
+            now.saturating_sub(t) > (self.sample_interval_secs.saturating_mul(3).max(15) as i64)
         };
-        llm.inflight = self.proxy_inflight.load(Ordering::Relaxed);
+        if host.as_ref().is_none_or(|h| stale(h.timestamp)) {
+            unavailable.push("host");
+        }
+        let router = self.router_status(proxy).await;
+        let llm = if self.enabled && include_llm {
+            match self.store.llm_snapshot(300).await {
+                Ok(mut snapshot) => {
+                    snapshot.inflight = self.llm_inflight();
+                    Some(snapshot)
+                }
+                Err(err) => {
+                    warn!(%err,"LLM snapshot unavailable");
+                    unavailable.push("llm");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let clients = app_store
             .client_metrics_snapshot(chrono::Utc::now())
             .await
-            .unwrap_or_else(|_| ClientMetricsSnapshot {
-                timestamp: host.timestamp,
-                ..Default::default()
-            });
-        let incidents = alerting.active_incidents().await.unwrap_or_default();
+            .map_err(|_| unavailable.push("clients"))
+            .ok();
+        let incidents = alerting
+            .active_incidents()
+            .await
+            .map_err(|_| unavailable.push("incidents"))
+            .unwrap_or_default();
         let alerts = incidents
             .iter()
             .map(|incident| MetricEvent {
@@ -352,7 +404,7 @@ impl MetricsRegistry {
                 }),
             })
             .collect::<Vec<_>>();
-        let status = incidents
+        let mut status = incidents
             .iter()
             .fold(MetricsHealth::Healthy, |current, incident| {
                 match (current, incident.severity.as_str()) {
@@ -361,14 +413,35 @@ impl MetricsRegistry {
                     (other, _) => other,
                 }
             });
-        let last_persisted_at = if self.enabled {
-            self.store.latest_sample_timestamp().await.unwrap_or(None)
+        let projection = self.writer.status();
+        let (last_persisted_at, last_client_sample_at) = if self.enabled {
+            let times = self
+                .store
+                .latest_sample_timestamps()
+                .await
+                .unwrap_or_default();
+            if times.0.is_none_or(stale) {
+                unavailable.push("history");
+            }
+            if times.1.is_none_or(stale) {
+                unavailable.push("clientHistory");
+            }
+            if !projection.is_current(now) {
+                unavailable.push("projection");
+            }
+            times
         } else {
-            None
+            (None, None)
         };
+        if matches!(status, MetricsHealth::Healthy) && (!self.enabled || !unavailable.is_empty()) {
+            status = MetricsHealth::Unavailable;
+        }
         Ok(MetricsSnapshot {
+            projection,
+            unavailable,
+            last_client_sample_at,
             status,
-            sampled_at: host.timestamp,
+            sampled_at: now,
             enabled: self.enabled,
             sample_interval_secs: self.sample_interval_secs,
             last_persisted_at,
@@ -676,162 +749,206 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_llm_request(self: &Arc<Self>, metric: LlmRequestMetric) {
-        if !self.enabled {
-            return;
-        }
-        let metrics = self.clone();
-        tokio::spawn(async move {
-            if let Err(err) = metrics.store.insert_llm_request(metric).await {
-                metrics.record_db_error();
-                warn!("record llm metric failed: {err}");
-            }
-        });
-    }
-
-    pub fn record_gateway_request_observations(
-        self: &Arc<Self>,
-        gateway_id: &str,
-        logs: &[GatewayRequestObservation],
-    ) {
-        for log in logs {
-            let stream_status = log.status.trim().to_ascii_lowercase();
-            let status = normalize_llm_status(&stream_status, log.status_code);
-            self.record_llm_request(LlmRequestMetric {
-                evidence: models::ServiceEvidence {
-                    failure_kind: Some(stream_status.clone()),
-                    ..Default::default()
-                },
-                timestamp: parse_rfc3339_timestamp(&log.created_at)
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp()),
-                request_id: Some(log.request_id.clone()),
-                route_type: "gateway".into(),
-                gateway_id: Some(gateway_id.to_string()),
-                share_id: log.share_id.clone(),
-                subdomain: log.share_subdomain.clone(),
-                app_type: Some(log.request_agent.clone()).filter(|value| !value.is_empty()),
-                provider: None,
-                requested_model: Some(log.requested_model.clone())
-                    .filter(|value| !value.is_empty()),
-                actual_model: Some(log.actual_model.clone()).filter(|value| !value.is_empty()),
-                status: status.clone(),
-                error_kind: error_kind_from_status(&stream_status, log.status_code),
-                http_status: log.status_code,
-                latency_ms: log.latency_ms,
-                ttft_ms: None,
-                stream_started: false,
-                stream_completed: status == "success",
-                usage_state: Some(if status == "pending" {
-                    "pending".into()
-                } else {
-                    "observed".into()
-                }),
-                stream_status: Some(stream_status).filter(|value| !value.is_empty()),
-                usage_revision: 0,
-                input_tokens: Some(log.input_tokens as u64),
-                output_tokens: Some(log.output_tokens as u64),
-                total_tokens: Some(
-                    log.input_tokens as u64
-                        + log.output_tokens as u64
-                        + log.cache_read_tokens as u64
-                        + log.cache_creation_tokens as u64,
-                ),
-                cache_read_tokens: Some(log.cache_read_tokens as u64),
-                cache_write_tokens: Some(log.cache_creation_tokens as u64),
-                reasoning_tokens: None,
-                estimated_cost_usd: None,
-            });
+    pub fn record_llm_request(&self, metric: LlmRequestMetric) {
+        if self.enabled {
+            self.writer.push(metric);
         }
     }
 
-    pub fn record_share_request_logs(self: &Arc<Self>, logs: &[ShareRequestLogEntry]) {
-        for log in logs {
-            if log.is_health_check {
-                continue;
-            }
-            let stream_status = log
-                .stream_status
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let usage_state = log.usage_state.trim().to_ascii_lowercase();
-            let interrupted = usage_state == "interrupted"
-                || matches!(
-                    stream_status.as_str(),
-                    "client_cancelled"
-                        | "interrupted"
-                        | "timeout"
-                        | "transport_error"
-                        | "protocol_error"
-                );
-            let stream_completed = log.is_streaming
-                && stream_status == "completed"
-                && (200..300).contains(&log.status_code);
-            let status = if log.status_code >= 400 || interrupted {
-                "error"
-            } else if log.is_streaming && !stream_completed {
+    pub fn wake_writer(&self) {
+        self.writer.wake.notify_one();
+    }
+
+    pub fn llm_started(&self) {
+        self.llm_inflight.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn llm_finished(&self) {
+        decrement(&self.llm_inflight);
+    }
+    pub fn llm_inflight(&self) -> u64 {
+        self.llm_inflight.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) fn gateway_metric(
+    gateway_id: &str,
+    log: &GatewayRequestObservation,
+    observed_at: &str,
+) -> LlmRequestMetric {
+    let stream_status = log.status.trim().to_ascii_lowercase();
+    let status = normalize_llm_status(&stream_status, log.status_code);
+    let input = if log.request_agent.eq_ignore_ascii_case("codex") {
+        log.input_tokens.saturating_sub(log.cache_read_tokens)
+    } else {
+        log.input_tokens
+    };
+    // Gateway counters are optional and default to zero on the wire.
+    // Without any positive field a missing usage cannot be distinguished from zero.
+    let observed = status != "pending"
+        && (input > 0
+            || log.output_tokens > 0
+            || log.cache_read_tokens > 0
+            || log.cache_creation_tokens > 0);
+    LlmRequestMetric {
+        evidence: models::ServiceEvidence {
+            failure_kind: Some(stream_status.clone()),
+            cache_usage_observed: observed,
+            request_kind: Some("text".into()),
+            ..Default::default()
+        },
+        timestamp: parse_rfc3339_timestamp(&log.created_at)
+            .or_else(|| parse_rfc3339_timestamp(observed_at))
+            .unwrap_or(0),
+        request_id: Some(log.request_id.clone()),
+        route_type: "gateway".into(),
+        gateway_id: Some(gateway_id.to_string()),
+        share_id: log.share_id.clone(),
+        subdomain: log.share_subdomain.clone(),
+        app_type: Some(log.request_agent.clone()).filter(|value| !value.is_empty()),
+        provider: None,
+        requested_model: Some(log.requested_model.clone()).filter(|value| !value.is_empty()),
+        actual_model: Some(log.actual_model.clone()).filter(|value| !value.is_empty()),
+        status: status.clone(),
+        error_kind: error_kind_from_status(&stream_status, log.status_code),
+        http_status: log.status_code,
+        latency_ms: log.latency_ms,
+        ttft_ms: None,
+        stream_started: false,
+        stream_completed: status == "success",
+        usage_state: Some(
+            if status == "pending" {
                 "pending"
+            } else if observed {
+                "observed"
             } else {
-                "success"
-            };
-            let failure_kind = log
+                "missing"
+            }
+            .into(),
+        ),
+        stream_status: Some(stream_status).filter(|value| !value.is_empty()),
+        usage_revision: 0,
+        input_tokens: observed.then_some(input as u64),
+        output_tokens: observed.then_some(log.output_tokens as u64),
+        total_tokens: observed.then_some(
+            input as u64
+                + log.output_tokens as u64
+                + log.cache_read_tokens as u64
+                + log.cache_creation_tokens as u64,
+        ),
+        cache_read_tokens: observed.then_some(log.cache_read_tokens as u64),
+        cache_write_tokens: observed.then_some(log.cache_creation_tokens as u64),
+        reasoning_tokens: None,
+        estimated_cost_usd: None,
+    }
+}
+pub(crate) fn share_metric(log: &ShareRequestLogEntry) -> Option<LlmRequestMetric> {
+    if log.is_health_check {
+        return None;
+    }
+    let stream_status = log
+        .stream_status
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let usage_state = log.usage_state.trim().to_ascii_lowercase();
+    let interrupted = usage_state == "interrupted"
+        || matches!(
+            stream_status.as_str(),
+            "client_cancelled"
+                | "interrupted"
+                | "timeout"
+                | "transport_error"
+                | "protocol_error"
+                | "response.failed"
+                | "provider_failed"
+                | "upstream_error"
+                | "transport_failure"
+        );
+    let stream_completed = log.is_streaming
+        && matches!(
+            stream_status.as_str(),
+            "completed" | "success" | "response.completed"
+        )
+        && (200..300).contains(&log.status_code);
+    let status = if log.status_code >= 400 || interrupted {
+        "error"
+    } else if usage_state == "pending" || (log.is_streaming && !stream_completed) {
+        "pending"
+    } else {
+        "success"
+    };
+    let failure_kind = log
+        .service_terminal
+        .as_ref()
+        .and_then(|t| t.failure_kind.as_deref());
+    let estimated =
+        (usage_state == "observed" && log.usage_estimated) || usage_state == "estimated";
+    let observed = usage_state == "observed" && !estimated && log.request_kind == "text";
+    let parts = log.input_tokens as u64
+        + log.output_tokens as u64
+        + if log.cache_usage_observed {
+            log.cache_read_tokens as u64 + log.cache_creation_tokens as u64
+        } else {
+            0
+        };
+    // Older clients can report a measured total without any breakdown.
+    let total_only = parts == 0 && log.quota_tokens.unwrap_or_default() > 0;
+    let breakdown = observed && !total_only;
+    Some(LlmRequestMetric {
+        evidence: models::ServiceEvidence {
+            usage_estimated: estimated,
+            cache_usage_observed: breakdown && log.cache_usage_observed,
+            request_kind: Some(log.request_kind.clone()),
+            outcome: log.service_terminal.as_ref().map(|t| t.outcome.clone()),
+            failure_kind: failure_kind.map(str::to_owned),
+            ended_at: log
                 .service_terminal
                 .as_ref()
-                .and_then(|t| t.failure_kind.as_deref());
-            self.record_llm_request(LlmRequestMetric {
-                evidence: models::ServiceEvidence {
-                    outcome: log.service_terminal.as_ref().map(|t| t.outcome.clone()),
-                    failure_kind: failure_kind.map(str::to_owned),
-                    ended_at: log
-                        .service_terminal
-                        .as_ref()
-                        .map(|t| t.completed_at_ms / 1000)
-                        .filter(|end| *end >= log.created_at),
-                    ..Default::default()
-                },
-                timestamp: log.created_at,
-                request_id: Some(log.request_id.clone()),
-                route_type: "direct".into(),
-                gateway_id: None,
-                share_id: Some(log.share_id.clone()),
-                subdomain: None,
-                app_type: Some(log.app_type.clone()).filter(|value| !value.is_empty()),
-                provider: Some(log.provider_name.clone()).filter(|value| !value.is_empty()),
-                requested_model: Some(log.requested_model.clone())
-                    .filter(|value| !value.is_empty()),
-                actual_model: Some(log.actual_model.clone()).filter(|value| !value.is_empty()),
-                status: status.into(),
-                error_kind: if interrupted {
-                    Some("interrupted".into())
-                } else {
-                    models::devin_error_kind(log.status_code, failure_kind)
-                        .map(str::to_owned)
-                        .or_else(|| error_kind_from_status("", Some(log.status_code)))
-                },
-                http_status: Some(log.status_code),
-                latency_ms: Some(log.latency_ms),
-                ttft_ms: log.first_token_ms,
-                stream_started: log.is_streaming,
-                stream_completed,
-                usage_state: Some(usage_state),
-                stream_status: Some(stream_status).filter(|value| !value.is_empty()),
-                usage_revision: log.usage_revision,
-                input_tokens: Some(log.input_tokens as u64),
-                output_tokens: Some(log.output_tokens as u64),
-                total_tokens: Some(
-                    log.input_tokens as u64
-                        + log.output_tokens as u64
-                        + log.cache_read_tokens as u64
-                        + log.cache_creation_tokens as u64,
-                ),
-                cache_read_tokens: Some(log.cache_read_tokens as u64),
-                cache_write_tokens: Some(log.cache_creation_tokens as u64),
-                reasoning_tokens: None,
-                estimated_cost_usd: None,
-            });
-        }
-    }
+                .map(|t| t.completed_at_ms / 1000)
+                .filter(|end| *end >= log.created_at),
+            ..Default::default()
+        },
+        timestamp: log.created_at,
+        request_id: Some(log.request_id.clone()),
+        route_type: "direct".into(),
+        gateway_id: None,
+        share_id: Some(log.share_id.clone()),
+        subdomain: None,
+        app_type: Some(log.app_type.clone()).filter(|value| !value.is_empty()),
+        provider: Some(log.provider_name.clone()).filter(|value| !value.is_empty()),
+        requested_model: Some(log.requested_model.clone()).filter(|value| !value.is_empty()),
+        actual_model: Some(log.actual_model.clone()).filter(|value| !value.is_empty()),
+        status: status.into(),
+        error_kind: if interrupted {
+            Some("interrupted".into())
+        } else {
+            models::devin_error_kind(log.status_code, failure_kind)
+                .map(str::to_owned)
+                .or_else(|| error_kind_from_status("", Some(log.status_code)))
+        },
+        http_status: Some(log.status_code),
+        latency_ms: Some(log.latency_ms),
+        ttft_ms: log.first_token_ms,
+        stream_started: log.is_streaming,
+        stream_completed,
+        usage_state: Some(usage_state),
+        stream_status: Some(stream_status).filter(|value| !value.is_empty()),
+        usage_revision: log.usage_revision,
+        input_tokens: breakdown.then_some(log.input_tokens as u64),
+        output_tokens: breakdown.then_some(log.output_tokens as u64),
+        total_tokens: observed.then_some(if total_only {
+            log.quota_tokens.unwrap_or_default() as u64
+        } else {
+            parts
+        }),
+        cache_read_tokens: (breakdown && log.cache_usage_observed)
+            .then_some(log.cache_read_tokens as u64),
+        cache_write_tokens: (breakdown && log.cache_usage_observed)
+            .then_some(log.cache_creation_tokens as u64),
+        reasoning_tokens: None,
+        estimated_cost_usd: None,
+    })
 }
 
 #[derive(Debug)]
@@ -991,6 +1108,7 @@ pub async fn run_collector(
     let mut interval = tokio::time::interval(Duration::from_secs(
         config.metrics.sample_interval_secs.max(1),
     ));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let prune_every = Duration::from_secs(3600);
     let mut last_prune = Instant::now();
     let mut last_breaker_sweep = Instant::now();
@@ -1002,9 +1120,6 @@ pub async fn run_collector(
             app_store.model_route_runtime.sweep();
             last_breaker_sweep = Instant::now();
         }
-        if !config.metrics.enabled {
-            continue;
-        }
         if let Err(err) = metrics
             .sample_and_store(&config, &proxy, &app_store, &alerting)
             .await
@@ -1012,7 +1127,7 @@ pub async fn run_collector(
             metrics.record_db_error();
             debug!("metrics sample failed: {err}");
         }
-        if last_prune.elapsed() >= prune_every {
+        if config.metrics.enabled && last_prune.elapsed() >= prune_every {
             if let Err(err) = metrics.store().prune().await {
                 metrics.record_db_error();
                 debug!("metrics prune failed: {err}");
@@ -1147,14 +1262,14 @@ fn build_alert_conditions(
             }
         }
     }
-    if let Some(disk) = host.disks.first().filter(|disk| disk.total_bytes > 0) {
+    if let Some(disk) = host.busiest_disk() {
         let percent = disk.used_bytes as f64 * 100.0 / disk.total_bytes as f64;
         if percent >= 90.0 {
             push(
                 "host_disk_pressure",
                 "critical",
                 "Host disk pressure",
-                "Primary disk usage is critical",
+                "Disk usage is critical",
                 serde_json::json!({
                     "diskUsagePercent": percent,
                     "mountPoint": disk.mount_point,
@@ -1165,7 +1280,7 @@ fn build_alert_conditions(
                 "host_disk_pressure",
                 "warning",
                 "Host disk pressure",
-                "Primary disk usage is elevated",
+                "Disk usage is elevated",
                 serde_json::json!({
                     "diskUsagePercent": percent,
                     "mountPoint": disk.mount_point,
@@ -1356,6 +1471,20 @@ fn normalize_llm_status(status: &str, status_code: Option<u16>) -> String {
         "pending" | "in_progress" | "in-progress" | "processing"
     ) {
         "pending".into()
+    } else if matches!(
+        status.as_str(),
+        "error"
+            | "failed"
+            | "timeout"
+            | "response.failed"
+            | "provider_failed"
+            | "upstream_error"
+            | "transport_failure"
+            | "interrupted"
+            | "client_cancelled"
+    ) || status_code.is_some_and(|v| v >= 400)
+    {
+        "error".into()
     } else if matches!(status.as_str(), "success" | "completed")
         || status_code.is_some_and(|code| code < 400)
     {

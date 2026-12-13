@@ -61,6 +61,15 @@ impl QueueFixture {
         statuses: [StatusCode; 6],
         primary_headers: HeaderMap,
     ) -> Self {
+        Self::with_secondary_response(online, statuses, primary_headers, None).await
+    }
+
+    async fn with_secondary_response(
+        online: [bool; 6],
+        statuses: [StatusCode; 6],
+        primary_headers: HeaderMap,
+        secondary_response: Option<&'static str>,
+    ) -> Self {
         let config = proxy_test_config("model-route-queue");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[19_u8; 32]);
@@ -135,6 +144,8 @@ impl QueueFixture {
                             StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
                                 .unwrap();
                         (status, primary_headers).into_response()
+                    } else if let Some(body) = secondary_response {
+                        (status, [("content-type", "application/json")], body).into_response()
                     } else {
                         (status, HeaderMap::new()).into_response()
                     }
@@ -1000,6 +1011,53 @@ async fn model_route_deleted_primary_test_and_app_disabled_with_offline_backups(
         "deleted primary must keep its own error, not the offline one: {error:?}"
     );
     assert_eq!(f.counts(), vec![0; 6]);
+}
+
+#[tokio::test]
+async fn metrics_track_same_model_retry_across_shares_without_counting_model_substitution() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::INTERNAL_SERVER_ERROR;
+    let mut fixture = QueueFixture::with_secondary_response(
+        [true; 6],
+        statuses,
+        HeaderMap::new(),
+        Some(r#"{"model":"fixture-model","output":"ok"}"#),
+    )
+    .await;
+    let mut config = fixture.config.metrics.clone();
+    config.enabled = true;
+    let metrics = crate::metrics::MetricsRegistry::new(config);
+    fixture.state.metrics = metrics.clone();
+    let response = fixture.request().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(fixture.counts(), vec![1, 1, 0, 0, 0, 0]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while metrics.llm_inflight() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    metrics
+        .project_once(&fixture.state.store, &mut None)
+        .await
+        .unwrap();
+    let s = metrics.store().llm_snapshot(300).await.unwrap();
+    assert_eq!(
+        (
+            s.rpm,
+            s.retried_requests,
+            s.failover_success_rate,
+            s.substitution_success_rate
+        ),
+        (0.4, 1, Some(1.), None)
+    );
+    assert_eq!((s.service.succeeded, s.service.failed), (1, 1));
+    assert_eq!(s.tpm, None);
+    let _ = std::fs::remove_file(&fixture.config.metrics.db_path);
 }
 
 #[tokio::test]

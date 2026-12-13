@@ -1303,6 +1303,7 @@ fn init_alert_db(conn: &Connection) -> Result<(), AppError> {
             occurred_at INTEGER NOT NULL,
             FOREIGN KEY (incident_id) REFERENCES alert_incidents(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS idx_alert_transitions_time ON alert_transitions(occurred_at);
         CREATE INDEX IF NOT EXISTS idx_alert_transitions_incident_time
             ON alert_transitions(incident_id, occurred_at DESC);
 

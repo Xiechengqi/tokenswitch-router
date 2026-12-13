@@ -931,7 +931,8 @@ struct ShareLlmProxyMetricsGuard {
     error_kind: Option<String>,
     gateway_id: Option<String>,
     terminal: Option<&'static str>,
-    inference: bool,
+    attempt: Option<(String, u32)>,
+    started_at: i64,
     watchdog_timeout: Option<Arc<AtomicBool>>,
     failure_code: Option<String>,
     started: Instant,
@@ -1032,9 +1033,8 @@ impl Drop for ShareLlmProxyMetricsGuard {
     fn drop(&mut self) {
         let latency_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let ended_at = chrono::Utc::now().timestamp();
-        let terminal = if !self.inference {
-            None
-        } else if self
+        self.metrics.llm_finished();
+        let terminal = if self
             .watchdog_timeout
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1043,7 +1043,7 @@ impl Drop for ShareLlmProxyMetricsGuard {
         } else {
             self.terminal
         };
-        let success = self.status < 400;
+        let success = self.status < 400 && matches!(terminal, None | Some("completed" | "success"));
         self.metrics.record_llm_request(LlmRequestMetric {
             evidence: crate::metrics::models::ServiceEvidence {
                 ended_at: Some(ended_at),
@@ -1061,9 +1061,11 @@ impl Drop for ShareLlmProxyMetricsGuard {
                     })
                     .map(str::to_owned),
                 failure_kind: self.failure_code.clone(),
-                outcome: (!self.inference).then(|| "not_inference".into()),
+                attempt_group: self.attempt.as_ref().map(|a| a.0.clone()),
+                attempt_number: self.attempt.as_ref().map(|a| a.1),
+                ..Default::default()
             },
-            timestamp: ended_at.saturating_sub((latency_ms / 1000) as i64),
+            timestamp: self.started_at,
             request_id: Some(self.request_id.clone()),
             route_type: if self.gateway_id.is_some() {
                 "gateway"
@@ -1112,14 +1114,21 @@ fn share_llm_proxy_metrics_guard(
     inference: bool,
     permit: Option<&ShareConcurrencyPermit>,
 ) -> Option<ShareLlmProxyMetricsGuard> {
+    if !inference {
+        return None;
+    }
+    let request_id = request_id.filter(|id| !id.is_empty())?.to_owned();
+    let share_id = route.share_id.clone()?;
+    state.metrics.llm_started();
     Some(ShareLlmProxyMetricsGuard {
         metrics: state.metrics.clone(),
-        request_id: request_id.filter(|id| !id.is_empty())?.to_owned(),
-        share_id: route.share_id.clone()?,
+        request_id,
+        share_id,
         subdomain: route.subdomain.clone(),
         app_type,
         gateway_id,
-        inference,
+        attempt: None,
+        started_at: chrono::Utc::now().timestamp(),
         status: 499,
         error_kind: None,
         terminal: Some("client_cancelled"),
@@ -2194,7 +2203,8 @@ async fn gateway_proxy_handler_inner(
         _ => return simple_response(StatusCode::NOT_FOUND, "missing-share-id"),
     };
     let path_and_query = format!("{forwarded_path}{query}");
-    let admission_request_id = Uuid::new_v4().to_string();
+    let text_inference = is_text_metric_request(&method, &forwarded_path);
+    let admission_request_id = format!("req_gwrouter_{}", Uuid::new_v4().simple());
     let error_capture = ShareErrorCapture {
         store: state.store.clone(),
         share_id: Some(share_id.clone()),
@@ -2349,14 +2359,16 @@ async fn gateway_proxy_handler_inner(
                 user_agent = %user_agent,
                 "gateway proxy rejected: share concurrency limit exceeded"
             );
-            record_llm_admission_rejection(
-                &state,
-                &route,
-                &admission_request_id,
-                &request_app,
-                "gateway",
-                Some(gateway.id.as_str()),
-            );
+            if text_inference {
+                record_llm_admission_rejection(
+                    &state,
+                    &route,
+                    &admission_request_id,
+                    &request_app,
+                    "gateway",
+                    Some(gateway.id.as_str()),
+                );
+            }
             return llm_concurrency_response(
                 &request_app,
                 "tokenswitch_share_concurrency_limit_exceeded",
@@ -2381,14 +2393,16 @@ async fn gateway_proxy_handler_inner(
         {
             Ok(permit) => Some(permit),
             Err(exceeded) => {
-                record_llm_admission_rejection(
-                    &state,
-                    &route,
-                    &admission_request_id,
-                    &request_app,
-                    "gateway",
-                    Some(gateway.id.as_str()),
-                );
+                if text_inference {
+                    record_llm_admission_rejection(
+                        &state,
+                        &route,
+                        &admission_request_id,
+                        &request_app,
+                        "gateway",
+                        Some(gateway.id.as_str()),
+                    );
+                }
                 return llm_concurrency_response(
                     &request_app,
                     "tokenswitch_free_share_ip_concurrency_limit_exceeded",
@@ -2476,7 +2490,18 @@ async fn gateway_proxy_handler_inner(
     let mut recent_traffic_guard =
         RecentTrafficGuard::new(state.recent_traffic.clone(), live_request_id.clone());
 
-    let mut gateway_metric = if is_llm_inference_request(&method, &forwarded_path) {
+    let mut gateway_metric = if text_inference {
+        if let Err(err) = state
+            .store
+            .bind_gateway_metric(&live_request_id, &gateway.id, &share_id)
+            .await
+        {
+            warn!(%err,"could not bind Gateway request");
+            return simple_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway-request-unavailable",
+            );
+        }
         share_llm_proxy_metrics_guard(
             &state,
             &route,
@@ -2565,16 +2590,6 @@ async fn gateway_proxy_handler_inner(
         return response;
     }
     state.metrics.record_proxy_status(status);
-    if llm_error_kind(status, &response_headers).as_deref() == Some("concurrency_limited") {
-        record_llm_admission_rejection(
-            &state,
-            &route,
-            &live_request_id,
-            &request_app,
-            "gateway",
-            Some(gateway.id.as_str()),
-        );
-    }
     let is_event_stream = is_event_stream_response(&response_headers);
     let body_stream = proxy_response_body_stream(
         upstream.bytes_stream(),
@@ -2601,6 +2616,11 @@ async fn gateway_proxy_handler_inner(
     *response.status_mut() = status;
     response.headers_mut().clear();
     copy_upstream_response_headers(&response_headers, response.headers_mut());
+    if let Ok(id) = live_request_id.parse() {
+        response
+            .headers_mut()
+            .insert("x-tokenswitch-request-id", id);
+    }
     if is_event_stream {
         response.headers_mut().remove(header::CONTENT_LENGTH);
     }
@@ -3116,6 +3136,8 @@ async fn user_model_proxy_handler_inner(
 
 #[derive(Clone)]
 struct ModelRouteDispatch {
+    group: String,
+    number: u32,
     retry: bool,
     started: Arc<AtomicBool>,
 }
@@ -3208,6 +3230,8 @@ async fn execute_resolved_model_route(
     let mut model_blocked = false;
     let mut runtime_unavailable = false;
     let mut continued_search = false;
+    let group = Uuid::new_v4().simple().to_string();
+    let mut forwarded = 0u32;
     let mut previous_forward = false;
     while let Some(index) = queue.pop_front() {
         let (target_share_id, subdomain, priority, unavailable) = &candidates[index];
@@ -3317,6 +3341,8 @@ async fn execute_resolved_model_route(
         let mut attempt_parts = parts.clone();
         let dispatched = Arc::new(AtomicBool::new(false));
         attempt_parts.extensions.insert(ModelRouteDispatch {
+            group: group.clone(),
+            number: forwarded + 1,
             retry: previous_forward,
             started: dispatched.clone(),
         });
@@ -3363,6 +3389,7 @@ async fn execute_resolved_model_route(
             continue;
         }
         let did_forward = dispatched.load(Ordering::Relaxed);
+        forwarded += u32::from(did_forward);
         previous_forward |= did_forward;
         // An offline or locally refused probe cost nothing, so it does not count.
         probed |= probing && did_forward;
@@ -5189,7 +5216,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     .as_deref()
                     .expect("Share admission requests always have a request id");
                 let app = request_app.as_deref().unwrap_or("codex");
-                record_llm_admission_rejection(&state, &route, request_id, app, "direct", None);
+                if is_text_metric_request(&method, &path) && !is_share_router_probe {
+                    record_llm_admission_rejection(&state, &route, request_id, app, "direct", None);
+                }
                 let capture = error_capture
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5239,7 +5268,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     .as_deref()
                     .expect("Share admission requests always have a request id");
                 let app = infer_share_request_app(&path).unwrap_or_else(|| "codex".to_string());
-                record_llm_admission_rejection(&state, &route, request_id, &app, "direct", None);
+                if is_text_metric_request(&method, &path) && !is_share_router_probe {
+                    record_llm_admission_rejection(
+                        &state, &route, request_id, &app, "direct", None,
+                    );
+                }
                 let capture = error_capture
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5437,7 +5470,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             live_request_id.as_deref(),
             infer_share_request_app(&path),
             None,
-            is_llm_inference_request(&method, &path),
+            is_text_metric_request(&method, &path),
             share_permit.as_ref(),
         )
     } else {
@@ -5446,6 +5479,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
 
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
+        if dispatch.started.load(Ordering::Relaxed)
+            && let Some(guard) = share_llm_metrics_guard.as_mut()
+        {
+            guard.attempt = Some((dispatch.group, dispatch.number));
+        }
     }
     let upstream = match send_proxy_upstream_request(
         builder.body(body),
@@ -6013,14 +6051,6 @@ async fn handle_image_generation_stream_submit(
     {
         Ok(permit) => permit,
         Err(exceeded) => {
-            record_llm_admission_rejection(
-                state,
-                route,
-                &admission_request_id,
-                "codex",
-                "direct",
-                None,
-            );
             return llm_concurrency_response(
                 "codex",
                 "tokenswitch_share_concurrency_limit_exceeded",
@@ -6045,14 +6075,6 @@ async fn handle_image_generation_stream_submit(
         {
             Ok(permit) => Some(permit),
             Err(exceeded) => {
-                record_llm_admission_rejection(
-                    state,
-                    route,
-                    &admission_request_id,
-                    "codex",
-                    "direct",
-                    None,
-                );
                 return llm_concurrency_response(
                     "codex",
                     "tokenswitch_free_share_ip_concurrency_limit_exceeded",
@@ -6081,14 +6103,6 @@ async fn handle_image_generation_stream_submit(
     {
         Ok(permit) => permit,
         Err(exceeded) => {
-            record_llm_admission_rejection(
-                state,
-                route,
-                &admission_request_id,
-                "codex",
-                "direct",
-                None,
-            );
             return llm_concurrency_response(
                 "codex",
                 "tokenswitch_image_concurrency_limit_exceeded",
@@ -6351,9 +6365,6 @@ async fn handle_image_generation_stream_submit(
         return response;
     }
     state.metrics.record_proxy_status(status);
-    if llm_error_kind(status, &response_headers).as_deref() == Some("concurrency_limited") {
-        record_llm_admission_rejection(state, route, &request_id, "codex", "direct", None);
-    }
     if !status.is_success() {
         let status_code = status;
         let (response_body, error_message) = match read_proxy_upstream_body(
@@ -7654,6 +7665,15 @@ fn infer_share_request_app_with_headers(path: &str, headers: &HeaderMap) -> Opti
 
 fn is_llm_inference_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST && infer_share_request_app(path).is_some()
+}
+
+fn is_text_metric_request(method: &axum::http::Method, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    is_llm_inference_request(method, path)
+        && !path
+            .split('/')
+            .any(|part| matches!(part, "images" | "videos" | "audio" | "count_tokens"))
+        && !path.ends_with(":countTokens")
 }
 
 fn llm_concurrency_response(
@@ -10491,6 +10511,22 @@ mod tests {
             infer_share_request_app_with_headers("/v1beta/models", &HeaderMap::new()).as_deref(),
             Some("gemini")
         );
+        assert!(!is_text_metric_request(
+            &axum::http::Method::GET,
+            "/v1/models"
+        ));
+        assert!(!is_text_metric_request(
+            &axum::http::Method::POST,
+            "/v1/images/generations"
+        ));
+        assert!(!is_text_metric_request(
+            &axum::http::Method::POST,
+            "/v1/messages/count_tokens"
+        ));
+        assert!(is_text_metric_request(
+            &axum::http::Method::POST,
+            "/v1/responses"
+        ));
         assert!(is_llm_inference_request(
             &axum::http::Method::POST,
             "/v1/messages"

@@ -11,13 +11,16 @@ pub struct MetricsSnapshot {
     pub status: MetricsHealth,
     pub sampled_at: i64,
     pub enabled: bool,
+    pub projection: ProjectionStatus,
+    pub unavailable: Vec<&'static str>,
     pub sample_interval_secs: u64,
     pub last_persisted_at: Option<i64>,
+    pub last_client_sample_at: Option<i64>,
     pub clock: ClockHealthStatus,
-    pub host: HostMetricsStatus,
+    pub host: Option<HostMetricsStatus>,
     pub router: RouterMetricsStatus,
-    pub clients: ClientMetricsSnapshot,
-    pub llm: LlmMetricsSnapshot,
+    pub clients: Option<ClientMetricsSnapshot>,
+    pub llm: Option<LlmMetricsSnapshot>,
     pub alerts: Vec<MetricEvent>,
     pub incidents: Vec<AlertIncident>,
 }
@@ -25,6 +28,7 @@ pub struct MetricsSnapshot {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MetricsHealth {
+    Unavailable,
     Healthy,
     Warning,
     Critical,
@@ -71,7 +75,7 @@ pub struct HostMetricsStatus {
     pub process: ProcessMetricsStatus,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskUsage {
     pub label: String,
@@ -195,12 +199,13 @@ pub struct ClientMetricsItem {
 #[serde(rename_all = "camelCase")]
 pub struct LlmMetricsSnapshot {
     pub service: ServiceWindow,
+    pub usage: UsageCoverage,
     pub rpm: f64,
-    pub tpm: f64,
-    pub input_tpm: f64,
-    pub output_tpm: f64,
+    pub tpm: Option<f64>,
+    pub input_tpm: Option<f64>,
+    pub output_tpm: Option<f64>,
     pub inflight: u64,
-    pub error_rate: f64,
+    pub error_rate: Option<f64>,
     pub rate_limit_per_minute: f64,
     pub p95_latency_ms: Option<u64>,
     pub p95_ttft_ms: Option<u64>,
@@ -210,6 +215,10 @@ pub struct LlmMetricsSnapshot {
     pub tps_sample_count: u64,
     pub active_models: u64,
     pub active_shares: u64,
+    pub window_end: i64,
+    pub window_secs: i64,
+    pub substitution_success_rate: Option<f64>,
+    pub retried_requests: u64,
     pub failover_success_rate: Option<f64>,
     pub cache_hit_rate: Option<f64>,
 }
@@ -249,6 +258,8 @@ pub struct ClockMetricsPoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostMetricsPoint {
+    pub disks: Option<Vec<DiskUsage>>,
+    pub process_cpu_percent: Option<f64>,
     pub timestamp: i64,
     pub cpu_percent: Option<f64>,
     pub memory_usage_percent: Option<f64>,
@@ -262,38 +273,43 @@ pub struct HostMetricsPoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouterMetricsPoint {
+    pub process_id: Option<String>,
     pub http_connections: Option<crate::http_listener::HttpConnectionStatus>,
     pub listener_fd_errors: Option<crate::fd::ListenerFdErrors>,
     pub timestamp: i64,
-    pub active_routes: u64,
-    pub forward_listeners: u64,
-    pub proxy_inflight: u64,
-    pub proxy_upstream_errors_total: u64,
-    pub health_probe_failures_total: u64,
-    pub db_errors_total: u64,
+    pub active_routes: Option<u64>,
+    pub forward_listeners: Option<u64>,
+    pub proxy_inflight: Option<u64>,
+    pub proxy_upstream_errors_total: Option<u64>,
+    pub health_probe_failures_total: Option<u64>,
+    pub db_errors_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientMetricsPoint {
     pub timestamp: i64,
-    pub total: u64,
-    pub online: u64,
-    pub recovering: u64,
-    pub offline: u64,
-    pub unknown: u64,
+    pub total: Option<u64>,
+    pub online: Option<u64>,
+    pub recovering: Option<u64>,
+    pub offline: Option<u64>,
+    pub unknown: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmMetricsPoint {
     pub service: ServiceWindow,
+    pub usage: UsageCoverage,
     pub timestamp: i64,
     pub rpm: f64,
-    pub tpm: f64,
-    pub input_tpm: f64,
-    pub output_tpm: f64,
-    pub error_rate: f64,
+    pub tpm: Option<f64>,
+    pub input_tpm: Option<f64>,
+    pub output_tpm: Option<f64>,
+    pub error_rate: Option<f64>,
+    pub bucket_secs: i64,
+    pub rate_limit_per_minute: f64,
+    pub concurrency_per_minute: f64,
     pub rate_limited: u64,
     pub concurrency_limited: u64,
     pub p95_latency_ms: Option<u64>,
@@ -316,11 +332,12 @@ pub struct LlmTopResponse {
 #[serde(rename_all = "camelCase")]
 pub struct LlmTopItem {
     pub service: ServiceWindow,
+    pub usage: UsageCoverage,
     pub key: String,
     pub requests: u64,
-    pub total_tokens: u64,
+    pub total_tokens: Option<u64>,
     pub errors: u64,
-    pub error_rate: f64,
+    pub error_rate: Option<f64>,
     pub p95_latency_ms: Option<u64>,
     pub average_ttft_ms: Option<f64>,
     pub average_tps: Option<f64>,
@@ -361,12 +378,18 @@ pub struct LlmSubstitutionItem {
 
 /// Request-specific observations. Only Router-detected failures which caused the
 /// response to end may override a downstream disconnect reported by Server.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServiceEvidence {
     pub outcome: Option<String>,
     pub failure_kind: Option<String>,
     pub proxy_cause: Option<String>,
     pub ended_at: Option<i64>,
+    pub usage_estimated: bool,
+    pub cache_usage_observed: bool,
+    pub request_kind: Option<String>,
+    pub attempt_group: Option<String>,
+    pub attempt_number: Option<u32>,
 }
 
 pub(crate) fn devin_error_kind(status: u16, code: Option<&str>) -> Option<&'static str> {
@@ -435,7 +458,7 @@ pub struct ServiceWindow {
     pub last_failure_at: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequestMetric {
     pub evidence: ServiceEvidence,
     pub timestamp: i64,
@@ -535,6 +558,8 @@ impl LlmRequestMetric {
 
 #[derive(Debug, Deserialize)]
 pub struct MetricsRangeQuery {
+    pub domain: Option<String>,
+    pub end: Option<i64>,
     pub incident: Option<String>,
     pub range: Option<String>,
     pub step: Option<String>,
@@ -542,4 +567,55 @@ pub struct MetricsRangeQuery {
     pub group_by: Option<String>,
     pub by: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectionStatus {
+    pub pending: u64,
+    pub oldest_pending_at: Option<i64>,
+    pub proxy_queue: usize,
+    pub proxy_dropped: u64,
+    pub backfilling: bool,
+    pub failures: u64,
+    pub consecutive_failures: u64,
+    pub last_success_at: Option<i64>,
+    pub last_write_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCoverage {
+    pub confirmed: u64,
+    pub pending: u64,
+    pub estimated: u64,
+    pub missing: u64,
+    pub unknown: u64,
+    pub total_tokens: Option<u64>,
+    pub breakdown: u64,
+}
+
+impl HostMetricsStatus {
+    pub fn busiest_disk(&self) -> Option<&DiskUsage> {
+        self.disks
+            .iter()
+            .filter(|d| d.total_bytes > 0)
+            .max_by(|a, b| {
+                (a.used_bytes as u128 * b.total_bytes as u128)
+                    .cmp(&(b.used_bytes as u128 * a.total_bytes as u128))
+            })
+    }
+}
+
+impl ProjectionStatus {
+    /// A successful poll with no work is healthy. Writes only occur with traffic.
+    pub fn is_current(&self, now: i64) -> bool {
+        self.consecutive_failures == 0
+            && self
+                .last_success_at
+                .is_some_and(|ts| now.saturating_sub(ts) <= 30)
+            && !self
+                .oldest_pending_at
+                .is_some_and(|ts| now.saturating_sub(ts) > 30)
+    }
 }

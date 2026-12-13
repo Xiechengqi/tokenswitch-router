@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::config::Config;
 
@@ -19,12 +20,13 @@ struct CpuSample {
 struct NetworkSample {
     rx_bytes: u64,
     tx_bytes: u64,
-    timestamp: i64,
+    timestamp: Instant,
 }
 
 #[derive(Debug, Default)]
 pub struct HostSampler {
     cpu: Option<CpuSample>,
+    process: Option<(Instant, u64)>,
     network: Option<NetworkSample>,
 }
 
@@ -40,15 +42,19 @@ impl HostSampler {
         let network_raw = read_network_totals().map(|(rx_bytes, tx_bytes)| NetworkSample {
             rx_bytes,
             tx_bytes,
-            timestamp,
+            timestamp: Instant::now(),
         });
         let (rx_bytes_per_sec, tx_bytes_per_sec) = match (self.network, network_raw) {
             (Some(prev), Some(next)) if next.timestamp > prev.timestamp => {
-                let secs = (next.timestamp - prev.timestamp) as f64;
+                let secs = next.timestamp.duration_since(prev.timestamp).as_secs_f64();
                 self.network = Some(next);
                 (
-                    Some(next.rx_bytes.saturating_sub(prev.rx_bytes) as f64 / secs),
-                    Some(next.tx_bytes.saturating_sub(prev.tx_bytes) as f64 / secs),
+                    next.rx_bytes
+                        .checked_sub(prev.rx_bytes)
+                        .map(|n| n as f64 / secs),
+                    next.tx_bytes
+                        .checked_sub(prev.tx_bytes)
+                        .map(|n| n as f64 / secs),
                 )
             }
             (_, Some(next)) => {
@@ -83,7 +89,7 @@ impl HostSampler {
                 tcp_established,
                 tcp_time_wait,
             },
-            process: read_process_status(),
+            process: read_process_status(&mut self.process),
         }
     }
 }
@@ -131,7 +137,8 @@ fn read_cpu_sample() -> Option<CpuSample> {
         return None;
     }
     let idle = values.get(3).copied().unwrap_or(0) + values.get(4).copied().unwrap_or(0);
-    let total = values.iter().copied().sum();
+    // guest and guest_nice are included in user and nice.
+    let total = values.iter().take(8).copied().sum();
     Some(CpuSample { idle, total })
 }
 
@@ -195,28 +202,30 @@ fn read_network_totals() -> Option<(u64, u64)> {
     Some((rx, tx))
 }
 
+fn tcp_established(snmp: &str) -> Option<u64> {
+    let mut tcp = snmp.lines().filter(|l| l.starts_with("Tcp:"));
+    let index = tcp
+        .next()?
+        .split_whitespace()
+        .position(|s| s == "CurrEstab")?;
+    tcp.next()?.split_whitespace().nth(index)?.parse().ok()
+}
+
 fn read_tcp_sockstat() -> (Option<u64>, Option<u64>) {
-    let content = match std::fs::read_to_string("/proc/net/sockstat") {
-        Ok(content) => content,
-        Err(_) => return (None, None),
-    };
-    for line in content.lines() {
-        if !line.starts_with("TCP:") {
-            continue;
-        }
-        let mut established = None;
-        let mut time_wait = None;
-        let pieces = line.split_whitespace().collect::<Vec<_>>();
-        for pair in pieces.windows(2) {
-            match pair[0] {
-                "inuse" => established = pair[1].parse().ok(),
-                "tw" => time_wait = pair[1].parse().ok(),
-                _ => {}
-            }
-        }
-        return (established, time_wait);
-    }
-    (None, None)
+    let established = std::fs::read_to_string("/proc/net/snmp")
+        .ok()
+        .and_then(|s| tcp_established(&s));
+    let time_wait = std::fs::read_to_string("/proc/net/sockstat")
+        .ok()
+        .and_then(|s| {
+            let mut fields = s
+                .lines()
+                .find(|l| l.starts_with("TCP:"))?
+                .split_whitespace();
+            fields.find(|v| *v == "tw")?;
+            fields.next()?.parse().ok()
+        });
+    (established, time_wait)
 }
 
 fn read_loadavg() -> (Option<f64>, Option<f64>, Option<f64>) {
@@ -242,7 +251,30 @@ fn read_uptime_secs() -> Option<u64> {
     raw.parse::<f64>().ok().map(|value| value.max(0.0) as u64)
 }
 
-fn read_process_status() -> ProcessMetricsStatus {
+fn read_process_status(baseline: &mut Option<(Instant, u64)>) -> ProcessMetricsStatus {
+    let mut cpu_percent = None;
+    let mut uptime_secs = None;
+    // SAFETY: sysconf has no pointer arguments. A non-positive result is unknown.
+    #[cfg(unix)]
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    #[cfg(not(unix))]
+    let hz = 0;
+    if hz > 0
+        && let Some((ticks, start)) = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|s| process_ticks(&s))
+    {
+        let now = Instant::now();
+        uptime_secs = read_uptime_secs().map(|secs| secs.saturating_sub(start / hz as u64));
+        if let Some((prev, old)) = baseline.replace((now, ticks))
+            && now > prev
+            && ticks >= old
+        {
+            cpu_percent = Some(
+                (ticks - old) as f64 * 100.0 / hz as f64 / now.duration_since(prev).as_secs_f64(),
+            );
+        }
+    }
     let open_fds = std::fs::read_dir("/proc/self/fd")
         .ok()
         .map(|entries| entries.count() as u64);
@@ -258,8 +290,8 @@ fn read_process_status() -> ProcessMetricsStatus {
         fd_usage_percent,
         threads,
         rss_bytes,
-        cpu_percent: None,
-        uptime_secs: read_process_uptime_secs(),
+        cpu_percent,
+        uptime_secs,
     }
 }
 
@@ -284,16 +316,16 @@ fn read_self_status() -> (Option<u64>, Option<u64>) {
     (threads, rss_bytes)
 }
 
-fn read_process_uptime_secs() -> Option<u64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let start_ticks = stat.split_whitespace().nth(21)?.parse::<u64>().ok()?;
-    let uptime = read_uptime_secs()?;
-    let ticks_per_second = 100_u64;
-    Some(uptime.saturating_sub(start_ticks / ticks_per_second))
+fn process_ticks(stat: &str) -> Option<(u64, u64)> {
+    // comm can contain spaces and parentheses. The first remaining field is 3.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user: u64 = fields.nth(11)?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user.checked_add(system)?, fields.nth(6)?.parse().ok()?))
 }
 
 fn read_disk_usage(config: &Config, metrics_db_path: &Path) -> Vec<DiskUsage> {
-    let mut paths = vec![
+    let paths = vec![
         ("root".to_string(), PathBuf::from("/")),
         ("business db".to_string(), config.database.path.clone()),
         ("metrics db".to_string(), metrics_db_path.to_path_buf()),
@@ -302,17 +334,10 @@ fn read_disk_usage(config: &Config, metrics_db_path: &Path) -> Vec<DiskUsage> {
             PathBuf::from("/tmp/tokenswitch-router.log"),
         ),
     ];
-    for (_, path) in &mut paths {
-        if path.is_file() {
-            if let Some(parent) = path.parent() {
-                *path = parent.to_path_buf();
-            }
-        }
-    }
     let mut seen_mounts = HashSet::new();
     let mut disks: Vec<DiskUsage> = Vec::new();
     for (label, path) in paths {
-        if let Some(mut usage) = df_usage(&path) {
+        if let Some(mut usage) = disk_usage(&path) {
             if !seen_mounts.insert(usage.mount_point.clone()) {
                 if let Some(existing) = disks
                     .iter_mut()
@@ -329,28 +354,43 @@ fn read_disk_usage(config: &Config, metrics_db_path: &Path) -> Vec<DiskUsage> {
     disks
 }
 
-fn df_usage(path: &Path) -> Option<DiskUsage> {
-    let output = Command::new("df")
-        .arg("-B1")
-        .arg("-P")
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+#[cfg(unix)]
+fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let mut path = std::path::absolute(path).ok()?;
+    while !path.exists() {
+        if !path.pop() {
+            return None;
+        }
     }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let line = stdout.lines().nth(1)?;
-    let parts = line.split_whitespace().collect::<Vec<_>>();
-    if parts.len() < 6 {
-        return None;
+    let mut mount = path.canonicalize().ok()?;
+    let device = mount.metadata().ok()?.dev();
+    while let Some(parent) = mount.parent() {
+        if parent.metadata().ok()?.dev() != device {
+            break;
+        }
+        mount = parent.to_owned();
     }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and buf is read only after a successful call.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return None;
+        }
+        buf.assume_init()
+    };
     Some(DiskUsage {
         label: String::new(),
-        mount_point: parts[5].to_string(),
-        total_bytes: parts[1].parse().ok()?,
-        used_bytes: parts[2].parse().ok()?,
+        mount_point: mount.to_string_lossy().into_owned(),
+        total_bytes: (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64),
+        used_bytes: (stat.f_blocks.saturating_sub(stat.f_bfree) as u64)
+            .saturating_mul(stat.f_frsize as u64),
     })
+}
+#[cfg(not(unix))]
+fn disk_usage(_path: &Path) -> Option<DiskUsage> {
+    None
 }
 
 fn read_hostname() -> Option<String> {
@@ -396,4 +436,20 @@ fn read_command_stdout(program: &str, args: &[&str]) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proc_fields_are_not_socket_inuse_or_naively_split() {
+        assert_eq!(
+            tcp_established("Tcp: InSegs CurrEstab ActiveOpens\nTcp: 100 7 35"),
+            Some(7)
+        );
+        assert_eq!(
+            process_ticks("1 (task ) name) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22"),
+            Some((29, 22))
+        );
+    }
 }

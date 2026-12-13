@@ -293,3 +293,4 @@ separate and is not versioned here.
 | 0159 | `0159_share_model_filter_intents.sql` | Share model filter intents |
 | 0160 | `0160_share_request_log_client_identity.sql` | Client identity on Share request logs |
 | 0161 | `0161_moderation_decisions.sql` | Moderation decisions, policy snapshots, trials and counters |
+| 0162 | `0162_metrics_usage_outbox.sql` | Durable usage observations for metrics replay and authenticated Gateway request bindings |

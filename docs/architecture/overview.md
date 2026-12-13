@@ -289,13 +289,19 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ## 5. 数据层
 
-业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（当前为 0001–0155，逐条说明见[迁移历史](migration-history.md)）。
+业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（当前为 0001–0162，逐条说明见[迁移历史](migration-history.md)）。
 
 **数据库模式**:
 
 - `local`:独立本地 libSQL 文件,WAL 模式。
 - `turso`:Turso Cloud Embedded Replica,本地读、远端委派写,周期拉取远端 frame。未启用 offline writes,远端不可用时写操作失败并将健康状态置为 unavailable。
 - metrics 始终通过独立本地 `libsql-rusqlite` 文件存储,不进入 Turso。除采样表外,持久化事故、transition、投递 outbox/attempt、渠道测试和 source-event 去重也位于该文件；清空 metrics 采样不会清理这些事故表。
+- 开启 metrics 时，Share 签名推送、补拉和 Gateway 上报在各自的业务事务中把每个已接受版本的指标字段写入 `metrics_usage_outbox`。业务 ACK 代表日志与待同步记录已提交。后台每批最多读取 96 条，指标库事务提交后仅确认本批序号。失败时退避重试，进程重启可以继续。相同请求按 ID 幂等合并，后到的未定用量不能覆盖已确认用量。队列沿用业务日志保留期。
+- 代理在途计数、转发尝试序号和代理终态来自当前 Router。终态通过容量 2,048 条的内存队列批量写入。队列满时增加 `proxyDropped`，进程退出可能丢失尚未写入的代理证据。签名日志和 Gateway 上报有独立的持久队列。
+- 新建或升级指标库时，后台按业务表行号从新到旧扫描一次 Share 与 Gateway 日志，按 metrics 保留期回填。游标与对应批次在指标库同一事务提交。管理员清空采样会原子删除采样行、停止历史回填并记录清空秒。开始时间不晚于该秒的请求即使迟到也会被过滤。升级前的旧库没有保存清空时间，首次回填无法识别当时已清空的区间。
+- 主机采样只由后台更新基线。网络速率和进程 CPU 按单调时钟差计算，进程 CPU 的 100% 表示一个逻辑核。磁盘历史保留数据目录所在各挂载点，概览和告警按占用率最高的挂载点判断。Client 读失败时跳过该次 Client 采样。趋势缺桶返回空值，进程标识变化时累计计数重新建立基线。
+- `GET /v1/admin/metrics/snapshot` 的 `unavailable` 给出失效数据源，`projection` 包含待同步量、最早排队时间、连续与累计失败、最后成功检查与写入时间、回填状态及代理队列计数。没有流量时检查时间仍会推进。LLM 投影落后或回填期间，服务告警暂停用不完整数据判定恢复。事件历史从 `alert_transitions` 读取，按 transition ID 区分相同时间的多起事故。
+
 
 **连接模型**:业务读写保留单个 `Arc<Mutex<Connection>>`,外键开启、`busy_timeout = 5000ms`;local 模式额外启用 WAL。同步 facade 在专用 Tokio runtime 执行 libSQL async I/O,从而保持现有 store 的同步 SQL 边界。Turso 周期同步通过独立的 database handle 运行,健康快照通过共享原子状态读取,两者都不获取业务连接 mutex。
 
@@ -383,7 +389,7 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
 | `Share request log recovery` | 15s | 从在线 Client 补拉缺失的 Share 请求日志 |
 | `Resend usage refresh` | 10min | Resend 配额轮询 |
-| `metrics collector` | — | 指标采集 |
+| `metrics collector` | — | 后台主机与客户端采样、LLM 用量批写和历史回填 |
 | `clock health` | — | 以多路 HTTPS `Date` 仲裁主机时钟偏差 |
 | `operator alerting` | 2s | Client 信号入库、静默到期、已注册 IM 渠道投递与重试 |
 | `client notifications` | 5s | 离线/恢复通知 outbox（邮件 / Telegram / Bark） |

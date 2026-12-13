@@ -1305,14 +1305,11 @@ async fn batch_sync_gateway_request_logs(
         input.logs.iter().filter_map(|log| log.share_id.as_ref()),
     )
     .await?;
-    let metric_logs = input.logs.clone();
     let count = state
         .store
         .batch_sync_gateway_request_logs(&gateway, input)
         .await?;
-    state
-        .metrics
-        .record_gateway_request_observations(&gateway.id, &metric_logs);
+    state.metrics.wake_writer();
     Ok(Json(serde_json::json!({ "ok": true, "synced": count })))
 }
 
@@ -8304,7 +8301,7 @@ async fn batch_sync_share_request_logs(
             live_context_map,
         )
         .await?;
-    state.metrics.record_share_request_logs(&sync.accepted_logs);
+    state.metrics.wake_writer();
     Ok(Json(ShareRequestLogBatchSyncResponse {
         ok: true,
         acks: sync.acks,
@@ -10030,6 +10027,7 @@ async fn admin_audit_list(
 }
 
 async fn admin_metrics_snapshot(
+    Query(query): Query<crate::metrics::models::MetricsRangeQuery>,
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<crate::metrics::models::MetricsSnapshot>, AppError> {
@@ -10038,7 +10036,7 @@ async fn admin_metrics_snapshot(
         state
             .metrics
             .snapshot(
-                &state.config,
+                query.domain.as_deref() != Some("system"),
                 &state.proxy,
                 &state.store,
                 &state.alerting,
@@ -10053,7 +10051,7 @@ async fn admin_metrics_host_info(
     headers: HeaderMap,
 ) -> Result<Json<crate::metrics::models::HostMetricsInfo>, AppError> {
     require_admin_session(&state, &headers).await?;
-    Ok(Json(state.metrics.host_info(&state.config).await))
+    Ok(Json(state.metrics.host_info(&state.config).await?))
 }
 
 async fn admin_metrics_host_status(
@@ -10061,7 +10059,7 @@ async fn admin_metrics_host_status(
     headers: HeaderMap,
 ) -> Result<Json<crate::metrics::models::HostMetricsStatus>, AppError> {
     require_admin_session(&state, &headers).await?;
-    Ok(Json(state.metrics.current_host_status(&state.config).await))
+    Ok(Json(state.metrics.current_host_status().await?))
 }
 
 async fn admin_metrics_series(
@@ -10076,7 +10074,13 @@ async fn admin_metrics_series(
     let step = query
         .step
         .unwrap_or_else(|| crate::metrics::store::default_step_label(range_secs));
-    Ok(Json(state.metrics.store().series(range, step).await?))
+    Ok(Json(
+        state
+            .metrics
+            .store()
+            .series(range, step, query.domain, query.end)
+            .await?,
+    ))
 }
 
 async fn admin_metrics_llm_snapshot(
@@ -10088,7 +10092,13 @@ async fn admin_metrics_llm_snapshot(
     let range = query.range.unwrap_or_else(|| "5m".into());
     let range_secs = crate::metrics::store::parse_duration_to_secs(&range)
         .ok_or_else(|| AppError::BadRequest("invalid metrics range".into()))?;
-    Ok(Json(state.metrics.store().llm_snapshot(range_secs).await?))
+    let mut snapshot = state
+        .metrics
+        .store()
+        .llm_snapshot_at(range_secs, query.end)
+        .await?;
+    snapshot.inflight = state.metrics.llm_inflight();
+    Ok(Json(snapshot))
 }
 
 async fn admin_metrics_llm_top(
@@ -10106,12 +10116,13 @@ async fn admin_metrics_llm_top(
         state
             .metrics
             .store()
-            .llm_top(range, by, query.limit.unwrap_or(10).min(50))
+            .llm_top(range, by, query.limit.unwrap_or(10).min(50), query.end)
             .await?,
     ))
 }
 
 async fn admin_metrics_events(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(query): Query<crate::metrics::models::MetricsRangeQuery>,
@@ -10121,7 +10132,10 @@ async fn admin_metrics_events(
         state
             .metrics
             .store()
-            .events(query.limit.unwrap_or(100).min(500))
+            .events(
+                query.limit.unwrap_or(100).min(500),
+                uri.path().ends_with("/llm/errors"),
+            )
             .await?,
     ))
 }
@@ -10137,7 +10151,7 @@ async fn admin_metrics_llm_failover(
         state
             .metrics
             .store()
-            .llm_reliability(range, query.limit.unwrap_or(10).min(50))
+            .llm_reliability(range, query.limit.unwrap_or(10).min(50), query.end)
             .await?,
     ))
 }
@@ -10148,7 +10162,7 @@ async fn admin_metrics_clear(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Result<Json<crate::metrics::models::ClearMetricsResponse>, AppError> {
     let session = require_admin_session(&state, &headers).await?;
-    let result = state.metrics.store().clear().await?;
+    let result = state.metrics.clear().await?;
     let payload =
         serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({ "ok": true }));
     let metadata = extract_client_metadata(&headers, addr);

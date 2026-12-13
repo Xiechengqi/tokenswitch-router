@@ -1037,6 +1037,7 @@ fn build_dashboard_country_aggregation(
 
 #[derive(Clone)]
 pub struct AppStore {
+    metrics_enabled: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
     /// Shared by all Store clones: configuration commits fence late outcomes.
@@ -1254,6 +1255,7 @@ pub struct LiveRequestContext {
 #[derive(Debug, Clone)]
 pub struct ShareRequestLogBatchSyncResult {
     pub acks: Vec<ShareRequestLogSyncAck>,
+    #[cfg(test)]
     pub accepted_logs: Vec<ShareRequestLogEntry>,
 }
 
@@ -1882,6 +1884,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            metrics_enabled: config.metrics.enabled,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
@@ -2152,6 +2155,7 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            metrics_enabled: true,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
@@ -13224,6 +13228,7 @@ impl AppStore {
             ));
         }
         let mut acks = Vec::with_capacity(input.logs.len());
+        #[cfg(test)]
         let mut accepted_logs = Vec::with_capacity(input.logs.len());
         for mut log in input.logs {
             if !owned_share_ids.contains(log.share_id.trim()) {
@@ -13276,6 +13281,12 @@ impl AppStore {
                 usage_revision: log.usage_revision,
             });
             if upsert_share_request_log_tx(&tx, &input.installation_id, log.clone())? {
+                if self.metrics_enabled
+                    && let Some(metric) = crate::metrics::share_metric(&log)
+                {
+                    metrics_projection::enqueue(&tx, "share", metric)?;
+                }
+                #[cfg(test)]
                 accepted_logs.push(log);
             }
         }
@@ -13284,6 +13295,7 @@ impl AppStore {
         })?;
         Ok(ShareRequestLogBatchSyncResult {
             acks,
+            #[cfg(test)]
             accepted_logs,
         })
     }
@@ -14297,7 +14309,12 @@ impl AppStore {
             ))
         })?;
         for log in logs {
-            upsert_share_request_log_tx(&tx, installation_id, log.clone())?;
+            if upsert_share_request_log_tx(&tx, installation_id, log.clone())?
+                && self.metrics_enabled
+                && let Some(metric) = crate::metrics::share_metric(log)
+            {
+                metrics_projection::enqueue(&tx, "share", metric)?;
+            }
         }
         tx.execute(
             "INSERT INTO share_request_log_recovery_cursors (
@@ -14352,6 +14369,16 @@ impl AppStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| AppError::Internal(format!("begin cleanup tx failed: {e}")))?;
 
+            tx.execute(
+                "DELETE FROM metrics_usage_outbox WHERE queued_at < ?1",
+                params![log_cutoff_ts],
+            )
+            .map_err(|e| AppError::Internal(format!("expire old metric observations: {e}")))?;
+            tx.execute(
+                "DELETE FROM gateway_metric_requests WHERE started_at < ?1",
+                params![log_cutoff_ts],
+            )
+            .map_err(|e| AppError::Internal(format!("expire Gateway metric bindings: {e}")))?;
             let cleanup_notification_policy =
                 ClientNotificationPolicy::for_runtime(&config.client_notifications, config).0;
             materialize_offline_events_before_cleanup_tx(
@@ -15177,6 +15204,7 @@ impl AppStore {
         })?;
         for log in input.logs {
             validate_gateway_request_observation(&log)?;
+            metrics_projection::check_gateway_binding(&tx, &gateway.id, &log)?;
             let existing_gateway_id = tx
                 .query_row(
                     "SELECT gateway_id FROM gateway_request_observations WHERE request_id = ?1",
@@ -15197,7 +15225,8 @@ impl AppStore {
                     "request observation already belongs to another gateway".into(),
                 ));
             }
-            tx.execute(
+            let observed_at = Utc::now().to_rfc3339();
+            let changed = tx.execute(
                 "INSERT INTO gateway_request_observations (
                     request_id, gateway_id, router_id, share_id, share_subdomain,
                     model, request_agent, requested_model, actual_model,
@@ -15226,7 +15255,9 @@ impl AppStore {
                     created_at = excluded.created_at,
                     user_country = COALESCE(excluded.user_country, gateway_request_observations.user_country),
                     user_country_iso3 = COALESCE(excluded.user_country_iso3, gateway_request_observations.user_country_iso3),
-                    observed_at = excluded.observed_at",
+                    observed_at = excluded.observed_at
+                 WHERE lower(trim(gateway_request_observations.status)) IN ('pending','in_progress','in-progress','processing')
+                    OR lower(trim(excluded.status)) NOT IN ('pending','in_progress','in-progress','processing')",
                 params![
                     log.request_id,
                     gateway.id,
@@ -15249,12 +15280,19 @@ impl AppStore {
                     log.created_at,
                     log.user_country,
                     log.user_country_iso3,
-                    Utc::now().to_rfc3339(),
+                    observed_at,
                 ],
             )
             .map_err(|error| {
                 AppError::Internal(format!("upsert gateway request observation failed: {error}"))
             })?;
+            if self.metrics_enabled && changed > 0 {
+                metrics_projection::enqueue(
+                    &tx,
+                    "gateway",
+                    crate::metrics::gateway_metric(&gateway.id, &log, &observed_at),
+                )?;
+            }
         }
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit gateway observation sync failed: {error}"))
@@ -26804,13 +26842,8 @@ fn provider_model_keys(provider: &ShareUpstreamProvider) -> HashSet<String> {
         .collect()
 }
 
-fn list_global_recent_share_request_logs(
-    conn: &Connection,
-    limit: usize,
-) -> Result<Vec<ShareRequestLogEntry>, AppError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
+pub(crate) mod metrics_projection;
+const SHARE_LOG_SELECT: &str = "SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
                     request_model, request_agent, requested_model, actual_model, actual_model_source,
                     requested_reasoning_effort, effective_reasoning_effort, client_service_tier,
                     effective_service_tier, service_tier_decision, usage_state, stream_status, usage_revision,
@@ -26820,13 +26853,23 @@ fn list_global_recent_share_request_logs(
                     request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                     video_duration_seconds, video_resolution, video_aspect_ratio,
                     cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
+                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version";
+
+fn list_global_recent_share_request_logs(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<ShareRequestLogEntry>, AppError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SHARE_LOG_SELECT}
              FROM share_request_logs
              WHERE COALESCE(is_health_check, 0) = 0
              ORDER BY created_at DESC, request_id DESC
-             LIMIT ?1",
-        )
-        .map_err(|e| AppError::Internal(format!("prepare global share request logs failed: {e}")))?;
+             LIMIT ?1"
+        ))
+        .map_err(|e| {
+            AppError::Internal(format!("prepare global share request logs failed: {e}"))
+        })?;
     let rows = stmt
         .query_map(params![limit as i64], map_share_request_log_row)
         .map_err(|e| AppError::Internal(format!("query global share request logs failed: {e}")))?;
@@ -40128,6 +40171,262 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn metrics_projection_retries_signed_reports_and_recovery_after_restart() {
+        let (store, cfg) = setup_store("metrics-replay").await;
+        let metrics = crate::metrics::MetricsRegistry::new(cfg.metrics.clone());
+        let key = insert_signed_installation(&store, "inst-logs").await;
+        insert_share(&store, "inst-logs", "share-log-1", "log-sub", "active").await;
+        let now = Utc::now().timestamp();
+        let mut log = test_share_request_log_entry("req_demo_log", "share-log-1", now - 10);
+        log.usage_revision = 2;
+        log.export_sequence = 2;
+        log.input_tokens = 1800;
+        log.output_tokens = 300;
+        log.cache_read_tokens = 800;
+        log.cache_creation_tokens = 100;
+        log.is_streaming = true;
+        log.first_token_ms = Some(100);
+        log.latency_ms = 2000;
+        log.stream_status = Some("completed".into());
+        log.service_terminal = Some(crate::models::ShareServiceTerminal {
+            outcome: "success".into(),
+            completed_at_ms: (now - 8) * 1000,
+            failure_kind: None,
+        });
+        // Complete the initial scan first. The only way to recover this row is the outbox.
+        let mut cursor = None;
+        metrics.project_once(&store, &mut cursor).await.unwrap();
+        assert_eq!(cursor, Some([0, 0]));
+        store
+            .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 2, &[log.clone()])
+            .await
+            .unwrap();
+        let page = store.metric_page([0, 0]).await.unwrap();
+        assert_eq!(page.depth, 1);
+        metrics.project_once(&store, &mut cursor).await.unwrap();
+        let result = metrics.store().llm_snapshot(300).await.unwrap();
+        assert_eq!(
+            (result.rpm, result.tpm, result.input_tpm, result.output_tpm),
+            (0.2, Some(600.), Some(360.), Some(60.))
+        );
+        let db = rusqlite::Connection::open(&cfg.metrics.db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON llm_request_metrics BEGIN SELECT RAISE(ABORT,'offline'); END;").unwrap();
+        log.output_tokens += 100;
+        log.usage_revision = 3;
+        let logs = vec![log.clone()];
+        let timestamp_ms = Utc::now().timestamp_millis();
+        let nonce = Uuid::new_v4().to_string();
+        let signature = sign_test_payload(
+            &key,
+            "inst-logs",
+            "share_request_logs_batch_sync",
+            &logs,
+            timestamp_ms,
+            &nonce,
+        );
+        let sync = store
+            .batch_sync_share_request_logs(
+                ShareRequestLogBatchSyncRequest {
+                    installation_id: "inst-logs".into(),
+                    timestamp_ms,
+                    nonce,
+                    signature,
+                    logs,
+                },
+                ClientMetadata {
+                    ip: Some("127.0.0.1".into()),
+                    country_code: None,
+                },
+                "",
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync.acks.len(), 1);
+        assert!(metrics.project_once(&store, &mut cursor).await.is_err());
+        let failed = store.metric_page([0, 0]).await.unwrap();
+        assert_eq!(failed.depth, 1);
+        store
+            .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 3, &[log.clone()])
+            .await
+            .unwrap();
+        store.ack_metric_page(&failed.sequences).await.unwrap();
+        assert_eq!(
+            store.metric_page([0, 0]).await.unwrap().depth,
+            1,
+            "ack must not delete a newer delivery"
+        );
+        db.execute_batch("DROP TRIGGER fail_write").unwrap();
+        drop(metrics);
+        let restarted = crate::metrics::MetricsRegistry::new(cfg.metrics.clone());
+        restarted.project_once(&store, &mut None).await.unwrap();
+        assert_eq!(store.metric_page([0, 0]).await.unwrap().depth, 0);
+        let result = restarted.store().llm_snapshot(300).await.unwrap();
+        assert_eq!(
+            (result.rpm, result.tpm, result.tps_sample_count),
+            (0.2, Some(620.), 1)
+        );
+        let series = restarted
+            .store()
+            .series(
+                "5m".into(),
+                "30s".into(),
+                Some("llm".into()),
+                Some(result.window_end),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            series
+                .llm
+                .iter()
+                .filter_map(|p| p.usage.total_tokens)
+                .sum::<u64>(),
+            3100
+        );
+        assert_eq!(series.llm.iter().map(|p| p.bucket_secs).sum::<i64>(), 300);
+        let top = restarted
+            .store()
+            .llm_top(
+                "5m".into(),
+                "share-performance".into(),
+                10,
+                Some(result.window_end),
+            )
+            .await
+            .unwrap();
+        assert_eq!(top.items[0].total_tokens, Some(3100));
+        // Rebuild only the metrics file. Backfill and replay of a lost ACK must be idempotent.
+        let mut fresh = cfg.metrics.clone();
+        fresh.db_path = fresh.db_path.with_extension("fresh.db");
+        let backfill = crate::metrics::MetricsRegistry::new(fresh);
+        backfill.project_once(&store, &mut None).await.unwrap();
+        assert_eq!(
+            backfill.store().llm_snapshot(300).await.unwrap().tpm,
+            Some(620.)
+        );
+        // Coalescing by ID would lose the measurement when the worker is offline.
+        let mut next = log.clone();
+        next.request_id = "req_second_log".into();
+        let mut lost = next.clone();
+        lost.usage_revision += 1;
+        lost.usage_state = "missing".into();
+        lost.output_tokens = 0;
+        store
+            .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 5, &[next, lost])
+            .await
+            .unwrap();
+        backfill.project_once(&store, &mut None).await.unwrap();
+        assert_eq!(
+            backfill.store().llm_snapshot(300).await.unwrap().tpm,
+            Some(1240.)
+        );
+        backfill.clear().await.unwrap();
+        store
+            .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 3, &[log])
+            .await
+            .unwrap();
+        backfill
+            .project_once(&store, &mut Some([i64::MAX; 2]))
+            .await
+            .unwrap();
+        assert_eq!(backfill.store().llm_snapshot(300).await.unwrap().rpm, 0.);
+    }
+
+    #[tokio::test]
+    async fn metrics_gateway_binding_cache_and_late_pending() {
+        let (store, cfg) = setup_store("gateway-metrics").await;
+        let metrics = crate::metrics::MetricsRegistry::new(cfg.metrics.clone());
+        let gateway = test_gateway_registry_record("owner");
+        let id = format!("req_gwrouter_{}", Uuid::new_v4().simple());
+        let mut log = test_gateway_request_observation(&id, "success", 1000);
+        log.cache_read_tokens = 700;
+        log.output_tokens = 200;
+        let batch = |log| GatewayRequestObservationBatch { logs: vec![log] };
+        store
+            .bind_gateway_metric(&id, &gateway.id, "share-test")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .batch_sync_gateway_request_logs(
+                    &test_gateway_registry_record("other"),
+                    batch(log.clone())
+                )
+                .await
+                .is_err()
+        );
+        let mut wrong = log.clone();
+        wrong.share_id = Some("another".into());
+        assert!(
+            store
+                .batch_sync_gateway_request_logs(&gateway, batch(wrong))
+                .await
+                .is_err()
+        );
+        store
+            .batch_sync_gateway_request_logs(&gateway, batch(log.clone()))
+            .await
+            .unwrap();
+        let mut proxy = crate::metrics::gateway_metric(&gateway.id, &log, &log.created_at);
+        proxy.usage_state = None;
+        proxy.total_tokens = None;
+        proxy.input_tokens = None;
+        proxy.output_tokens = None;
+        metrics.record_llm_request(proxy);
+        log.status = "pending".into();
+        log.input_tokens = 10;
+        store
+            .batch_sync_gateway_request_logs(&gateway, batch(log))
+            .await
+            .unwrap();
+        metrics.project_once(&store, &mut None).await.unwrap();
+        let s = metrics.store().llm_snapshot(300).await.unwrap();
+        assert_eq!(
+            (s.rpm, s.tpm, s.input_tpm, s.service.succeeded),
+            (0.2, Some(240.), Some(60.), 1)
+        );
+    }
+
+    #[test]
+    fn metrics_share_total_only_zero_estimates_and_media() {
+        let mut log = test_share_request_log_entry("req_shapes", "share", 900);
+        log.input_tokens = 0;
+        log.output_tokens = 0;
+        let metric = |l: &ShareRequestLogEntry| crate::metrics::share_metric(l).unwrap();
+        assert_eq!(metric(&log).total_tokens, Some(0));
+        log.quota_tokens = Some(3000);
+        let m = metric(&log);
+        assert_eq!(
+            (
+                m.total_tokens,
+                m.input_tokens,
+                m.output_tokens,
+                m.cache_read_tokens
+            ),
+            (Some(3000), None, None, None)
+        );
+        log.usage_estimated = true;
+        assert_eq!(metric(&log).total_tokens, None);
+        log.usage_estimated = false;
+        for state in [
+            "missing",
+            "pending",
+            "parse_error",
+            "interrupted",
+            "not_applicable",
+        ] {
+            log.usage_state = state.into();
+            assert_eq!(metric(&log).total_tokens, None);
+        }
+        log.usage_state = "observed".into();
+        log.request_kind = "image".into();
+        assert_eq!(metric(&log).total_tokens, None);
+        log.is_health_check = true;
+        assert!(crate::metrics::share_metric(&log).is_none());
     }
 
     #[tokio::test]

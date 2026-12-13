@@ -875,14 +875,16 @@ async fn main() -> Result<()> {
         "metrics collector",
         background_shutdown_rx.clone(),
         async move {
-            crate::metrics::run_collector(
-                metrics_registry,
-                metrics_config,
-                metrics_proxy,
-                metrics_store,
-                metrics_alerting,
-            )
-            .await;
+            tokio::join!(
+                metrics_registry.run_writer(&metrics_store),
+                crate::metrics::run_collector(
+                    metrics_registry.clone(),
+                    metrics_config,
+                    metrics_proxy,
+                    metrics_store.clone(),
+                    metrics_alerting,
+                )
+            );
             Ok::<_, anyhow::Error>(())
         },
     );
