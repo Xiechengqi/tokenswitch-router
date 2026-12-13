@@ -1,88 +1,208 @@
-// Agent clients the Server has reviewed against each Provider type, exported
-// by the Server's `scripts/generate-agent-client-compatibility.mjs`. Pure data,
-// no React: runs under `tsx --test`. Display only; it never gates a rental.
+// Reviewed display data only. This module must not participate in routing or authorization.
 import catalog from "./generated/agent-client-compatibility.json";
+import type { ShareMarketAppCapability, ShareView, ShareProviderModelPolicy } from "./types";
+import type { CoreShareApp } from "./share-app";
+import presentation from "./generated/provider-presentation.json";
 
 export type ClientCompatibilityStatus = "supported" | "partial" | "known_issue" | "unsupported";
-export type ClientVerificationLevel =
-  | "fixture_verified"
-  | "replay_verified"
-  | "controlled_verified"
-  | "live_verified";
-
-export type VerifiedClient = {
+export type ClientVerificationLevel = "fixture_verified" | "replay_verified" | "controlled_verified" | "live_verified";
+export const PROTOCOLS = { messages: "Messages", responses: "Responses", chat: "Chat Completions", generateContent: "GenerateContent" };
+type Protocol = keyof typeof PROTOCOLS;
+export type CompatibilityApp = {
+  app: string;
+  familyId?: string | null;
+  providerType?: string | null;
+  profileId?: string;
+  site?: string;
+  clientBuild?: string;
+  blocked?: "closed" | "disabled" | "unbound" | "unavailable";
+  restriction?: "fixed" | "allowlist" | "denylist";
+};
+export type Review = {
+  familyId: string;
+  app: string;
+  profileId?: string;
+  site?: string;
+  minClientVersion?: string;
+  protocol: Protocol;
   client: string;
-  displayName: string;
-  /** Router Agent key when the Router also detects this client, for its logo. */
-  agentKey: string | null;
   clientVersion: string;
   status: ClientCompatibilityStatus;
   verificationLevel: ClientVerificationLevel;
-  verifiedAt?: string;
+  verifiedAt: string;
+  capabilities: string[];
+  publicLimitations: { en: string; zh: string };
 };
-
-type CatalogEntry = {
-  providerType: string;
-  app: string;
-  client: string;
-  clientVersion: string;
-  status: string;
-  verificationLevel: string;
-  verifiedAt?: string;
+export type VerifiedClient = Review & {
+  displayName: string;
+  history: Review[];
 };
 
 const FAMILIES = new Map(catalog.families.map((family) => [family.key, family]));
-const ENTRIES = catalog.entries as readonly CatalogEntry[];
-const STATUSES: ReadonlySet<string> = new Set(["supported", "partial", "known_issue", "unsupported"]);
-const LEVELS: ReadonlySet<string> = new Set(["fixture_verified", "replay_verified", "controlled_verified", "live_verified"]);
+const reviews = catalog.entries as readonly Review[];
 
-/** Statuses a buyer can rely on; the others are shown only in the full detail. */
+export function clientName(key: string) {
+  return FAMILIES.get(key)?.displayName ?? key;
+}
+
 export function isUsableClientStatus(status: ClientCompatibilityStatus) {
   return status === "supported" || status === "partial";
 }
 
-/**
- * Reviewed clients for one App of a Share, keeping the most recently verified entry per client.
- * Missing or unknown Provider types (an older Server, a custom Provider) give
- * an empty list rather than a guess.
- */
-export function verifiedClientsFor(app: { app: string; providerType?: string | null }): VerifiedClient[] {
-  const providerType = app.providerType?.trim();
-  if (!providerType) return [];
-  const latest = new Map<string, VerifiedClient>();
-  for (const entry of ENTRIES) {
-    if (entry.providerType !== providerType || entry.app !== app.app) continue;
-    const family = FAMILIES.get(entry.client);
-    if (!family || !STATUSES.has(entry.status) || !LEVELS.has(entry.verificationLevel)) continue;
-    const client: VerifiedClient = {
-      client: entry.client,
-      displayName: family.displayName,
-      agentKey: family.agentKey ?? null,
-      clientVersion: entry.clientVersion,
-      status: entry.status as ClientCompatibilityStatus,
-      verificationLevel: entry.verificationLevel as ClientVerificationLevel,
-      ...(entry.verifiedAt ? { verifiedAt: entry.verifiedAt } : {}),
-    };
-    const current = latest.get(entry.client);
-    if (!current || (client.verifiedAt ?? "") > (current.verifiedAt ?? "")) latest.set(entry.client, client);
-  }
-  return [...latest.values()];
+export function compatibilityDue(date: string, now = Date.now()) {
+  return Math.floor(now / 86400000) - Date.parse(date + "T00:00:00Z") / 86400000 > 60;
 }
 
-/**
- * Usable clients across every App of a Share, one per client, for the compact
- * card line. The App is dropped because the card already lists the Apps.
- */
-export function usableClientsForShare(apps: readonly { app: string; providerType?: string | null }[]): VerifiedClient[] {
-  const merged = new Map<string, VerifiedClient>();
-  for (const app of apps) {
-    for (const client of verifiedClientsFor(app)) {
-      if (!isUsableClientStatus(client.status)) continue;
-      const current = merged.get(client.client);
-      if (!current || (client.status === "supported" && current.status !== "supported")) merged.set(client.client, client);
-    }
+function modelRestriction(policy?: ShareProviderModelPolicy) {
+  if (policy?.mode === "single") return "fixed";
+  const filter = policy?.requestFilter;
+  return filter && (filter.mode === "allowlist" || filter.models.length) ? filter.mode : undefined;
+}
+
+/** Never infer identity from a sibling surface, the primary App, a brand or a provider name. */
+export function shareCompatibilityApp(share: ShareView, app: CoreShareApp, enabled: boolean, providerDisabled: boolean): CompatibilityApp {
+  const legacyId = !Object.keys(share.bindings ?? {}).length && share.appType === app ? share.providerId : undefined;
+  const id = (share.bindings?.[app] ?? legacyId)?.trim();
+  const providers = share.appProviders?.[app] ?? [];
+  const matches = providers.filter((p) => p.id === id);
+  const provider = matches[0];
+  const runtime = share.appRuntimes?.[app] ?? (id && share.appType === app && share.providerId === id ? share.upstreamProvider : undefined);
+  const identity = provider?.providerIdentity;
+  const familyId = identity?.familyId;
+  const families = presentation.families as Record<string, { category: string }>;
+  if (
+    !id ||
+    (providers.length && matches.length !== 1) ||
+    (provider?.app && provider.app !== app) ||
+    (runtime?.app && runtime.app !== app) ||
+    (provider?.providerType && runtime?.providerType && provider.providerType !== runtime.providerType) ||
+    (identity &&
+      (identity.schemaVersion !== 1 ||
+        !familyId ||
+        !Object.hasOwn(families, familyId) ||
+        families[familyId].category !== identity.category))
+  ) {
+    return { app, blocked: "unbound" };
   }
-  return [...merged.values()];
+  return {
+    app,
+    familyId,
+    providerType: provider?.providerType ?? runtime?.providerType,
+    blocked: !enabled ? "closed" : providerDisabled || provider?.enabled === false ? "disabled" : undefined,
+    restriction: modelRestriction(provider?.modelPolicy ?? runtime?.modelPolicy),
+  };
+}
+
+export function marketCompatibilityApp(service: ShareMarketAppCapability): CompatibilityApp {
+  const filter = service.requestFilter;
+  const identity = service.agentCompatibility ?? { providerType: service.providerType };
+  return {
+    app: service.app,
+    familyId: identity.familyId,
+    providerType: identity.providerType,
+    blocked: service.available === false || service.healthState === "unavailable" ? "unavailable" : undefined,
+    restriction:
+      service.modelMode === "fixed"
+        ? "fixed"
+        : filter && (filter.mode === "allowlist" || filter.models.length)
+          ? filter.mode
+          : service.legacyBlockedModels?.length
+            ? "denylist"
+            : undefined,
+  };
+}
+
+function minimumMet(actual: string | undefined, minimum: string) {
+  if (!actual || !/^\d+\.\d+\.\d+$/.test(actual)) return false;
+  const parts = actual.split(".").map(Number);
+  for (const [i, required] of minimum.split(".").map(Number).entries()) {
+    if (parts[i] !== required) return parts[i] > required;
+  }
+  return true;
+}
+
+export function compatibilityFor(input: CompatibilityApp, records = reviews) {
+  const providerType = input.providerType?.trim();
+  const matches = catalog.surfaces.filter(
+    (s) => s.app === input.app && (input.familyId ? s.familyId === input.familyId : providerType && s.providerType === providerType),
+  );
+  const surface = matches.length === 1 ? matches[0] : undefined;
+  const known =
+    !!surface && (!providerType || providerType === surface.providerType) && (!input.profileId || input.profileId === surface.profileId);
+  const current = new Map<string, VerifiedClient>();
+  const conditional: Review[] = [];
+  // The release export orders scoped evidence before general evidence, then
+  // newest first. Keep every previous verdict available in the detail.
+  if (known)
+    for (const record of records) {
+      if (record.app !== input.app || record.familyId !== surface.familyId || (record.profileId && record.profileId !== surface.profileId))
+        continue;
+      const family = FAMILIES.get(record.client);
+      if (!family) continue;
+      if (
+        (record.site && record.site !== input.site) ||
+        (record.minClientVersion && !minimumMet(input.clientBuild, record.minClientVersion))
+      ) {
+        conditional.push(record);
+        continue;
+      }
+      const key = record.client + ":" + record.protocol;
+      const previous = current.get(key);
+      if (previous) previous.history.push(record);
+      else current.set(key, { ...record, displayName: family.displayName, history: [] });
+    }
+  const candidates = known
+    ? catalog.families.flatMap((family) => {
+        const protocols = (family.protocols as Protocol[]).filter(
+          (p) => catalog.protocols[p] === input.app && !current.has(family.key + ":" + p),
+        );
+        return protocols.length ? [{ ...family, protocols }] : [];
+      })
+    : [];
+  return { known, clients: [...current.values()], candidates, conditional };
+}
+
+/** Combine matching protocol rows only within one interface. Differences
+ * in version, scope, evidence, limitations or previous verdicts stay visible. */
+export function groupReviews<T extends Review>(rows: readonly T[]) {
+  const groups = new Map<string, { entry: T; protocols: Protocol[] }>();
+  for (const entry of rows) {
+    const { protocol, ...evidence } = entry;
+    const key = JSON.stringify(evidence);
+    const group = groups.get(key);
+    if (group) group.protocols.push(protocol);
+    else groups.set(key, { entry, protocols: [protocol] });
+  }
+  return [...groups.values()].sort((a, b) => clientOrder(a.entry.client) - clientOrder(b.entry.client));
+}
+
+function clientOrder(key: string) {
+  return catalog.families.findIndex((family) => family.key === key);
+}
+
+export function verifiedClientsFor(app: CompatibilityApp) {
+  return compatibilityFor(app).clients;
+}
+
+/** The compact row counts clients once. A mixed verdict must not read as full support. */
+export function usableClientsForShare(apps: readonly CompatibilityApp[]) {
+  return summarizeClients(apps.filter((app) => !app.blocked).flatMap(verifiedClientsFor));
+}
+
+export function summarizeClients(reviewed: readonly VerifiedClient[]) {
+  const merged = new Map<string, VerifiedClient>();
+  for (const entry of reviewed) {
+    if (!isUsableClientStatus(entry.status)) continue;
+    const previous = merged.get(entry.client);
+    if (!previous || previous.verificationLevel === "fixture_verified") merged.set(entry.client, entry);
+  }
+  return [...merged.values()]
+    .sort((a, b) => clientOrder(a.client) - clientOrder(b.client))
+    .map((client) =>
+      reviewed.some((entry) => entry.client === client.client && entry.status !== "supported")
+        ? { ...client, status: "partial" as const }
+        : client,
+    );
 }
 
 /**
@@ -93,7 +213,7 @@ export function usableClientsForShare(apps: readonly { app: string; providerType
 export function reportedClientLabel(family?: string | null, version?: string | null): string | null {
   const key = family?.trim();
   if (!key) return null;
-  const name = key === "other" ? null : FAMILIES.get(key)?.displayName ?? key;
+  const name = key === "other" ? null : (FAMILIES.get(key)?.displayName ?? key);
   if (!name) return null;
   return version?.trim() ? `${name} ${version.trim()}` : name;
 }

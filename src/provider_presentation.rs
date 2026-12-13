@@ -73,7 +73,7 @@ fn neutral(category: &str) -> PublicProviderIdentity {
     }
 }
 
-fn valid(identity: &ProviderIdentity) -> bool {
+pub(crate) fn valid(identity: &ProviderIdentity) -> bool {
     identity.schema_version == 1
         && !identity.display_name.trim().is_empty()
         && identity.display_name.len() <= 1024

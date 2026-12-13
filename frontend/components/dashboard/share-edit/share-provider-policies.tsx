@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import { Checkbox } from "@heroui/react";
+import { AgentClientSupport } from "@/components/dashboard/agent-client-support";
+import { shareCompatibilityApp } from "@/lib/agent-client-compatibility";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { isOfficialRuntime, type TFn } from "@/components/dashboard/share-dashboard-utils";
 import { SHARE_APP_LABELS, shareAppApiEnabled, shareSelectableApps, type CoreShareApp } from "@/lib/share-app";
@@ -163,6 +165,9 @@ export function ShareProviderPolicies({
                 )}
               </h4>
             )}
+            <AgentClientSupport apps={interfaces.map(({ app, enabled, providerDisabled }) =>
+              shareCompatibilityApp(share, app, enabled, providerDisabled)
+            )} />
             {editor && bundle && draft ? (
               <>
                 <p className="text-xs text-slate-600">{t("dashboard.providerFilter.appliesTo")}</p>

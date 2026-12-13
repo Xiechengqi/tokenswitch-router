@@ -76,7 +76,20 @@ async function checkClientRefresh(context, clientOrigin, clientRoute, preference
     const edit = page.getByTitle("Edit", { exact: true });
     const surfaces = page.locator("#bundle-card-surfaces");
     const codex = page.getByRole("button", { name: "Codex API", exact: true });
+    const summary = page.locator("[data-agent-summary]");
+    await summary.getByText("WorkBuddy", { exact: true }).waitFor();
+    assert.equal(await summary.getByText("Codex", { exact: true }).count(), 1);
     await edit.click();
+    const clients = page.locator("#bundle-card-clients");
+    await clients.waitFor();
+    assert.equal(await clients.getAttribute("aria-expanded"), "false");
+    assert.match(await clients.innerText(), /Claude Code/);
+    assert.match(await clients.innerText(), /WorkBuddy/);
+    assert.equal(await clients.locator("button, a, input").count(), 0);
+    await clients.click();
+    await page.getByText("Chat Completions", { exact: true }).first().waitFor();
+    await page.getByText("Pi Agent", { exact: true }).first().waitFor();
+    await clients.click();
     assert.equal(await surfaces.getAttribute("aria-expanded"), "false");
     await surfaces.click();
     assert.equal(await codex.getAttribute("aria-expanded"), "false");
@@ -100,10 +113,10 @@ async function checkClientRefresh(context, clientOrigin, clientRoute, preference
 // model editor, host checkboxes and outer save button, run in separate browser origins.
 export async function testShareInterfaces(page, distDir, shareWrites) {
   const dist = resolve(distDir);
-  const cssDir = fileURLToPath(new URL("../out/_next/static/chunks/", import.meta.url));
-  const styles = (await readdir(cssDir)).filter((name) => name.endsWith(".css"));
+  const staticDir = fileURLToPath(new URL("../out/_next/static/", import.meta.url));
+  const styles = (await readdir(staticDir, { recursive: true })).filter((name) => name.endsWith(".css"));
   assert.ok(styles.length, "Build the Router frontend before running the paired browser check");
-  const css = await Promise.all(styles.map((name) => readFile(join(cssDir, name), "utf8")));
+  const css = await Promise.all(styles.map((name) => readFile(join(staticDir, name), "utf8")));
   const style = await page.addStyleTag({ content: css.join("\n") + "\n#root { min-height: 180vh; }" });
   const clientOrigin = "http://localhost:" + new URL(page.url()).port;
   const preferenceKey = 'provider-disclosures:v1:["owner","supply"]';
@@ -164,6 +177,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
     if (path.startsWith("/assets/")) return route.fulfill({ path: join(dist, "assets", basename(path)) });
     if (path === "/web-api/auth/router-exchange")
       return route.fulfill({ json: { token: "test-session", expiresAt: "2099-01-01T00:00:00Z" } });
+    if (path === "/web-api/usage/clients") return route.fulfill({ json: [] });
     if (path === "/web-api/context") return route.fulfill({ json: { mode: "local-admin" } });
     if (path.endsWith("/get_provider_bundles")) return route.fulfill({ json: [bundle] });
     if (path.endsWith("/get_provider_bundle")) return route.fulfill({ json: bundle });
@@ -212,6 +226,8 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
             app,
             id: app,
             name: "Devin OAuth",
+            providerType: "devin_oauth",
+            providerIdentity: { schemaVersion: 1, familyId: bundle.familyId, category: "devin", displayName: "Devin OAuth", revision: 1, catalogVersion: "test" },
             bundleId: bundle.id,
             enabled: true,
             isCurrent: true,
@@ -232,12 +248,28 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await open();
   await codexOpen.waitFor();
   assert.equal(await page.getByRole("checkbox", { name: "Codex API", exact: true }).count(), 0);
+  const agents = page.locator("[data-agent-compatibility]");
+  const summary = agents.locator(":scope > summary");
+  assert.equal(await agents.count(), 1);
+  assert.match(await summary.innerText(), /Claude Code/);
+  assert.match(await summary.innerText(), /Local tests only/);
+  assert.equal(await summary.getByText("Pi Agent", { exact: true }).count(), 1);
+  assert.equal(await summary.getByText("Codex", { exact: true }).count(), 1);
+  assert.match(await summary.innerText(), /WorkBuddy/);
+  await summary.press("Enter");
+  await agents.getByText("Chat Completions", { exact: true }).first().waitFor();
+  await agents.getByText("Pi Agent", { exact: true }).first().waitFor();
+  assert.ok(await summary.locator('img[alt=""], svg').count() >= 4);
+  await summary.press("Space");
   await checkPolicyScrolling(page, frame);
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   assert.equal(await codexOpen.isChecked(), true);
   await frame.getByRole("tab", { name: "Allowlist", exact: true }).click();
+  const search = frame.getByRole("searchbox", { name: "Search model candidates" });
+  await search.fill("never-send-search");
+  assert.equal(await frame.getByRole("textbox", { name: /exact model ID/i }).inputValue(), "");
   const longModel = "unsaved-" + "model".repeat(45);
-  await frame.getByRole("combobox", { name: /exact model ID/i }).fill(longModel);
+  await frame.getByRole("textbox", { name: /exact model ID/i }).fill(longModel);
   for (const width of [320, 375, 414, 768]) {
     await iframe.evaluate((el, w) => {
       el.style.width = w + "px";
@@ -259,7 +291,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await open();
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   assert.equal(await frame.getByRole("tab", { name: "Denylist" }).getAttribute("aria-selected"), "true");
-  assert.equal(await frame.getByRole("combobox", { name: /exact model ID/i }).inputValue(), "");
+  assert.equal(await frame.getByRole("textbox", { name: /exact model ID/i }).inputValue(), "");
   await frame.getByRole("tab", { name: "Shared (global)", exact: true }).click();
   await frame.getByRole("radio", { name: /Claude.*swe-2-1-max/ }).check();
   await frame.getByText(/Codex will change from All models pass through to Fixed model/).waitFor();
@@ -283,9 +315,12 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   await frame.getByRole("tab", { name: "Pass through", exact: true }).click();
   await frame.getByRole("tab", { name: "Allowlist", exact: true }).click();
-  await frame.getByRole("combobox", { name: /exact model ID/i }).fill("Case-Sensitive-ID");
+  await search.fill("never-send-search");
+  await frame.getByRole("textbox", { name: /exact model ID/i }).fill("Case-Sensitive-ID");
   await codexOpen.focus();
   await codexOpen.press("Space");
+  await summary.getByText("WorkBuddy", { exact: true }).waitFor({ state: "detached" });
+  assert.match(await summary.innerText(), /Claude Code/);
   const claudeOpen = frame.getByRole("switch", { name: "Claude API · Open on this Share" });
   await frame.locator('button[role="switch"][aria-checked="false"]').waitFor();
   assert.equal(await claudeOpen.isDisabled(), true);
@@ -312,6 +347,7 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await save.click();
   await save.waitFor({ state: "hidden" });
   assert.equal(providerWrites.length, 2);
+  assert.doesNotMatch(JSON.stringify(providerWrites), /never-send-search/);
   assert.deepEqual(shareWrites.at(-1).patch, { support: { claude: true, codex: false, gemini: false } });
 
   // A Share bound to one interface still exposes the full Bundle policy and impact.
@@ -401,8 +437,34 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   });
   await page.getByText("Shared (global) · All models pass through", { exact: true }).waitFor();
   await page.getByText("Policy unreported", { exact: true }).waitFor();
+  assert.match(await summary.innerText(), /WorkBuddy/);
+  await summary.click();
+  await agents.getByText("OpenAI API", { exact: true }).waitFor();
+  const viewport = page.viewportSize();
+  for (const width of [320, 375, 768]) {
+    await page.setViewportSize({ width, height: 740 });
+    assert.ok(await agents.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().width <= window.innerWidth), "Agent evidence overflow at " + width);
+  }
+  await page.setViewportSize(viewport);
+  console.log("PASS Client supplier list, collapsed editor, Share edit/read-only Agent details and mobile widths");
   await page.getByText("Last published by the Client", { exact: true }).waitFor();
   assert.equal(await page.locator('iframe[title^="Provider model policy"]').count(), 0);
+  await page.getByRole("button", { name: "Close", exact: true }).last().click();
+  await agents.waitFor({state: "hidden"});
+  await open({
+    canManage: false,
+    bindings: { codex: "codex" },
+    support: { codex: true },
+    configuredSupport: { codex: true },
+    appProviders: {
+      codex: [
+        overrides.appProviders.codex[0],
+        { id: "other", name: "Decoy", app: "codex", isCurrent: true, providerType: "opencode_zen" },
+      ].reverse(),
+    },
+  });
+  await summary.getByText("WorkBuddy", { exact: true }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /Claude Code/);
   await page.getByRole("button", { name: "Close", exact: true }).last().click();
   await style.evaluate((el) => el.remove());
   console.log(

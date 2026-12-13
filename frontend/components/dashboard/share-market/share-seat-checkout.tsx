@@ -536,7 +536,7 @@ export function useShareSeatCheckout({
                             <strong className="font-medium">{rentAppLabel(service.app)}</strong>
                             <span className="break-words text-muted-foreground">{providerCategoryLabel(providerCategory(rentTarget.listing.providerIdentity), locale)}{service.providerType ? ` · ${service.providerType}` : ""}</span>
                             <span className="break-words text-muted-foreground">{rentAppModel(service, t)}</span>
-                            <VerifiedClientsDetail app={service} />
+                            <VerifiedClientsDetail app={service} capabilities={rentTarget.listing.appCapabilities} />
                           </div>
                         ))}
                       </dd>

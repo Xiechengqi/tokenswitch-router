@@ -3431,6 +3431,7 @@ export type ShareMarketProviderQuota = {
 };
 
 export type ShareMarketAppCapability = {
+  agentCompatibility?: { familyId?: string; providerType?: string };
   legacyBlockedModels?: string[];
   app: string;
   providerFamily: ShareMarketProviderFamily;

@@ -34,6 +34,7 @@ import { clientMarketShopMessagesEn, clientMarketShopMessagesZh } from "@/lib/cl
 import { agentDetectionMessagesEn, agentDetectionMessagesZh } from "@/lib/agent-detection-messages";
 import { modelHubAgentMessagesEn, modelHubAgentMessagesZh } from "@/lib/model-hub-agent-messages";
 import { binancePayMessagesEn, binancePayMessagesZh } from "@/lib/binance-pay-messages";
+import { agentClientMessagesEn, agentClientMessagesZh } from "@/lib/agent-client-messages";
 import { requestModerationMessagesEn, requestModerationMessagesZh } from "@/lib/request-moderation-messages";
 import { requestModerationSettingsMessagesEn, requestModerationSettingsMessagesZh } from "@/lib/request-moderation-settings-messages";
 import { requestModerationOpsMessagesEn, requestModerationOpsMessagesZh } from "@/lib/request-moderation-ops-messages";
@@ -307,10 +308,10 @@ export const messages = {
     "shareMarket.catalog.verifiedClients": "Verified clients",
     "dashboard.requestClient": "Request client",
     "shareMarket.clientStatus.supported": "Supported",
-    "shareMarket.clientStatus.partial": "Partly verified",
+    "shareMarket.clientStatus.partial": "Partial support",
     "shareMarket.clientStatus.known_issue": "Known issue",
     "shareMarket.clientStatus.unsupported": "Not supported",
-    "shareMarket.clientVerification.fixture_verified": "Automated tests",
+    "shareMarket.clientVerification.fixture_verified": "Local tests only",
     "shareMarket.clientVerification.replay_verified": "Replayed requests",
     "shareMarket.clientVerification.controlled_verified": "Real client, test upstream",
     "shareMarket.clientVerification.live_verified": "Real client, live upstream",
@@ -3314,6 +3315,7 @@ export const messages = {
     ...agentDetectionMessagesEn,
     ...modelHubAgentMessagesEn,
     ...binancePayMessagesEn,
+    ...agentClientMessagesEn,
     ...requestModerationMessagesEn,
     ...requestModerationSettingsMessagesEn,
     ...requestModerationOpsMessagesEn,
@@ -3575,10 +3577,10 @@ export const messages = {
     "shareMarket.catalog.verifiedClients": "已验证客户端",
     "dashboard.requestClient": "请求客户端",
     "shareMarket.clientStatus.supported": "已支持",
-    "shareMarket.clientStatus.partial": "部分验证",
+    "shareMarket.clientStatus.partial": "部分支持",
     "shareMarket.clientStatus.known_issue": "已知问题",
     "shareMarket.clientStatus.unsupported": "不支持",
-    "shareMarket.clientVerification.fixture_verified": "自动化测试",
+    "shareMarket.clientVerification.fixture_verified": "仅本地测试",
     "shareMarket.clientVerification.replay_verified": "真实请求重放",
     "shareMarket.clientVerification.controlled_verified": "真实客户端 · 测试上游",
     "shareMarket.clientVerification.live_verified": "真实客户端 · 生产上游",
@@ -6516,6 +6518,7 @@ export const messages = {
     ...agentDetectionMessagesZh,
     ...modelHubAgentMessagesZh,
     ...binancePayMessagesZh,
+    ...agentClientMessagesZh,
     ...requestModerationMessagesZh,
     ...requestModerationSettingsMessagesZh,
     ...requestModerationOpsMessagesZh,

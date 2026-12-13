@@ -220,9 +220,22 @@ pub struct ShareMarketProviderQuota {
     pub provider_usage: Option<crate::models::BuddyOfficialUsageSummary>,
 }
 
+/// Per-interface public identity for the Agent catalog. An empty object means
+/// the binding cannot be verified. Never fall back to the display-only kind.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketAgentCompatibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_type: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareMarketAppCapability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_compatibility: Option<MarketAgentCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_blocked_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3502,7 +3515,37 @@ fn app_capabilities_for_viewer(
             ] {
                 aliases.add(value);
             }
+            let agent_compatibility = (|| {
+                if binding_failed || runtime.is_some_and(|r| !r.app.is_empty() && r.app != app) {
+                    return None;
+                }
+                let mut family_id = None;
+                if let Some(provider) = bound_provider {
+                    if provider.app != app
+                        || candidates.iter().filter(|p| p.id == provider.id).count() != 1
+                    {
+                        return None;
+                    }
+                    if let Some(identity) = &provider.provider_identity {
+                        if !crate::provider_presentation::valid(identity) {
+                            return None;
+                        }
+                        family_id = Some(identity.family_id.clone());
+                    }
+                }
+                let from_binding = bound_provider.and_then(|p| p.provider_type.as_deref());
+                let from_runtime = runtime.and_then(|p| p.provider_type.as_deref());
+                if matches!((from_binding, from_runtime), (Some(a), Some(b)) if a != b) {
+                    return None;
+                }
+                Some(MarketAgentCompatibility {
+                    family_id,
+                    provider_type: first_nonempty([from_binding, from_runtime]),
+                })
+            })()
+            .unwrap_or_default();
             let mut capability = ShareMarketAppCapability {
+                agent_compatibility: Some(agent_compatibility),
                 legacy_blocked_models: Vec::new(),
                 request_filter: model_policy
                     .and_then(|policy| policy.request_filter())
@@ -15091,6 +15134,61 @@ mod tests {
         assert!(!public_json.contains("https://secret.invalid/v1"));
         assert!(!public_json.contains("accountEmail"));
         assert!(!public_json.contains("apiUrl"));
+    }
+
+    #[test]
+    fn market_agent_compatibility_requires_a_consistent_bound_identity() {
+        let identity = serde_json::json!({
+            "schemaVersion":1, "familyId":"family.devin_oauth", "category":"devin",
+            "displayName":"private label", "catalogVersion":"test", "revision":1
+        });
+        let provider = serde_json::json!({
+            "app":"codex", "id":"bound", "name":"name", "providerType":"devin_oauth",
+            "enabled":true, "providerIdentity":identity
+        });
+        let project = |rows: serde_json::Value, runtime: &str| {
+            let providers = serde_json::json!({"codex":rows}).to_string();
+            let caps = public_app_capabilities(
+                r#"{"codex":"bound"}"#,
+                Some(runtime),
+                Some(&providers),
+                "codex",
+            );
+            serde_json::to_value(&caps[0]).unwrap()["agentCompatibility"].clone()
+        };
+        let mut decoy = provider.clone();
+        decoy["id"] = "other".into();
+        decoy["providerType"] = "codex_oauth".into();
+        assert_eq!(
+            project(serde_json::json!([decoy, provider]), "{}"),
+            serde_json::json!({"familyId":"family.devin_oauth","providerType":"devin_oauth"})
+        );
+        for rows in [
+            serde_json::json!([decoy]),
+            serde_json::json!([provider, provider]),
+        ] {
+            assert_eq!(project(rows, "{}"), serde_json::json!({}));
+        }
+        assert_eq!(
+            project(
+                serde_json::json!([provider]),
+                r#"{"codex":{"app":"codex","kind":"oauth","providerType":"codex_oauth"}}"#
+            ),
+            serde_json::json!({})
+        );
+        let mut invalid = provider;
+        invalid["providerIdentity"]["category"] = "openai".into();
+        assert_eq!(
+            project(serde_json::json!([invalid]), "{}"),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            project(
+                serde_json::json!([]),
+                r#"{"codex":{"app":"codex","kind":"devin_oauth"}}"#
+            ),
+            serde_json::json!({})
+        );
     }
 
     #[test]
