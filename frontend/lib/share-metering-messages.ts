@@ -1,4 +1,11 @@
 export const shareMeteringMessagesEn = {
+  "dashboard.metering.fallback": "Estimated from the frozen quote for missing receipts {amount}",
+  "dashboard.grantMedia.billing.ready": "Verified entry points",
+  "dashboard.grantMedia.billing.upgrade": "Tool billing protocol upgrade required",
+  "dashboard.grantMedia.billing.container": "Container identity, billing intervals and release are unavailable",
+  "dashboard.grantMedia.billing.price": "An exact tool price is missing",
+  "dashboard.grantMedia.billing.verification": "The execution limit has not been verified",
+  "dashboard.grantMedia.billing.binding": "Codex billing binding ID",
   "dashboard.metering.title": "Usage and USD quota",
   "dashboard.metering.loading": "Loading…",
   "dashboard.metering.unavailable": "Metering could not be loaded.",
@@ -15,6 +22,8 @@ export const shareMeteringMessagesEn = {
   "dashboard.metering.estimated": "Contains estimated resource quantities",
   "dashboard.metering.reservation": "Pending reservation {amount}",
   "dashboard.metering.details": "Technical details",
+  "dashboard.metering.gross": "Gross usage {amount}",
+  "dashboard.metering.absorbed": "Covered by Share owner {amount}",
   "dashboard.metering.recorded": "Recorded amount {amount}",
   "dashboard.metering.free": "Explicit zero rate",
   "dashboard.metering.revision": "Tariff revision {revision}",
@@ -24,6 +33,13 @@ export const shareMeteringMessagesEn = {
 };
 
 export const shareMeteringMessagesZh = {
+  "dashboard.metering.fallback": "缺少回执的部分按开单价估算 {amount}",
+  "dashboard.grantMedia.billing.ready": "已核实的入口",
+  "dashboard.grantMedia.billing.upgrade": "需升级工具计费协议",
+  "dashboard.grantMedia.billing.container": "无法核实容器标识、计费时段和回收",
+  "dashboard.grantMedia.billing.price": "缺少该工具的精确价格",
+  "dashboard.grantMedia.billing.verification": "尚未核实该入口的执行上限",
+  "dashboard.grantMedia.billing.binding": "Codex 计费绑定标识",
   "dashboard.metering.title": "用量与美元额度",
   "dashboard.metering.loading": "正在读取…",
   "dashboard.metering.unavailable": "无法读取计量记录。",
@@ -40,6 +56,8 @@ export const shareMeteringMessagesZh = {
   "dashboard.metering.estimated": "含估算的资源用量",
   "dashboard.metering.reservation": "待结算风险预占 {amount}",
   "dashboard.metering.details": "技术详情",
+  "dashboard.metering.gross": "本单计量 {amount}",
+  "dashboard.metering.absorbed": "分享方承担 {amount}",
   "dashboard.metering.recorded": "记录金额 {amount}",
   "dashboard.metering.free": "明确零价",
   "dashboard.metering.revision": "价目版本 {revision}",

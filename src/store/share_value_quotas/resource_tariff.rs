@@ -7,11 +7,21 @@ use crate::share_value_pricing::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HostedToolVerification {
+    pub model: String,
+    pub resource: String,
+    pub binding: String,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ResourcePriceSettings {
     pub models: BTreeMap<String, BTreeMap<String, String>>,
     pub exact_aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_tool_verifications: Vec<HostedToolVerification>,
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,6 +59,17 @@ fn overlay(
         ));
     }
     if resources {
+        if settings.hosted_tool_verifications.len() > 4096
+            || settings
+                .models
+                .values()
+                .flat_map(|r| r.keys())
+                .any(|k| k.contains("/codex-verified-v1/"))
+        {
+            return Err(AppError::BadRequest(
+                "invalid hosted tool verification metadata".into(),
+            ));
+        }
         snapshot.schema_version = 2;
         snapshot.tariff_policy_id = RESOURCE_TARIFF_POLICY.into();
         for (model, rates) in &settings.models {
@@ -69,6 +90,48 @@ fn overlay(
                     resources: BTreeMap::new(),
                 })
                 .resources = rates.clone();
+        }
+        // These reserved zero-valued keys carry verification in the existing
+        // signed v2 wire format. They are never requested as billable dimensions.
+        for v in &settings.hosted_tool_verifications {
+            use sha2::{Digest, Sha256};
+            let model = snapshot
+                .models
+                .get_mut(&v.model)
+                .ok_or_else(|| AppError::BadRequest("verification model is missing".into()))?;
+            let mut parts = v.resource.split('/');
+            let dimension = parts.next().unwrap_or_default();
+            if !matches!(
+                dimension,
+                "image.output" | "tool.web_search" | "tool.file_search"
+            ) || parts.next() != Some("codex-v1")
+                || !matches!(
+                    parts.next(),
+                    Some("http" | "ws" | "images" | "images-bridge")
+                )
+                || parts.next().is_none()
+                || !model.resources.get(&v.resource).is_some_and(|r| r != "0")
+                || v.binding.len() != 64
+                || !v
+                    .binding
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(AppError::BadRequest("verification requires a scoped binding and an exact positive hosted tool price".into()));
+            }
+            let digest = hex::encode(Sha256::digest(format!("{}\n{}", v.binding, v.resource)));
+            if model
+                .resources
+                .insert(
+                    format!("{dimension}/codex-verified-v1/{digest}"),
+                    "0".into(),
+                )
+                .is_some()
+            {
+                return Err(AppError::BadRequest(
+                    "duplicate hosted tool verification".into(),
+                ));
+            }
         }
     }
     for (alias, target) in &settings.exact_aliases {
@@ -278,6 +341,37 @@ mod tests {
     }
 
     #[test]
+    fn hosted_prices_and_binding_verification_publish_independently() {
+        let resource = "tool.web_search/codex-v1/http/web_search";
+        let binding = "a".repeat(64);
+        let setting = HostedToolVerification {
+            model: "text-model".into(),
+            resource: resource.into(),
+            binding,
+        };
+        let mut settings = ResourcePriceSettings {
+            models: BTreeMap::from([(
+                "text-model".into(),
+                BTreeMap::from([(resource.into(), "10000000000".into())]),
+            )]),
+            ..Default::default()
+        };
+        let mut snapshot = text_fixture();
+        overlay(&mut snapshot, &settings, true).unwrap();
+        let marker = "tool.web_search/codex-verified-v1/b44bd4059dfdfacec290de1e143066533c136ea93b92d63fb5d032c363feb180";
+        assert!(!snapshot.models["text-model"].resources.contains_key(marker));
+        let first = snapshot.revision().unwrap();
+        settings.hosted_tool_verifications.push(setting);
+        overlay(&mut snapshot, &settings, true).unwrap();
+        assert_eq!(snapshot.models["text-model"].resources[marker], "0");
+        assert_ne!(snapshot.revision().unwrap(), first);
+        settings.hosted_tool_verifications[0].resource = resource.replace("/http/", "/ws/");
+        assert!(overlay(&mut snapshot, &settings, true).is_err());
+        settings.hosted_tool_verifications.clear();
+        overlay(&mut snapshot, &settings, true).unwrap();
+        assert_eq!(snapshot.revision().unwrap(), first);
+    }
+    #[test]
     fn signed_capability_selects_independent_tariffs_and_stale_fetch_cannot_downgrade() {
         let conn = crate::test_support::database().unwrap();
         conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -436,6 +530,7 @@ mod tests {
                 BTreeMap::from([("tool.web_search".into(), "0".into())]),
             )]),
             exact_aliases: BTreeMap::from([("private-runtime-model".into(), target)]),
+            ..Default::default()
         };
         let first = store
             .edit_resource_prices(

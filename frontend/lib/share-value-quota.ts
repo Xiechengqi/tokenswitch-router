@@ -432,6 +432,7 @@ export async function previewValueQuota(shareId: string, expectedConfigRevision:
 }
 export type QuotaModelCharge = {
   model: string; attempts: number; unconfirmedAttempts: number;
+  absorbedPicos?: string;
   confirmedPicos: string; legacyEstimatePicos: string; conservativePicos: string; partialPicos: string;
 };
 export type ChargeBreakdown = {stale: boolean; status: ValueQuotaStatus; rows: QuotaModelCharge[]};
@@ -444,6 +445,7 @@ export async function getQuotaBreakdown(share: string, email: string, signal: Ab
   if (result?.status?.email !== email || !picos(result.status.usedPicos) || !picos(result.status.manualOffsetPicos)
     || !picos(result.status.pendingRiskPicos) || !Array.isArray(result.rows)
     || result.rows.some(row => !row || typeof row.model !== "string" || !Number.isSafeInteger(row.unconfirmedAttempts)
+      || (row.absorbedPicos != null && !picos(row.absorbedPicos))
       || ![row.confirmedPicos, row.legacyEstimatePicos, row.conservativePicos, row.partialPicos].every(picos))) {
     throw new ValueQuotaClientError("quota_server_invalid_response");
   }

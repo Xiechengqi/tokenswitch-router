@@ -35,7 +35,7 @@ export function GrantCapabilityFields({
   const preview = current?.preview;
   const reportedRows = preview?.rows ?? [];
   const rows = [...reportedRows, ...selected.filter(operation => !reportedRows.some(row => row.operation === operation))
-    .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false }))];
+    .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false, usdAvailable: undefined, codexBilling: undefined }))];
   if (preview?.ready && !preview.unavailable && rows.length === 0 && !selected.length) return null;
   const unavailable = !!current && (!preview?.ready || preview.unavailable);
   return (
@@ -46,21 +46,26 @@ export function GrantCapabilityFields({
         <button className="underline" type="button" onClick={() => { setResult(undefined); setAttempt(a => a + 1); }}>{t("common.retry")}</button>
       </p>}
       {rows.map(row => {
+        const available = (quota === "usd" ? row.usdAvailable : undefined) ?? row.available;
         const enabled = selected.includes(row.operation);
         const label = OPERATION_LABELS[row.operation][zh ? 0 : 1];
         return (
           <div key={row.operation} className="grid gap-1">
             <Switch aria-label={label} className="flex min-h-8 w-full items-center justify-between gap-4"
-              isSelected={enabled} isDisabled={disabled || (!enabled && (!preview?.ready || unavailable || !row.available))}
+              isSelected={enabled} isDisabled={disabled || (!enabled && (!preview?.ready || unavailable || !available))}
               onChange={checked => onChange(checked ? [...selected, row.operation] : selected.filter(op => op !== row.operation))}>
               <Switch.Content><span className="text-sm">{label}</span></Switch.Content>
               <Switch.Control><Switch.Thumb /></Switch.Control>
             </Switch>
+            {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
+              <p>{entry.app} · {t(`dashboard.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
+              {entry.status !== "container" && <details><summary className="cursor-pointer">{t("dashboard.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
+            </div>)}
             {enabled && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && <button type="button"
               disabled={disabled} className="justify-self-start text-xs underline" onClick={() => onReconfirm(row.operation)}>
               {t("dashboard.grantMedia.reconfirm")}
             </button>}
-            {current && enabled && !row.available && <p className="text-xs text-muted-foreground">{t("dashboard.grantMedia.remove")}</p>}
+            {current && enabled && !available && <p className="text-xs text-muted-foreground">{t("dashboard.grantMedia.remove")}</p>}
           </div>
         );
       })}

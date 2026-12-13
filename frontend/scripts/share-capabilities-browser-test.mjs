@@ -38,6 +38,8 @@ async function preview(shareId, input) {
 const meter = async (_shareId, requestId) => [
   {requestId, attempt: 1, chargeMode:"estimate",settledPicos:"0",meteringStatus:"observed",unpricedReason:"model_unpriced",operations:[],dimensions:[],pricingRevision:"f".repeat(64)},
   {requestId, attempt: 2, chargeMode:"debited",settledPicos:"1",meteringStatus:"observed",operations:[op],dimensions:[]},
+  {requestId, attempt: 3, chargeMode:"debited",settledPicos:"30000000000",grossPicos:"200000000000",
+    absorbedPicos:"170000000000",fallbackPicos:"10000000000",meteringStatus:"conservative",operations:[op],dimensions:[]},
 ];
 function Harness() {
   const { t } = useLocaleText();
@@ -167,6 +169,9 @@ try {
   await page.getByText("Estimate only. No USD quota debit.", {exact:false}).waitFor();
   await page.getByText("Debited from USD quota $0.000000000001", {exact:false}).waitFor();
   assert.equal(await page.getByText("Debited from USD quota $0.00", {exact:false}).count(), 1);
+  await page.getByText("Debited from USD quota $0.03", {exact:false}).waitFor();
+  await page.getByText("Gross usage $0.20 · Covered by Share owner $0.17", {exact:true}).waitFor();
+  await page.getByText("Estimated from the frozen quote for missing receipts $0.01", {exact:true}).waitFor();
   for (const width of [320, 375, 414, 768]) {
     await page.setViewportSize({width,height:750});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);

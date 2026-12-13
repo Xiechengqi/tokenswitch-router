@@ -7,9 +7,9 @@ import { getAdminResourcePrices, updateAdminResourcePrices } from "@/lib/api";
 import { RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
 import type { MessageKey } from "@/lib/i18n";
 
-type RateRow = { id: number; model: string; dimension: ResourceDimension; qualifier: string; usd: string };
+type RateRow = { id: number; model: string; dimension: ResourceDimension; qualifier: string; usd: string; bindings: string };
 type AliasRow = { id: number; alias: string; target: string };
-const inputClass = "min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm";
+const inputClass = "min-w-0 rounded-md border border-input focus-visible:ring-inset bg-background px-2 py-1.5 text-sm";
 export function ResourcePricesEditor() {
   const { t } = useLocaleText();
   const [state, setState] = React.useState<ResourcePriceState>();
@@ -24,6 +24,7 @@ export function ResourcePricesEditor() {
       const [dimension, ...suffix] = key.split("/");
       if (!(dimension in RESOURCE_UNITS)) throw new Error("unsupported resource dimension");
       return { id: nextId.current++, model, dimension: dimension as ResourceDimension, qualifier: suffix.join("/"),
+        bindings: (data.settings.hostedToolVerifications ?? []).filter(v => v.model === model && v.resource === key).map(v => v.binding).join("\n"),
         usd: resourceRateInput(picos, RESOURCE_UNITS[dimension as ResourceDimension]) };
     }));
     setState(data); setRates(rows);
@@ -50,6 +51,12 @@ export function ResourcePricesEditor() {
       settings.models[model] ??= Object.create(null);
       if (Object.hasOwn(settings.models[model], key)) { setError(t("settings.resources.duplicate")); return; }
       settings.models[model][key] = picos;
+      for (const binding of row.bindings.trim().split(/\s+/).filter(Boolean)) {
+        if (!qualifier.startsWith("codex-v1/") || picos === "0" || !/^[a-f0-9]{64}$/.test(binding)) {
+          setError(t("settings.resources.verificationHint")); return;
+        }
+        (settings.hostedToolVerifications ??= []).push({ model, resource: key, binding });
+      }
     }
     for (const row of aliases) {
       const alias = row.alias.trim(), target = row.target.trim();
@@ -62,21 +69,28 @@ export function ResourcePricesEditor() {
     finally { setBusy(false); }
   };
   return <div className="grid gap-3 border-t pt-5">
-    <div className="flex min-w-0 items-center gap-1"><h3 className="font-medium">{t("settings.resources.title")}</h3><InfoHint>{t("settings.resources.hint")}</InfoHint></div>
+    <div className="flex min-w-0 items-center gap-1"><h3 className="font-medium">{t("settings.resources.title")}</h3><InfoHint>{t("settings.resources.hint")} {t("settings.resources.verificationHint")}</InfoHint></div>
+    {(["image.output", "tool.web_search"] as const).map(dimension => <datalist key={dimension} id={`codex-price-${dimension}`}>
+      {(dimension === "image.output" ? ["http", "ws", "images", "images-bridge"] : ["http", "ws"]).flatMap(surface =>
+        (dimension === "image.output" ? ["gpt-image-2/1024x1024/medium", ...["low","high"].flatMap(f => ["plain","mask"].map(m => `gpt-image-2/reference/${f}/${m}`))]
+          : ["web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11"]).map(variant =>
+          <option key={surface + variant} value={`codex-v1/${surface}/${variant}`} />))}
+    </datalist>)}
     <div className="overflow-x-auto"><table className="w-full min-w-[740px] text-left text-xs">
-      <thead><tr>{["model", "dimension", "variant", "price"].map(key => <th className="pb-2 pr-2" key={key}>{t(("settings.resources." + key) as MessageKey)}</th>)}<th /></tr></thead>
+      <thead><tr>{["model", "dimension", "variant", "price", "verification"].map(key => <th className="pb-2 pr-2" key={key}>{t(("settings.resources." + key) as MessageKey)}</th>)}<th /></tr></thead>
       <tbody>{rates.map(row => <tr key={row.id}>
-        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.model")} className={inputClass} value={row.model} disabled={busy} onChange={e => editRate(row.id, { model: e.target.value })} /></td>
-        <td className="pb-2 pr-2"><select aria-label={t("settings.resources.dimension")} className={inputClass} value={row.dimension} disabled={busy} onChange={e => editRate(row.id, { dimension: e.target.value as ResourceDimension, usd: "" })}>
+        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.model")} className={inputClass} value={row.model} disabled={busy} onChange={e => editRate(row.id, { model: e.target.value, bindings: "" })} /></td>
+        <td className="pb-2 pr-2"><select aria-label={t("settings.resources.dimension")} className={inputClass} value={row.dimension} disabled={busy} onChange={e => editRate(row.id, { dimension: e.target.value as ResourceDimension, usd: "", bindings: "" })}>
           {(Object.keys(RESOURCE_UNITS) as ResourceDimension[]).map(key => <option key={key} value={key}>{t(("settings.resources.kind." + key) as MessageKey)}</option>)}
         </select></td>
-        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.variant")} className={inputClass} value={row.qualifier} disabled={busy} placeholder="1024x1024/high" onChange={e => editRate(row.id, { qualifier: e.target.value })} /></td>
+        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.variant")} className={inputClass} value={row.qualifier} disabled={busy} list={`codex-price-${row.dimension}`} placeholder="1024x1024/high" onChange={e => editRate(row.id, { qualifier: e.target.value, bindings: "" })} /></td>
         <td className="pb-2 pr-2"><input aria-label={t("settings.resources.price")} className={inputClass + " w-32"} value={row.usd} disabled={busy} inputMode="decimal" placeholder="0.00" onChange={e => editRate(row.id, { usd: e.target.value })} />
           <span className="ml-1 text-muted-foreground">{t(RESOURCE_UNITS[row.dimension] === 1000000n ? "settings.resources.perMillion" : RESOURCE_UNITS[row.dimension] === 1000n ? "settings.resources.perSecond" : "settings.resources.perItem")}</span></td>
+        <td className="pb-2 pr-2">{row.qualifier.startsWith("codex-v1/") && <textarea aria-label={t("settings.resources.verification")} title={t("settings.resources.verificationHint")} className={inputClass} value={row.bindings} disabled={busy} onChange={e => editRate(row.id, { bindings: e.target.value })} />}</td>
         <td className="pb-2"><Button size="sm" variant="ghost" isDisabled={busy} onClick={() => { setRates(rows => rows.filter(r => r.id !== row.id)); setDirty(true); }}>{t("common.delete")}</Button></td>
       </tr>)}</tbody>
     </table></div>
-    <Button size="sm" variant="outline" className="justify-self-start" isDisabled={busy || !state} onClick={() => { setRates(rows => [...rows, { id: nextId.current++, model: "", dimension: "image.output", qualifier: "", usd: "" }]); setDirty(true); }}>{t("settings.resources.add")}</Button>
+    <Button size="sm" variant="outline" className="justify-self-start" isDisabled={busy || !state} onClick={() => { setRates(rows => [...rows, { id: nextId.current++, model: "", dimension: "image.output", qualifier: "", usd: "", bindings: "" }]); setDirty(true); }}>{t("settings.resources.add")}</Button>
     <div className="flex min-w-0 items-center gap-1"><h4 className="text-sm font-medium">{t("settings.resources.aliasTitle")}</h4><InfoHint>{t("settings.resources.aliasHint")}</InfoHint></div>
     {aliases.map(row => <div key={row.id} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
       <input className={inputClass} aria-label={t("settings.resources.alias")} value={row.alias} disabled={busy} onChange={e => editAlias(row.id, { alias: e.target.value })} />

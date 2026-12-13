@@ -11,6 +11,8 @@ pub(crate) struct ModelCharge {
     legacy_estimate_picos: String,
     conservative_picos: String,
     partial_picos: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    absorbed_picos: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +50,9 @@ fn verify_sum(rows: &[ModelCharge], observed: &str) -> Result<(), AppError> {
             || !models.insert(&row.model)
         {
             return Err(invalid());
+        }
+        if let Some(amount) = &row.absorbed_picos {
+            unsigned_decimal(amount).map_err(|_| invalid())?;
         }
         for amount in [
             &row.confirmed_picos,
@@ -194,6 +199,7 @@ mod tests {
     #[test]
     fn reconciliation_counts_historical_charges_at_pico_precision() {
         let charge = |model: &str, confirmed: &str, legacy: &str| ModelCharge {
+            absorbed_picos: None,
             model: model.into(),
             attempts: 1,
             unconfirmed_attempts: 0,
@@ -209,7 +215,11 @@ mod tests {
             charge("d", "7400000", "0"),
         ];
         let expected = "921500819840000";
+        rows[0].absorbed_picos = Some("170000000000".into());
         assert!(verify_sum(&rows, expected).is_ok());
+        rows[0].absorbed_picos = Some("-1".into());
+        assert!(verify_sum(&rows, expected).is_err());
+        rows[0].absorbed_picos = None;
         assert!(verify_sum(&rows, "921500819840001").is_err());
         rows.push(charge("a", "0", "0"));
         assert!(verify_sum(&rows, expected).is_err());

@@ -64,10 +64,12 @@ pub fn price_resources(
         }
         let base = key.split('/').next().ok_or(ValueError::UsageUnavailable)?;
         // Even zero requires an explicit price: unpriced is not a zero rate.
-        let rate = rates
-            .get(key)
-            .or_else(|| rates.get(base))
-            .ok_or(ValueError::PriceUnavailable)?;
+        let rate = if key.contains("/codex-v1/") {
+            rates.get(key).filter(|rate| rate.as_str() != "0")
+        } else {
+            rates.get(key).or_else(|| rates.get(base))
+        }
+        .ok_or(ValueError::PriceUnavailable)?;
         unsigned_decimal(rate)?
             .checked_mul(i128::from(*count))
             .and_then(|amount| total.checked_add(amount))

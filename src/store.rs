@@ -3772,6 +3772,7 @@ impl AppStore {
                 "valuePricingKnownRevisionV1".into(),
                 "valuePricingActivationV1".into(),
                 "resourceValueQuotaV2".into(),
+                "codexHostedToolsV1".into(),
                 "quotaUnitConversionV1".into(),
                 "shareCapabilityPolicyV1".into(),
                 "shareGrantCapabilitiesV1".into(),

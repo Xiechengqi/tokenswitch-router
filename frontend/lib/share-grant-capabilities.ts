@@ -1,8 +1,16 @@
 import { OPERATION_LABELS, SHARE_OPERATIONS, type CapabilityConsent, type ShareOperation } from "@/lib/share-capabilities";
 import type { ShareSettingsPatch, ShareUserGrantMap } from "@/lib/types";
 
+export type CodexBilling = { app: string; binding: string; status: "ready" | "upgrade" | "container" | "price" | "verification"; routes: string[] };
+function validCodexBilling(rows: CodexBilling[] | undefined) {
+  return rows === undefined || Array.isArray(rows) && rows.length <= 3 && rows.every(row =>
+    row && typeof row.app === "string" && typeof row.binding === "string" && /^[a-f0-9]{64}$/.test(row.binding)
+    && ["ready", "upgrade", "container", "price", "verification"].includes(row.status)
+    && Array.isArray(row.routes) && row.routes.length <= 32 && row.routes.every(route => typeof route === "string"));
+}
+
 export type GrantCapabilityEdit = { operations: ShareOperation[]; reconfirm?: ShareOperation[]; expectedRevision: number };
-export type GrantCapabilityRow = { operation: ShareOperation; available: boolean; selected: boolean; needsReconfirm: boolean };
+export type GrantCapabilityRow = { operation: ShareOperation; available: boolean; selected: boolean; needsReconfirm: boolean; usdAvailable?: boolean; codexBilling?: CodexBilling[] };
 export type GrantCapabilityPreview = {
   displayVersion: 3; shareId: string; configRevision: number; ready: boolean; unavailable: boolean; subject?: string;
   rows: GrantCapabilityRow[];
@@ -27,7 +35,7 @@ export function parseGrantCapabilityPreview(value: unknown, shareId: string, inp
     || typeof data.ready !== "boolean" || typeof data.unavailable !== "boolean"
     || !Array.isArray(data.rows) || data.rows.length > SHARE_OPERATIONS.length
     || data.rows.some(row => !row || !knownOperation(row.operation) || typeof row.available !== "boolean"
-      || typeof row.selected !== "boolean" || typeof row.needsReconfirm !== "boolean")
+      || typeof row.selected !== "boolean" || typeof row.needsReconfirm !== "boolean" || row.usdAvailable !== undefined && typeof row.usdAvailable !== "boolean" || !validCodexBilling(row.codexBilling))
     || data.requiredAcknowledgements && (!Array.isArray(data.requiredAcknowledgements)
       || data.requiredAcknowledgements.some(ack => !ack || typeof ack.scope !== "string"
         || typeof ack.condition !== "string" || !knownOperation(ack.operation)))) {

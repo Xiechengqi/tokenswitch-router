@@ -12,6 +12,7 @@ export type ResourceDimension = keyof typeof RESOURCE_UNITS;
 export type ResourcePriceSettings = {
   models: Record<string, Record<string, string>>;
   exactAliases: Record<string, string>;
+  hostedToolVerifications?: { model: string; resource: string; binding: string }[];
 };
 export type ResourcePriceState = {
   revision: number; settings: ResourcePriceSettings;

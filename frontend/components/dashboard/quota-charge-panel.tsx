@@ -149,6 +149,8 @@ export function QuotaChargePanel({shareId, email, status, canCredit, t, children
           <td>{amount(columns.reduce((sum, [field]) => sum + BigInt(row[field]), 0n).toString())}</td>
         </tr>)}</tbody>
       </table></div> : <p>{t("dashboard.userLimit.ledger.empty")}</p>}
+      {data.rows.some(row => row.absorbedPicos && row.absorbedPicos !== "0") &&
+        <p>{t("dashboard.metering.absorbed", {amount: amount(data.rows.reduce((sum,row) => sum + BigInt(row.absorbedPicos ?? "0"), 0n).toString())})}</p>}
       <dl className="flex flex-wrap gap-x-5 gap-y-1 border-t pt-2 tabular-nums">
         {([["dashboard.userLimit.ledger.adjustment", data.status.manualOffsetPicos],
           ["dashboard.userLimit.ledger.used", data.status.usedPicos],

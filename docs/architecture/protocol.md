@@ -1271,3 +1271,29 @@ v14 由 `shareGrantCapabilitiesV1` 协商。Server 对具名授权保存批准�
 **从旧静态清单升级。** 旧版官网从 Router 的公开分支读取 `regions` 文件。先发布改读两个种子目录的官网，再将删除该文件的改动合入 Router 的公开分支。两个种子都运行旧版时，新官网只列出通过旧版健康检查的种子。优先升级种子，其他公开参与的 Router 被种子发现并验证后即可出现在官网。
 
 Router 首次载入旧缓存时，仅由原清单引入的非种子地址退出探测队列。已固定的身份和签名退出序号归档，待复核的密钥冲突留在管理页。对端再次公告、被邻居推荐或被 Owner 指定后，本站重新回访并校验身份。
+
+### OpenAI OAuth 托管工具的软限额
+
+Router 以 `codexHostedToolsV1` 宣告支持，支持该策略的 Server 在签名 fetch 的 `supportedTariffPolicies` 中携带 `codex-hosted-tools-v1`。使用 v2 价目的原有 revision、ack 与生效点。个人 USD 授权按最终模型或显式 exact alias 的精确正价结算。所有单价为每单位整数 picoUSD，示例中的 `http` 可按实际入口替换成 `ws`、`images-bridge` 或 `images`。搜索只支持前两种。
+
+| 维度示例 | 一单位 |
+| --- | --- |
+| `tool.web_search/codex-v1/http/web_search` | 一次实际搜索。preview 类型用完整类型名另配。单价应覆盖未包含在文本回执中的检索成本。 |
+| `image.output/codex-v1/http/gpt-image-2/1024x1024/medium` | 一张实际输出。 |
+| `image.output/codex-v1/http/gpt-image-2/reference/high/mask` | 一张有同尺寸蒙版的参考图。可选 `low` / `high` 和 `plain` / `mask`。单价覆盖这个档位的像素上限。 |
+| `tool.file_search/codex-v1/http/<scope>/<store>` | 一次查询。管理员填写此档位即为相应授权提供已有索引并承担存储费。 |
+
+文件搜索的 `scope` 取 UTF-8 编码的 Share ID、单个换行、规范化小写授权邮箱的 SHA-256 前 32 个小写十六进制字符。`store` 取原始 `vs_…` 索引 ID 的完整 SHA-256 小写十六进制。可在本地生成价格键：
+
+```python
+from hashlib import sha256
+
+def file_search_key(share_id, email, store_id, transport="http"):
+    scope = sha256((share_id + "\n" + email.lower()).encode()).hexdigest()[:32]
+    store = sha256(store_id.encode()).hexdigest()
+    return f"tool.file_search/codex-v1/{transport}/{scope}/{store}"
+```
+
+管理设置 `hostedToolVerifications[]` 的每项含 `model`、精确的 `resource` 和授权预览给出的 `binding`。该标识同时绑定 installation 和运行时指纹。管理员在核实该模型、入口和规格的执行上限后填写。发布时用保留键 `<dimension>/codex-verified-v1/<sha256(binding + LF + resource)>` 和字符串 `"0"` 编码这项独立声明，沿用既有 v2 读取器。这些元数据不能作为单价或通配授权。撤销核实记录、移除费率和调整费率均生成新的快照。
+
+请求明细的 `grossPicos = settledPicos + absorbedPicos`。`quotedPicos` 是工具及适用文本的冻结估价，`fallbackPicos` 是当前已计量但仍待真实回执替换的估算部分。`pendingRiskPicos` 是在途占用。Model breakdown 的 `absorbedPicos` 可省略或为零；已观察实扣与人工调整仍使用原有 watermark 等式。用户限额以 Server 的事务结算为准。给有吸收金额的原周期提额时，已吸收金额不再占用新额度。

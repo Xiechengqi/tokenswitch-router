@@ -9,6 +9,10 @@ export type RequestMeteringRow = {
   settlementBasis?: "legacy" | "awaiting" | "incomplete" | null;
   operations: ShareOperation[];
   settledPicos?: string | null;
+  grossPicos?: string | null;
+  quotedPicos?: string | null;
+  fallbackPicos?: string | null;
+  absorbedPicos?: string | null;
   pendingRiskPicos?: string | null;
   pricingRevision?: string | null;
   unpricedReason?: string | null;
@@ -17,10 +21,19 @@ export type RequestMeteringRow = {
 };
 export type RequestMeteringLoader = (shareId: string, requestId: string, signal?: AbortSignal) => Promise<RequestMeteringRow[]>;
 
+function validToolCharge(row: RequestMeteringRow): boolean {
+  if (row.grossPicos == null) return row.absorbedPicos == null && row.fallbackPicos == null && row.quotedPicos == null;
+  const amount = (v: unknown): v is string => typeof v === "string" && /^(0|[1-9]\d{0,38})$/.test(v);
+  return amount(row.grossPicos) && amount(row.settledPicos) && amount(row.absorbedPicos)
+    && BigInt(row.settledPicos) + BigInt(row.absorbedPicos) === BigInt(row.grossPicos)
+    && (row.quotedPicos == null || amount(row.quotedPicos))
+    && (row.fallbackPicos == null || amount(row.fallbackPicos) && BigInt(row.fallbackPicos) <= BigInt(row.grossPicos));
+}
+
 export function parseRequestMetering(value: unknown, shareId: string, requestId: string): RequestMeteringRow[] {
   const result = value as { shareId?: string; requestId?: string; rows?: RequestMeteringRow[] } | null;
   if (result?.shareId !== shareId || result.requestId !== requestId || !Array.isArray(result.rows)
-    || result.rows.length > 100 || result.rows.some(row => !row || row.requestId !== requestId
+    || result.rows.length > 100 || result.rows.some(row => !row || !validToolCharge(row) || row.requestId !== requestId
       || !Number.isInteger(row.attempt) || row.attempt < 1
       || !["debited", "estimate", "none", "unknown"].includes(row.chargeMode)
       || !Array.isArray(row.operations) || !Array.isArray(row.dimensions))) {
