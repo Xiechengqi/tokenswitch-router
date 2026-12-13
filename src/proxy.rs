@@ -4532,7 +4532,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let is_direct_share_web_request = route.is_share() && is_allowed_direct_share_web_path(&path);
     let skips_share_edge_auth =
         share_route_skips_edge_auth(is_internal_share_router_path, is_direct_share_web_request);
-    if route.is_share() && !is_allowed_direct_share_proxy_path(&path) {
+    if route.is_share() && !is_allowed_direct_share_request(method.as_str(), &path) {
         debug!(
             method = %method,
             host = %host,
@@ -5802,7 +5802,9 @@ fn proxy_request_body_limit(path_and_query: &str, limits: &ProxyStreamConfig) ->
         "v1/images/generations" | "images/generations" | "v1/images/edits" | "images/edits" => {
             limits.image_request_body_limit_bytes()
         }
-        "v1/videos/generations" | "videos/generations" => limits.media_request_body_limit_bytes(),
+        "v1/videos" | "v1/videos/generations" | "videos/generations" => {
+            limits.media_request_body_limit_bytes()
+        }
         _ => limits.request_body_limit_bytes(),
     }
 }
@@ -8344,8 +8346,27 @@ fn is_allowed_direct_share_proxy_path(path: &str) -> bool {
     is_allowed_direct_share_api_path(path) || is_allowed_direct_share_web_path(path)
 }
 
+fn muse_helper_method(path: &str) -> Option<&'static str> {
+    match path
+        .strip_prefix("/muse-code/")
+        .or_else(|| path.strip_prefix("/v1/muse-code/"))?
+    {
+        "config" | "models" => Some("GET"),
+        "search" | "browser_open" => Some("POST"),
+        _ => None,
+    }
+}
+
+fn is_allowed_direct_share_request(method: &str, path: &str) -> bool {
+    if path.starts_with("/muse-code/") || path.starts_with("/v1/muse-code/") {
+        return muse_helper_method(path) == Some(method);
+    }
+    is_allowed_direct_share_proxy_path(path)
+}
+
 fn is_allowed_direct_share_api_path(path: &str) -> bool {
-    path == "/v1"
+    muse_helper_method(path).is_some()
+        || path == "/v1"
         || path.starts_with("/v1/")
         || path == "/v1beta"
         || path.starts_with("/v1beta/")
@@ -10970,7 +10991,11 @@ mod tests {
                 "{path}"
             );
         }
-        for path in ["/v1/videos/generations", "/videos/generations?async=true"] {
+        for path in [
+            "/v1/videos",
+            "/v1/videos/generations",
+            "/videos/generations?async=true",
+        ] {
             assert_eq!(
                 proxy_request_body_limit(path, &limits),
                 32 * 1024 * 1024,
@@ -11986,6 +12011,31 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             subdomain_for_host("market-a.example.com:443", "example.com").as_deref(),
             Some("market-a")
         );
+    }
+
+    #[test]
+    fn muse_helpers_require_the_exact_share_method_and_path() {
+        for root in ["/muse-code/", "/v1/muse-code/"] {
+            for (suffix, method) in [
+                ("models", "GET"),
+                ("config", "GET"),
+                ("search", "POST"),
+                ("browser_open", "POST"),
+            ] {
+                let path = format!("{root}{suffix}");
+                assert!(is_allowed_direct_share_api_path(&path));
+                assert!(!is_allowed_direct_share_web_path(&path));
+                for verb in ["GET", "POST", "DELETE", "HEAD"] {
+                    assert_eq!(is_allowed_direct_share_request(verb, &path), verb == method);
+                }
+            }
+            for invalid in ["key", "models/", "config/extra", "unknown"] {
+                assert!(!is_allowed_direct_share_request(
+                    "POST",
+                    &format!("{root}{invalid}")
+                ));
+            }
+        }
     }
 
     #[test]
