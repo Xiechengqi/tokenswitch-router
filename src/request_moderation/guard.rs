@@ -113,6 +113,25 @@ impl std::fmt::Debug for GuardConfig {
     }
 }
 
+/// Share hosts and the unified host live under the Router tunnel domain.
+/// Allow private LAN endpoints, including a separate service on loopback.
+pub fn valid_endpoint(raw: &str, domain: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let domain = domain.trim().trim_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (domain.is_empty() || (host != domain && !host.ends_with(&format!(".{domain}"))))
+}
+
 /// Appends `/chat/completions` unless the URL already ends with it.
 pub fn chat_endpoint(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
@@ -179,6 +198,16 @@ pub fn parse_reply(content: &str) -> Option<GuardVerdict> {
 /// signal hits (or the start, when there are none), at most
 /// [`MAX_SUBMIT_CHARS`] characters.
 pub fn submission(text: &str, spans: &[Span]) -> String {
+    if text.chars().count() <= MAX_SUBMIT_CHARS {
+        return super::redact::redact(text)
+            .chars()
+            .take(MAX_SUBMIT_CHARS)
+            .collect();
+    }
+    select_windows(&super::redact::mask(text), spans)
+}
+
+fn select_windows(text: &str, spans: &[Span]) -> String {
     let total = text.chars().count();
     if total <= MAX_SUBMIT_CHARS {
         return text.to_string();
@@ -186,7 +215,7 @@ pub fn submission(text: &str, spans: &[Span]) -> String {
     if spans.is_empty() {
         // Head and tail, not only the head: harmless filler in front would
         // otherwise push the actual request out of what the guard sees.
-        let head: String = text.chars().take(MAX_SUBMIT_CHARS / 2).collect();
+        let head: String = text.chars().take(MAX_SUBMIT_CHARS / 2 - 3).collect();
         let tail_from = text
             .char_indices()
             .nth(total - MAX_SUBMIT_CHARS / 2)
@@ -219,10 +248,14 @@ pub fn submission(text: &str, spans: &[Span]) -> String {
         if used >= MAX_SUBMIT_CHARS {
             break;
         }
-        let end = end.min(start + (MAX_SUBMIT_CHARS - used));
         if !out.is_empty() {
+            if used + 3 >= MAX_SUBMIT_CHARS {
+                break;
+            }
             out.push_str("\n…\n");
+            used += 3;
         }
+        let end = end.min(start + (MAX_SUBMIT_CHARS - used));
         let from = starts[start];
         let to = starts.get(end).copied().unwrap_or(text.len());
         out.push_str(&text[from..to]);
@@ -230,6 +263,8 @@ pub fn submission(text: &str, spans: &[Span]) -> String {
     }
     out
 }
+
+type Flight = tokio::sync::OnceCell<Result<GuardVerdict, GuardFailure>>;
 
 struct Breaker {
     failures: u32,
@@ -243,8 +278,9 @@ struct CacheEntry {
 
 /// Process-wide guard state: HTTP client, breaker and verdict cache.
 pub struct GuardClient {
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     breaker: Mutex<Breaker>,
+    flights: Mutex<HashMap<[u8; 32], std::sync::Weak<Flight>>>,
     cache: Mutex<(HashMap<[u8; 32], CacheEntry>, VecDeque<[u8; 32]>)>,
 }
 
@@ -259,6 +295,8 @@ impl Default for GuardClient {
 pub struct GuardCall {
     pub result: Result<GuardVerdict, GuardFailure>,
     pub cached: bool,
+    pub called: bool,
+    pub joined: bool,
     pub latency_ms: u64,
 }
 
@@ -269,6 +307,7 @@ impl GuardCall {
                 "safety": verdict.safety,
                 "categories": verdict.categories,
                 "cached": self.cached,
+                "joined":self.joined,
                 "latencyMs": self.latency_ms,
             }),
             Err(failure) => json!({
@@ -285,9 +324,11 @@ impl GuardClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .build()
-            .unwrap_or_default();
+            .map_err(|error| tracing::error!(%error,"guard client unavailable"))
+            .ok();
         Self {
             http,
+            flights: Mutex::new(HashMap::new()),
             breaker: Mutex::new(Breaker {
                 failures: 0,
                 open_until: None,
@@ -307,29 +348,30 @@ impl GuardClient {
     }
 
     fn cached(&self, key: &[u8; 32]) -> Option<GuardVerdict> {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let verdict = cache
             .0
             .get(key)
-            .filter(|entry| entry.at.elapsed() < CACHE_TTL)
-            .map(|entry| entry.verdict.clone())
+            .filter(|entry| entry.at.elapsed() < CACHE_TTL)?
+            .verdict
+            .clone();
+        cache.1.retain(|k| k != key);
+        cache.1.push_back(*key);
+        Some(verdict)
     }
 
     fn remember(&self, key: [u8; 32], verdict: &GuardVerdict) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let (map, order) = &mut *cache;
-        if map
-            .insert(
-                key,
-                CacheEntry {
-                    verdict: verdict.clone(),
-                    at: Instant::now(),
-                },
-            )
-            .is_none()
-        {
-            order.push_back(key);
-        }
+        map.insert(
+            key,
+            CacheEntry {
+                verdict: verdict.clone(),
+                at: Instant::now(),
+            },
+        );
+        order.retain(|k| *k != key);
+        order.push_back(key);
         while map.len() > CACHE_CAPACITY {
             match order.pop_front() {
                 Some(old) => {
@@ -340,29 +382,25 @@ impl GuardClient {
         }
     }
 
-    /// Drops cached verdicts, e.g. after the endpoint or model changes.
-    pub fn clear_cache(&self) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.0.clear();
-        cache.1.clear();
-    }
-
-    fn breaker_open(&self) -> bool {
+    fn admit(&self, timeout: Duration) -> Option<bool> {
         let mut breaker = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
         match breaker.open_until {
-            Some(until) if Instant::now() < until => true,
+            Some(until) if Instant::now() < until => None,
             Some(_) => {
-                // Half-open: let calls through; one more failure reopens.
-                breaker.open_until = None;
-                breaker.failures = BREAKER_THRESHOLD - 1;
-                false
+                // Only one recovery probe. A cancelled probe also releases its
+                // reservation after its deadline.
+                breaker.open_until = Some(Instant::now() + timeout);
+                Some(true)
             }
-            None => false,
+            None => Some(false),
         }
     }
 
-    fn record(&self, ok: bool) {
+    fn record(&self, ok: bool, probe: bool) {
         let mut breaker = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        if breaker.open_until.is_some() && !probe {
+            return;
+        }
         if ok {
             breaker.failures = 0;
             breaker.open_until = None;
@@ -390,29 +428,57 @@ impl GuardClient {
             return GuardCall {
                 result: Ok(verdict),
                 cached: true,
+                called: false,
+                joined: false,
                 latency_ms: 0,
             };
         }
-        let done = |result| GuardCall {
+        let flight = {
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            flights.retain(|_, weak| weak.strong_count() > 0);
+            let entry = flights.entry(key).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let cell = Arc::new(Flight::new());
+                *entry = Arc::downgrade(&cell);
+                cell
+            })
+        };
+        let mut called = false;
+        let mut cached = false;
+        let mut joined = true;
+        let work = flight.get_or_init(|| async {
+            joined = false;
+            if let Some(verdict) = self.cached(&key) {
+                cached = true;
+                return Ok(verdict);
+            }
+            let _permit = config.slots.try_acquire().map_err(|_| GuardFailure::Busy)?;
+            let probe = self
+                .admit(config.timeout)
+                .ok_or(GuardFailure::BreakerOpen)?;
+            called = true;
+            let result = self.call(config, text).await;
+            self.record(result.is_ok(), probe);
+            if let Ok(verdict) = &result {
+                self.remember(key, verdict);
+            }
+            result
+        });
+        let result = tokio::time::timeout(config.timeout + Duration::from_millis(10), work)
+            .await
+            .map(|v| v.clone())
+            .unwrap_or(Err(GuardFailure::Timeout));
+        GuardCall {
             result,
-            cached: false,
+            cached,
+            called,
+            joined,
             latency_ms: started.elapsed().as_millis() as u64,
-        };
-        if self.breaker_open() {
-            return done(Err(GuardFailure::BreakerOpen));
         }
-        let Ok(_permit) = config.slots.clone().try_acquire_owned() else {
-            return done(Err(GuardFailure::Busy));
-        };
-        let result = self.call(config, text).await;
-        self.record(result.is_ok());
-        if let Ok(verdict) = &result {
-            self.remember(key, verdict);
-        }
-        done(result)
     }
 
     async fn call(&self, config: &GuardConfig, text: &str) -> Result<GuardVerdict, GuardFailure> {
+        let deadline = tokio::time::Instant::now() + config.timeout;
         let body = json!({
             "model": config.model,
             "messages": [{ "role": "user", "content": text }],
@@ -422,27 +488,38 @@ impl GuardClient {
         });
         let mut request = self
             .http
+            .as_ref()
+            .ok_or(GuardFailure::Transport)?
             .post(&config.endpoint)
             .timeout(config.timeout)
             .json(&body);
         if let Some(key) = &config.api_key {
             request = request.bearer_auth(key.as_str());
         }
-        let response = match tokio::time::timeout(config.timeout, request.send()).await {
-            Err(_) => return Err(GuardFailure::Timeout),
-            Ok(Err(error)) if error.is_timeout() => return Err(GuardFailure::Timeout),
-            Ok(Err(_)) => return Err(GuardFailure::Transport),
-            Ok(Ok(response)) => response,
+        let classify = |e: reqwest::Error| {
+            if e.is_timeout() {
+                GuardFailure::Timeout
+            } else {
+                GuardFailure::Transport
+            }
         };
-        if !response.status().is_success() {
-            return Err(GuardFailure::Http);
-        }
-        let remaining = config.timeout.saturating_sub(Duration::from_millis(1));
-        let value: Value = match tokio::time::timeout(remaining, response.json()).await {
-            Err(_) => return Err(GuardFailure::Timeout),
-            Ok(Err(_)) => return Err(GuardFailure::Format),
-            Ok(Ok(value)) => value,
+        let read = async {
+            let mut response = request.send().await.map_err(classify)?;
+            if !response.status().is_success() {
+                return Err(GuardFailure::Http);
+            }
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(classify)? {
+                if data.len() + chunk.len() > 64 * 1024 {
+                    return Err(GuardFailure::Format);
+                }
+                data.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice::<Value>(&data).map_err(|_| GuardFailure::Format)
         };
+        let value = tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| GuardFailure::Timeout)??;
         let content = value
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
@@ -501,8 +578,92 @@ mod tests {
     }
 
     #[test]
+    fn endpoints_and_half_open_probe_are_fenced() {
+        for url in [
+            "https://api.router.test/v1",
+            "https://router.test./",
+            "https://admin:key@host",
+            "http://host/v1?key=test",
+            "https://host/#frag",
+        ] {
+            assert!(!valid_endpoint(url, "router.test"));
+        }
+        assert!(valid_endpoint("http://127.0.0.1:9080/v1", "router.test"));
+        let guard = GuardClient::new();
+        for _ in 0..BREAKER_THRESHOLD {
+            guard.record(false, false);
+        }
+        assert!(guard.is_breaker_open());
+        let deadline = Duration::from_secs(2);
+        assert_eq!(guard.admit(deadline), None);
+        guard.breaker.lock().unwrap().open_until = Some(Instant::now());
+        assert_eq!(guard.admit(deadline), Some(true));
+        assert_eq!(guard.admit(deadline), None);
+        guard.record(true, true);
+        assert!(!guard.is_breaker_open());
+    }
+
+    #[tokio::test]
+    async fn single_flight_cache_busy_deadline_and_invalid_responses() {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route(
+            "/review",
+            post(|Json(request): Json<Value>| async move {
+                let text = request["messages"][0]["content"].as_str().unwrap();
+                let answer = match text {
+                    "large" => "x".repeat(70 * 1024),
+                    "malformed" => "unexpected".into(),
+                    _ => {
+                        let delay = if text == "slow" { 500 } else { 30 };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        "Safety: Safe\nCategories: None".into()
+                    }
+                };
+                Json(json!({"choices":[{"message":{"content":answer}}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/review", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = GuardClient::new();
+        let mut cfg = GuardConfig {
+            endpoint,
+            model: "guard".into(),
+            api_key: None,
+            timeout: Duration::from_secs(2),
+            concurrency: 1,
+            slots: Arc::new(Semaphore::new(1)),
+        };
+        let (one, two) = tokio::join!(client.judge(&cfg, "ok"), client.judge(&cfg, "ok"));
+        assert!(one.result.is_ok() && two.result.is_ok());
+        assert_ne!(one.called, two.called);
+        assert_ne!(one.joined, two.joined);
+        let held = cfg.slots.acquire().await.unwrap();
+        assert!(client.judge(&cfg, "ok").await.cached);
+        assert_eq!(
+            client.judge(&cfg, "busy").await.result,
+            Err(GuardFailure::Busy)
+        );
+        drop(held);
+        for text in ["large", "malformed"] {
+            assert_eq!(
+                client.judge(&cfg, text).await.result,
+                Err(GuardFailure::Format)
+            );
+        }
+        cfg.timeout = Duration::from_millis(40);
+        assert_eq!(
+            client.judge(&cfg, "slow").await.result,
+            Err(GuardFailure::Timeout)
+        );
+        assert_eq!(cfg.slots.available_permits(), 1);
+        server.abort();
+    }
+
+    #[test]
     fn submission_windows_signal_hits() {
-        let text = format!("{}needle{}", "a".repeat(5000), "b".repeat(5000));
+        // A single 10k ASCII token is correctly classified as encoded data.
+        let text = format!("{}needle{}", "a ".repeat(2500), " b".repeat(2500));
         let start = 5000;
         let cut = submission(
             &text,
@@ -514,6 +675,16 @@ mod tests {
         assert!(cut.contains("needle"));
         assert!(cut.chars().count() <= MAX_SUBMIT_CHARS);
         assert_eq!(submission("short", &[]), "short");
+        let edge = format!(
+            "{} https://guard.example/{} {}",
+            "a ".repeat(980),
+            "hidden/".repeat(120),
+            "x ".repeat(2500)
+        );
+        let result = submission(&edge, &[]);
+        assert!(!result.contains("hidden"));
+        assert_eq!(result.chars().count(), MAX_SUBMIT_CHARS);
+        assert!(!submission("api_key=secret12345", &[]).contains("secret12345"));
         assert_eq!(
             chat_endpoint("http://g:8000/v1/"),
             "http://g:8000/v1/chat/completions"

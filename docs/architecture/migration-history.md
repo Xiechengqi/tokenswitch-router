@@ -287,3 +287,9 @@ separate and is not versioned here.
 | 0153 | `0153_voucher_market_cleanup.sql` | Voucher market cleanup after C2C retirement |
 | 0154 | `0154_request_moderation.sql` | Request moderation rules, events and appeals |
 | 0155 | `0155_antigravity_gemini_only.sql` | Antigravity Clients publish Gemini only |
+| 0156 | `0156_voucher_handoff.sql` | Voucher handoff |
+| 0157 | `0157_share_configured_support.sql` | Configured Share support |
+| 0158 | `0158_share_save_fences.sql` | Share save fences |
+| 0159 | `0159_share_model_filter_intents.sql` | Share model filter intents |
+| 0160 | `0160_share_request_log_client_identity.sql` | Client identity on Share request logs |
+| 0161 | `0161_moderation_decisions.sql` | Moderation decisions, policy snapshots, trials and counters |

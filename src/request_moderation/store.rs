@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::builtin::{BUILTIN_RULES, BuiltinRule};
 use super::rules::{Exclusions, MatchSpec, RuleDef, RuleStatus, Tier};
-use super::{CategoryMode, GuardScope, Mode};
+use super::{CategoryMode, CountPolicy, GuardScope, Mode};
 use crate::db::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::market_wallet_policy::db_error;
@@ -48,6 +48,7 @@ pub fn day_of(ms: i64) -> String {
 #[derive(Debug, Clone)]
 pub struct SettingsRow {
     pub mode: Mode,
+    pub force_observe: bool,
     pub guard_url: String,
     pub guard_model: String,
     /// Sealed API key: (ciphertext, nonce, key version).
@@ -65,7 +66,7 @@ pub fn load_settings(conn: &Connection) -> Result<SettingsRow, AppError> {
     conn.query_row(
         "SELECT mode, guard_url, guard_model, guard_key_ciphertext, guard_key_nonce,
                 guard_key_version, guard_scope, guard_timeout_ms, guard_concurrency,
-                ruleset_version, revision, updated_by, updated_ms
+                ruleset_version, revision, updated_by, updated_ms, force_observe
          FROM request_moderation_settings WHERE id = 1",
         [],
         |row| {
@@ -88,6 +89,7 @@ pub fn load_settings(conn: &Connection) -> Result<SettingsRow, AppError> {
                 revision: row.get(10)?,
                 updated_by: row.get(11)?,
                 updated_ms: row.get(12)?,
+                force_observe: row.get(13)?,
             })
         },
     )
@@ -98,6 +100,7 @@ pub fn load_settings(conn: &Connection) -> Result<SettingsRow, AppError> {
 /// `Some(None)` clears it, `Some(Some(sealed))` replaces it.
 pub struct SettingsUpdate {
     pub mode: Mode,
+    pub force_observe: bool,
     pub guard_url: String,
     pub guard_model: String,
     pub guard_key: Option<Option<(String, String, i64)>>,
@@ -122,7 +125,7 @@ pub fn save_settings(
              SET mode = ?1, guard_url = ?2, guard_model = ?3, guard_scope = ?4,
                  guard_timeout_ms = ?5, guard_concurrency = ?6,
                  ruleset_version = ruleset_version + 1, revision = revision + 1,
-                 updated_by = ?7, updated_ms = ?8
+                 force_observe = ?10, updated_by = ?7, updated_ms = ?8
              WHERE id = 1 AND revision = ?9",
             params![
                 update.mode.as_str(),
@@ -133,7 +136,8 @@ pub fn save_settings(
                 update.guard_concurrency,
                 actor,
                 now_ms,
-                expected_revision
+                expected_revision,
+                update.force_observe
             ],
         ),
         Some(key) => {
@@ -147,7 +151,7 @@ pub fn save_settings(
                      guard_timeout_ms = ?5, guard_concurrency = ?6,
                      guard_key_ciphertext = ?7, guard_key_nonce = ?8, guard_key_version = ?9,
                      ruleset_version = ruleset_version + 1, revision = revision + 1,
-                     updated_by = ?10, updated_ms = ?11
+                     force_observe = ?13, updated_by = ?10, updated_ms = ?11
                  WHERE id = 1 AND revision = ?12",
                 params![
                     update.mode.as_str(),
@@ -161,7 +165,8 @@ pub fn save_settings(
                     version,
                     actor,
                     now_ms,
-                    expected_revision
+                    expected_revision,
+                    update.force_observe
                 ],
             )
         }
@@ -203,6 +208,8 @@ pub struct CategoryRow {
     pub builtin: bool,
     pub mode: CategoryMode,
     pub model_blockable: bool,
+    pub rule_count_policy: CountPolicy,
+    pub model_count_policy: CountPolicy,
     pub guard_category: Option<String>,
     pub sort: i64,
     pub revision: i64,
@@ -211,7 +218,7 @@ pub struct CategoryRow {
 pub fn load_categories(conn: &Connection) -> Result<Vec<CategoryRow>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT key, name, builtin, mode, model_blockable, guard_category, sort, revision
+            "SELECT key, name, builtin, mode, model_blockable, guard_category, sort, revision, rule_count_policy, model_count_policy
              FROM request_moderation_categories
              WHERE deleted_ms IS NULL
              ORDER BY sort, key",
@@ -229,6 +236,8 @@ pub fn load_categories(conn: &Connection) -> Result<Vec<CategoryRow>, AppError> 
                 guard_category: row.get(5)?,
                 sort: row.get(6)?,
                 revision: row.get(7)?,
+                rule_count_policy: CountPolicy::parse(&row.get::<_, String>(8)?),
+                model_count_policy: CountPolicy::parse(&row.get::<_, String>(9)?),
             })
         })
         .storage("load request moderation categories")?
@@ -242,6 +251,8 @@ pub fn load_categories(conn: &Connection) -> Result<Vec<CategoryRow>, AppError> 
 #[derive(Debug, Clone)]
 pub struct RuleRow {
     pub def: RuleDef,
+    pub live_revision: Option<i64>,
+    pub trial: Option<super::manage::RuleDraft>,
     pub note: String,
     pub source: String,
     pub builtin_revision: Option<i64>,
@@ -256,7 +267,7 @@ pub struct RuleRow {
 
 const RULE_COLUMNS: &str = "id, key, name, category, tier, status, match_json, exclusions_json,
     revision, note, source, builtin_revision, builtin_modified, compile_error, updated_by,
-    created_ms, updated_ms";
+    created_ms, updated_ms, live_revision, trial_json";
 
 fn rule_from_row(row: &Row<'_>) -> crate::db::Result<RuleRow> {
     let match_json: String = row.get(6)?;
@@ -284,6 +295,10 @@ fn rule_from_row(row: &Row<'_>) -> crate::db::Result<RuleRow> {
             spec,
             exclusions,
         },
+        live_revision: row.get(17)?,
+        trial: row
+            .get::<_, Option<String>>(18)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
         note: row.get(9)?,
         source: row.get(10)?,
         builtin_revision: row.get(11)?,
@@ -355,6 +370,8 @@ pub fn rule_snapshot(row: &RuleRow) -> Value {
         "builtinRevision": row.builtin_revision,
         "builtinModified": row.builtin_modified,
         "revision": row.def.revision,
+        "liveRevision": row.live_revision,
+        "trial": row.trial,
     })
 }
 
@@ -394,6 +411,8 @@ fn builtin_row(
     def.revision = revision;
     RuleRow {
         def,
+        live_revision: None,
+        trial: None,
         note: rule.note.to_string(),
         source: rule.source.to_string(),
         builtin_revision: Some(rule.revision),
@@ -413,9 +432,7 @@ fn json_of<T: Serialize>(value: &T) -> String {
 /// Brings the built-in rules up to date:
 /// * new rules are inserted, `active` on a fresh install and `trial` when
 ///   they arrive with an upgrade;
-/// * rules the owner never edited follow the shipped definition (their
-///   status is kept);
-/// * edited rules are left alone (the UI offers the new version);
+/// * changes to existing rules are offered for review in the UI;
 /// * unedited rules no longer shipped are retired.
 ///
 /// Returns whether anything changed.
@@ -484,9 +501,9 @@ pub fn sync_builtin_rules(conn: &Connection, now_ms: i64) -> Result<bool, AppErr
                 insert_revision(&tx, &row, "builtin_install", None, now_ms)?;
                 changed = true;
             }
-            Some((id, shipped, modified, revision, deleted_ms)) => {
-                let outdated = shipped.is_none_or(|shipped| shipped < rule.revision);
-                if modified || (!outdated && deleted_ms.is_none()) {
+            Some((id, _shipped, modified, revision, deleted_ms)) => {
+                // Existing definitions require review before adopting a shipped revision.
+                if modified || deleted_ms.is_none() {
                     continue;
                 }
                 let status: String = tx
@@ -530,7 +547,7 @@ pub fn sync_builtin_rules(conn: &Connection, now_ms: i64) -> Result<bool, AppErr
     let mut statement = tx
         .prepare(
             "SELECT id, key FROM request_moderation_rules
-             WHERE key LIKE 'builtin:%' AND builtin_modified = 0 AND deleted_ms IS NULL",
+             WHERE key LIKE 'builtin:%' AND builtin_modified = 0 AND deleted_ms IS NULL AND trial_json IS NULL",
         )
         .storage(context)?;
     let live: Vec<(i64, String)> = statement
@@ -563,6 +580,9 @@ pub struct NewHit {
     pub rule_revision: i64,
     pub tier: &'static str,
     pub rule_status: &'static str,
+    pub role: &'static str,
+    pub effective_mode: Mode,
+    pub name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -590,37 +610,73 @@ pub struct NewEvent {
     pub content_tags: Vec<String>,
     /// Whether this event may count toward the 30-day violations (before
     /// the 24-hour dedupe).
-    pub countable: bool,
+    pub count_policy: CountPolicy,
+    pub decision_rule_id: Option<i64>,
+    pub decision_rule_revision: Option<i64>,
+    pub decision_reason: &'static str,
+    pub app_type: String,
+    pub category_name: String,
+    pub policy_json: String,
     pub hits: Vec<NewHit>,
     /// Sealed evidence: (ciphertext, nonce, key version).
     pub evidence: Option<(String, String, i64)>,
 }
 
-/// Writes an event with its hits and evidence. Returns the event id and
-/// whether it counted, or `None` when the request already has an event
-/// (a unified-API retry of the same inbound request).
-pub fn record_event(conn: &Connection, event: &NewEvent) -> Result<Option<(i64, bool)>, AppError> {
-    let context = "record request moderation event";
+/// One batch owns an immediate transaction, including the dedupe and cap checks.
+pub fn record_batch(conn: &Connection, batch: &[NewEvent]) -> Result<usize, AppError> {
+    let context = "write request moderation batch";
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .storage(context)?;
+    let mut capped = 0;
+    for event in batch {
+        if !event.blocked {
+            let day = event.created_ms.div_euclid(DAY_MS) * DAY_MS;
+            let observed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM request_moderation_events
+                 WHERE decision_rule_id IS ?1 AND created_ms >= ?2 AND created_ms < ?3 AND action='observed'",
+                params![event.decision_rule_id,day,day+DAY_MS], |row| row.get(0)
+            ).storage(context)?;
+            if observed >= super::DAILY_EVENT_CAP {
+                capped += 1;
+                continue;
+            }
+        }
+        record_event(&tx, event)?;
+    }
+    tx.commit().storage(context)?;
+    Ok(capped)
+}
+
+fn record_event(tx: &Connection, event: &NewEvent) -> Result<(), AppError> {
+    let context = "record request moderation event";
     let Some(content_tag) = event.content_tags.first() else {
         return Err(AppError::Internal(
             "request moderation event has no content tag".into(),
         ));
     };
-    let mut counted =
-        event.countable && event.blocked && event.mode == Mode::Enforce && event.user_id.is_some();
-    if counted {
+    let mut status = if !event.blocked {
+        "observed"
+    } else if event.user_id.is_none() || event.ingress == "gateway" || event.mode != Mode::Enforce {
+        "exempt"
+    } else {
+        match event.count_policy {
+            CountPolicy::Auto => "counted",
+            CountPolicy::Manual => "pending",
+            CountPolicy::None => "exempt",
+        }
+    };
+    let mut duplicate_of = None;
+    if matches!(status, "counted" | "pending") {
         let placeholders = (0..event.content_tags.len())
             .map(|i| format!("?{}", i + 3))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT EXISTS(
-                 SELECT 1 FROM request_moderation_events
-                 WHERE user_id = ?1 AND counted = 1 AND created_ms > ?2
-                   AND content_tag IN ({placeholders}))"
+            "SELECT id FROM request_moderation_events
+             WHERE user_id = ?1 AND (counted = 1 OR (count_status='pending' AND revoked_ms IS NULL))
+               AND created_ms > ?2 AND created_ms < ?2 + {DEDUPE_WINDOW_MS} * 2
+               AND content_tag IN ({placeholders}) ORDER BY created_ms,id LIMIT 1"
         );
         let mut values: Vec<crate::db::types::Value> = vec![
             crate::db::types::Value::Text(event.user_id.clone().unwrap_or_default()),
@@ -632,19 +688,26 @@ pub fn record_event(conn: &Connection, event: &NewEvent) -> Result<Option<(i64, 
                 .iter()
                 .map(|tag| crate::db::types::Value::Text(tag.clone())),
         );
-        let duplicate: bool = tx
-            .query_row(&sql, crate::db::params_from_iter(values), |row| row.get(0))
+        duplicate_of = tx
+            .query_row(&sql, crate::db::params_from_iter(values), |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
             .storage(context)?;
-        counted = !duplicate;
+        if duplicate_of.is_some() {
+            status = "duplicate";
+        }
     }
     let inserted = tx
         .execute(
-            "INSERT OR IGNORE INTO request_moderation_events
+            "INSERT INTO request_moderation_events
                 (request_id, created_ms, mode, action, source, category, ingress, method, path,
                  model, user_id, gateway_id, share_id, share_name, ruleset_version,
-                 coverage_json, guard_json, content_tag, counted)
+                 coverage_json, guard_json, content_tag, counted, decision_rule_id, decision_rule_revision,
+                 decision_reason, app_type, category_name_snapshot, policy_json,count_status,duplicate_of_event_id,evidence_state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19)",
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+             ON CONFLICT(request_id) DO NOTHING",
             params![
                 event.request_id,
                 event.created_ms,
@@ -664,26 +727,29 @@ pub fn record_event(conn: &Connection, event: &NewEvent) -> Result<Option<(i64, 
                 event.coverage_json,
                 event.guard_json,
                 content_tag,
-                counted
+                status == "counted",
+                event.decision_rule_id, event.decision_rule_revision, event.decision_reason,
+                event.app_type, event.category_name, event.policy_json, status, duplicate_of,
+                if event.evidence.is_some() { "stored" } else { "unavailable" }
             ],
         )
         .storage(context)?;
     if inserted == 0 {
-        return Ok(None);
+        return Ok(());
     }
     let event_id = tx.last_insert_rowid();
     for hit in &event.hits {
         tx.execute(
-            "INSERT OR IGNORE INTO request_moderation_event_hits
-                (event_id, rule_id, rule_revision, tier, rule_status, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO request_moderation_event_hits
+                (event_id, rule_id, rule_revision, tier, rule_status, created_ms,role,effective_mode,rule_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 event_id,
                 hit.rule_id,
                 hit.rule_revision,
                 hit.tier,
                 hit.rule_status,
-                event.created_ms
+                event.created_ms, hit.role, hit.effective_mode.as_str(), hit.name
             ],
         )
         .storage(context)?;
@@ -697,16 +763,13 @@ pub fn record_event(conn: &Connection, event: &NewEvent) -> Result<Option<(i64, 
         )
         .storage(context)?;
     }
-    tx.commit().storage(context)?;
-    Ok(Some((event_id, counted)))
+    Ok(())
 }
 
 /// Per-rule, per-day counter increments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DailyCount {
     pub hits: i64,
-    pub events: i64,
-    pub blocks: i64,
 }
 
 pub fn flush_daily(
@@ -723,30 +786,14 @@ pub fn flush_daily(
     for ((rule_id, day), count) in counts {
         tx.execute(
             "INSERT INTO request_moderation_rule_daily (rule_id, day, hits, events, blocks)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (rule_id, day) DO UPDATE SET
-                 hits = hits + excluded.hits,
-                 events = events + excluded.events,
-                 blocks = blocks + excluded.blocks",
-            params![rule_id, day, count.hits, count.events, count.blocks],
+             VALUES (?1, ?2, ?3, 0, 0)
+             ON CONFLICT (rule_id, day) DO UPDATE SET hits = hits + excluded.hits",
+            params![rule_id, day, count.hits],
         )
         .storage(context)?;
     }
     tx.commit().storage(context)?;
     Ok(())
-}
-
-/// Events already stored today per rule (for the per-rule daily cap after a
-/// restart).
-pub fn events_on_day(conn: &Connection, day: &str) -> Result<HashMap<i64, i64>, AppError> {
-    let mut statement = conn
-        .prepare("SELECT rule_id, events FROM request_moderation_rule_daily WHERE day = ?1")
-        .storage("load request moderation daily events")?;
-    statement
-        .query_map(params![day], |row| Ok((row.get(0)?, row.get(1)?)))
-        .storage("load request moderation daily events")?
-        .collect::<Result<HashMap<_, _>, _>>()
-        .storage("load request moderation daily events")
 }
 
 /// Counted, unrevoked blocks in the last 30 days for each account.
@@ -791,6 +838,43 @@ pub fn violations_30d(
     Ok(out)
 }
 
+/// Close the gap between scheduled cleanups, releasing the store after each batch.
+pub async fn drain_expired(store: &super::AppStore) -> Result<(), AppError> {
+    let now = chrono::Utc::now();
+    for _ in 0..8 {
+        let count = {
+            let conn = store.conn.lock().await;
+            let expired: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM request_moderation_evidence WHERE created_ms<=?1)
+                     OR EXISTS(SELECT 1 FROM request_moderation_events WHERE created_ms<=?2)
+                     OR EXISTS(SELECT 1 FROM request_moderation_previews WHERE expires_ms<=?3)",
+                    params![
+                        now.timestamp_millis() - EVIDENCE_RETENTION_MS,
+                        now.timestamp_millis() - EVENT_RETENTION_MS,
+                        now.timestamp_millis()
+                    ],
+                    |r| r.get(0),
+                )
+                .storage("check moderation cleanup backlog")?;
+            if !expired {
+                break;
+            }
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .storage("start moderation cleanup")?;
+            let count = cleanup(&tx, now)?;
+            tx.commit().storage("finish moderation cleanup")?;
+            count
+        };
+        if count < CLEANUP_BATCH as usize {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 /// Deletes expired evidence (30 days), events and hits (90 days) and old
 /// daily counters, a batch at a time. Runs inside the caller's cleanup
 /// transaction.
@@ -801,13 +885,13 @@ pub fn cleanup(conn: &Connection, now: chrono::DateTime<chrono::Utc>) -> Result<
         .execute(
             "DELETE FROM request_moderation_evidence WHERE event_id IN (
                  SELECT event_id FROM request_moderation_evidence
-                 WHERE created_ms < ?1 LIMIT ?2)",
+                 WHERE created_ms <= ?1 ORDER BY created_ms LIMIT ?2)",
             params![now_ms - EVIDENCE_RETENTION_MS, CLEANUP_BATCH],
         )
         .storage(context)?;
     // The same ordered batch of expired events, its hits and evidence first.
     let expired = "SELECT id FROM request_moderation_events
-                   WHERE created_ms < ?1 ORDER BY id LIMIT ?2";
+                   WHERE created_ms <= ?1 ORDER BY id LIMIT ?2";
     let event_cutoff = now_ms - EVENT_RETENTION_MS;
     for table in [
         "request_moderation_event_hits",
@@ -827,6 +911,21 @@ pub fn cleanup(conn: &Connection, now: chrono::DateTime<chrono::Utc>) -> Result<
         .storage(context)?;
     conn.execute(
         "DELETE FROM request_moderation_rule_daily WHERE day < ?1",
+        params![day_of(now_ms - DAILY_RETENTION_MS)],
+    )
+    .storage(context)?;
+    conn.execute(
+        "DELETE FROM request_moderation_previews WHERE expires_ms <= ?1",
+        params![now_ms],
+    )
+    .storage(context)?;
+    conn.execute(
+        "DELETE FROM request_moderation_metrics WHERE hour_ms < ?1",
+        params![now_ms - DAILY_RETENTION_MS],
+    )
+    .storage(context)?;
+    conn.execute(
+        "DELETE FROM request_moderation_trial_stats WHERE day < ?1",
         params![day_of(now_ms - DAILY_RETENTION_MS)],
     )
     .storage(context)?;

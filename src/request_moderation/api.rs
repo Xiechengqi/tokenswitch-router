@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::builtin::BUILTIN_RULES;
 use super::events::{self, AdminFilter, Resolution};
-use super::manage::{self, CategoryDraft, CategoryUpdate, Expect, RuleDraft, invalid};
+use super::manage::{self, CategoryDraft, CategoryUpdate, Expect, RuleDraft, RuleEdit, invalid};
 use super::normalize::{normalize, truncate_head_tail};
 use super::redact::Evidence;
 use super::rules::{RuleDef, RuleSet, RuleStatus, Span, Tier};
@@ -46,6 +46,15 @@ const MAX_REPLAY_ITEMS: usize = 50;
 pub fn router() -> Router<ServerState> {
     const ADMIN: &str = "/v1/admin/request-moderation";
     Router::new()
+        .route(&format!("{ADMIN}/overview"), get(overview))
+        .route(&format!("{ADMIN}/metrics"), get(overview))
+        .route(&format!("{ADMIN}/runtime"), get(runtime_status))
+        .route(
+            &format!("{ADMIN}/events/:id/confirm-count"),
+            post(confirm_count),
+        )
+        .route(&format!("{ADMIN}/rules/:id/publish"), post(publish_rule))
+        .route(&format!("{ADMIN}/rules/:id/discard"), post(discard_rule))
         .route(
             &format!("{ADMIN}/settings"),
             get(get_settings).put(put_settings),
@@ -152,12 +161,87 @@ async fn signed_in(state: &ServerState, headers: &HeaderMap) -> Result<AuthSessi
         .ok_or_else(|| AppError::Unauthorized("login required".into()))
 }
 
-/// Applies a write on this instance. A failed reload is logged; the
-/// flusher retries within one interval because the stored version moved.
-async fn reload(state: &ServerState) {
-    if let Err(error) = state.request_moderation.reload(&state.store).await {
-        tracing::warn!(%error, "reload request moderation after a write failed");
+async fn owner(
+    state: &ServerState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Result<Admin, AppError> {
+    let session = crate::api::require_owner_session(state, headers).await?;
+    Ok(Admin {
+        session,
+        ip: crate::client_meta::extract_client_metadata(headers, peer).ip,
+    })
+}
+
+fn write_tx(conn: &Connection) -> Result<crate::db::Transaction<'_>, AppError> {
+    conn.transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
+        .map_err(crate::market_wallet_policy::db_error(
+            "start moderation change",
+        ))
+}
+fn commit(tx: crate::db::Transaction<'_>) -> Result<(), AppError> {
+    tx.commit().map_err(crate::market_wallet_policy::db_error(
+        "commit moderation change",
+    ))
+}
+
+#[derive(Deserialize)]
+struct Window {
+    days: Option<i64>,
+}
+async fn overview(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(input): Query<Window>,
+) -> Result<impl IntoResponse, AppError> {
+    admin(&state, &headers, peer).await?;
+    let days = input.days.unwrap_or(7);
+    if !matches!(days, 1 | 7 | 30) {
+        return Err(invalid(
+            "request_moderation_range_invalid",
+            "choose 1, 7 or 30 days",
+            Value::Null,
+        ));
     }
+    let runtime = &state.request_moderation;
+    runtime.activity.flush(&state.store).await;
+    let conn = state.store.conn.lock().await;
+    Ok((NO_STORE, Json(super::activity::overview(&conn, days)?)))
+}
+
+async fn runtime_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<impl IntoResponse, AppError> {
+    admin(&state, &headers, peer).await?;
+    let runtime = &state.request_moderation;
+    let conn = state.store.conn.lock().await;
+    let stored = mstore::load_settings(&conn)?.ruleset_version;
+    let (backlog, oldest) = conn
+        .query_row(
+            "SELECT COUNT(*),MIN(created_ms) FROM request_moderation_evidence WHERE created_ms<=?1",
+            crate::db::params![now_ms() - mstore::EVIDENCE_RETENTION_MS],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .map_err(crate::market_wallet_policy::db_error(
+            "get evidence backlog",
+        ))?;
+    let snap = runtime.snapshot();
+    let last = runtime
+        .last_reload
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok((
+        NO_STORE,
+        Json(
+            json!({"storedVersion":stored,"activeVersion":snap.rules.version,"lastReloadAt":last.loaded_ms,
+                "reloadError":last.error,"degraded":last.error.is_some() || stored!=snap.rules.version || snap.guard_key_error.is_some() || !snap.rule_errors.is_empty() || snap.client.is_breaker_open(),
+                "queue":runtime.writer.status(),"evidenceBacklog":backlog,"oldestExpiredMs":oldest,"metrics":runtime.metrics.to_json()
+            }),
+        ),
+    ))
 }
 
 fn trimmed_reason(reason: &str) -> Result<String, AppError> {
@@ -189,11 +273,17 @@ fn category_names(snapshot: &super::Snapshot) -> HashMap<String, String> {
 
 // ----------------------------------------------------------------- settings
 
-fn settings_view(runtime: &ModerationRuntime) -> Value {
+fn settings_view(runtime: &ModerationRuntime, owner: bool) -> Value {
     let snap = runtime.snapshot();
     let s = &snap.settings;
     json!({
         "mode": s.mode,
+        "forceObserve":s.force_observe,
+        "canManage":owner,
+        "redactGuardText":true,
+        "guardReady":snap.guard.is_some(),
+        "enforcedCategories":snap.categories.iter().filter(|c|snap.effective_mode(&c.key)==Mode::Enforce).count(),
+        "categoryCount":snap.categories.len(),
         "guardUrl": s.guard_url,
         "guardModel": s.guard_model,
         "guardKeySet": s.guard_key.is_some(),
@@ -206,7 +296,7 @@ fn settings_view(runtime: &ModerationRuntime) -> Value {
         "updatedBy": s.updated_by,
         "updatedMs": s.updated_ms,
         "metrics": runtime.metrics.to_json(),
-        "breakerOpen": runtime.guard_client().is_breaker_open(),
+        "breakerOpen": snap.client.is_breaker_open(),
         "ruleErrors": snap.rule_errors.len(),
     })
 }
@@ -217,7 +307,13 @@ async fn get_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Result<impl IntoResponse, AppError> {
     admin(&state, &headers, peer).await?;
-    Ok((NO_STORE, Json(settings_view(&state.request_moderation))))
+    let can_manage = crate::api::require_owner_session(&state, &headers)
+        .await
+        .is_ok();
+    Ok((
+        NO_STORE,
+        Json(settings_view(&state.request_moderation, can_manage)),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -233,6 +329,7 @@ enum KeyAction {
 struct SettingsInput {
     expected_revision: i64,
     mode: Mode,
+    force_observe: Option<bool>,
     guard_url: String,
     guard_model: String,
     guard_key_action: KeyAction,
@@ -244,7 +341,12 @@ struct SettingsInput {
 }
 
 /// Checks the guard endpoint fields. Both empty disables the guard model.
-fn check_guard_fields(url: &str, model: &str, timeout_ms: i64) -> Result<(), AppError> {
+fn check_guard_fields(
+    domain: &str,
+    url: &str,
+    model: &str,
+    timeout_ms: i64,
+) -> Result<(), AppError> {
     let bad = |field: &str, message: &str| {
         invalid(
             "request_moderation_settings_invalid",
@@ -255,11 +357,11 @@ fn check_guard_fields(url: &str, model: &str, timeout_ms: i64) -> Result<(), App
     if url.chars().count() > MAX_GUARD_URL_CHARS {
         return Err(bad("guardUrl", "URL must be at most 512 characters"));
     }
-    if !url.is_empty() {
-        let parsed = reqwest::Url::parse(url).map_err(|_| bad("guardUrl", "URL is not valid"))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(bad("guardUrl", "URL must be http or https"));
-        }
+    if !url.is_empty() && !super::guard::valid_endpoint(url, domain) {
+        return Err(bad(
+            "guardUrl",
+            "use a dedicated guard endpoint without credentials, query or fragment",
+        ));
     }
     if model.chars().count() > MAX_GUARD_MODEL_CHARS {
         return Err(bad("guardModel", "model must be at most 128 characters"));
@@ -300,10 +402,10 @@ async fn put_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<SettingsInput>,
 ) -> Result<impl IntoResponse, AppError> {
-    let admin = admin(&state, &headers, peer).await?;
+    let admin = owner(&state, &headers, peer).await?;
     let url = input.guard_url.trim().to_string();
     let model = input.guard_model.trim().to_string();
-    check_guard_fields(&url, &model, input.timeout_ms)?;
+    check_guard_fields(&state.config.tunnel_domain, &url, &model, input.timeout_ms)?;
     if !(1..=256).contains(&input.concurrency) {
         return Err(invalid(
             "request_moderation_settings_invalid",
@@ -322,8 +424,9 @@ async fn put_settings(
             Some(Some((ciphertext, nonce, runtime.ring().version)))
         }
     };
-    let update = SettingsUpdate {
+    let mut update = SettingsUpdate {
         mode: input.mode,
+        force_observe: input.force_observe.unwrap_or_default(),
         guard_url: url.clone(),
         guard_model: model.clone(),
         guard_key,
@@ -332,8 +435,13 @@ async fn put_settings(
         guard_concurrency: input.concurrency,
     };
     {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         let before = mstore::load_settings(&conn)?;
+        // An older settings form must preserve the stored global override.
+        if input.force_observe.is_none() {
+            update.force_observe = before.force_observe;
+        }
         // The saved key belongs to the saved endpoint (the same rule as
         // "test connection"): a new URL needs a new key, or none.
         if matches!(input.guard_key_action, KeyAction::Keep)
@@ -360,7 +468,7 @@ async fn put_settings(
             "request_moderation.settings_update",
             json!({
                 "before": {
-                    "mode": before.mode,
+                    "mode": before.mode, "forceObserve":before.force_observe,
                     "guardUrl": before.guard_url,
                     "guardModel": before.guard_model,
                     "guardKeySet": before.guard_key.is_some(),
@@ -369,7 +477,7 @@ async fn put_settings(
                     "concurrency": before.guard_concurrency,
                 },
                 "after": {
-                    "mode": input.mode,
+                    "mode": input.mode,"forceObserve":update.force_observe,
                     "guardUrl": url,
                     "guardModel": model,
                     "guardKeyAction": match input.guard_key_action {
@@ -383,9 +491,10 @@ async fn put_settings(
                 },
             }),
         )?;
+        commit(conn)?;
     }
-    reload(&state).await;
-    Ok((NO_STORE, Json(settings_view(runtime))))
+    state.request_moderation.reload(&state.store).await?;
+    Ok((NO_STORE, Json(settings_view(runtime, true))))
 }
 
 #[derive(Deserialize)]
@@ -410,10 +519,10 @@ async fn test_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<TestInput>,
 ) -> Result<impl IntoResponse, AppError> {
-    admin(&state, &headers, peer).await?;
+    owner(&state, &headers, peer).await?;
     let url = input.guard_url.trim();
     let model = input.guard_model.trim();
-    check_guard_fields(url, model, input.timeout_ms)?;
+    check_guard_fields(&state.config.tunnel_domain, url, model, input.timeout_ms)?;
     if url.is_empty() {
         return Err(invalid(
             "request_moderation_settings_invalid",
@@ -432,6 +541,13 @@ async fn test_settings(
         _ => {
             let snap = runtime.snapshot();
             if snap.settings.guard_url.trim() == url {
+                if snap.guard_key_error.is_some() {
+                    return Err(invalid(
+                        "request_moderation_settings_invalid",
+                        "check stored guard credentials",
+                        json!({"field":"guardKey"}),
+                    ));
+                }
                 snap.guard.as_ref().and_then(|g| g.api_key.clone())
             } else {
                 None
@@ -439,7 +555,7 @@ async fn test_settings(
         }
     };
     let config = ModerationRuntime::draft_guard_config(url, model, key, input.timeout_ms);
-    let body = match runtime.guard_client().test(&config).await {
+    let body = match runtime.snapshot().client.test(&config).await {
         Ok((verdict, latency)) => json!({ "ok": true, "verdict": verdict, "latencyMs": latency }),
         Err(error) => json!({ "ok": false, "error": error }),
     };
@@ -513,7 +629,13 @@ async fn get_evidence(
                 json!({ "eventId": id }),
             )
         })?;
-    let evidence: Evidence = serde_json::from_str(&plain).unwrap_or_default();
+    let evidence: Evidence = serde_json::from_str(&plain).map_err(|_| {
+        AppError::coded_conflict(
+            "request_moderation_evidence_unreadable",
+            "invalid evidence",
+            json!({"eventId":id}),
+        )
+    })?;
     Ok((
         NO_STORE,
         Json(json!({ "eventId": id, "evidence": evidence })),
@@ -538,7 +660,8 @@ async fn revoke_event(
     let admin = admin(&state, &headers, peer).await?;
     let reason = trimmed_reason(&input.reason)?;
     let after = {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         let (before, after) = events::revoke(
             &conn,
             id,
@@ -552,6 +675,7 @@ async fn revoke_event(
             "request_moderation.event_revoke",
             json!({ "eventId": id, "reason": reason, "wasCounted": before.counted }),
         )?;
+        commit(conn)?;
         after
     };
     Ok((NO_STORE, Json(after)))
@@ -576,7 +700,8 @@ async fn resolve_appeal(
     let admin = admin(&state, &headers, peer).await?;
     let reason = trimmed_reason(&input.reason)?;
     let after = {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         let (_, after) = events::resolve_appeal(
             &conn,
             id,
@@ -591,73 +716,51 @@ async fn resolve_appeal(
             "request_moderation.appeal_resolve",
             json!({ "eventId": id, "resolution": after.appeal_resolution, "reason": reason }),
         )?;
+        commit(conn)?;
         after
     };
     Ok((NO_STORE, Json(after)))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RevokeByRuleInput {
-    rule_id: i64,
-    from_ms: i64,
-    to_ms: i64,
-    #[serde(default)]
-    reason: String,
-    /// False: only count what would be revoked.
-    #[serde(default)]
-    confirm: bool,
-}
-
-/// Bulk revoke after a bad rule: preview first, then confirm.
 async fn revoke_by_rule(
     State(state): State<ServerState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(input): Json<RevokeByRuleInput>,
+    Json(input): Json<events::RevokeByRuleInput>,
+) -> Result<impl IntoResponse, AppError> {
+    let admin = owner(&state, &headers, peer).await?;
+    let conn = state.store.conn.lock().await;
+    let tx = write_tx(&conn)?;
+    let result = events::revoke_by_rule(&tx, &input, admin.email(), now_ms())?;
+    if input.confirm {
+        admin.audit(&tx,"request_moderation.event_revoke_by_rule",json!({"ruleId":input.rule_id,"revision":input.revision,
+            "fromMs":input.from_ms,"toMs":input.to_ms,"reason":input.reason,"revoked":result["revoked"]}))?;
+    } else {
+        admin.audit(&tx,"request_moderation.event_revoke_preview",json!({"ruleId":input.rule_id,"revision":input.revision,
+            "fromMs":input.from_ms,"toMs":input.to_ms,"total":result["total"],"counted":result["counted"],"excluded":result["excluded"]}))?;
+    }
+    commit(tx)?;
+    Ok((NO_STORE, Json(result)))
+}
+
+async fn confirm_count(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<i64>,
+    Json(input): Json<RevokeInput>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
-    if input.from_ms >= input.to_ms {
-        return Err(invalid(
-            "request_moderation_range_invalid",
-            "the start must be before the end",
-            Value::Null,
-        ));
-    }
-    let reason = trimmed_reason(&input.reason)?;
     let conn = state.store.conn.lock().await;
-    if !input.confirm {
-        let (total, counted) =
-            events::count_by_rule(&conn, input.rule_id, input.from_ms, input.to_ms)?;
-        return Ok((
-            NO_STORE,
-            Json(json!({ "preview": true, "total": total, "counted": counted })),
-        ));
-    }
-    let revoked = events::revoke_by_rule(
-        &conn,
-        input.rule_id,
-        input.from_ms,
-        input.to_ms,
-        &reason,
-        admin.email(),
-        now_ms(),
-    )?;
+    let tx = write_tx(&conn)?;
+    let after = events::confirm_count(&tx, id, input.expected_version, now_ms())?;
     admin.audit(
-        &conn,
-        "request_moderation.event_revoke_by_rule",
-        json!({
-            "ruleId": input.rule_id,
-            "fromMs": input.from_ms,
-            "toMs": input.to_ms,
-            "reason": reason,
-            "revoked": revoked,
-        }),
+        &tx,
+        "request_moderation.confirm_count",
+        json!({"eventId":id}),
     )?;
-    Ok((
-        NO_STORE,
-        Json(json!({ "preview": false, "revoked": revoked })),
-    ))
+    commit(tx)?;
+    Ok((NO_STORE, Json(after)))
 }
 
 // --------------------------------------------------------------- categories
@@ -679,6 +782,10 @@ fn categories_view(state: &ServerState) -> Value {
                 "mode": c.mode,
                 "effectiveMode": snap.effective_mode(&c.key),
                 "modelBlockable": c.model_blockable,
+                "ruleCountPolicy":c.rule_count_policy,
+                "modelCountPolicy":c.model_count_policy,
+                "strictRules":snap.rules.rules.iter().filter(|r|r.def.category==c.key && r.def.tier==Tier::Strict).count(),
+                "signalRules":snap.rules.rules.iter().filter(|r|r.def.category==c.key && r.def.tier==Tier::Signal).count(),
                 "guardCategory": c.guard_category,
                 "sort": c.sort,
                 "revision": c.revision,
@@ -706,15 +813,17 @@ async fn create_category(
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
     {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         manage::create_category(&conn, &input, now_ms())?;
         admin.audit(
             &conn,
             "request_moderation.category_create",
             json!({ "key": input.key.trim().to_ascii_lowercase(), "name": input.name.trim() }),
         )?;
+        commit(conn)?;
     }
-    reload(&state).await;
+    state.request_moderation.reload(&state.store).await?;
     Ok((NO_STORE, Json(categories_view(&state))))
 }
 
@@ -727,15 +836,17 @@ async fn update_category(
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
     {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         let (before, after) = manage::update_category(&conn, &key, &input, now_ms())?;
         admin.audit(
             &conn,
             "request_moderation.category_update",
             json!({ "key": key, "before": before, "after": after }),
         )?;
+        commit(conn)?;
     }
-    reload(&state).await;
+    state.request_moderation.reload(&state.store).await?;
     Ok((NO_STORE, Json(categories_view(&state))))
 }
 
@@ -754,15 +865,17 @@ async fn delete_category(
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
     {
-        let conn = state.store.conn.lock().await;
+        let db = state.store.conn.lock().await;
+        let conn = write_tx(&db)?;
         manage::delete_category(&conn, &key, query.expected_revision, now_ms())?;
         admin.audit(
             &conn,
             "request_moderation.category_delete",
             json!({ "key": key }),
         )?;
+        commit(conn)?;
     }
-    reload(&state).await;
+    state.request_moderation.reload(&state.store).await?;
     Ok((NO_STORE, Json(categories_view(&state))))
 }
 
@@ -795,12 +908,15 @@ struct RuleView {
     updated_ms: i64,
     stats: Option<manage::RuleStats>,
     revoke_rate: i64,
+    live_revision: Option<i64>,
+    trial: Option<RuleDraft>,
+    trial_stats: Option<Value>,
 }
 
 fn rule_view(row: RuleRow, error: Option<String>, stats: Option<manage::RuleStats>) -> RuleView {
     let shipped = BUILTIN_RULES.iter().find(|b| b.db_key() == row.def.key);
     let builtin_update = match (shipped, row.builtin_revision) {
-        (Some(b), Some(from)) => row.builtin_modified && b.revision > from,
+        (Some(b), Some(from)) => b.revision > from,
         _ => false,
     };
     let revoke_rate = stats
@@ -809,6 +925,9 @@ fn rule_view(row: RuleRow, error: Option<String>, stats: Option<manage::RuleStat
         .unwrap_or(0);
     RuleView {
         id: row.def.id,
+        live_revision: row.live_revision,
+        trial: row.trial,
+        trial_stats: None,
         key: row.def.key,
         name: row.def.name,
         category: row.def.category,
@@ -849,12 +968,13 @@ async fn list_rules(
     admin(&state, &headers, peer).await?;
     let runtime = &state.request_moderation;
     let snap = runtime.snapshot();
-    let pending = runtime.pending_counts();
-    let (rows, mut stats) = {
+    runtime.activity.flush(&state.store).await;
+    let (rows, mut stats, mut trials) = {
         let conn = state.store.conn.lock().await;
         (
             mstore::load_rules(&conn)?,
-            manage::rule_stats(&conn, now_ms(), &pending)?,
+            manage::rule_stats(&conn, now_ms(), &runtime.pending_counts())?,
+            super::activity::trial_stats(&conn)?,
         )
     };
     let guard_stats = stats.remove(&super::GUARD_RULE_ID);
@@ -862,7 +982,9 @@ async fn list_rules(
         .into_iter()
         .map(|row| {
             let id = row.def.id;
-            rule_view(row, snap.rule_errors.get(&id).cloned(), stats.remove(&id))
+            let mut view = rule_view(row, snap.rule_errors.get(&id).cloned(), stats.remove(&id));
+            view.trial_stats = trials.remove(&id);
+            view
         })
         .collect();
     Ok((
@@ -892,18 +1014,14 @@ async fn create_rule(
     Json(input): Json<RuleInput>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
-    let row = {
-        let conn = state.store.conn.lock().await;
-        let row = manage::create_rule(&conn, &input.rule, input.activate, admin.email(), now_ms())?;
-        admin.audit(
-            &conn,
-            "request_moderation.rule_create",
-            json!({ "ruleId": row.def.id, "after": mstore::rule_snapshot(&row) }),
-        )?;
-        row
-    };
-    reload(&state).await;
-    Ok((NO_STORE, Json(rule_view(row, None, None))))
+    let view = rule_write(
+        &state,
+        &admin,
+        None,
+        RuleEdit::Save(input.rule, input.activate),
+    )
+    .await?;
+    Ok((NO_STORE, Json(view)))
 }
 
 #[derive(Deserialize)]
@@ -915,35 +1033,96 @@ struct RuleUpdateInput {
     activate: bool,
 }
 
-/// Runs a rule write that returns (before, after), audits and reloads.
+/// Prepare and compile before taking the write transaction. The policy version
+/// protects the entire candidate (including categories and sibling rules).
 async fn rule_write(
     state: &ServerState,
     admin: &Admin,
-    action: &str,
-    write: impl FnOnce(&Connection, &str, i64) -> Result<(RuleRow, RuleRow), AppError>,
+    expected: Option<(i64, i64)>,
+    edit: RuleEdit,
 ) -> Result<RuleView, AppError> {
-    let after = {
-        let conn = state.store.conn.lock().await;
-        let (before, after) = write(&conn, admin.email(), now_ms())?;
-        admin.audit(
-            &conn,
-            action,
-            json!({
-                "ruleId": after.def.id,
-                "before": mstore::rule_snapshot(&before),
-                "after": mstore::rule_snapshot(&after),
-            }),
-        )?;
-        after
+    let runtime = &state.request_moderation;
+    let _guard = runtime.reload_lock.lock().await;
+    let now = now_ms();
+    let action = edit.action(expected.is_none());
+    let (settings, categories, mut rows, before, after) = {
+        let db = state.store.conn.lock().await;
+        let conn = db
+            .transaction()
+            .map_err(crate::market_wallet_policy::db_error(
+                "read policy for rule change",
+            ))?;
+        let settings = mstore::load_settings(&conn)?;
+        let categories = mstore::load_categories(&conn)?;
+        let mut rows = mstore::load_rules(&conn)?;
+        let before = if let Some((id, revision)) = expected {
+            let index = rows
+                .iter()
+                .position(|r| r.def.id == id)
+                .ok_or_else(|| AppError::NotFound("rule not found".into()))?;
+            let row = rows.remove(index);
+            if row.def.revision != revision {
+                return Err(manage::conflict("rule", row.def.revision));
+            }
+            Some(row)
+        } else {
+            if rows.len() >= super::rules::MAX_RULES {
+                return Err(invalid(
+                    "request_moderation_rule_limit",
+                    "rule limit reached",
+                    Value::Null,
+                ));
+            }
+            None
+        };
+        let after = manage::prepare_rule(&conn, before.as_ref(), edit, admin.email(), now)?;
+        commit(conn)?;
+        (settings, categories, rows, before, after)
     };
-    reload(state).await;
-    let error = state
-        .request_moderation
-        .snapshot()
-        .rule_errors
-        .get(&after.def.id)
-        .cloned();
-    Ok(rule_view(after, error, None))
+    if action != "delete" {
+        // Even edits to disabled rules must be valid before being persisted.
+        let target = after
+            .trial
+            .as_ref()
+            .map(|t| t.trial_def(&after))
+            .unwrap_or_else(|| after.def.clone());
+        tokio::task::spawn_blocking(move || super::rules::validate(&target))
+            .await
+            .map_err(|error| AppError::Internal(format!("validate rule: {error}")))?
+            .map_err(|e| manage::rule_invalid(&e))?;
+        rows.push(after.clone());
+    }
+    rows.sort_by(|a, b| {
+        a.def
+            .category
+            .cmp(&b.def.category)
+            .then(a.def.id.cmp(&b.def.id))
+    });
+    let compiled = super::compile_rows(settings.ruleset_version + 1, rows).await?;
+    let current = runtime.snapshot();
+    for (id, error) in &compiled.errors {
+        if *id == after.def.id || current.rule_errors.get(id) != Some(error) {
+            return Err(invalid(
+                "request_moderation_rule_invalid",
+                error.clone(),
+                json!({"ruleId":id}),
+            ));
+        }
+    }
+    let db = state.store.conn.lock().await;
+    let tx = write_tx(&db)?;
+    let version = mstore::load_settings(&tx)?.ruleset_version;
+    if version != settings.ruleset_version {
+        return Err(manage::conflict("policy", version));
+    }
+    manage::persist(&tx, &after, action, admin.email(), now)?;
+    admin.audit(&tx,&format!("request_moderation.rule_{action}"),json!({
+        "ruleId":after.def.id,"before":before.as_ref().map(mstore::rule_snapshot),"after":mstore::rule_snapshot(&after),
+    }))?;
+    let updated = mstore::load_settings(&tx)?;
+    commit(tx)?;
+    runtime.install(updated, categories, compiled);
+    Ok(rule_view(after, None, None))
 }
 
 async fn update_rule(
@@ -957,18 +1136,8 @@ async fn update_rule(
     let view = rule_write(
         &state,
         &admin,
-        "request_moderation.rule_update",
-        |conn, actor, now| {
-            manage::update_rule(
-                conn,
-                id,
-                input.expected_revision,
-                &input.rule,
-                input.activate,
-                actor,
-                now,
-            )
-        },
+        Some((id, input.expected_revision)),
+        RuleEdit::Save(input.rule, input.activate),
     )
     .await?;
     Ok((NO_STORE, Json(view)))
@@ -992,10 +1161,8 @@ async fn set_rule_status(
     let view = rule_write(
         &state,
         &admin,
-        "request_moderation.rule_status",
-        |conn, actor, now| {
-            manage::set_rule_status(conn, id, input.expected_revision, input.status, actor, now)
-        },
+        Some((id, input.expected_revision)),
+        RuleEdit::Status(input.status),
     )
     .await?;
     Ok((NO_STORE, Json(view)))
@@ -1009,17 +1176,13 @@ async fn delete_rule(
     Query(query): Query<ExpectedRevision>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
-    {
-        let conn = state.store.conn.lock().await;
-        let before =
-            manage::delete_rule(&conn, id, query.expected_revision, admin.email(), now_ms())?;
-        admin.audit(
-            &conn,
-            "request_moderation.rule_delete",
-            json!({ "ruleId": id, "before": mstore::rule_snapshot(&before) }),
-        )?;
-    }
-    reload(&state).await;
+    rule_write(
+        &state,
+        &admin,
+        Some((id, query.expected_revision)),
+        RuleEdit::Delete,
+    )
+    .await?;
     Ok((NO_STORE, Json(json!({ "deleted": id }))))
 }
 
@@ -1027,6 +1190,42 @@ async fn delete_rule(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RevisionInput {
     expected_revision: i64,
+}
+
+async fn publish_rule(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<i64>,
+    Json(input): Json<RevisionInput>,
+) -> Result<impl IntoResponse, AppError> {
+    let admin = admin(&state, &headers, peer).await?;
+    let view = rule_write(
+        &state,
+        &admin,
+        Some((id, input.expected_revision)),
+        RuleEdit::Publish,
+    )
+    .await?;
+    Ok((NO_STORE, Json(view)))
+}
+
+async fn discard_rule(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<i64>,
+    Json(input): Json<RevisionInput>,
+) -> Result<impl IntoResponse, AppError> {
+    let admin = admin(&state, &headers, peer).await?;
+    let view = rule_write(
+        &state,
+        &admin,
+        Some((id, input.expected_revision)),
+        RuleEdit::Discard,
+    )
+    .await?;
+    Ok((NO_STORE, Json(view)))
 }
 
 async fn restore_default(
@@ -1040,17 +1239,8 @@ async fn restore_default(
     let view = rule_write(
         &state,
         &admin,
-        "request_moderation.rule_restore_default",
-        |conn, actor, now| {
-            manage::reset_builtin(
-                conn,
-                id,
-                input.expected_revision,
-                "restore_default",
-                actor,
-                now,
-            )
-        },
+        Some((id, input.expected_revision)),
+        RuleEdit::Restore,
     )
     .await?;
     Ok((NO_STORE, Json(view)))
@@ -1067,17 +1257,8 @@ async fn adopt_builtin(
     let view = rule_write(
         &state,
         &admin,
-        "request_moderation.rule_adopt_builtin",
-        |conn, actor, now| {
-            manage::reset_builtin(
-                conn,
-                id,
-                input.expected_revision,
-                "adopt_builtin",
-                actor,
-                now,
-            )
-        },
+        Some((id, input.expected_revision)),
+        RuleEdit::Adopt,
     )
     .await?;
     Ok((NO_STORE, Json(view)))
@@ -1127,17 +1308,8 @@ async fn rollback_rule(
     let view = rule_write(
         &state,
         &admin,
-        "request_moderation.rule_rollback",
-        |conn, actor, now| {
-            manage::rollback_rule(
-                conn,
-                id,
-                input.expected_revision,
-                input.target_revision,
-                actor,
-                now,
-            )
-        },
+        Some((id, input.expected_revision)),
+        RuleEdit::Rollback(input.target_revision),
     )
     .await?;
     Ok((NO_STORE, Json(view)))
@@ -1152,10 +1324,6 @@ fn compile_draft(conn: &Connection, draft: &RuleDraft, id: i64) -> Result<RuleDe
     def.id = id;
     def.key = format!("draft:{id}");
     def.status = RuleStatus::Active;
-    let (_, errors) = RuleSet::compile(0, vec![def.clone()]);
-    if let Some((_, error)) = errors.first() {
-        return Err(manage::rule_invalid(error));
-    }
     Ok(def)
 }
 
@@ -1173,9 +1341,13 @@ fn defs_with(snapshot: &super::Snapshot, replace: Option<&RuleDef>) -> Vec<RuleD
 }
 
 async fn compile_blocking(defs: Vec<RuleDef>) -> Result<RuleSet, AppError> {
-    tokio::task::spawn_blocking(move || RuleSet::compile(0, defs).0)
+    let (set, errors) = tokio::task::spawn_blocking(move || RuleSet::compile(0, defs))
         .await
-        .map_err(|error| AppError::Internal(format!("compile moderation rules: {error}")))
+        .map_err(|error| AppError::Internal(format!("compile moderation rules: {error}")))?;
+    if let Some((_, error)) = errors.first() {
+        return Err(manage::rule_invalid(error));
+    }
+    Ok(set)
 }
 
 #[derive(Deserialize)]
@@ -1220,12 +1392,21 @@ async fn test_rules(
     let norm = normalize(&cut);
     let names = category_names(&snap);
     let mut outcome = Expect::Allow;
-    let hits: Vec<Value> = set
-        .evaluate(&norm)
-        .into_iter()
-        .map(|hit| {
-            let def = &set.rules[hit.rule].def;
+    let mut block_category = None;
+    let mut signal = false;
+    let mut observation = false;
+    // A trial can match alongside its own live revision, just as at ingress.
+    let trial = input.rule.is_none().then_some(&snap.trials);
+    let hits: Vec<Value> = std::iter::once(set).chain(trial)
+        .flat_map(|set|set.evaluate(&norm).into_iter().map(move |hit| (&set.rules[hit.rule].def,hit)))
+        .map(|(def,hit)| {
             let counts = hit.matched() && def.status != RuleStatus::Disabled;
+            if counts {
+                if def.status==RuleStatus::Trial {observation=true;}
+                else if def.tier==Tier::Signal {signal=true;}
+                else if snap.effective_mode(&def.category)==Mode::Enforce {block_category.get_or_insert(def.category.clone());}
+                else {observation=true;}
+            }
             if counts && def.status == RuleStatus::Active {
                 match def.tier {
                     Tier::Strict => outcome = Expect::Block,
@@ -1251,6 +1432,7 @@ async fn test_rules(
                 .collect();
             json!({
                 "ruleId": def.id,
+                "revision":def.revision,
                 "ruleName": def.name,
                 "category": def.category,
                 "categoryName": names.get(&def.category).cloned().unwrap_or_else(|| def.category.clone()),
@@ -1269,6 +1451,11 @@ async fn test_rules(
             "truncated": truncated,
             // What active rules alone decide; trial hits are only recorded.
             "outcome": outcome,
+            "simulation":if snap.settings.mode==Mode::Off {"off"}
+                else if block_category.is_some() {"block"}
+                else if snap.guard.is_some() && (signal || snap.settings.guard_scope==GuardScope::All) {"review"}
+                else if observation {"observe"} else {"allow"},
+            "countPolicy":block_category.as_deref().and_then(|c|snap.category(c)).map(|c|c.rule_count_policy),
             "hits": hits,
         })),
     ))
@@ -1355,9 +1542,9 @@ async fn check_samples(
     let draft_id = draft.id;
     let before_defs = defs_with(&snap, None);
     let after_defs = defs_with(&snap, Some(&draft));
+    let before = compile_blocking(before_defs).await?;
+    let after = compile_blocking(after_defs).await?;
     let report = tokio::task::spawn_blocking(move || {
-        let before = RuleSet::compile(0, before_defs).0;
-        let after = RuleSet::compile(0, after_defs).0;
         let mut changed = Vec::new();
         let mut draft_hits = 0usize;
         let mut wrong_after = 0usize;
@@ -1453,24 +1640,47 @@ async fn replay_rule(
             .open(&ciphertext, &nonce, &evidence_aad(&request_id), version)
         {
             Ok(plain) => {
-                let evidence: Evidence = serde_json::from_str(&plain).unwrap_or_default();
+                let Ok(evidence) = serde_json::from_str::<Evidence>(&plain) else {
+                    unreadable += 1;
+                    continue;
+                };
                 let snippets: Vec<Zeroizing<String>> = evidence
                     .snippets
                     .into_iter()
-                    .filter(|s| s.rule_id == id)
+                    .filter(|s| {
+                        !s.redacted
+                            && (s.rule_id == id || s.revisions.iter().any(|(rule, _)| *rule == id))
+                    })
                     .map(|s| Zeroizing::new(s.text))
                     .collect();
-                texts.push((event_id, request_id, created_ms, action, snippets));
+                texts.push((
+                    event_id,
+                    request_id,
+                    created_ms,
+                    action,
+                    snippets,
+                    evidence.truncated,
+                ));
             }
             Err(_) => unreadable += 1,
         }
     }
+    let set = compile_blocking(vec![def]).await?;
     let report = tokio::task::spawn_blocking(move || {
-        let set = RuleSet::compile(0, vec![def]).0;
         let total = texts.len();
         let mut lost = Vec::new();
         let mut lost_count = 0usize;
-        for (event_id, request_id, created_ms, action, snippets) in &texts {
+        let mut insufficient = 0;
+        let mut truncated = 0;
+        for (event_id, request_id, created_ms, action, snippets, cut) in &texts {
+            if *cut {
+                truncated += 1;
+                continue;
+            }
+            if snippets.is_empty() {
+                insufficient += 1;
+                continue;
+            }
             let still = snippets
                 .iter()
                 .any(|text| set.evaluate(&normalize(text)).iter().any(|h| h.matched()));
@@ -1488,7 +1698,8 @@ async fn replay_rule(
         }
         json!({
             "total": total,
-            "stillMatch": total - lost_count,
+            "stillMatch": total - lost_count - insufficient - truncated,
+            "insufficient":insufficient,"truncated":truncated,
             "noLongerMatch": lost_count,
             "items": lost,
         })
@@ -1570,6 +1781,8 @@ struct SampleInput {
     #[serde(default)]
     event_id: Option<i64>,
     #[serde(default)]
+    retain_event: bool,
+    #[serde(default)]
     note: String,
 }
 
@@ -1597,7 +1810,24 @@ async fn create_sample(
             json!({ "field": "category" }),
         ));
     }
-    let conn = state.store.conn.lock().await;
+    let db = state.store.conn.lock().await;
+    let conn = write_tx(&db)?;
+    if let Some(id) = input.event_id {
+        if !input.retain_event {
+            return Err(invalid(
+                "request_moderation_retention_required",
+                "confirm long-term retention",
+                Value::Null,
+            ));
+        }
+        if input.text.is_some() && events::sealed_evidence(&conn, id)?.is_none() {
+            return Err(not_found(
+                "request_moderation_evidence_expired",
+                "evidence expired",
+                Value::Null,
+            ));
+        }
+    }
     let text: Zeroizing<String> = match (&input.text, input.event_id) {
         (Some(text), _) => Zeroizing::new(text.trim().to_string()),
         (None, Some(event_id)) => {
@@ -1632,6 +1862,7 @@ async fn create_sample(
             json!({ "field": "text", "max": manage::MAX_SAMPLE_CHARS }),
         ));
     }
+    let text = Zeroizing::new(super::redact::redact(&text));
     let (ciphertext, nonce) = runtime.ring().seal(&text, &sample_aad(&category))?;
     let sealed = (ciphertext, nonce, runtime.ring().version);
     let id = manage::insert_sample(
@@ -1654,6 +1885,7 @@ async fn create_sample(
             "sourceEventId": input.event_id,
         }),
     )?;
+    commit(conn)?;
     Ok((NO_STORE, Json(json!({ "id": id }))))
 }
 
@@ -1664,7 +1896,8 @@ async fn delete_sample(
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin(&state, &headers, peer).await?;
-    let conn = state.store.conn.lock().await;
+    let db = state.store.conn.lock().await;
+    let conn = write_tx(&db)?;
     if !manage::delete_sample(&conn, id)? {
         return Err(AppError::NotFound("sample not found".into()));
     }
@@ -1673,6 +1906,7 @@ async fn delete_sample(
         "request_moderation.sample_delete",
         json!({ "sampleId": id }),
     )?;
+    commit(conn)?;
     Ok((NO_STORE, Json(json!({ "deleted": id }))))
 }
 
@@ -1704,18 +1938,29 @@ async fn share_events(
             json!({ "shareId": share_id }),
         ));
     }
-    let page = {
+    let (page, blocks, accounts, revoked) = {
         let conn = state.store.conn.lock().await;
-        events::share_list(&conn, &share_id, query.cursor.as_deref(), query.limit)?
+        let (blocks,accounts,revoked)=conn.query_row("SELECT COUNT(*),COUNT(DISTINCT user_id),COUNT(revoked_ms)
+            FROM request_moderation_events WHERE share_id=?1 AND action='blocked' AND created_ms>?2",
+            crate::db::params![share_id,now_ms()-7*mstore::DAY_MS],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))
+            .map_err(crate::market_wallet_policy::db_error("read Share block summary"))?;
+        (
+            events::share_list(&conn, &share_id, query.cursor.as_deref(), query.limit)?,
+            blocks,
+            accounts,
+            revoked,
+        )
     };
-    let names = category_names(&state.request_moderation.snapshot());
+    let snap = state.request_moderation.snapshot();
+    let names = category_names(&snap);
     let items: Vec<Value> = page
         .items
         .into_iter()
         .map(|e| {
-            let name = names
-                .get(&e.category)
-                .cloned()
+            let name = e
+                .category_name_snapshot
+                .clone()
+                .or_else(|| names.get(&e.category).cloned())
                 .unwrap_or_else(|| e.category.clone());
             let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
             v["categoryName"] = json!(name);
@@ -1724,7 +1969,10 @@ async fn share_events(
         .collect();
     Ok((
         NO_STORE,
-        Json(json!({ "items": items, "nextCursor": page.next_cursor })),
+        Json(
+            json!({ "items": items, "nextCursor": page.next_cursor,"summary":{"blocks":blocks,"accounts":accounts,"revoked":revoked,
+            "mode":snap.settings.mode,"forceObserve":snap.settings.force_observe,"guard":snap.guard.is_some()} }),
+        ),
     ))
 }
 
@@ -1753,9 +2001,10 @@ async fn own_events(
         .items
         .into_iter()
         .map(|e| {
-            let name = names
-                .get(&e.category)
-                .cloned()
+            let name = e
+                .category_name_snapshot
+                .clone()
+                .or_else(|| names.get(&e.category).cloned())
                 .unwrap_or_else(|| e.category.clone());
             let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
             v["categoryName"] = json!(name);

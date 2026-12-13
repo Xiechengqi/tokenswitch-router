@@ -13,12 +13,10 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use super::{Block, Ingress, ModerationRequest, ModerationRuntime, Verdict};
-use crate::store::AppStore;
 
 /// The error code every protocol carries for a blocked request.
 pub const BLOCKED_CODE: &str = "tokenswitch_content_policy_blocked";
-const BLOCKED_MESSAGE: &str =
-    "This request was blocked by the Router content policy and was not sent to any model.";
+const BLOCKED_MESSAGE: &str = "This request was blocked by the Router content policy before forwarding to the requested provider.";
 
 /// Request extension: this request was already judged (and allowed) by an
 /// earlier ingress in the same Router process.
@@ -55,26 +53,23 @@ impl ModerationRuntime {
 /// response as is, without forwarding.
 pub async fn check(
     runtime: &std::sync::Arc<ModerationRuntime>,
-    store: &AppStore,
     request: Ingested<'_>,
 ) -> Option<Response> {
     let verdict = runtime
-        .moderate(
-            store,
-            ModerationRequest {
-                request_id: request.request_id,
-                ingress: request.ingress,
-                method: request.method,
-                path: request.path,
-                content_type: request.content_type,
-                body: request.body,
-                model: request.model,
-                user_id: request.user_id,
-                gateway_id: request.gateway_id,
-                share_id: request.share_id,
-                share_name: request.share_name,
-            },
-        )
+        .moderate(ModerationRequest {
+            request_id: request.request_id,
+            ingress: request.ingress,
+            app: request.app,
+            method: request.method,
+            path: request.path,
+            content_type: request.content_type,
+            body: request.body,
+            model: request.model,
+            user_id: request.user_id,
+            gateway_id: request.gateway_id,
+            share_id: request.share_id,
+            share_name: request.share_name,
+        })
         .await;
     match verdict {
         Verdict::Allow => None,
@@ -106,6 +101,13 @@ pub fn blocked_response(app: &str, block: &Block) -> Response {
         "x-tokenswitch-error-code",
         HeaderValue::from_static(BLOCKED_CODE),
     );
+    if let Ok(id) = HeaderValue::from_str(&block.request_id) {
+        headers.insert("x-tokenswitch-request-id", id.clone());
+        headers.insert("x-request-id", id);
+    }
+    if app == "claude" {
+        headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    }
     response
         .extensions_mut()
         .insert(crate::proxy_request_body::LocalIngressFailure);
@@ -142,6 +144,8 @@ fn blocked_body(app: &str, block: &Block) -> Value {
                     "metadata": {
                         "code": BLOCKED_CODE,
                         "category": block.category,
+                        "categoryName": block.category_name,
+                        "upstreamSent": "false",
                         "requestId": block.request_id,
                     },
                 }],

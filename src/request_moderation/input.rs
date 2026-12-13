@@ -6,8 +6,58 @@
 //! user turn (`<system-reminder>`, AGENTS.md instructions, environment
 //! context) are left out. Images and files are counted as not covered.
 
-use serde::Serialize;
-use serde_json::Value;
+use super::normalize::{HEAD_BYTES, TAIL_BYTES};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+
+#[derive(Deserialize, Default)]
+struct Fields<'a> {
+    #[serde(borrow)]
+    messages: Option<&'a RawValue>,
+    input: Option<&'a RawValue>,
+    contents: Option<&'a RawValue>,
+    prompt: Option<&'a RawValue>,
+    image: Option<&'a RawValue>,
+    images: Option<&'a RawValue>,
+}
+#[derive(Deserialize, Default)]
+struct Item<'a> {
+    #[serde(borrow)]
+    role: Option<&'a RawValue>,
+    #[serde(rename = "type")]
+    kind: Option<&'a RawValue>,
+    content: Option<&'a RawValue>,
+    parts: Option<&'a RawValue>,
+    text: Option<&'a RawValue>,
+    thought: Option<&'a RawValue>,
+    #[serde(rename = "inlineData", alias = "inline_data")]
+    inline: Option<&'a RawValue>,
+    #[serde(rename = "fileData", alias = "file_data")]
+    file: Option<&'a RawValue>,
+    #[serde(rename = "mimeType", alias = "mime_type")]
+    mime: Option<&'a RawValue>,
+}
+
+fn string(raw: &RawValue) -> Option<Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+    serde_json::from_str::<Text>(raw.get()).ok().map(|v| v.0)
+}
+
+fn list(raw: &RawValue) -> Vec<&RawValue> {
+    serde_json::from_str(raw.get()).unwrap_or_default()
+}
+fn item(raw: &RawValue) -> Item<'_> {
+    serde_json::from_str(raw.get()).unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Chat,
+    Responses,
+    Gemini,
+}
 
 /// What the extractor found and what it could not check.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -97,48 +147,37 @@ pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]
         out.coverage.missing = Some("empty_body");
         return out.finish();
     }
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+    // Borrow JSON ranges. Ignore large image data, tool outputs and past
+    // turns without materializing a Value tree or copying their strings.
+    let Ok(object) = serde_json::from_slice::<Fields>(body) else {
         out.coverage.missing = Some("unparsed_body");
         return out.finish();
     };
-    let Some(object) = value.as_object() else {
-        out.coverage.missing = Some("unparsed_body");
-        return out.finish();
-    };
-    // Every known field is read, not only the first one present: the
-    // upstream ignores the fields its protocol does not use, so judging only
-    // `messages` would let `"messages": []` hide a Responses `input`.
     let mut known = false;
-    if let Some(messages) = object.get("messages").and_then(Value::as_array) {
-        // OpenAI Chat Completions and Anthropic Messages.
+    for (raw, format) in [
+        (object.messages, Format::Chat),
+        (object.input, Format::Responses),
+        (object.contents, Format::Gemini),
+    ] {
+        let Some(raw) = raw else { continue };
         known = true;
-        out.chat_messages(messages);
-    }
-    if let Some(input) = object.get("input") {
-        // OpenAI Responses.
-        known = true;
-        out.responses_input(input);
-    }
-    if let Some(contents) = object.get("contents") {
-        // Gemini generateContent.
-        known = true;
-        out.gemini_contents(contents);
-    }
-    if let Some(prompt) = object.get("prompt") {
-        // Image generation and legacy completions.
-        known = true;
-        match prompt {
-            Value::String(text) => out.push_text(text),
-            Value::Array(items) => {
-                for item in items {
-                    if let Some(text) = item.as_str() {
-                        out.push_text(text);
-                    }
-                }
-            }
+        match raw.get().as_bytes().first() {
+            Some(b'[') => out.turn(&list(raw), format),
+            Some(b'{') if matches!(format, Format::Gemini) => out.turn(&[raw], format),
+            Some(b'"') if matches!(format, Format::Responses) => out.push_string(raw),
             _ => {}
         }
-        if object.get("image").is_some() || object.get("images").is_some() {
+    }
+    if let Some(prompt) = object.prompt {
+        known = true;
+        if prompt.get().starts_with('[') {
+            for raw in list(prompt) {
+                out.push_string(raw);
+            }
+        } else {
+            out.push_string(prompt);
+        }
+        if object.image.is_some() || object.images.is_some() {
             out.coverage.images += 1;
         }
     }
@@ -151,14 +190,54 @@ pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]
 #[derive(Default)]
 struct Collector {
     text: String,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
     coverage: Coverage,
 }
 
 impl Collector {
-    fn finish(self) -> Extracted {
+    fn finish(mut self) -> Extracted {
+        self.coverage.truncated = self.total > HEAD_BYTES + TAIL_BYTES;
+        if self.coverage.truncated {
+            self.text.push('\n');
+            // At most three continuation bytes can precede the first character.
+            while self.tail.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                self.tail.pop_front();
+            }
+        }
+        self.text.push_str(
+            std::str::from_utf8(self.tail.make_contiguous()).expect("aligned UTF-8 tail"),
+        );
         Extracted::Text {
             text: self.text,
             coverage: self.coverage,
+        }
+    }
+
+    fn append(&mut self, text: &str) {
+        let mut n = HEAD_BYTES.saturating_sub(self.total).min(text.len());
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.total += text.len();
+        self.text.push_str(&text[..n]);
+        let bytes = &text.as_bytes()[n..];
+        // Keep the whole boundary character until truncation actually happens.
+        let max = if self.total > HEAD_BYTES + TAIL_BYTES {
+            TAIL_BYTES
+        } else {
+            TAIL_BYTES + 3
+        };
+        let discard = (self.tail.len() + bytes.len())
+            .saturating_sub(max)
+            .min(self.tail.len());
+        self.tail.drain(..discard);
+        self.tail.extend(&bytes[bytes.len().saturating_sub(max)..]);
+    }
+
+    fn push_string(&mut self, raw: &RawValue) {
+        if let Some(s) = string(raw) {
+            self.push_text(&s);
         }
     }
 
@@ -168,184 +247,129 @@ impl Collector {
         if trimmed.is_empty() {
             return;
         }
-        self.coverage.texts += 1;
-        if !self.text.is_empty() {
-            self.text.push('\n');
+        if self.total != 0 {
+            self.append("\n");
         }
-        self.text.push_str(trimmed);
+        self.coverage.texts += 1;
+        self.append(trimmed);
     }
 
-    /// `messages`: user messages after the last assistant message. Trailing
-    /// assistant messages are a prefill: they are judged too, together with
-    /// the user turn before them.
-    fn chat_messages(&mut self, messages: &[Value]) {
-        let is_model = |message: &Value| matches!(role(message), Some("assistant" | "model"));
-        let (start, end) = current_turn(messages, is_model, is_model);
-        for (index, message) in messages.iter().enumerate().skip(start) {
-            if index < end && role(message) != Some("user") {
+    fn turn(&mut self, items: &[&RawValue], format: Format) {
+        // Walk backwards only as far as the previous model output. A
+        // trailing assistant prefill is part of the current turn.
+        let mut prefill = true;
+        let mut start = 0;
+        for (i, raw) in items.iter().enumerate().rev() {
+            let msg = item(raw);
+            let role = msg.role.and_then(string);
+            let kind = msg.kind.and_then(string);
+            let (model, can_prefill) = match format {
+                Format::Chat => {
+                    let m = matches!(role.as_deref(), Some("assistant" | "model"));
+                    (m, m)
+                }
+                Format::Gemini => {
+                    let m = role.as_deref() == Some("model");
+                    (m, m)
+                }
+                Format::Responses => {
+                    let m = role.as_deref() == Some("assistant");
+                    (
+                        m || matches!(
+                            kind.as_deref(),
+                            Some(
+                                "function_call"
+                                    | "custom_tool_call"
+                                    | "local_shell_call"
+                                    | "reasoning"
+                                    | "web_search_call"
+                                    | "file_search_call"
+                                    | "computer_call"
+                                    | "image_generation_call"
+                                    | "code_interpreter_call"
+                                    | "mcp_call"
+                            )
+                        ),
+                        m && matches!(kind.as_deref(), None | Some("message")),
+                    )
+                }
+            };
+            if prefill && can_prefill {
                 continue;
             }
-            match message.get("content") {
-                Some(Value::String(text)) => self.push_text(text),
-                Some(Value::Array(parts)) => {
-                    for part in parts {
-                        self.content_part(part);
-                    }
-                }
-                _ => {}
+            if model {
+                start = i + 1;
+                break;
             }
+            prefill = false;
         }
-    }
-
-    /// Responses `input`: a string, or items after the last model output.
-    fn responses_input(&mut self, input: &Value) {
-        match input {
-            Value::String(text) => self.push_text(text),
-            Value::Array(items) => {
-                let is_prefill = |item: &Value| {
-                    role(item) == Some("assistant")
+        for raw in &items[start..] {
+            let msg = item(raw);
+            let role = msg.role.and_then(string);
+            let content = match format {
+                Format::Gemini if matches!(role.as_deref(), None | Some("user" | "model")) => {
+                    msg.parts
+                }
+                Format::Chat if matches!(role.as_deref(), Some("user" | "model" | "assistant")) => {
+                    msg.content
+                }
+                Format::Responses
+                    if matches!(role.as_deref(), Some("user" | "assistant"))
                         && matches!(
-                            item.get("type").and_then(Value::as_str),
+                            msg.kind.and_then(string).as_deref(),
                             None | Some("message")
-                        )
-                };
-                let (start, end) = current_turn(items, is_model_output_item, is_prefill);
-                for (index, item) in items.iter().enumerate().skip(start) {
-                    let kind = item.get("type").and_then(Value::as_str);
-                    let wanted = if index < end {
-                        role(item) == Some("user")
-                    } else {
-                        is_prefill(item)
-                    };
-                    if !matches!(kind, None | Some("message")) || !wanted {
-                        continue;
+                        ) =>
+                {
+                    msg.content
+                }
+                _ => continue,
+            };
+            let Some(content) = content else {
+                continue;
+            };
+            if content.get().starts_with('"') {
+                self.push_string(content);
+                continue;
+            }
+            for raw in list(content) {
+                if raw.get().starts_with('"') {
+                    self.push_string(raw);
+                    continue;
+                }
+                let part = item(raw);
+                if matches!(format, Format::Gemini) {
+                    if let Some(text) = part.text {
+                        if part.thought.is_none_or(|t| t.get() != "true") {
+                            self.push_string(text);
+                        }
+                    } else if let Some(media) = part.inline.or(part.file) {
+                        if item(media)
+                            .mime
+                            .and_then(string)
+                            .is_some_and(|m| m.starts_with("image/"))
+                        {
+                            self.coverage.images += 1;
+                        } else {
+                            self.coverage.files += 1;
+                        }
                     }
-                    match item.get("content") {
-                        Some(Value::String(text)) => self.push_text(text),
-                        Some(Value::Array(parts)) => {
-                            for part in parts {
-                                self.content_part(part);
+                } else {
+                    match part.kind.and_then(string).as_deref() {
+                        Some("text" | "input_text" | "output_text") => {
+                            if let Some(text) = part.text {
+                                self.push_string(text);
                             }
+                        }
+                        Some("image" | "image_url" | "input_image") => self.coverage.images += 1,
+                        Some("document" | "file" | "input_file" | "input_audio" | "audio") => {
+                            self.coverage.files += 1
                         }
                         _ => {}
                     }
                 }
             }
-            _ => {}
         }
     }
-
-    /// Gemini `contents`: user contents after the last `model` content.
-    fn gemini_contents(&mut self, contents: &Value) {
-        let items: Vec<&Value> = match contents {
-            Value::Array(items) => items.iter().collect(),
-            Value::Object(_) => vec![contents],
-            _ => return,
-        };
-        let is_model = |item: &&Value| role(item) == Some("model");
-        let (start, end) = current_turn(&items, is_model, is_model);
-        for (index, item) in items.iter().enumerate().skip(start) {
-            if index < end && !matches!(role(item), None | Some("user")) {
-                continue;
-            }
-            let Some(parts) = item.get("parts").and_then(Value::as_array) else {
-                continue;
-            };
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if part.get("thought").and_then(Value::as_bool) != Some(true) {
-                        self.push_text(text);
-                    }
-                } else if part.get("inlineData").is_some()
-                    || part.get("inline_data").is_some()
-                    || part.get("fileData").is_some()
-                    || part.get("file_data").is_some()
-                {
-                    let mime = part
-                        .get("inlineData")
-                        .or_else(|| part.get("inline_data"))
-                        .or_else(|| part.get("fileData"))
-                        .or_else(|| part.get("file_data"))
-                        .and_then(|data| data.get("mimeType").or_else(|| data.get("mime_type")))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if mime.starts_with("image/") {
-                        self.coverage.images += 1;
-                    } else {
-                        self.coverage.files += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    /// One part of an OpenAI or Anthropic content array.
-    fn content_part(&mut self, part: &Value) {
-        if let Some(text) = part.as_str() {
-            self.push_text(text);
-            return;
-        }
-        match part.get("type").and_then(Value::as_str) {
-            Some("text" | "input_text" | "output_text") => {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    self.push_text(text);
-                }
-            }
-            Some("image" | "image_url" | "input_image") => self.coverage.images += 1,
-            Some("document" | "file" | "input_file" | "input_audio" | "audio") => {
-                self.coverage.files += 1
-            }
-            // tool_result, tool_use, thinking, function outputs, etc.
-            _ => {}
-        }
-    }
-}
-
-/// The current turn as `(start, end)`: `items[start..end]` is the user turn,
-/// `items[end..]` a trailing prefill. A prefill (model-role items at the very
-/// end) does not end the turn: without this, `[user, assistant]` would leave
-/// nothing to judge while the model still answers that user message.
-fn current_turn<T>(
-    items: &[T],
-    is_model: impl Fn(&T) -> bool,
-    is_prefill: impl Fn(&T) -> bool,
-) -> (usize, usize) {
-    let mut end = items.len();
-    while end > 0 && is_prefill(&items[end - 1]) {
-        end -= 1;
-    }
-    let start = items[..end]
-        .iter()
-        .rposition(is_model)
-        .map_or(0, |index| index + 1);
-    (start, end)
-}
-
-fn role(value: &Value) -> Option<&str> {
-    value.get("role").and_then(Value::as_str)
-}
-
-/// Responses items the model produced: an assistant message, a tool call,
-/// reasoning. The user turn starts after the last of them.
-fn is_model_output_item(item: &Value) -> bool {
-    if role(item) == Some("assistant") {
-        return true;
-    }
-    matches!(
-        item.get("type").and_then(Value::as_str),
-        Some(
-            "function_call"
-                | "custom_tool_call"
-                | "local_shell_call"
-                | "reasoning"
-                | "web_search_call"
-                | "file_search_call"
-                | "computer_call"
-                | "image_generation_call"
-                | "code_interpreter_call"
-                | "mcp_call"
-        )
-    )
 }
 
 /// Drops `<tag>…</tag>` blocks clients inject into the user turn. Only closed
@@ -355,10 +379,14 @@ pub fn strip_injected(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('<') {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = text.to_string();
+    let mut out = Cow::Borrowed(text);
     for tag in INJECTED_BLOCKS {
         let open = format!("<{tag}");
         let close = format!("</{tag}>");
+        // Append each retained range once. Removing each tag in place
+        // would repeatedly shift the rest of a long input.
+        let mut kept = String::new();
+        let mut last = 0;
         let mut from = 0;
         while let Some(found) = out[from..].find(&open) {
             let start = from + found;
@@ -372,21 +400,31 @@ pub fn strip_injected(text: &str) -> std::borrow::Cow<'_, str> {
                 break;
             };
             let end = start + offset + close.len();
-            out.replace_range(start..end, "\n");
-            from = start + 1;
+            kept.push_str(&out[last..start]);
+            kept.push('\n');
+            last = end;
+            from = end;
+        }
+        if last > 0 {
+            kept.push_str(&out[last..]);
+            out = Cow::Owned(kept);
         }
     }
     // Codex sends AGENTS.md as "# AGENTS.md instructions for <dir>" followed by
     // an INSTRUCTIONS block; the heading line alone is left after stripping.
-    if out.trim_start().starts_with("# AGENTS.md instructions for") && out.lines().count() <= 2 {
-        out.clear();
+    if text.contains("<INSTRUCTIONS>")
+        && out.trim_start().starts_with("# AGENTS.md instructions for")
+    {
+        return out
+            .split_once('\n')
+            .map_or(Cow::Borrowed(""), |(_, body)| Cow::Owned(body.to_owned()));
     }
-    std::borrow::Cow::Owned(out)
+    out
 }
 
 /// The `prompt` field of a multipart image edit, and how many file parts
 /// came with it.
-fn multipart_prompt(content_type: &str, body: &[u8]) -> Option<(String, u32)> {
+fn multipart_prompt<'a>(content_type: &str, body: &'a [u8]) -> Option<(Cow<'a, str>, u32)> {
     let boundary = content_type
         .split(';')
         .map(str::trim)
@@ -397,7 +435,7 @@ fn multipart_prompt(content_type: &str, body: &[u8]) -> Option<(String, u32)> {
                 .map(|_| &param[9..])
         })?
         .trim_matches('"');
-    if boundary.is_empty() {
+    if boundary.is_empty() || boundary.len() > 200 {
         return None;
     }
     let delimiter = format!("--{boundary}");
@@ -416,6 +454,9 @@ fn multipart_prompt(content_type: &str, body: &[u8]) -> Option<(String, u32)> {
             None => (find(rest, b"\n\n")?, 2),
         };
         parts += 1;
+        if headers_end > 16 * 1024 {
+            return None;
+        }
         let headers = String::from_utf8_lossy(&rest[..headers_end]).to_ascii_lowercase();
         let content = &rest[headers_end + gap..];
         let end = find(content, delimiter).unwrap_or(content.len());
@@ -426,7 +467,7 @@ fn multipart_prompt(content_type: &str, body: &[u8]) -> Option<(String, u32)> {
         if headers.contains("filename=") {
             files += 1;
         } else if headers.contains("name=\"prompt\"") {
-            prompt = Some(String::from_utf8_lossy(value).into_owned());
+            prompt = Some(String::from_utf8_lossy(value));
         }
         rest = &content[end..];
     }
@@ -449,7 +490,25 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn bounded_collector_preserves_unicode_and_multifield_tail() {
+        for len in [
+            HEAD_BYTES - 1,
+            HEAD_BYTES + TAIL_BYTES - 5,
+            HEAD_BYTES + TAIL_BYTES + 100_000,
+        ] {
+            let input = format!("{}文", "x".repeat(len));
+            let (out, cov) = text_of(
+                "/v1/responses",
+                json!({"input":input,"prompt":["好","last"]}),
+            );
+            let expected =
+                super::super::normalize::truncate_head_tail(&format!("{input}\n好\nlast"));
+            assert_eq!((out, cov.truncated), expected);
+        }
+    }
 
     fn text_of(path: &str, body: Value) -> (String, Coverage) {
         match extract(

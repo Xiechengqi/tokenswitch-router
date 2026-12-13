@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use super::CategoryMode;
 use super::builtin::BUILTIN_RULES;
-use super::rules::{Exclusions, MatchSpec, RuleDef, RuleError, RuleStatus, Tier, validate};
+use super::rules::{Exclusions, MatchSpec, RuleDef, RuleError, RuleStatus, Tier};
 use super::store::{self, DAY_MS, RuleRow};
-use crate::db::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::db::{Connection, OptionalExtension, params};
 use crate::error::AppError;
 use crate::market_wallet_policy::db_error;
 use axum::http::StatusCode;
@@ -44,7 +44,7 @@ pub fn rule_invalid(error: &RuleError) -> AppError {
 }
 
 /// A rule as the owner edits it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuleDraft {
     pub name: String,
@@ -68,7 +68,7 @@ fn clean_list(list: &mut Vec<String>) {
 }
 
 impl RuleDraft {
-    /// Trims the draft and checks it as a definition (`id` 0, `key` empty).
+    /// Trims fields and checks the category. Compile on a worker after releasing the database (`id` 0, `key` empty).
     pub fn to_def(&self, conn: &Connection) -> Result<RuleDef, AppError> {
         let name = self.name.trim().to_string();
         if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
@@ -126,7 +126,6 @@ impl RuleDraft {
             spec,
             exclusions,
         };
-        validate(&def).map_err(|error| rule_invalid(&error))?;
         Ok(def)
     }
 }
@@ -135,20 +134,8 @@ fn json_of<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
 }
 
-fn begin<'c>(
-    conn: &'c Connection,
-    context: &'static str,
-) -> Result<crate::db::Transaction<'c>, AppError> {
-    conn.transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_error(context))
-}
-
-fn live_rule(conn: &Connection, id: i64) -> Result<RuleRow, AppError> {
-    store::load_rule(conn, id)?.ok_or_else(|| AppError::NotFound("rule not found".into()))
-}
-
 /// Writes `row` over the stored rule (by id) and records the revision.
-fn persist(
+pub fn persist(
     conn: &Connection,
     row: &RuleRow,
     action: &str,
@@ -156,11 +143,22 @@ fn persist(
     now_ms: i64,
 ) -> Result<(), AppError> {
     let context = "save request moderation rule";
-    conn.execute(
+    if action == "delete" {
+        conn.execute("UPDATE request_moderation_rules SET deleted_ms=?1,updated_ms=?1,updated_by=?2,revision=?3 WHERE id=?4",
+            params![now_ms,actor,row.def.revision,row.def.id]).map_err(db_error(context))?;
+    } else if action == "create" {
+        conn.execute(
+            "INSERT INTO request_moderation_rules
+            (id,key,name,category,tier,status,match_kind,match_json,exclusions_json,note,source,revision,updated_by,created_ms,updated_ms)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'',1,?11,?12,?12)",
+            params![row.def.id,row.def.key,row.def.name,row.def.category,row.def.tier.as_str(),row.def.status.as_str(),
+            row.def.spec.kind(),json_of(&row.def.spec),json_of(&row.def.exclusions),row.note,actor,now_ms]).map_err(db_error(context))?;
+    } else {
+        conn.execute(
         "UPDATE request_moderation_rules
          SET name = ?1, category = ?2, tier = ?3, status = ?4, match_kind = ?5, match_json = ?6,
              exclusions_json = ?7, note = ?8, builtin_revision = ?9, builtin_modified = ?10,
-             revision = ?11, compile_error = NULL, updated_by = ?12, updated_ms = ?13
+             revision = ?11, compile_error = NULL, updated_by = ?12, updated_ms = ?13, live_revision=?15, trial_json=?16
          WHERE id = ?14 AND deleted_ms IS NULL",
         params![
             row.def.name,
@@ -176,232 +174,235 @@ fn persist(
             row.def.revision,
             actor,
             now_ms,
-            row.def.id
+            row.def.id, row.live_revision, row.trial.as_ref().map(json_of)
         ],
     )
     .map_err(db_error(context))?;
+    }
     store::insert_revision(conn, row, action, Some(actor), now_ms)?;
     store::bump_ruleset_version(conn)?;
     Ok(())
 }
 
-pub fn create_rule(
-    conn: &Connection,
-    draft: &RuleDraft,
-    activate: bool,
-    actor: &str,
-    now_ms: i64,
-) -> Result<RuleRow, AppError> {
-    let context = "create request moderation rule";
-    let mut def = draft.to_def(conn)?;
-    let tx = begin(conn, context)?;
-    let live: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM request_moderation_rules WHERE deleted_ms IS NULL",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(db_error(context))?;
-    if live as usize >= super::rules::MAX_RULES {
-        return Err(invalid(
-            "request_moderation_rule_limit",
-            "rule limit reached",
-            serde_json::json!({ "max": super::rules::MAX_RULES }),
-        ));
-    }
-    def.status = if activate {
-        RuleStatus::Active
-    } else {
-        RuleStatus::Trial
-    };
-    def.key = format!("custom:{}", uuid::Uuid::new_v4().simple());
-    def.revision = 1;
-    tx.execute(
-        "INSERT INTO request_moderation_rules
-            (key, name, category, tier, status, match_kind, match_json, exclusions_json, note,
-             source, revision, updated_by, created_ms, updated_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', 1, ?10, ?11, ?11)",
-        params![
-            def.key,
-            def.name,
-            def.category,
-            def.tier.as_str(),
-            def.status.as_str(),
-            def.spec.kind(),
-            json_of(&def.spec),
-            json_of(&def.exclusions),
-            draft.note.trim(),
-            actor,
-            now_ms
-        ],
-    )
-    .map_err(db_error(context))?;
-    let id = tx.last_insert_rowid();
-    let row = live_rule(&tx, id)?;
-    store::insert_revision(&tx, &row, "create", Some(actor), now_ms)?;
-    store::bump_ruleset_version(&tx)?;
-    tx.commit().map_err(db_error(context))?;
-    Ok(row)
+pub enum RuleEdit {
+    Save(RuleDraft, bool),
+    Status(RuleStatus),
+    Restore,
+    Adopt,
+    Rollback(i64),
+    Publish,
+    Discard,
+    Delete,
 }
 
-/// Saves a new definition. An edited rule goes back to trial unless
-/// `activate`; a disabled rule stays disabled.
-pub fn update_rule(
-    conn: &Connection,
-    id: i64,
-    expected_revision: i64,
-    draft: &RuleDraft,
-    activate: bool,
-    actor: &str,
-    now_ms: i64,
-) -> Result<(RuleRow, RuleRow), AppError> {
-    let context = "update request moderation rule";
-    let def = draft.to_def(conn)?;
-    let tx = begin(conn, context)?;
-    let before = live_rule(&tx, id)?;
-    if before.def.revision != expected_revision {
-        return Err(conflict("rule", before.def.revision));
+impl RuleEdit {
+    pub fn action(&self, new: bool) -> &'static str {
+        match self {
+            Self::Save(_, _) if new => "create",
+            Self::Save(_, true) => "update_activate",
+            Self::Save(_, false) => "update",
+            Self::Status(_) => "status",
+            Self::Restore => "restore_default",
+            Self::Adopt => "adopt_builtin",
+            Self::Rollback(_) => "rollback",
+            Self::Publish => "publish",
+            Self::Discard => "discard",
+            Self::Delete => "delete",
+        }
     }
+}
+
+impl RuleDraft {
+    pub fn trial_def(&self, row: &RuleRow) -> RuleDef {
+        RuleDef {
+            id: row.def.id,
+            key: row.def.key.clone(),
+            name: self.name.clone(),
+            category: self.category.clone(),
+            tier: self.tier,
+            status: RuleStatus::Trial,
+            revision: row.def.revision,
+            spec: self.spec.clone(),
+            exclusions: self.exclusions.clone(),
+        }
+    }
+}
+
+fn revision_draft(conn: &Connection, id: i64, target: i64) -> Result<RuleDraft, AppError> {
+    let raw:String=conn.query_row("SELECT snapshot_json FROM request_moderation_rule_revisions WHERE rule_id=?1 AND revision=?2",
+        params![id,target],|r|r.get(0)).optional().map_err(db_error("read rule revision"))?
+        .ok_or_else(||AppError::NotFound("revision not found".into()))?;
+    let mut snapshot: Value =
+        serde_json::from_str(&raw).map_err(|_| AppError::Internal("invalid revision".into()))?;
+    let mut draft = if snapshot["trial"].is_object() {
+        snapshot["trial"].take()
+    } else {
+        snapshot
+    };
+    if let Some(object) = draft.as_object_mut() {
+        object.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "name" | "tier" | "category" | "match" | "exclusions" | "note"
+            )
+        });
+    }
+    serde_json::from_value(draft).map_err(|_| AppError::Internal("invalid revision".into()))
+}
+
+/// Build a candidate without mutating the current rule. The caller compiles the
+/// full candidate before taking the write transaction and checking its version.
+pub fn prepare_rule(
+    conn: &Connection,
+    before: Option<&RuleRow>,
+    edit: RuleEdit,
+    actor: &str,
+    now: i64,
+) -> Result<RuleRow, AppError> {
+    let invalid_state = || {
+        invalid(
+            "request_moderation_rule_invalid",
+            "invalid rule transition",
+            Value::Null,
+        )
+    };
+    let Some(before) = before else {
+        let RuleEdit::Save(draft, activate) = edit else {
+            return Err(invalid_state());
+        };
+        let mut def = draft.to_def(conn)?;
+        def.id = conn
+            .query_row(
+                "SELECT COALESCE(MAX(id),0)+1 FROM request_moderation_rules",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error("allocate rule id"))?;
+        def.key = format!("custom:{}", uuid::Uuid::new_v4().simple());
+        def.status = if activate {
+            RuleStatus::Active
+        } else {
+            RuleStatus::Trial
+        };
+        def.revision = 1;
+        return Ok(RuleRow {
+            def,
+            live_revision: None,
+            trial: None,
+            note: draft.note.trim().into(),
+            source: String::new(),
+            builtin_revision: None,
+            builtin_modified: false,
+            compile_error: None,
+            updated_by: Some(actor.into()),
+            created_ms: now,
+            updated_ms: now,
+            parse_error: None,
+        });
+    };
     let mut row = before.clone();
-    let definition_changed = row.def.spec != def.spec
+    row.def.revision += 1;
+    row.updated_by = Some(actor.into());
+    row.updated_ms = now;
+    let shipped = BUILTIN_RULES.iter().find(|b| b.db_key() == row.def.key);
+    let (draft, activate) = match edit {
+        RuleEdit::Delete => {
+            if row.builtin_revision.is_some() {
+                return Err(invalid(
+                    "request_moderation_builtin_rule",
+                    "disable built-in rules instead",
+                    Value::Null,
+                ));
+            }
+            return Ok(row);
+        }
+        RuleEdit::Status(status) => {
+            if row.trial.is_some() && status == RuleStatus::Trial {
+                return Err(invalid_state());
+            }
+            row.def.status = status;
+            return Ok(row);
+        }
+        RuleEdit::Discard => {
+            if row.trial.take().is_none() {
+                return Err(invalid_state());
+            }
+            return Ok(row);
+        }
+        RuleEdit::Publish => {
+            if row.def.status == RuleStatus::Disabled {
+                return Err(invalid_state());
+            }
+            if row.trial.is_none() && row.def.status == RuleStatus::Trial {
+                row.def.status = RuleStatus::Active;
+                return Ok(row);
+            }
+            (row.trial.take().ok_or_else(invalid_state)?, true)
+        }
+        RuleEdit::Save(draft, activate) => (draft, activate),
+        RuleEdit::Rollback(target) => (revision_draft(conn, row.def.id, target)?, false),
+        RuleEdit::Restore | RuleEdit::Adopt => {
+            let rule = shipped.ok_or_else(invalid_state)?;
+            let def = rule.def(row.def.id);
+            (
+                RuleDraft {
+                    name: def.name,
+                    category: def.category,
+                    tier: def.tier,
+                    spec: def.spec,
+                    exclusions: def.exclusions,
+                    note: rule.note.into(),
+                },
+                false,
+            )
+        }
+    };
+    let def = draft.to_def(conn)?;
+    let changed = row.def.spec != def.spec
         || row.def.exclusions != def.exclusions
         || row.def.tier != def.tier
         || row.def.category != def.category;
-    row.def.name = def.name;
-    row.def.category = def.category;
-    row.def.tier = def.tier;
-    row.def.spec = def.spec;
-    row.def.exclusions = def.exclusions;
-    row.note = draft.note.trim().to_string();
-    row.def.revision += 1;
-    if row.builtin_revision.is_some() && definition_changed {
-        row.builtin_modified = true;
-    }
-    row.def.status = match (before.def.status, activate) {
-        (RuleStatus::Disabled, _) => RuleStatus::Disabled,
-        (_, true) => RuleStatus::Active,
-        (status, false) if definition_changed => {
-            if status == RuleStatus::Active {
-                RuleStatus::Trial
-            } else {
-                status
+    // Pausing a rule suspends both definitions. An edit to its draft must not
+    // overwrite the version that will resume when the rule is re-enabled.
+    if !activate && (row.trial.is_some() || (row.def.status == RuleStatus::Active && changed)) {
+        row.live_revision = Some(before.live_revision.unwrap_or(before.def.revision));
+        row.trial = Some(RuleDraft {
+            name: def.name,
+            category: def.category,
+            tier: def.tier,
+            spec: def.spec,
+            exclusions: def.exclusions,
+            note: draft.note.trim().into(),
+        });
+    } else {
+        if row.def.status == RuleStatus::Disabled && row.trial.is_some() {
+            return Err(invalid_state());
+        }
+        row.def.name = def.name;
+        row.def.category = def.category;
+        row.def.tier = def.tier;
+        row.def.spec = def.spec;
+        row.def.exclusions = def.exclusions;
+        row.note = draft.note.trim().into();
+        row.trial = None;
+        row.live_revision = None;
+        if activate && row.def.status != RuleStatus::Disabled {
+            row.def.status = RuleStatus::Active;
+        }
+        if let Some(rule) = shipped {
+            let original = rule.def(row.def.id);
+            row.builtin_modified = row.def.spec != original.spec
+                || row.def.exclusions != original.exclusions
+                || row.def.tier != original.tier
+                || row.def.category != original.category;
+            if !row.builtin_modified {
+                row.builtin_revision = Some(rule.revision);
             }
         }
-        (status, false) => status,
-    };
-    persist(
-        &tx,
-        &row,
-        if activate {
-            "update_activate"
-        } else {
-            "update"
-        },
-        actor,
-        now_ms,
-    )?;
-    tx.commit().map_err(db_error(context))?;
-    Ok((before, row))
-}
-
-pub fn set_rule_status(
-    conn: &Connection,
-    id: i64,
-    expected_revision: i64,
-    status: RuleStatus,
-    actor: &str,
-    now_ms: i64,
-) -> Result<(RuleRow, RuleRow), AppError> {
-    let context = "set request moderation rule status";
-    let tx = begin(conn, context)?;
-    let before = live_rule(&tx, id)?;
-    if before.def.revision != expected_revision {
-        return Err(conflict("rule", before.def.revision));
     }
-    let mut row = before.clone();
-    row.def.status = status;
-    row.def.revision += 1;
-    persist(&tx, &row, "status", actor, now_ms)?;
-    tx.commit().map_err(db_error(context))?;
-    Ok((before, row))
-}
-
-/// Soft-deletes an owner rule. Built-in rules can only be disabled.
-pub fn delete_rule(
-    conn: &Connection,
-    id: i64,
-    expected_revision: i64,
-    actor: &str,
-    now_ms: i64,
-) -> Result<RuleRow, AppError> {
-    let context = "delete request moderation rule";
-    let tx = begin(conn, context)?;
-    let before = live_rule(&tx, id)?;
-    if before.def.revision != expected_revision {
-        return Err(conflict("rule", before.def.revision));
-    }
-    if before.builtin_revision.is_some() {
-        return Err(invalid(
-            "request_moderation_builtin_rule",
-            "built-in rules can be disabled but not deleted",
-            Value::Null,
-        ));
-    }
-    let mut row = before.clone();
-    row.def.revision += 1;
-    tx.execute(
-        "UPDATE request_moderation_rules
-         SET deleted_ms = ?1, updated_ms = ?1, updated_by = ?2, revision = ?3
-         WHERE id = ?4",
-        params![now_ms, actor, row.def.revision, id],
-    )
-    .map_err(db_error(context))?;
-    store::insert_revision(&tx, &row, "delete", Some(actor), now_ms)?;
-    store::bump_ruleset_version(&tx)?;
-    tx.commit().map_err(db_error(context))?;
-    Ok(before)
-}
-
-/// Resets a built-in rule to the shipped definition ("restore default" and
-/// "adopt the new version"). The status is kept.
-pub fn reset_builtin(
-    conn: &Connection,
-    id: i64,
-    expected_revision: i64,
-    action: &str,
-    actor: &str,
-    now_ms: i64,
-) -> Result<(RuleRow, RuleRow), AppError> {
-    let context = "reset request moderation rule";
-    let tx = begin(conn, context)?;
-    let before = live_rule(&tx, id)?;
-    if before.def.revision != expected_revision {
-        return Err(conflict("rule", before.def.revision));
-    }
-    let shipped = BUILTIN_RULES
-        .iter()
-        .find(|rule| rule.db_key() == before.def.key)
-        .ok_or_else(|| {
-            invalid(
-                "request_moderation_builtin_rule",
-                "not a shipped built-in rule",
-                Value::Null,
-            )
-        })?;
-    let mut row = before.clone();
-    let def = shipped.def(id);
-    row.def.name = def.name;
-    row.def.category = def.category;
-    row.def.tier = def.tier;
-    row.def.spec = def.spec;
-    row.def.exclusions = def.exclusions;
-    row.def.revision += 1;
-    row.note = shipped.note.to_string();
-    row.builtin_revision = Some(shipped.revision);
-    row.builtin_modified = false;
-    persist(&tx, &row, action, actor, now_ms)?;
-    tx.commit().map_err(db_error(context))?;
-    Ok((before, row))
+    row.compile_error = None;
+    row.parse_error = None;
+    Ok(row)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -439,48 +440,6 @@ pub fn list_revisions(conn: &Connection, id: i64) -> Result<Vec<RevisionRow>, Ap
         .map_err(db_error(context))
 }
 
-/// Restores the definition stored in revision `target` as a new revision.
-/// The rule goes to trial (or stays disabled) like any edit.
-pub fn rollback_rule(
-    conn: &Connection,
-    id: i64,
-    expected_revision: i64,
-    target: i64,
-    actor: &str,
-    now_ms: i64,
-) -> Result<(RuleRow, RuleRow), AppError> {
-    let context = "roll back request moderation rule";
-    let snapshot: Option<String> = conn
-        .query_row(
-            "SELECT snapshot_json FROM request_moderation_rule_revisions
-             WHERE rule_id = ?1 AND revision = ?2",
-            params![id, target],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_error(context))?;
-    let snapshot: Value = snapshot
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .ok_or_else(|| AppError::NotFound("revision not found".into()))?;
-    let draft = RuleDraft {
-        name: snapshot["name"].as_str().unwrap_or_default().to_string(),
-        category: snapshot["category"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        tier: snapshot["tier"]
-            .as_str()
-            .and_then(Tier::parse)
-            .unwrap_or(Tier::Signal),
-        spec: serde_json::from_value(snapshot["match"].clone()).map_err(|error| {
-            AppError::Internal(format!("stored rule revision unreadable: {error}"))
-        })?,
-        exclusions: serde_json::from_value(snapshot["exclusions"].clone()).unwrap_or_default(),
-        note: snapshot["note"].as_str().unwrap_or_default().to_string(),
-    };
-    update_rule(conn, id, expected_revision, &draft, false, actor, now_ms)
-}
-
 // --------------------------------------------------------------- statistics
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -492,6 +451,9 @@ pub struct RuleStats {
     pub blocks30d: i64,
     pub events30d: i64,
     pub revoked30d: i64,
+    pub counted30d: i64,
+    pub observed30d: i64,
+    pub related_blocks30d: i64,
     pub appeals30d: i64,
 }
 
@@ -517,21 +479,19 @@ pub fn rule_stats(
     let day7 = store::day_of(now_ms - 6 * DAY_MS);
     let day30 = store::day_of(now_ms - 29 * DAY_MS);
     let mut stats: HashMap<i64, RuleStats> = HashMap::new();
-    let mut add = |rule_id: i64, day: &str, hits: i64, blocks: i64| {
+    let mut add = |rule_id: i64, day: &str, hits: i64| {
         let entry = stats.entry(rule_id).or_default();
         if day >= day30.as_str() {
             entry.hits30d += hits;
-            entry.blocks30d += blocks;
         }
         if day >= day7.as_str() {
             entry.hits7d += hits;
-            entry.blocks7d += blocks;
         }
     };
     {
         let mut statement = conn
             .prepare(
-                "SELECT rule_id, day, hits, blocks FROM request_moderation_rule_daily
+                "SELECT rule_id, day, hits FROM request_moderation_rule_daily
                  WHERE day >= ?1",
             )
             .map_err(db_error(context))?;
@@ -541,48 +501,65 @@ pub fn rule_stats(
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
                 ))
             })
             .map_err(db_error(context))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error(context))?;
-        for (rule_id, day, hits, blocks) in rows {
-            add(rule_id, &day, hits, blocks);
+        for (rule_id, day, hits) in rows {
+            add(rule_id, &day, hits);
         }
     }
     for ((rule_id, day), count) in pending {
-        add(*rule_id, day, count.hits, count.blocks);
+        add(*rule_id, day, count.hits);
     }
     let since = now_ms - 30 * DAY_MS;
-    let mut statement = conn
-        .prepare(
-            "SELECT h.rule_id, COUNT(*),
-                    SUM(CASE WHEN e.revoked_ms IS NOT NULL AND e.action = 'blocked' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN e.appeal_ms IS NOT NULL THEN 1 ELSE 0 END)
-             FROM request_moderation_event_hits h
-             JOIN request_moderation_events e ON e.id = h.event_id
-             WHERE h.created_ms >= ?1
-             GROUP BY h.rule_id",
-        )
-        .map_err(db_error(context))?;
-    let rows = statement
-        .query_map(params![since], |row| {
+    // Numerator and denominator both come from the same committed decisions.
+    let mut statement=conn.prepare(
+        "SELECT CASE WHEN source='model' THEN 0 ELSE decision_rule_id END AS deciding,
+            COUNT(*),SUM(action='blocked'),SUM(action='blocked' AND created_ms>?2),
+            SUM(action='blocked' AND revoked_ms IS NOT NULL),SUM(appeal_ms IS NOT NULL),
+            SUM(counted=1 AND revoked_ms IS NULL),SUM(action='observed')
+         FROM request_moderation_events WHERE created_ms>?1 AND (decision_rule_id IS NOT NULL OR source='model')
+         GROUP BY deciding"
+    ).map_err(db_error(context))?;
+    for row in statement
+        .query_map(params![since, now_ms - 7 * DAY_MS], |r| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })
         .map_err(db_error(context))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error(context))?;
-    for (rule_id, events, revoked, appeals) in rows {
-        let entry = stats.entry(rule_id).or_default();
+    {
+        let (id, events, blocks, recent, revoked, appeals, counted, observed) =
+            row.map_err(db_error(context))?;
+        let entry = stats.entry(id).or_default();
         entry.events30d = events;
+        entry.blocks30d = blocks;
+        entry.blocks7d = recent;
         entry.revoked30d = revoked;
         entry.appeals30d = appeals;
+        entry.counted30d = counted;
+        entry.observed30d = observed;
+    }
+    let mut related=conn.prepare("SELECT h.rule_id,COUNT(DISTINCT h.event_id) FROM request_moderation_event_hits h
+        JOIN request_moderation_events e ON e.id=h.event_id WHERE h.created_ms>?1 AND e.action='blocked'
+        AND e.decision_rule_id IS NOT h.rule_id GROUP BY h.rule_id").map_err(db_error(context))?;
+    for row in related
+        .query_map(params![since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(db_error(context))?
+    {
+        let (id, n) = row.map_err(db_error(context))?;
+        stats.entry(id).or_default().related_blocks30d = n;
     }
     Ok(stats)
 }
@@ -603,6 +580,8 @@ pub struct CategoryUpdate {
     pub name: Option<String>,
     pub mode: Option<CategoryMode>,
     pub model_blockable: Option<bool>,
+    pub rule_count_policy: Option<super::CountPolicy>,
+    pub model_count_policy: Option<super::CountPolicy>,
 }
 
 fn valid_category_key(key: &str) -> bool {
@@ -627,7 +606,7 @@ pub fn create_category(
             Value::Null,
         ));
     }
-    let tx = begin(conn, context)?;
+    let tx = conn;
     let (count, existing): (i64, Option<Option<i64>>) = (
         tx.query_row(
             "SELECT COUNT(*) FROM request_moderation_categories WHERE deleted_ms IS NULL",
@@ -661,7 +640,7 @@ pub fn create_category(
         Some(Some(_)) => {
             tx.execute(
                 "UPDATE request_moderation_categories
-                 SET name = ?1, mode = 'inherit', deleted_ms = NULL, updated_ms = ?2,
+                 SET name = ?1, mode = 'inherit',rule_count_policy='auto',model_count_policy='auto',deleted_ms = NULL, updated_ms = ?2,
                      revision = revision + 1
                  WHERE key = ?3",
                 params![name, now_ms, key],
@@ -678,8 +657,7 @@ pub fn create_category(
             .map_err(db_error(context))?;
         }
     }
-    store::bump_ruleset_version(&tx)?;
-    tx.commit().map_err(db_error(context))?;
+    store::bump_ruleset_version(tx)?;
     Ok(())
 }
 
@@ -690,8 +668,8 @@ pub fn update_category(
     now_ms: i64,
 ) -> Result<(store::CategoryRow, store::CategoryRow), AppError> {
     let context = "update request moderation category";
-    let tx = begin(conn, context)?;
-    let before = store::load_categories(&tx)?
+    let tx = conn;
+    let before = store::load_categories(tx)?
         .into_iter()
         .find(|c| c.key == key)
         .ok_or_else(|| AppError::NotFound("category not found".into()))?;
@@ -723,10 +701,16 @@ pub fn update_category(
         }
         after.model_blockable = blockable;
     }
+    if let Some(policy) = update.rule_count_policy {
+        after.rule_count_policy = policy;
+    }
+    if let Some(policy) = update.model_count_policy {
+        after.model_count_policy = policy;
+    }
     after.revision += 1;
     tx.execute(
         "UPDATE request_moderation_categories
-         SET name = ?1, mode = ?2, model_blockable = ?3, revision = ?4, updated_ms = ?5
+         SET name = ?1, mode = ?2, model_blockable = ?3, revision = ?4, updated_ms = ?5, rule_count_policy=?7, model_count_policy=?8
          WHERE key = ?6",
         params![
             after.name,
@@ -734,12 +718,11 @@ pub fn update_category(
             after.model_blockable,
             after.revision,
             now_ms,
-            key
+            key,after.rule_count_policy.as_str(),after.model_count_policy.as_str()
         ],
     )
     .map_err(db_error(context))?;
-    store::bump_ruleset_version(&tx)?;
-    tx.commit().map_err(db_error(context))?;
+    store::bump_ruleset_version(tx)?;
     Ok((before, after))
 }
 
@@ -751,8 +734,8 @@ pub fn delete_category(
     now_ms: i64,
 ) -> Result<(), AppError> {
     let context = "delete request moderation category";
-    let tx = begin(conn, context)?;
-    let category = store::load_categories(&tx)?
+    let tx = conn;
+    let category = store::load_categories(tx)?
         .into_iter()
         .find(|c| c.key == key)
         .ok_or_else(|| AppError::NotFound("category not found".into()))?;
@@ -769,7 +752,7 @@ pub fn delete_category(
     let used: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM request_moderation_rules
-                           WHERE category = ?1 AND deleted_ms IS NULL)",
+                           WHERE (category = ?1 OR json_extract(trial_json, '$.category') = ?1) AND deleted_ms IS NULL)",
             params![key],
             |row| row.get::<_, bool>(0),
         )
@@ -788,8 +771,7 @@ pub fn delete_category(
         params![now_ms, key],
     )
     .map_err(db_error(context))?;
-    store::bump_ruleset_version(&tx)?;
-    tx.commit().map_err(db_error(context))?;
+    store::bump_ruleset_version(tx)?;
     Ok(())
 }
 

@@ -29,6 +29,10 @@ pub struct Evidence {
 pub struct Snippet {
     /// Rule id that hit here; 0 for the guard model's submission.
     pub rule_id: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
     pub text: String,
 }
 
@@ -39,7 +43,7 @@ static REDACTIONS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"(?i)\bcookie\s*[:=]\s*[^\n]+", "cookie: [redacted]"),
         (r"(?i)\bset-cookie\s*[:=]\s*[^\n]+", "set-cookie: [redacted]"),
         (r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}", "bearer [token]"),
-        (r"\beyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}", "[jwt]"),
+        (r"(?i)\beyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}", "[jwt]"),
         (r"(?i)\b(?:sk|pk|rk|ak)-[a-z0-9_-]{12,}", "[key]"),
         (r"(?i)\b(?:ghp|gho|ghu|ghs|github_pat|xox[abpr]|glpat)[_-][a-z0-9_-]{10,}", "[key]"),
         (r"(?i)\bakia[0-9a-z]{16}\b", "[key]"),
@@ -59,6 +63,18 @@ static REDACTIONS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     })
     .collect()
 });
+
+/// Mask before windowing, keeping byte offsets stable even for multibyte
+/// credentials. A window can otherwise expose the suffix of an API key.
+pub fn mask(text: &str) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    for (pattern, _) in REDACTIONS.iter() {
+        for m in pattern.find_iter(text) {
+            bytes[m.range()].fill(b'*');
+        }
+    }
+    String::from_utf8(bytes).expect("redactions end at UTF-8 boundaries")
+}
 
 /// Replaces credentials, URLs, emails, phone numbers and long encoded
 /// strings in `text`.
@@ -134,10 +150,21 @@ fn window(text: &str, span: Span) -> (usize, usize) {
 
 /// Builds evidence from hit spans in the normalized `text`. Overlapping
 /// windows of the same rule are merged; each window is redacted.
-pub fn build(text: &str, hits: &[(i64, Vec<Span>)]) -> Evidence {
+#[cfg(test)]
+fn build(text: &str, hits: &[(i64, Vec<Span>)]) -> Evidence {
+    build_versioned(
+        text,
+        &hits
+            .iter()
+            .map(|(id, spans)| (*id, 0, spans.clone()))
+            .collect::<Vec<_>>(),
+    )
+}
+pub fn build_versioned(text: &str, hits: &[(i64, i64, Vec<Span>)]) -> Evidence {
+    let masked = mask(text);
     let mut evidence = Evidence::default();
     let mut used = 0usize;
-    for (rule_id, spans) in hits {
+    for (rule_id, revision, spans) in hits {
         let mut windows: Vec<(usize, usize)> =
             spans.iter().map(|span| window(text, *span)).collect();
         windows.sort_unstable();
@@ -150,8 +177,11 @@ pub fn build(text: &str, hits: &[(i64, Vec<Span>)]) -> Evidence {
         }
         for (start, end) in merged {
             // The same window may already be stored for another rule.
-            let snippet = redact(&text[start..end]);
-            if evidence.snippets.iter().any(|s| s.text == snippet) {
+            let snippet = &masked[start..end];
+            if let Some(existing) = evidence.snippets.iter_mut().find(|s| s.text == snippet) {
+                if !existing.revisions.contains(&(*rule_id, *revision)) {
+                    existing.revisions.push((*rule_id, *revision));
+                }
                 continue;
             }
             let room = MAX_EVIDENCE_BYTES.saturating_sub(used);
@@ -159,13 +189,15 @@ pub fn build(text: &str, hits: &[(i64, Vec<Span>)]) -> Evidence {
                 evidence.truncated = true;
                 return evidence;
             }
-            let kept = cut(&snippet, room);
+            let kept = cut(snippet, room);
             if kept.len() < snippet.len() {
                 evidence.truncated = true;
             }
             used += kept.len();
             evidence.snippets.push(Snippet {
                 rule_id: *rule_id,
+                redacted: snippet != &text[start..end],
+                revisions: vec![(*rule_id, *revision)],
                 text: kept.to_string(),
             });
         }
@@ -182,6 +214,8 @@ pub fn build_from_submission(submitted: &str) -> Evidence {
         truncated: kept.len() < redacted.len(),
         snippets: vec![Snippet {
             rule_id: 0,
+            redacted: redacted != submitted,
+            revisions: Vec::new(),
             text: kept.to_string(),
         }],
     }

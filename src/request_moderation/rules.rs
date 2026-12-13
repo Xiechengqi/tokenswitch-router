@@ -470,13 +470,20 @@ impl RuleSet {
         let automaton = if patterns.is_empty() {
             None
         } else {
-            AhoCorasick::builder()
+            match AhoCorasick::builder()
                 .match_kind(MatchKind::Standard)
                 .build(patterns.iter().map(|(word, _)| word.text.as_str()))
-                .map_err(
-                    |error| tracing::error!(%error, "request moderation word automaton failed"),
-                )
-                .ok()
+            {
+                Ok(set) => Some(set),
+                Err(error) => {
+                    // A partial word index would silently disable exclusions.
+                    for rule in rules.drain(..) {
+                        errors.push((rule.def, RuleError::new("rules", error.to_string())));
+                    }
+                    patterns.clear();
+                    None
+                }
+            }
         };
 
         let regex_rules: Vec<usize> = rules

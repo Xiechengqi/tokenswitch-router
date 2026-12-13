@@ -70,6 +70,8 @@ const ignoredKeys = new Set([
   "TOKENSWITCH_ROUTER_MANAGED_ENV_CLEAR_TEST",
   "TOKENSWITCH_ROUTER_MANAGED_ENV_PRECEDENCE_TEST",
   "TOKENSWITCH_ROUTER_TEST_BOOL_GARBAGE",
+  "TOKENSWITCH_ROUTER_TEST_RING_MASTER_KEY",
+  "TOKENSWITCH_ROUTER_TEST_RING_MASTER_KEYS",
   "TOKENSWITCH_ROUTER_RETIRED_GATEWAY_SECRET",
   "TOKENSWITCH_ROUTER_UX_TELEMETRY_ENABLED",
   "TOKENSWITCH_ROUTER_NOT_IN_FILE",
@@ -84,7 +86,10 @@ function rustFiles(directory) {
 const schemaKeySet = new Set(schemaKeys);
 for (const file of rustFiles(path.join(root, "src"))) {
   const source = fs.readFileSync(file, "utf8");
-  for (const [, key] of source.matchAll(/"(TOKENSWITCH_ROUTER_[A-Z0-9_]*[A-Z0-9])"/g)) {
+  for (const match of source.matchAll(/"(TOKENSWITCH_ROUTER_[A-Z0-9_]*[A-Z0-9])"/g)) {
+    const key = match[1];
+    // The release run number is embedded by Cargo. Only exempt this compile-time read.
+    if (key === "TOKENSWITCH_ROUTER_RELEASE_RUN_NUMBER" && source.endsWith("option_env!(", match.index)) continue;
     if (schemaKeySet.has(key) || unlistedKeys.has(key) || ignoredKeys.has(key)) continue;
     errors.push(`${path.relative(root, file)} reads ${key}, which is neither a Settings field nor in UNLISTED_ENV_KEYS`);
   }

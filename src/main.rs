@@ -309,6 +309,7 @@ async fn main() -> Result<()> {
             request_moderation_secrets_exist,
         )
         .context("configure request moderation key failed")?,
+        config.tunnel_domain.clone(),
     ));
     if let Err(error) = request_moderation.start(&store).await {
         // Moderation stays off (empty snapshot) rather than blocking startup.
@@ -608,6 +609,12 @@ async fn main() -> Result<()> {
             Ok(())
         },
     );
+    let (moderation_stop, moderation_stopped) = watch::channel(false);
+    let moderation_writer = tokio::spawn(crate::request_moderation::run_writer(
+        request_moderation.clone(),
+        state.store.clone(),
+        moderation_stopped,
+    ));
     let request_moderation_task = spawn_background_task(
         "request moderation",
         background_shutdown_rx.clone(),
@@ -1072,7 +1079,9 @@ async fn main() -> Result<()> {
         }
     };
 
+    let _ = moderation_stop.send(true);
     let mut background_tasks = vec![
+        ("moderation event writer", moderation_writer),
         ("Router federation", federation_task),
         ("Router upgrade recovery", upgrade_recovery_task),
         ("password security notifications", password_notice_task),

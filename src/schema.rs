@@ -545,6 +545,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         160,
         include_str!("../schema/0160_share_request_log_client_identity.sql"),
     ),
+    (161, include_str!("../schema/0161_moderation_decisions.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1100,6 +1101,54 @@ mod tests {
     }
 
     #[test]
+    fn migration_161_attributes_only_unambiguous_blocks_and_preserves_counts() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 160);
+        conn.execute_batch("UPDATE request_moderation_settings SET mode='observe';
+            UPDATE request_moderation_categories SET mode='enforce' WHERE key='terror';
+            INSERT INTO request_moderation_events(id,request_id,created_ms,mode,action,source,category,ingress,method,path,user_id,ruleset_version,content_tag,counted)
+            VALUES (1,'r1',10,'enforce','blocked','rule','terror','share','POST','/','u',4,'tag',1),
+                   (2,'r2',20,'enforce','blocked','rule','terror','share','POST','/','u',4,'tag',0),
+                   (3,'r3',30,'enforce','blocked','model','terror','share','POST','/','u',4,'tag2',1);
+            INSERT INTO request_moderation_event_hits(event_id,rule_id,rule_revision,tier,rule_status,created_ms)
+            VALUES(1,1,7,'strict','active',10),(1,2,9,'strict','trial',10),
+                  (2,1,7,'strict','active',20),(2,2,9,'strict','active',20),
+                  (3,1,7,'strict','active',30);").unwrap();
+        upgrade_schema_through(&conn, 161);
+        let scalar = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM request_moderation_event_hits"),
+            5
+        );
+        assert_eq!(
+            scalar("SELECT SUM(counted) FROM request_moderation_events"),
+            2
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM request_moderation_events WHERE decision_rule_id IS NOT NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar("SELECT decision_rule_revision FROM request_moderation_events WHERE id=1"),
+            7
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM request_moderation_settings WHERE mode='observe' AND force_observe=0"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM request_moderation_categories WHERE mode='enforce' AND rule_count_policy='auto' AND model_count_policy='auto'"
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn migration_148_takes_each_sellers_payment_from_a_live_listing() {
         let conn = memory_connection();
         install_schema_through(&conn, 147);
@@ -1350,7 +1399,8 @@ mod tests {
     // Migration 151 rebuilds market_payment_channels in place and adds five
     // Binance Pay tables (accounts, orders, slots, transfers, payers).
     // Migration 158 adds the free-access intent, subdomain intent, and abandoned edit tables.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 340;
+    // Migration 161 adds moderation trial comparisons, hourly metrics and revocation previews.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 343;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

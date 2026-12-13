@@ -2269,7 +2269,6 @@ async fn gateway_proxy_handler_inner(
         let model = extract_user_model_request_model(&request_app, &forwarded_path, &decoded);
         if let Some(blocked) = crate::request_moderation::hook::check(
             &state.request_moderation,
-            &state.store,
             crate::request_moderation::hook::Ingested {
                 request_id: &body_context.request_id,
                 ingress: crate::request_moderation::Ingress::Gateway,
@@ -2967,7 +2966,6 @@ async fn user_model_proxy_handler_inner(
             .insert(crate::request_moderation::hook::Moderated);
         crate::request_moderation::hook::check(
             &state.request_moderation,
-            &state.store,
             crate::request_moderation::hook::Ingested {
                 request_id: &body_context.request_id,
                 ingress: crate::request_moderation::Ingress::Unified,
@@ -4951,7 +4949,6 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         };
         if let Some(blocked) = crate::request_moderation::hook::check(
             &state.request_moderation,
-            &state.store,
             crate::request_moderation::hook::Ingested {
                 request_id: &body_context.request_id,
                 ingress,
@@ -8979,6 +8976,7 @@ mod tests {
 
     mod client_web_login;
     mod model_routing;
+    mod request_moderation;
     mod router_upgrade;
 
     #[tokio::test]

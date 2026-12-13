@@ -7,7 +7,10 @@
 //! bad edit never half-applies and matching takes no locks beyond one
 //! `RwLock` read.
 
+mod activity;
 pub mod api;
+mod writer;
+pub use writer::run_writer;
 pub mod builtin;
 pub mod events;
 pub mod guard;
@@ -140,6 +143,33 @@ impl GuardScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CountPolicy {
+    #[default]
+    Auto,
+    Manual,
+    None,
+}
+
+impl CountPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::None => "none",
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "auto" => Self::Auto,
+            "manual" => Self::Manual,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Which entrance a request came through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ingress {
@@ -166,6 +196,7 @@ pub struct ModerationRequest<'a> {
     /// The ingress request id; stable across unified-API candidates.
     pub request_id: &'a str,
     pub ingress: Ingress,
+    pub app: &'a str,
     pub method: &'a str,
     pub path: &'a str,
     pub content_type: Option<&'a str>,
@@ -196,10 +227,12 @@ pub struct Block {
 pub struct Snapshot {
     pub settings: SettingsRow,
     pub guard: Option<Arc<GuardConfig>>,
+    client: Arc<GuardClient>,
     /// The stored guard key could not be decrypted.
     pub guard_key_error: Option<String>,
     pub categories: Vec<CategoryRow>,
     pub rules: RuleSet,
+    pub trials: RuleSet,
     /// Rule id → compile or parse error, for the admin view.
     pub rule_errors: HashMap<i64, String>,
 }
@@ -209,6 +242,7 @@ impl Snapshot {
         Self {
             settings: SettingsRow {
                 mode: Mode::Off,
+                force_observe: false,
                 guard_url: String::new(),
                 guard_model: String::new(),
                 guard_key: None,
@@ -221,9 +255,11 @@ impl Snapshot {
                 updated_ms: 0,
             },
             guard: None,
+            client: Arc::new(GuardClient::new()),
             guard_key_error: None,
             categories: Vec::new(),
             rules: RuleSet::default(),
+            trials: RuleSet::default(),
             rule_errors: HashMap::new(),
         }
     }
@@ -238,6 +274,9 @@ impl Snapshot {
         let global = self.settings.mode;
         if global == Mode::Off {
             return Mode::Off;
+        }
+        if self.settings.force_observe {
+            return Mode::Observe;
         }
         match self.category(category).map(|c| c.mode) {
             Some(CategoryMode::Observe) => Mode::Observe,
@@ -315,9 +354,49 @@ impl Metrics {
     }
 }
 
-struct EventCap {
-    day: String,
-    counts: HashMap<i64, i64>,
+#[derive(Default)]
+struct ReloadState {
+    loaded_ms: Option<i64>,
+    error: Option<String>,
+}
+
+struct CompiledRules {
+    rules: RuleSet,
+    trials: RuleSet,
+    errors: HashMap<i64, String>,
+}
+
+async fn compile_rows(version: i64, rows: Vec<store::RuleRow>) -> Result<CompiledRules, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let mut live = Vec::with_capacity(rows.len());
+        let mut drafts = Vec::new();
+        let mut errors = HashMap::new();
+        for mut row in rows {
+            if let Some(error) = row.parse_error {
+                errors.insert(row.def.id, error);
+                continue;
+            }
+            if row.def.status == RuleStatus::Active
+                && let Some(trial) = &row.trial
+            {
+                drafts.push(trial.trial_def(&row));
+            }
+            row.def.revision = row.live_revision.unwrap_or(row.def.revision);
+            live.push(row.def);
+        }
+        let (rules, failures) = RuleSet::compile(version, live);
+        let (trials, trial_failures) = RuleSet::compile(version, drafts);
+        for (def, error) in failures.into_iter().chain(trial_failures) {
+            errors.insert(def.id, error.to_string());
+        }
+        CompiledRules {
+            rules,
+            trials,
+            errors,
+        }
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("compile moderation rules: {error}")))
 }
 
 /// What a judged request produces.
@@ -328,16 +407,17 @@ struct Outcome {
     category: String,
     /// The rule the event is attributed to (cap and daily counts).
     primary_rule: i64,
-    guard_json: Option<Value>,
     submitted: Option<String>,
 }
 
 pub struct ModerationRuntime {
     ring: SecretRing,
     state: RwLock<Arc<Snapshot>>,
-    guard: GuardClient,
     daily: Mutex<HashMap<(i64, String), DailyCount>>,
-    event_cap: Mutex<EventCap>,
+    writer: writer::EventWriter,
+    activity: activity::Activity,
+    last_reload: Mutex<ReloadState>,
+    tunnel_domain: String,
     reload_lock: tokio::sync::Mutex<()>,
     pub metrics: Metrics,
 }
@@ -347,16 +427,15 @@ fn now_ms() -> i64 {
 }
 
 impl ModerationRuntime {
-    pub fn new(ring: SecretRing) -> Self {
+    pub fn new(ring: SecretRing, tunnel_domain: String) -> Self {
         Self {
             ring,
             state: RwLock::new(Arc::new(Snapshot::empty())),
-            guard: GuardClient::new(),
             daily: Mutex::new(HashMap::new()),
-            event_cap: Mutex::new(EventCap {
-                day: String::new(),
-                counts: HashMap::new(),
-            }),
+            writer: writer::EventWriter::new(),
+            activity: activity::Activity::default(),
+            last_reload: Mutex::new(ReloadState::default()),
+            tunnel_domain,
             reload_lock: tokio::sync::Mutex::new(()),
             metrics: Metrics::default(),
         }
@@ -364,15 +443,14 @@ impl ModerationRuntime {
 
     #[cfg(test)]
     pub fn for_test() -> Self {
-        Self::new(SecretRing::for_test_ring("request moderation", &[(1, 7)]))
+        Self::new(
+            SecretRing::for_test_ring("request moderation", &[(1, 7)]),
+            "router.example".into(),
+        )
     }
 
     pub fn ring(&self) -> &SecretRing {
         &self.ring
-    }
-
-    pub fn guard_client(&self) -> &GuardClient {
-        &self.guard
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -392,76 +470,93 @@ impl ModerationRuntime {
     /// fail to compile are skipped and their error is stored.
     pub async fn reload(&self, store: &AppStore) -> Result<(), AppError> {
         let _guard = self.reload_lock.lock().await;
-        let today = store::day_of(now_ms());
-        let (settings, categories, rows, events_today) = {
-            let conn = store.conn.lock().await;
-            (
-                store::load_settings(&conn)?,
-                store::load_categories(&conn)?,
-                store::load_rules(&conn)?,
-                store::events_on_day(&conn, &today)?,
-            )
-        };
-        let previous = self.snapshot();
+        let result = self.reload_inner(store).await;
+        if result.is_err() {
+            self.last_reload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .error = Some("reload_failed".into());
+        }
+        result
+    }
 
-        let mut rule_errors = HashMap::new();
-        let mut defs = Vec::with_capacity(rows.len());
-        for row in &rows {
-            match &row.parse_error {
-                Some(error) => {
-                    rule_errors.insert(row.def.id, error.clone());
-                }
-                None => defs.push(row.def.clone()),
-            }
-        }
-        let version = settings.ruleset_version;
-        let (rules, errors) = tokio::task::spawn_blocking(move || RuleSet::compile(version, defs))
-            .await
-            .map_err(|error| AppError::Internal(format!("compile moderation rules: {error}")))?;
-        for (def, error) in errors {
-            rule_errors.insert(def.id, error.to_string());
-        }
+    async fn reload_inner(&self, store: &AppStore) -> Result<(), AppError> {
+        let (settings, categories, rows) = {
+            let conn = store.conn.lock().await;
+            let tx = conn
+                .transaction()
+                .map_err(crate::market_wallet_policy::db_error(
+                    "read moderation snapshot",
+                ))?;
+            let loaded = (
+                store::load_settings(&tx)?,
+                store::load_categories(&tx)?,
+                store::load_rules(&tx)?,
+            );
+            tx.commit().map_err(crate::market_wallet_policy::db_error(
+                "read moderation snapshot",
+            ))?;
+            loaded
+        };
         let stored: HashMap<i64, String> = rows
             .iter()
             .filter_map(|row| row.compile_error.clone().map(|e| (row.def.id, e)))
             .collect();
-        if stored != rule_errors {
-            let list: Vec<(i64, String)> =
-                rule_errors.iter().map(|(id, e)| (*id, e.clone())).collect();
-            let conn = store.conn.lock().await;
-            store::set_compile_errors(&conn, &list)?;
+        let compiled = compile_rows(settings.ruleset_version, rows).await?;
+        // Recheck even when no compilation errors changed. A second
+        // instance may have committed a new policy during compilation.
+        let conn = store.conn.lock().await;
+        if store::load_settings(&conn)?.ruleset_version != settings.ruleset_version {
+            return Err(manage::conflict("policy", settings.ruleset_version));
         }
-        for (id, error) in &rule_errors {
-            tracing::warn!(rule_id = id, %error, "request moderation rule skipped");
-        }
-
-        let (guard, guard_key_error) = self.guard_config(&settings, previous.guard.as_deref());
-        let same_endpoint = match (&guard, &previous.guard) {
-            (Some(new), Some(old)) => new.endpoint == old.endpoint && new.model == old.model,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_endpoint {
-            self.guard.clear_cache();
-        }
-
-        {
-            let mut cap = self.event_cap.lock().unwrap_or_else(|e| e.into_inner());
-            if cap.day != today {
-                cap.day = today;
-                cap.counts = events_today;
+        if compiled.errors != stored {
+            let list = compiled
+                .errors
+                .iter()
+                .map(|(id, e)| (*id, e.clone()))
+                .collect::<Vec<_>>();
+            let tx = conn
+                .transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
+                .map_err(crate::market_wallet_policy::db_error("save rule errors"))?;
+            if store::load_settings(&tx)?.ruleset_version != settings.ruleset_version {
+                return Err(manage::conflict("policy", settings.ruleset_version));
             }
+            store::set_compile_errors(&tx, &list)?;
+            tx.commit()
+                .map_err(crate::market_wallet_policy::db_error("save rule errors"))?;
         }
+        self.install(settings, categories, compiled);
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        settings: SettingsRow,
+        categories: Vec<CategoryRow>,
+        compiled: CompiledRules,
+    ) {
+        let previous = self.snapshot();
+        let (guard, guard_key_error) = self.guard_config(&settings, previous.guard.as_deref());
+        let client = if previous.settings.revision == settings.revision {
+            previous.client.clone()
+        } else {
+            Arc::new(GuardClient::new())
+        };
         let snapshot = Snapshot {
             settings,
             guard,
             guard_key_error,
+            client,
             categories,
-            rules,
-            rule_errors,
+            rules: compiled.rules,
+            trials: compiled.trials,
+            rule_errors: compiled.errors,
         };
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
-        Ok(())
+        *self.last_reload.lock().unwrap_or_else(|e| e.into_inner()) = ReloadState {
+            loaded_ms: Some(now_ms()),
+            error: None,
+        };
     }
 
     fn guard_config(
@@ -474,15 +569,16 @@ impl ModerationRuntime {
         if url.is_empty() || model.is_empty() {
             return (None, None);
         }
-        let mut key_error = None;
+        if !guard::valid_endpoint(url, &self.tunnel_domain) {
+            return (None, Some("invalid_endpoint".into()));
+        }
         let api_key = match &settings.guard_key {
             Some((ciphertext, nonce, version)) => {
                 match self.ring.open(ciphertext, nonce, GUARD_KEY_AAD, *version) {
                     Ok(key) => Some(key),
                     Err(error) => {
                         tracing::warn!(%error, "request moderation guard key unreadable");
-                        key_error = Some(error.to_string());
-                        None
+                        return (None, Some("key_unreadable".into()));
                     }
                 }
             }
@@ -505,7 +601,7 @@ impl ModerationRuntime {
             concurrency,
             slots,
         };
-        (Some(Arc::new(config)), key_error)
+        (Some(Arc::new(config)), None)
     }
 
     /// A guard config from unsaved form values, for "test connection".
@@ -532,51 +628,32 @@ impl ModerationRuntime {
         update(daily.entry((rule_id, day.to_string())).or_default());
     }
 
-    /// Takes one of a rule's daily observed-event slots.
-    fn take_event_slot(&self, rule_id: i64, day: &str) -> bool {
-        let mut cap = self.event_cap.lock().unwrap_or_else(|e| e.into_inner());
-        if cap.day != day {
-            cap.day = day.to_string();
-            cap.counts.clear();
-        }
-        let used = cap.counts.entry(rule_id).or_default();
-        if *used >= DAILY_EVENT_CAP {
-            return false;
-        }
-        *used += 1;
-        true
-    }
-
-    /// Judges one request. Never fails: anything that goes wrong lets the
-    /// request through.
-    pub async fn moderate(
-        self: &Arc<Self>,
-        store: &AppStore,
-        request: ModerationRequest<'_>,
-    ) -> Verdict {
+    /// Decisions are made on one immutable snapshot per request.
+    pub async fn moderate(self: &Arc<Self>, request: ModerationRequest<'_>) -> Verdict {
         let snap = self.snapshot();
         if snap.settings.mode == Mode::Off {
             return Verdict::Allow;
         }
         let started = Instant::now();
-        let (text, mut coverage) = match input::extract(
+        let (text, coverage) = match input::extract(
             request.method,
             request.path,
             request.content_type,
             request.body,
         ) {
             Extracted::Skip => {
+                self.activity.add(&request, "skipped");
                 Metrics::bump(&self.metrics.skipped);
                 return Verdict::Allow;
             }
             Extracted::Text { text, coverage } => (text, coverage),
         };
         if text.trim().is_empty() {
+            self.activity
+                .add(&request, coverage.missing.unwrap_or("no_text"));
             Metrics::bump(&self.metrics.skipped);
             return Verdict::Allow;
         }
-        let (text, truncated) = normalize::truncate_head_tail(&text);
-        coverage.truncated |= truncated;
         let norm = normalize::normalize(&text);
         drop(text);
         let hits: Vec<RuleHit> = snap
@@ -585,6 +662,24 @@ impl ModerationRuntime {
             .into_iter()
             .filter(RuleHit::matched)
             .collect();
+        let trial_hits = snap
+            .trials
+            .evaluate(&norm)
+            .into_iter()
+            .filter(RuleHit::matched)
+            .collect::<Vec<_>>();
+        self.activity.add(
+            &request,
+            if coverage.truncated || coverage.images > 0 || coverage.files > 0 {
+                "partial"
+            } else {
+                "full"
+            },
+        );
+        if coverage.truncated {
+            self.activity.add(&request, "truncated");
+        }
+        self.activity.latency(&request, started.elapsed());
         Metrics::bump(&self.metrics.checked);
         self.metrics
             .eval_micros
@@ -593,6 +688,18 @@ impl ModerationRuntime {
         let created_ms = now_ms();
         let day = store::day_of(created_ms);
         let def = |hit: &RuleHit| &snap.rules.rules[hit.rule].def;
+        if !snap.trials.is_empty() && (!hits.is_empty() || !trial_hits.is_empty()) {
+            let live: std::collections::HashSet<_> = hits.iter().map(|h| def(h).id).collect();
+            let draft: std::collections::HashSet<_> = trial_hits.iter().map(|h| h.rule).collect();
+            for (index, trial) in snap.trials.rules.iter().enumerate() {
+                self.activity.compare(
+                    &day,
+                    &trial.def,
+                    live.contains(&trial.def.id),
+                    draft.contains(&index),
+                );
+            }
+        }
         for hit in &hits {
             self.count(def(hit).id, &day, |c| c.hits += 1);
         }
@@ -606,6 +713,7 @@ impl ModerationRuntime {
         let trial = of(None, RuleStatus::Trial);
 
         let mut outcome: Option<Outcome> = None;
+        let mut guard_report = None;
         if let Some(first) = strict.first() {
             // A strict rule in an enforcing category decides alone; the guard
             // model is not asked.
@@ -622,7 +730,6 @@ impl ModerationRuntime {
                 source: "rule",
                 category: def(hit).category.clone(),
                 primary_rule: def(hit).id,
-                guard_json: None,
                 submitted: None,
             });
         }
@@ -641,12 +748,18 @@ impl ModerationRuntime {
                 .flat_map(|h| h.spans.iter().copied())
                 .collect();
             let submitted = guard::submission(&norm, &spans);
-            let call = self.guard.judge(config, &submitted).await;
+            self.activity.add(&request, "guard_attempt");
+            let call = snap.client.judge(config, &submitted).await;
             if call.cached {
                 Metrics::bump(&self.metrics.guard_cache_hits);
-            } else {
+                self.activity.add(&request, "guard_cached");
+            } else if call.joined {
+                self.activity.add(&request, "guard_joined");
+            } else if call.called {
+                self.activity.add(&request, "guard_calls");
                 Metrics::bump(&self.metrics.guard_calls);
             }
+            guard_report = Some(call.to_json());
             match &call.result {
                 Ok(verdict) if verdict.safety == Safety::Unsafe => {
                     Metrics::bump(&self.metrics.guard_unsafe);
@@ -683,58 +796,101 @@ impl ModerationRuntime {
                             source: "model",
                             category,
                             primary_rule: GUARD_RULE_ID,
-                            guard_json: Some(call.to_json()),
                             submitted: Some(submitted),
                         });
                     }
                 }
                 Ok(_) => {}
-                Err(failure) => self.metrics.failure(*failure),
+                Err(failure) => {
+                    self.activity.add(&request, failure.as_str());
+                    self.activity.add(&request, "guard_degraded");
+                    self.metrics.failure(*failure);
+                }
             }
         } else if !strict_blocks && !signal.is_empty() && outcome.is_none() {
             Metrics::bump(&self.metrics.signal_only);
         }
         if outcome.is_none()
-            && let Some(first) = trial.first()
+            && let Some(first) = trial
+                .first()
+                .map(|h| def(h))
+                .or_else(|| trial_hits.first().map(|h| &snap.trials.rules[h.rule].def))
         {
             outcome = Some(Outcome {
                 blocked: false,
-                mode: snap.settings.mode,
+                mode: snap.effective_mode(&first.category),
                 source: "trial",
-                category: def(first).category.clone(),
-                primary_rule: def(first).id,
-                guard_json: None,
+                category: first.category.clone(),
+                primary_rule: first.id,
                 submitted: None,
             });
         }
         let Some(outcome) = outcome else {
             return Verdict::Allow;
         };
-        if !outcome.blocked && !self.take_event_slot(outcome.primary_rule, &day) {
-            Metrics::bump(&self.metrics.events_capped);
-            return Verdict::Allow;
-        }
-        self.count(outcome.primary_rule, &day, |c| {
-            c.events += 1;
-            if outcome.blocked {
-                c.blocks += 1;
-            }
-        });
         if outcome.blocked {
             Metrics::bump(&self.metrics.blocked);
         } else {
             Metrics::bump(&self.metrics.observed);
         }
 
-        let hit_spans: Vec<(i64, Vec<Span>)> =
-            hits.iter().map(|h| (def(h).id, h.spans.clone())).collect();
+        let mut event_hits = Vec::new();
+        let mut hit_spans = Vec::new();
+        let mut decision_revision = None;
+        let mut co_block = false;
+        for (hit, rule) in hits.iter().map(|h| (h, def(h))).chain(
+            trial_hits
+                .iter()
+                .map(|h| (h, &snap.trials.rules[h.rule].def)),
+        ) {
+            let mode = snap.effective_mode(&rule.category);
+            let role = if rule.status == RuleStatus::Trial {
+                if outcome.source == "trial" && outcome.primary_rule == rule.id {
+                    decision_revision = Some(rule.revision);
+                }
+                "trial"
+            } else if rule.tier == Tier::Signal {
+                "signal"
+            } else if outcome.source == "rule" && outcome.primary_rule == rule.id {
+                decision_revision = Some(rule.revision);
+                "primary"
+            } else if mode == Mode::Enforce {
+                co_block = true;
+                "co_block"
+            } else {
+                "observe"
+            };
+            event_hits.push(NewHit {
+                rule_id: rule.id,
+                rule_revision: rule.revision,
+                tier: rule.tier.as_str(),
+                rule_status: rule.status.as_str(),
+                role,
+                effective_mode: mode,
+                name: rule.name.clone(),
+            });
+            hit_spans.push((rule.id, rule.revision, hit.spans.clone()));
+        }
+        hit_spans.sort_by_key(|(id, rev, _)| {
+            !(*id == outcome.primary_rule && Some(*rev) == decision_revision)
+        });
+        let count_policy = snap
+            .category(&outcome.category)
+            .map(|c| {
+                if outcome.source == "model" {
+                    c.model_count_policy
+                } else {
+                    c.rule_count_policy
+                }
+            })
+            .unwrap_or(CountPolicy::None);
         let evidence = if hit_spans.is_empty() {
             outcome
                 .submitted
                 .as_deref()
                 .map(redact::build_from_submission)
         } else {
-            Some(redact::build(&norm, &hit_spans))
+            Some(redact::build_versioned(&norm, &hit_spans))
         };
         let evidence = evidence.and_then(|evidence| {
             let json = serde_json::to_string(&evidence).ok()?;
@@ -755,7 +911,7 @@ impl ModerationRuntime {
             category: outcome.category.clone(),
             ingress: request.ingress.as_str(),
             method: request.method.to_ascii_uppercase(),
-            path: request.path.chars().take(512).collect(),
+            path: request.path.split('?').next().unwrap_or_default().chars().take(512).collect(),
             model: request.model.map(|m| m.chars().take(200).collect()),
             user_id: request.user_id.map(str::to_string),
             gateway_id: request.gateway_id.map(str::to_string),
@@ -763,18 +919,28 @@ impl ModerationRuntime {
             share_name: request.share_name.map(str::to_string),
             ruleset_version: snap.rules.version,
             coverage_json: serde_json::to_string(&coverage).unwrap_or_else(|_| "{}".into()),
-            guard_json: outcome.guard_json.as_ref().map(Value::to_string),
+            guard_json: guard_report.as_ref().map(Value::to_string),
             content_tags: self.ring.lookup_tags(CONTENT_TAG_DOMAIN, &norm),
-            countable: request.ingress != Ingress::Gateway,
-            hits: hits
-                .iter()
-                .map(|h| NewHit {
-                    rule_id: def(h).id,
-                    rule_revision: def(h).revision,
-                    tier: def(h).tier.as_str(),
-                    rule_status: def(h).status.as_str(),
-                })
-                .collect(),
+            count_policy,
+            decision_rule_id: (outcome.source != "model").then_some(outcome.primary_rule),
+            decision_rule_revision: decision_revision,
+            decision_reason: if co_block {
+                "multiple"
+            } else if outcome.source == "rule" {
+                "strict"
+            } else {
+                outcome.source
+            },
+            app_type: request.app.into(),
+            category_name: snap.category_name(&outcome.category),
+            policy_json: json!({
+                "defaultMode": snap.settings.mode,
+                "forceObserve": snap.settings.force_observe,
+                "countPolicy": count_policy,
+                "guardScope": snap.settings.guard_scope,
+                "modelBlockable": snap.category(&outcome.category).is_some_and(|c| c.model_blockable),
+            }).to_string(),
+            hits: event_hits,
             evidence,
         };
         let verdict = if outcome.blocked {
@@ -787,21 +953,14 @@ impl ModerationRuntime {
         } else {
             Verdict::Allow
         };
-        // The response does not wait for the write.
-        let store = store.clone();
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let conn = store.conn.lock().await;
-            if let Err(error) = store::record_event(&conn, &event) {
-                Metrics::bump(&runtime.metrics.event_write_failures);
-                tracing::warn!(%error, request_id = %event.request_id, "record request moderation event failed");
-            }
-        });
+        self.writer.enqueue(event, &self.metrics).await;
         verdict
     }
 
     /// Writes the in-memory rule counters.
     pub async fn flush(&self, store: &AppStore) {
+        self.activity.flush(store).await;
+        let conn = store.conn.lock().await;
         let pending: Vec<((i64, String), DailyCount)> = {
             let mut daily = self.daily.lock().unwrap_or_else(|e| e.into_inner());
             daily.drain().collect()
@@ -809,24 +968,19 @@ impl ModerationRuntime {
         if pending.is_empty() {
             return;
         }
-        let result = {
-            let conn = store.conn.lock().await;
-            store::flush_daily(&conn, &pending)
-        };
+        let result = store::flush_daily(&conn, &pending);
         if let Err(error) = result {
             tracing::warn!(%error, "flush request moderation counters failed");
             let mut daily = self.daily.lock().unwrap_or_else(|e| e.into_inner());
             for (key, count) in pending {
                 let entry = daily.entry(key).or_default();
                 entry.hits += count.hits;
-                entry.events += count.events;
-                entry.blocks += count.blocks;
             }
         }
     }
 
     /// Reloads when another instance changed settings or rules (both bump
-    /// the settings row), or when the UTC day rolled over.
+    /// the settings row).
     pub async fn reload_if_changed(&self, store: &AppStore) {
         let stored = {
             let conn = store.conn.lock().await;
@@ -864,6 +1018,9 @@ pub async fn run_flusher(runtime: Arc<ModerationRuntime>, store: AppStore) -> an
         interval.tick().await;
         runtime.flush(&store).await;
         runtime.reload_if_changed(&store).await;
+        if let Err(error) = store::drain_expired(&store).await {
+            tracing::warn!(%error,"clean expired moderation data failed");
+        }
     }
 }
 

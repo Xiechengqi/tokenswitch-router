@@ -2787,6 +2787,9 @@ pub const UNLISTED_ENV_KEYS: &[&str] = &[
     // Payment-channel secret encryption key ring.
     "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEY",
     "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEYS",
+    // Evidence, retained samples and guard credentials use this separate ring.
+    "TOKENSWITCH_ROUTER_REQUEST_MODERATION_MASTER_KEY",
+    "TOKENSWITCH_ROUTER_REQUEST_MODERATION_MASTER_KEYS",
     "TOKENSWITCH_ROUTER_MARKET_SUSPENDED_TERMINATE_DAYS",
     // Local development login shortcut.
     "TOKENSWITCH_ROUTER_DEV_AUTH_BYPASS",
@@ -6268,6 +6271,14 @@ mod tests {
                 "7.1".to_string(),
             ),
             (
+                crate::request_moderation::KEY_RING.single_env.to_string(),
+                "k".into(),
+            ),
+            (
+                crate::request_moderation::KEY_RING.ring_env.to_string(),
+                "k".into(),
+            ),
+            (
                 "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEYS".to_string(),
                 "k".to_string(),
             ),
@@ -6294,6 +6305,8 @@ mod tests {
         assert_eq!(next.len(), existing.len() - 1);
 
         for live in [
+            crate::request_moderation::KEY_RING.single_env,
+            crate::request_moderation::KEY_RING.ring_env,
             "TOKENSWITCH_ROUTER_MARKET_PAYMENT_MASTER_KEYS",
             "TOKENSWITCH_ROUTER_TUNNEL_DOMAIN",
             "RUST_LOG",
