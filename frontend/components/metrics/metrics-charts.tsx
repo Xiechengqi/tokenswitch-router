@@ -198,7 +198,9 @@ export function ResourceTrendChart({
                     </text>
                   ) : null}
                   {lines.flatMap((item) =>
-                    item.segments.map((points, index) => (
+                    item.segments.map((points, index) => !points.includes(" ") ? (
+                      <circle key={index} cx={points.split(",")[0]} cy={points.split(",")[1]} r={2} fill={item.color} />
+                    ) : (
                       <polyline
                         key={`${item.label}-${index}`}
                         fill="none"
@@ -434,7 +436,7 @@ function Legend({
         const values = item.values.filter((value): value is number => Number.isFinite(value));
         const min = values.length ? Math.min(...values) : 0;
         const max = values.length ? Math.max(...values) : 0;
-        const cur = values.length ? values[values.length - 1] : 0;
+        const cur = item.values.at(-1);
         return (
           <button
             key={item.label}
@@ -448,7 +450,7 @@ function Legend({
             />
             <span className="font-medium text-foreground/80">{item.label}</span>
             <span className="text-muted-foreground">
-              {compactNumber(min)} · {compactNumber(cur)} · {compactNumber(max)}
+              {values.length ? formatAxis(min) : "—"} · {formatAxis(cur)} · {values.length ? formatAxis(max) : "—"}
             </span>
           </button>
         );
@@ -503,7 +505,7 @@ function EmptyState({ state, unit }: { state: ChartState; unit?: string }) {
 function formatAxis(value: number | null | undefined, unit?: string) {
   if (!Number.isFinite(value)) return "-";
   const numeric = Number(value);
-  const formatted = Math.abs(numeric) >= 1000 ? compactNumber(numeric) : fixed(numeric);
+  const formatted = numeric > 0 && numeric < 0.1 ? "<0.1" : Math.abs(numeric) >= 1000 ? compactNumber(numeric) : fixed(numeric);
   if (!unit) return formatted;
   return `${formatted}${unit.startsWith("/") ? unit : ` ${unit}`}`;
 }

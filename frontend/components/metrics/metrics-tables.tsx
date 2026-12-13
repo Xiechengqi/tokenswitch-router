@@ -4,7 +4,8 @@ import { Card, ScrollShadow } from "@heroui/react";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { LlmReliabilityResponse, LlmTopResponse, MetricEvent, MetricsSnapshot } from "@/lib/types";
-import { compactTokens, fixed, formatNumber, formatDateTime, percent } from "@/lib/utils";
+import { compactTokens, fixed, formatNumber, percent, eventKey } from "./metrics-utils";
+import { formatDateTime } from "@/lib/utils";
 
 export function SimpleTable({ headers, rows }: { headers: string[]; rows: React.ReactNode[][] }) {
   const { t } = useLocaleText();
@@ -189,7 +190,7 @@ export function SharePerformanceTable({ data }: { data: LlmTopResponse | null })
 
 export function ModelSubstitutionPanel({ data }: { data: LlmReliabilityResponse | null }) {
   const { t } = useLocaleText();
-  const subRate = data ? data.substitutionRate * 100 : 0;
+  const subRate = data?.totalRequests ? data.substitutionRate * 100 : null;
   const successRate =
     data?.substitutionSuccessRate != null ? data.substitutionSuccessRate * 100 : null;
   return (
@@ -258,16 +259,16 @@ export function MetricEventsList({ events, full = false }: { events: MetricEvent
           ) : (
             <ol className="relative grid gap-1 pr-2">
               <span className="absolute bottom-2 left-[5px] top-2 w-px bg-border" aria-hidden />
-              {events.map((event, index) => (
+              {events.map((event) => (
                 <li
-                  key={`${event.timestamp}-${event.kind}-${index}`}
+                  key={eventKey(event)}
                   className="relative grid grid-cols-[16px_1fr] gap-3 rounded-lg py-2 pl-0.5 pr-2 transition-colors hover:bg-accent/[0.04]"
                 >
                   <span className={`relative z-10 mt-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-card ${dotFor(event.severity)}`} />
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-xs uppercase text-foreground/80">
-                        {event.kind}
+                        {event.kind}{typeof event.details?.transition === "string" ? " · " + event.details.transition : ""}
                       </span>
                       <span className="text-xs text-muted-foreground">
                         {formatDateTime(event.timestamp * 1000)}

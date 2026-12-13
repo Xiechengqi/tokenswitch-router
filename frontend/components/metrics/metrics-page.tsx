@@ -48,8 +48,8 @@ import type {
   MetricsSnapshot,
   ShareControlDeadLetterPage,
 } from "@/lib/types";
-import { compactTokens, fixed, formatBytes, formatDateTime, formatNumber, formatUptime, percent } from "@/lib/utils";
-import { deltaSeries, diskPercent, memoryPercent, mergeMetricEvents, pipelineState, toneFor } from "./metrics-utils";
+import { formatBytes, formatDateTime, formatUptime } from "@/lib/utils";
+import { compactTokens, fixed, formatNumber, percent, coverageTotal, deltaSeries, diskPercent, memoryPercent, mergeMetricEvents, pipelineState, toneFor } from "./metrics-utils";
 import {
   ClockHealthPanel,
   DiskUsageList,
@@ -120,6 +120,7 @@ export function MetricsPage() {
 
   const isAdmin = !!session?.isAdmin;
   const latestLoad = React.useRef(0);
+  const serverOffset = React.useRef(0);
 
   const load = React.useCallback(async (silent = false) => {
     const request = ++latestLoad.current;
@@ -128,47 +129,45 @@ export function MetricsPage() {
       setBusy((value) => value || "load");
       setError("");
     }
-    try {
-      const wantSeries = activeTab !== "events" && activeTab !== "alerts";
-      const wantInfo = activeTab === "overview" || activeTab === "host";
-      const wantEvents = activeTab === "overview" || activeTab === "events";
-      const wantTop = activeTab === "llm";
-      const wantAlerting = activeTab === "alerts";
-      const wantShareControl = activeTab === "router";
-      const [nextSnapshot, nextSeries, nextInfo, nextEvents, nextTop, nextFailover, nextSharePerformance, nextAlerting, nextShareControl, nextRangeLlm] = await Promise.all([
-        getMetricsSnapshot(),
-        wantSeries ? getMetricsSeries(range) : Promise.resolve(null),
-        wantInfo ? getMetricsHostInfo() : Promise.resolve(null),
-        wantEvents ? getMetricEvents(100) : Promise.resolve(null),
-        wantTop ? getLlmMetricsTop(range, "tokens") : Promise.resolve(null),
-        wantTop ? getLlmMetricsFailover(range, 10) : Promise.resolve(null),
-        wantTop ? getLlmMetricsTop(range, "share-performance", 50) : Promise.resolve(null),
-        wantAlerting ? getAlertingOverview(200, focusedIncident) : Promise.resolve(null),
-        wantShareControl ? getShareControlDeadLetters() : Promise.resolve(null),
-        wantTop ? getLlmSnapshot(range) : Promise.resolve(null),
-      ]);
-      if (request !== latestLoad.current) return;
-      setSnapshot(nextSnapshot);
-      if (nextSeries) setSeries(nextSeries);
-      if (nextInfo) setHostInfo(nextInfo);
-      if (nextEvents) setEvents(nextEvents);
-      if (nextTop) setTop(nextTop);
-      setRangeLlm(nextRangeLlm);
-      if (nextFailover) setFailover(nextFailover);
-      if (nextSharePerformance) setSharePerformance(nextSharePerformance);
-      if (nextAlerting) setAlerting(nextAlerting);
-      if (nextShareControl) setShareControl(nextShareControl);
-    } catch (err) {
-      if (request !== latestLoad.current) return;
-      const message = err instanceof Error ? err.message : String(err);
-      if (/login required/i.test(message)) {
-        await refreshAuth().catch(() => undefined);
-      }
-      setError(message);
-    } finally {
-      if (request === latestLoad.current) setBusy((value) => value === "load" ? "" : value);
+    const end = Math.floor(Date.now() / 1000) + serverOffset.current + 1;
+    const tasks: Promise<void>[] = [];
+    const errors: string[] = [];
+    const panel = <T,>(label: string, result: Promise<T>, apply: (value: T) => void, empty: T) => {
+      tasks.push(result.then((value) => {
+        if (request === latestLoad.current) apply(value);
+      }).catch((err: unknown) => {
+        if (request !== latestLoad.current) return;
+        apply(empty);
+        errors.push(label + " · " + (err instanceof Error ? err.message : String(err)));
+        setError(errors.join(" / "));
+      }));
+    };
+    panel(t("metrics.tab.overview"), getMetricsSnapshot(activeTab !== "overview"), (next: MetricsSnapshot | null) => {
+      if (next) serverOffset.current = next.sampledAt - Math.floor(Date.now() / 1000);
+      setSnapshot(next);
+    }, null);
+    if (activeTab !== "events" && activeTab !== "alerts") {
+      const domain = activeTab === "overview" ? undefined : activeTab === "host" ? "system" : activeTab;
+      panel(t("metrics.trends"), getMetricsSeries(range, undefined, domain, end), setSeries, null);
     }
-  }, [isAdmin, range, activeTab, refreshAuth, focusedIncident]);
+    if (activeTab === "host") panel(t("metrics.tab.host"), getMetricsHostInfo(), setHostInfo, null);
+    if (activeTab === "overview" || activeTab === "events") {
+      panel(t("metrics.tab.events"), getMetricEvents(100), setEvents, []);
+    }
+    if (activeTab === "llm") {
+      panel(t("metrics.tab.llm"), getLlmSnapshot(range, end), setRangeLlm, null);
+      panel("Top", getLlmMetricsTop(range, "tokens", 10, end), setTop, null);
+      panel(t("metrics.panel.substitution"), getLlmMetricsFailover(range, 10, end), setFailover, null);
+      panel("Share", getLlmMetricsTop(range, "share-performance", 50, end), setSharePerformance, null);
+    }
+    if (activeTab === "alerts") panel(t("metrics.tab.alerts"), getAlertingOverview(200, focusedIncident), setAlerting, null);
+    if (activeTab === "router") panel("Share", getShareControlDeadLetters(), setShareControl, null);
+    await Promise.all(tasks);
+    if (request !== latestLoad.current) return;
+    setBusy((value) => value === "load" ? "" : value);
+    setError(errors.join(" / "));
+    if (errors.some((message) => /login required/i.test(message))) await refreshAuth().catch(() => undefined);
+  }, [isAdmin, range, activeTab, refreshAuth, focusedIncident, t]);
 
   const requeueShareControl = React.useCallback(async (operationId: string) => {
     if (shareControlBusy) return;
@@ -202,7 +201,13 @@ export function MetricsPage() {
   }, [shareControl, shareControlBusy]);
 
   React.useEffect(() => {
+    setSeries(null);
+    setRangeLlm(null);
+    setTop(null);
+    setSharePerformance(null);
+    setFailover(null);
     load().catch(console.error);
+    return () => { ++latestLoad.current; };
   }, [load]);
 
   React.useEffect(() => {
@@ -246,25 +251,30 @@ export function MetricsPage() {
     );
   }
 
-  const lastSample = snapshot?.sampledAt
-    ? formatDateTime(snapshot.sampledAt * 1000, locale)
+  const lastSample = snapshot?.lastPersistedAt
+    ? formatDateTime(snapshot.lastPersistedAt * 1000, locale)
     : "--";
-  const showSkeleton = snapshot === null && busy === "load";
+  const showSkeleton = !snapshot && !series && !rangeLlm && busy === "load";
   const alertEvents = mergeMetricEvents(snapshot?.alerts, events);
-  const chartState = pipelineState(snapshot, busy === "load");
+  const pipeline = pipelineState(snapshot, busy === "load");
+  const chartState = series && pipeline !== "disabled" ? "ready" : pipeline;
+  const sourceLabels: Record<string, string> = {
+    host: t("metrics.tab.host"), clients: "Client", incidents: t("metrics.tab.alerts"), llm: "LLM",
+    projection: t("metrics.projection"), history: t("metrics.trends"), clientHistory: "Client " + t("metrics.trends"),
+  };
 
   return (
     <main className="settings-surface mx-auto grid w-[calc(100%-2rem)] max-w-7xl gap-5 pb-10 text-foreground">
       <section className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <StatusChip status={snapshot?.status || "healthy"} />
+            <StatusChip status={error && snapshot?.status === "healthy" ? "unavailable" : snapshot?.status || "unavailable"} />
             <h1 className="font-display text-3xl">{t("metrics.title")}</h1>
             {chartState === "disabled" ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-700">
                 {t("metrics.chart.disabled")}
               </span>
-            ) : chartState === "stale" ? (
+            ) : pipeline === "stale" ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-700">
                 {t("metrics.chart.stale")}
               </span>
@@ -272,9 +282,9 @@ export function MetricsPage() {
           </div>
           <p className="mt-2 text-sm text-muted-foreground">{t("metrics.subtitle")}</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            {t("metrics.lastSample")}: {lastSample}
+            {t("metrics.lastSample")} · {lastSample}
             <span className="ml-2 font-mono text-[11px] uppercase text-muted-foreground">
-              {range} · {defaultStepLabel(range)} bucket
+              {range} · {defaultStepLabel(range)}
             </span>
           </p>
         </div>
@@ -290,21 +300,24 @@ export function MetricsPage() {
               </button>
             ))}
           </div>
-          <div className="flex h-10 items-center gap-2 rounded-xl border bg-card px-3 text-xs text-muted-foreground">
+          <div className="flex h-9 items-center gap-2 rounded-xl border bg-card px-3 text-xs text-muted-foreground">
             <Switch isSelected={autoRefresh} onChange={setAutoRefresh} />
             {t("metrics.autoRefresh")}
           </div>
-          <Button variant="outline" onClick={() => load()} isDisabled={!!busy}>
+          <Button variant="outline" className="h-9" onClick={() => load()} isDisabled={!!busy}>
             {busy === "load" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
             {t("common.reload")}
           </Button>
-          <Button variant="ghost" className="!text-red-600 hover:!bg-red-50" onClick={() => setClearOpen(true)} isDisabled={!!busy}>
+          <Button variant="ghost" className="h-9 !text-red-600 hover:!bg-red-50" onClick={() => setClearOpen(true)} isDisabled={!!busy}>
             <Trash2 className="h-4 w-4" />
             {t("metrics.clear")}
           </Button>
         </div>
       </section>
 
+      {snapshot?.unavailable?.length ? (
+        <Alert status="warning">{t("metrics.sourcesUnavailable")} · {snapshot.unavailable.map((key) => sourceLabels[key] ?? key).join(", ")}</Alert>
+      ) : null}
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
       {banner ? <Alert status="success" className="!text-slate-900">{banner}</Alert> : null}
 
@@ -328,7 +341,7 @@ export function MetricsPage() {
           {activeTab === "host" ? <HostTab snapshot={snapshot} series={series} hostInfo={hostInfo} state={chartState} /> : null}
           {activeTab === "router" ? <RouterTab snapshot={snapshot} series={series} state={chartState} shareControl={shareControl} shareControlBusy={shareControlBusy} onRequeueShareControl={requeueShareControl} onLoadMoreShareControl={loadMoreShareControl} /> : null}
           {activeTab === "clients" ? <ClientsTab clients={snapshot?.clients} series={series} state={chartState} /> : null}
-          {activeTab === "llm" ? <LlmTab llm={rangeLlm} series={series} top={top} failover={failover} sharePerformance={sharePerformance} state={chartState} /> : null}
+          {activeTab === "llm" ? <LlmTab snapshot={snapshot} llm={rangeLlm} series={series} top={top} failover={failover} sharePerformance={sharePerformance} state={chartState} /> : null}
           {activeTab === "alerts" ? <AlertsTab focusedId={focusedIncident} overview={alerting} onReload={() => load(true)} /> : null}
           {activeTab === "events" ? <EventsTab events={alertEvents} /> : null}
         </>
@@ -393,7 +406,7 @@ function OverviewTab({
   const host = snapshot?.host;
   const router = snapshot?.router;
   const llm = snapshot?.llm;
-  const disk = host?.disks?.[0];
+  const disk = host?.disks.slice().sort((a, b) => (diskPercent(b) ?? 0) - (diskPercent(a) ?? 0))[0];
   const hostPts = series?.host || [];
   const routerPts = series?.router || [];
   const llmPts = series?.llm || [];
@@ -410,7 +423,7 @@ function OverviewTab({
           })}
           icon={<Gauge />}
           tone={toneFor(host?.process.fdUsagePercent, 70, 85)}
-          spark={hostPts.map((p) => p.fdUsagePercent || 0)}
+          spark={hostPts.map((p) => p.fdUsagePercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.cpu")}
@@ -418,7 +431,7 @@ function OverviewTab({
           detail={t("metrics.detail.load", { value: fixed(host?.load1) })}
           icon={<Cpu />}
           tone={toneFor(host?.cpuPercent, 75, 90)}
-          spark={hostPts.map((p) => p.cpuPercent || 0)}
+          spark={hostPts.map((p) => p.cpuPercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.memory")}
@@ -426,7 +439,7 @@ function OverviewTab({
           detail={`${formatBytes(host?.memoryUsedBytes)} / ${formatBytes(host?.memoryTotalBytes)}`}
           icon={<MemoryStick />}
           tone={toneFor(memoryPercent(host), 80, 92)}
-          spark={hostPts.map((p) => p.memoryUsagePercent || 0)}
+          spark={hostPts.map((p) => p.memoryUsagePercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.disk")}
@@ -434,7 +447,7 @@ function OverviewTab({
           detail={`${formatBytes(disk?.usedBytes)} / ${formatBytes(disk?.totalBytes)}`}
           icon={<HardDrive />}
           tone={toneFor(diskPercent(disk), 80, 90)}
-          spark={hostPts.map((p) => p.diskUsagePercent || 0)}
+          spark={hostPts.map((p) => p.diskUsagePercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.activeRoutes")}
@@ -457,12 +470,13 @@ function OverviewTab({
           detail={t("metrics.detail.inflight", { count: formatNumber(router?.proxyInflight) })}
           icon={<ServerCrash />}
           tone={(router?.proxyUpstreamErrorsTotal || 0) > 0 ? "warning" : "default"}
-          spark={deltaSeries(routerPts.map((p) => p.proxyUpstreamErrorsTotal))}
+          spark={deltaSeries(routerPts.map((p) => p.proxyUpstreamErrorsTotal), routerPts.map((p) => p.processId))}
         />
         <MetricKpiCard
           label={t("metrics.kpi.llmRpmTpm")}
           value={`${fixed(llm?.rpm)} / ${compactTokens(llm?.tpm)}`}
-          detail={t("metrics.llm.serviceRate") + " · " + (llm?.service ? (llm.service.errorRate == null ? t("metrics.llm.noSamples") : percent(llm.service.errorRate * 100)) : "—")}
+          detail={t("metrics.live.last5m") + " · " + t("metrics.coverage") + " " + (llm?.usage && coverageTotal(llm.usage)
+            ? percent(llm.usage.confirmed * 100 / coverageTotal(llm.usage)) : "—")}
           icon={<BrainCircuit />}
           tone={serviceRateTone(llm?.service)}
           spark={llmPts.map((p) => p.rpm)}
@@ -474,10 +488,10 @@ function OverviewTab({
           state={state}
           unit="%"
           series={[
-            { label: "FD", color: "#EF4444", values: series?.host.map((p) => p.fdUsagePercent || 0) || [] },
-            { label: "CPU", color: "#6366F1", values: series?.host.map((p) => p.cpuPercent || 0) || [] },
-            { label: "Memory", color: "#10B981", values: series?.host.map((p) => p.memoryUsagePercent || 0) || [] },
-            { label: "Disk", color: "#F59E0B", values: series?.host.map((p) => p.diskUsagePercent || 0) || [] },
+            { label: "FD", color: "#EF4444", values: series?.host.map((p) => p.fdUsagePercent) || [] },
+            { label: "CPU", color: "#6366F1", values: series?.host.map((p) => p.cpuPercent) || [] },
+            { label: "Memory", color: "#10B981", values: series?.host.map((p) => p.memoryUsagePercent) || [] },
+            { label: "Disk", color: "#F59E0B", values: series?.host.map((p) => p.diskUsagePercent) || [] },
           ]}
           timestamps={series?.host.map((p) => p.timestamp) || []}
         />
@@ -518,21 +532,21 @@ function HostTab({
           detail={t("metrics.detail.cores", { count: hostInfo?.cpuCores ?? "-" })}
           icon={<Cpu />}
           tone={toneFor(host?.cpuPercent, 75, 90)}
-          spark={hostPts.map((p) => p.cpuPercent || 0)}
+          spark={hostPts.map((p) => p.cpuPercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.memory")}
           value={formatBytes(host?.memoryUsedBytes)}
           detail={t("metrics.detail.total", { value: formatBytes(host?.memoryTotalBytes) })}
           icon={<MemoryStick />}
-          spark={hostPts.map((p) => p.memoryUsagePercent || 0)}
+          spark={hostPts.map((p) => p.memoryUsagePercent)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.network")}
           value={`${formatBytes(host?.network.rxBytesPerSec)}/s`}
           detail={t("metrics.detail.txRate", { value: formatBytes(host?.network.txBytesPerSec) })}
           icon={<Network />}
-          spark={hostPts.map((p) => p.rxBytesPerSec || 0)}
+          spark={hostPts.map((p) => p.rxBytesPerSec)}
         />
       </KpiGrid>
       <div className="grid gap-5 xl:grid-cols-[2fr_1fr]">
@@ -550,10 +564,10 @@ function HostTab({
           state={state}
           unit="%"
           series={[
-            { label: "CPU", color: "#6366F1", values: series?.host.map((p) => p.cpuPercent || 0) || [] },
-            { label: "Memory", color: "#10B981", values: series?.host.map((p) => p.memoryUsagePercent || 0) || [] },
-            { label: "Disk", color: "#F59E0B", values: series?.host.map((p) => p.diskUsagePercent || 0) || [] },
-            { label: "FD", color: "#EF4444", values: series?.host.map((p) => p.fdUsagePercent || 0) || [] },
+            { label: "CPU", color: "#6366F1", values: series?.host.map((p) => p.cpuPercent) || [] },
+            { label: "Memory", color: "#10B981", values: series?.host.map((p) => p.memoryUsagePercent) || [] },
+            { label: "Disk", color: "#F59E0B", values: series?.host.map((p) => p.diskUsagePercent) || [] },
+            { label: "FD", color: "#EF4444", values: series?.host.map((p) => p.fdUsagePercent) || [] },
           ]}
           timestamps={series?.host.map((p) => p.timestamp) || []}
         />
@@ -696,10 +710,11 @@ function RouterTab({
           maxMode="auto"
           state={state}
           hint={t("metrics.chart.deltaHint")}
+          zeroIsData
           series={[
-            { label: "Upstream", color: "#EF4444", values: deltaSeries(series?.router.map((p) => p.proxyUpstreamErrorsTotal)) },
-            { label: "Health", color: "#F59E0B", values: deltaSeries(series?.router.map((p) => p.healthProbeFailuresTotal)) },
-            { label: "DB", color: "#8B5CF6", values: deltaSeries(series?.router.map((p) => p.dbErrorsTotal)) },
+            { label: "Upstream", color: "#EF4444", values: deltaSeries(series?.router.map((p) => p.proxyUpstreamErrorsTotal), routerPts.map((p) => p.processId)) },
+            { label: "Health", color: "#F59E0B", values: deltaSeries(series?.router.map((p) => p.healthProbeFailuresTotal), routerPts.map((p) => p.processId)) },
+            { label: t("metrics.counter.dbErrors"), color: "#8B5CF6", values: deltaSeries(series?.router.map((p) => p.dbErrorsTotal), routerPts.map((p) => p.processId)) },
           ]}
           timestamps={series?.router.map((p) => p.timestamp) || []}
         />
@@ -730,6 +745,7 @@ function serviceRateTone(service?: LlmMetricsSnapshot["service"]) {
 }
 
 function LlmTab({
+  snapshot,
   llm,
   series,
   top,
@@ -737,6 +753,7 @@ function LlmTab({
   sharePerformance,
   state,
 }: {
+  snapshot: MetricsSnapshot | null;
   llm: LlmMetricsSnapshot | null;
   series: MetricsSeriesResponse | null;
   top: LlmTopResponse | null;
@@ -744,17 +761,48 @@ function LlmTab({
   sharePerformance: LlmTopResponse | null;
   state: ChartState;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
+  const usage = llm?.usage;
+  const total = usage && coverageTotal(usage);
+  const sync = snapshot?.projection;
+  const time = (ts?: number | null) => ts ? formatDateTime(ts * 1000, locale) : "—";
   const llmPts = series?.llm || [];
   const failoverPct = llm?.failoverSuccessRate != null ? llm.failoverSuccessRate * 100 : null;
   const cachePct = llm?.cacheHitRate != null ? llm.cacheHitRate * 100 : null;
   return (
     <div className="grid animate-fade-in-up gap-5">
+      <Card className="rounded-2xl border border-border">
+        <Card.Content className="grid gap-2 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              {t("metrics.coverage")} · {!usage ? "—" : total
+                ? t("metrics.coverageValue", { confirmed: usage.confirmed, total, rate: percent(usage.confirmed * 100 / total) })
+                : llm && llm.rpm > 0 ? t("metrics.noCompletions") : t("metrics.noTraffic")}
+            </span>
+            <span className="text-xs text-muted-foreground">{time(llm?.windowEnd)}</span>
+          </div>
+          {usage && total ? (
+            <p className={total > usage.confirmed ? "text-amber-800" : "text-muted-foreground"}>
+              {t("metrics.coverageCounts", { pending: usage.pending, estimated: usage.estimated, missing: usage.missing, unknown: usage.unknown, breakdown: usage.breakdown, tokens: compactTokens(usage.totalTokens) })}
+            </p>
+          ) : null}
+          <p className="text-xs text-muted-foreground">{t("metrics.tpmDefinition")}</p>
+          {sync ? (
+            <div className="grid gap-1 border-t border-border pt-2 text-xs text-muted-foreground">
+              <p>{t("metrics.sync", { pending: sync.pending, proxy: sync.proxyQueue, dropped: sync.proxyDropped, errors: sync.failures })}
+                {sync.backfilling ? " · " + t("metrics.backfill") : null}
+              </p>
+              <p>{t("metrics.syncTimes", { checked: time(sync.lastSuccessAt), wrote: time(sync.lastWriteAt),
+                age: sync.oldestPendingAt ? Math.max(0, (snapshot?.sampledAt ?? 0) - sync.oldestPendingAt) : 0 })}</p>
+            </div>
+          ) : null}
+        </Card.Content>
+      </Card>
       <KpiGrid>
         <MetricKpiCard
           label={t("metrics.kpi.rpm")}
           value={fixed(llm?.rpm)}
-          detail={t("metrics.detail.requestsPerMin")}
+          detail={t("metrics.rpmDetail", { count: formatNumber(llm?.inflight) })}
           icon={<BrainCircuit />}
           emphasize
           spark={llmPts.map((p) => p.rpm)}
@@ -774,18 +822,14 @@ function LlmTab({
           value={llm?.averageTtftMs != null ? `${fixed(llm.averageTtftMs)} ms` : "-"}
           detail={t("metrics.detail.validSamples", { count: formatNumber(llm?.ttftSampleCount) })}
           icon={<Timer />}
-          spark={llmPts
-            .filter((point) => point.ttftSampleCount > 0 && point.averageTtftMs != null)
-            .map((point) => Number(point.averageTtftMs))}
+          spark={llmPts.map((point) => point.averageTtftMs)}
         />
         <MetricKpiCard
           label="TPS"
           value={llm?.averageTps != null ? `${fixed(llm.averageTps)} tok/s` : "-"}
           detail={t("metrics.detail.validSamples", { count: formatNumber(llm?.tpsSampleCount) })}
           icon={<Zap />}
-          spark={llmPts
-            .filter((point) => point.tpsSampleCount > 0 && point.averageTps != null)
-            .map((point) => Number(point.averageTps))}
+          spark={llmPts.map((point) => point.averageTps)}
         />
         <MetricKpiCard
           label={t("metrics.kpi.cacheHit")}
@@ -806,9 +850,7 @@ function LlmTab({
         <MetricKpiCard
           label={t("metrics.kpi.failover")}
           value={failoverPct != null ? percent(failoverPct) : "-"}
-          detail={t("metrics.detail.substitutionRate", {
-            value: percent((failover?.substitutionRate || 0) * 100),
-          })}
+          detail={t("metrics.retryCount", { count: formatNumber(llm?.retriedRequests) })}
           icon={<Shuffle />}
           tone={failoverPct != null && failoverPct < 90 ? "warning" : "default"}
         />
@@ -842,13 +884,14 @@ function LlmTab({
           state={state}
           series={[
             { label: "RPM", color: "#06B6D4", values: llmPts.map((p) => p.rpm) },
-            { label: t("metrics.series.rateLimited"), color: "#F59E0B", values: llmPts.map((p) => p.rateLimited) },
-            { label: t("metrics.series.concurrencyLimited"), color: "#0F766E", values: llmPts.map((p) => p.concurrencyLimited) },
+            { label: t("metrics.series.rateLimited"), color: "#F59E0B", values: llmPts.map((p) => p.rateLimitPerMinute) },
+            { label: t("metrics.series.concurrencyLimited"), color: "#0F766E", values: llmPts.map((p) => p.concurrencyPerMinute) },
           ]}
           timestamps={llmPts.map((p) => p.timestamp)}
         />
         <ResourceTrendChart
           title={t("metrics.chart.tokenTrend")}
+          zeroIsData
           maxMode="auto"
           state={state}
           unit="tok/min"

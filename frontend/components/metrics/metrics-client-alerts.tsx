@@ -32,7 +32,8 @@ import type {
   ClientMetricsSnapshot,
   MetricsSeriesResponse,
 } from "@/lib/types";
-import { formatDateTime, formatNumber } from "@/lib/utils";
+import { formatNumber } from "./metrics-utils";
+import { formatDateTime } from "@/lib/utils";
 import { KpiGrid, MetricKpiCard } from "./metrics-cards";
 import { type ChartState, ResourceTrendChart } from "./metrics-charts";
 import { SimpleTable } from "./metrics-tables";
@@ -42,7 +43,7 @@ export function ClientsTab({
   series,
   state,
 }: {
-  clients?: ClientMetricsSnapshot;
+  clients?: ClientMetricsSnapshot | null;
   series: MetricsSeriesResponse | null;
   state: ChartState;
 }) {

@@ -11,14 +11,10 @@ import type {
   MetricsSnapshot,
 } from "@/lib/types";
 import {
-  compactTokens,
   formatBytes,
   formatDateTime,
-  fixed,
-  formatNumber,
-  percent,
 } from "@/lib/utils";
-import { diskPercent, type MetricTone, polyline } from "./metrics-utils";
+import { compactTokens, fixed, formatNumber, percent, diskPercent, type MetricTone, polylineSegments, type ChartSeries } from "./metrics-utils";
 
 export function KpiGrid({ children }: { children: React.ReactNode }) {
   return (
@@ -32,20 +28,16 @@ export function KpiGrid({ children }: { children: React.ReactNode }) {
   );
 }
 
-function Sparkline({ values, tone }: { values: number[]; tone: MetricTone }) {
-  const clean = values.filter((v) => Number.isFinite(v));
+function Sparkline({ values, tone }: { values: ChartSeries["values"]; tone: MetricTone }) {
+  const clean = values.filter((v): v is number => Number.isFinite(v));
   if (clean.length < 2) return <div className="h-6" />;
   const max = Math.max(1, ...clean);
   const stroke = tone === "critical" ? "#EF4444" : tone === "warning" ? "#F59E0B" : "#0052FF";
   return (
     <svg viewBox="0 0 120 24" preserveAspectRatio="none" className="h-6 w-full">
-      <polyline
-        fill="none"
-        stroke={stroke}
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-        points={polyline(clean, 120, 24, max)}
-      />
+      {polylineSegments(values, 120, 24, max).map((points, i) => (
+        <polyline key={i} fill="none" stroke={stroke} strokeWidth="1.5" strokeLinejoin="round" points={points} />
+      ))}
     </svg>
   );
 }
@@ -64,7 +56,7 @@ export function MetricKpiCard({
   detail: React.ReactNode;
   icon: React.ReactNode;
   tone?: MetricTone;
-  spark?: number[];
+  spark?: ChartSeries["values"];
   emphasize?: boolean;
 }) {
   const accent =
@@ -321,6 +313,8 @@ function clockSourceName(url: string) {
 }
 
 export function StatusChip({ status }: { status: MetricsHealth | string }) {
+  const { t } = useLocaleText();
+  if (status === "unavailable") return <Chip color="warning" size="sm" variant="soft">{t("metrics.unavailable")}</Chip>;
   const color = status === "critical" ? "danger" : status === "warning" ? "warning" : "success";
   const dot = status === "critical" ? "bg-red-500" : status === "warning" ? "bg-amber-500" : "bg-emerald-500";
   const pulse = status === "critical" || status === "warning";

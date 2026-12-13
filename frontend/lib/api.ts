@@ -1195,33 +1195,39 @@ export async function downloadRouterLog() {
   URL.revokeObjectURL(url);
 }
 
-export async function getMetricsSnapshot() {
-  return parseJson<MetricsSnapshot>(await authFetch("/v1/admin/metrics/snapshot", { cache: "no-store" }));
+export async function getMetricsSnapshot(systemOnly = false) {
+  const query = systemOnly ? "?domain=system" : "";
+  return parseJson<MetricsSnapshot>(await authFetch("/v1/admin/metrics/snapshot" + query, { cache: "no-store" }));
 }
 
 export async function getMetricsHostInfo() {
   return parseJson<HostMetricsInfo>(await authFetch("/v1/admin/metrics/host/info", { cache: "no-store" }));
 }
 
-export async function getMetricsSeries(range: string, step?: string) {
+export async function getMetricsSeries(range: string, step?: string, domain?: string, end?: number) {
   const params = new URLSearchParams({ range });
   if (step) params.set("step", step);
+  if (domain) params.set("domain", domain);
+  if (end != null) params.set("end", String(end));
   return parseJson<MetricsSeriesResponse>(await authFetch(`/v1/admin/metrics/series?${params}`, { cache: "no-store" }));
 }
 
-export async function getLlmSnapshot(range: string) {
+export async function getLlmSnapshot(range: string, end?: number) {
   const params = new URLSearchParams({ range });
+  if (end != null) params.set("end", String(end));
   return parseJson<LlmMetricsSnapshot>(await authFetch('/v1/admin/metrics/llm/snapshot?' + params, { cache: "no-store" }));
 }
 
-export async function getLlmMetricsTop(range = "1h", by = "tokens", limit?: number) {
+export async function getLlmMetricsTop(range = "1h", by = "tokens", limit?: number, end?: number) {
   const params = new URLSearchParams({ range, by });
   if (limit != null) params.set("limit", String(limit));
+  if (end != null) params.set("end", String(end));
   return parseJson<LlmTopResponse>(await authFetch(`/v1/admin/metrics/llm/top?${params}`, { cache: "no-store" }));
 }
 
-export async function getLlmMetricsFailover(range = "1h", limit = 10) {
+export async function getLlmMetricsFailover(range = "1h", limit = 10, end?: number) {
   const params = new URLSearchParams({ range, limit: String(limit) });
+  if (end != null) params.set("end", String(end));
   return parseJson<LlmReliabilityResponse>(await authFetch(`/v1/admin/metrics/llm/failover?${params}`, { cache: "no-store" }));
 }
 

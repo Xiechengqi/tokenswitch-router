@@ -2125,7 +2125,7 @@ export type VersionResponse = {
   };
 };
 
-export type MetricsHealth = "healthy" | "warning" | "critical";
+export type MetricsHealth = "unavailable" | "healthy" | "warning" | "critical";
 
 export type MetricEvent = {
   id?: number | null;
@@ -2444,14 +2444,25 @@ export type LlmServiceWindow = {
   reasons: Record<string, number>;
 };
 
+export type UsageCoverage = {
+  confirmed: number;
+  pending: number;
+  estimated: number;
+  missing: number;
+  unknown: number;
+  breakdown: number;
+  totalTokens: number | null;
+};
+
 export type LlmMetricsSnapshot = {
   service?: LlmServiceWindow;
+  usage?: UsageCoverage;
   rpm: number;
-  tpm: number;
-  inputTpm: number;
-  outputTpm: number;
+  tpm: number | null;
+  inputTpm: number | null;
+  outputTpm: number | null;
   inflight: number;
-  errorRate: number;
+  errorRate: number | null;
   rateLimitPerMinute: number;
   p95LatencyMs?: number | null;
   p95TtftMs?: number | null;
@@ -2461,6 +2472,10 @@ export type LlmMetricsSnapshot = {
   tpsSampleCount: number;
   activeModels: number;
   activeShares: number;
+  windowEnd: number;
+  windowSecs: number;
+  retriedRequests: number;
+  substitutionSuccessRate?: number | null;
   failoverSuccessRate?: number | null;
   cacheHitRate?: number | null;
 };
@@ -2471,11 +2486,24 @@ export type MetricsSnapshot = {
   enabled: boolean;
   sampleIntervalSecs: number;
   lastPersistedAt?: number | null;
+  lastClientSampleAt?: number | null;
+  unavailable?: string[];
+  projection?: {
+    pending: number;
+    oldestPendingAt?: number | null;
+    proxyQueue: number;
+    proxyDropped: number;
+    backfilling: boolean;
+    failures: number;
+    consecutiveFailures: number;
+    lastSuccessAt?: number | null;
+    lastWriteAt?: number | null;
+  };
   clock: ClockHealthStatus;
-  host: HostMetricsStatus;
+  host: HostMetricsStatus | null;
   router: RouterMetricsStatus;
-  clients: ClientMetricsSnapshot;
-  llm: LlmMetricsSnapshot;
+  clients: ClientMetricsSnapshot | null;
+  llm: LlmMetricsSnapshot | null;
   alerts: MetricEvent[];
   incidents: AlertIncident[];
 };
@@ -2488,6 +2516,8 @@ export type ClockMetricsPoint = {
 };
 
 export type HostMetricsPoint = {
+  disks?: DiskUsage[] | null;
+  processCpuPercent?: number | null;
   timestamp: number;
   cpuPercent?: number | null;
   memoryUsagePercent?: number | null;
@@ -2499,34 +2529,39 @@ export type HostMetricsPoint = {
 };
 
 export type RouterMetricsPoint = {
+  processId?: string | null;
   httpConnections?: HttpConnectionStatus | null;
   listenerFdErrors?: ListenerFdErrors | null;
   timestamp: number;
-  activeRoutes: number;
-  forwardListeners: number;
-  proxyInflight: number;
-  proxyUpstreamErrorsTotal: number;
-  healthProbeFailuresTotal: number;
-  dbErrorsTotal: number;
+  activeRoutes: number | null;
+  forwardListeners: number | null;
+  proxyInflight: number | null;
+  proxyUpstreamErrorsTotal: number | null;
+  healthProbeFailuresTotal: number | null;
+  dbErrorsTotal: number | null;
 };
 
 export type ClientMetricsPoint = {
   timestamp: number;
-  total: number;
-  online: number;
-  recovering: number;
-  offline: number;
-  unknown: number;
+  total: number | null;
+  online: number | null;
+  recovering: number | null;
+  offline: number | null;
+  unknown: number | null;
 };
 
 export type LlmMetricsPoint = {
   service?: LlmServiceWindow;
+  usage?: UsageCoverage;
   timestamp: number;
   rpm: number;
-  tpm: number;
-  inputTpm: number;
-  outputTpm: number;
-  errorRate: number;
+  tpm: number | null;
+  inputTpm: number | null;
+  outputTpm: number | null;
+  errorRate: number | null;
+  bucketSecs: number;
+  rateLimitPerMinute: number;
+  concurrencyPerMinute: number;
   rateLimited: number;
   concurrencyLimited: number;
   p95LatencyMs?: number | null;
@@ -2552,11 +2587,12 @@ export type LlmTopResponse = {
   by: string;
   items: Array<{
     service?: LlmServiceWindow;
+    usage?: UsageCoverage;
     key: string;
     requests: number;
-    totalTokens: number;
+    totalTokens: number | null;
     errors: number;
-    errorRate: number;
+    errorRate: number | null;
     p95LatencyMs?: number | null;
     averageTtftMs?: number | null;
     averageTps?: number | null;

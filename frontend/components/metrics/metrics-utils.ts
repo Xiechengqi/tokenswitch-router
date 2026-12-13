@@ -1,4 +1,5 @@
-import type { DiskUsage, MetricEvent, MetricsSnapshot } from "@/lib/types";
+import * as format from "../../lib/utils";
+import type { DiskUsage, MetricEvent, MetricsSnapshot, UsageCoverage } from "@/lib/types";
 
 export type MetricTone = "default" | "warning" | "critical";
 
@@ -20,8 +21,9 @@ export function pipelineState(
 ): "loading" | "disabled" | "stale" | "ready" {
   if (loading && !snapshot) return "loading";
   if (snapshot && snapshot.enabled === false) return "disabled";
-  if (snapshot?.lastPersistedAt) {
-    const ageSecs = Date.now() / 1000 - snapshot.lastPersistedAt;
+  if (!snapshot?.lastPersistedAt) return "stale";
+  {
+    const ageSecs = snapshot.sampledAt - snapshot.lastPersistedAt;
     const interval = Math.max(snapshot.sampleIntervalSecs || 5, 1);
     if (ageSecs > Math.max(interval * 6, 60)) return "stale";
   }
@@ -29,7 +31,7 @@ export function pipelineState(
 }
 
 export function memoryPercent(host?: MetricsSnapshot["host"]) {
-  if (!host?.memoryTotalBytes || !host.memoryUsedBytes) return undefined;
+  if (!host?.memoryTotalBytes || host.memoryUsedBytes == null) return undefined;
   return (host.memoryUsedBytes * 100) / host.memoryTotalBytes;
 }
 
@@ -46,14 +48,27 @@ export function toneFor(value: unknown, warning: number, critical: number): Metr
   return "default";
 }
 
-export function polyline(values: number[], width: number, height: number, max: number) {
-  return values
-    .map((value, index) => {
-      const x = (index / Math.max(values.length - 1, 1)) * width;
-      const y = height - (Math.max(0, value) / max) * height;
-      return `${x},${Math.max(0, Math.min(height, y))}`;
-    })
-    .join(" ");
+// Preserve missing data and values below display precision on this dashboard.
+export function compactTokens(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return value > 0 && value < 0.1 ? "<0.1" : format.compactTokens(value);
+}
+
+export function formatNumber(value: unknown) {
+  return Number.isFinite(value) ? format.formatNumber(value) : "—";
+}
+
+export function fixed(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return value > 0 && value < 0.1 ? "<0.1" : format.fixed(value);
+}
+
+export function percent(value: unknown) {
+  return Number.isFinite(value) ? fixed(value) + "%" : "—";
+}
+
+export function coverageTotal(usage: UsageCoverage) {
+  return usage.confirmed + usage.estimated + usage.pending + usage.missing + usage.unknown;
 }
 
 export function polylineSegments(
@@ -79,35 +94,29 @@ export function polylineSegments(
   return segments;
 }
 
-/**
- * Converts a monotonic counter series (e.g. `*_total`) into per-bucket deltas
- * so charts show the rate of new events rather than an ever-rising staircase.
- * Counter resets (process restart) clamp to 0 instead of going negative.
- */
-export function deltaSeries(values: number[] | undefined): number[] {
-  if (!values || values.length === 0) return [];
-  const out: number[] = [0];
-  for (let i = 1; i < values.length; i += 1) {
-    const diff = values[i] - values[i - 1];
-    out.push(diff > 0 ? diff : 0);
-  }
-  return out;
+// A gap or a restart breaks the baseline even if the new counter is larger.
+export function deltaSeries(
+  values: Array<number | null> | undefined,
+  processes?: Array<string | null | undefined>,
+): Array<number | null> {
+  return (values ?? []).map((value, i, all) => {
+    const prev = all[i - 1];
+    if (value == null || prev == null || value < prev || processes?.[i] !== processes?.[i - 1]) return null;
+    return value - prev;
+  });
 }
 
-// The router computes live threshold alerts into `snapshot.alerts` but does not
-// persist them to the metric_events log, so merge both so the alerts panel stays
-// consistent with the health status chip.
-export function mergeMetricEvents(
-  live: MetricEvent[] | undefined,
-  persisted: MetricEvent[],
-): MetricEvent[] {
-  const seen = new Set<string>();
-  const out: MetricEvent[] = [];
-  for (const event of [...(live || []), ...persisted]) {
-    const key = `${event.timestamp}-${event.kind}-${event.severity}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(event);
+export function eventKey(event: MetricEvent) {
+  return String(event.details?.transitionId ?? event.id ??
+    JSON.stringify([event.details?.incidentId, event.details?.entityId, event.timestamp, event.kind, event.severity, event.message]));
+}
+
+export function mergeMetricEvents(live: MetricEvent[] | undefined, persisted: MetricEvent[]) {
+  const rows = new Map(persisted.map((event) => [eventKey(event), event]));
+  for (const event of live ?? []) {
+    const id = event.details?.incidentId;
+    if (id && persisted.some((row) => row.details?.incidentId === id && row.timestamp === event.timestamp)) continue;
+    rows.set(eventKey(event), event);
   }
-  return out.sort((a, b) => b.timestamp - a.timestamp);
+  return [...rows.values()].sort((a, b) => b.timestamp - a.timestamp);
 }
