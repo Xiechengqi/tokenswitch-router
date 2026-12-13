@@ -799,6 +799,8 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 
+**有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 只含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
+
 **透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，由目标 Share 返回其真实 catalog，Router 不解析、不重排、不合成 envelope。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
 Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `models[].slug` 选择模型。生成的连接配置显式指定与推理同源、同 Agent 路径的 `model_catalog_url`，例如 `https://<统一入口>/agent/codex/v1/models`。连接示例使用 `web_search = "disabled"`，纯文本 Share 可直接完成 CLI 请求。需要托管搜索时，可在 Share 已授权该能力后启用。单通配可获得绑定 Share 按策略发布的菜单。直连 Share 的地址为 `https://<Share 主机>/v1/models`。省略版本的 OpenAI SDK 请求仍读取 `data[].id`。
@@ -836,7 +838,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 400 | `user_model_route_model_pattern_unsupported` | 配置的模型名含 `*` 但不等于 `*`；Router 不支持模式匹配 |
 | 404 | `user_model_route_agent_unknown` | 路径前缀 `/agent/<key>` 的 key 不是已知 Agent；`details` 为 `{agentKey, source: "path"}` |
 | 400 | `user_model_route_agent_unknown` | 声明头 `x-tokenswitch-agent` 的值不是已知 Agent；`details` 为 `{agentKey, source: "header"}` |
-| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射。`details` 含 `appType`、`requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true） |
+| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true） |
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |

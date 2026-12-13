@@ -2806,6 +2806,36 @@ async fn user_model_proxy_handler_inner(
 
     if method == axum::http::Method::GET {
         if let Some(app_type) = catalog_app {
+            // No rule for this app means nothing is routable. An empty 200 list
+            // leaves CLIs with a vague "no models" message, so answer with the
+            // same coded 404 that inference would return.
+            match state
+                .store
+                .agent_app_has_model_routes(&principal.user_id, app_type, routing_agent)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return match model_route_not_configured(
+                        &state,
+                        &principal.user_id,
+                        app_type,
+                        None,
+                        routing_agent,
+                    )
+                    .await
+                    {
+                        crate::error::AppError::Coded {
+                            status,
+                            code,
+                            message,
+                            details,
+                        } => unified_api_error_response(status, code, &message, details),
+                        error => error.into_response(),
+                    };
+                }
+                Err(error) => return error.into_response(),
+            }
             // When this app is a pure passthrough to one Share, the entry point is
             // just a forwarding layer, so the catalog is forwarded too and the
             // client gets that Share's real list — identical to connecting to it
@@ -3015,7 +3045,7 @@ async fn user_model_proxy_handler_inner(
                 &state,
                 &principal.user_id,
                 &app_type,
-                &requested_model,
+                Some(&requested_model),
                 routing_agent,
             )
             .await
@@ -3831,17 +3861,24 @@ pub async fn execute_user_model_route_test(
 /// carry `agentKey` and `strict` (plan §5.4 item 4): `strict` is true when the
 /// layer has its own rules for this protocol, so the UI can say the default
 /// layer was skipped on purpose. Read only here, on the error path.
+/// `requested_model` is `None` for the model catalog, which names no model.
 pub(crate) async fn model_route_not_configured(
     state: &ServerState,
     user_id: &str,
     app_type: &str,
-    requested_model: &str,
+    requested_model: Option<&str>,
     agent: Option<crate::agent_detect::AgentKey>,
 ) -> AppError {
-    let mut details = serde_json::json!({
-        "appType": app_type,
-        "requestedModel": requested_model,
-    });
+    let mut details = serde_json::json!({ "appType": app_type });
+    let message = match requested_model {
+        Some(model) => {
+            details["requestedModel"] = serde_json::json!(model);
+            "no Share is configured for this app and model"
+        }
+        None => {
+            "no Share is configured for this app; add a model route in the TokenSwitch dashboard"
+        }
+    };
     if let Some(agent) = agent {
         details["agentKey"] = serde_json::json!(agent.as_str());
         match state
@@ -3856,7 +3893,7 @@ pub(crate) async fn model_route_not_configured(
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: "user_model_route_not_configured",
-        message: "no Share is configured for this app and model".into(),
+        message: message.into(),
         details,
     }
 }
@@ -3910,7 +3947,7 @@ async fn execute_user_model_route_test_inner(
                     &state,
                     user_id,
                     &probe.app_type,
-                    &probe.requested_model,
+                    Some(&probe.requested_model),
                     probe.agent,
                 )
                 .await);
@@ -10179,6 +10216,54 @@ mod tests {
             manifest["models"].as_array().map(|rows| rows.len()),
             Some(1)
         );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn unified_model_catalog_without_any_route_says_not_configured() {
+        let config = proxy_test_config("unified-catalog-no-route");
+        let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
+        let token = state
+            .store
+            .get_default_api_token("grantee@example.com")
+            .await
+            .expect("issue api token")
+            .api_token
+            .expect("default api token plaintext");
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+
+        // A user with Share grants but no model route has nothing routable on the
+        // unified host. The catalog must say so, not answer an empty 200 list
+        // that a CLI can only report as "no models are available".
+        for (path, anthropic, app) in [
+            ("/v1/models", false, "codex"),
+            ("/v1/models?client_version=0.177.3", false, "codex"),
+            ("/v1/models", true, "claude"),
+            ("/v1beta/models", false, "gemini"),
+        ] {
+            let mut request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("host", format!("api.{}", config.tunnel_domain))
+                .header("authorization", format!("Bearer {token}"));
+            if anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            let response = user_model_proxy_handler(
+                State(state.clone()),
+                ConnectInfo(peer),
+                request.body(Body::empty()).expect("build catalog request"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read catalog error");
+            let payload: Value = serde_json::from_slice(&body).expect("parse catalog error");
+            assert_eq!(payload["code"], "user_model_route_not_configured", "{path}");
+            assert_eq!(payload["details"]["appType"], app, "{path}");
+            assert!(payload["details"].get("requestedModel").is_none(), "{path}");
+        }
         let _ = std::fs::remove_file(&config.database.path);
     }
 

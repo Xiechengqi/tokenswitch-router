@@ -8574,6 +8574,20 @@ impl AppStore {
         agent_layer_owns_app(&conn, user_id, agent, app_type)
     }
 
+    /// Whether this Agent and app have any effective rule (plan §5.4 item 5).
+    /// With none, the unified host has nothing to route this app to, and the
+    /// catalog answers with the same "not configured" error as inference.
+    pub async fn agent_app_has_model_routes(
+        &self,
+        user_id: &str,
+        app_type: &str,
+        agent: Option<crate::agent_detect::AgentKey>,
+    ) -> Result<bool, AppError> {
+        let app_type = normalize_share_app(app_type)?;
+        let conn = self.conn.lock().await;
+        Ok(!load_effective_layer_rules(&conn, user_id, &app_type, agent)?.is_empty())
+    }
+
     #[cfg(test)]
     pub async fn resolve_passthrough_model_list_route(
         &self,
