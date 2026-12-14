@@ -370,8 +370,14 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       await page.screenshot({path: artifacts + "/workspace.png"});
     }
     assert.equal(new URL(page.url()).pathname, "/client-market/");
-    await page.reload();
-    await page.locator("#my-client-lease-0").waitFor();
+    await page.goto(baseUrl + "/client-market/?testLocale=en");
+    const rentedCard = page.locator("#my-client-lease-0");
+    await rentedCard.waitFor();
+    for (const width of [320, 375, 768, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(await rentedCard.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      if (captureScreenshots && width === 320) await rentedCard.screenshot({path: artifacts + "/rented-card-mobile.png"});
+    }
     if (captureScreenshots) {
       await page.locator("#my-client-lease-0").evaluate(el => el.scrollIntoView({block:"center"}));
       await page.locator("#my-client-lease-0").screenshot({path: artifacts + "/rented-card.png"});
@@ -379,6 +385,8 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(launches, 1);
     assert.deepEqual(milestones, [{event:"ready"}]);
     await page.getByRole("button", { name: /^All 0$/ }).click();
+    await page.goto(baseUrl + "/client-market/?testLocale=en");
+    await page.getByRole("button", { name: /^All 0$/, pressed: true }).waitFor();
     assert.equal(await supply.getByText(listing.label).count(), 0);
     await page.getByRole("button", { name: /^Mine 1$/ }).click();
     await page.locator("#my-client-lease-0").waitFor();
@@ -421,6 +429,8 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     listing.onlineRate24h = null;
     listing.observedMinutes24h = 0;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN");
+    await page.getByRole("button", {name:/^我的/, pressed:true}).waitFor();
+    await page.getByRole("button", {name:/^全部/}).click();
     await supply.getByText("自租免费").waitFor();
     await supply.getByText("暂无观测").waitFor();
     await page.setViewportSize({ width: 375, height: 720 });
@@ -439,6 +449,8 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     leases[2].releasedAt = 1;
     listing.ownerRental = false;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN");
+    await page.getByRole("button", {name:/^我的/, pressed:true}).waitFor();
+    await page.getByRole("button", {name:/^全部/}).click();
     await page.getByRole("button", { name: "只看可租" }).click();
     await supply.getByText("Client 升级后可租用").waitFor();
     assert.equal(await supply.getByRole("button", { name: "租用", exact: true }).count(), 0);

@@ -254,8 +254,8 @@ export const ShareCard = React.memo(function ShareCard({
     >
       <Card.Content className="grid min-h-[150px] min-w-0 cursor-pointer select-text grid-rows-[auto_auto_1fr] gap-2.5 p-3">
         <div className="grid min-w-0 gap-1">
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 basis-24 items-center gap-1.5">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`}
                 title={issue || summary.state}
@@ -282,7 +282,24 @@ export const ShareCard = React.memo(function ShareCard({
                 </span>
               ) : null}
             </div>
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              {canConnectShare(share) && (
+                <button
+                  type="button"
+                  data-no-row-drawer
+                  data-connect-share
+                  disabled={connectDisabled}
+                  title={connectDisabled ? issue || t("common.disabled") : undefined}
+                  className={secondaryActionClass}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (!connectDisabled) onConnect(share);
+                  }}
+                >
+                  <Link2 className="h-3 w-3" />
+                  <span className="truncate">{t("dashboard.connectAction")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-no-row-drawer
@@ -402,25 +419,7 @@ export const ShareCard = React.memo(function ShareCard({
             </div>
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
-          {canConnectShare(share) && <button
-            type="button"
-            data-no-row-drawer data-connect-share
-            disabled={connectDisabled}
-            title={
-              connectDisabled ? issue || t("common.disabled") : undefined
-            }
-            className="inline-flex h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400"
-            onClick={(event) => {
-              event.stopPropagation();
-              if (!connectDisabled) onConnect(share);
-            }}
-          >
-            <Link2 className="h-3 w-3" />
-            {t("dashboard.connectAction")}
-          </button>}
-          <ClientShareMarketEntryButton shareId={share.shareId} />
-        </div>
+        <ClientShareMarketEntryButton shareId={share.shareId} />
       </Card.Content>
     </Card>
   );

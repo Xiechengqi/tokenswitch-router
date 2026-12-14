@@ -9,7 +9,7 @@ import { canConnectShare } from "@/lib/share-onboarding";
 import { offline, type useRentedWorkspaces } from "./use-rented-workspaces";
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
-import { Copy, Loader2, TriangleAlert } from "lucide-react";
+import { Copy, ExternalLink, Loader2, Settings2, TriangleAlert } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { ClientConsoleIcon } from "@/components/dashboard/client-ops-menu";
@@ -182,7 +182,7 @@ function RentalCard({
       aria-label={name}
       className={cn(
         "grid min-w-0 scroll-mt-20 content-start gap-2.5 rounded-xl border bg-white p-3 shadow-sm outline-none",
-        board && "scroll-mb-40",
+        board && "flex flex-col scroll-mb-40 gap-3 p-4",
         highlighted
           ? "border-primary ring-2 ring-inset ring-primary/20"
           : tone === "attention"
@@ -197,7 +197,7 @@ function RentalCard({
           ) : (
             <span className={cn("h-2 w-2 shrink-0 rounded-full", tone === "attention" ? "bg-amber-500" : "bg-emerald-500")} aria-hidden />
           )}
-          <strong className="min-w-0 truncate text-xs font-semibold text-foreground" title={name}>{name}</strong>
+          <strong className="min-w-0 truncate text-sm font-semibold text-foreground" title={name}>{name}</strong>
         </div>
         <strong className="shrink-0 whitespace-nowrap text-[13px] font-semibold tabular-nums text-slate-900">
           {price}
@@ -205,14 +205,16 @@ function RentalCard({
         </strong>
       </header>
 
-      <EgressIp lease={lease} />
-
-      <p className={cn(
-        "truncate text-[11px] font-semibold",
-        tone === "attention" ? "text-amber-700" : tone === "pending" ? "text-slate-500" : "text-emerald-700",
-      )} title={status}>
-        {status}
-      </p>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <EgressIp lease={lease} />
+        <p className={cn(
+          "rounded-md px-2 py-1 text-[11px] font-medium leading-4",
+          tone === "attention" ? "bg-amber-50 text-amber-900" : tone === "pending"
+            ? "bg-slate-100 text-slate-700" : "bg-emerald-50 text-emerald-800",
+        )}>
+          {status}
+        </p>
+      </div>
 
       {reclaimAt || lease.reclaimed ? (
         <div role="status" className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-950">
@@ -234,7 +236,7 @@ function RentalCard({
       ) : null}
 
       {term || showAfterTrial ? (
-        <dl className="grid grid-cols-2 gap-2">
+        <dl className="grid gap-2">
           {term ? <MarketShareCardMetric label={t("account.market.col.term")} value={term} title={term} /> : null}
           {showAfterTrial ? (
             <div className="min-w-0">
@@ -242,7 +244,7 @@ function RentalCard({
               <dd>
                 <button
                   type="button"
-                  className={cn("max-w-full truncate rounded text-left text-[11px] font-semibold text-accent hover:underline", focusRing)}
+                  className={cn("max-w-full rounded text-left text-xs font-semibold text-accent hover:underline", focusRing)}
                   onClick={() =>
                     onAfterTrial({
                       contractId: lease.contractId!,
@@ -263,22 +265,25 @@ function RentalCard({
       ) : null}
 
       {board && active && ready && <WorkspaceSetup lease={lease} shares={board.shares} connect={board.connect} />}
-      <footer className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
+      <footer className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-200 pt-3 mt-auto">
         {ready && !board?.offline ? (
           <Button
             size="sm"
             variant="primary"
-            className="h-9"
+            className={cn("h-9", board && "flex-1")}
             onPress={() => { onEnter?.(); openConsole(workspaceWindow(lease)); }}
           >
             <ClientConsoleIcon className="h-3.5 w-3.5 shrink-0 text-sky-600" />
             {t("online.console")}
           </Button>
         ) : null}
-        {board ? <>
-          <a className="inline-flex h-9 items-center rounded-lg px-2 text-xs font-medium hover:bg-muted" href={clientMarketTenantHref(lease.leaseId)}>{t("clientRentals.manage")}</a>
-          {ready && <a className="text-xs text-accent hover:underline" href={workspaceEntry(lease.leaseId)} target="_blank" rel="noopener noreferrer">{t("workspace.newTab")}</a>}
-        </> : <LeaseActions
+        {board ? (
+          <a className={cn("inline-flex h-9 grow items-center justify-center gap-1.5 rounded-lg border border-input bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50", focusRing)}
+            href={clientMarketTenantHref(lease.leaseId)}>
+            <Settings2 className="size-3.5" aria-hidden />
+            {t("clientRentals.manage")}
+          </a>
+        ) : <LeaseActions
           id={lease.leaseId}
           active={active}
           canEnd={active || starting}
@@ -315,7 +320,7 @@ function EgressIp({ lease }: { lease: OnlineLease }) {
             type="button"
             aria-label={t("clientMarket.mine.copyIp")}
             title={t("clientMarket.mine.copyIp")}
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/30"
             onClick={() => void copy(ip)}
           >
             <Copy className="h-3 w-3" aria-hidden />
@@ -336,10 +341,15 @@ function WorkspaceSetup({ lease, shares, connect }: {
     try { return localStorage.getItem("workspace-guide:" + lease.leaseId) === "hide"; } catch { return false; }
   });
   const items = shares.filter(s => lease.shareIds?.includes(s.shareId) && canConnectShare(s));
-  return <div className="grid min-w-0 gap-2 text-xs">
-    <div className="flex min-w-0 items-center gap-2">
-      <span className="truncate text-muted-foreground" title={lease.clientUrl}>{lease.clientUrl}</span>
-      <button type="button" className="shrink-0 rounded p-2 hover:bg-muted" aria-label={t("workspace.copy")} title={t("workspace.copy")}
+  return <div className="grid min-w-0 gap-2 rounded-lg bg-slate-50 p-2.5 text-xs">
+    <div className="flex min-w-0 items-center gap-1 border-b border-slate-200 pb-2">
+      <a href={workspaceEntry(lease.leaseId)} target="_blank" rel="noopener noreferrer"
+        title={t("workspace.newTab")} aria-label={t("workspace.newTab")}
+        className={cn("flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded px-1 text-slate-800 hover:underline", focusRing)}>
+        <span className="truncate">{lease.clientUrl}</span>
+        <ExternalLink className="size-3.5 shrink-0" aria-hidden />
+      </a>
+      <button type="button" className={cn("shrink-0 rounded-md p-2 text-slate-700 hover:bg-slate-200", focusRing)} aria-label={t("workspace.copy")} title={t("workspace.copy")}
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(new URL(workspaceEntry(lease.leaseId), location.origin).href);
@@ -360,7 +370,7 @@ function WorkspaceSetup({ lease, shares, connect }: {
         setHide(closed);
         try { localStorage.setItem("workspace-guide:" + lease.leaseId, closed ? "hide" : "show"); } catch { /* optional */ }
       }}>
-        <summary className="cursor-pointer font-medium">{t("workspace.guide")}</summary>
+        <summary className={cn("cursor-pointer rounded py-1 font-semibold text-slate-800", focusRing)}>{t("workspace.guide")}</summary>
         <p className="mt-1 leading-5 text-muted-foreground">{t("workspace.setup")}</p>
       </details>}
   </div>;
@@ -398,7 +408,7 @@ export function RentedWorkspaces({ model, clients, shares, connect }: {
       <a href={clientMarketTenantHref(pending)} className="text-accent hover:underline">{t("clientRentals.manage")}</a>
       <Button variant="ghost" onPress={cancel}>{t(stopped ? "common.close" : "workspace.later")}</Button>
     </div>}
-    <div className={MARKET_SHARE_CARD_GRID_CLASS}>
+    <div className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-3">
       {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} highlighted={id === lease.leaseId}
         board={{ shares, connect, offline: offline(lease, clients) }} onEnter={cancel}
         onChanged={retry} onAfterTrial={setTrial} onTerminationOpen={key => location.assign(clientTerminationHref(key))} />)}

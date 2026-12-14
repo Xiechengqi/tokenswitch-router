@@ -1,6 +1,7 @@
 "use client";
 
 import { canConnectShare } from "@/lib/share-onboarding";
+import { useCatalogMinePreference } from "@/lib/use-market-tab-preference";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
@@ -184,6 +185,7 @@ export function ShareMarketBuyerCatalog({
   onChanged,
   onInteractionChange,
   onSwitchSelling,
+  rememberCatalog,
 }: {
   catalog: ShareMarketCatalog;
   authed: boolean;
@@ -193,6 +195,7 @@ export function ShareMarketBuyerCatalog({
   onChanged: () => Promise<void> | void;
   onInteractionChange?: (active: boolean) => void;
   onSwitchSelling?: () => void;
+  rememberCatalog?: (view: "catalog") => void;
 }) {
   const { locale, t } = useLocaleText();
   const { session } = useAuth();
@@ -210,17 +213,24 @@ export function ShareMarketBuyerCatalog({
   const focusOpened = React.useRef<string | undefined>(undefined);
 
   const rentals = useCatalogRentals();
-  const [mine, selectMine] = React.useState(() => authed && typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("scope") === "mine");
+  const [rememberedMine, rememberMine] = useCatalogMinePreference("share", session?.user?.id);
+  const [selection, selectMine] = React.useState(() => {
+    if (typeof window === "undefined") return undefined;
+    const params = new URLSearchParams(window.location.search);
+    return params.has("scope") ? params.get("scope") === "mine" : undefined;
+  });
+  const mine = authed && (selection ?? (!focusedShareId && !marketProviderId && rememberedMine));
   const setMine = React.useCallback((selected: boolean) => {
     selectMine(selected);
+    rememberCatalog?.("catalog");
+    rememberMine(selected);
     replaceCurrentSearch(params => {
       params.set("view", "catalog");
       params.delete("focus");
       if (selected) params.set("scope", "mine");
       else params.delete("scope");
     });
-  }, []);
+  }, [rememberCatalog, rememberMine]);
   const [recent, setRecent] = React.useState("");
   React.useEffect(() => {
     if (!recent) return;

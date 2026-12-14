@@ -27,7 +27,7 @@ import {
   type OnlineSellerItem,
 } from "@/lib/online-client-market";
 import { replaceCurrentSearch } from "@/lib/url-search";
-import { useMarketTabPreference } from "@/lib/use-market-tab-preference";
+import { useCatalogMinePreference, useMarketTabPreference } from "@/lib/use-market-tab-preference";
 import { useClientCheckout } from "./client-checkout";
 import { clientMarketWorkspaceFromQuery, type ClientMarketWorkspace } from "./host-utils";
 import { ClientRentalAuditPanel } from "./rental-audit-panel";
@@ -101,7 +101,8 @@ function OnlineMarketView({
   const [auditRevision, setAuditRevision] = React.useState(0);
   const reload = React.useCallback(() => setReloadVersion((version) => version + 1), []);
 
-  const explicitDestination = ["view", "tab", "provider", "focus", "add", "installation", "country", "continent", "q", "terminationId"].some((name) => params.has(name));
+  const explicitBrowse = ["provider", "focus", "country", "continent", "q", "rentable"].some(key => params.has(key));
+  const explicitDestination = explicitBrowse || ["view", "scope", "tab", "add", "installation", "terminationId"].some(key => params.has(key));
   const requested = explicitDestination
     ? clientMarketWorkspaceFromQuery(params.get("view"), params.get("tab"))
     : rememberedWorkspace ?? "catalog";
@@ -214,7 +215,10 @@ function OnlineMarketView({
     });
   }
 
-  const mine = authenticated && view === "catalog" && params.get("scope") === "mine";
+  const [rememberedMine, rememberMine] = useCatalogMinePreference("client", actor);
+  const mine = authenticated && view === "catalog" && (params.has("scope")
+    ? params.get("scope") === "mine"
+    : !explicitBrowse && rememberedMine);
   const [recent, setRecent] = React.useState("");
   React.useEffect(() => {
     if (!recent) return;
@@ -224,7 +228,12 @@ function OnlineMarketView({
   const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
   const rentedIds = new Set(rentals.rows.map(lease => lease.installationId));
   const available = (catalog ?? []).filter(listing => !rentedIds.has(listing.installationId));
+  const selectCatalogScope = (selected: boolean) => {
+    rememberWorkspace("catalog");
+    rememberMine(selected);
+  };
   const showMine = () => {
+    selectCatalogScope(true);
     updateSearch(next => {
       next.set("view", "catalog");
       next.set("scope", "mine");
@@ -301,6 +310,7 @@ function OnlineMarketView({
         <ShopCatalog
           mine={authenticated ? {
             selected: mine, count: rentals.rows.length, select: showMine,
+            leave: () => selectCatalogScope(false),
             content: <DashboardDataProvider enabled>
               <MarketWorkspaces model={rentals} recent={recent} />
             </DashboardDataProvider>,

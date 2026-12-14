@@ -75,7 +75,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   const requested = localSelection ?? (explicitView === "selling" || explicitView === "mine"
     ? "selling"
     : explicitView === "audit" ? "audit"
-      : explicitView || focus || provider || search.has("terminationId") ? "catalog" : remembered ?? "catalog");
+      : explicitView || focus || provider || search.has("scope") || search.has("terminationId") ? "catalog" : remembered ?? "catalog");
 
   const catalogKey = `share-market:catalog:${actor}`;
   const sellingKey = `share-market:selling:${actor}`;
@@ -245,6 +245,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
         <ClientShareMarketProvider catalog onChanged={onChanged}>
           <ShareMarketBuyerCatalog
             key={provider ?? "all"}
+            rememberCatalog={remember}
             catalog={catalog}
             authed={authed}
             focusedShareId={focus}

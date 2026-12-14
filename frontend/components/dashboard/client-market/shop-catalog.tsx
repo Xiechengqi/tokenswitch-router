@@ -65,7 +65,7 @@ export function ShopCatalog({
   searchParams,
   updateSearch,
 }: {
-  mine?: { selected: boolean; count: number; select: () => void; content: React.ReactNode };
+  mine?: { selected: boolean; count: number; select: () => void; leave: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
   authenticated: boolean;
@@ -130,6 +130,7 @@ export function ShopCatalog({
     });
   };
   const selectContinent = (next: ShopContinent) => {
+    mine?.leave();
     setBrowse((value) => ({ ...value, country: "", continent: next }));
     updateSearch((params) => {
       params.delete("scope");

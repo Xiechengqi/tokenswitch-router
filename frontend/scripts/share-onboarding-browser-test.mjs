@@ -251,6 +251,11 @@ try {
   await button("Connect").waitFor();
   assert.equal(new URL(page.url()).pathname, "/share-market/");
   assert.equal(new URL(page.url()).searchParams.get("scope"), "mine");
+  await page.goto("https://router.test/share-market/?view=catalog");
+  await button("Manage rental").waitFor();
+  assert.equal(await page.getByText("Rented", { exact: true }).count(), 0);
+  assert.equal(await button("Connect").evaluate(el => el.nextElementSibling?.textContent), "View");
+  assert.equal(await button("Connect").getAttribute("class"), await button("View").getAttribute("class"));
   await button("View").click();
   await page.locator('tr [role="progressbar"][aria-valuenow="25"]').waitFor();
   assert.match(await page.getByRole("row").filter({hasText:"test@example.org"}).innerText(), /\$10/);
@@ -264,6 +269,8 @@ try {
   assert.equal(await page.locator("[data-client-share-seat]").count(), 0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", {name:/^All 0$/}).click();
+  await page.goto("https://router.test/share-market/?view=catalog");
+  await page.getByRole("button", {name:/^All 0$/, pressed:true}).waitFor();
   assert.equal(await page.locator("#share-market-catalog-s1").count(), 0);
   await page.getByRole("button", {name:/^Mine 1$/}).click();
   await button("Connect").click();

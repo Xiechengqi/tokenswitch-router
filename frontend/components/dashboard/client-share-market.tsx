@@ -298,16 +298,16 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
   if (!entry || entry.entryKind === "none") return null;
   const rental = entry.entryKind === "rental";
   const Icon = rental || entry.entryKind === "manage" ? Settings2 : ShoppingCart;
-  return <>
-    {rental && entry.rentalState && <span className={entry.rentalState === "ready" ? "text-xs text-emerald-800" : "text-xs text-amber-800"}>
-      {t(entry.rentalState === "ready" ? "onboard.rented" : entry.rentalState === "pending" ? "onboard.sync" : "shareRent.receipt.inactive")}
+  return <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
+    {rental && entry.rentalState && entry.rentalState !== "ready" && <span className="text-xs text-amber-800">
+      {t(entry.rentalState === "pending" ? "onboard.sync" : "shareRent.receipt.inactive")}
     </span>}
     <button type="button" data-no-row-drawer aria-haspopup="dialog"
       className="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-xs font-semibold text-primary hover:bg-primary/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onClick={event => { event.stopPropagation(); context?.open({ shareId }); }}>
       <Icon className="size-3.5" />{t(rental ? "onboard.manage" : clientShareEntryLabel(entry.entryKind))}
     </button>
-  </>;
+  </div>;
 }
 
 export function useCatalogRentals() {
