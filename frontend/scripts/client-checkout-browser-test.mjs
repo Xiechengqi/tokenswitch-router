@@ -89,6 +89,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     });
     let launches = 0;
     const clientDist = process.env.CHECKOUT_CLIENT_DIST;
+    const providers = [];
     const milestones = [];
     await page.route("https://*.example.test/**", async route => {
       if (clientDist) {
@@ -101,8 +102,10 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
         }
         if (url.pathname === "/web-api/context") {
           assert.equal(request.headers()["x-tokenswitch-client-web-session"], "test-only");
-          return route.fulfill({json:{mode:"local-admin",workspaceRole:"tenant",leaseId:url.hostname.split(".")[0].slice(5)}});
+          return route.fulfill({json:{mode:"local-admin", workspaceRole:"tenant",
+            leaseId:url.hostname.split(".")[0].slice(5), runtime:{ language:"en", enableWebTerminal:false }}});
         }
+        if (url.pathname === "/web-api/invoke/get_provider_bundles") return route.fulfill({ json: providers });
         if (url.pathname.startsWith("/web-api/")) return route.fulfill({json:[]});
         const file = resolve(clientDist, url.pathname === "/" ? "index.html" : "." + url.pathname);
         if (!file.startsWith(resolve(clientDist) + sep)) return route.abort();
@@ -370,10 +373,29 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(new URL(page.url()).searchParams.has("action"), false);
     assert.equal(launches, 1);
     if (clientDist) {
-      const guide = page.frameLocator('[data-workspace-login="ready"] iframe').locator("details").first();
-      await guide.locator("summary").waitFor({timeout:8000});
-      assert.ok(await guide.evaluate(el => el.checkVisibility({opacityProperty:true,visibilityProperty:true})));
-      await guide.getByRole("button").click({trial:true});
+      const frame = page.frameLocator('[data-workspace-login="ready"] iframe');
+      const heading = frame.getByRole("heading", { name: "No providers added yet" });
+      await heading.waitFor({timeout:8000});
+      assert.ok(await heading.evaluate(el => el.checkVisibility({opacityProperty:true,visibilityProperty:true})));
+      await frame.getByText("Add provider", { exact: true }).click({trial:true});
+      assert.equal(await frame.getByRole("button", { name: "Terminal", exact: true }).count(), 0);
+
+      // A refreshed Provider list should still notify the Router once, without
+      // the former guide or any provider details crossing the frame boundary.
+      providers.push({ id: "demo", name: "Example Provider", familyId: "family.custom_http",
+        testApp: "codex", supportedApps: ["codex"], enabledApps: ["codex"], surfaces: {},
+        surfaceTestModels: {}, credentialSlots: [] });
+      const refresh = frame.getByRole("button", { name: "Refresh", exact: true });
+      await Promise.all([
+        page.waitForRequest(r =>
+          r.url().endsWith("/leases/lease-0/onboarding") && r.postDataJSON()?.event === "provider",
+        ),
+        refresh.click(),
+      ]);
+      await frame.getByRole("article").getByText("Example Provider", { exact: true }).waitFor();
+      providers.length = 0;
+      await refresh.click();
+      await heading.waitFor();
     }
     if (captureScreenshots) {
       await page.waitForTimeout(550);
@@ -393,7 +415,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       await page.locator("#my-client-lease-0").screenshot({path: artifacts + "/rented-card.png"});
     }
     assert.equal(launches, 1);
-    assert.deepEqual(milestones, [{event:"ready"}]);
+    assert.deepEqual(milestones, clientDist ? [{event:"ready"}, {event:"provider"}] : [{event:"ready"}]);
     await page.getByRole("button", { name: /^All 0$/ }).click();
     await page.goto(baseUrl + "/client-market/?testLocale=en");
     await page.getByRole("button", { name: /^All 0$/, pressed: true }).waitFor();

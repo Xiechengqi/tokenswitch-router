@@ -38,15 +38,50 @@ const localOwner = fixture.ownerLocalOrigin ? await browser.newPage({ locale: "e
 const workspaceRequests = [];
 buyer.context().on("response", (r) => {
   const url = new URL(r.url());
-  if (url.hostname.startsWith("rent-")) workspaceRequests.push([r.status(), url.pathname]);
+  if (url.origin !== base && url.pathname.startsWith("/web-api/")) workspaceRequests.push([r.status(), url.pathname]);
 });
+
+// Both roles use the same Providers page. Verify the authenticated lease as
+// well as the rendered page so an owner session cannot pass a tenant check.
+async function checkTenantConsole(page, leaseId, reload = false) {
+  page.setDefaultTimeout(35_000);
+  const [context] = await Promise.all([
+    page.waitForResponse(r =>
+      new URL(r.url()).pathname === "/web-api/context" && r.ok() && r.frame() === page.mainFrame(),
+    ),
+    reload ? page.reload() : undefined,
+  ]);
+  const session = await context.json();
+  assert.equal(session.mode, "local-admin");
+  assert.equal(session.workspaceRole, "tenant");
+  assert.equal(session.leaseId, leaseId);
+  assert.equal(session.runtime.enableWebTerminal, false);
+  await page.getByRole("heading", {
+    name: /^(No providers added yet|还没有添加任何供应商|尚未新增任何供應商|まだプロバイダーがありません)$/,
+  }).waitFor();
+  assert.equal(await page.getByRole("button", { name: /^(?:Web )?Terminal$|^(?:终端|終端|ターミナル)$/i }).count(), 0);
+  return page;
+}
+
+async function openWorkspace(page, rental, leaseId) {
+  const [workspace] = await Promise.all([
+    page.waitForEvent("popup").then(popup => checkTenantConsole(popup, leaseId)),
+    rental.getByRole("link", { name: "Open workspace" }).click(),
+  ]);
+  return workspace;
+}
+
+async function loginLocalOwner() {
+  const password = localOwner.locator('input[autocomplete="current-password"]');
+  await password.fill(fixture.sellerPassword);
+  await password.press("Enter");
+  await password.waitFor({ state: "hidden" });
+}
+
 try {
   if (localOwner) {
     await localOwner.goto(fixture.ownerLocalOrigin);
-    const password = localOwner.locator('input[type="password"]');
-    await password.fill(fixture.sellerPassword);
-    await password.press("Enter");
-    await password.waitFor({ state: "hidden" });
+    await loginLocalOwner();
   }
   await seller.goto(
     base + "/client-market/?view=selling&add=1&installation=" + encodeURIComponent(fixture.installationId),
@@ -54,24 +89,22 @@ try {
   const listing = seller.getByRole("dialog");
   const publish = listing.getByRole("button", { name: "List for free", exact: true });
   await publish.waitFor();
-  await listing.getByRole("checkbox", { name: /renter controls the console/i }).check();
+  await listing.getByText(/renter controls the console and upgrades, Web Terminal is off/i).waitFor();
   await publish.click();
   await listing.waitFor({ state: "hidden" });
   await seller.getByText("Available", { exact: true }).first().waitFor();
   if (localOwner) {
     await localOwner.bringToFront();
-    await localOwner.locator("aside").filter({ hasText: /Client Market|租用/ }).waitFor({ timeout: 70_000 });
+    await localOwner.reload();
+    await localOwner.getByRole("button", { name: /^(Settings|设置|設定)$/ }).click();
+    await localOwner.getByRole("note").filter({ hasText: /Client Market|已上架 Client/ }).waitFor({ timeout: 70_000 });
   }
   console.log("PASS seller preflight and publication");
-  await buyer.goto(base + "/client-market/");
-  await buyer
-    .getByRole("button", { name: /Show Clients in/ })
-    .first()
-    .click();
+  await buyer.goto(base + "/client-market/?view=catalog");
   const card = buyer.locator('[id="market-client-' + fixture.installationId + '"]');
   await card.getByRole("button", { name: "Rent", exact: true }).click();
   const quote = buyer.getByRole("dialog");
-  await quote.getByRole("checkbox", { name: /owner can read/i }).check();
+  await quote.getByRole("checkbox", { name: /seller can read/i }).check();
   await quote.getByRole("button", { name: "Confirm free rental" }).click();
   const rentalAfterCheckout = async page => {
     await page.waitForURL(u => u.searchParams.get("scope") === "mine");
@@ -83,12 +116,7 @@ try {
   };
   const lease = await rentalAfterCheckout(buyer);
   const rental = buyer.getByTestId("client-rental-detail");
-  const open = rental.getByRole("link", { name: "Open workspace" });
-  const opened = buyer.waitForEvent("popup");
-  await open.click();
-  const workspace = await opened;
-  workspace.setDefaultTimeout(35000);
-  await workspace.locator("summary").filter({ hasText: /Set up your workspace|配置你的工作区/ }).waitFor();
+  const workspace = await openWorkspace(buyer, rental, lease);
   if (localOwner) {
     await localOwner.bringToFront();
     const response = await localOwner.request.get(new URL("/web-api/context", fixture.ownerLocalOrigin).href);
@@ -107,20 +135,26 @@ try {
     ),
     false,
   );
-  await workspace.reload();
-  await workspace.locator("summary").filter({ hasText: /Set up your workspace|配置你的工作区/ }).waitFor();
+  await checkTenantConsole(workspace, lease, true);
   const sessionStarted = Date.now();
   console.log("PASS automatic tenant login, standalone login and refresh");
   const account = await buyer.context().newPage();
   await account.goto(base + "/client-market/?view=catalog&scope=mine&recordId=" + encodeURIComponent(lease));
   const accountCard = account.getByTestId("client-rental-detail");
-  const accountPopup = account.waitForEvent("popup");
-  await accountCard.getByRole("link", { name: "Open workspace" }).click();
-  const fromAccount = await accountPopup;
-  await fromAccount.locator("summary").filter({ hasText: /Set up your workspace|配置你的工作区/ }).waitFor();
+  const fromAccount = await openWorkspace(account, accountCard, lease);
   assert.equal(new URL(fromAccount.url()).origin, new URL(workspace.url()).origin);
-  await fromAccount.locator('button[title="Settings"],button[title="设置"]').click();
-  await fromAccount.getByRole("button", { name: /^(Sign out|退出登录)$/i }).click();
+  await fromAccount.getByRole("button", { name: /^(Settings|设置|設定)$/ }).click();
+  const english = fromAccount.getByRole("button", { name: "English", exact: true });
+  await english.waitFor();
+  const [saved, refreshed] = await Promise.all([
+    fromAccount.waitForResponse(r => new URL(r.url()).pathname === "/web-api/invoke/save_settings"),
+    fromAccount.waitForResponse(r => new URL(r.url()).pathname === "/web-api/invoke/get_settings"),
+    english.click(),
+  ]);
+  assert.deepEqual(saved.request().postDataJSON(), { settings: { language: "en" } });
+  assert.equal(saved.status(), 200);
+  assert.equal((await refreshed.json()).language, "en");
+  await fromAccount.getByRole("button", { name: /^(Sign out|登出|ログアウト)$/i }).click();
   await fromAccount.getByRole("heading", { name: /Sign in to the workspace|登录租户工作区/ }).waitFor();
   await fromAccount.close();
   await account.close();
@@ -135,7 +169,6 @@ try {
     }
   }
   await assertPhysicalTicketsClosed(seller);
-  assert.equal(await workspace.getByRole("button", {name:/web terminal/i}).count(),0);
   const terminalResponse = await workspace.request.get(new URL("/web-api/terminal/stream",workspace.url()).href);
   assert.equal(terminalResponse.status(),403);
   await seller.goto(base + "/client-market/?view=selling");
@@ -159,14 +192,14 @@ try {
   await end.getByRole("button", { name: "Preview settlement" }).click();
   await end.getByRole("button", { name: "End rental" }).click();
   await end.waitFor({ state: "hidden" });
+  await workspace.bringToFront();
   await workspace.getByRole("heading", { name: /Lease ended|租约已结束/ }).waitFor({ timeout: 65000 });
   await seller.getByText("Available", { exact: true }).first().waitFor({ timeout: 90000 });
   if (localOwner) {
     await localOwner.reload();
-    const password=localOwner.locator('input[type="password"]');
-    await password.fill(fixture.sellerPassword);
-    await password.press("Enter");
-    await password.waitFor({state:"hidden"});
+    await loginLocalOwner();
+    // The Owner left the console on Settings before the lease started.
+    await localOwner.locator("#server-new-password").waitFor();
   }
   console.log("PASS settlement confirmation, revocation and inventory recovery");
   await seller.goto(base + "/client-market/?view=catalog");
@@ -180,12 +213,9 @@ try {
   assert.equal(selfQuote.walletFunding, null);
   const selfDialog = seller.getByRole("dialog");
   await selfDialog.getByRole("button", { name: "Confirm free rental" }).click();
-  await rentalAfterCheckout(seller);
+  const ownLease = await rentalAfterCheckout(seller);
   const ownRental = seller.getByTestId("client-rental-detail");
-  const selfPopup = seller.waitForEvent("popup");
-  await ownRental.getByRole("link", { name: "Open workspace" }).click();
-  const selfWorkspace = await selfPopup;
-  await selfWorkspace.locator("summary").filter({ hasText: /Set up your workspace|配置你的工作区/ }).waitFor();
+  const selfWorkspace = await openWorkspace(seller, ownRental, ownLease);
   const management = await seller.context().newPage();
   await management.goto(base + "/client-market/?view=selling");
   await assertPhysicalTicketsClosed(management);
@@ -194,6 +224,7 @@ try {
   await selfEnd.getByRole("button", { name: "Preview settlement" }).click();
   await selfEnd.getByRole("button", { name: "End rental" }).click();
   await selfEnd.waitFor({ state: "hidden" });
+  await selfWorkspace.bringToFront();
   await selfWorkspace.getByRole("heading", { name: /Lease ended|租约已结束/ }).waitFor({ timeout: 65000 });
   await management.goto(base + "/client-market/?view=selling");
   await management.getByText("Available", { exact: true }).first().waitFor({ timeout: 90000 });
