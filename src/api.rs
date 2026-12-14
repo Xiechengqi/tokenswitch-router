@@ -6703,6 +6703,7 @@ mod tests {
     #[test]
     fn model_probe_test_respects_the_enabled_app_surface() {
         let share = ShareForTest {
+            free_access: false,
             contract_version: 4,
             subdomain: "share-subdomain".into(),
             owner_email: "owner@example.com".into(),
@@ -11827,12 +11828,9 @@ async fn test_share_connection(
         .ok_or_else(|| AppError::NotFound("share not found".into()))?;
 
     let is_admin = state.dynamic.read().await.is_admin(&current_user_email);
-    let is_owner = share.owner_email.eq_ignore_ascii_case(&current_user_email);
-    let is_shared_with = share.has_active_shareto(&current_user_email);
-
-    if !is_admin && !is_owner && !is_shared_with {
+    if !is_admin && !share.can_test_connection(&current_user_email) {
         return Err(AppError::Forbidden(
-            "only the share owner, invited users, or admins can test this share".into(),
+            "Share access is required to test this share".into(),
         ));
     }
     if !share.bindings.contains_key(&app) {

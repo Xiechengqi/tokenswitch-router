@@ -1416,6 +1416,7 @@ fn init_schema(conn: &Connection) -> Result<(), AppError> {
 /// P18: 测试接続で必要な share の基本情報。
 #[derive(Debug, Clone)]
 pub struct ShareForTest {
+    pub free_access: bool,
     pub contract_version: u16,
     pub subdomain: String,
     pub owner_email: String,
@@ -1428,17 +1429,14 @@ pub struct ShareForTest {
 }
 
 impl ShareForTest {
-    pub fn has_active_shareto(&self, email: &str) -> bool {
-        let now_ms = Utc::now().timestamp_millis();
-        self.user_grants.iter().any(|(key, grant)| {
-            grant.active
-                && grant.role == "shareto"
-                && grant
-                    .policy
-                    .expires_at
-                    .is_none_or(|expires_at| expires_at > now_ms)
-                && (key.eq_ignore_ascii_case(email) || grant.email.eq_ignore_ascii_case(email))
-        })
+    pub fn can_test_connection(&self, email: &str) -> bool {
+        crate::share_account_identity::viewer_has_share_access(
+            Some(&self.owner_email),
+            self.free_access,
+            &self.user_grants,
+            Some(email),
+            Utc::now().timestamp_millis(),
+        )
     }
 }
 
@@ -8763,7 +8761,7 @@ impl AppStore {
                         app_runtimes_json, app_providers_json,
                         COALESCE(grok_image_generation_enabled, 0),
                         COALESCE(grok_image_edit_enabled, 0),
-                        COALESCE(grok_video_generation_enabled, 0)
+                        COALESCE(grok_video_generation_enabled, 0), COALESCE(free_access, 0)
                  FROM shares WHERE share_id = ?1",
                 params![share_id],
                 |row| {
@@ -8785,6 +8783,7 @@ impl AppStore {
                             image_edit_enabled: row.get::<_, i64>(11)? != 0,
                             video_generation_enabled: row.get::<_, i64>(12)? != 0,
                         },
+                        row.get::<_, i64>(13)? != 0,
                     ))
                 },
             )
@@ -8800,6 +8799,7 @@ impl AppStore {
             app_runtimes,
             app_providers,
             grok_media_policy,
+            free_access,
         )) = row
         else {
             return Ok(None);
@@ -8814,6 +8814,7 @@ impl AppStore {
             app_runtimes,
             app_providers,
             grok_media_policy,
+            free_access,
         }))
     }
 
@@ -36544,7 +36545,7 @@ pub(crate) mod tests {
                 .await
                 .expect("read Share test ACL")
                 .expect("Share test ACL")
-                .has_active_shareto("shared@example.com")
+                .can_test_connection("shared@example.com")
         );
         assert!(
             !store
@@ -36779,6 +36780,14 @@ pub(crate) mod tests {
             )
             .expect("mark share free");
         }
+
+        let test_share = store
+            .get_share_for_test("share-free")
+            .await
+            .expect("read free Share")
+            .expect("free Share");
+        assert!(test_share.can_test_connection("other@example.com"));
+        assert!(!test_share.can_test_connection(""));
 
         assert!(
             store

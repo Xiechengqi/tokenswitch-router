@@ -40,6 +40,7 @@ function Client() {
   const rental = useRentalConnect(mine,"test@example.org",open);
   return <>{rental.notice}
     <ShareCard share={{...share,shareId:"forbidden",canConnect:false}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+    {location.search.includes("freeShare") && <ShareCard share={{...share,shareId:"free",ownerEmail:"owner@example.org",freeAccess:true,canViewSecret:false,canConnect:true}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>}
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
     <ShareConnectDialog open={!!selected} share={selected} onOpenChange={v=>{if(!v)open(null)}}/></>;
 }
@@ -219,6 +220,13 @@ try {
   await page.getByText("Codex · ~/.codex/config.toml").waitFor();
   await page.getByText("Copy includes your API Key").waitFor();
   assert(!(await page.locator("pre").allTextContents()).join("").includes("sk-fixture-secret"));
+  await page.goto("https://router.test/?freeShare");
+  await page.locator('[data-share-id="free"] [data-connect-share]').click();
+  await button("Test").waitFor();
+  assert.equal(await page.getByText("Request access").count(), 0);
+  const probe = page.waitForRequest("**/v1/shares/free/test-connection");
+  await button("Test").click();
+  assert.equal((await probe).postDataJSON().app, "codex");
   legacy = true;
   initial = "ready";
   await rent();

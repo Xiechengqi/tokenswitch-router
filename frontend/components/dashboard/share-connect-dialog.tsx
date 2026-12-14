@@ -6,6 +6,7 @@ import { Check, Copy, ExternalLink, LogIn, Mail } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
+import { canConnectShare } from "@/lib/share-onboarding";
 import { recordShareOnboarding } from "@/lib/api";
 import { DASHBOARD_ACCOUNT_SECURITY_PATH } from "@/lib/dashboard-nav";
 import { ShareSetupGuide } from "./share-setup-guide";
@@ -23,7 +24,7 @@ const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
  * Dashboard Share「连接」弹窗。
  *
  * API Key 是当前登录用户的固定密钥（/v1/me/api-token），与是否为该 Share 的
- * owner / shareto 无关。canViewSecret 只控制能否对这个 Share 发连接测试。
+ * owner / shareto 无关。连接测试与卡片入口共用 Share 使用权限。
  */
 export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   share,
@@ -39,7 +40,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   const { t } = useLocaleText();
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
-  const canViewSecret = !!share?.canViewSecret;
+  const canConnect = authenticated && !!share && canConnectShare(share);
   const credentials = useShareConnectionToken(
     open && !loading && authenticated,
     session?.user?.id,
@@ -84,7 +85,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   const shareApps = shareEnabledApps(share);
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
-  useOnboarding(open && canViewSecret ? share?.shareId : undefined, credentials.actor, credentials.error);
+  useOnboarding(open && canConnect ? share?.shareId : undefined, credentials.actor, credentials.error);
   if (!share) return null;
 
   return (
@@ -138,10 +139,10 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </Button>
                 ) : null}
               </ConnectSection>
-              {canViewSecret && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
+              {canConnect && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
               <ConnectSection title={t("dashboard.connectDialog.test.section")}>
-                {canViewSecret && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}
-                {authenticated && !canViewSecret ? (
+                {canConnect && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}
+                {authenticated && !canConnect ? (
                   <p className="text-xs leading-5 text-slate-500">
                     {t("dashboard.connectDialog.test.needPermission")}
                     {requestAccessHref ? (
@@ -167,7 +168,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                       apiToken={apiTokenPlain}
                       baseUrl={baseUrl}
                       authenticated={authenticated}
-                      canExecute={authenticated && canViewSecret && credentials.matchesActor}
+                      canExecute={canConnect && credentials.matchesActor}
                       tokenLoading={tokenBusy}
                       tokenError={credentials.error}
                       isCurrentActor={credentials.isCurrent}
