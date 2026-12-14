@@ -264,6 +264,9 @@ function ClientDetailDrawer({
           <Drawer.Body className="min-h-0 overflow-y-auto">
             {listing ? (
               <div className="grid gap-6">
+                <p className="text-sm leading-6 text-muted-foreground">
+                  {t("workspace.setup")} <a className="text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
+                </p>
                 <section className={section}>
                   <div className="flex min-w-0 items-center gap-1">
                     <h3 className={label}>{t("clientMarket.detail.egress")}</h3>

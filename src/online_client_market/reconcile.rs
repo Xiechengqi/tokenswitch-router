@@ -1296,6 +1296,22 @@ mod tests {
         assert!(commit_quote(&tx, &alpha_quote, &b, false).is_err());
         assert!(commit_quote(&tx, &beta_quote, &b, false).is_err());
         let rental = current(&tx, "physical").unwrap().unwrap();
+        let config = crate::store::tests::test_config("workspace-access");
+        let cards = |buyer: &str| {
+            buyer_leases(
+                &tx,
+                &config,
+                buyer,
+                &LeaseListQuery {
+                    current: true,
+                    focus: Some(rental.id.clone()),
+                    lease_id: Some(rental.id.clone()),
+                },
+            )
+            .unwrap()
+        };
+        assert!(cards("beta").is_empty());
+        assert_eq!(cards("alpha")[0]["canOpen"], false);
         let nonce = format!("lease_{}_{}", rental.id, Uuid::new_v4().simple());
         check_nonce(&tx, "physical", "client_tunnel_lease", &nonce).unwrap();
         check_nonce(&tx, "physical", "share_edit_ack", &nonce).unwrap();
@@ -1319,6 +1335,29 @@ mod tests {
             params![rental.id],
         )
         .unwrap();
+        assert_eq!(cards("alpha")[0]["canOpen"], true);
+        assert!(record_onboarding(&tx, "alpha", &rental.id, "bogus").is_err());
+        record_onboarding(&tx, "beta", &rental.id, "provider").unwrap();
+        for _ in 0..2 {
+            record_onboarding(&tx, "alpha", &rental.id, "ready").unwrap();
+        }
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM client_rental_onboarding", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            tx.query_row(
+                include_str!("../../scripts/ops/client-onboarding.sql"),
+                [],
+                |r| r.get::<_, i64>(3)
+            )
+            .unwrap(),
+            1
+        );
         assert!(share_owner(&tx, "physical", "owner@example.org").unwrap() == "alpha@example.org");
         assert!(!allow_traffic(&tx, "physical", "owner-share").unwrap());
         assert!(allow_traffic(&tx, "physical", "alpha-share").unwrap());
@@ -1358,6 +1397,7 @@ mod tests {
             crate::public_hosts::PublicHostLifecycle::Tombstoned
         );
         assert!(!allow_traffic(&tx, "physical", "alpha-share").unwrap());
+        assert_eq!(cards("alpha")[0]["canOpen"], false);
         first.sequence = 3;
         first.fenced = true;
         assert_eq!(tx.query_row("SELECT count(*) FROM user_notification_events WHERE event_kind='client_workspace_ready'",[],|r|r.get::<_,i64>(0)).unwrap(),1);

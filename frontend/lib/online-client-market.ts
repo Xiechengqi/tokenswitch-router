@@ -113,6 +113,9 @@ export function listingBlocker(check: ListingPreflight): ListingBlocker | null {
 }
 
 export type OnlineLease = {
+  canOpen?: boolean;
+  shareIds?: string[];
+  activationDeadline?: number;
   leaseId: string;
   terminationId: string | null;
   installationId: string;
@@ -362,7 +365,7 @@ export function getCurrentOnlineLeases(signal?: AbortSignal) {
 
 export async function getOnlineLease(leaseId: string, signal?: AbortSignal, auth?: AuthState) {
   const { leases } = await onlineRequest<{ leases: OnlineLease[] }>(
-    `leases?current=true&leaseId=${encodeURIComponent(leaseId)}`, "GET", undefined, signal, auth,
+    `leases?current=true&focus=${encodeURIComponent(leaseId)}&leaseId=${encodeURIComponent(leaseId)}`, "GET", undefined, signal, auth,
   );
   return leases.find((lease) => lease.leaseId === leaseId) ?? null;
 }

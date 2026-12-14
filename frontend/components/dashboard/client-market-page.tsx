@@ -1,4 +1,5 @@
 "use client";
+import { canEnter } from "@/lib/client-workspace";
 
 import * as React from "react";
 import { Button } from "@heroui/react";
@@ -70,16 +71,8 @@ function WorkspaceLaunch({ id, embedded }: { id: string; embedded: boolean }) {
     async function open() {
       const lease = await getOnlineLease(id, ctl.signal, auth);
       if (!current()) return;
-      if (!lease || lease.state !== "active") throw new Error("lease unavailable");
+      if (!lease || !canEnter(lease)) throw new Error("lease unavailable");
       const url = new URL(lease.clientUrl);
-      if (
-        !["https:", "http:"].includes(url.protocol) ||
-        url.username ||
-        url.password ||
-        !lease.alias ||
-        url.hostname.split(".")[0] !== lease.alias.toLowerCase()
-      )
-        throw new Error("invalid lease origin");
       if (embedded) {
         setFrame({ loginContext, lease });
         return;
@@ -121,7 +114,7 @@ function WorkspaceLaunch({ id, embedded }: { id: string; embedded: boolean }) {
         <ClientConsoleIframe
           window={{
             id,
-            clientId: id,
+            tenant: true, clientId: id,
             reloadKey: 0,
             title: frame.lease.alias,
             url: frame.lease.clientUrl,

@@ -1,5 +1,6 @@
 "use client";
 
+import { useSearchParams } from "next/navigation";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
@@ -15,6 +16,7 @@ export function ClientsPage() {
   const { data, error, loading, refreshing, refresh } = useDashboardData();
   const { t } = useLocaleText();
   const { target } = useDashboardFocus();
+  const mine = useSearchParams().get("tab") === "mine";
 
   if (loading && !data && !error) {
     return (
@@ -33,7 +35,7 @@ export function ClientsPage() {
     <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing}>
       <h1 className="sr-only">{t("nav.clientsTab")}</h1>
       {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
-      {data && target?.kind !== "share" && !data.clients.length && !data.shares?.length ? <section className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-4 text-sm"><h2 className="font-medium">{t("home.empty")}</h2><Link href={shareMarketHref({ workspace: "catalog" })} className="text-primary hover:underline">{t("home.buyShare")}</Link><Link href="/client-market/?view=catalog" className="text-primary hover:underline">{t("home.rentClient")}</Link></section> : null}
+      {data && !mine && target?.kind !== "share" && !data.clients.length && !data.shares?.length ? <section className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-4 text-sm"><h2 className="font-medium">{t("home.empty")}</h2><Link href={shareMarketHref({ workspace: "catalog" })} className="text-primary hover:underline">{t("home.buyShare")}</Link><Link href="/client-market/?view=catalog" className="text-primary hover:underline">{t("home.rentClient")}</Link></section> : null}
       <HomeMap data={data} />
       <ClientBoard
         clients={data?.clients || []}

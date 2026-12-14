@@ -1,4 +1,5 @@
 "use client";
+import { workspaceHref } from "@/lib/client-workspace";
 
 import { LeaseActions } from "./lease-actions";
 import * as React from "react";
@@ -146,15 +147,22 @@ function RentalSection({ view, focusKey, revision, onChanged, onTerminationOpen 
   };
   const money = (value: string) => formatWalletUnits(value, "$", locale);
   const date = (value: string | null) => value ? new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(value)) : "—";
+  const statusLabel = (row: ClientRentalRecord) =>
+    t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`);
   const columns: RecordTableColumn<ClientRentalRecord>[] = [
-    { id: "client", header: t("online.clientColumn"), cell: row => <div className="grid min-w-0 gap-0.5"><span className="truncate font-medium" title={clientRentalLabel(row)}>{clientRentalLabel(row)}</span><span className="flex min-w-0 items-center gap-1.5 md:hidden"><span className="truncate text-xs text-muted-foreground">{row.providerEmail || "—"}</span><ViolationBadge count={row.violations30d} /></span></div> },
+    { id: "client", header: t("online.clientColumn"), cell: row => <div className="grid min-w-0 gap-0.5"><span className="truncate font-medium" title={clientRentalLabel(row)}>{clientRentalLabel(row)}</span>
+      {view === "current" && <span className="truncate text-xs text-muted-foreground sm:hidden">{statusLabel(row)}</span>}
+      <span className="flex min-w-0 items-center gap-1.5 md:hidden"><span className="truncate text-xs text-muted-foreground">{row.providerEmail || "—"}</span><ViolationBadge count={row.violations30d} /></span></div> },
     { id: "provider", header: t("account.market.col.provider"), minWidth: "md", cell: row => <span className="flex min-w-0 items-center gap-1.5"><span className="truncate text-muted-foreground" title={row.providerEmail || undefined}>{row.providerEmail || "—"}</span><ViolationBadge count={row.violations30d} /></span> },
-    { id: "status", header: t("account.market.col.status"), className: "w-20 sm:w-40", cell: row => <div className="grid gap-0.5"><span className="truncate">{t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`)}</span>{row.attention !== "none" ? <span className="truncate text-xs text-amber-800" title={t(`rentalAudit.attention.${row.attention}`)}>{t(`rentalAudit.attention.${row.attention}`)}</span> : null}</div> },
+    { id: "status", header: t("account.market.col.status"), minWidth: view === "current" ? "sm" : undefined, className: "w-20 sm:w-40", cell: row => <div className="grid gap-0.5"><span className="truncate">{statusLabel(row)}</span>{row.attention !== "none" ? <span className="truncate text-xs text-amber-800" title={t(`rentalAudit.attention.${row.attention}`)}>{t(`rentalAudit.attention.${row.attention}`)}</span> : null}</div> },
     ...(view === "history" ? [
       { id: "ended", header: t("rentalAudit.ended"), minWidth: "lg" as const, className: "w-40", cell: (row: ClientRentalRecord) => <span className="text-muted-foreground">{date(row.endedAt)}</span> },
       { id: "net", header: t("clientRentals.net"), className: "w-20 sm:w-24", cell: (row: ClientRentalRecord) => <span className="block truncate tabular-nums" title={row.money ? undefined : t("rentalAudit.moneyUnavailable")}>{row.money ? money(row.money.netUnits) : "—"}</span> },
     ] : [
-      { id: "price", header: t("account.market.col.price"), className: "w-20 sm:w-32", cell: (row: ClientRentalRecord) => <span className="block truncate tabular-nums">{row.cyclePriceMinor !== null ? t("rentalAudit.monthlyPrice", { price: formatUsdMoney(row.cyclePriceMinor, locale) }) : row.dailyRateMinor !== null ? t("rentalAudit.dailyPrice", { price: formatUsdMoney(row.dailyRateMinor, locale) }) : row.pricingModel === "free" ? t("shareMarket.free") : "—"}</span> },
+      { id: "workspace", header: t("online.console"), className: "w-24 sm:w-36", cell: (row: ClientRentalRecord) =>
+        row.installationId && row.canOpen !== false && row.activatedAt && !row.endedAt ?
+          <a className="inline-flex min-h-9 items-center rounded-lg border border-slate-300 bg-white px-2 text-xs font-medium shadow-sm hover:bg-slate-50" href={workspaceHref(row.installationId)}>{t("online.console")}</a> : null },
+      { id: "price", header: t("account.market.col.price"), minWidth: "sm" as const, className: "w-20 sm:w-32", cell: (row: ClientRentalRecord) => <span className="block truncate tabular-nums">{row.cyclePriceMinor !== null ? t("rentalAudit.monthlyPrice", { price: formatUsdMoney(row.cyclePriceMinor, locale) }) : row.dailyRateMinor !== null ? t("rentalAudit.dailyPrice", { price: formatUsdMoney(row.dailyRateMinor, locale) }) : row.pricingModel === "free" ? t("shareMarket.free") : "—"}</span> },
       { id: "term", header: t("account.market.col.term"), minWidth: "lg" as const, className: "w-40", cell: (row: ClientRentalRecord) => <span className="text-muted-foreground">{date(row.periodEnd || row.expiresAt)}</span> },
     ]),
   ];
@@ -165,7 +173,7 @@ function RentalSection({ view, focusKey, revision, onChanged, onTerminationOpen 
       ariaLabel={t(view === "current" ? "clientRentals.current" : "clientRentals.history")} focusKey={focused}
       rowTone={row => row.cleanupStatus === "failed" ? "danger" : row.attention !== "none" ? "attention" : undefined}
       onExpandedChange={setExpanded}
-      renderDetail={row => <RentalDetail key={row.id} id={row.id} refreshKey={JSON.stringify([row.status, row.attention, row.cleanupStatus, row.money, row.periodEnd, row.renewalPolicy])} onChanged={onChanged} onTerminationOpen={onTerminationOpen} onForbidden={revokeAccess} />}
+      renderDetail={row => <RentalDetail key={row.id} id={row.id} refreshKey={JSON.stringify([row.canOpen, row.status, row.attention, row.cleanupStatus, row.money, row.periodEnd, row.renewalPolicy])} onChanged={onChanged} onTerminationOpen={onTerminationOpen} onForbidden={revokeAccess} />}
       empty={view === "history" ? <p className="text-sm text-muted-foreground">{t("clientRentals.historyEmpty")}</p> : <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">{t("clientRentals.currentEmpty")}<Link href={DASHBOARD_CLIENT_MARKET_PATH} className="ml-2 text-accent hover:underline">{t("account.client.openMarket")}</Link></p>}
     /> : null}
     {page && page.total > 0 ? <nav className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground" aria-label={t("clientRentals.pagination")}>
@@ -299,11 +307,11 @@ function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onForbidde
             />
             {rental.clientUrl && row.activatedAt && <>
               <p className="break-all"><span className="text-muted-foreground">{t("clientMarket.shop.address")} · </span>{rental.clientUrl}</p>
-              <p className="break-all text-xs text-muted-foreground">{t("lease.usage", { host: "<slug>--" + new URL(rental.clientUrl).host })}</p>
+              <p className="break-all text-xs text-muted-foreground">{t("workspace.setup")}</p>
             </>}
             {rental.grantUntil && <p className="text-xs">{t("clientMarket.shop.grant")} · {date(new Date(rental.grantUntil * 1000).toISOString())}</p>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
-            <LeaseActions id={rental.leaseId} upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined} active={!!row.activatedAt && !row.endedAt} address={rental.clientUrl} canEnd={!row.endedAt} onChanged={changed} />
+            <LeaseActions id={rental.leaseId} upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined} active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
           </div>}
           {!rental ? (
             <RecordDetailList

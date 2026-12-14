@@ -336,6 +336,10 @@ export function useClientCheckout({
             {selected ? <ClientEgressLine listing={selected} /> : null}
           </Modal.Header>
           <Modal.Body className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain text-sm">
+            {selected && !pending && !topupOpen && <div className="rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5">
+              <p>{t("workspace.setup")}</p>
+              <a className="text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
+            </div>}
             {busy && (!quoteReady || pending) ? (
               <p role="status" className="flex items-center gap-2 text-muted-foreground">
                 <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />

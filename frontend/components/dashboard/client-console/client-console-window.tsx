@@ -1,4 +1,5 @@
 "use client";
+import { workspaceEntry } from "@/lib/client-workspace";
 
 import { ExternalLink, RotateCw } from "lucide-react";
 import { usePathname } from "next/navigation";
@@ -261,7 +262,7 @@ function ClientConsoleWindowShell({
           <div className="inline-flex max-w-full items-center justify-center gap-1">
             <p className="truncate text-[12px] font-medium text-slate-700">{window.title}</p>
             <a
-              href={window.url}
+              href={window.tenant ? workspaceEntry(window.clientId) : window.url}
               target="_blank"
               rel="noopener noreferrer"
               data-no-drag

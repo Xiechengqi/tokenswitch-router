@@ -1,4 +1,5 @@
 "use client";
+import { workspaceEntry } from "@/lib/client-workspace";
 
 import * as React from "react";
 import { Alert, Button, Modal, TextArea } from "@heroui/react";
@@ -21,7 +22,6 @@ export function LeaseActions({
   active,
   upgradeTarget,
   canEnd,
-  address,
   showConsole = true,
   onChanged,
 }: {
@@ -29,7 +29,6 @@ export function LeaseActions({
   active: boolean;
   upgradeTarget?: string;
   canEnd: boolean;
-  address?: string;
   /** Off where the caller already shows a prominent console button. */
   showConsole?: boolean;
   onChanged: () => void;
@@ -43,7 +42,7 @@ export function LeaseActions({
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
   const shareImpact = preview?.preview.shareImpact;
-  const openHref = "/client-market/leases/" + encodeURIComponent(id) + "/open";
+  const openHref = workspaceEntry(id);
   const reset = () => {
     setError("");
     setMessage("");
@@ -92,12 +91,12 @@ export function LeaseActions({
             variant="ghost"
             onPress={() =>
               void run(async () => {
-                await navigator.clipboard.writeText(address || new URL(openHref, location.origin).href);
+                await navigator.clipboard.writeText(new URL(openHref, location.origin).href);
                 setMessage(t("common.copySuccess"));
               })
             }
           >
-            {t("lease.copy")}
+            {t("workspace.copy")}
           </Button>
         </>
       )}

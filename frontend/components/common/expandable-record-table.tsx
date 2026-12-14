@@ -68,6 +68,21 @@ export function ExpandableRecordTable<T>({
   const controlled = expandedRow !== undefined;
   const isExpanded = (key: string) => expandedRow ? expandedRow.key === key : expanded.has(key);
   const hasExpandedRows = rows.some(row => isExpanded(rowKey(row)));
+  // Hidden headers occupy no columns. Counting them in colSpan creates extra
+  // empty columns and squeezes the visible cells in a fixed-layout table.
+  const [detailSpan, setDetailSpan] = React.useState(columns.length + 1);
+  const layout = columns.map(column => column.minWidth ?? "all").join(",");
+  React.useLayoutEffect(() => {
+    if (!hasExpandedRows || !rootRef.current) return;
+    const headers = Array.from(rootRef.current.querySelectorAll(":scope > table > thead > tr > th"));
+    const measure = () => {
+      const visible = headers.filter(cell => getComputedStyle(cell).display !== "none").length;
+      if (visible) setDetailSpan(visible);
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [hasExpandedRows, layout]);
   const focusRow = focusKey && rows.some(row => rowKey(row) === focusKey) ? focusKey : null;
   React.useEffect(() => {
     onExpandedChange?.(hasExpandedRows);
@@ -159,7 +174,7 @@ export function ExpandableRecordTable<T>({
                 </tr>
                 {open ? (
                   <tr id={detailId} className="border-t border-border/60 bg-muted/20">
-                    <td colSpan={columns.length + 1} className="px-3 py-3 sm:px-4">
+                    <td colSpan={detailSpan} className="px-3 py-3 sm:px-4">
                       {renderDetail(row)}
                     </td>
                   </tr>

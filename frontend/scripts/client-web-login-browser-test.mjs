@@ -210,7 +210,7 @@ try {
   assert.equal(await filters.getByRole("tab").count(), 2);
   assert.equal(await filters.getByRole("tab", {name:"Denylist"}).getAttribute("aria-selected"), "true");
   await filters.getByRole("tab", {name:"Allowlist"}).click();
-  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).fill("model-A");
+  await policy.getByLabel(/enter an exact model ID/i).fill("model-A");
   await dialog.getByRole("button", {name:"common.save",exact:true}).click();
   const reopen = page.getByRole("button", {name:"Reopen"});
   await reopen.waitFor();
@@ -227,7 +227,7 @@ try {
   assert.equal(policyWrites[1].requestFilter, undefined);
   await reopen.click();
   assert.equal(await filters.getByRole("tab", {name:"Denylist"}).getAttribute("aria-selected"), "true");
-  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).fill("discard");
+  await policy.getByLabel(/enter an exact model ID/i).fill("discard");
   await dialog.getByRole("button", {name:"common.cancel",exact:true}).click();
   await reopen.waitFor();
   assert.equal(policyWrites.length, 2);
@@ -236,7 +236,7 @@ try {
   const codexPolicy = policy.getByRole("button", {name:"Codex API",exact:true});
   assert.equal(await codexPolicy.getAttribute("aria-expanded"), "true");
   assert.equal(await filters.count(), 1);
-  await policy.getByRole("combobox", {name:"Search or enter an exact model ID"}).fill("codex-only");
+  await policy.getByLabel(/enter an exact model ID/i).fill("codex-only");
   await dialog.getByRole("button", {name:"common.save",exact:true}).click();
   await reopen.waitFor();
   assert.equal(policyWrites[2].modelPolicyScope, "per_app");

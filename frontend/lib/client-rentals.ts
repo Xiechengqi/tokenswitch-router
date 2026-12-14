@@ -11,6 +11,7 @@ export type ClientRentalRecord = Pick<AuditRecord,
   "createdAt" | "activatedAt" | "endedAt" | "cleanupConfirmedAt" | "contractId" | "status" | "cleanupStatus" |
   "attention" | "terminationId" | "pricingModel" | "cyclePriceMinor" | "dailyRateMinor" | "offerRevision" |
   "trialSecondsRemaining" | "renewalPolicy"> & {
+    canOpen?: boolean;
     group: ClientRentalView; periodEnd: string | null; expiresAt: string | null;
     freeDurationDays: number | null; contractStatus: string | null; money: ClientRentalMoney | null;
     /** Provider account's blocked requests in the last 30 days; omitted at 0. */
@@ -78,6 +79,7 @@ function validRecord(v: unknown): v is ClientRentalRecord {
     || !["not_required", "verified", "failed", "pending", "unknown"].includes(v.cleanupStatus as string)
     || !["order_snapshot", "historical_record"].includes(v.provenance as string)
     || (v.group === "history") !== ["ended", "activation_failed"].includes(v.status as string)
+    || (v.canOpen !== undefined && typeof v.canOpen !== "boolean")
     || (v.violations30d !== undefined && !(integer(v.violations30d) && v.violations30d > 0))) return false;
   if (v.money === null) return true;
   return object(v.money) && CLIENT_RENTAL_MONEY_FIELDS.every(k => units(v.money && (v.money as Record<string, unknown>)[k]))

@@ -67,6 +67,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     };
     let retiredMoneyRequests = 0;
     await page.addInitScript(() => {
+      if (location.hostname.endsWith(".example.test")) return;
       localStorage.setItem(
         "tokenswitch_router_locale_v1",
         new URL(location.href).searchParams.get("testLocale") || "zh-CN",
@@ -84,6 +85,39 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
         }),
       );
     });
+    let launches = 0;
+    const clientDist = process.env.CHECKOUT_CLIENT_DIST;
+    const milestones = [];
+    await page.route("https://*.example.test/**", async route => {
+      if (clientDist) {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.isNavigationRequest()) launches++;
+        if (url.pathname === "/web-api/auth/router-exchange") {
+          assert.equal(request.postDataJSON().ticket, "a".repeat(48));
+          return route.fulfill({json:{token:"test-only", expiresAt:new Date(Date.now()+600000).toISOString()}});
+        }
+        if (url.pathname === "/web-api/context") {
+          assert.equal(request.headers()["x-tokenswitch-client-web-session"], "test-only");
+          return route.fulfill({json:{mode:"local-admin",workspaceRole:"tenant",leaseId:url.hostname.split(".")[0].slice(5)}});
+        }
+        if (url.pathname.startsWith("/web-api/")) return route.fulfill({json:[]});
+        const file = resolve(clientDist, url.pathname === "/" ? "index.html" : "." + url.pathname);
+        if (!file.startsWith(resolve(clientDist) + sep)) return route.abort();
+        return route.fulfill({path:file});
+      }
+      if (!route.request().isNavigationRequest()) return route.abort();
+      launches++;
+      return route.fulfill({ contentType: "text/html", body: `<script>
+        const origin = new URLSearchParams(location.search).get("routerOrigin");
+        const nonce = crypto.randomUUID();
+        parent.postMessage({type:"cc-client-login-request",nonce,workspaceReady:true}, origin);
+        onmessage = e => {
+          if (e.origin !== origin || e.data.nonce !== nonce || !e.data.ticket) return;
+          parent.postMessage({type:"cc-client-workspace-ready",leaseId:location.hostname.split(".")[0].slice(5),nonce}, origin);
+        };
+      </script>` });
+    });
     await page.route("**/v1/**", async (route) => {
       const req = route.request(),
         path = new URL(req.url()).pathname;
@@ -93,6 +127,16 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       }
       let body = {};
       if (path === "/v1/ui/context") body = { mode: "router" };
+      else if (path === "/v1/dashboard") body = {
+        generatedAt: new Date().toISOString(), clients: [], shares: [], map: { countries: [] },
+        mapDisplay: {}, stats: { clients: 0, activeShares: 0, totalActiveRequests: 0 },
+      };
+      else if (path.endsWith("/onboarding")) milestones.push(req.postDataJSON());
+      else if (path === "/v1/auth/client-web-tickets") {
+        const { installationId } = req.postDataJSON();
+        assert.ok(leases.some(l => l.leaseId === installationId && l.state === "active"));
+        body = { origin: "https://rent-" + installationId + ".example.test", ticket: "a".repeat(48) };
+      }
       else if (path === "/v1/auth/session/me")
         body = {
           authenticated,
@@ -187,9 +231,9 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
             leaseId: id,
             installationId: listing.installationId,
             alias: "rent-" + id,
-            state: "active",
+            state: id === "lease-0" ? "starting" : "active",
             expiresAt: Math.floor(Date.now() / 1000) + 86400,
-            clientUrl: "https://rental.example.test",
+            clientUrl: "https://rent-" + id + ".example.test",
             activatedAt: Math.floor(Date.now() / 1000),
             createdAt: Math.floor(Date.now() / 1000),
             cyclePriceMinor: listing.owned ? 0 : listing.cyclePriceMinor,
@@ -292,7 +336,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       .getByRole("button", { name: /Retry/i })
       .click();
     try {
-      await page.locator('[data-record-key="lease:lease-0"]').waitFor();
+      await page.locator('#my-client-lease-0').waitFor({timeout:10000});
     } catch (cause) {
       console.error({
         url: page.url(),
@@ -306,8 +350,40 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(commits.at(-1).path, commits.at(-2).path);
     assert.notEqual(commits.at(-1).path, commits[0].path);
     assert.equal(commits.at(-1).input.afterTrial, "continue");
-    assert.equal(new URL(page.url()).pathname, "/account/rentals/");
-    assert.equal(new URL(page.url()).searchParams.get("focus"), "lease-0");
+    assert.equal(new URL(page.url()).pathname, "/");
+    assert.equal(new URL(page.url()).searchParams.get("focusId"), "lease-0");
+    assert.equal(launches, 0);
+    if (captureScreenshots) await page.screenshot({path: artifacts + "/opening.png"});
+    leases[0].state = "active";
+    await page.locator('[data-workspace-login="ready"]').waitFor();
+    assert.equal(new URL(page.url()).searchParams.has("action"), false);
+    assert.equal(launches, 1);
+    if (clientDist) {
+      const guide = page.frameLocator('[data-workspace-login="ready"] iframe').locator("details").first();
+      await guide.locator("summary").waitFor({timeout:8000});
+      assert.ok(await guide.evaluate(el => el.checkVisibility({opacityProperty:true,visibilityProperty:true})));
+      await guide.getByRole("button").click({trial:true});
+    }
+    if (captureScreenshots) {
+      await page.waitForTimeout(550);
+      await page.screenshot({path: artifacts + "/workspace.png"});
+    }
+    await page.reload();
+    await page.locator("#my-client-lease-0").waitFor();
+    if (captureScreenshots) {
+      await page.locator("#my-client-lease-0").evaluate(el => el.scrollIntoView({block:"center"}));
+      await page.locator("#my-client-lease-0").screenshot({path: artifacts + "/rented-card.png"});
+    }
+    assert.equal(launches, 1);
+    assert.deepEqual(milestones, [{event:"ready"}]);
+    leases[0].state = "starting";
+    await page.goto(baseUrl + "/?tab=mine&focusKind=clientLease&focusId=lease-0&action=workspace&testLocale=en");
+    await page.getByRole("button", { name: "Stay on this page" }).click();
+    assert.equal(new URL(page.url()).searchParams.has("action"), false);
+    leases[0].state = "active";
+    await page.reload();
+    await page.locator("#my-client-lease-0").waitFor();
+    assert.equal(launches, 1);
     await page.clock.setFixedTime(new Date());
     listing.cyclePriceMinor = 0;
     listing.trialHours = 0;
@@ -315,6 +391,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     ttl = 2;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN&country=JP");
     await supply.getByRole("button", { name: "租用", exact: true }).click();
+    await checkout.getByRole("checkbox").first().waitFor();
     assert.equal(await checkout.getByRole("checkbox").count(), 1);
     const expiredQuoteRequest = quoteRequests;
     ttl = 120;
@@ -328,7 +405,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     await checkout.getByRole("checkbox", { name: /读取这台机器上的数据/ }).check();
     await checkout.getByRole("button", { name: "确认免费租用" }).click();
     await checkout.waitFor({ state: "hidden" });
-    await page.locator('[data-record-key="lease:lease-1"]').waitFor();
+    await page.locator('#my-client-lease-1').waitFor();
     listing.cyclePriceMinor = 4200;
     listing.freeDays = null;
     listing.trialHours = 72;
@@ -345,7 +422,8 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(await checkout.getByText(/42\.00|钱包/).count(), 0);
     if (captureScreenshots) await checkout.screenshot({ path: artifacts + "/self-checkout-mobile.png" });
     await checkout.getByRole("button", { name: "确认免费租用" }).click();
-    await page.locator('[data-record-key="lease:lease-2"]').waitFor();
+    await page.locator('#my-client-lease-2').waitFor();
+    await page.locator('[data-workspace-login="ready"]').waitFor();
     assert.equal(leases.at(-1).cyclePriceMinor, 0);
     assert.equal(delistRequests, 0);
     listing.ownerRental = false;
@@ -355,6 +433,12 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.equal(await supply.getByRole("button", { name: "租用", exact: true }).count(), 0);
     await page.goto(baseUrl + "/client-market/?view=rentals&focus=lease-2");
     await page.waitForURL(/account\/rentals\/.*focus=lease-2/);
+    const row = page.locator('[data-record-key="lease:lease-2"]');
+    const enter = row.getByRole("link", { name: "进入工作区" });
+    await enter.waitFor();
+    assert.ok(await row.locator("td").first().evaluate(cell => cell.clientWidth > 110));
+    if (captureScreenshots) await page.screenshot({path: artifacts + "/mobile-account.png"});
+    assert.equal(await enter.getAttribute("href"), "/?tab=mine&focusKind=clientLease&focusId=lease-2&action=workspace");
     listing.owned = false;
     authenticated = false;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN&country=JP");

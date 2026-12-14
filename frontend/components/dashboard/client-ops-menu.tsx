@@ -197,7 +197,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
                         textValue={t("dashboard.clientConsole")}
                         className="gap-2 text-sm font-medium"
                         onAction={() => openConsole({
-                          clientId: client.rental?.controlId || client.installation.id,
+                          tenant: !!client.rental?.controlId, clientId: client.rental?.controlId || client.installation.id,
                           kind: "console",
                           url: tunnelUrl,
                           title,

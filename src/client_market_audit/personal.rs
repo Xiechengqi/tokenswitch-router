@@ -95,9 +95,10 @@ fn list_tx(conn: &Connection, buyer: &str, q: &PersonalQuery) -> Result<Value, A
             focused_id = Some(id);
         }
     }
+    let access = workspace_access();
     let mut statement = conn
         .prepare(&format!(
-            "{facts}SELECT {COLUMNS},provider_user_id FROM records WHERE {predicate}
+            "{facts}SELECT {COLUMNS},provider_user_id,{access} FROM records WHERE {predicate}
         ORDER BY {priority} DESC,created_at DESC,id DESC LIMIT ?3 OFFSET ?4"
         ))
         .map_err(db_error("prepare personal rentals"))?;
@@ -132,10 +133,22 @@ fn list_tx(conn: &Connection, buyer: &str, q: &PersonalQuery) -> Result<Value, A
     )
 }
 
+fn workspace_access() -> String {
+    use crate::store::client_web_sessions::WORKSPACE_ACCESS;
+    format!(
+        "EXISTS(SELECT 1 FROM online_client_leases r
+        JOIN online_client_listings l USING(installation_id)
+        JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
+        WHERE r.id=records.installation_id AND r.buyer_id=?1 AND {WORKSPACE_ACCESS})"
+    )
+}
+
 /// The shared record row plus the provider account it belongs to. The account
 /// id only keys the public violation label and is never serialized.
 fn record_with_provider(r: &crate::db::Row<'_>) -> crate::db::Result<(Value, Option<String>)> {
-    Ok((record_row(r)?, r.get::<_, Option<String>>(32)?))
+    let mut record = record_row(r)?;
+    record["canOpen"] = json!(r.get::<_, bool>(33)?);
+    Ok((record, r.get::<_, Option<String>>(32)?))
 }
 
 /// Public label: the provider's blocked requests in the last 30 days, omitted
@@ -163,6 +176,7 @@ fn buyer_record(value: &Value) -> Result<Value, AppError> {
         value,
         &[
             "id",
+            "canOpen",
             "installationId",
             "providerEmail",
             "clientSubdomain",
@@ -259,9 +273,10 @@ fn detail_tx(
         ));
     }
     let facts = facts(ReadScope::Buyer);
+    let access = workspace_access();
     let (record, provider) = conn
         .query_row(
-            &format!("{facts}SELECT {COLUMNS},provider_user_id FROM records WHERE id=?2"),
+            &format!("{facts}SELECT {COLUMNS},provider_user_id,{access} FROM records WHERE id=?2"),
             params![actor.user_id, id],
             record_with_provider,
         )

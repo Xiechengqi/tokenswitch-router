@@ -1,4 +1,5 @@
 "use client";
+import { workspaceHref } from "@/lib/client-workspace";
 
 import * as React from "react";
 import Link from "next/link";
@@ -213,7 +214,7 @@ function OnlineMarketView({
     authenticated,
     onReceipt: (id, state) => {
       toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
-      router.push(clientMarketTenantHref(id));
+      router.push(workspaceHref(id));
     },
   });
   const shopListings = React.useMemo(

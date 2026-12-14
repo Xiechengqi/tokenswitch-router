@@ -1,4 +1,7 @@
 "use client";
+import { workspaceRequested } from "@/lib/client-workspace";
+import { RentedWorkspaces } from "./client-market/my-rentals";
+import { useRentedWorkspaces } from "./client-market/use-rented-workspaces";
 
 import { Button, Card, Drawer, toast } from "@heroui/react";
 import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, ScrollText, Search, Server, X } from "lucide-react";
@@ -675,8 +678,10 @@ export function ClientBoard({
       setUrlMine(true);
       focus.setFocus({ kind: "share", id: target.shareId, source: "activity" });
     };
+    const workspace = () => { setUrlMine(true); setIssuesOnly(false); };
+    window.addEventListener(workspaceRequested, workspace);
     window.addEventListener(connectRequested, receive);
-    return () => window.removeEventListener(connectRequested, receive);
+    return () => { window.removeEventListener(workspaceRequested, workspace); window.removeEventListener(connectRequested, receive); };
   }, [focus.setFocus]);
 
   React.useEffect(() => {
@@ -876,20 +881,22 @@ export function ClientBoard({
   ]);
 
   // Status tabs count Clients in the Client view and Shares in the Share view.
+  const workspaces = useRentedWorkspaces(hasViewerIdentity, statusFilter === "mine", clientById);
+  const workspaceCount = workspaces.rows.length;
   const clientSummary = React.useMemo(() => {
     const states = boardView === "share"
       ? shares.map(shareBoardState)
       : sortedClients.map((client) => clientOperationalSummary(client, sharesForClient(client)).state);
     return {
       all: states.length,
-      mine: mineShares.length + recoveryShareCount,
+      mine: mineShares.length + recoveryShareCount + workspaceCount,
       online: states.filter((state) => state === "online").length,
       reconnecting: states.filter((state) => state === "reconnecting").length,
       degraded: states.filter((state) => state === "degraded").length,
       offline: states.filter((state) => state === "offline").length,
       issues: states.filter((state) => state !== "online").length,
     };
-  }, [boardView, mineShares.length, recoveryShareCount, shares, sharesForClient, sortedClients]);
+  }, [workspaceCount, boardView, mineShares.length, recoveryShareCount, shares, sharesForClient, sortedClients]);
 
   // The Client hosting each Share, for region filters and host-name search.
   const hostByShareId = React.useMemo(() => {
@@ -1130,12 +1137,12 @@ export function ClientBoard({
     { value: "degraded", label: t("dashboard.degraded"), count: clientSummary.degraded },
     { value: "offline", label: t("common.offline"), count: clientSummary.offline },
   ];
-  const mineIsEmpty = statusFilter === "mine" && mineShares.length + recoveryShareCount === 0;
+  const mineIsEmpty = statusFilter === "mine" && mineShares.length + recoveryShareCount + workspaceCount === 0;
   const mineFilterEmpty = statusFilter === "mine" && !mineIsEmpty && visibleMineShares.length === 0;
   const listsShares = statusFilter === "mine" || boardView === "share";
   const selectBoardView = (view: BoardView) => {
     setBoardView(view);
-    // "Mine" is always a Share list; picking a view means leaving it.
+    // Switching public board views leaves the personal workspace.
     if (statusFilter === "mine") selectClientListTab("all");
   };
   const resetBoardFilters = () => {
@@ -1184,7 +1191,7 @@ export function ClientBoard({
                 key={value}
                 type="button"
                 aria-pressed={statusFilter === value}
-                onClick={() => { rental.cancel(); selectClientListTab(value); }}
+                onClick={() => { rental.cancel(); workspaces.cancel(); selectClientListTab(value); }}
                 className={`rounded-md px-2.5 py-1.5 transition-colors ${statusFilter === value ? "bg-white font-medium text-foreground shadow-sm" : value === "mine" ? "text-primary" : value === "offline" ? "text-rose-700" : value === "reconnecting" ? "text-sky-700" : value === "degraded" ? "text-amber-700" : "text-muted-foreground"}`}
               >
                 {label} · {count}
@@ -1330,6 +1337,12 @@ export function ClientBoard({
         </div>
       ) : null}
 
+      {statusFilter === "mine" && (workspaceCount > 0 || workspaces.loading || workspaces.failed || workspaces.pending) ? (
+        <div className="grid min-w-0 gap-4">
+          <RentedWorkspaces model={workspaces} clients={clientById} shares={mineShares} connect={openConnectShare} />
+          {workspaceCount && mineShares.length ? <h3 className="text-sm font-semibold">{t("workspace.shares")} · {mineShares.length}</h3> : null}
+        </div>
+      ) : null}
       {statusFilter === "mine" ? (
         <ClientShareRecoveryCards knownShareIds={mineShares.map((share) => share.shareId)} />
       ) : null}
@@ -1347,7 +1360,7 @@ export function ClientBoard({
               modelRoutesByShareId={modelRoutesByShareId}
               onAddModelRoute={addModelRouteForShare}
             />
-          ) : rental.notice || (recoveryShareCount && mineShares.length === 0) ? null : (
+          ) : workspaces.loading || workspaces.failed || workspaces.pending || (workspaceCount && !mineShares.length) || rental.notice || (recoveryShareCount && mineShares.length === 0) ? null : (
             <EmptyBlock>
               <div className="grid justify-items-center gap-2">
                 <span>{mineIsEmpty ? t("dashboard.noMyShares") : t("dashboard.noFilterResults")}</span>

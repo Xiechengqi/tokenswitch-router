@@ -115,6 +115,12 @@ pub(crate) enum InstallationLease {
     Alias,
 }
 
+/// Shared by the buyer cards and ticket issuance. Requires the online lease
+/// (r), listing (l), and matching public host (p).
+pub(crate) const WORKSPACE_ACCESS: &str = "r.state='active' AND r.cutoff_at IS NULL
+    AND r.released_at IS NULL AND r.grant_until>unixepoch() AND p.lifecycle='active'
+    AND (r.management_version<2 OR l.exclusive_management)";
+
 impl AppStore {
     /// The Client's open lease, if any. A lease that rents the Client's own
     /// subdomain (`host_label`) reports the tenant gate the proxy applies on
@@ -176,8 +182,8 @@ impl AppStore {
         installation_id: &str,
     ) -> Result<ClientWindowTarget, AppError> {
         let conn = self.conn.lock().await;
-        let online=conn.query_row("SELECT coalesce(r.host_label,r.alias),r.tenant_email,p.revision,r.id,r.buyer_id FROM online_client_leases r JOIN online_client_listings l USING(installation_id) JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
-            WHERE r.id=?1 AND r.state='active' AND r.grant_until>unixepoch() AND p.lifecycle='active' AND (r.management_version<2 OR l.exclusive_management)",params![installation_id],
+        let online=conn.query_row(&format!("SELECT coalesce(r.host_label,r.alias),r.tenant_email,p.revision,r.id,r.buyer_id FROM online_client_leases r JOIN online_client_listings l USING(installation_id) JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
+            WHERE r.id=?1 AND {WORKSPACE_ACCESS}"),params![installation_id],
             |row| Ok(ClientWindowTarget{buyer_id:row.get(4)?,subdomain:row.get(0)?,owner:row.get(1)?,revision:row.get(2)?,binding_epoch:format!("lease:{}",row.get::<_,String>(3)?)})).optional()
             .map_err(|e|AppError::Internal(format!("read lease window: {e}")))?;
         if let Some(online) = online {

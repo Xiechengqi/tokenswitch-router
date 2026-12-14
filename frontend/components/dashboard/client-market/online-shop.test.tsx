@@ -68,13 +68,13 @@ test("Client listing dialog: Router select, no consent checkbox, no dividers, tr
   assert.match(css, /@layer base \{\s*a \{\s*color: inherit;/, "link colors must not override Tailwind utilities");
 });
 
-test("Client catalog links to account rentals and focuses the new order after checkout", () => {
+test("Client catalog links to account rentals and focuses the rented workspace after checkout", () => {
   const shop = readFileSync(new URL("./online-shop.tsx", import.meta.url), "utf8");
   const catalog = readFileSync(new URL("./shop-catalog.tsx", import.meta.url), "utf8");
   const market = readFileSync(new URL("./online-market.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(shop + catalog, /mine\?\.selected|mineCount|SHOP_MINE_KEY/);
   assert.match(market, /href=\{clientMarketTenantHref\(\)\}/);
-  assert.match(market, /router\.push\(clientMarketTenantHref\(id\)\)/);
+  assert.match(market, /router\.push\(workspaceHref\(id\)\)/);
   assert.match(catalog, /ClientOfferAction/);
 });
 
@@ -84,10 +84,10 @@ test("the tenant's rental card follows the Share card and opens the console in t
   // Share card grid on the market page; one card wide in the board's "My rental" dialog.
   assert.match(rentals, /className=\{installationId \? "grid min-w-0 grid-cols-1 gap-3" : MARKET_SHARE_CARD_GRID_CLASS\}/);
   assert.match(rentals, /"grid min-w-0 scroll-mt-20 content-start gap-2\.5 rounded-xl border bg-white p-3 shadow-sm outline-none"/);
-  assert.match(rentals, /openConsole\(\{ clientId: lease\.leaseId, kind: "console", url: lease\.clientUrl/);
-  assert.match(rentals, /t\("dashboard\.clientConsole"\)/);
-  // No new tab, setup checklist, IP-checker hint or details link.
-  assert.doesNotMatch(rentals, /target="_blank"|Onboarding|clientMarket\.onboarding|ipHint|clientMarket\.mine\.details|clientMarketTenantHref/);
+  assert.match(rentals, /openConsole\(workspaceWindow\(lease\)\)/);
+  assert.match(rentals, /t\("online\.console"\)/);
+  assert.match(rentals, /workspaceEntry\(lease.leaseId\)/);
+  assert.match(rentals, /clientMarketTenantHref\(lease.leaseId\)/);
   // Workspace backups are gone from every rental action.
   assert.doesNotMatch(actions, /backup|lease\.downloaded/);
 });

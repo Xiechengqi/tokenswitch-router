@@ -1,3 +1,4 @@
+import { workspaceHref } from "./client-workspace";
 import { financeDeskHref } from "@/lib/finance-navigation";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
@@ -69,7 +70,8 @@ export function notificationHref(item: UserNotification): string {
   if (item.objectKind === "client_termination" || item.eventKind.startsWith("client_termination_")) {
     return clientTerminationHref(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId);
   }
-  if (item.objectKind === "client_lease" || item.eventKind === "client_workspace_access" || item.eventKind === "client_workspace_management" || item.eventKind === "client_workspace_ready") {
+  if (item.eventKind === "client_workspace_ready") return workspaceHref(item.objectId);
+  if (item.objectKind === "client_lease" || item.eventKind === "client_workspace_access" || item.eventKind === "client_workspace_management") {
     return clientMarketTenantHref(item.objectId);
   }
   if (item.category === "system") return item.objectKind === "incident" && item.objectId ? "/metrics/?tab=alerts&incident=" + encodeURIComponent(item.objectId) : "/metrics/?tab=alerts";

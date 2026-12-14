@@ -1,4 +1,5 @@
 "use client";
+import { requestWorkspace } from "@/lib/client-workspace";
 /*
  * The rental button on a home-board Client card. One button, three faces:
  *   - "Manage rental": the owner of a listed or rented Client. Opens the seller
@@ -52,6 +53,7 @@ export function ClientRentalButton({
   const [open, setOpen] = React.useState<{ mode: "manage" | "mine"; highlightId: string | null } | null>(null);
   const [rent, setRent] = React.useState<{ listing: OnlineListing; request: number } | null>(null);
   const [loading, setLoading] = React.useState(false);
+  const controlId = client.rental?.controlId;
   const selfRental = mode === "manage" && !!client.rental?.selfRental;
 
   async function press() {
@@ -75,6 +77,12 @@ export function ClientRentalButton({
 
   return (
     <>
+      {controlId && client.canOpenClientConsole ? (
+        <button type="button" data-no-row-drawer className={className}
+          onClick={event => { event.stopPropagation(); requestWorkspace(controlId); }}>
+          {t("online.console")}
+        </button>
+      ) : null}
       <button
         type="button"
         data-no-row-drawer
@@ -98,9 +106,10 @@ export function ClientRentalButton({
         <RentCheckout
           listing={rent.listing}
           request={rent.request}
-          onReceipt={(leaseId) => {
-            toast.success(t("clientRentals.rented"));
-            setOpen({ mode: "mine", highlightId: leaseId });
+          onReceipt={(leaseId, state) => {
+            setRent(null);
+            toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
+            requestWorkspace(leaseId);
           }}
         />
       ) : null}
@@ -126,7 +135,7 @@ function RentCheckout({
 }: {
   listing: OnlineListing;
   request: number;
-  onReceipt: (leaseId: string) => void;
+  onReceipt: (leaseId: string, state?: string) => void;
 }) {
   const listings = React.useMemo(() => [listing], [listing]);
   const checkout = useClientCheckout({ listings, authenticated: true, onReceipt });
@@ -173,11 +182,11 @@ function ClientRentalDialog({
                 <>
                   <SellerTools installationId={installationId} onTerminationOpen={setTermination} />
                   {withTenantCard ? (
-                    <MyClientRentals revision={0} highlightId={null} installationId={installationId} onTerminationOpen={setTermination} />
+                    <MyClientRentals onEnter={onClose} revision={0} highlightId={null} installationId={installationId} onTerminationOpen={setTermination} />
                   ) : null}
                 </>
               ) : (
-                <TenantRental installationId={installationId} highlightId={highlightId} onTerminationOpen={setTermination} />
+                <TenantRental onEnter={onClose} installationId={installationId} highlightId={highlightId} onTerminationOpen={setTermination} />
               )}
             </Modal.Body>
           </Modal.Dialog>
@@ -233,10 +242,12 @@ function SellerTools({ installationId, onTerminationOpen }: { installationId: st
 }
 
 function TenantRental({
+  onEnter,
   installationId,
   highlightId,
   onTerminationOpen,
 }: {
+  onEnter: () => void;
   installationId: string;
   highlightId: string | null;
   onTerminationOpen: (id: string) => void;
@@ -245,16 +256,14 @@ function TenantRental({
   const [count, setCount] = React.useState<number | null>(null);
   return (
     <>
-      <MyClientRentals
+      <MyClientRentals onEnter={onEnter}
         revision={0}
         highlightId={highlightId}
         installationId={installationId}
         onTerminationOpen={onTerminationOpen}
         onLoaded={setCount}
       />
-      {count === null ? (
-        <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</p>
-      ) : count === 0 ? (
+      {count === 0 ? (
         <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
           {t("clientRentals.mineEmpty")}
         </p>

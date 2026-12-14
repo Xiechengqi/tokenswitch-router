@@ -1,5 +1,7 @@
 "use client";
 
+import { readAuthState } from "@/lib/auth";
+import { loginContextKey } from "@/lib/password-auth";
 import { toast } from "@heroui/react";
 import { usePathname, useRouter } from "next/navigation";
 import * as React from "react";
@@ -47,6 +49,7 @@ export type NormalRect = {
 };
 
 export type ConsoleWindow = {
+  tenant?: boolean;
   id: string;
   clientId: string;
   kind: ConsoleWindowKind;
@@ -62,7 +65,7 @@ export type ConsoleWindow = {
 
 type PersistedConsoleWindow = Pick<
   ConsoleWindow,
-  "id" | "clientId" | "kind" | "url" | "title" | "state" | "normalRect" | "zIndex"
+  "id" | "clientId" | "tenant" | "kind" | "url" | "title" | "state" | "normalRect" | "zIndex"
 >;
 
 type ManagerState = {
@@ -72,6 +75,7 @@ type ManagerState = {
 };
 
 type OpenPayload = {
+  tenant?: boolean;
   clientId: string;
   reloadOnOpen?: boolean;
   kind?: ConsoleWindowKind;
@@ -113,10 +117,11 @@ function createWindow(payload: OpenPayload, index: number, zIndex: number): Cons
   return {
     id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
     clientId: payload.clientId,
+    tenant: payload.tenant,
     kind: payload.kind ?? inferConsoleWindowKind(payload.url),
     url: payload.url,
     title: payload.title,
-    state: "normal",
+    state: payload.tenant && window.innerWidth < 640 ? "maximized" : "normal",
     zIndex,
     normalRect: defaultRect(index),
     activated: true,
@@ -167,9 +172,10 @@ function writePersistedWindows(windows: ConsoleWindow[]) {
   if (typeof window === "undefined") return;
   try {
     const payload: PersistedConsoleWindow[] = windows.map(
-      ({ id, clientId, kind, url, title, state, normalRect, zIndex }) => ({
+      ({ id, clientId, tenant, kind, url, title, state, normalRect, zIndex }) => ({
         id,
         clientId,
+        tenant,
         kind,
         url,
         title,
@@ -236,7 +242,7 @@ function reducer(state: ManagerState, action: { type: string; payload?: unknown 
           ...bumped,
           windows: minimizeOtherVisibleWindows(bumped.windows, existing.id).map((window) =>
             window.id === existing.id
-              ? { ...window, kind, url: payload.url, title: payload.title, state: nextState, activated: true,
+              ? { ...window, kind, tenant: payload.tenant, url: payload.url, title: payload.title, state: nextState, activated: true,
                 reloadKey: payload.reloadOnOpen && window.url === payload.url ? window.reloadKey + 1 : window.reloadKey }
               : window,
           ),
@@ -372,6 +378,21 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
   const prevPathRef = React.useRef(pathname);
   const windowsRef = React.useRef(state.windows);
   windowsRef.current = state.windows;
+
+  React.useEffect(() => {
+    let login = loginContextKey(readAuthState());
+    const changed = () => {
+      const next = loginContextKey(readAuthState());
+      if (next !== login) dispatch({ type: "CLOSE_ALL" });
+      login = next;
+    };
+    window.addEventListener("router-auth-changed", changed);
+    window.addEventListener("storage", changed);
+    return () => {
+      window.removeEventListener("router-auth-changed", changed);
+      window.removeEventListener("storage", changed);
+    };
+  }, []);
 
   const ensureClientsRoute = React.useCallback(() => {
     if (!isClientsRoute(pathname)) {

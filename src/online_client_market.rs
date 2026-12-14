@@ -100,6 +100,10 @@ pub fn router() -> Router<ServerState> {
             get(seller_inventory),
         )
         .route(
+            "/v1/client-market/online/leases/:id/onboarding",
+            post(onboarding),
+        )
+        .route(
             "/v1/client-market/online/leases/:id/upgrade",
             post(upgrades::start),
         )
@@ -2015,6 +2019,43 @@ struct LeaseListQuery {
     lease_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Onboarding {
+    event: String,
+}
+
+fn record_onboarding(c: &Connection, buyer: &str, id: &str, event: &str) -> Result<(), AppError> {
+    use crate::store::client_web_sessions::WORKSPACE_ACCESS;
+    if !matches!(event, "ready" | "provider" | "load_failed") {
+        return Err(conflict("unknown workspace milestone"));
+    }
+    c.execute(
+        &format!(
+            "INSERT OR IGNORE INTO client_rental_onboarding(lease_id,event,occurred_at)
+            SELECT r.id,?3,unixepoch() FROM online_client_leases r
+            JOIN online_client_listings l USING(installation_id)
+            JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
+            WHERE r.id=?1 AND r.buyer_id=?2 AND {WORKSPACE_ACCESS}"
+        ),
+        params![id, buyer, event],
+    )
+    .market()?;
+    Ok(())
+}
+
+async fn onboarding(
+    State(s): State<ServerState>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Json(input): Json<Onboarding>,
+) -> Reply {
+    let a = actor(&s, &h).await?;
+    let c = s.store.conn.lock().await;
+    record_onboarding(&c, &a.user_id, &id, &input.event)?;
+    Ok(Json(json!({})))
+}
+
 async fn mine(
     State(s): State<ServerState>,
     Query(query): Query<LeaseListQuery>,
@@ -2032,6 +2073,7 @@ fn buyer_leases(
     buyer_id: &str,
     query: &LeaseListQuery,
 ) -> Result<Vec<Value>, AppError> {
+    use crate::store::client_web_sessions::WORKSPACE_ACCESS;
     let mut stmt=c.prepare(&format!("SELECT r.id,r.installation_id,coalesce(r.host_label,r.alias),r.state,r.activated_at,r.cutoff_at,r.released_at,
         COALESCE((SELECT json_group_array(json_object('kind',kind,'at',recorded_at,'count',occurrences)) FROM (SELECT kind,recorded_at,occurrences FROM online_client_events WHERE lease_id=r.id ORDER BY id DESC LIMIT 50)),'[]'),
         (SELECT id FROM client_market_terminations t WHERE t.installation_id=r.id),q.cycle_price_minor,coalesce(c.renewal_policy='automatic',q.auto_renew),l.country_code,
@@ -2048,7 +2090,10 @@ fn buyer_leases(
         CASE WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_reason END,
         (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id)='provider_reclaim',
         coalesce(i.last_seen_ip!=l.egress_ip,0),
-        {LEASE_TERM_COLUMNS}
+        {LEASE_TERM_COLUMNS},
+        EXISTS(SELECT 1 FROM public_hosts p WHERE p.label=r.alias AND p.subject_id=r.id AND {WORKSPACE_ACCESS}),
+        (SELECT json_group_array(b.share_id) FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
+          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL)
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         {LEASE_TERM_JOINS}
@@ -2084,6 +2129,9 @@ fn buyer_leases(
                 "reclaimNote": r.get::<_, Option<String>>(25)?,
                 "reclaimed": r.get::<_, Option<bool>>(27)?.unwrap_or(false),
                 "egressDiffers": r.get::<_, bool>(28)?,
+                "canOpen": r.get::<_,bool>(34)?,
+                "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(35)?).unwrap_or_default(),
+                "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
             // paidThrough, nextChargeAt, termEndsAt, endedAt, trialSecondsRemaining.
             if let (Some(fields), Ok(Value::Object(term))) = (
@@ -2493,6 +2541,8 @@ mod inventory_tests {
         assert_eq!(rows.len(), expected.len());
         for (lease, term) in expected {
             let row = rows.iter().find(|row| row["leaseId"] == lease).unwrap();
+            assert_eq!(row["canOpen"], false, "no public host in fixture");
+            assert_eq!(row["shareIds"], json!([]));
             assert_eq!(row["paidThrough"], json!(term.paid_through), "{lease}");
             assert_eq!(row["nextChargeAt"], json!(term.next_charge_at), "{lease}");
             assert_eq!(row["termEndsAt"], json!(term.term_ends_at), "{lease}");

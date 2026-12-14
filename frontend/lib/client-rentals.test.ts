@@ -58,7 +58,7 @@ test("current rental actions require a valid matching live lifecycle", () => {
     assert.throws(() => parseClientRentalDetail({ ...detail(), record: current, rental: { ...rental, ...patch } }, record().id));
   }
 });
-test("buyer checkout opens rental records and the market gates Owner audit before any read", () => {
+test("buyer checkout opens the workspace and the market gates Owner audit before any read", () => {
   assert.match(source("components/dashboard/account-client-section.tsx"), /role === "user"[\s\S]*<ClientRentalRecords/);
   const market = source("components/dashboard/client-market-page.tsx");
   assert.doesNotMatch(market, /<ClientRentalRecords/);
@@ -86,7 +86,7 @@ test("buyer checkout opens rental records and the market gates Owner audit befor
   assert.match(online, /canAudit \? \[\{ id: "audit" as const/);
   assert.match(online, /view === "audit" \? \([\s\S]*?<ClientRentalAuditPanel/);
   assert.match(online, /showSelling \? \[\{ id: "selling" as const/);
-  assert.match(online, /router\.push\(clientMarketTenantHref\(id\)\)/);
+  assert.match(online, /router\.push\(workspaceHref\(id\)\)/);
   assert.match(online, /revision=\{auditRevision\}/);
   assert.match(source("components/dashboard/client-market/client-checkout.tsx"), /onReceipt\(leaseId,\s*state\)/);
   assert.match(shared, /<LeaseActions/);
