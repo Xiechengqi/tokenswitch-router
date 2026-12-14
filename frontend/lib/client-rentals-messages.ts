@@ -79,7 +79,7 @@ export const clientRentalsMessagesZh: Record<keyof typeof clientRentalsMessagesE
   "clientRentals.count": "共 {count} 条租用 · 第 {page} / {pages} 页",
   "clientRentals.net": "净支出",
   "clientRentals.netUnits": "净支出",
-  "clientRentals.manage": "管理租用",
+  "clientRentals.manage": "管理租约",
   "clientRentals.rent": "租用",
   "clientRentals.mine": "我的租用",
   "clientRentals.manageEmpty": "这台 Client 已不在挂售或租用中。",

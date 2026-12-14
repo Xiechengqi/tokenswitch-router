@@ -4459,7 +4459,7 @@ async fn root_handler(
                     let path = if status == "active" {
                         format!("/client-market/leases/{lease}/open")
                     } else {
-                        format!("/client-market/?view=rentals&focus={lease}")
+                        buyer_rental_destination("client", Some(&lease))
                     };
                     return axum::response::Redirect::to(&format!(
                         "{}{path}",
@@ -4494,7 +4494,7 @@ async fn root_handler(
                         let path = if status == "active" {
                             format!("/client-market/leases/{lease_id}/open")
                         } else {
-                            format!("/client-market/?view=rentals&focus={lease_id}")
+                            buyer_rental_destination("client", Some(&lease_id))
                         };
                         return axum::response::Redirect::to(&format!(
                             "{}{path}",
@@ -4577,6 +4577,9 @@ async fn ui_or_proxy_handler(
         return proxy_handler(State(state), ConnectInfo(peer), req).await;
     }
     if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(destination) = legacy_rentals_destination(req.uri()) {
+            return axum::response::Redirect::temporary(&destination).into_response();
+        }
         if let Some(destination) = legacy_clients_destination(req.uri()) {
             return axum::response::Redirect::permanent(&destination).into_response();
         }
@@ -4625,6 +4628,37 @@ fn ui_document_fallback_path(path: &str) -> bool {
         || path.ends_with('/')
         || trimmed.ends_with(".txt")
         || !trimmed.rsplit('/').next().unwrap_or(trimmed).contains('.')
+}
+
+fn buyer_rental_destination(market: &str, focus: Option<&str>) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query
+        .append_pair("view", "catalog")
+        .append_pair("scope", "mine");
+    let (path, key) = match market {
+        "client" => ("/client-market/", "recordId"),
+        "share" => ("/share-market/", "subscriptionId"),
+        _ => {
+            query.append_pair("from", "rentals");
+            return format!("/share-market/?{}", query.finish());
+        }
+    };
+    if let Some(id) = focus.filter(|id| !id.is_empty()) {
+        query.append_pair(key, id);
+    }
+    format!("{path}?{}", query.finish())
+}
+
+fn legacy_rentals_destination(uri: &axum::http::Uri) -> Option<String> {
+    if !matches!(uri.path(), "/account/rentals" | "/account/rentals/") {
+        return None;
+    }
+    let params = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .collect::<std::collections::HashMap<_, _>>();
+    Some(buyer_rental_destination(
+        params.get("market").map_or("", |s| s.as_ref()),
+        params.get("focus").map(|s| s.as_ref()),
+    ))
 }
 
 fn legacy_clients_destination(uri: &axum::http::Uri) -> Option<String> {
@@ -5769,6 +5803,30 @@ mod tests {
                 "{path} should not be router UI"
             );
         }
+    }
+
+    #[test]
+    fn retired_rentals_redirect_only_to_local_buyer_views() {
+        for (path, expected) in [
+            (
+                "/account/rentals",
+                "/share-market/?view=catalog&scope=mine&from=rentals",
+            ),
+            (
+                "/account/rentals/?market=client&focus=lease%3Aone",
+                "/client-market/?view=catalog&scope=mine&recordId=lease%3Aone",
+            ),
+            (
+                "/account/rentals/?market=share&focus=a%26b&view=selling",
+                "/share-market/?view=catalog&scope=mine&subscriptionId=a%26b",
+            ),
+        ] {
+            assert_eq!(
+                legacy_rentals_destination(&path.parse().unwrap()).as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(legacy_rentals_destination(&"/account/rentals/x".parse().unwrap()).is_none());
     }
 
     #[test]

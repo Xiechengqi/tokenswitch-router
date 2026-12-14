@@ -41,10 +41,10 @@ test("notification links use existing local routes and cannot follow payload URL
   assert.equal(notificationHref({ ...item, eventKind: "client_workspace_ready", objectKind: "client_lease", objectId: "lease/1" }),
     "/?tab=mine&focusKind=clientLease&focusId=lease%2F1&action=workspace");
   for (const eventKind of ["client_workspace_access", "client_workspace_management"]) {
-    assert.equal(notificationHref({ ...item, eventKind, objectKind: "client", objectId: "lease/1" }), "/account/rentals/?market=client&focus=lease%2F1");
+    assert.equal(notificationHref({ ...item, eventKind, objectKind: "client", objectId: "lease/1" }), "/client-market/?view=catalog&scope=mine&recordId=lease%2F1");
   }
   for (const eventKind of ["client_lease_reclaim_scheduled", "client_lease_reclaim_cancelled", "client_lease_reclaimed", "client_egress_changed"]) {
-    assert.equal(notificationHref({ ...item, category: "client", eventKind, objectKind: "client_lease", objectId: "lease/1" }), "/account/rentals/?market=client&focus=lease%2F1");
+    assert.equal(notificationHref({ ...item, category: "client", eventKind, objectKind: "client_lease", objectId: "lease/1" }), "/client-market/?view=catalog&scope=mine&recordId=lease%2F1");
     assert.notEqual(notificationKindKey(eventKind), "notificationCenter.other");
   }
   assert.equal(notificationHref({ ...item, payload: { href: "javascript:alert(1)" } }), "/account/wallet/");

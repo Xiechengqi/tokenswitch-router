@@ -17,7 +17,9 @@ export type ClientRentalRecord = Pick<AuditRecord,
     /** Provider account's blocked requests in the last 30 days; omitted at 0. */
     violations30d?: number;
   };
+export type ClientRentalSummary = Pick<ClientRentalRecord, "id" | "installationId" | "clientSubdomain" | "status" | "attention">;
 export type ClientRentalPage = {
+  currentIndex?: ClientRentalSummary[];
   items: ClientRentalRecord[]; view: ClientRentalView; total: number; page: number;
   pageSize: 5; totalPages: number; focusedId: string | null; serverNow: string;
 };
@@ -92,6 +94,10 @@ export function parseClientRentalPage(v: unknown, view: ClientRentalView): Clien
     || !integer(v.totalPages) || v.totalPages !== Math.max(1, Math.ceil(v.total / 5)) || v.page > v.totalPages
     || v.items.length !== Math.min(5, v.total - (v.page - 1) * 5)
     || !nullableText(v.focusedId) || v.focusedId !== null && !v.items.some(i => i.id === v.focusedId)) throw new Error("Invalid personal rental page");
+  if (v.currentIndex !== undefined && (!Array.isArray(v.currentIndex) || !v.currentIndex.every(row =>
+    object(row) && text(row.id) && nullableText(row.installationId) && nullableText(row.clientSubdomain)
+    && AUDIT_STATUSES.includes(row.status as ClientRentalRecord["status"])
+    && AUDIT_ATTENTION.includes(row.attention as ClientRentalRecord["attention"])))) throw new Error("Invalid current rental index");
   return v as ClientRentalPage;
 }
 export function parseClientRentalDetail(v: unknown, id: string): ClientRentalDetail {

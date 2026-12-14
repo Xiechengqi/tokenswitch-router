@@ -50,12 +50,14 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     let quoteRequests = 0;
     let ttl = 120;
     let authenticated = true;
+    let canSell = false;
     let delistRequests = 0;
     let rejectNextQuote = false;
     let loseNextReply = false;
     let failNextQuote = false;
     const commits = [];
     const leases = [];
+    let hideWorkspaces = false;
     const receipts = new Map();
     const listing = {
       installationId: "online-client", providerId: "provider", label: "Test online Client",
@@ -127,6 +129,12 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
       }
       let body = {};
       if (path === "/v1/ui/context") body = { mode: "router" };
+      else if (path.endsWith("/seller-summary")) body = {canSell, ownedClients: Number(canSell), listed: 0, rented: 0, history: 0};
+      else if (path === "/v1/share-market/listings") body = {listings: []};
+      else if (path.endsWith("/client-rental-contexts")) body = {items: [], nextCursor: null};
+      else if (path === "/v1/public/voucher-listings") body = {items: [], next: null, trading: true, paymentMinutes: 30,
+        pricing: {minMultiplierBps: 9000, maxMultiplierBps: 11000, usdCnyRateMicros: null}};
+      else if (path === "/v1/market-wallet/vouchers") body = {items: [], next: null};
       else if (path === "/v1/dashboard") body = {
         generatedAt: new Date().toISOString(), clients: [], shares: [], map: { countries: [] },
         mapDisplay: {}, stats: { clients: 0, activeShares: 0, totalActiveRequests: 0 },
@@ -162,21 +170,23 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
           cleanupStatus: "not_required", attention: "none", terminationId: null, dailyRateMinor: null, offerRevision: 7,
           trialSecondsRemaining: null, renewalPolicy: null, periodEnd: null, expiresAt: null, freeDurationDays: null,
           contractStatus: null, money: null,
+          ...(lease.releasedAt ? {group:"history",status:"ended",endedAt:now} : {}),
         }));
         if (path.endsWith("/rentals")) {
           const focus = new URL(req.url()).searchParams.get("focus");
-          body = list.view === "current" ? { ...list, items: records, total: records.length,
-            focusedId: records.find((r) => r.installationId === focus)?.id ?? null } : list;
+          const items = records.filter(r => r.group === list.view);
+          body = { ...list, items, total: items.length, currentIndex: records.filter(r => r.group === "current"),
+            focusedId: items.find(r => r.installationId === focus)?.id ?? null };
         } else {
           const record = records.find((r) => r.id === decodeURIComponent(path.split("/").pop()));
-          body = { record, rental: { leaseId: record.installationId, contractId: null, canDispute: false, openDispute: false },
+          body = { record, rental: record.endedAt ? null : { leaseId: record.installationId, contractId: null, canDispute: false, openDispute: false },
             periods: [], periodsNextCursor: null, events: [], eventsNextCursor: null, trialConsumedSeconds: 0, serverNow: now, settlement: null };
         }
       }
       else if (path.endsWith("/usage-history")) body = [];
       else if (path === "/v1/notifications") body = { items: [], nextCursor: null, unread: 0, readThrough: null };
       else if (path === "/v1/client-market/online/listings") body = {listings:[listing]};
-      else if (path === "/v1/client-market/online/leases") body = {leases};
+      else if (path === "/v1/client-market/online/leases") body = {leases:hideWorkspaces ? [] : leases};
       else if (path === "/v1/clients/online-client/online-calendar") {
         body = {
           installationId: listing.installationId,
@@ -430,7 +440,7 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     listing.observedMinutes24h = 0;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN");
     await page.getByRole("button", {name:/^我的/, pressed:true}).waitFor();
-    await page.getByRole("button", {name:/^全部/}).click();
+    await page.getByRole("button", {name:/^全部 [0-9]+$/}).click();
     await supply.getByText("自租免费").waitFor();
     await supply.getByText("暂无观测").waitFor();
     await page.setViewportSize({ width: 375, height: 720 });
@@ -450,18 +460,38 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     listing.ownerRental = false;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN");
     await page.getByRole("button", {name:/^我的/, pressed:true}).waitFor();
-    await page.getByRole("button", {name:/^全部/}).click();
+    await page.getByRole("button", {name:/^全部 [0-9]+$/}).click();
     await page.getByRole("button", { name: "只看可租" }).click();
     await supply.getByText("Client 升级后可租用").waitFor();
     assert.equal(await supply.getByRole("button", { name: "租用", exact: true }).count(), 0);
+    leases[2].releasedAt = null;
     await page.goto(baseUrl + "/client-market/?view=rentals&focus=lease-2");
-    await page.waitForURL(/account\/rentals\/.*focus=lease-2/);
-    const row = page.locator('[data-record-key="lease:lease-2"]');
+    await page.waitForURL(u => u.pathname === "/client-market/" && u.searchParams.get("scope") === "mine" && u.searchParams.get("recordId") === "lease-2");
+    const row = page.getByTestId("client-rental-detail");
     const enter = row.getByRole("link", { name: "进入工作区" });
     await enter.waitFor();
-    assert.ok(await row.locator("td").first().evaluate(cell => cell.clientWidth > 110));
-    if (captureScreenshots) await page.screenshot({path: artifacts + "/mobile-account.png"});
-    assert.equal(await enter.getAttribute("href"), "/?tab=mine&focusKind=clientLease&focusId=lease-2&action=workspace");
+    assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    if (captureScreenshots) await page.screenshot({path: artifacts + "/mobile-rental.png"});
+    assert.equal(await enter.getAttribute("href"), "/client-market/leases/lease-2/open");
+    await page.keyboard.press("Escape");
+    await page.waitForURL(u => !u.searchParams.has("recordId"));
+    await page.getByTestId("client-rentals-history").waitFor();
+    await page.locator("#my-client-lease-2").getByRole("button", {name:"管理租约"}).click();
+    await enter.waitFor();
+    await page.goBack();
+    await row.waitFor({state:"hidden"});
+    await page.locator('[data-record-key="lease:lease-0"]').click();
+    await row.getByText("seller@example.com", {exact:false}).first().waitFor();
+    assert.equal(await enter.count(), 0);
+    // Personal records remain accessible when the workspace list is empty.
+    hideWorkspaces = true;
+    await page.goto(baseUrl + "/client-market/?scope=mine&view=catalog&testLocale=zh-CN");
+    const fallback = page.getByRole("article").filter({hasText:"rent-lease-2"});
+    await fallback.getByRole("button", {name:"管理租约"}).click();
+    await enter.waitFor();
+    await page.keyboard.press("Escape");
+    await row.waitFor({state:"hidden"});
+    hideWorkspaces = false;
     // A grantee can switch views without leaving Mine or exposing other
     // Shares on the same Client, including when the public row was collapsed.
     const now = new Date().toISOString();
@@ -483,6 +513,11 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     const card = page.locator('[data-share-id="allowed"]');
     const denied = page.locator('[data-share-id="private"]');
     await host.locator('[data-share-id="allowed"]').waitFor();
+    await page.locator("#my-client-lease-2").getByRole("button", {name:"Manage rental"}).click();
+    await page.getByTestId("client-rental-detail").getByRole("link", {name:"Open workspace"}).waitFor();
+    assert.equal(new URL(page.url()).pathname, "/");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("client-rental-detail").waitFor({state:"hidden"});
     assert.equal(await denied.count(), 0);
     const views = page.getByRole("group", {name:"View", exact:true});
     await views.getByRole("button", {name:"Share",exact:true}).click();
@@ -503,6 +538,38 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     authenticated = false;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN&country=JP");
     await supply.getByRole("button", { name: "登录后租用" }).waitFor();
+    // A lone Shop tab has no navigation purpose. Refresh belongs beside the filters.
+    for (const signedIn of [false, true]) {
+      authenticated = signedIn;
+      for (const [market, groupName, endpoint] of [
+        ["client-market", "Continent", "/v1/client-market/online/listings"],
+        ["share-market", "Filter by provider type", "/v1/share-market/listings"],
+        ["vouchers", "Card value", "/v1/public/voucher-listings"],
+      ]) {
+        const voucher = market === "vouchers";
+        await page.goto(baseUrl + "/" + market + "/?testLocale=en&scope=all");
+        const filters = page.getByRole(voucher ? "tablist" : "group", { name: groupName, exact: true });
+        await filters.waitFor();
+        assert.equal(await page.getByRole("tab", { name: "Shop", exact: true }).count(), Number(signedIn && voucher));
+        assert.equal(await page.getByRole("link", { name: "My rentals" }).count(), 0);
+        const refresh = page.getByRole("button", { name: voucher ? "Refresh" : "Reload", exact: true });
+        await refresh.waitFor();
+        for (const width of [320, 768, 1440]) {
+          await page.setViewportSize({width, height: 900});
+          const row = await filters.boundingBox(), button = await refresh.boundingBox();
+          assert.ok(Math.abs(row.y + row.height / 2 - button.y - button.height / 2) < 4, market + " at " + width);
+          assert.ok(button.x + button.width <= width);
+        }
+        await Promise.all([page.waitForRequest(req => new URL(req.url()).pathname === endpoint), refresh.click()]);
+      }
+    }
+    canSell = true;
+    for (const market of ["share-market", "client-market"]) {
+      await page.goto(baseUrl + "/" + market + "/?testLocale=en&scope=all");
+      await page.getByRole("tab", { name: "Selling", exact: true }).waitFor();
+      assert.equal(await page.getByRole("tab", { name: "Shop", exact: true }).count(), 1);
+    }
+    console.log("PASS market tabs, filter-row refresh and guest layouts");
     assert.equal(retiredMoneyRequests, 0);
     console.log(
       "PASS checkout in both languages, renewal terms, in-place funding, expiry, retry and receipt focus",

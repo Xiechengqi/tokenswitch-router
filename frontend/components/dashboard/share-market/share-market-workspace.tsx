@@ -1,10 +1,10 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
+import { MarketRefreshButton } from "../market-refresh-button";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Alert, Button } from "@heroui/react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { ClientShareMarketProvider } from "../client-share-market";
@@ -16,7 +16,7 @@ import { ShareTerminationDialog } from "@/components/market/share-termination-di
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getShareMarketCatalog, getShareMarketOwnedListings, getShareMarketSellerSummary, getShareRentalOrderStatus } from "@/lib/api";
 import { rememberView, useRememberedView } from "@/lib/cached-resource";
-import { shareMarketTenantHref } from "@/lib/dashboard-nav";
+import { clientMarketTenantHref, shareMarketTenantHref } from "@/lib/dashboard-nav";
 import type { ShareMarketCatalog, ShareMarketListing } from "@/lib/types";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { useLoginContextKey } from "@/lib/use-login-context";
@@ -186,10 +186,14 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
     setSelection({ query, workspace: next });
     replaceCurrentSearch((params) => {
       params.set("view", next);
-      params.delete("tab");
+      for (const key of ["tab", "scope", "section", "subscriptionId", "marketShare", "seatId"]) params.delete(key);
       params.delete("focus");
       params.delete("provider");
     });
+  };
+  const refreshMarket = () => {
+    refreshSummary();
+    void load();
   };
   const onChanged = React.useCallback(() => load(), [load]);
   const items = [
@@ -198,7 +202,12 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
     ...(canAudit ? [{ id: "audit" as const, label: t("market.tab.audit") }] : []),
   ];
 
-  if (legacyRentals) {
+  const moved = search.get("from") === "rentals" && !localSelection;
+  const directMine = authed && search.get("scope") === "mine";
+  React.useEffect(() => {
+    if (moved && authed) replaceCurrentSearch(next => next.delete("from"));
+  }, [moved, authed]);
+  if (legacyRentals || (!authed && search.get("scope") === "mine")) {
     if (!authed) {
       return (
         <div className="mx-auto grid max-w-sm justify-items-center gap-3 py-12">
@@ -220,33 +229,30 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   return (
     <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
       <h1 className="sr-only">{t("shareMarket.title")}</h1>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        {authed ? (
+      {items.length > 1 && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <SegmentedControl value={workspace} onChange={setWorkspace} ariaLabel={t("shareMarket.workspace.label")} size="sm" items={items} />
-        ) : (
-          <h2 className="text-sm font-semibold text-slate-900">{t("shareMarket.workspace.catalog")}</h2>
-        )}
-        {workspace !== "audit" ? (
-          <div className="ml-auto flex items-center gap-2">
-            {authed ? <Link href={shareMarketTenantHref()} className="button button--outline h-9 whitespace-nowrap">{t("shareMarket.catalog.rentalsLink")}</Link> : null}
-            <Button isIconOnly variant="ghost" className="h-9" aria-label={t("common.reload")} isDisabled={busy} onPress={() => {
-              refreshSummary();
-              void load();
-            }}>
-              <RefreshCw className={busy ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"} aria-hidden />
-            </Button>
-          </div>
-        ) : null}
-      </div>
+          {workspace === "selling" && <MarketRefreshButton busy={busy} onRefresh={refreshMarket} />}
+        </div>
+      )}
 
-      {error && workspace !== "audit" ? <Alert status="danger">{error}</Alert> : null}
-      {workspace === "catalog" && !catalog && !error ? <MarketLoading /> : null}
-      {workspace === "catalog" && catalog ? (
-        <ClientShareMarketProvider catalog onChanged={onChanged}>
+      {moved && workspace === "catalog" && <Alert status="default">{t("shareMarket.rentalsMoved")}{" "}
+        <a className="font-medium underline" href={clientMarketTenantHref()}>{t("clientMarket.title")}</a>
+      </Alert>}
+      {error && workspace !== "audit" ? <Alert status="danger">
+        {error}
+        {!catalog && workspace === "catalog" && <Button size="sm" variant="outline" onPress={refreshMarket}>{t("common.retry")}</Button>}
+      </Alert> : null}
+      {workspace === "catalog" && !directMine && !catalog && !error ? <MarketLoading /> : null}
+      {workspace === "catalog" && (catalog || directMine || error) ? (
+        <ClientShareMarketProvider catalog onChanged={onChanged}
+          key={JSON.stringify([search.get("scope"), search.get("subscriptionId")])}>
           <ShareMarketBuyerCatalog
             key={provider ?? "all"}
             rememberCatalog={remember}
-            catalog={catalog}
+            refreshing={busy}
+            onRefresh={refreshMarket}
+            catalog={catalog ?? { listings: [], trialHours: 0 }}
             authed={authed}
             focusedShareId={focus}
             marketProviderId={provider}

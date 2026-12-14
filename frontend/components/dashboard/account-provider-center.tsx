@@ -106,7 +106,7 @@ function ProviderCenterWorkspace({ actor }: { actor?: string }) {
         {tab === "listings" ? (
           <div className="grid min-w-0 gap-4">
             <p className="text-sm text-muted-foreground">{t("account.listings.hint")}</p>
-            <AccountMarketRecords role="provider" />
+            <AccountMarketRecords />
           </div>
         ) : tab === "income" ? <ProviderFinancePanel /> : tab === "access" ? <AccountMarketAccessPage onPendingChange={setPendingRequests} /> : <AccountContactPanel />}
       </div>

@@ -96,9 +96,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.query_pairs_mut().append_pair("terminationId", id);
         return Some(url.to_string());
     }
-    // Very old notifications may lack a case ID. The records now live with
-    // the account's Client rentals (or, for Providers, what they rent out),
-    // not on the wallet or Provider income tab.
+    // Old notifications without a case ID still open the appropriate role.
     if item.event_kind.starts_with("client_termination_") {
         let role = field(&item.payload, "role");
         if role == Some("handler") {
@@ -109,13 +107,20 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
                 .append_pair("tab", "listings")
                 .append_pair("market", "client");
         } else {
-            url.set_path("/account/rentals/");
-            url.query_pairs_mut().append_pair("market", "client");
+            url.set_path("/client-market/");
+            url.query_pairs_mut()
+                .append_pair("view", "catalog")
+                .append_pair("scope", "mine");
         }
         if role != Some("handler")
             && let Some(id) = field(&item.payload, "installationId")
         {
-            url.query_pairs_mut().append_pair("focus", id);
+            let key = if role == Some("provider") {
+                "focus"
+            } else {
+                "recordId"
+            };
+            url.query_pairs_mut().append_pair(key, id);
         }
         return Some(url.to_string());
     }

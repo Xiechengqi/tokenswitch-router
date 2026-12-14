@@ -1,7 +1,8 @@
 "use client";
 // Shared rental card for Client → Mine and the installation-specific dialog.
 import { canEnter, workspaceEntry, workspaceWindow } from "@/lib/client-workspace";
-import { clientMarketTenantHref } from "@/lib/dashboard-nav";
+import { RentalDetailDrawer, useRentalDrawer } from "./rental-detail-drawer";
+import type { ClientRentalSummary } from "@/lib/client-rentals";
 import { clientTerminationHref } from "@/lib/client-termination";
 import type { DashboardClient, ShareView } from "@/lib/types";
 import { shareOperationalSummary } from "../operational-status";
@@ -133,7 +134,7 @@ function RentalCard({
 }: {
   lease: OnlineLease;
   onEnter?: () => void;
-  board?: { offline: boolean; shares: ShareView[]; connect: (s: ShareView) => void };
+  board?: { attention?: ClientRentalSummary["attention"]; manage: () => void; offline: boolean; shares: ShareView[]; connect: (s: ShareView) => void };
   highlighted: boolean;
   onChanged: () => void;
   onAfterTrial: (target: ClientAfterTrialTarget) => void;
@@ -264,6 +265,7 @@ function RentalCard({
         </dl>
       ) : null}
 
+      {board?.attention && board.attention !== "none" && <p className="text-xs text-amber-800">{t(`rentalAudit.attention.${board.attention}`)}</p>}
       {board && active && ready && <WorkspaceSetup lease={lease} shares={board.shares} connect={board.connect} />}
       <footer className="flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-200 pt-3 mt-auto">
         {ready && !board?.offline ? (
@@ -278,11 +280,11 @@ function RentalCard({
           </Button>
         ) : null}
         {board ? (
-          <a className={cn("inline-flex h-9 grow items-center justify-center gap-1.5 rounded-lg border border-input bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50", focusRing)}
-            href={clientMarketTenantHref(lease.leaseId)}>
+          <button type="button" className={cn("inline-flex h-9 grow items-center justify-center gap-1.5 rounded-lg border border-input bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50", focusRing)}
+            onClick={board.manage}>
             <Settings2 className="size-3.5" aria-hidden />
             {t("clientRentals.manage")}
-          </a>
+          </button>
         ) : <LeaseActions
           id={lease.leaseId}
           active={active}
@@ -376,7 +378,8 @@ function WorkspaceSetup({ lease, shares, connect }: {
   </div>;
 }
 
-export function RentedWorkspaces({ model, clients, shares, connect }: {
+export function RentedWorkspaces({ model, clients, shares, connect, market }: {
+  market?: { index?: ClientRentalSummary[]; missing: ClientRentalSummary[]; onChanged: () => void };
   model: ReturnType<typeof useRentedWorkspaces>; clients: Map<string, DashboardClient>;
   shares: ShareView[]; connect: (s: ShareView) => void;
 }) {
@@ -391,7 +394,11 @@ export function RentedWorkspaces({ model, clients, shares, connect }: {
     card?.scrollIntoView({ block: "center" });
     card?.focus({ preventScroll: true });
   }, [id, Boolean(found)]);
-  if (!rows.length && !pending && !model.failed && !model.loading) return null;
+  const drawer = useRentalDrawer(!!market);
+  const missing = market?.missing ?? [];
+  const byLease = new Map(market?.index?.map(row => [row.installationId, row]));
+  const manage = (leaseId: string) => drawer.open(byLease.get(leaseId)?.id ?? "lease:" + leaseId);
+  if (!market && !rows.length && !pending && !model.failed && !model.loading) return null;
   const stopped = found && !["starting", "active"].includes(found.state);
   const pendingMessage = stopped
     ? t(found.activatedAt ? "lease.ended" : "workspace.failed")
@@ -399,20 +406,28 @@ export function RentedWorkspaces({ model, clients, shares, connect }: {
     : found && offline(found, clients) ? t("workspace.offline")
     : t(found?.state === "starting" ? "workspace.auto" : "workspace.waiting");
   return <section className="grid min-w-0 gap-3 last:pb-32" aria-label={t("clientMarket.mine.title")}>
-    <h3 className="text-sm font-semibold">{t("clientMarket.mine.title")} · {rows.length}</h3>
+    <h3 className="text-sm font-semibold">{t("clientMarket.mine.title")} · {rows.length + missing.length}</h3>
     {model.failed ? <p role="alert">{t("clientRentals.error")} <Button onPress={retry}>{t("common.retry")}</Button></p>
       : model.loading && !pending ? <p role="status">{t("common.loading")}</p> : null}
     {pending && <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-300 bg-slate-50 p-3 text-sm">
       <p role="status" className="min-w-0 flex-1">{pendingMessage}</p>
       {!stopped && model.delayed && <Button onPress={model.restart}>{t("common.retry")}</Button>}
-      <a href={clientMarketTenantHref(pending)} className="text-accent hover:underline">{t("clientRentals.manage")}</a>
+      <Button variant="ghost" onPress={() => manage(pending)}>{t("clientRentals.manage")}</Button>
       <Button variant="ghost" onPress={cancel}>{t(stopped ? "common.close" : "workspace.later")}</Button>
     </div>}
     <div className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-3">
+      {missing.map(row => <article key={row.id} className="grid min-w-0 content-start gap-3 rounded-xl border border-input bg-card p-4 text-sm">
+        <h4 className="break-all font-semibold">{row.clientSubdomain || row.installationId || row.id}</h4>
+        <p>{t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`)}</p>
+        {row.attention !== "none" && <p className="text-amber-800">{t(`rentalAudit.attention.${row.attention}`)}</p>}
+        <Button variant="outline" className="h-9" onPress={() => drawer.open(row.id)}>{t("clientRentals.manage")}</Button>
+      </article>)}
       {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} highlighted={id === lease.leaseId}
-        board={{ shares, connect, offline: offline(lease, clients) }} onEnter={cancel}
+        board={{ shares, connect, attention: byLease.get(lease.leaseId)?.attention, manage: () => manage(lease.leaseId), offline: offline(lease, clients) }} onEnter={cancel}
         onChanged={retry} onAfterTrial={setTrial} onTerminationOpen={key => location.assign(clientTerminationHref(key))} />)}
     </div>
+    {drawer.id && <RentalDetailDrawer key={drawer.id} id={drawer.id} onClose={drawer.close}
+      market={!!market} onChanged={market?.onChanged ?? retry} />}
     <ClientAfterTrialDialog target={trial} onClose={() => setTrial(null)} onChanged={retry} />
   </section>;
 }

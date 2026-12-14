@@ -57,19 +57,19 @@ test("merged account sections keep every retired section highlighted and remembe
     ["/account/api-keys/", "/account/security/"],
     ["/account/consumer-usage/", "/account/usage/"],
     ["/account/provider-usage/", "/account/usage/"],
-    ["/account/share/", "/account/rentals/"],
-    ["/account/client/", "/account/rentals/"],
-    ["/account/rentals/", "/account/rentals/"],
+
   ]) {
     assert.equal(accountNavHrefFromPathname(old), current, old);
   }
 });
 
 test("retired account addresses keep their role, market and focus", () => {
+  assert.equal(accountNavHrefFromPathname("/account/rentals/"), null);
+  assert.equal(existsSync(new URL("../app/(dashboard)/account/rentals/page.tsx", import.meta.url)), false);
   assert.equal(legacyAccountHref("/account/client/", "?tab=provider&focus=inst-1"),
     "/account/provider-settings/?tab=listings&market=client&focus=inst-1");
-  assert.equal(legacyAccountHref("/account/client/", "?tab=user&focus=inst-1"), "/account/rentals/?market=client&focus=inst-1");
-  assert.equal(legacyAccountHref("/account/share", ""), "/account/rentals/?market=share");
+  assert.equal(legacyAccountHref("/account/client/", "?tab=user&focus=inst-1"), "/client-market/?view=catalog&scope=mine&recordId=inst-1");
+  assert.equal(legacyAccountHref("/account/share", ""), "/share-market/?view=catalog&scope=mine");
   assert.equal(legacyAccountHref("/account/share/", "?tab=provider"), "/account/provider-settings/?tab=listings&market=share");
   assert.equal(legacyAccountHref("/account/api-keys/"), "/account/security/");
   assert.equal(legacyAccountHref("/account/home/"), "/account/security/");

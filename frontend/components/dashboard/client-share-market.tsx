@@ -9,7 +9,9 @@ import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { connectHref, connectRequested, type RentalReceipt } from "@/lib/share-onboarding";
 import { ShareConnectCredentials } from "./share-connect-dialog";
-import { ShareRentalDetail } from "./account-share-rentals";
+import { ShareRentalDetail } from "./share-market/share-rental-detail";
+import { getShareRentalOrderStatus } from "@/lib/api";
+import { closeRental, openRental } from "@/lib/rental-navigation";
 import { ClientShareOwnerManagement } from "./client-share-owner-management";
 import { useShareMarketRentalActions } from "./share-market/rental-controls";
 import { useShareSeatCheckout, type ShareCheckoutSeat } from "./share-market/share-seat-checkout";
@@ -26,6 +28,7 @@ type Selection = { shareId: string; seatId?: string; subscriptionId?: string };
 type Context = {
   entries: Map<string, ClientShareEntry>;
   recovery: ClientShareEntry[];
+  revision: number;
   recoveryError: boolean;
   summaryError: boolean;
   more: boolean;
@@ -89,6 +92,8 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const [more, setMore] = React.useState(false);
   const [loading, setLoading] = React.useState(!!userId);
   const [tick, retry] = React.useReducer(n => n + 1, 0);
+  const [linkError, setLinkError] = React.useState(false);
+  const [lookupRevision, retryLookup] = React.useReducer(n => n + 1, 0);
   const [selection, setSelection] = React.useState<Selection | null>(null);
   const [detail, setDetail] = React.useState<ClientShareSeatContext | null>(null);
   const detailRef = React.useRef<ClientShareSeatContext | null>(null);
@@ -112,7 +117,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   // Include deep-linked Shares even when their card has not mounted yet.
   const idsKey = [...new Set([...ids, ...(selection ? [selection.shareId] : [])])].sort().join(",");
   const ownerMode = !!selection && !selection.subscriptionId && entries.get(selection.shareId)?.entryKind === "manage";
-  const waitingForEntry = !!selection && !entries.has(selection.shareId) && !summaryError;
+  const waitingForEntry = !!selection && !selection.subscriptionId && !entries.has(selection.shareId) && !summaryError;
   const changed = async () => {
     if (!current()) return;
     retry();
@@ -129,10 +134,30 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const blocked = checkout.interactionActive || rentals.interactionActive || !!access || passwordSettingsOpen || loginWaiting;
 
   React.useEffect(() => {
-    const read = () => { if (current()) { setSelection(fromLocation()); setDetail(null); setDetailPages(1); } };
-    read(); window.addEventListener("popstate", read);
-    return () => window.removeEventListener("popstate", read);
-  }, [current]);
+    let lookup: AbortController | undefined;
+    const read = () => {
+      lookup?.abort();
+      if (!current()) return;
+      const target = fromLocation();
+      setSelection(target);
+      setDetail(null);
+      setDetailPages(1);
+      setLinkError(false);
+      const id = new URLSearchParams(location.search).get("subscriptionId");
+      if (!catalog || !userId || target || !id) return;
+      lookup = new AbortController();
+      const { signal } = lookup;
+      void getShareRentalOrderStatus(id, signal).then(receipt => {
+        if (!receipt.shareId || receipt.subscriptionId !== id) throw new Error("Invalid subscription");
+        if (!signal.aborted && current() && new URLSearchParams(location.search).get("subscriptionId") === id) setSelection({ shareId: receipt.shareId, subscriptionId: id });
+      }).catch(() => {
+        if (!signal.aborted && current()) setLinkError(true);
+      });
+    };
+    read();
+    window.addEventListener("popstate", read);
+    return () => { lookup?.abort(); window.removeEventListener("popstate", read); };
+  }, [current, catalog, userId, lookupRevision]);
   React.useEffect(() => {
     const changed = (event: Event) => setLoginWaiting(!!(event as CustomEvent<{ open: boolean }>).detail?.open);
     window.addEventListener("router-login-dialog-changed", changed);
@@ -200,6 +225,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
         if (seen.has(cursor)) throw new Error("Repeated seat cursor");
         seen.add(cursor);
       }
+      if (selectedSub && !result?.subscriptions.some(row => row.id === selectedSub)) throw new Error("Missing rental");
       if (!controller.signal.aborted && current()) { setDetail(result); setDetailError(false); }
     })().catch(() => { if (!controller.signal.aborted && current()) setDetailError(true); })
       .finally(() => { if (!controller.signal.aborted && current()) setDetailLoading(false); });
@@ -221,10 +247,20 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   }, [catalog, userId, actor, detail, selection, detailLoading, detailError, blocked, checkout]);
   const open = (next: Selection) => {
     if (!current() || blocked) return;
+    setLinkError(false);
     if (selection?.shareId !== next.shareId) setDetail(null);
-    setDetailPages(1); setSelection(next); replaceSelection(next);
+    setDetailPages(1);
+    setSelection(next);
+    if (catalog && next.subscriptionId) openRental("subscriptionId", next.subscriptionId);
+    else replaceSelection(next);
   };
-  const close = () => { if (!blocked) { setSelection(null); setDetail(null); replaceSelection(null); } };
+  const close = () => {
+    if (blocked) return;
+    setSelection(null);
+    setDetail(null);
+    if (catalog && selectedSub) closeRental("subscriptionId");
+    else replaceSelection(null);
+  };
   const showRental = (id: string, seatId: string) => {
     if (!selection) return;
     const next = { ...selection, subscriptionId: id, seatId };
@@ -246,8 +282,13 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const ownLive = !!groups?.mine.length;
   const entryMap = new Map([...recovery.map(e => [e.shareId, e] as const), ...entries]);
   const state = detail?.resourceState;
-  const viewingRental = ownLive || !!sub || entryMap.get(shareId ?? "")?.entryKind === "rental";
-  return <MarketContext.Provider value={{ entries: entryMap, recovery, recoveryError, summaryError, more, loading, loadMore: () => setPages(n => n + 1), retry, register, open }}>
+  const viewingRental = !!selectedSub || ownLive || !!sub || entryMap.get(shareId ?? "")?.entryKind === "rental";
+  return <MarketContext.Provider value={{ entries: entryMap, revision: tick, recovery, recoveryError, summaryError, more, loading, loadMore: () => setPages(n => n + 1), retry, register, open }}>
+    {linkError && <div role="alert" className="flex items-center gap-2 text-sm text-danger">
+      {t("clientRentals.detailError")}
+      <Button size="sm" variant="outline" onPress={retryLookup}>{t("common.retry")}</Button>
+      <Button size="sm" variant="ghost" onPress={() => { setLinkError(false); closeRental("subscriptionId"); }}>{t("common.close")}</Button>
+    </div>}
     {children}
     {ownerMode && selection && !blocked && current() ? <ClientShareOwnerManagement key={`${actor}:${selection.shareId}`} shareId={selection.shareId} actor={actor} onClose={close} onChanged={changed} /> : null}
     <Modal.Backdrop isOpen={!!selection && !ownerMode && !blocked && current()} onOpenChange={value => !value && close()}>
@@ -258,7 +299,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
             {(detailLoading || waitingForEntry) && !sub && !groups ? <p role="status" className="flex gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />{t("common.loading")}</p> : null}
             {detailError || checkout.error || rentals.error ? <p role="alert" className="text-sm text-danger">{detailError ? t("clientShares.loadError") : checkout.error || rentals.error}</p> : null}
             {state && state !== "listed" ? <p className="text-xs text-muted-foreground">{t(state === "missing" ? "clientShares.missing" : "clientShares.unlisted")}</p> : null}
-            {sub ? <ShareRentalDetail subscription={sub} busy={detailError || rentals.busyId === sub.id} {...(!detailError ? rentals.rowActions(sub) : {})} onChanged={changed} /> : groups ? <>
+            {sub ? <ShareRentalDetail key={sub.id} showHistory={!catalog} subscription={sub} busy={detailError || rentals.busyId === sub.id} {...(!detailError ? rentals.rowActions(sub) : {})} onChanged={changed} /> : groups ? <>
               {groups.mine.length ? <section className="grid gap-2"><h3 className="text-sm font-semibold">{t("clientShares.mine")}</h3>{groups.mine.map(s => <Button key={s.id} variant="outline" className="min-h-11 justify-between whitespace-normal" onPress={() => showRental(s.id, s.seatId)}><span>#{s.seatPosition}</span><span>{t(subscriptionStatusKey(s.status) ?? "shareMarket.unavailable")}</span></Button>)}</section> : null}
               {!ownLive && detail?.listing ? <>{[["clientShares.available", groups.available], ["clientShares.occupied", groups.occupied]].map(([heading, items]) => {
                 const seats = items as typeof groups.available;
@@ -277,7 +318,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
             </> : null}
           </Modal.Body>
           <Modal.Footer className="flex-wrap">
-            {requestedSub && groups?.mine.length !== 1 ? <Button variant="outline" onPress={() => { const next = { shareId: shareId! }; setSelection(next); replaceSelection(next); }}>{t("clientShares.previous")}</Button> : null}
+            {!catalog && requestedSub && groups?.mine.length !== 1 ? <Button variant="outline" onPress={() => { const next = { shareId: shareId! }; setSelection(next); replaceSelection(next); }}>{t("clientShares.previous")}</Button> : null}
             <Button variant="ghost" onPress={close}>{t("common.close")}</Button>
             <Button variant="outline" onPress={retry}>{t("common.reload")}</Button>
           </Modal.Footer>
@@ -315,6 +356,8 @@ export function useCatalogRentals() {
   const entries = React.useMemo(() => context.recovery.filter(entry => entry.entryKind === "rental"), [context.recovery]);
   return {
     entries,
+    revision: context.revision,
+    open: context.open,
     loading: context.loading,
     failed: context.recoveryError,
     retry: context.retry,

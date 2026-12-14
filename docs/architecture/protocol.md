@@ -507,7 +507,7 @@ Server 发出最终 applied ACK 前须将其写入绑定原 Router URL／install
 
 列表的 `state` 表示挂售生命周期，`availability` 表示设备能否交付。公开挂牌的设备返回 `available`、`occupied`、`offline`、`upgrading`、`switching`、`upgrade_required` 或 `unavailable`。卖家还能看到上架过渡 `locking`；旧 `unlocking` 迁移为 `unlisted` 并保留本机同步意图。已下架且无在租订单的设备从当前挂售列表移除；在租下架仍保留租约详情。未释放租约或待完成的退租结算记为占用。空闲设备只有在十分钟内确认隧道断开时才记为离线，升级与切换取自同一时限内的签名回执。可租还要求租赁能力、签名独占能力及有效的健康探测。自租能力 `ownerRental` 单列，只对本人下单生效。
 
-买家带上架项 `revision` 和 `autoRenew` 请求 `POST /v1/client-market/online/installations/:id/quote`，在 120 秒内用 `POST /v1/client-market/online/quotes/:id/commit` 确认告知。报价不占库存，提交时重新检查准入、库存、版本与钱包。付费报价冻结首期供应商佣金。报价后试用额度重置或剩余时长改变，首次提交返回 409，买家需重新报价。已成交的报价仅供原买家重放，返回原 `leaseId` 与当前状态。回执与工作区通知打开 `/account/rentals/?market=client&focus=<leaseId>`。
+买家带上架项 `revision` 和 `autoRenew` 请求 `POST /v1/client-market/online/installations/:id/quote`，在 120 秒内用 `POST /v1/client-market/online/quotes/:id/commit` 确认告知。报价不占库存，提交时重新检查准入、库存、版本与钱包。付费报价冻结首期供应商佣金。报价后试用额度重置或剩余时长改变，首次提交返回 409，买家需重新报价。已成交的报价仅供原买家重放，返回原 `leaseId` 与当前状态。租约管理链接使用 `/client-market/?view=catalog&scope=mine&recordId=<id>`。旧租约 ID 在当前买家的进行中和历史记录内解析。历史分页响应中的 `currentIndex` 提供当前租约摘要，按租约 ID 与在线工作区合并。Share 租约使用 `/share-market/?view=catalog&scope=mine&subscriptionId=<id>`，详情按买家身份校验。
 
 支持自租的 Client 在签名控制通道的 check、status、command 响应中返回布尔值 `ownerRental: true`。自租还要求支持独占管理。新上架、新报价与首次成交都要求签名状态声明 `exclusiveManagement: true`。Router 按每次响应更新此能力。登录买家与上架卖家的用户 ID 相同时，报价冻结 `selfRental: true`、公开月租 `listingPriceMinor`、成交月租 `cyclePriceMinor: 0`、`freeDays: null`、零试用和关闭自动续费。自租独占工作区，使用滚动免费授权，无钱包合约、分佣或免费额度消耗。租约域名按原买家授权。租期内所有身份的物理控制台与 Web Terminal 一律关闭。退租后仍需完成清理才能重新出租。
 

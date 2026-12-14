@@ -7,18 +7,14 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { AccountInlineLoading, AccountSectionError } from "@/components/dashboard/account-section";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { CLIENT_MARKET_POLL_MS } from "@/components/dashboard/client-market/host-utils";
-import { AccountShareRentals, rentalTermText } from "@/components/dashboard/account-share-rentals";
+import { rentalTermText } from "@/components/dashboard/share-market/share-rental-detail";
 import { ExpandableRecordTable, RecordDetailList, type RecordTableColumn } from "@/components/common/expandable-record-table";
-import { mergeShareMarketSubscriptionPage } from "@/components/dashboard/share-market/subscription-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import {
-  getShareMarketOwnedListings,
-  getShareMarketSubscriptions,
-} from "@/lib/api";
+import { getShareMarketOwnedListings } from "@/lib/api";
 import { rememberView, useRememberedView } from "@/lib/cached-resource";
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
-import type { ShareMarketListing, ShareMarketSubscription } from "@/lib/types";
+import type { ShareMarketListing } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
   formatSeatPrice,
@@ -33,8 +29,6 @@ import {
   listingLiveSeats,
   partitionOwnedListings,
 } from "@/components/dashboard/share-market/owner-workspace-utils";
-
-export type AccountMarketRole = "user" | "provider";
 
 function ListingApps({ listing }: { listing: ShareMarketListing }) {
   const apps = listing.supportedApps.filter(isCoreShareApp);
@@ -176,199 +170,55 @@ function AccountShareListings({ listings, focusId }: { listings: ShareMarketList
   );
 }
 
-type AccountShareView = {
-  subscriptions: ShareMarketSubscription[];
-  subscriptionCursor: string | null;
-  subscriptionHistoryTotal: number;
-  ownedListings: ShareMarketListing[];
-};
-
-const accountShareViewKey = (role: AccountMarketRole, actorKey: string) => `account-share:${role}:${actorKey}`;
-
-/**
- * Share Market seats of this account: what it rents (`user`) or what it lists
- * (`provider`). Each role loads only its own list, so one endpoint failing
- * never hides the other, and remembers it for an instant return.
- */
-export function AccountShareSection({ role, focusId }: { role: AccountMarketRole; focusId?: string | null }) {
-  const { t } = useLocaleText();
+export function AccountShareSection({ focusId }: { focusId?: string | null }) {
   const { session } = useAuth();
-  const authed = !!session?.authenticated;
-  const actorKey = authed
-    ? session?.user?.id || session?.user?.email?.toLowerCase() || "authenticated"
-    : "anonymous";
-  const { remembered, takeSeed } = useRememberedView<AccountShareView>(authed ? accountShareViewKey(role, actorKey) : null);
-  const [subscriptions, setSubscriptions] = React.useState<ShareMarketSubscription[]>(remembered?.subscriptions ?? []);
-  const [subscriptionCursor, setSubscriptionCursor] = React.useState<string | null>(remembered?.subscriptionCursor ?? null);
-  const [subscriptionHistoryTotal, setSubscriptionHistoryTotal] = React.useState(remembered?.subscriptionHistoryTotal ?? 0);
-  const [loadingMoreSubscriptions, setLoadingMoreSubscriptions] = React.useState(false);
-  const [ownedListings, setOwnedListings] = React.useState<ShareMarketListing[]>(remembered?.ownedListings ?? []);
-  const [loading, setLoading] = React.useState(!remembered);
+  const actor = session?.authenticated && session.user?.id;
+  return actor ? <ProviderShares key={actor} actor={actor} focusId={focusId} /> : null;
+}
+
+function ProviderShares({ actor, focusId }: { actor: string; focusId?: string | null }) {
+  const { t } = useLocaleText();
+  const key = `provider-shares:${actor}`;
+  const { remembered } = useRememberedView<ShareMarketListing[]>(key);
+  const [listings, setListings] = React.useState(remembered);
   const [error, setError] = React.useState("");
-  const [failedActorKey, setFailedActorKey] = React.useState<string | null>(null);
-  const [pausePolling, setPausePolling] = React.useState(false);
-  const [loadedActorKey, setLoadedActorKey] = React.useState(actorKey);
-  const abortRef = React.useRef<AbortController | null>(null);
-  const loadMoreAbortRef = React.useRef<AbortController | null>(null);
-  const actorKeyRef = React.useRef(actorKey);
-  actorKeyRef.current = actorKey;
-  const expandedSubscriptionHistoryRef = React.useRef(false);
-  const subscriptionHistoryGenerationRef = React.useRef(0);
-
-  const load = React.useCallback(async ({
-    silent = false,
-    skipIfBusy = false,
-  }: { silent?: boolean; skipIfBusy?: boolean } = {}) => {
-    const requestedActorKey = actorKey;
-    if (!authed || actorKeyRef.current !== requestedActorKey) return;
-    if (skipIfBusy && abortRef.current) return;
-    if (!silent) {
-      subscriptionHistoryGenerationRef.current += 1;
-      loadMoreAbortRef.current?.abort();
-      loadMoreAbortRef.current = null;
-      setLoadingMoreSubscriptions(false);
-    }
-    abortRef.current?.abort();
+  const [revision, retry] = React.useReducer(n => n + 1, 0);
+  React.useEffect(() => {
     const controller = new AbortController();
-    abortRef.current = controller;
-    if (!silent) {
-      setLoading(true);
-      setFailedActorKey(null);
+    let busy = false;
+    async function load() {
+      if (busy) return;
+      busy = true;
+      try {
+        const next = await getShareMarketOwnedListings(controller.signal);
+        if (controller.signal.aborted) return;
+        rememberView(key, next.listings);
+        setListings(next.listings);
+        setError("");
+      } catch (reason) {
+        if (!controller.signal.aborted) setError(shareMarketMutationError(reason, t));
+      } finally { busy = false; }
     }
-    if (!skipIfBusy) setError("");
-    try {
-      const [nextSubscriptions, nextListings] = await Promise.all([
-        role === "user" ? getShareMarketSubscriptions(controller.signal) : null,
-        role === "provider" ? getShareMarketOwnedListings(controller.signal) : null,
-      ]);
-      if (controller.signal.aborted || actorKeyRef.current !== requestedActorKey) return;
-      // A partial response must not take the section down with it.
-      const subscriptionPage = nextSubscriptions?.subscriptions ?? [];
-      const listings = nextListings?.listings ?? [];
-      if (nextSubscriptions) {
-        setSubscriptions((current) => silent
-          ? mergeShareMarketSubscriptionPage(current, subscriptionPage, false)
-          : subscriptionPage);
-        setSubscriptionHistoryTotal(nextSubscriptions.historyTotal ?? 0);
-        if (!silent || !expandedSubscriptionHistoryRef.current) {
-          if (!silent) expandedSubscriptionHistoryRef.current = false;
-          setSubscriptionCursor(nextSubscriptions.nextCursor || null);
-        }
-      }
-      if (nextListings) setOwnedListings(listings);
-      rememberView<AccountShareView>(accountShareViewKey(role, requestedActorKey), {
-        subscriptions: subscriptionPage,
-        subscriptionCursor: nextSubscriptions?.nextCursor || null,
-        subscriptionHistoryTotal: nextSubscriptions?.historyTotal ?? 0,
-        ownedListings: listings,
-      });
-      setLoadedActorKey(requestedActorKey);
-      setFailedActorKey(null);
-    } catch (reason) {
-      if (!controller.signal.aborted
-        && actorKeyRef.current === requestedActorKey
-        && !skipIfBusy) {
-        setError(shareMarketMutationError(reason, t));
-        if (!silent) setFailedActorKey(requestedActorKey);
-      }
-    } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-        setLoading(false);
-      }
-    }
-  }, [actorKey, authed, role, t]);
-  const loadMoreSubscriptions = React.useCallback(async () => {
-    if (!subscriptionCursor || loadingMoreSubscriptions) return;
-    const requestedActorKey = actorKey;
-    const requestedGeneration = subscriptionHistoryGenerationRef.current;
-    const controller = new AbortController();
-    loadMoreAbortRef.current?.abort();
-    loadMoreAbortRef.current = controller;
-    setLoadingMoreSubscriptions(true);
-    setError("");
-    try {
-      const page = await getShareMarketSubscriptions(controller.signal, subscriptionCursor);
-      if (controller.signal.aborted
-        || actorKeyRef.current !== requestedActorKey
-        || subscriptionHistoryGenerationRef.current !== requestedGeneration) return;
-      expandedSubscriptionHistoryRef.current = true;
-      setSubscriptions((current) => mergeShareMarketSubscriptionPage(current, page.subscriptions ?? [], true));
-      setSubscriptionCursor(page.nextCursor || null);
-      setSubscriptionHistoryTotal(page.historyTotal ?? 0);
-    } catch (reason) {
-      if (controller.signal.aborted
-        || actorKeyRef.current !== requestedActorKey
-        || subscriptionHistoryGenerationRef.current !== requestedGeneration) return;
-      setError(shareMarketMutationError(reason, t));
-    } finally {
-      if (loadMoreAbortRef.current === controller) {
-        loadMoreAbortRef.current = null;
-        setLoadingMoreSubscriptions(false);
-      }
-    }
-  }, [actorKey, loadingMoreSubscriptions, subscriptionCursor, t]);
-  React.useEffect(() => {
-    subscriptionHistoryGenerationRef.current += 1;
-    loadMoreAbortRef.current?.abort();
-    loadMoreAbortRef.current = null;
-    setLoadingMoreSubscriptions(false);
-    expandedSubscriptionHistoryRef.current = false;
-    // A remembered view is already on screen; refresh it without a spinner.
-    if (authed) void load({ silent: takeSeed() });
-    else setLoading(false);
-    return () => {
-      abortRef.current?.abort();
-      loadMoreAbortRef.current?.abort();
-    };
-  }, [actorKey, authed, load, takeSeed]);
-  React.useEffect(() => {
-    if (!authed || pausePolling) return;
-    const timer = window.setInterval(
-      () => void load({ silent: true, skipIfBusy: true }),
-      CLIENT_MARKET_POLL_MS,
-    );
-    return () => window.clearInterval(timer);
-  }, [authed, load, pausePolling]);
-
-  // Follow a rental link even when it points beyond the first history page.
-  const focusCursors = React.useRef(new Set<string>());
-  React.useEffect(() => { focusCursors.current.clear(); }, [actorKey, focusId]);
-  React.useEffect(() => {
-    if (role !== "user" || !focusId || loading || loadingMoreSubscriptions || !subscriptionCursor
-      || loadedActorKey !== actorKey || subscriptions.some((item) => item.id === focusId)
-      || focusCursors.current.has(subscriptionCursor)) return;
-    focusCursors.current.add(subscriptionCursor);
-    void loadMoreSubscriptions();
-  }, [actorKey, focusId, role, loading, loadedActorKey, subscriptions, subscriptionCursor, loadingMoreSubscriptions, loadMoreSubscriptions]);
-
-  const { attentionListings, active, closed } = React.useMemo(
-    () => partitionOwnedListings(ownedListings),
-    [ownedListings],
-  );
-  const providerListings = [...attentionListings, ...active, ...closed];
-
-  if (!authed) return null;
-  if (loading || (loadedActorKey !== actorKey && failedActorKey !== actorKey)) return <AccountInlineLoading />;
-  if (loadedActorKey !== actorKey) return <AccountSectionError message={error} onRetry={() => void load()} />;
+    void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, CLIENT_MARKET_POLL_MS);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [key, revision, t]);
+  const { attentionListings, active, closed } = partitionOwnedListings(listings ?? []);
   return (
     <div className="grid min-w-0 gap-4">
-      {error ? <AccountSectionError message={error} /> : null}
-      {role === "user" ? (
-        <AccountShareRentals
-          key={`user:${actorKey}`}
-          subscriptions={subscriptions}
-          focusId={focusId}
-          onChanged={() => load({ silent: true })}
-          onInteractionChange={setPausePolling}
-          nextCursor={subscriptionCursor}
-          historyTotal={subscriptionHistoryTotal}
-          loadingMore={loadingMoreSubscriptions}
-          onLoadMore={loadMoreSubscriptions}
-        />
-      ) : providerListings.length ? (
-        <AccountShareListings key={`provider:${actorKey}`} listings={providerListings} focusId={focusId} />
-      ) : <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground"><span>{t("account.share.providerEmpty")}</span><Link href={shareMarketHref({ workspace: "selling" })} className="inline-flex items-center gap-1 font-medium text-accent hover:underline">{t("account.share.openMarket")}<ArrowUpRight className="h-3.5 w-3.5" /></Link></div>}
+      {error && <AccountSectionError message={error} onRetry={retry} />}
+      {!listings ? !error && <AccountInlineLoading /> : listings.length ? (
+        <AccountShareListings listings={[...attentionListings, ...active, ...closed]} focusId={focusId} />
+      ) : (
+        <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
+          <span>{t("account.share.providerEmpty")}</span>
+          <Link href={shareMarketHref({ workspace: "selling" })} className="inline-flex items-center gap-1 font-medium text-accent hover:underline">
+            {t("account.share.openMarket")}<ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
+          </Link>
+        </div>
+      )}
     </div>
   );
 }

@@ -76,7 +76,7 @@ fn client_termination_receipts_have_a_delivery_purpose_exact_amounts_and_role_sp
         assert!(html.contains(if role == "provider" {
             "/account/provider-settings/?tab=listings&amp;market=client"
         } else {
-            "/account/rentals/?market=client"
+            "/client-market/?view=catalog&amp;scope=mine"
         }));
         let key = semantic_key(&i, "client_termination_receipt");
         let mut retry = i;
@@ -102,7 +102,7 @@ fn client_termination_claim_notices_are_actionable_private_and_have_a_delivery_p
         assert!(html.contains(if role == "provider" {
             "/account/provider-settings/?tab=listings&amp;market=client"
         } else {
-            "/account/rentals/?market=client"
+            "/client-market/?view=catalog&amp;scope=mine"
         }));
         let mut response = i;
         response.payload["action"] = json!("responded");

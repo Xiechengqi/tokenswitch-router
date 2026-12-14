@@ -58,6 +58,6 @@ export function remember(scope: string, receipt: Reminder | RentalReceipt, remov
     sessionStorage.setItem(storageKey, JSON.stringify({ scope, items: items.slice(-20) }));
     window.dispatchEvent(new Event(reminderChanged));
   } catch {
-    /* Account rentals remain available without session storage. */
+    /* Market rentals remain available without session storage. */
   }
 }

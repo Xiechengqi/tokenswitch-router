@@ -374,7 +374,6 @@ test("subscription refresh retains loaded history and replaces active rows", () 
     mergeShareMarketSubscriptionPage(
       [history, staleActive, removedActive],
       [refreshedActive],
-      false,
     ),
     [history, refreshedActive],
   );
@@ -383,10 +382,10 @@ test("subscription refresh retains loaded history and replaces active rows", () 
 test("subscription refresh preserves an active-to-terminal transition", () => {
   const active = subscription("transition", "active_postpaid");
   const released = subscription("transition", "released", "2026-01-02T00:00:00Z");
-  const transitioned = mergeShareMarketSubscriptionPage([active], [released], false);
+  const transitioned = mergeShareMarketSubscriptionPage([active], [released]);
 
   assert.deepEqual(transitioned, [released]);
-  assert.deepEqual(mergeShareMarketSubscriptionPage(transitioned, [], false), [released]);
+  assert.deepEqual(mergeShareMarketSubscriptionPage(transitioned, []), [released]);
 });
 
 test("subscription history pages append once by id", () => {
@@ -395,8 +394,8 @@ test("subscription history pages append once by id", () => {
   const second = subscription("history-2", "grant_failed");
 
   assert.deepEqual(
-    mergeShareMarketSubscriptionPage([active, first], [first, second], true),
-    [active, first, second],
+    mergeShareMarketSubscriptionPage([active, first], [first, second]),
+    [first, second],
   );
 });
 

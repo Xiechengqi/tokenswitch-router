@@ -74,18 +74,15 @@ try {
   await quote.getByRole("checkbox", { name: /owner can read/i }).check();
   await quote.getByRole("button", { name: "Confirm free rental" }).click();
   const rentalAfterCheckout = async page => {
-    await page.locator('[data-workspace-login="ready"]').waitFor();
+    await page.waitForURL(u => u.searchParams.get("scope") === "mine");
     const card = page.locator('article[id^="my-client-"]').first();
     const id = (await card.getAttribute("id")).slice("my-client-".length);
-    assert.equal(new URL(page.url()).searchParams.get("tab"), "mine");
-    assert.equal(new URL(page.url()).searchParams.has("action"), false);
-    await page.getByRole("button", { name: "Minimize to dock" }).click();
-    await card.getByRole("link", { name: "Manage rental" }).click();
-    await page.waitForURL(u => u.pathname === "/account/rentals/" && u.searchParams.get("focus") === id);
+    await card.getByRole("button", { name: "Manage rental" }).click();
+    await page.waitForURL(u => u.pathname === "/client-market/" && u.searchParams.get("recordId") === "lease:" + id);
     return id;
   };
   const lease = await rentalAfterCheckout(buyer);
-  const rental = buyer.getByTestId("client-rentals-current").getByTestId("client-rental-detail");
+  const rental = buyer.getByTestId("client-rental-detail");
   const open = rental.getByRole("link", { name: "Open workspace" });
   const opened = buyer.waitForEvent("popup");
   await open.click();
@@ -115,8 +112,8 @@ try {
   const sessionStarted = Date.now();
   console.log("PASS automatic tenant login, standalone login and refresh");
   const account = await buyer.context().newPage();
-  await account.goto(base + "/account/rentals/?market=client&focus=" + encodeURIComponent(lease));
-  const accountCard = account.getByTestId("client-rentals-current").getByTestId("client-rental-detail");
+  await account.goto(base + "/client-market/?view=catalog&scope=mine&recordId=" + encodeURIComponent(lease));
+  const accountCard = account.getByTestId("client-rental-detail");
   const accountPopup = account.waitForEvent("popup");
   await accountCard.getByRole("link", { name: "Open workspace" }).click();
   const fromAccount = await accountPopup;
@@ -127,7 +124,7 @@ try {
   await fromAccount.getByRole("heading", { name: /Sign in to the workspace|登录租户工作区/ }).waitFor();
   await fromAccount.close();
   await account.close();
-  console.log("PASS workspace access and independent window sign-out from the buyer's account rental record");
+  console.log("PASS workspace access and independent window sign-out from the buyer's market rental record");
   async function assertPhysicalTicketsClosed(page) {
     for (const kind of ["console","terminal"]) {
       const response=await page.request.post(base + "/v1/auth/client-web-tickets", {
@@ -158,7 +155,7 @@ try {
     console.log("PASS standalone session renewed and remained usable beyond ten minutes");
   }
   await rental.getByRole("button", { name: "End rental" }).click();
-  const end = buyer.getByRole("dialog");
+  const end = buyer.getByRole("dialog", {name:"End rental"});
   await end.getByRole("button", { name: "Preview settlement" }).click();
   await end.getByRole("button", { name: "End rental" }).click();
   await end.waitFor({ state: "hidden" });
@@ -172,7 +169,7 @@ try {
     await password.waitFor({state:"hidden"});
   }
   console.log("PASS settlement confirmation, revocation and inventory recovery");
-  await seller.goto(base + "/client-market/");
+  await seller.goto(base + "/client-market/?view=catalog");
   const ownCard = seller.locator('[id="market-client-' + fixture.installationId + '"]');
   await ownCard.getByText("Free for you").waitFor();
   const quoteReady = seller.waitForResponse((response) => response.url().endsWith("/quote") && response.ok());
@@ -184,7 +181,7 @@ try {
   const selfDialog = seller.getByRole("dialog");
   await selfDialog.getByRole("button", { name: "Confirm free rental" }).click();
   await rentalAfterCheckout(seller);
-  const ownRental = seller.getByTestId("client-rentals-current").getByTestId("client-rental-detail");
+  const ownRental = seller.getByTestId("client-rental-detail");
   const selfPopup = seller.waitForEvent("popup");
   await ownRental.getByRole("link", { name: "Open workspace" }).click();
   const selfWorkspace = await selfPopup;
@@ -193,9 +190,10 @@ try {
   await management.goto(base + "/client-market/?view=selling");
   await assertPhysicalTicketsClosed(management);
   await ownRental.getByRole("button", { name: "End rental" }).click();
-  await selfDialog.getByRole("button", { name: "Preview settlement" }).click();
-  await selfDialog.getByRole("button", { name: "End rental" }).click();
-  await selfDialog.waitFor({ state: "hidden" });
+  const selfEnd = seller.getByRole("dialog", {name:"End rental"});
+  await selfEnd.getByRole("button", { name: "Preview settlement" }).click();
+  await selfEnd.getByRole("button", { name: "End rental" }).click();
+  await selfEnd.waitFor({ state: "hidden" });
   await selfWorkspace.getByRole("heading", { name: /Lease ended|租约已结束/ }).waitFor({ timeout: 65000 });
   await management.goto(base + "/client-market/?view=selling");
   await management.getByText("Available", { exact: true }).first().waitFor({ timeout: 90000 });

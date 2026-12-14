@@ -63,7 +63,7 @@ test("homepage integration batches cards, preserves missing-resource contexts an
   const provider=source("../components/dashboard/client-share-market.tsx");
   assert.match(provider,/useShareSeatCheckout\(/);
   assert.match(provider,/useShareMarketRentalActions\(/);
-  assert.match(provider,/ShareRentalDetail subscription=\{sub\}/);
+  assert.match(provider,/ShareRentalDetail .*subscription=\{sub\}/);
   assert.match(provider,/requested.slice\(i \* 100, \(i \+ 1\) \* 100\)/);
   assert.match(provider,/document.visibilityState !== "hidden"/);
   assert.match(provider,/key=\{`\$\{userId\}:\$\{actor\}`\}/);

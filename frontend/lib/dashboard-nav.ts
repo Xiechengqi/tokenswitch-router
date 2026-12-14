@@ -10,8 +10,6 @@ export const DASHBOARD_ACCOUNT_PATH = "/account/";
 export const DASHBOARD_ACCOUNT_WALLET_PATH = "/account/wallet/";
 /** The balance page section the navbar balance focuses when that page is open. */
 export const WALLET_ACTIONS_ID = "wallet-actions";
-/** What the account rents from both markets. */
-export const DASHBOARD_ACCOUNT_RENTALS_PATH = "/account/rentals/";
 export const DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH = "/account/provider-settings/";
 export const DASHBOARD_ACCOUNT_USAGE_PATH = "/account/usage/";
 export const DASHBOARD_ACCOUNT_SECURITY_PATH = "/account/security/";
@@ -29,7 +27,7 @@ export function providerCenterTab(tab: string | null | undefined, hash = ""): Pr
   return PROVIDER_CENTER_TABS.includes(anchor as ProviderCenterTab) ? anchor as ProviderCenterTab : "listings";
 }
 
-/** Which market a rentals or listings view shows; both when absent. */
+/** Which market the provider listings view shows; both when absent. */
 export const ACCOUNT_MARKET_FILTERS = ["all", "share", "client"] as const;
 export type AccountMarketFilter = (typeof ACCOUNT_MARKET_FILTERS)[number];
 
@@ -70,7 +68,7 @@ export function legacyAccountHref(pathname: string, search = ""): string | null 
     if (path !== `/account/${market}`) continue;
     return params.get("tab") === "provider"
       ? withParams(DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH, [["tab", "listings"], ["market", market], ["focus", focus]])
-      : withParams(DASHBOARD_ACCOUNT_RENTALS_PATH, [["market", market], ["focus", focus]]);
+      : market === "client" ? clientMarketTenantHref(focus || undefined) : shareMarketTenantHref(focus || undefined);
   }
   switch (path) {
     case "/account/api-keys": return DASHBOARD_ACCOUNT_SECURITY_PATH;
@@ -92,7 +90,6 @@ export type DashboardRoute =
   | typeof DASHBOARD_GATEWAY_PATH
   | typeof DASHBOARD_ACCOUNT_PATH
   | typeof DASHBOARD_ACCOUNT_WALLET_PATH
-  | typeof DASHBOARD_ACCOUNT_RENTALS_PATH
   | typeof DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH
   | typeof DASHBOARD_ACCOUNT_USAGE_PATH
   | typeof DASHBOARD_ACCOUNT_SECURITY_PATH
@@ -103,10 +100,6 @@ export type DashboardShellActive =
 
 export function normalizeDashboardPath(pathname: string): DashboardRoute | null {
   if (pathname.startsWith("/account/wallet")) return DASHBOARD_ACCOUNT_WALLET_PATH;
-  // Retired per-market pages now live in the rentals list.
-  if (pathname.startsWith("/account/rentals") || pathname.startsWith("/account/client") || pathname.startsWith("/account/share")) {
-    return DASHBOARD_ACCOUNT_RENTALS_PATH;
-  }
   if (pathname.startsWith("/account/provider-settings") || pathname.startsWith("/account/market-readiness")
     || pathname.startsWith("/account/market-access")) return DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH;
   if (pathname.startsWith("/account/usage") || pathname.startsWith("/account/provider-usage")
@@ -188,7 +181,6 @@ export const ACCOUNT_NAV_STORAGE_KEY = "tokenswitch_router_account_nav_v1";
 
 const ACCOUNT_NAV_HREFS = [
   DASHBOARD_ACCOUNT_WALLET_PATH,
-  DASHBOARD_ACCOUNT_RENTALS_PATH,
   DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH,
   DASHBOARD_ACCOUNT_USAGE_PATH,
   DASHBOARD_ACCOUNT_SECURITY_PATH,
@@ -232,11 +224,11 @@ export function resolveAccountEntryHref(): AccountNavHref {
   return readStoredAccountNavHref() || DASHBOARD_ACCOUNT_WALLET_PATH;
 }
 
-/** Open the buyer’s account, optionally focusing the receipt for a lease. */
-export function clientMarketTenantHref(targetId?: string) {
-  const params = new URLSearchParams({ market: "client" });
-  if (targetId) params.set("focus", targetId);
-  return buildDashboardHref(DASHBOARD_ACCOUNT_RENTALS_PATH, params);
+/** Buyer links select Mine without overwriting the user's browsing preferences. */
+export function clientMarketTenantHref(recordId?: string) {
+  const params = new URLSearchParams({ view: "catalog", scope: "mine" });
+  if (recordId) params.set("recordId", recordId);
+  return buildDashboardHref(DASHBOARD_CLIENT_MARKET_PATH, params);
 }
 
 /** Open the seller workspace, optionally focusing one listing. */
@@ -302,9 +294,9 @@ export function voucherMarketHref(options?: { view?: VoucherMarketView; order?: 
 export type ShareMarketWorkspaceParam = "catalog" | "rentals" | "selling";
 
 export function shareMarketTenantHref(subscriptionId?: string) {
-  const params = new URLSearchParams({ market: "share" });
-  if (subscriptionId) params.set("focus", subscriptionId);
-  return buildDashboardHref(DASHBOARD_ACCOUNT_RENTALS_PATH, params);
+  const params = new URLSearchParams({ view: "catalog", scope: "mine" });
+  if (subscriptionId) params.set("subscriptionId", subscriptionId);
+  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, params);
 }
 
 /** Deep-link into Share Market, optionally selecting a workspace and focusing a share. */

@@ -13,7 +13,8 @@
  * Old links (`orders`, `cards`, `redeem`) map onto these in voucherMarketView. */
 import * as React from "react";
 import { Button } from "@heroui/react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2 } from "lucide-react";
+import { MarketRefreshButton } from "../market-refresh-button";
 import { useSearchParams } from "next/navigation";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
@@ -172,15 +173,6 @@ function SignedOutMarket({
     window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT));
   return (
     <>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex min-w-0 items-center gap-1">
-          <h2 className="text-sm font-semibold text-slate-900">
-            {t("Voucher market", "卡密市场")}
-          </h2>
-          <InfoHint>{intro}</InfoHint>
-        </div>
-        <RefreshButton busy={false} onRefresh={work.refresh} />
-      </div>
       {/* Order and card links from emails land here before sign-in. */}
       {wanted !== "shop" ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-700">
@@ -200,7 +192,7 @@ function SignedOutMarket({
           </Button>
         </div>
       ) : null}
-      <VoucherShop authed={false} work={work} onOrdered={() => {}} />
+      <VoucherShop intro={<InfoHint>{intro}</InfoHint>} authed={false} work={work} onOrdered={() => {}} />
     </>
   );
 }
@@ -443,9 +435,8 @@ function SignedInMarket({
           />
           <InfoHint>{intro}</InfoHint>
         </div>
-        {/* The audit desk reads on its own; this button would not reach it. */}
-        {view === "audit" ? null : (
-          <RefreshButton busy={work.busy} onRefresh={work.refresh} />
+        {tab === "selling" && (
+          <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
         )}
       </div>
 
@@ -528,32 +519,5 @@ function SignedInMarket({
         />
       ) : null}
     </>
-  );
-}
-
-function RefreshButton({
-  busy,
-  onRefresh,
-}: {
-  busy: boolean;
-  onRefresh: () => void;
-}) {
-  const t = useVText();
-  return (
-    <Button
-      isIconOnly
-      variant="ghost"
-      aria-label={t("Refresh", "刷新")}
-      isDisabled={busy}
-      onPress={onRefresh}
-    >
-      <RefreshCw
-        className={cn(
-          "size-4",
-          busy && "animate-spin motion-reduce:animate-none",
-        )}
-        aria-hidden
-      />
-    </Button>
   );
 }

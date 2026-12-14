@@ -68,13 +68,15 @@ test("Client listing dialog: Router select, no consent checkbox, no dividers, tr
   assert.match(css, /@layer base \{\s*a \{\s*color: inherit;/, "link colors must not override Tailwind utilities");
 });
 
-test("Client catalog links to account rentals and keeps checkout in its own Mine tab", () => {
+test("Client catalog keeps checkout in Mine and refresh in the filter row", () => {
   const shop = readFileSync(new URL("./online-shop.tsx", import.meta.url), "utf8");
   const catalog = readFileSync(new URL("./shop-catalog.tsx", import.meta.url), "utf8");
   const market = readFileSync(new URL("./online-market.tsx", import.meta.url), "utf8");
   assert.match(shop, /mine\.select[\s\S]+SHOP_CONTINENTS\.map/);
   assert.match(catalog, /mine\?\.selected \? mine\.content/);
-  assert.match(market, /href=\{clientMarketTenantHref\(\)\}/);
+  assert.doesNotMatch(market, /clientMarketTenantHref/);
+  assert.match(market, /workspaceItems.length > 1/);
+  assert.match(catalog, /<ClientShopFilters\s+refreshButton=/);
   assert.doesNotMatch(market, /workspaceHref|router\.push/);
   assert.match(market, /!rentedIds\.has\(listing\.installationId\)/);
   assert.match(market, /setRecent\(id\);\s+showMine\(\)/);
@@ -91,7 +93,7 @@ test("the tenant's rental card follows the Share card and opens the console in t
   assert.match(rentals, /openConsole\(workspaceWindow\(lease\)\)/);
   assert.match(rentals, /t\("online\.console"\)/);
   assert.match(rentals, /workspaceEntry\(lease.leaseId\)/);
-  assert.match(rentals, /clientMarketTenantHref\(lease.leaseId\)/);
+  assert.match(rentals, /<RentalDetailDrawer/);
   // Workspace backups are gone from every rental action.
   assert.doesNotMatch(actions, /backup|lease\.downloaded/);
 });

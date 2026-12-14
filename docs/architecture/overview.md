@@ -115,9 +115,9 @@ Share Market 内建于 Router,不注册为外部 `router_markets`。Share owner 
 
 市场挂牌、拼车位、租用及控制操作保持独立持久化，服务期限从实际授权生效计算。准入策略按产品与价格类型隔离，批量保存及申请批准使用 Immediate 事务，不再处理授信。付费合同、扣费、履约及释放统一使用平台钱包子账本；业务联系方式位于独立 market_provider_contacts 表。旧金融记录仅保留审计证据，不启动旧服务或修改旧账目。
 
-账户 UI 按「安全（API Key／通知）→ 用量 → 资金 → 市场交易」组织：资金区为平台余额 `/account/wallet/`；市场交易区为统一的「我的租用」`/account/rentals/`（按 Share／Client 过滤）与 Provider 设置 `/account/provider-settings/`（首屏 `#income` 为供应商收入，其后为业务联系方式、四项准入策略与准入申请收件箱，不再配置买家授信或预存）。旧 `/account/share`、`/account/client` 只保留兼容跳转：默认进入「我的租用」，`?tab=provider` 进入 Provider 设置；旧账务页 `/account/billing`、收款资料页 `/account/payments` 和独立收入页已删除，不提供兼容跳转。准入及市场准备旧入口进入 Provider 设置；`disabled`／`shadow` 模式也不会恢复旧的商家直付或授信界面。
+账户 UI 按「安全（API Key／通知）→ 用量 → 资金 → 市场交易」组织：资金区为平台余额 `/account/wallet/`；市场交易区保留 Provider 设置 `/account/provider-settings/`（首屏 `#income` 为供应商收入，其后为业务联系方式、四项准入策略与准入申请收件箱，不再配置买家授信或预存）。旧 `/account/share`、`/account/client` 只保留兼容跳转：默认进入对应市场的「选购 → 我的」，`?tab=provider` 进入 Provider 设置；旧账务页 `/account/billing`、收款资料页 `/account/payments` 和独立收入页已删除，不提供兼容跳转。准入及市场准备旧入口进入 Provider 设置；`disabled`／`shadow` 模式也不会恢复旧的商家直付或授信界面。
 
-开通后，前台回执自动前往 Client 的「我的」列表，按 Share ID 定位并打开「API 和 Key」。订单提交、幂等重放和本人订单状态查询返回 `subscriptionId`、`shareId`、当前 `subdomain`（可为空）和 `state`。接入页重新校验订单与 Dashboard 授权；定位参数不授予权限。关闭等待窗口后，本标签页在当前登录期间最多保留 20 条提醒，24 小时过期。跨设备可从账户「我的租用」重新接入。密钥由当前用户的 `/v1/me/api-token` 单独读取。
+市场成交后在本市场「选购 → 我的」突出显示新租用的卡片。Share 卡片可连接，Client 卡片可进入工作区，均可原地管理租约。卡片下方按买家身份加载历史记录，资源下架不影响查阅。旧 `/account/rentals/` 书签由 Router 跳转至对应市场，缺少市场参数时进入 Share 市场并提示 Client 入口。订单提交、幂等重放和本人订单状态查询返回 `subscriptionId`、`shareId`、当前 `subdomain`（可为空）和 `state`。接入页重新校验订单与 Dashboard 授权；定位参数不授予权限。关闭等待窗口后，本标签页在当前登录期间最多保留 20 条提醒，24 小时过期。跨设备可从 Share 市场「选购 → 我的」重新接入。密钥由当前用户的 `/v1/me/api-token` 单独读取。
 
 买家前端通过 `POST /v1/share-market/me/onboarding` 上报 `shareId` 与 `event`。Router 只对本人有效租约记录首次打开、复制地址、复制密钥和加载失败的时间。事件不含密钥、剪贴板内容或请求正文，不参与结算。[近七天接入统计](../../scripts/ops/share-onboarding.sql) 在业务库只读执行。浏览器事件可能漏报，首次调用按现存请求日志中租期内同 Share、同邮箱的成功非健康检查文本请求估算。历史日志过期、部署前的订单会影响统计。
 

@@ -54,6 +54,7 @@ const shopChip = (selected: boolean) =>
 const shopChipCount = (selected: boolean) => cn("tabular-nums", selected ? "text-sky-600" : "text-slate-400");
 
 export function ClientShopFilters({
+  refreshButton,
   mine,
   cards,
   continent,
@@ -66,6 +67,7 @@ export function ClientShopFilters({
   sort,
   onSort,
 }: {
+  refreshButton: React.ReactNode;
   mine?: { selected: boolean; count: number; select: () => void };
   cards: ShopCountryCard[];
   continent: ShopContinent;
@@ -91,7 +93,7 @@ export function ClientShopFilters({
         <div
           role="group"
           aria-label={t("clientMarket.shop.continentLabel")}
-          className="flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto sm:basis-auto"
+          className="flex min-w-0 order-first flex-1 basis-[calc(100%-2.75rem)] items-center gap-1 overflow-x-auto lg:basis-auto"
         >
           {mine && <button type="button" className={shopChip(mine.selected)} aria-pressed={mine.selected} onClick={mine.select}>
             {t("dashboard.mine")} <span className={shopChipCount(mine.selected)}>{mine.count}</span>
@@ -153,6 +155,7 @@ export function ClientShopFilters({
           ) : null}
         </label>
         </>}
+        <div className="order-first ml-auto shrink-0 lg:order-last">{refreshButton}</div>
       </div>
       {!mine?.selected && countries.length > 0 ? (
         <div

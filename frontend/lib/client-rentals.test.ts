@@ -18,6 +18,13 @@ const page = () => ({ items: [record()], view: "history", total: 1, page: 1, tot
 const detail = (): ClientRentalDetail => ({ record: record(), rental: null, periods: [], periodsNextCursor: null, events: [], eventsNextCursor: null, trialConsumedSeconds: 30, serverNow: at, settlement: null });
 const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
+test("current rental index checks identity and status separately from paginated history", () => {
+  const row = { id: "lease:1", installationId: "1", clientSubdomain: null, status: "opening", attention: "none" };
+  assert.deepEqual(parseClientRentalPage({ ...page(), currentIndex: [row] }, "history").currentIndex, [row]);
+  for (const patch of [{ status: "invalid" }, { attention: "other" }, { id: "" }]) {
+    assert.throws(() => parseClientRentalPage({ ...page(), currentIndex: [{ ...row, ...patch }] }, "history"));
+  }
+});
 test("personal history keeps exact wallet amounts and stopped-but-unsettled services", () => {
   const value = parseClientRentalPage(page(), "history");
   assert.equal(value.items[0].attention, "cleanup_pending");
@@ -59,7 +66,7 @@ test("current rental actions require a valid matching live lifecycle", () => {
   }
 });
 test("buyer checkout reveals the rented workspace in the catalog and the market gates Owner audit before any read", () => {
-  assert.match(source("components/dashboard/account-client-section.tsx"), /role === "user"[\s\S]*<ClientRentalRecords/);
+  assert.doesNotMatch(source("components/dashboard/account-client-section.tsx"), /ClientRentalRecords/);
   const market = source("components/dashboard/client-market-page.tsx");
   assert.doesNotMatch(market, /<ClientRentalRecords/);
   assert.match(market, /router.replace\(clientMarketTenantHref\(rentalFocus\)\)/);
@@ -67,8 +74,8 @@ test("buyer checkout reveals the rented workspace in the catalog and the market 
   assert.doesNotMatch(records, /clientRentals\.refresh/);
   assert.doesNotMatch(records, /RefreshCw/);
   const shared = source("components/dashboard/client-market/rental-records.tsx");
-  assert.match(shared, /key=\{actor\}/);
-  assert.match(shared, /view="current"/); assert.match(shared, /view="history"/);
+  assert.match(source("components/dashboard/client-market/online-market.tsx"), /<ClientRentalHistory/);
+  assert.match(shared, /getClientRentals\("history"/);
   assert.doesNotMatch(shared, /getClientMarketHosts|localStorage|sessionStorage/);
   assert.match(shared, /document.visibilityState === "visible"/);
   assert.match(shared, /!expanded/);
@@ -89,7 +96,7 @@ test("buyer checkout reveals the rented workspace in the catalog and the market 
   assert.match(online, /next\.set\("scope", "mine"\)/);
   assert.match(online, /revision=\{auditRevision\}/);
   assert.match(source("components/dashboard/client-market/client-checkout.tsx"), /onReceipt\(leaseId,\s*state\)/);
-  assert.match(shared, /<LeaseActions/);
+  assert.match(source("components/dashboard/client-market/rental-detail.tsx"), /<LeaseActions/);
 });
 test("personal records have complete bilingual copy", () => {
   assert.deepEqual(Object.keys(clientRentalsMessagesEn).sort(), Object.keys(clientRentalsMessagesZh).sort());

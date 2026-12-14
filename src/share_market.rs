@@ -5889,7 +5889,7 @@ impl AppStore {
         let history_total = conn
             .query_row(
                 "SELECT COUNT(*) FROM share_market_subscriptions
-                 WHERE renter_user_id = ?1 AND status = 'released' AND released_at IS NOT NULL",
+                 WHERE renter_user_id = ?1 AND status IN ('released', 'grant_failed') AND released_at IS NOT NULL",
                 params![session.user_id],
                 |row| row.get::<_, i64>(0),
             )
@@ -25009,7 +25009,7 @@ mod tests {
             .await
             .execute(
                 "UPDATE share_market_subscriptions
-                 SET status = 'released', created_at = ?2, updated_at = ?3, released_at = ?3
+                 SET status = 'grant_failed', created_at = ?2, updated_at = ?3, released_at = ?3
                  WHERE id = ?1",
                 params![
                     newly_terminal_id,
@@ -25049,11 +25049,9 @@ mod tests {
                     .count(),
                 1
             );
-            for subscription in page
-                .subscriptions
-                .iter()
-                .filter(|subscription| subscription.status == SUB_RELEASED)
-            {
+            for subscription in page.subscriptions.iter().filter(|subscription| {
+                matches!(subscription.status.as_str(), "released" | "grant_failed")
+            }) {
                 assert!(!observed_terminal.contains(&subscription.id));
                 observed_terminal.push(subscription.id.clone());
             }

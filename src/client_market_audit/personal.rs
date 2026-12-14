@@ -127,10 +127,32 @@ fn list_tx(conn: &Connection, buyer: &str, q: &PersonalQuery) -> Result<Value, A
             Ok(record)
         })
         .collect::<Result<Vec<_>, AppError>>()?;
-    Ok(
-        json!({"items":items,"view":view,"total":total,"page":page,"pageSize":LIST_PAGE_SIZE,
-        "totalPages":pages,"focusedId":focused_id,"serverNow":Utc::now().to_rfc3339()}),
-    )
+    let mut result = json!({"items":items,"view":view,"total":total,"page":page,"pageSize":LIST_PAGE_SIZE,
+        "totalPages":pages,"focusedId":focused_id,"serverNow":Utc::now().to_rfc3339()});
+    // Reconcile the live workspace cards against all ongoing contracts, even
+    // when a workspace is missing. No ledger or provider data in this index.
+    if view == "history" {
+        let index = conn
+            .prepare(&format!(
+                "{facts}SELECT id,installation_id,client_subdomain,rental_status,attention
+                 FROM records WHERE rental_group='current' ORDER BY created_at DESC,id DESC"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map(params![buyer], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, String>(0)?,
+                        "installationId": row.get::<_, Option<String>>(1)?,
+                        "clientSubdomain": row.get::<_, Option<String>>(2)?,
+                        "status": row.get::<_, String>(3)?,
+                        "attention": row.get::<_, String>(4)?,
+                    }))
+                })?
+                .collect::<crate::db::Result<Vec<_>>>()
+            })
+            .map_err(db_error("index current buyer rentals"))?;
+        result["currentIndex"] = json!(index);
+    }
+    Ok(result)
 }
 
 fn workspace_access() -> String {

@@ -43,15 +43,15 @@ test("record details mount lazily and use stable identity across refreshes", () 
   assert.match(table, /\{renderDetail\(row\)\}/);
   assert.match(table, /aria-expanded=\{open\}/);
   assert.match(table, /rootRef\.current\?\.querySelector/);
-  assert.match(source("components/dashboard/account-share-rentals.tsx"), /renderDetail=\{\(subscription\) =>/);
+  assert.match(source("components/dashboard/share-market/share-rental-history.tsx"), /renderDetail=\{\(subscription\) =>/);
   assert.match(source("components/dashboard/account-client-section.tsx"), /renderDetail=\{\(entry\) =>/);
 });
 
 test("Share rental tables and accessible labels use the subdomain identity", () => {
-  const rentals = source("components/dashboard/account-share-rentals.tsx");
+  const rentals = source("components/dashboard/share-market/share-rental-history.tsx");
   const shareColumn = rentals.slice(rentals.indexOf('id: "share"'), rentals.indexOf('id: "provider"'));
   assert.match(shareColumn, /title=\{rentalShareLabel\(subscription\)\}>\{rentalShareLabel\(subscription\)\}/);
-  assert.equal(rentals.match(/rowLabel=\{rentalShareLabel\}/g)?.length, 2, "current rentals and history share the same identity");
+  assert.equal(rentals.match(/rowLabel=\{rentalShareLabel\}/g)?.length, 1, "history uses the same label as the Share column");
   assert.doesNotMatch(rentals, /(?:subscription|item)\.shareName/);
   assert.match(rentals, /title=\{subscription\.ownerEmail\}>\{subscription\.ownerEmail\}/, "Provider identity stays in its own column");
 });

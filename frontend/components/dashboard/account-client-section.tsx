@@ -16,17 +16,14 @@ import { trialDuration } from "@/lib/client-checkout";
 import { cancelOnlineReclaim, clientDisplayName, clientLeaseTerm, clientLeaseTermText, onlineMarketError, onlineRequest, type OnlineSellerItem as SellerItem } from "@/lib/online-client-market";
 import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-market/client-reclaim-dialog";
 import { AccountInlineLoading, AccountSectionError } from "./account-section";
-import type { AccountMarketRole } from "./account-share-section";
 import { endReasonKey, onlineStatusKey } from "./client-market/host-utils";
 import { useBilledTime } from "./client-market/online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
-import { ClientRentalRecords } from "./client-market/rental-records";
 import { useAccountClientTerminations } from "./use-account-client-terminations";
 
-export function AccountClientSection({ role, focusKey }: { role: AccountMarketRole; focusKey?: string | null }) {
+export function AccountClientSection({ focusKey }: { focusKey?: string | null }) {
   const { session } = useAuth();
   const actor = session?.authenticated ? session.user?.id : undefined;
-  if (role === "user") return <ClientRentalRecords focusKey={focusKey} />;
   return actor ? <SellerInventory key={actor} actor={actor} focusKey={focusKey} /> : null;
 }
 

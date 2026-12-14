@@ -35,6 +35,7 @@ export function MarketListingFilters({
   mine,
   leading,
   trailing,
+  refreshButton,
   rentableOnly = false,
   onRentableOnlyChange,
   sort,
@@ -53,6 +54,7 @@ export function MarketListingFilters({
   mine?: { selected: boolean; count: number; select: () => void };
   leading?: ReactNode;
   trailing?: ReactNode;
+  refreshButton?: ReactNode;
   rentableOnly?: boolean;
   onRentableOnlyChange?: (rentable: boolean) => void;
   sort?: MarketCatalogSort;
@@ -64,8 +66,8 @@ export function MarketListingFilters({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       {leading}
-      {mine || familyTabs.length || family !== "all" ? (
-        <div className="flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto sm:basis-auto" role="group" aria-label={t("shareMarket.catalog.familyFilter")}>
+      {refreshButton || mine || familyTabs.length || family !== "all" ? (
+        <div className={cn("flex min-w-0 flex-1 items-center gap-1 overflow-x-auto", refreshButton ? "order-first basis-[calc(100%-2.75rem)] lg:basis-auto" : "basis-full sm:basis-auto")} role="group" aria-label={t("shareMarket.catalog.familyFilter")}>
           {mine && <button type="button" aria-pressed={mine.selected} className={filterButton(mine.selected)} onClick={mine.select}>
             {t("dashboard.mine")} <span className="tabular-nums">{mine.count}</span>
           </button>}
@@ -137,6 +139,7 @@ export function MarketListingFilters({
         ) : null}
       </label>
       </>}
+      {refreshButton && <div className="order-first ml-auto shrink-0 lg:order-last">{refreshButton}</div>}
       {trailing ? <div className="shrink-0">{trailing}</div> : null}
     </div>
   );

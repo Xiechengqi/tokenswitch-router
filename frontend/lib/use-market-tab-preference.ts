@@ -17,9 +17,9 @@ export function useMarketTabPreference(market: Market) {
 
 // Only the selection is stored. Rental data always comes from the current session.
 export function useCatalogMinePreference(market: "share" | "client", actor?: string) {
-  const [stored, remember] = usePersistentState<boolean>(
+  const [stored, remember, hydrated] = usePersistentState<boolean>(
     `tokenswitch_router_${market}_catalog_mine_v1:${actor || "guest"}`,
     false,
   );
-  return [stored === true, remember] as const;
+  return [stored === true, remember, hydrated] as const;
 }

@@ -11,6 +11,7 @@ const source = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { DashboardDataProvider } from "@/components/dashboard/dashboard-data";
 import { useShareSeatCheckout } from "@/components/dashboard/share-market/share-seat-checkout";
 import { useRentalConnect } from "@/components/dashboard/use-rental-connect";
 import { ShareCard } from "@/components/dashboard/share-card";
@@ -42,7 +43,7 @@ function Client() {
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
     <ShareConnectDialog open={!!selected} share={selected} onOpenChange={v=>{if(!v)open(null)}}/></>;
 }
-createRoot(document.querySelector("main")).render(<LocaleProvider><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</LocaleProvider>);
+createRoot(document.querySelector("main")).render(<LocaleProvider><DashboardDataProvider enabled={false}><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</DashboardDataProvider></LocaleProvider>);
 `;
 const bundle = await build({
   stdin: { contents: source, loader: "tsx", resolveDir: root },
@@ -61,13 +62,11 @@ const bundle = await build({
         const fixtures = {
           "auth-provider":
             'export const useAuth=()=>({session:{authenticated:true,user:{id:"buyer",email:"test@example.org"}}});',
-          "dashboard-data":
-            "const refresh=async()=>{};export const DashboardDataProvider=({children})=>children;export const useDashboardData=()=>({refresh,stale:false,data:{shares:[globalThis.testShare]}});",
           "client-chat": "export const useClientChat=()=>({});",
           "dashboard-focus": "export const useDashboardFocus=()=>({isFocused:()=>true,isRelated:()=>true});",
         };
         b.onResolve(
-          { filter: /\/(auth-provider|dashboard-data|dashboard-focus|client-chat)$/ },
+          { filter: /\/(auth-provider|dashboard-focus|client-chat)$/ },
           (args) => ({ namespace: "fixture", path: args.path.split("/").pop() }),
         );
         b.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({ contents: fixtures[args.path] }));
@@ -106,9 +105,15 @@ try {
     initial = "pending",
     purchases = 0,
     pricing = "free";
+  let dashboardShares = [];
+  let dashboardGate;
   await page.route("**/*", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const json = (value) => route.fulfill({ json: value });
+    if (path === "/v1/dashboard") {
+      await dashboardGate?.promise;
+      return json({ generatedAt: new Date().toISOString(), clients: [], shares: dashboardShares });
+    }
     const order = { subscriptionId: "sub1", shareId: "s1", subdomain: "rented", state };
     if (path === "/app.js")
       return route.fulfill({ contentType: "text/javascript", body: bundle.outputFiles[0].text });
@@ -116,11 +121,19 @@ try {
     const entry = {shareId:"s1",entryKind:"rental",rentalState:"ready",vacantSeats:1,subdomain:"rented",resourceState:"listed"};
     if (path.endsWith("/client-rental-contexts") || path.endsWith("/client-entries"))
       return json({items:purchases > 6 ? [entry] : [],nextCursor:null});
+    const lease = {id:"sub1",shareId:"s1",seatId:"seat",seatPosition:1,status:"active_free",isFree:true,
+        ownerEmail:"seller@example.org",canRelease:false,canTerminateImmediately:false,subdomain:"rented",updatedAt:new Date().toISOString()};
+    const past = { ...lease, id:"past", subdomain:"past", status:"released", releasedAt:lease.updatedAt };
+    if (path.endsWith("/subscriptions")) {
+      const more = new URL(route.request().url()).searchParams.get("cursor") === "next";
+      const old = { ...past, id:"failed", status:"grant_failed" };
+      return json({subscriptions:purchases > 6 ? [lease,more ? old : past] : [],historyTotal:2,nextCursor:more ? null : "next"});
+    }
+    if (path.endsWith("/subscriptions/past")) return json({...order,subscriptionId:"past",state:"released"});
     if (path.endsWith("/seat-context")) return json({
       shareId:"s1",resourceState:"listed",nextCursor:null,
       listing:{id:"l",shareId:"s1",seats:[{id:"other",position:2,status:"available",canRent:false}]},
-      subscriptions:[{id:"sub1",shareId:"s1",seatId:"seat",seatPosition:1,status:"active_free",isFree:true,
-        ownerEmail:"seller@example.org",canRelease:false,canTerminateImmediately:false,subdomain:"rented",updatedAt:new Date().toISOString()}],
+      subscriptions:new URL(route.request().url()).searchParams.get("subscriptionId") === "past" ? [past] : [lease],
     });
     if (path.endsWith("/user-limit-status")) return json({rows:[
       {email:"test@example.org",role:"shareto",tokensUsed:180000,tokenPeriod:"day"},
@@ -246,8 +259,15 @@ try {
   initial = "ready";
   pricing = "free";
   await page.goto("https://router.test/share-market/?view=catalog");
+  dashboardShares = [await page.evaluate(() => globalThis.testShare)];
+  dashboardGate = Promise.withResolvers();
   await button("Rent").click();
   await button("Rent for free").click();
+  const recovery = page.getByRole("region", { name: "My rentals and settlements" });
+  await page.getByRole("button", { name: /^Mine 1$/, pressed: true }).waitFor();
+  await page.locator('[role="status"][aria-label]').waitFor();
+  assert.equal(await recovery.count(), 0);
+  dashboardGate.resolve();
   await button("Connect").waitFor();
   assert.equal(new URL(page.url()).pathname, "/share-market/");
   assert.equal(new URL(page.url()).searchParams.get("scope"), "mine");
@@ -266,8 +286,22 @@ try {
   await page.keyboard.press("Escape");
   await button("Manage rental").click();
   await page.getByRole("dialog").getByText("seller@example.org").waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("subscriptionId"), "sub1");
+  await page.locator('[data-record-key="past"]').waitFor();
   assert.equal(await page.locator("[data-client-share-seat]").count(), 0);
   await page.keyboard.press("Escape");
+  await page.getByRole("button", {name:/^All 0$/}).click();
+  dashboardGate = Promise.withResolvers();
+  const refreshing = page.waitForRequest("**/v1/dashboard");
+  await page.getByRole("button", {name:/^Mine 1$/}).click();
+  await refreshing;
+  assert.equal(await page.locator('[data-share-id="s1"] [data-connect-share]').count(), 1);
+  assert.equal(await recovery.count(), 0);
+  // A confirmed missing Share must still offer lease management.
+  dashboardShares = [];
+  dashboardGate.resolve();
+  await recovery.waitFor();
+  dashboardShares = [await page.evaluate(() => globalThis.testShare)];
   await page.getByRole("button", {name:/^All 0$/}).click();
   await page.goto("https://router.test/share-market/?view=catalog");
   await page.getByRole("button", {name:/^All 0$/, pressed:true}).waitFor();
@@ -276,6 +310,16 @@ try {
   await button("Connect").click();
   await button("Show").waitFor();
   assert.equal(new URL(page.url()).pathname, "/share-market/");
+  await page.goto("https://router.test/share-market/?view=catalog&scope=mine&subscriptionId=past");
+  const pastDetail = page.getByRole("dialog");
+  await pastDetail.getByText("seller@example.org").waitFor();
+  assert.equal(await pastDetail.getByRole("button", {name:"Connect"}).count(), 0);
+  await page.keyboard.press("Escape");
+  await page.waitForURL(url => !url.searchParams.has("subscriptionId"));
+  await button("Load more").click();
+  await page.locator('[data-record-key="failed"]').waitFor();
+  assert.equal(await page.locator('[data-record-key="past"]').count(), 1);
+  assert.equal(await button("Manage rental").count(), 1);
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");
 } finally {

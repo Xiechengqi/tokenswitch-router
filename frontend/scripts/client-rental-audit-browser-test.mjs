@@ -196,7 +196,9 @@ try {
   });
   await switchActor("buyer"); await panel().waitFor({ state: "hidden" }); await detail().waitFor({ state: "hidden" });
   releaseDetail?.(); holdDetail = false;
-  await switchActor("admin"); await page.getByRole("tab", { name: "Shop", exact: true }).waitFor();
+  await switchActor("admin");
+  await page.getByRole("group", { name: "Continent", exact: true }).waitFor();
+  assert.equal(await page.getByRole("tab", { name: "Shop", exact: true }).count(), 0);
   assert.equal(await panel().count(), 0);
   await switchActor(""); await goto(undefined, false); assert.equal(await panel().count(), 0);
   await switchActor("owner"); await openAudit(); await panel().getByText("53 matching records · page 1 / 11", { exact: true }).waitFor();

@@ -71,7 +71,7 @@ cd frontend && npm run dev     # /v1/* 代理到 TOKENSWITCH_ROUTER_DEV_API_TARG
 | `/account/market-readiness` | ❌ | ✅ 聚合摘要 | ✅ 供应商待办 | ✅ 聚合摘要 | ✅ 聚合摘要 |
 | `/account/billing` | ❌ | ✅ 应付/策略 | ✅ 应收/策略 | ✅ 应付 | ✅ 含争议裁决 |
 | `/client-market` 在线供给 | ✅ 浏览 | ✅ 浏览与租用 | ✅ 管理自己的上架项、选购与自租 | ✅ 浏览与租用 | ✅ 按当前账号权限 |
-| `/account/rentals/?market=client` | ❌ 提示登录 | ✅ 本人租约 | ✅ 本人租约，含自租 | ✅ 管理本人租约 | ✅ 本人租约 |
+| `/client-market/?view=catalog&scope=mine` | ❌ 提示登录 | ✅ 本人租约 | ✅ 本人租约，含自租 | ✅ 管理本人租约 | ✅ 本人租约 |
 | `/account` | ❌ | ✅ | ✅ | ✅ | ✅ |
 | `/settings` | ❌ | 部分只读 | 部分只读 | 部分只读 | ✅ 全功能 |
 | `/metrics` | ❌ | ❌ 提示 | ❌ 提示 | ❌ 提示 | ✅ |
@@ -134,7 +134,7 @@ location.reload();
 | A-14b | 自定义域名或站点暂无邻居 | 打开页脚并恢复标签页焦点 | 本站由目录标识，显示配置名称或本站域名。缓存到期会重新读取并移除过期选项 |
 | A-14c | Owner 和普通管理员 | 打开「站点访问 → Router 节点发现」 | 两者可看诊断，只有 Owner 能保存、轮换密钥、确认身份冲突。并发保存遇到旧版本会提示重新加载 |
 | A-15 | 窄屏 < 640px / ≥ 1280px | 观察顶栏与页脚 | 窄屏：顶栏第一行只有 Logo、通知、余额、头像(访客为语言切换和登录)，导航 tab 落到第二行、可横向滚动、无页面横向溢出；≥ 1280px：导航 tab 在整行正中。地区、语言、货币在页脚「站点偏好」，访客同样可用 |
-| A-15a | 已登录 | 打开头像菜单 | 依次为邮箱、平台余额 / 我的租用 / 供应商设置(待处理数徽标)/ 用量 / 账户与安全 / 通知设置、登录密码；「偏好」下语言、货币二级菜单(汇率不可用时 CNY 禁用)；管理员另有「管理」三项(新标签页打开)；最后退出。有待处理访问申请时头像右上角出现红点，读屏名称含待处理数 |
+| A-15a | 已登录 | 打开头像菜单 | 依次为邮箱、平台余额 / 供应商设置(待处理数徽标)/ 用量 / 账户与安全 / 通知设置、登录密码；「偏好」下语言、货币二级菜单(汇率不可用时 CNY 禁用)；管理员另有「管理」三项(新标签页打开)；最后退出。有待处理访问申请时头像右上角出现红点，读屏名称含待处理数 |
 | A-16 | 公告已启用且未忽略 | 打开首页 | 弹出公告 |
 | A-17 | 承 A-16 | 点「今日不再提示」 | 关闭;当天刷新不再弹;次日再弹 |
 | A-18 | 承 A-16 | 点「不再提示」 | 关闭;刷新不再弹 |
@@ -325,7 +325,7 @@ location.reload();
 | ID | 步骤 | 预期 |
 |---|---|---|
 | R-01 | 用买家账号打开租约别名，切换到其他账号再访问 | 登录票据绑定当前买家和租约。过期或已退租的别名拒绝访问 |
-| R-12 | 在「账户 → 我的租用 → Client 市场」分别展开进行中与历史记录，再打开原市场租用书签 | 个人记录按当前买家分页，书签跳至账户并保留租约焦点。切换账号即清除前一账号的详情 |
+| R-12 | 在「Client 市场 → 选购 → 我的」分别展开进行中与历史记录，再打开原市场租用书签 | 个人记录按当前买家分页，书签跳至对应市场并保留租约焦点。切换账号即清除前一账号的详情 |
 | R-20 | 预览退租后确认，重复提交并查询钱包与历史 | 公网入口立即关闭，退款和赔付按同一次截止时间计算一次 |
 | R-21 | 清理期间让 Client 离线后恢复，再检查供给和第三方车位 | Router 核对 Server 工作区、消费和清理回执，再恢复可租状态 |
 | R-32 | 从历史打开争议和赔付记录 | 以原租约身份处理。Owner 审计可查看冻结身份和独立的租金、退款与赔付 |
@@ -359,20 +359,21 @@ location.reload();
 
 ### 9.1 账户 Share 只读监控(AS)
 
-> 现状：`/account/share`、`/account/client` 已改为跳转（`account-legacy-redirect.tsx`）：默认到「我的租用」`/account/rentals/?market=…`，`?tab=provider` 到 Provider 设置的挂售标签，`focus` 保留。下列 AS 用例改在「我的租用」（`account-rentals-page.tsx`、`account-share-rentals.tsx`）验证，跳转本身按 AS-01 检查。
+旧 `/account/share`、`/account/client` 默认进入对应市场的「选购 → 我的」，`?tab=provider` 进入 Provider 设置的挂售标签。验证旧书签时通过 Router 访问。
+
 
 原用例：20s 轮询；**无任何写操作按钮**(租用/付款/回收等只在 Share Market)。
 
 | ID | 前置 | 步骤 | 预期 |
 |---|---|---|---|
-| AS-01 | 已登录 | 打开 `/account/share` | 侧边栏有 Share Market / Share 市场(在 Client 之前)；默认 User tab；只读提示可见 |
-| AS-02 | 有租约 | User tab | 显示订阅卡:状态、截止、报价、owner；异常态边框强调；无付款/归还按钮 |
-| AS-03 | 有挂售 | Provider tab | 显示 listing 摘要(空闲/占用/需关注)与租客租约卡；无强制回收按钮 |
-| AS-04 | User 卡 | 点「在 Share Market 中管理」 | 跳到 `/share-market/?tab=rentals&focus=…` |
-| AS-05 | Provider 卡 | 点管理 | 跳到 `/share-market/?tab=mine&focus=…` |
-| AS-06 | 有 subdomain | 点「打开 Share」 | 新标签打开 Share 子域 |
-| AS-07 | 空态 | User / Provider 无数据 | 空态 + 「打开 Share Market」链接 |
-| AS-08 | 未登录 | 打开 `/account/share` | 提示登录(账户区本身通常需登录) |
+| AS-01 | 已登录 | 打开旧账户租约书签，分别指定市场与 focus | 进入对应市场「选购 → 我的」并打开指定详情。无市场时显示 Client 市场入口 |
+| AS-02 | 有租约 | 查看 Share 或 Client 卡片 | 正常资源只出现一次，缺失资源仍可管理。历史单独展示 |
+| AS-03 | 有挂售 | 带 tab=provider 打开原市场账户书签 | 定位供应商设置中的挂售项 |
+| AS-04 | 买家 | 首页、市场卡片点「管理租约」 | 原地打开详情，市场页返回可关闭，保留筛选 |
+| AS-05 | 已结束 | 深链接打开历史租约 | 可看结算与售后，不可连接或续费 |
+| AS-06 | 有授权 | Share 点「连接」，Client 点「进入工作区」 | 仅使用当前用户凭据 |
+| AS-07 | 异常态 | 模拟库存、工作区或历史接口失败 | 已可用的独立区域仍能使用，失败区域可重试 |
+| AS-08 | 未登录 | 打开租约链接 | 提示登录，登录后只显示本人记录 |
 | AS-09 | 固定期限与无固定期限租约并存 | 查看 User / Provider 卡片 | 免费和付费报价都显示服务期限；固定期限显示租用创建和到期时间，无固定期限明确标注 |
 
 ### 9.2 Provider 设置与商品准入(MA)
@@ -721,7 +722,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | Q-01 | 未登录时浏览市场，随后登录并点击一台可租 Client 的「租用」 | 弹窗请求报价。租用他人设备时，在确认成交前说明宿主的磁盘访问权限 |
 | Q-02 | 用卖家及另一名有准入的买家分别查看同一台支持自租的付费设备并报价，另取一份免费他租报价 | 卖家自租成交价为零，无钱包扣款、佣金、自动续费或免费额度消耗。另一买家看到原挂牌月租、适用的试用与余额缺口。免费他租沿用挂牌免费期限。三种成交均独占设备 |
 | Q-03 | 重试已确认报价，或由两个买家同时提交同一上架项的报价 | 同一报价返回同一租约，每台 Client 只分配给一个买家 |
-| Q-04 | 买家从成交回执进入账户，卖家从供给管理进入市场 | 买家定位「我的租用」中的该笔租约，卖家定位「我的挂售」中的对应设备 |
+| Q-04 | 买家从成交回执进入市场，卖家从供给管理进入市场 | 买家定位「我的租用」中的该笔租约，卖家定位「我的挂售」中的对应设备 |
 
 ## 18. 反查索引:改了文件 → 重跑哪些用例
 
@@ -740,7 +741,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `app/(dashboard)/markets/page.tsx` | L-01 |
 | `dashboard/share-market/*` | SM-01~SM-23, SM-E2E-01~SM-E2E-10, S-54~S-57 |
 | `dashboard/share-market/listing-pricing-card.tsx` | S-54~S-57 |
-| `dashboard/account-rentals-page.tsx`、`account-share-rentals.tsx`、`account-legacy-redirect.tsx` | AS-01~AS-08 |
+| `dashboard/share-market/share-rental-history.tsx`、`client-market/rental-records.tsx`、`account-legacy-redirect.tsx` | AS-01~AS-08 |
 | `dashboard/client-market-page.tsx`、`client-market/online-market.tsx`、`client-market/online-shop.tsx` | H-01~H-04、H-20、Q-01~Q-04、R-12、D-10 |
 | `client-market/client-listing-add-dialog.tsx` | H-20~H-22、H-26 |
 | `dashboard/account-client-section.tsx`、`client-market/rental-records.tsx`、`client-market/lease-actions.tsx` | H-02、H-31、H-32、H-40、R-01、R-12、R-32 |

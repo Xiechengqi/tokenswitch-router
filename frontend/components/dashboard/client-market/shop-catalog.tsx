@@ -52,6 +52,7 @@ function parseContinent(value: string | null | undefined): ShopContinent | undef
 }
 
 export function ShopCatalog({
+  refreshButton,
   mine,
   listings,
   loaded,
@@ -65,6 +66,7 @@ export function ShopCatalog({
   searchParams,
   updateSearch,
 }: {
+  refreshButton: React.ReactNode;
   mine?: { selected: boolean; count: number; select: () => void; leave: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
@@ -134,6 +136,8 @@ export function ShopCatalog({
     setBrowse((value) => ({ ...value, country: "", continent: next }));
     updateSearch((params) => {
       params.delete("scope");
+      params.delete("recordId");
+      params.delete("section");
       params.delete("country");
       params.set("continent", next);
     });
@@ -157,6 +161,7 @@ export function ShopCatalog({
     <div className="grid min-w-0 gap-4">
       {!mine?.selected && providerNotice}
       <ClientShopFilters
+        refreshButton={refreshButton}
         mine={mine}
         cards={cards}
         continent={continent}

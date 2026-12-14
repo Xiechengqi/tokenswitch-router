@@ -87,12 +87,14 @@ function shouldOpenShareCard(
 export const ShareCard = React.memo(function ShareCard({
   share,
   onOpen,
+  rentalFooter,
   standalone = false,
   highlighted = false,
   onEdit,
   onConnect,
 }: {
   share: ShareView;
+  rentalFooter?: React.ReactNode;
   standalone?: boolean;
   highlighted?: boolean;
   onOpen: (share: ShareView) => void;
@@ -419,7 +421,7 @@ export const ShareCard = React.memo(function ShareCard({
             </div>
           </div>
         </div>
-        <ClientShareMarketEntryButton shareId={share.shareId} />
+        {rentalFooter ?? <ClientShareMarketEntryButton shareId={share.shareId} />}
       </Card.Content>
     </Card>
   );

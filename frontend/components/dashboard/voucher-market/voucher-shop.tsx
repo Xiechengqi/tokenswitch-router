@@ -4,6 +4,7 @@
  * Seller payment accounts are never listed. They appear on the order once the
  * buyer has reserved cards. */
 import * as React from "react";
+import { MarketRefreshButton } from "../market-refresh-button";
 import { Button, Modal } from "@heroui/react";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
 import {
@@ -149,12 +150,14 @@ function useShopListings(face: number, revision: number, pulse: number) {
 }
 
 export function VoucherShop({
+  intro,
   authed,
   work,
   onOrdered,
   onSell,
   mine,
 }: {
+  intro?: React.ReactNode;
   authed: boolean;
   work: Actions;
   onOrdered: (orderId: string) => void;
@@ -237,7 +240,7 @@ export function VoucherShop({
         <div
           role="tablist"
           aria-label={t("Card value", "面额")}
-          className="-m-1 flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto p-1 sm:basis-auto"
+          className="-m-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1"
         >
           {mine ? (
             <button
@@ -280,6 +283,8 @@ export function VoucherShop({
             </button>
           ))}
         </div>
+        {intro}
+        <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
       </div>
 
       {authed && !buying && hasPendingBuy ? (

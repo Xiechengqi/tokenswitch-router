@@ -84,6 +84,11 @@ fn personal_current_and_history_partition_stopped_and_failed_services_once() {
     let history = page(&conn, "buyer", "history", 1);
     assert_eq!(current["total"], 2);
     assert_eq!(history["total"], 4);
+    assert_eq!(history["currentIndex"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page(&conn, "stranger", "history", 1)["currentIndex"],
+        json!([])
+    );
     assert!(
         history["items"]
             .as_array()

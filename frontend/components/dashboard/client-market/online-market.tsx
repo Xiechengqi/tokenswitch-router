@@ -1,5 +1,8 @@
 "use client";
+import { useLoginContextKey } from "@/lib/use-login-context";
 import { useRentedWorkspaces } from "./use-rented-workspaces";
+import type { ClientRentalSummary } from "@/lib/client-rentals";
+import { ClientRentalHistory } from "./rental-records";
 import { RentedWorkspaces } from "./my-rentals";
 import { DashboardDataProvider, useDashboardData } from "../dashboard-data";
 import { ShareConnectDialog } from "../share-connect-dialog";
@@ -7,10 +10,9 @@ import { canConnectShare } from "@/lib/share-onboarding";
 import type { DashboardClient } from "@/lib/types";
 
 import * as React from "react";
-import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Button, toast } from "@heroui/react";
-import { RefreshCw } from "lucide-react";
+import { CatalogRefreshButton, MarketRefreshButton } from "../market-refresh-button";
 import { useAuth } from "@/components/auth/auth-provider";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -18,7 +20,6 @@ import { ClientTerminationDialog } from "@/components/market/client-termination-
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { ApiError } from "@/lib/api";
 import { getClientSellerSummary, getCurrentClientSellerItems, type ClientSellerSummary } from "@/lib/client-seller-summary";
-import { clientMarketTenantHref } from "@/lib/dashboard-nav";
 import {
   getOnlineListings,
   getOwnedOnlineListings,
@@ -43,6 +44,7 @@ export function OnlineClientMarket() {
   const { session, loading } = useAuth();
   const { remembered, remember, hydrated } = useMarketTabPreference("client");
   const actor = session?.authenticated ? session.user?.id : undefined;
+  const login = useLoginContextKey();
   const [pageActor, setPageActor] = React.useState(actor);
   React.useEffect(() => {
     if (loading || pageActor === actor) return;
@@ -54,7 +56,7 @@ export function OnlineClientMarket() {
   if (loading || !hydrated || pageActor !== actor) return null;
   return (
     <OnlineMarketView
-      key={actor || "guest"}
+      key={JSON.stringify([actor, login])}
       actor={actor}
       canAudit={!!actor && session?.canAuditClientMarket === true}
       rememberedWorkspace={remembered}
@@ -211,7 +213,7 @@ function OnlineMarketView({
     rememberWorkspace(next);
     updateSearch((search) => {
       search.set("view", next);
-      for (const key of ["tab", "provider", "focus", "add", "installation"]) search.delete(key);
+      for (const key of ["tab", "provider", "focus", "add", "installation", "recordId", "section", "scope"]) search.delete(key);
     });
   }
 
@@ -227,6 +229,14 @@ function OnlineMarketView({
   }, [recent]);
   const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
   const rentedIds = new Set(rentals.rows.map(lease => lease.installationId));
+  const [index, setIndex] = React.useState<ClientRentalSummary[]>();
+  // The workspace API keeps leases during cleanup. Personal history already
+  // includes those records from the instant service ends.
+  const currentRows = rentals.rows.filter(row => !["ending", "cleaning", "released"].includes(row.state));
+  const live = new Set(currentRows.map(row => row.leaseId));
+  const missing = rentals.loading ? [] : (index ?? [])
+    .filter(row => !row.installationId || !live.has(row.installationId))
+    .sort((a, b) => Number(a.attention === "none") - Number(b.attention === "none"));
   const available = (catalog ?? []).filter(listing => !rentedIds.has(listing.installationId));
   const selectCatalogScope = (selected: boolean) => {
     rememberWorkspace("catalog");
@@ -259,27 +269,17 @@ function OnlineMarketView({
   ];
   const viewError = loadError?.view === view ? loadError.message : "";
 
+  if (!authenticated && params.get("scope") === "mine") return (
+    <div className="mx-auto py-12"><Button onPress={() => window.dispatchEvent(new Event("router-open-login"))}>{t("nav.login")}</Button></div>
+  );
   return (
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-        {authenticated ? (
+      {workspaceItems.length > 1 && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
           <SegmentedControl value={view} onChange={selectWorkspace} ariaLabel={t("clientMarket.shop.workspaceLabel")} size="sm" items={workspaceItems} />
-        ) : (
-          <h2 className="text-sm font-semibold text-foreground">{t("clientMarket.shop.catalog")}</h2>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          {authenticated ? (
-            <Link href={clientMarketTenantHref()} className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs font-medium text-accent hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-              {t("clientMarket.shop.myRentals")}
-            </Link>
-          ) : null}
-          {view !== "audit" ? (
-            <Button isIconOnly size="sm" variant="ghost" className="h-9" aria-label={t("common.reload")} isDisabled={loadingView === view} onPress={reload}>
-              <RefreshCw className={loadingView === view ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"} aria-hidden />
-            </Button>
-          ) : null}
+          {view === "selling" && <MarketRefreshButton busy={loadingView === view} onRefresh={reload} />}
         </div>
-      </div>
+      )}
       {view !== "audit" ? checkout.pendingBanner : null}
       {viewError || (view === "selling" && summaryFailed && sellerSummary === null) ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
@@ -306,34 +306,38 @@ function OnlineMarketView({
           terminations={terminations}
           onTerminationOpen={openTermination}
         /> : null
-      ) : catalog || !viewError ? (
-        <ShopCatalog
-          mine={authenticated ? {
-            selected: mine, count: rentals.rows.length, select: showMine,
-            leave: () => selectCatalogScope(false),
-            content: <DashboardDataProvider enabled>
-              <MarketWorkspaces model={rentals} recent={recent} />
-            </DashboardDataProvider>,
-          } : undefined}
-          listings={shopListings}
-          loaded={mine || (catalog !== null && (!authenticated || !rentals.loading))}
-          authenticated={authenticated}
-          busy={checkout.busy}
-          onRent={checkout.open}
-          terminations={terminations}
-          onTerminationOpen={openTermination}
-          focusId={focusId}
-          searchParams={params}
-          updateSearch={updateSearch}
-          providerNotice={providerId ? (
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-1.5 text-sm">
-              <span>{t("providers.marketFilter.client")}</span>
-              <Button size="sm" variant="ghost" className="h-9" onPress={() => updateSearch((next) => next.delete("provider"))}>
-                {t("providers.marketFilter.clear")}
-              </Button>
-            </div>
-          ) : null}
-        />
+      ) : mine || catalog || !viewError ? (
+        <DashboardDataProvider enabled={mine}>
+          <ShopCatalog
+            refreshButton={<CatalogRefreshButton busy={loadingView === view} onRefresh={reload} />}
+            mine={authenticated ? {
+              selected: mine, count: currentRows.length + missing.length, select: showMine,
+              leave: () => selectCatalogScope(false),
+              content: <>
+                <MarketWorkspaces model={{ ...rentals, rows: currentRows }} recent={recent} missing={missing} index={index} onChanged={reload} />
+                <ClientRentalHistory revision={reloadVersion} onChanged={reload} onTerminationOpen={openTermination} onIndex={setIndex} />
+              </>,
+            } : undefined}
+            listings={shopListings}
+            loaded={mine || (catalog !== null && (!authenticated || !rentals.loading))}
+            authenticated={authenticated}
+            busy={checkout.busy}
+            onRent={checkout.open}
+            terminations={terminations}
+            onTerminationOpen={openTermination}
+            focusId={focusId}
+            searchParams={params}
+            updateSearch={updateSearch}
+            providerNotice={providerId ? (
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-1.5 text-sm">
+                <span>{t("providers.marketFilter.client")}</span>
+                <Button size="sm" variant="ghost" className="h-9" onPress={() => updateSearch((next) => next.delete("provider"))}>
+                  {t("providers.marketFilter.clear")}
+                </Button>
+              </div>
+            ) : null}
+          />
+        </DashboardDataProvider>
       ) : null}
       {view !== "audit" && terminationWork.error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-danger">
@@ -342,6 +346,7 @@ function OnlineMarketView({
         </div>
       ) : null}
       <ClientTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
+        reload();
         setAuditRevision((version) => version + 1);
         if (view !== "audit") void terminationWork.refresh(true);
       }} />
@@ -350,7 +355,10 @@ function OnlineMarketView({
   );
 }
 
-function MarketWorkspaces({ model, recent }: {
+function MarketWorkspaces({ model, recent, missing, index, onChanged }: {
+  missing: ClientRentalSummary[];
+  index?: ClientRentalSummary[];
+  onChanged: () => void;
   model: ReturnType<typeof useRentedWorkspaces>;
   recent: string;
 }) {
@@ -360,14 +368,16 @@ function MarketWorkspaces({ model, recent }: {
   const clients = new Map(data?.clients.map(client => [client.installation.id, client]));
   const shares = (data?.shares ?? []).filter(share => canConnectShare(share) && model.rows.some(row => row.shareIds?.includes(share.shareId)));
   const connect = shares.find(share => share.shareId === connectId) ?? null;
-  const rows = model.rows.slice().sort((a, b) => Number(b.leaseId === recent) - Number(a.leaseId === recent));
-  if (!rows.length && !model.loading && !model.failed) {
-    if (recent) return <p role="status">{t("common.loading")}</p>;
-    return <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("clientMarket.mine.none")}</p>;
-  }
+  const attention = new Set(index?.filter(row => row.attention !== "none").map(row => row.installationId));
+  const rank = (id: string) => attention.has(id) ? 2 : Number(id === recent);
+  const rows = model.rows.slice().sort((a, b) => rank(b.leaseId) - rank(a.leaseId));
+  const empty = !rows.length && !missing.length && !model.loading && !model.failed && !!index;
   return <>
-    <RentedWorkspaces model={{ ...model, rows, highlight: recent }} clients={clients}
+    <RentedWorkspaces market={{ missing, index, onChanged }} model={{ ...model, rows, highlight: recent }} clients={clients}
       shares={shares} connect={item => setConnectId(item.shareId)} />
+    {empty && <p role="status" className="rounded-md border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-600">
+      {t(recent ? "common.loading" : "clientMarket.mine.none")}
+    </p>}
     <ShareConnectDialog share={connect} open={!!connect} onOpenChange={open => { if (!open) setConnectId(""); }} />
   </>;
 }

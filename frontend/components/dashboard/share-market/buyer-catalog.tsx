@@ -7,7 +7,7 @@ import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import Link from "next/link";
 import { Alert, Button, Drawer, toast } from "@heroui/react";
-import { MessageCircle } from "lucide-react";
+import { MessageCircle, Settings2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientChat } from "@/components/chat/client-chat";
 import { ProviderContactsList } from "@/components/common/provider-contacts";
@@ -24,7 +24,7 @@ import { shareMarketTenantHref } from "@/lib/dashboard-nav";
 import type { MessageKey } from "@/lib/i18n";
 import type { MarketEligibility, ShareMarketCatalog, ShareMarketListing, ShareProviderCategory, ShareMarketSeat } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { formatSeatPrice, formatSeatQuota, isSeatIdle, marketProviderStatusView } from "./market-utils";
+import { formatSeatPrice, formatSeatQuota, isSeatIdle, marketProviderStatusView, subscriptionStatusKey } from "./market-utils";
 import {
   catalogOwnerOptions,
   filterMarketListings,
@@ -38,7 +38,14 @@ import {
   type MarketCatalogSort,
   type ShareSeatBuyerAction,
 } from "./buyer-catalog-utils";
+import { useShareRentals } from "./use-share-rentals";
+import { ShareRentalHistory } from "./share-rental-history";
+import { rentalPrice } from "./rental-controls";
+import { rentalTermText } from "./share-rental-detail";
+import { needsRentalAttention } from "./subscription-utils";
+import { scrollToRentalHistory } from "@/lib/rental-navigation";
 import { ClientShareRecoveryCards, useCatalogRentals } from "../client-share-market";
+import { CatalogRefreshButton } from "../market-refresh-button";
 import { DashboardDataProvider, useDashboardData } from "../dashboard-data";
 import { ShareCard } from "../share-card";
 import { ShareEditDialog } from "../share-edit-dialog";
@@ -186,6 +193,8 @@ export function ShareMarketBuyerCatalog({
   onInteractionChange,
   onSwitchSelling,
   rememberCatalog,
+  refreshing = false,
+  onRefresh = onChanged,
 }: {
   catalog: ShareMarketCatalog;
   authed: boolean;
@@ -195,6 +204,8 @@ export function ShareMarketBuyerCatalog({
   onChanged: () => Promise<void> | void;
   onInteractionChange?: (active: boolean) => void;
   onSwitchSelling?: () => void;
+  refreshing?: boolean;
+  onRefresh?: () => void;
   rememberCatalog?: (view: "catalog") => void;
 }) {
   const { locale, t } = useLocaleText();
@@ -213,13 +224,17 @@ export function ShareMarketBuyerCatalog({
   const focusOpened = React.useRef<string | undefined>(undefined);
 
   const rentals = useCatalogRentals();
-  const [rememberedMine, rememberMine] = useCatalogMinePreference("share", session?.user?.id);
+  const [rememberedMine, rememberMine, scopeReady] = useCatalogMinePreference("share", session?.user?.id);
   const [selection, selectMine] = React.useState(() => {
     if (typeof window === "undefined") return undefined;
     const params = new URLSearchParams(window.location.search);
     return params.has("scope") ? params.get("scope") === "mine" : undefined;
   });
   const mine = authed && (selection ?? (!focusedShareId && !marketProviderId && rememberedMine));
+  const leases = useShareRentals(mine, rentals.revision);
+  React.useEffect(() => {
+    if (mine && leases.ready) scrollToRentalHistory("share-rental-history");
+  }, [mine, leases.ready]);
   const setMine = React.useCallback((selected: boolean) => {
     selectMine(selected);
     rememberCatalog?.("catalog");
@@ -227,6 +242,8 @@ export function ShareMarketBuyerCatalog({
     replaceCurrentSearch(params => {
       params.set("view", "catalog");
       params.delete("focus");
+      params.delete("section");
+      params.delete("subscriptionId");
       if (selected) params.set("scope", "mine");
       else params.delete("scope");
     });
@@ -350,6 +367,7 @@ export function ShareMarketBuyerCatalog({
     }
   };
 
+  if (authed && !scopeReady) return null;
   return (
     <div className="grid min-w-0 gap-4">
       {!mine && marketProviderId ? (
@@ -358,33 +376,40 @@ export function ShareMarketBuyerCatalog({
           <Button size="sm" variant="ghost" className="h-9" onPress={() => { setPage(1); onClearMarketProvider?.(); }}>{t("providers.marketFilter.clear")}</Button>
         </div>
       ) : null}
-      <MarketListingFilters
-        mine={authed ? { selected: mine, count: rentedIds.size, select: () => { setMine(true); rentals.retry(); } } : undefined}
-        listings={providerListings}
-        matchingListings={matching}
-        family={family}
-        query={query}
-        owners={owners}
-        ownerOptions={catalogOwnerOptions(providerListings)}
-        onFamilyChange={(next) => { setMine(false); setRecent(""); setFamily(next); setPage(1); }}
-        onQueryChange={(next) => { setQuery(next); setPage(1); }}
-        onOwnersChange={(next) => { setOwners(next); setPage(1); }}
-        rentableOnly={rentableOnly}
-        onRentableOnlyChange={(next) => { setRentableOnly(next); setPage(1); }}
-        sort={sort}
-        onSortChange={(next) => { setSort(next); setPage(1); }}
-        providerRanking={catalog.recommendationMode === "on"}
-      />
+      {/* Retain the last snapshot between tabs, polling only in Mine. */}
+      <DashboardDataProvider enabled={mine}>
+        <MarketListingFilters
+          refreshButton={<CatalogRefreshButton busy={refreshing} onRefresh={() => {
+            if (authed) rentals.retry();
+            onRefresh();
+          }} />}
+          mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); } } : undefined}
+          listings={providerListings}
+          matchingListings={matching}
+          family={family}
+          query={query}
+          owners={owners}
+          ownerOptions={catalogOwnerOptions(providerListings)}
+          onFamilyChange={(next) => { setMine(false); setRecent(""); setFamily(next); setPage(1); }}
+          onQueryChange={(next) => { setQuery(next); setPage(1); }}
+          onOwnersChange={(next) => { setOwners(next); setPage(1); }}
+          rentableOnly={rentableOnly}
+          onRentableOnlyChange={(next) => { setRentableOnly(next); setPage(1); }}
+          sort={sort}
+          onSortChange={(next) => { setSort(next); setPage(1); }}
+          providerRanking={catalog.recommendationMode === "on"}
+        />
 
-      {error && !detail && !checkout.interactionActive ? <Alert status="danger">{error}</Alert> : null}
-      {!mine && missingFocusedListing && (!authed || (focusedRental?.shareId === focusedShareId && !rentalListing)) ? (
-        <Alert status="warning">{t("shareMarket.catalog.focusUnavailable")}</Alert>
-      ) : null}
-      {mine ? (
-        <DashboardDataProvider enabled>
-          <RentedShares ids={rentedIds} recent={recent} onChanged={onChanged} />
-        </DashboardDataProvider>
-      ) : paged.items.length ? (
+        {error && !detail && !checkout.interactionActive ? <Alert status="danger">{error}</Alert> : null}
+        {!mine && missingFocusedListing && (!authed || (focusedRental?.shareId === focusedShareId && !rentalListing)) ? (
+          <Alert status="warning">{t("shareMarket.catalog.focusUnavailable")}</Alert>
+        ) : null}
+        {mine && <>
+          <RentedShares ids={rentedIds} model={leases} recent={recent} onChanged={onChanged} />
+          <ShareRentalHistory model={leases} onChanged={() => { rentals.retry(); return onChanged(); }} />
+        </>}
+      </DashboardDataProvider>
+      {mine ? null : paged.items.length ? (
         <>
           <p aria-live="polite" className="text-xs tabular-nums text-slate-600">{t("shareMarket.catalog.listingCount", { count: filtered.length })}</p>
           <div className={MARKET_SHARE_CARD_GRID_CLASS}>
@@ -502,34 +527,70 @@ export function ShareMarketBuyerCatalog({
   );
 }
 
-function RentedShares({ ids, recent, onChanged }: {
+function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
+  model: ReturnType<typeof useShareRentals>;
   ids: Set<string>;
   recent: string;
   onChanged: () => Promise<void> | void;
 }) {
-  const { t } = useLocaleText();
-  const { data, loading, error, refresh } = useDashboardData();
+  const { locale, t } = useLocaleText();
+  const { data, stale, error, refresh } = useDashboardData();
   const rentals = useCatalogRentals();
   const [viewId, setViewId] = React.useState("");
   const [connectId, setConnectId] = React.useState("");
+  const ids = model.ready && !model.failed ? new Set(model.active.keys()) : fallbackIds;
+  const rank = (id: string) => {
+    const lease = model.active.get(id);
+    return lease && needsRentalAttention(lease) ? 2 : Number(id === recent);
+  };
   const shares = (data?.shares ?? []).filter(share => ids.has(share.shareId))
-    .sort((a, b) => Number(b.shareId === recent) - Number(a.shareId === recent));
+    .sort((a, b) => rank(b.shareId) - rank(a.shareId));
   const connect = shares.find(share => share.shareId === connectId && canConnectShare(share)) ?? null;
   const view = shares.find(share => share.shareId === viewId) ?? null;
+  // An absent snapshot is not evidence that a rented Share is missing.
+  const resolving = !error && (!data || stale);
+  const waitingForRentals = !ids.size && !model.ready && !model.failed;
+  if (!shares.length && (resolving || waitingForRentals)) {
+    return <div className={MARKET_SHARE_CARD_GRID_CLASS} role="status" aria-label={t("common.loading")}>
+      {Array.from({ length: Math.min(ids.size || 1, 4) }, (_, index) => (
+        <div key={index} aria-hidden className="h-56 rounded-xl border border-slate-200 bg-slate-50 motion-safe:animate-pulse" />
+      ))}
+    </div>;
+  }
   return <>
     {error && <Alert status="warning">{t("clientShares.loadError")} <Button variant="outline" onPress={() => void refresh()}>{t("common.retry")}</Button></Alert>}
-    {!shares.length && (loading || rentals.loading) && <p role="status">{t("common.loading")}</p>}
-    {recent && !ids.has(recent) && !loading && !rentals.loading && !rentals.failed &&
+    {recent && !ids.has(recent) && !resolving && !rentals.loading && !rentals.failed &&
       <p role="status" className="text-sm text-slate-600">{t("onboard.sync")}</p>}
-    {!recent && !ids.size && !loading && !rentals.loading && !rentals.failed && !error && (
+    {!recent && !ids.size && !resolving && model.ready && !model.failed && !rentals.failed && !error && (
       <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareMarket.catalog.mineEmpty")}</p>
     )}
     {shares.length > 0 && <div className={MARKET_SHARE_CARD_GRID_CLASS}>
-      {shares.map(share => <ShareCard key={share.shareId} standalone highlighted={share.shareId === recent} share={share}
-        onOpen={item => setViewId(item.shareId)} onEdit={item => setViewId(item.shareId)}
-        onConnect={item => setConnectId(item.shareId)} />)}
+      {shares.map(share => {
+        const lease = model.active.get(share.shareId);
+        return <ShareCard key={share.shareId} standalone highlighted={share.shareId === recent} share={share}
+          onOpen={item => setViewId(item.shareId)} onEdit={item => setViewId(item.shareId)}
+          onConnect={item => setConnectId(item.shareId)}
+          rentalFooter={lease && <div data-no-row-drawer className="flex min-w-0 flex-wrap items-center justify-between gap-1 border-t border-slate-200 pt-2">
+            <div className="grid min-w-0 flex-1 gap-0.5 text-[11px] text-slate-600">
+              <span className="font-semibold text-slate-900">{rentalPrice(lease, locale, t)}</span>
+              <span>{rentalTermText(lease, locale, t)}</span>
+              {needsRentalAttention(lease) && <span className="text-amber-800">{t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>}
+            </div>
+            <Button size="sm" variant="outline" className="h-9" onPress={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })}>
+              <Settings2 className="size-3.5" aria-hidden />{t("onboard.manage")}
+            </Button>
+          </div>} />;
+      })}
     </div>}
-    <ClientShareRecoveryCards rentalsOnly knownShareIds={shares.map(share => share.shareId)} />
+    {!resolving && <>
+      {[...model.active.values()].filter(lease => !shares.some(s => s.shareId === lease.shareId)
+        && !rentals.entries.some(item => item.shareId === lease.shareId)).map(lease =>
+        <div key={lease.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-input p-3 text-sm">
+          <span className="min-w-0 flex-1 break-all">{lease.subdomain || lease.shareId} · {t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
+          <Button size="sm" variant="outline" onPress={() => rentals.open({ shareId: lease.shareId, subscriptionId: lease.id })}>{t("onboard.manage")}</Button>
+        </div>)}
+      <ClientShareRecoveryCards rentalsOnly knownShareIds={shares.map(share => share.shareId)} />
+    </>}
     <ShareEditDialog share={view} onClose={() => setViewId("")} onSaved={async () => { await refresh(); await onChanged(); }} />
     <ShareConnectDialog share={connect} open={!!connect} onOpenChange={open => { if (!open) setConnectId(""); }} />
   </>;
