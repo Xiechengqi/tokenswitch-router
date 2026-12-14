@@ -858,8 +858,11 @@ export function listViewerShares(
   );
   const seen = new Set<string>();
   return shares.filter((share) => {
-    if (seen.has(share.shareId)) return false;
+    // A host may carry another user's private Shares. Explicit denial also
+    // takes precedence over a stale configured route after a grant is revoked.
+    if (share.canConnect === false || seen.has(share.shareId)) return false;
     const mine =
+      (share.canConnect === true && !share.freeAccess) ||
       hostedShareIds.has(share.shareId) ||
       shareBelongsToViewer(share, viewerEmail, explicitlyRoutedShareIds, nowMs);
     if (!mine) return false;

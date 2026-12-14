@@ -450,6 +450,43 @@ if (captureScreenshots) await mkdir(artifacts, { recursive: true });
     assert.ok(await row.locator("td").first().evaluate(cell => cell.clientWidth > 110));
     if (captureScreenshots) await page.screenshot({path: artifacts + "/mobile-account.png"});
     assert.equal(await enter.getAttribute("href"), "/?tab=mine&focusKind=clientLease&focusId=lease-2&action=workspace");
+    // A grantee can switch views without leaving Mine or exposing other
+    // Shares on the same Client, including when the public row was collapsed.
+    const now = new Date().toISOString();
+    const ownerEmail = "seller@example.com";
+    const installation = {id:"host", ownerEmail, platform:"linux", appVersion:"1.0.0", createdAt:now, lastSeenAt:now};
+    const shared = {shareId:"allowed", shareName:"Allowed", installationId:"host", subdomain:"allowed",
+      ownerEmail, canManage:false, canConnect:true, shareStatus:"active", isOnline:true, routeState:"active",
+      appType:"codex", support:{codex:true}, createdAt:now, expiresAt:"2099-01-01T00:00:00Z",
+      parallelLimit:1, tokenLimit:100, onlineRate24h:100,
+      userGrants:{"buyer@example.com":{email:"buyer@example.com",role:"shareto",active:true,policy:{tokenPeriod:"day"}}}};
+    await page.route("**/v1/dashboard", route => route.fulfill({json:{
+      generatedAt:now, clients:[{installation, shareIds:["allowed","private"], shareCount:2}],
+      shares:[shared, {...shared,shareId:"private",shareName:"Private",subdomain:"private",canConnect:false,userGrants:{}}],
+      map:{countries:[]}, mapDisplay:{}, stats:{clients:1,activeShares:2,totalActiveRequests:0},
+    }}));
+    await page.evaluate(() => localStorage.setItem("tokenswitch_router_client_expanded_v2", "[]"));
+    await page.goto(baseUrl + "/?tab=mine&testLocale=en");
+    const host = page.locator("#dashboard-client-host");
+    const card = page.locator('[data-share-id="allowed"]');
+    const denied = page.locator('[data-share-id="private"]');
+    await host.locator('[data-share-id="allowed"]').waitFor();
+    assert.equal(await denied.count(), 0);
+    const views = page.getByRole("group", {name:"View", exact:true});
+    await views.getByRole("button", {name:"Share",exact:true}).click();
+    await host.waitFor({state:"detached"});
+    await card.waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("tab"), "mine");
+    assert.equal(await denied.count(), 0);
+    await views.getByRole("button", {name:"Client",exact:true}).click();
+    await host.locator('[data-share-id="allowed"]').waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("tab"), "mine");
+    await host.locator("[aria-expanded][aria-controls='dashboard-client-host-shares']").click();
+    await card.waitFor({state:"detached"});
+    await page.getByRole("textbox", {name:"Search client, share"}).fill("host");
+    await card.waitFor();
+    assert.equal(await denied.count(), 0);
+    console.log("PASS Mine groups granted Shares under the host and switches views in place");
     listing.owned = false;
     authenticated = false;
     await page.goto(baseUrl + "/client-market/?testLocale=zh-CN&country=JP");

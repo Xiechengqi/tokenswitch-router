@@ -21,6 +21,7 @@ import {
   BOARD_VIEWS,
   boardProviderTabs,
   boardViewFrom,
+  groupSharesByClient,
   matchesProvider,
   rentableFirst,
   shareBoardState,
@@ -85,9 +86,7 @@ import {
   windowHasMineClientListTab,
   windowSearchString,
   type ClientListTab,
-  type DraftModelRoute,
 } from "@/lib/model-routing";
-import type { UserModelRoutingShare } from "@/lib/types";
 
 function sortShares(shares: ShareView[]) {
   return [...shares].sort((left, right) => {
@@ -241,6 +240,20 @@ function ClientChatButton({ client }: { client: DashboardClient }) {
   );
 }
 
+function clientMatchesQuery(client: DashboardClient, query: string) {
+  return includesQuery([
+    client.installation.id,
+    client.installation.ownerEmail,
+    client.installation.countryCode,
+    client.installation.region,
+    client.installation.platform,
+    client.installation.appVersion,
+    client.clientTunnel?.subdomain,
+    client.clientTunnel?.tunnelUrl,
+    client.clientTunnel?.ownerEmail,
+  ], query);
+}
+
 function shareMatchesQuery(share: ShareView, query: string) {
   const runtimes = Object.values(share.appRuntimes || {});
   const providers = Object.values(share.appProviders || {}).flat();
@@ -273,18 +286,12 @@ const ShareScroller = React.memo(function ShareScroller({
   onOpenShare,
   onEditShare,
   onConnectShare,
-  routingShareById,
-  modelRoutesByShareId,
-  onAddModelRoute,
 }: {
   shares: ShareView[];
   totalCount?: number;
   onOpenShare: (share: ShareView) => void;
   onEditShare: (share: ShareView) => void;
   onConnectShare: (share: ShareView) => void;
-  routingShareById?: ReadonlyMap<string, UserModelRoutingShare>;
-  modelRoutesByShareId?: ReadonlyMap<string, DraftModelRoute[]>;
-  onAddModelRoute?: (shareId: string) => void;
 }) {
   const { t } = useLocaleText();
   if (!shares.length) return <EmptyBlock>{t("dashboard.noLinkedShares")}</EmptyBlock>;
@@ -322,9 +329,6 @@ const ShareScroller = React.memo(function ShareScroller({
               onOpen={onOpenShare}
               onEdit={onEditShare}
               onConnect={onConnectShare}
-              directApiUrl={routingShareById?.get(share.shareId)?.directApiUrl}
-              modelRoutes={modelRoutesByShareId?.get(share.shareId)}
-              onAddModelRoute={onAddModelRoute}
             />
           ))}
         </div>
@@ -340,9 +344,6 @@ function ClientCard({
   onOpenShare,
   onEditShare,
   onConnectShare,
-  routingShareById,
-  modelRoutesByShareId,
-  onAddModelRoute,
   expanded,
   onToggleExpanded,
   onOpenSubdomainChange,
@@ -355,9 +356,6 @@ function ClientCard({
   onOpenShare: (share: ShareView) => void;
   onEditShare: (share: ShareView) => void;
   onConnectShare: (share: ShareView) => void;
-  routingShareById?: ReadonlyMap<string, UserModelRoutingShare>;
-  modelRoutesByShareId?: ReadonlyMap<string, DraftModelRoute[]>;
-  onAddModelRoute?: (shareId: string) => void;
   expanded: boolean;
   onToggleExpanded?: () => void;
   onOpenSubdomainChange?: () => void;
@@ -570,9 +568,6 @@ function ClientCard({
               onOpenShare={onOpenShare}
               onEditShare={onEditShare}
               onConnectShare={onConnectShare}
-              routingShareById={routingShareById}
-              modelRoutesByShareId={modelRoutesByShareId}
-              onAddModelRoute={onAddModelRoute}
             />
           )}
         </div>
@@ -776,37 +771,43 @@ export function ClientBoard({
   );
   const orphanShares = React.useMemo(() => sortShares(shares.filter((share) => !linkedShareIds.has(share.shareId))), [linkedShareIds, shares]);
 
+  // The Client hosting each Share, for region filters and host-name search.
+  const hostByShareId = React.useMemo(() => {
+    const hosts = new Map<string, DashboardClient>();
+    for (const client of sortedClients) {
+      for (const shareId of client.shareIds || []) {
+        if (!hosts.has(shareId)) hosts.set(shareId, client);
+      }
+    }
+    for (const share of shares) {
+      const host = share.installationId && clientById.get(share.installationId);
+      if (host) hosts.set(share.shareId, host);
+    }
+    return hosts;
+  }, [clientById, shares, sortedClients]);
+  const mineGroups = React.useMemo(() => groupSharesByClient(mineShares, hostByShareId), [mineShares, hostByShareId]);
+  const personal = statusFilter === "mine";
+  const scopedShares = React.useCallback((client: DashboardClient) => personal
+    ? mineGroups.byClient.get(client.installation.id) ?? []
+    : sharesForClient(client), [personal, mineGroups, sharesForClient]);
+
   const regions = React.useMemo(() => Array.from(new Set(
     clients.map((client) => client.installation.countryCode || client.installation.region || "").filter(Boolean),
   )).sort((left, right) => left.localeCompare(right)), [clients]);
   const stableStateRanks = useStableOperationalRanks(sortedClients.map((client) => ({
     id: client.installation.id,
-    state: clientOperationalSummary(client, sharesForClient(client)).state,
+    state: clientOperationalSummary(client, scopedShares(client)).state,
   })));
 
   const clientRowsBase = React.useMemo(() => {
-    if (statusFilter === "mine" || boardView !== "client") return [];
+    if (boardView !== "client") return [];
     const normalizedQuery = query.trim().toLocaleLowerCase();
     const stableOrder = new Map(sortedClients.map((client, index) => [client.installation.id, index]));
     const rows = sortedClients
+      .filter(client => !personal || mineGroups.byClient.has(client.installation.id))
       .map((client) => {
-        const allShares = sharesForClient(client);
-        const clientMatch =
-          !normalizedQuery ||
-          includesQuery(
-            [
-              client.installation.id,
-              client.installation.ownerEmail,
-              client.installation.countryCode,
-              client.installation.region,
-              client.installation.platform,
-              client.installation.appVersion,
-              client.clientTunnel?.subdomain,
-              client.clientTunnel?.tunnelUrl,
-              client.clientTunnel?.ownerEmail,
-            ],
-            normalizedQuery,
-          );
+        const allShares = scopedShares(client);
+        const clientMatch = personal || !normalizedQuery || clientMatchesQuery(client, normalizedQuery);
         const matchedShares = clientMatch
           ? allShares
           : allShares.filter((share) => shareMatchesQuery(share, normalizedQuery));
@@ -821,6 +822,8 @@ export function ClientBoard({
         };
       })
       .filter((row) => {
+        // Mine is filtered once, before its visible Shares are grouped below.
+        if (personal) return true;
         if (normalizedQuery && row.shares.length === 0 && !row.clientMatch) return false;
         const region = row.client.installation.countryCode || row.client.installation.region || "";
         if (regionFilters.length > 0 && !regionFilters.includes(region)) return false;
@@ -874,7 +877,9 @@ export function ClientBoard({
     issuesOnly,
     query,
     regionFilters,
-    sharesForClient,
+    scopedShares,
+    personal,
+    mineGroups,
     sortOrder,
     sortedClients,
     stableStateRanks,
@@ -890,25 +895,15 @@ export function ClientBoard({
       : sortedClients.map((client) => clientOperationalSummary(client, sharesForClient(client)).state);
     return {
       all: states.length,
-      mine: mineShares.length + recoveryShareCount + workspaceCount,
+      mine: (boardView === "client" ? mineGroups.byClient.size + mineGroups.unlinked.length : mineShares.length) + recoveryShareCount + workspaceCount,
       online: states.filter((state) => state === "online").length,
       reconnecting: states.filter((state) => state === "reconnecting").length,
       degraded: states.filter((state) => state === "degraded").length,
       offline: states.filter((state) => state === "offline").length,
       issues: states.filter((state) => state !== "online").length,
     };
-  }, [workspaceCount, boardView, mineShares.length, recoveryShareCount, shares, sharesForClient, sortedClients]);
+  }, [workspaceCount, boardView, mineGroups, mineShares.length, recoveryShareCount, shares, sharesForClient, sortedClients]);
 
-  // The Client hosting each Share, for region filters and host-name search.
-  const hostByShareId = React.useMemo(() => {
-    const hosts = new Map<string, DashboardClient>();
-    for (const client of sortedClients) {
-      for (const shareId of client.shareIds || []) {
-        if (!hosts.has(shareId)) hosts.set(shareId, client);
-      }
-    }
-    return hosts;
-  }, [sortedClients]);
   const shareInRegion = React.useCallback((share: ShareView) => {
     if (!regionFilters.length) return true;
     const host = hostByShareId.get(share.shareId);
@@ -921,10 +916,15 @@ export function ClientBoard({
     if (statusFilter !== "mine") return [];
     const normalizedQuery = query.trim().toLocaleLowerCase();
     return sortShareList(
-      mineShares.filter((share) => (!normalizedQuery || shareMatchesQuery(share, normalizedQuery)) && shareInRegion(share)),
+      mineShares.filter((share) => {
+        if (!shareInRegion(share)) return false;
+        if (!normalizedQuery || shareMatchesQuery(share, normalizedQuery)) return true;
+        const host = hostByShareId.get(share.shareId);
+        return host && clientMatchesQuery(host, normalizedQuery);
+      }),
       sortOrder,
     );
-  }, [mineShares, query, shareInRegion, sortOrder, statusFilter]);
+  }, [hostByShareId, mineShares, query, shareInRegion, sortOrder, statusFilter]);
 
   // Share view: every Share, those of each Client in board order, then the unlinked ones.
   const boardSharesBase = React.useMemo(() => {
@@ -985,13 +985,15 @@ export function ClientBoard({
     return target && !visible.includes(target) ? [target, ...visible] : visible;
   }, [mineShares, mineSharesBase, pickShares, rental.pin]);
   const visibleBoardShares = React.useMemo(() => pickShares(boardSharesBase), [boardSharesBase, pickShares]);
-  const visibleOrphanShares = React.useMemo(() => pickShares(orphanSharesBase), [orphanSharesBase, pickShares]);
+  const visibleGroups = React.useMemo(() => groupSharesByClient(visibleMineShares, hostByShareId), [visibleMineShares, hostByShareId]);
+  const visibleOrphanShares = React.useMemo(() => personal && boardView === "client"
+    ? visibleGroups.unlinked : pickShares(orphanSharesBase), [personal, boardView, visibleGroups, orphanSharesBase, pickShares]);
   const clientRows = React.useMemo(
     () => clientRowsBase
-      .map((row) => ({ ...row, shares: pickShares(row.shares) }))
+      .map((row) => ({ ...row, shares: personal ? visibleGroups.byClient.get(row.client.installation.id) ?? [] : pickShares(row.shares) }))
       // A provider tab keeps only the Clients that carry that provider.
-      .filter((row) => !providerFilterActive || row.shares.length > 0),
-    [clientRowsBase, pickShares, providerFilterActive],
+      .filter((row) => (!personal && !providerFilterActive) || row.shares.length > 0),
+    [clientRowsBase, personal, visibleGroups, pickShares, providerFilterActive],
   );
 
   const openClient = React.useCallback((client: DashboardClient) => {
@@ -1021,14 +1023,23 @@ export function ClientBoard({
     // saves are shown inline in the editor, without a second toast lifecycle.
     await Promise.resolve(onChanged?.()).catch(() => undefined);
   }, [onChanged, t]);
+  const [collapsedMine, setCollapsedMine] = React.useState(() => new Set<string>());
   const toggleClientExpanded = React.useCallback((clientId: string) => {
+    if (personal) {
+      setCollapsedMine(current => {
+        const next = new Set(current);
+        if (!next.delete(clientId)) next.add(clientId);
+        return next;
+      });
+      return;
+    }
     setExpandedClientIds((current) => {
       const next = new Set(current ?? (defaultExpandedClientId ? [defaultExpandedClientId] : []));
       if (next.has(clientId)) next.delete(clientId);
       else next.add(clientId);
       return Array.from(next);
     });
-  }, [defaultExpandedClientId, setExpandedClientIds]);
+  }, [defaultExpandedClientId, personal, setExpandedClientIds]);
 
   React.useEffect(() => {
     if (!focus.target || focus.target.source === "client-board" || focus.target.source === "map") return;
@@ -1071,7 +1082,7 @@ export function ClientBoard({
   const currentConnectShare = connectShareId ? shareById.get(connectShareId) || null : null;
   const selectedClientUrl = clientTunnelDisplayUrl(selectedClient?.clientTunnel?.tunnelUrl);
   const selectedClientSummary = selectedClient
-    ? clientOperationalSummary(selectedClient, sharesForClient(selectedClient))
+    ? clientOperationalSummary(selectedClient, scopedShares(selectedClient))
     : null;
   const selectedApi = shareApiParts(selectedShare ?? undefined);
 
@@ -1097,12 +1108,6 @@ export function ClientBoard({
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [filtersOpen]);
 
-  // Rules are edited on the gateway page; this view only reads them for the
-  // route badges on each Share card.
-  const addModelRouteForShare = React.useCallback((shareId: string) => {
-    router.push(gatewayAddRouteHref(shareId));
-  }, [router]);
-
   // Older `?tab=mine&action=add-route` links point here: forward them.
   React.useEffect(() => {
     const shareId = modelRouteDeepLinkShareId(windowSearchString());
@@ -1118,17 +1123,6 @@ export function ClientBoard({
     ),
     [modelRouting.profile?.eligibleShares],
   );
-  const modelRoutesByShareId = React.useMemo(() => {
-    const byShare = new Map<string, DraftModelRoute[]>();
-    for (const route of modelRouting.routes) {
-      for (const shareId of new Set([route.targetShareId, ...(route.candidates || [])])) {
-        const current = byShare.get(shareId) || [];
-        byShare.set(shareId, [...current, route]);
-      }
-    }
-    return byShare;
-  }, [modelRouting.routes]);
-
   const activeFilterCount = regionFilters.length;
   const clientTabs: Array<{ value: ClientListTab; label: string; count: number }> = [
     ...(hasViewerIdentity ? [{ value: "mine" as const, label: t("dashboard.mine"), count: clientSummary.mine }] : []),
@@ -1140,12 +1134,7 @@ export function ClientBoard({
   ];
   const mineIsEmpty = statusFilter === "mine" && mineShares.length + recoveryShareCount + workspaceCount === 0;
   const mineFilterEmpty = statusFilter === "mine" && !mineIsEmpty && visibleMineShares.length === 0;
-  const listsShares = statusFilter === "mine" || boardView === "share";
-  const selectBoardView = (view: BoardView) => {
-    setBoardView(view);
-    // Switching public board views leaves the personal workspace.
-    if (statusFilter === "mine") selectClientListTab("all");
-  };
+  const listsShares = boardView === "share";
   const resetBoardFilters = () => {
     setQuery("");
     selectClientListTab("all");
@@ -1174,7 +1163,7 @@ export function ClientBoard({
                   key={view}
                   type="button"
                   aria-pressed={on}
-                  onClick={() => selectBoardView(view)}
+                  onClick={() => setBoardView(view)}
                   className={cn(
                     "inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary",
                     on ? "bg-white font-medium text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
@@ -1349,17 +1338,41 @@ export function ClientBoard({
       ) : null}
 
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
-        {statusFilter === "mine" ? (
-          visibleMineShares.length ? (
+        {clientRows.length ? (
+          clientRows.map(({ client, shares: visibleShares, allShares }) => {
+            const id = client.installation.id;
+            const forceOpen = hasSearchTerm || providerFilterActive || (personal && visibleShares.some(share => share.shareId === rental.pin));
+            return (
+              <ClientCard
+                key={client.installation.id}
+                client={client}
+                shares={visibleShares}
+                summaryShares={allShares}
+                onOpenClient={openClient}
+                onOpenShare={openShare}
+                onEditShare={openEditShare}
+                onConnectShare={openConnectShare}
+                expanded={forceOpen || (personal ? !collapsedMine.has(id) : expandedClientIdSet.has(id))}
+                onToggleExpanded={forceOpen ? undefined : () => toggleClientExpanded(id)}
+                onOpenSubdomainChange={
+                  canChangeSubdomain(client)
+                    ? () => setSubdomainChangeTargetId(client.installation.id)
+                    : undefined
+                }
+                onOpenLogs={
+                  canViewClientLogs(client) ? () => setLogClientId(client.installation.id) : undefined
+                }
+              />
+            );
+          })
+        ) : personal ? (
+          visibleMineShares.length ? listsShares && (
             <ShareScroller
               shares={visibleMineShares}
               totalCount={mineShares.length}
               onOpenShare={openShare}
               onEditShare={openEditShare}
               onConnectShare={openConnectShare}
-              routingShareById={routingShareById}
-              modelRoutesByShareId={modelRoutesByShareId}
-              onAddModelRoute={addModelRouteForShare}
             />
           ) : workspaces.loading || workspaces.failed || workspaces.pending || (workspaceCount && !mineShares.length) || rental.notice || (recoveryShareCount && mineShares.length === 0) ? null : (
             <EmptyBlock>
@@ -1391,9 +1404,6 @@ export function ClientBoard({
               onOpenShare={openShare}
               onEditShare={openEditShare}
               onConnectShare={openConnectShare}
-              routingShareById={routingShareById}
-              modelRoutesByShareId={modelRoutesByShareId}
-              onAddModelRoute={addModelRouteForShare}
             />
           ) : (
             <EmptyBlock>
@@ -1407,30 +1417,6 @@ export function ClientBoard({
               </div>
             </EmptyBlock>
           )
-        ) : clientRows.length ? (
-          clientRows.map(({ client, shares: visibleShares, allShares }) => (
-            <ClientCard
-              key={client.installation.id}
-              client={client}
-              shares={visibleShares}
-              summaryShares={allShares}
-              onOpenClient={openClient}
-              onOpenShare={openShare}
-              onEditShare={openEditShare}
-              onConnectShare={openConnectShare}
-              // A search or a provider tab is a request to see those Shares: open every card.
-              expanded={hasSearchTerm || providerFilterActive || expandedClientIdSet.has(client.installation.id)}
-              onToggleExpanded={hasSearchTerm || providerFilterActive ? undefined : () => toggleClientExpanded(client.installation.id)}
-              onOpenSubdomainChange={
-                canChangeSubdomain(client)
-                  ? () => setSubdomainChangeTargetId(client.installation.id)
-                  : undefined
-              }
-              onOpenLogs={
-                canViewClientLogs(client) ? () => setLogClientId(client.installation.id) : undefined
-              }
-            />
-          ))
         ) : (
           <EmptyBlock>
             <div className="grid justify-items-center gap-2">
@@ -1566,13 +1552,13 @@ export function ClientBoard({
                   <ClientOnlineHeatmap installationId={selectedClient.installation.id} />
                   <DrawerSection label={t("dashboard.linkedShares")}>
                     <ClientLinkedSharesPanel
-                      shares={sharesForClient(selectedClient)}
+                      shares={scopedShares(selectedClient)}
                       onEdit={openEditShare}
                       t={t}
                     />
                   </DrawerSection>
                   <DrawerSection label={t("dashboard.providers")}>
-                    <ClientProvidersPanel shares={sharesForClient(selectedClient)} />
+                    <ClientProvidersPanel shares={scopedShares(selectedClient)} />
                   </DrawerSection>
                 </div>
               ) : null}
@@ -1661,7 +1647,6 @@ export function ClientBoard({
         commandLabelKey="dashboard.installCommand"
         command={buildClientInstallCommand({
           ownerEmail: session?.user?.email || t("dashboard.installClientCommandOwnerPlaceholder"),
-          passwordPlaceholder: t("dashboard.installClientCommandPasswordPlaceholder"),
         })}
       />
     </section>

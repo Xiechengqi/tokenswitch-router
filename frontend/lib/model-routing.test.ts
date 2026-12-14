@@ -326,6 +326,19 @@ test("mine membership accepts owners, live ShareTo grants, and explicitly routed
   );
 });
 
+test("Mine respects the current access decision before host ownership and saved routes", () => {
+  const ownedHost = { installation: { id: "host", ownerEmail: "viewer@example.com" }, shareIds: ["private"] } as DashboardClient;
+  const items = [
+    { shareId: "private", canConnect: false },
+    { shareId: "revoked", canConnect: false },
+    { shareId: "shared", canConnect: true, freeAccess: false },
+    { shareId: "public", canConnect: true, freeAccess: true },
+    { shareId: "routed", canConnect: true, freeAccess: true },
+  ] as ShareView[];
+  const mine = listViewerShares(items, [ownedHost], "viewer@example.com", new Set(["revoked", "routed"]));
+  assert.deepEqual(mine.map(item => item.shareId), ["shared", "routed"]);
+});
+
 test("the standalone wildcard is accepted but partial patterns are not", () => {
   assert.equal(
     validateModelRoutes([

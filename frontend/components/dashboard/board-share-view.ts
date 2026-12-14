@@ -5,7 +5,7 @@
  */
 import { shareOperationalSummary } from "@/components/dashboard/operational-status";
 import type { ClientListTab } from "@/lib/model-routing";
-import type { PublicProviderIdentity, ShareView } from "@/lib/types";
+import type { DashboardClient, PublicProviderIdentity, ShareView } from "@/lib/types";
 
 export type BoardView = "client" | "share";
 
@@ -72,4 +72,22 @@ export function shareBoardState(share: ShareView) {
 
 export function shareInStatusTab(share: ShareView, tab: ClientListTab) {
   return tab === "all" || tab === "mine" || shareBoardState(share) === tab;
+}
+
+// Group the personal list, never the host's full inventory. Keep filtered
+// order and retain Shares whose Client isn't in this dashboard snapshot.
+export function groupSharesByClient(shares: ShareView[], hosts: ReadonlyMap<string, DashboardClient>) {
+  const byClient = new Map<string, ShareView[]>();
+  const unlinked: ShareView[] = [];
+  for (const share of shares) {
+    const id = hosts.get(share.shareId)?.installation.id;
+    if (!id) {
+      unlinked.push(share);
+      continue;
+    }
+    const group = byClient.get(id);
+    if (group) group.push(share);
+    else byClient.set(id, [share]);
+  }
+  return { byClient, unlinked };
 }

@@ -6,11 +6,12 @@ import {
   ALL_PROVIDERS,
   boardProviderTabs,
   boardViewFrom,
+  groupSharesByClient,
   matchesProvider,
   rentableFirst,
   shareInStatusTab,
 } from "@/components/dashboard/board-share-view";
-import type { ShareView } from "@/lib/types";
+import type { DashboardClient, ShareView } from "@/lib/types";
 
 function share(shareId: string, familyId?: string, overrides: Partial<ShareView> = {}): ShareView {
   return {
@@ -82,4 +83,21 @@ test("the board has a Client/Share view switch, provider tabs and no rentable-on
   assert.match(board, /aria-label=\{t\("dashboard\.providerFilter"\)\}/);
   assert.doesNotMatch(board, /rentableSharesOnly|filterRentableShares/);
   assert.match(board, /rentableFirst\(list\.filter\(\(share\) => matchesProvider\(share, providerFilter\)\), rentableShareIds\)/);
+});
+
+test("Mine groups only the supplied Shares and retains unlinked cards and display order", () => {
+  const host = { installation: { id: "host" }, shareIds: ["a", "private", "b"] } as DashboardClient;
+  const hosts = new Map((host.shareIds ?? []).map(id => [id, host]));
+  const visible = [share("b"), share("unlinked"), share("a")];
+  const groups = groupSharesByClient(visible, hosts);
+  assert.deepEqual([...groups.byClient], [["host", [visible[0], visible[2]]]]);
+  assert.deepEqual(groups.unlinked, [visible[1]]);
+  assert.equal(groupSharesByClient([visible[1]], hosts).byClient.size, 0);
+});
+
+test("Mine keeps direct access in the connection dialog and routing controls off Share cards", () => {
+  const card = readFileSync(new URL("./share-card.tsx", import.meta.url), "utf8");
+  const board = readFileSync(new URL("./client-board.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(card, /directApiUrl|modelRoutes|onAddModelRoute|modelHub\.(directEndpoint|mapModel)/);
+  assert.match(board, /<ShareConnectDialog\b[^>]*directApiUrl=\{routingShareById\.get\(connectShareId\)\?\.directApiUrl\}/);
 });
