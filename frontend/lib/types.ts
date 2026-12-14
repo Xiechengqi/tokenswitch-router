@@ -524,6 +524,7 @@ export type ShareView = {
   freeAccess: boolean;
   subdomain: string;
   canViewSecret?: boolean;
+  canConnect?: boolean;
   /** Server-authorized account display permission; independent of management. */
   canViewAccountIdentity?: boolean;
   canManage?: boolean;

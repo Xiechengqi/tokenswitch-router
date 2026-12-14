@@ -1,5 +1,6 @@
 "use client";
 
+import { canConnectShare } from "@/lib/share-onboarding";
 import { QuotaChargePanel } from "./quota-charge-panel";
 import { ShareRequestMetering } from "./share-request-metering";
 import { getShareRequestMetering } from "@/lib/api";
@@ -332,6 +333,7 @@ export function ShareConnectChip({
   onOpen: (share: ShareView) => void;
   t: TFn;
 }) {
+  if (!canConnectShare(share)) return null;
   // data-no-row-drawer 让外层 <tr onClick> 的 shouldOpenRowDrawer 跳过，避免
   // 点击 chip 又触发 drawer。stopPropagation 已经覆盖了主要路径，data 属性是
   // 二保险（针对 selection / hover 等边角情况）。
@@ -347,7 +349,7 @@ export function ShareConnectChip({
       className="inline-flex h-[22px] items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-300 hover:bg-emerald-100"
     >
       <Link2 className="h-3 w-3" />
-      {t("dashboard.connect")}
+      {t("dashboard.connectAction")}
     </button>
   );
 }
@@ -777,7 +779,7 @@ export function ShareEmailUsagePanel({
           grants={limitGrants}
           valueQuotaStatuses={privateValueStatuses}
           valueQuotaStale={valueStatusesStale}
-          selfContainedValueQuota={!manageValueQuota}
+          selfContainedValueQuota={!share.canManage}
           t={t}
           breakdown={breakdown}
           breakdownRevision={breakdownRevision}
@@ -1467,6 +1469,9 @@ export function ShareUserLimitsTable({
             const grant = grantByEmail.get(row.email.trim().toLowerCase());
             const valueView = valueQuotaView(grant, row.email, valueQuotaStatuses, selfContainedValueQuota);
             const usd = valueView?.enforced;
+            // Public rows omit USD policy. An absent token cap alone cannot
+            // establish that another user's quota is unlimited.
+            const privateLimit = selfContainedValueQuota && !grant && limit == null && !valueView;
             const usdResetsAt = usd?.status?.resetsAtMs;
             const countdown = formatResetCountdown(usd ? (usdResetsAt != null ? new Date(usdResetsAt).toISOString() : null) : row.resetsAt, nowMs);
             const roleTag = userLimitRoleTag(row, grant);
@@ -1581,7 +1586,7 @@ export function ShareUserLimitsTable({
                         <span className="font-medium text-foreground">
                           {quotaPending ? t("quota.awaitingObservation") : formatTokenAmount(used, locale)}
                           {" / "}
-                          {limited ? formatTokenMillions(limit!, locale) : unlimited}
+                          {limited ? formatTokenMillions(limit!, locale) : privateLimit ? "—" : unlimited}
                         </span>
                         <span className="text-muted-foreground">
                           {" · "}

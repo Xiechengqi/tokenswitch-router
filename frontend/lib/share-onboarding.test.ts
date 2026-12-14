@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activeRental, connectHref, readConnectIntent, remember, reminders } from "./share-onboarding";
+import { canConnectShare, activeRental, connectHref, readConnectIntent, remember, reminders } from "./share-onboarding";
+
+test("Share connection follows access even when secret visibility differs", () => {
+  assert.equal(canConnectShare({ canConnect: true, canViewSecret: false }), true);
+  assert.equal(canConnectShare({ canConnect: false, canViewSecret: true }), false);
+  assert.equal(canConnectShare({ canViewSecret: true }), true);
+  assert.equal(canConnectShare({}), false);
+});
 
 test("connection navigation preserves exact identities and ignores unrelated links", () => {
   const href = new URL(connectHref("s&1", "sub/1"), "https://router.example");

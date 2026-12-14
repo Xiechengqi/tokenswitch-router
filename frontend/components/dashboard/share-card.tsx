@@ -1,4 +1,5 @@
 "use client";
+import { canConnectShare } from "@/lib/share-onboarding";
 import { recordShareOnboarding } from "@/lib/api";
 import { shareAccountPresentation } from "./share-account-presentation";
 
@@ -88,6 +89,8 @@ function shouldOpenShareCard(
 export const ShareCard = React.memo(function ShareCard({
   share,
   onOpen,
+  standalone = false,
+  highlighted = false,
   onEdit,
   onConnect,
   directApiUrl,
@@ -95,6 +98,8 @@ export const ShareCard = React.memo(function ShareCard({
   onAddModelRoute,
 }: {
   share: ShareView;
+  standalone?: boolean;
+  highlighted?: boolean;
   onOpen: (share: ShareView) => void;
   onEdit: (share: ShareView) => void;
   onConnect: (share: ShareView) => void;
@@ -189,9 +194,9 @@ export const ShareCard = React.memo(function ShareCard({
   const editPending = share.canManage && share.activeEdit?.status === "pending";
   const editRejected =
     share.canManage && share.activeEdit?.status === "rejected";
-  const focused = focus.isFocused("share", share.shareId);
+  const focused = standalone ? highlighted : focus.isFocused("share", share.shareId);
   const related = focus.isRelated("share", share.shareId);
-  const dimmed = Boolean(focus.target) && !related;
+  const dimmed = !standalone && Boolean(focus.target) && !related;
   const stateTone =
     summary.state === "offline"
       ? "border-rose-200"
@@ -224,22 +229,22 @@ export const ShareCard = React.memo(function ShareCard({
     "inline-flex h-6 max-w-[160px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
 
   const openShareDrawer = React.useCallback(() => {
-    focus.setFocus({
+    if (!standalone) focus.setFocus({
       kind: "share",
       id: share.shareId,
       source: "client-board",
     });
     onOpen(share);
-  }, [focus, onOpen, share]);
+  }, [focus, onOpen, share, standalone]);
 
   React.useEffect(() => {
-    if (!focused || focus.target?.source === "client-board") return;
+    if (!focused || (!standalone && focus.target?.source === "client-board")) return;
     cardRef.current?.scrollIntoView({
       behavior: preferredScrollBehavior(),
       block: "nearest",
       inline: "center",
     });
-  }, [focus.target?.source, focused]);
+  }, [focus.target?.source, focused, standalone]);
 
   return (
     <Card
@@ -472,7 +477,7 @@ export const ShareCard = React.memo(function ShareCard({
           </div>
         </div>
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
-          <button
+          {canConnectShare(share) && <button
             type="button"
             data-no-row-drawer data-connect-share
             disabled={connectDisabled}
@@ -486,8 +491,8 @@ export const ShareCard = React.memo(function ShareCard({
             }}
           >
             <Link2 className="h-3 w-3" />
-            {t("dashboard.connect")}
-          </button>
+            {t("dashboard.connectAction")}
+          </button>}
           <ClientShareMarketEntryButton shareId={share.shareId} />
         </div>
       </Card.Content>

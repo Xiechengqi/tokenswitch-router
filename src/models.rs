@@ -4632,6 +4632,8 @@ pub struct ShareView {
     pub free_access: bool,
     pub subdomain: String,
     pub can_view_secret: bool,
+    /// Signed-in owner, public user or current grantee. Independent of service health.
+    pub can_connect: bool,
     /// Browser display permission, independent of management/secret access.
     pub can_view_account_identity: bool,
     pub can_manage: bool,

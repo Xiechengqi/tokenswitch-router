@@ -6,7 +6,7 @@ import { toast } from "@heroui/react";
 import { usePathname, useRouter } from "next/navigation";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { DASHBOARD_CLIENTS_PATH, isClientsRoute } from "@/lib/dashboard-nav";
+import { DASHBOARD_CLIENTS_PATH, isClientMarketRoute, isClientsRoute } from "@/lib/dashboard-nav";
 
 export const MAX_CONSOLE_WINDOWS = 5;
 export const CONSOLE_DOCK_HEIGHT = 56;
@@ -394,13 +394,13 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
     };
   }, []);
 
-  const ensureClientsRoute = React.useCallback(() => {
-    if (!isClientsRoute(pathname)) {
+  const ensureClientsRoute = React.useCallback((tenant?: boolean) => {
+    if (!isClientsRoute(pathname) && !(tenant && isClientMarketRoute(pathname))) {
       router.push(DASHBOARD_CLIENTS_PATH);
     }
   }, [pathname, router]);
 
-  // Soft-nav away from Clients: keep dock entries, suspend iframes as「待恢复」.
+  // Leaving a console host: keep dock entries, suspend iframes as「待恢复」.
   React.useLayoutEffect(() => {
     const previousPath = prevPathRef.current;
     prevPathRef.current = pathname;
@@ -408,7 +408,7 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
       autoSuspendNotifiedRef.current = false;
       return;
     }
-    if (!isClientsRoute(previousPath)) return;
+    if (previousPath === pathname || (!isClientsRoute(previousPath) && !isClientMarketRoute(previousPath))) return;
     const hadActive = windowsRef.current.some((window) => window.activated);
     if (!hadActive) return;
     dispatch({ type: "SUSPEND_ALL" });
@@ -455,7 +455,7 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
         toast.warning(t("dashboard.clientConsole.maxWindows", { count: MAX_CONSOLE_WINDOWS }));
         return;
       }
-      ensureClientsRoute();
+      ensureClientsRoute(payload.tenant);
       dispatch({ type: "OPEN", payload });
     },
     [ensureClientsRoute, state.windows, t],
@@ -463,7 +463,7 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
 
   const restoreConsole = React.useCallback(
     (id: string) => {
-      ensureClientsRoute();
+      ensureClientsRoute(windowsRef.current.find(win => win.id === id)?.tenant);
       dispatch({ type: "RESTORE", payload: id });
     },
     [ensureClientsRoute],
@@ -483,7 +483,7 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
       restoreConsole,
       toggleMaximizeConsole: (id) => {
         if (!isClientsRoute(pathname)) {
-          ensureClientsRoute();
+          ensureClientsRoute(windowsRef.current.find(win => win.id === id)?.tenant);
         }
         dispatch({ type: "TOGGLE_MAXIMIZE", payload: id });
       },

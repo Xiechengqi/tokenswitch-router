@@ -52,6 +52,7 @@ function parseContinent(value: string | null | undefined): ShopContinent | undef
 }
 
 export function ShopCatalog({
+  mine,
   listings,
   loaded,
   authenticated,
@@ -64,6 +65,7 @@ export function ShopCatalog({
   searchParams,
   updateSearch,
 }: {
+  mine?: { selected: boolean; count: number; select: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
   authenticated: boolean;
@@ -130,6 +132,7 @@ export function ShopCatalog({
   const selectContinent = (next: ShopContinent) => {
     setBrowse((value) => ({ ...value, country: "", continent: next }));
     updateSearch((params) => {
+      params.delete("scope");
       params.delete("country");
       params.set("continent", next);
     });
@@ -151,8 +154,9 @@ export function ShopCatalog({
   if (!loaded) return <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
-      {providerNotice}
+      {!mine?.selected && providerNotice}
       <ClientShopFilters
+        mine={mine}
         cards={cards}
         continent={continent}
         onContinent={selectContinent}
@@ -168,6 +172,7 @@ export function ShopCatalog({
         sort={sort}
         onSort={(next) => setBrowse((value) => ({ ...value, sort: next }))}
       />
+      {mine?.selected ? mine.content : <>
       {focusId && !selected ? <p role="status" className="text-sm text-muted-foreground">{t("clientMarket.shop.focusUnavailable")}</p> : null}
       {shown.length === 0 ? (
         <div className="grid justify-items-center gap-2 rounded-xl border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
@@ -228,6 +233,7 @@ export function ShopCatalog({
           onRent(listing);
         }}
       />
+      </>}
     </div>
   );
 }

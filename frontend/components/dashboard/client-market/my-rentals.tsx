@@ -5,6 +5,7 @@ import { clientMarketTenantHref } from "@/lib/dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 import type { DashboardClient, ShareView } from "@/lib/types";
 import { shareOperationalSummary } from "../operational-status";
+import { canConnectShare } from "@/lib/share-onboarding";
 import { offline, type useRentedWorkspaces } from "./use-rented-workspaces";
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
@@ -334,7 +335,7 @@ function WorkspaceSetup({ lease, shares, connect }: {
   const [hide, setHide] = React.useState(() => {
     try { return localStorage.getItem("workspace-guide:" + lease.leaseId) === "hide"; } catch { return false; }
   });
-  const items = shares.filter(s => lease.shareIds?.includes(s.shareId));
+  const items = shares.filter(s => lease.shareIds?.includes(s.shareId) && canConnectShare(s));
   return <div className="grid min-w-0 gap-2 text-xs">
     <div className="flex min-w-0 items-center gap-2">
       <span className="truncate text-muted-foreground" title={lease.clientUrl}>{lease.clientUrl}</span>

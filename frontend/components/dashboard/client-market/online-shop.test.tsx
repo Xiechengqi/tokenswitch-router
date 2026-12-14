@@ -68,13 +68,17 @@ test("Client listing dialog: Router select, no consent checkbox, no dividers, tr
   assert.match(css, /@layer base \{\s*a \{\s*color: inherit;/, "link colors must not override Tailwind utilities");
 });
 
-test("Client catalog links to account rentals and focuses the rented workspace after checkout", () => {
+test("Client catalog links to account rentals and keeps checkout in its own Mine tab", () => {
   const shop = readFileSync(new URL("./online-shop.tsx", import.meta.url), "utf8");
   const catalog = readFileSync(new URL("./shop-catalog.tsx", import.meta.url), "utf8");
   const market = readFileSync(new URL("./online-market.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(shop + catalog, /mine\?\.selected|mineCount|SHOP_MINE_KEY/);
+  assert.match(shop, /mine\.select[\s\S]+SHOP_CONTINENTS\.map/);
+  assert.match(catalog, /mine\?\.selected \? mine\.content/);
   assert.match(market, /href=\{clientMarketTenantHref\(\)\}/);
-  assert.match(market, /router\.push\(workspaceHref\(id\)\)/);
+  assert.doesNotMatch(market, /workspaceHref|router\.push/);
+  assert.match(market, /!rentedIds\.has\(listing\.installationId\)/);
+  assert.match(market, /setRecent\(id\);\s+showMine\(\)/);
+  assert.match(market, /<RentedWorkspaces/);
   assert.match(catalog, /ClientOfferAction/);
 });
 

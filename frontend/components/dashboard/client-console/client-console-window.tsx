@@ -14,7 +14,7 @@ import {
   useClientConsole,
 } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { DASHBOARD_CLIENTS_PATH, isClientsRoute } from "@/lib/dashboard-nav";
+import { DASHBOARD_CLIENTS_PATH, isClientMarketRoute, isClientsRoute } from "@/lib/dashboard-nav";
 
 const MIN_WIDTH = 420;
 const MIN_HEIGHT = 280;
@@ -81,6 +81,7 @@ function useConsoleClickOutsideMinimize({
 export function ClientConsoleWindowLayer() {
   const pathname = usePathname() || DASHBOARD_CLIENTS_PATH;
   const onClientsPage = isClientsRoute(pathname);
+  const onMarket = isClientMarketRoute(pathname);
   const {
     windows,
     dockVisible,
@@ -96,7 +97,7 @@ export function ClientConsoleWindowLayer() {
   const mountedWindows = windows.filter((window) => window.activated);
 
   useConsoleClickOutsideMinimize({
-    enabled: onClientsPage,
+    enabled: onClientsPage || onMarket,
     windows,
     focusedId,
     minimizeConsole,
@@ -108,8 +109,8 @@ export function ClientConsoleWindowLayer() {
         <ClientConsoleWindowShell
           key={window.id}
           window={window}
-          minimized={window.state === "minimized" || !onClientsPage}
-          focused={onClientsPage && window.id === focusedId}
+          minimized={window.state === "minimized" || !(onClientsPage || (onMarket && window.tenant))}
+          focused={(onClientsPage || onMarket) && window.id === focusedId}
           dockOffset={dockOffset}
           onClose={() => closeConsole(window.id)}
           onMinimize={() => minimizeConsole(window.id)}

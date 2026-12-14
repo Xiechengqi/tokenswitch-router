@@ -1,9 +1,14 @@
 "use client";
-import { workspaceHref } from "@/lib/client-workspace";
+import { useRentedWorkspaces } from "./use-rented-workspaces";
+import { RentedWorkspaces } from "./my-rentals";
+import { DashboardDataProvider, useDashboardData } from "../dashboard-data";
+import { ShareConnectDialog } from "../share-connect-dialog";
+import { canConnectShare } from "@/lib/share-onboarding";
+import type { DashboardClient } from "@/lib/types";
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Button, toast } from "@heroui/react";
 import { RefreshCw } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -29,6 +34,7 @@ import { ClientRentalAuditPanel } from "./rental-audit-panel";
 import { SellerWorkspace } from "./seller-workspace";
 import { ShopCatalog } from "./shop-catalog";
 
+const noClients = new Map<string, DashboardClient>();
 const LISTING_POLL_MS = 15_000;
 
 type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[] };
@@ -69,7 +75,6 @@ function OnlineMarketView({
   rememberWorkspace: (next: ClientMarketWorkspace) => void;
 }) {
   const { t } = useLocaleText();
-  const router = useRouter();
   const incomingQuery = useSearchParams().toString();
   const [query, setQuery] = React.useState(() =>
     typeof window === "undefined" ? incomingQuery : window.location.search.slice(1),
@@ -209,18 +214,35 @@ function OnlineMarketView({
     });
   }
 
+  const mine = authenticated && view === "catalog" && params.get("scope") === "mine";
+  const [recent, setRecent] = React.useState("");
+  React.useEffect(() => {
+    if (!recent) return;
+    const timer = setTimeout(() => setRecent(""), 8000);
+    return () => clearTimeout(timer);
+  }, [recent]);
+  const rentals = useRentedWorkspaces(authenticated && view === "catalog", mine, noClients, reloadVersion);
+  const rentedIds = new Set(rentals.rows.map(lease => lease.installationId));
+  const available = (catalog ?? []).filter(listing => !rentedIds.has(listing.installationId));
+  const showMine = () => {
+    updateSearch(next => {
+      next.set("view", "catalog");
+      next.set("scope", "mine");
+      next.delete("focus");
+      next.delete("tab");
+    });
+    reload();
+  };
   const checkout = useClientCheckout({
-    listings: catalog ?? [],
+    listings: available,
     authenticated,
     onReceipt: (id, state) => {
       toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
-      router.push(workspaceHref(id));
+      setRecent(id);
+      showMine();
     },
   });
-  const shopListings = React.useMemo(
-    () => (catalog ?? []).filter((listing) => !providerId || listing.providerId === providerId),
-    [catalog, providerId],
-  );
+  const shopListings = available.filter(listing => !providerId || listing.providerId === providerId);
   const workspaceItems = [
     { id: "catalog" as const, label: t("market.tab.catalog") },
     ...(showSelling ? [{ id: "selling" as const, label: t("market.tab.selling") }] : []),
@@ -277,8 +299,14 @@ function OnlineMarketView({
         /> : null
       ) : catalog || !viewError ? (
         <ShopCatalog
+          mine={authenticated ? {
+            selected: mine, count: rentals.rows.length, select: showMine,
+            content: <DashboardDataProvider enabled>
+              <MarketWorkspaces model={rentals} recent={recent} />
+            </DashboardDataProvider>,
+          } : undefined}
           listings={shopListings}
-          loaded={catalog !== null}
+          loaded={mine || (catalog !== null && (!authenticated || !rentals.loading))}
           authenticated={authenticated}
           busy={checkout.busy}
           onRent={checkout.open}
@@ -310,4 +338,26 @@ function OnlineMarketView({
       {checkout.dialog}
     </section>
   );
+}
+
+function MarketWorkspaces({ model, recent }: {
+  model: ReturnType<typeof useRentedWorkspaces>;
+  recent: string;
+}) {
+  const { t } = useLocaleText();
+  const { data } = useDashboardData();
+  const [connectId, setConnectId] = React.useState("");
+  const clients = new Map(data?.clients.map(client => [client.installation.id, client]));
+  const shares = (data?.shares ?? []).filter(share => canConnectShare(share) && model.rows.some(row => row.shareIds?.includes(share.shareId)));
+  const connect = shares.find(share => share.shareId === connectId) ?? null;
+  const rows = model.rows.slice().sort((a, b) => Number(b.leaseId === recent) - Number(a.leaseId === recent));
+  if (!rows.length && !model.loading && !model.failed) {
+    if (recent) return <p role="status">{t("common.loading")}</p>;
+    return <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("clientMarket.mine.none")}</p>;
+  }
+  return <>
+    <RentedWorkspaces model={{ ...model, rows, highlight: recent }} clients={clients}
+      shares={shares} connect={item => setConnectId(item.shareId)} />
+    <ShareConnectDialog share={connect} open={!!connect} onOpenChange={open => { if (!open) setConnectId(""); }} />
+  </>;
 }

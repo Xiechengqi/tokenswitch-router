@@ -17,6 +17,17 @@ import { ShareCard } from "@/components/dashboard/share-card";
 import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
 import { ShareRentalReminders } from "@/components/dashboard/share-rental-reminders";
 const share = {appRuntimes:{codex:{providerType:"custom",modelPolicy:{mode:"passthrough"},modelProbe:{method:"POST",path:"/v1/responses",requestedModel:"fixture",body:{model:"fixture"},responseMode:"json"}}},shareName:"Rented",support:{codex:true},routeState:"active",shareId: "s1", subdomain: "rented", isOnline:true, shareStatus:"active", canViewSecret:true, appType:"codex", bindings:{codex:"p"} };
+import { ShareMarketBuyerCatalog } from "@/components/dashboard/share-market/buyer-catalog";
+import { ClientShareMarketProvider } from "@/components/dashboard/client-share-market";
+globalThis.testShare = share;
+function Catalog() {
+  const listing = { ...share, id:"l", ownerEmail:"seller@example.org", status:"active", shareOnline:true,
+    supportedApps:[], appCapabilities:[], reliability:{observationCoverage24h:100}, performance:{},
+    seats:[{id:"seat", position:1, status:"available", isFree:true, canRent:true, eligibility:{allowed:true}}] };
+  return <ClientShareMarketProvider catalog onChanged={()=>{}}>
+    <ShareMarketBuyerCatalog authed catalog={{listings:[listing]}} onChanged={()=>{}}/>
+  </ClientShareMarketProvider>;
+}
 function Market() {
   const checkout = useShareSeatCheckout({onChanged:()=>{}});
   return <><button onClick={()=>checkout.open({listing:{id:"l",shareId:"s1"},seat:{id:"seat"}})}>Start</button>{checkout.error}{checkout.dialog}</>;
@@ -26,10 +37,12 @@ function Client() {
   const [mine,set] = React.useState([]);
   React.useEffect(()=>{ const timer=setTimeout(()=>set([share]),350); return ()=>clearTimeout(timer); },[]);
   const rental = useRentalConnect(mine,"test@example.org",open);
-  return <>{rental.notice}{mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
+  return <>{rental.notice}
+    <ShareCard share={{...share,shareId:"forbidden",canConnect:false}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+    {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
     <ShareConnectDialog open={!!selected} share={selected} onOpenChange={v=>{if(!v)open(null)}}/></>;
 }
-createRoot(document.querySelector("main")).render(<LocaleProvider><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : <Market/>}</LocaleProvider>);
+createRoot(document.querySelector("main")).render(<LocaleProvider><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</LocaleProvider>);
 `;
 const bundle = await build({
   stdin: { contents: source, loader: "tsx", resolveDir: root },
@@ -49,11 +62,12 @@ const bundle = await build({
           "auth-provider":
             'export const useAuth=()=>({session:{authenticated:true,user:{id:"buyer",email:"test@example.org"}}});',
           "dashboard-data":
-            "const refresh=async()=>{};export const useDashboardData=()=>({refresh,stale:false});",
+            "const refresh=async()=>{};export const DashboardDataProvider=({children})=>children;export const useDashboardData=()=>({refresh,stale:false,data:{shares:[globalThis.testShare]}});",
+          "client-chat": "export const useClientChat=()=>({});",
           "dashboard-focus": "export const useDashboardFocus=()=>({isFocused:()=>true,isRelated:()=>true});",
         };
         b.onResolve(
-          { filter: /\/(auth-provider|dashboard-data|dashboard-focus)$/ },
+          { filter: /\/(auth-provider|dashboard-data|dashboard-focus|client-chat)$/ },
           (args) => ({ namespace: "fixture", path: args.path.split("/").pop() }),
         );
         b.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({ contents: fixtures[args.path] }));
@@ -99,6 +113,23 @@ try {
     if (path === "/app.js")
       return route.fulfill({ contentType: "text/javascript", body: bundle.outputFiles[0].text });
     if (path === "/app.css") return route.fulfill({ contentType: "text/css", body: css.css });
+    const entry = {shareId:"s1",entryKind:"rental",rentalState:"ready",vacantSeats:1,subdomain:"rented",resourceState:"listed"};
+    if (path.endsWith("/client-rental-contexts") || path.endsWith("/client-entries"))
+      return json({items:purchases > 6 ? [entry] : [],nextCursor:null});
+    if (path.endsWith("/seat-context")) return json({
+      shareId:"s1",resourceState:"listed",nextCursor:null,
+      listing:{id:"l",shareId:"s1",seats:[{id:"other",position:2,status:"available",canRent:false}]},
+      subscriptions:[{id:"sub1",shareId:"s1",seatId:"seat",seatPosition:1,status:"active_free",isFree:true,
+        ownerEmail:"seller@example.org",canRelease:false,canTerminateImmediately:false,subdomain:"rented",updatedAt:new Date().toISOString()}],
+    });
+    if (path.endsWith("/user-limit-status")) return json({rows:[
+      {email:"test@example.org",role:"shareto",tokensUsed:180000,tokenPeriod:"day"},
+      {email:"other@example.org",role:"shareto",tokensUsed:300000,tokenPeriod:"day"},
+    ]});
+    if (path === "/v1/me/share-value-quotas") return json({items:[{
+      email:"test@example.org",policyEpoch:"epoch",windowId:"day",windowStartsAtMs:1,usageWatermark:1,
+      limitUsdMicros:"10000000",usedPicos:"2500000000000",pendingRiskPicos:"0",syncedAtMs:Date.now(),
+    }]});
     if (path.endsWith("/quote"))
       return json({
         id: "quote",
@@ -152,6 +183,7 @@ try {
     else await button(pricing === "trial" ? "Start free trial" : "Rent for free").click();
   };
   await rent();
+  await button("Connect now").click();
   await button("Show").waitFor();
   assert.equal(new URL(page.url()).search, "?tab=mine&focusKind=share&focusId=s1");
   assert.equal(await page.getByText("sk-fixture-secret").count(), 0);
@@ -165,9 +197,10 @@ try {
   assert(!JSON.stringify(events).includes("secret"));
   assert.deepEqual(new Set(events.map((e) => e.event)), new Set(["opened", "address_copied", "key_copied"]));
   await page.reload();
-  await button("API & Key").waitFor();
+  await button("Connect").waitFor();
+  assert.equal(await page.locator('[data-share-id="forbidden"] [data-connect-share]').count(), 0);
   assert.equal(await page.getByRole("dialog").count(), 0);
-  await button("API & Key").click();
+  await button("Connect").click();
   await button("Show").waitFor();
   await page.getByText("Configure your AI tool").click();
   await page.getByText("Codex · ~/.codex/config.toml").waitFor();
@@ -176,7 +209,6 @@ try {
   legacy = true;
   initial = "ready";
   await rent();
-  await button("Stay here").click();
   await page.getByText(/Only the prefix/).waitFor();
   assert(await button("Copy").last().isDisabled());
   await page.waitForTimeout(2200);
@@ -211,6 +243,32 @@ try {
   await page.getByText("Share activation failed", { exact: true }).waitFor();
   assert.equal(await button("Connect now").count(), 0);
   assert.equal(purchases, 6);
+  initial = "ready";
+  pricing = "free";
+  await page.goto("https://router.test/share-market/?view=catalog");
+  await button("Rent").click();
+  await button("Rent for free").click();
+  await button("Connect").waitFor();
+  assert.equal(new URL(page.url()).pathname, "/share-market/");
+  assert.equal(new URL(page.url()).searchParams.get("scope"), "mine");
+  await button("View").click();
+  await page.locator('tr [role="progressbar"][aria-valuenow="25"]').waitFor();
+  assert.match(await page.getByRole("row").filter({hasText:"test@example.org"}).innerText(), /\$10/);
+  const other = page.getByRole("row").filter({hasText:"other@example.org"});
+  const privateQuota = await other.getByRole("cell").last().innerText();
+  assert.match(privateQuota, /\/ —/);
+  assert.doesNotMatch(privateQuota, /Unlimited|\$10/i);
+  await page.keyboard.press("Escape");
+  await button("Manage rental").click();
+  await page.getByRole("dialog").getByText("seller@example.org").waitFor();
+  assert.equal(await page.locator("[data-client-share-seat]").count(), 0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", {name:/^All 0$/}).click();
+  assert.equal(await page.locator("#share-market-catalog-s1").count(), 0);
+  await page.getByRole("button", {name:/^Mine 1$/}).click();
+  await button("Connect").click();
+  await button("Show").waitFor();
+  assert.equal(new URL(page.url()).pathname, "/share-market/");
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");
 } finally {

@@ -4,10 +4,7 @@
 export const shareRentMessagesEn = {
   "onboard.copyCurl": "Copy includes your API Key",
   "onboard.go": "Connect now",
-  "onboard.stay": "Stay here",
   "onboard.later": "Check later",
-  "onboard.auto": "Opening API & Key in Client → Mine…",
-  "onboard.waiting": "Once access is granted, API & Key will open automatically. You can also return via My rentals.",
   "onboard.sync": "Syncing Share access…",
   "onboard.timeout": "Access has not synced yet. Retry or check your rental.",
   "onboard.invalid": "This rental is not active. Check its status in My rentals.",
@@ -98,10 +95,7 @@ export const shareRentMessagesEn = {
 export const shareRentMessagesZh: Record<keyof typeof shareRentMessagesEn, string> = {
   "onboard.copyCurl": "复制的命令包含你的 API Key",
   "onboard.go": "立即接入",
-  "onboard.stay": "留在当前页",
   "onboard.later": "稍后查看",
-  "onboard.auto": "即将前往 Client → 我的，显示 API 地址和 API Key。",
-  "onboard.waiting": "授权生效后将自动打开 API 和 Key。也可以稍后在「我的租用」继续接入。",
   "onboard.sync": "正在同步 Share 授权和接入信息…",
   "onboard.timeout": "暂未同步到有效授权，请重试或查看租约。",
   "onboard.invalid": "当前租约未生效，请在「我的租用」查看状态。",

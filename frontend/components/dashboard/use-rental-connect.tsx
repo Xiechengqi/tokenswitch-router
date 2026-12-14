@@ -4,7 +4,7 @@ import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getShareRentalOrderStatus, recordShareOnboarding } from "@/lib/api";
 import { shareMarketTenantHref } from "@/lib/dashboard-nav";
-import { connectRequested, readConnectIntent } from "@/lib/share-onboarding";
+import { canConnectShare, connectRequested, readConnectIntent } from "@/lib/share-onboarding";
 import type { ShareView } from "@/lib/types";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { useDashboardData } from "./dashboard-data";
@@ -114,7 +114,7 @@ export function useRentalConnect(mine: ShareView[], email: string, open: (share:
       phase !== "authorized" ||
       stale ||
       error ||
-      !share.canViewSecret ||
+      !canConnectShare(share) ||
       share.shareStatus !== "active" ||
       !share.subdomain
     )

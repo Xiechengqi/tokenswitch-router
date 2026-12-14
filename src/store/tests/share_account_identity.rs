@@ -118,6 +118,7 @@ async fn share_account_identity_browser_views_follow_authorization_and_never_rew
             .unwrap();
         assert!(!share.can_manage);
         assert!(!share.can_view_account_identity);
+        assert!(!share.can_connect);
         assert_masked(share);
         assert_eq!(share.app_runtimes.codex.as_ref().unwrap().models.len(), 0);
         assert_eq!(
@@ -152,6 +153,7 @@ async fn share_account_identity_browser_views_follow_authorization_and_never_rew
             .unwrap();
         for share in [&dashboard.shares[0], &standalone] {
             assert!(share.can_view_account_identity);
+            assert!(share.can_connect);
             assert_eq!(share.can_manage, viewer == "Owner@Example.com");
             assert_eq!(
                 share
@@ -333,6 +335,7 @@ async fn share_account_identity_rechecks_free_access_revocation_and_expiry_witho
             .unwrap();
         for share in [&dashboard.shares[0], &standalone] {
             assert_eq!(share.can_view_account_identity, expected);
+            assert_eq!(share.can_connect, expected);
             assert!(!share.can_manage);
             if expected {
                 assert_eq!(

@@ -1,5 +1,5 @@
 import { DASHBOARD_CLIENTS_PATH } from "./dashboard-nav";
-import type { ShareRentalOrderStatus } from "./types";
+import type { ShareView, ShareRentalOrderStatus } from "./types";
 
 export type RentalReceipt = ShareRentalOrderStatus & { shareId: string };
 export const connectRequested = "router-client-share-connect";
@@ -18,6 +18,11 @@ export function readConnectIntent(search: string) {
   const id = q.get("focusId");
   if (q.get("action") !== "connect" || q.get("focusKind") !== "share" || !id || id.length > 256) return null;
   return { shareId: id, subscriptionId: q.get("rental") || undefined };
+}
+
+// Older Routers only project owner and direct-grant access.
+export function canConnectShare(share: Pick<ShareView, "canConnect" | "canManage" | "canViewSecret">) {
+  return share.canConnect ?? !!(share.canManage || share.canViewSecret);
 }
 
 export function activeRental(status: string) {

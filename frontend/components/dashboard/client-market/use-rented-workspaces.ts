@@ -17,7 +17,8 @@ export function offline(lease: OnlineLease, clients: Map<string, DashboardClient
 
 // Keep the intent in the URL through a reload. Consume it before opening, so
 // re-renders, later polls and history traversal cannot reopen the same window.
-export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Map<string, DashboardClient>) {
+export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Map<string, DashboardClient>, catalogRevision?: number) {
+  const catalog = catalogRevision !== undefined;
   const login = useLoginContextKey();
   const { openConsole, windows, closeConsole } = useClientConsole();
   const manager = React.useRef({ windows, closeConsole });
@@ -39,7 +40,7 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
   }, []);
 
   React.useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || catalog) return;
     if (intent && intent.login !== login) cancel();
     const read = () => {
       const id = workspaceIntent(location.search);
@@ -52,8 +53,9 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
       window.removeEventListener(workspaceRequested, read);
       window.removeEventListener("popstate", read);
     };
-  }, [enabled, login, cancel]);
+  }, [enabled, login, cancel, catalog]);
 
+  const activating = mine && snapshot?.login === login && snapshot.rows.some(row => row.state === "starting");
   React.useEffect(() => {
     if (!enabled) { setSnapshot(undefined); return; }
     const controller = new AbortController();
@@ -81,10 +83,10 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
       } finally { busy = false; }
     }
     void load();
-    const timer = window.setInterval(load, mine ? CLIENT_MARKET_POLL_MS : 60_000);
+    const timer = window.setInterval(load, activating ? 4000 : mine || catalog ? CLIENT_MARKET_POLL_MS : 60_000);
     document.addEventListener("visibilitychange", load);
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", load); };
-  }, [enabled, login, revision, mine, focus]);
+  }, [enabled, login, revision, mine, focus, activating, catalog, catalogRevision]);
 
   React.useEffect(() => {
     if (!focus || !mine) return;

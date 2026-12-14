@@ -30,7 +30,7 @@ pub(crate) fn active_share_grant<'a>(
 
 /// Authentication is required even for a free Share. Evaluate against the
 /// current descriptor, before its grants are trimmed for the browser.
-pub(crate) fn can_view_account_identity(
+pub(crate) fn viewer_has_share_access(
     owner: Option<&str>,
     free_access: bool,
     grants: &BTreeMap<String, ShareUserGrant>,
@@ -419,7 +419,7 @@ mod tests {
             (Some("other@example.com"), true, true),
         ] {
             assert_eq!(
-                can_view_account_identity(owner, free, &grants, viewer, now),
+                viewer_has_share_access(owner, free, &grants, viewer, now),
                 expected
             );
         }
@@ -428,7 +428,7 @@ mod tests {
             .unwrap()
             .policy
             .expires_at = Some(now);
-        assert!(!can_view_account_identity(
+        assert!(!viewer_has_share_access(
             owner,
             false,
             &grants,
@@ -442,7 +442,7 @@ mod tests {
             effective_from_ms: now + 100,
             retain_access: false,
         });
-        assert!(!can_view_account_identity(
+        assert!(!viewer_has_share_access(
             owner,
             false,
             &grants,
@@ -456,7 +456,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .retain_access = true;
-        assert!(can_view_account_identity(
+        assert!(viewer_has_share_access(
             owner,
             false,
             &grants,
@@ -464,7 +464,7 @@ mod tests {
             now
         ));
         grants.get_mut("shared@example.com").unwrap().active = false;
-        assert!(!can_view_account_identity(
+        assert!(!viewer_has_share_access(
             owner,
             false,
             &grants,

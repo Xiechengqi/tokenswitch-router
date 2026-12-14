@@ -1,5 +1,7 @@
 "use client";
 
+import { useAuth } from "@/components/auth/auth-provider";
+import { useShareValueQuotaSnapshot } from "@/lib/use-share-value-quota";
 import * as React from "react";
 import { EmptyBlock, ShareUserLimitsTable } from "@/components/dashboard/drawer-panels";
 import {
@@ -51,6 +53,9 @@ export function ShareEditReadView({
   t: TFn;
 }) {
   const { locale } = useLocaleText();
+  const { session } = useAuth();
+  const manageQuota = !!share.canManage || !!session?.isAdmin;
+  const quota = useShareValueQuotaSnapshot(share.shareId, manageQuota);
   const boundApps = shareProviderSupportedApps(share);
   const shareApp = resolveShareCoreApp(share) ?? boundApps[0];
 
@@ -167,6 +172,9 @@ export function ShareEditReadView({
                 <ShareUserLimitsTable
                   rows={limitRows || undefined}
                   grants={limitGrants}
+                  valueQuotaStatuses={quota.items}
+                  valueQuotaStale={quota.stale}
+                  selfContainedValueQuota={!share.canManage}
                   t={t}
                   breakdown={breakdown}
                   breakdownRevision={breakdownRevision}

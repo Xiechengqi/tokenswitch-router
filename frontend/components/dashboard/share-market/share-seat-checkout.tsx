@@ -82,10 +82,12 @@ function termsFingerprint(quote: ShareMarketRentQuote) {
 const newKey = (quote: ShareMarketRentQuote) => `share-rent:${quote.id}:${crypto.randomUUID()}`;
 
 export function useShareSeatCheckout({
-  onChanged, onPresented, onAccessRequired, restoreTarget, onConnect,
+  onChanged, onPresented, onAccessRequired, restoreTarget, onConnect, onPurchased, recover = true,
 }: {
   onChanged: () => Promise<void> | void;
   onPresented?: () => void;
+  recover?: boolean;
+  onPurchased?: (receipt: Receipt) => void;
   onConnect?: (receipt: Receipt) => void;
   onAccessRequired?: (item: ShareCheckoutSeat, eligibility: MarketEligibility) => void;
   restoreTarget?: (draft: ShareCheckoutDraft) => ShareCheckoutSeat | undefined;
@@ -95,7 +97,6 @@ export function useShareSeatCheckout({
   const actor = session?.authenticated ? session.user?.id || "" : "";
   const login = useQuotaActor();
   const reminderScope = actor + useLoginContextKey();
-  const [stay, setStay] = React.useState(false);
   const [slow, setSlow] = React.useState(false);
   const scope = actor ? `${actor}:${login}` : "";
   const [stateScope, setStateScope] = React.useState(scope);
@@ -124,19 +125,16 @@ export function useShareSeatCheckout({
     setStateScope(scope);
     setRentTarget(null); setQuoting(null); setBusySeatId(""); setUnknown(false); setError(""); setRentNotice("");
     setStep("confirm"); setReceipt(null); setTopupBusy(false);
-    const recovery = scope ? readShareCheckoutRecovery(scope) : null;
+    const recovery = recover && scope ? readShareCheckoutRecovery(scope) : null;
     if (recovery?.pending) { pending.current = recovery.pending; setUnknown(true); }
     return () => { ++generation.current; quoteController.current?.abort(); };
-  }, [scope]);
+  }, [scope, recover]);
   const receiptId = receipt?.subscriptionId;
   const receiptState = receipt?.state;
   React.useEffect(() => {
     if (!receiptId) return;
-    const pause = () => { if (document.hidden) setStay(true); };
-    pause();
-    document.addEventListener("visibilitychange", pause);
     const timer = window.setTimeout(() => setSlow(true), 20000);
-    return () => { document.removeEventListener("visibilitychange", pause); clearTimeout(timer); };
+    return () => clearTimeout(timer);
   }, [receiptId]);
   React.useEffect(() => {
     if (!scope || stateScope !== scope || !receiptId || receiptState !== "pending") return;
@@ -283,10 +281,15 @@ export function useShareSeatCheckout({
         state: result.shareId && result.shareId !== request.shareId ? "inactive" : result.state ?? "pending",
         subdomain: result.subdomain === undefined ? (target ?? restoreTarget?.(request))?.listing.subdomain : result.subdomain,
       };
-      setStay(document.hidden);
       setSlow(false);
-      setReceipt(order);
-      if (order.state === "pending" || order.state === "ready") remember(reminderScope, order);
+      const live = order.state === "pending" || order.state === "ready";
+      if (live && onPurchased) {
+        if (order.state === "pending") remember(reminderScope, order);
+        onPurchased(order);
+      } else {
+        setReceipt(order);
+        if (live) remember(reminderScope, order);
+      }
       setRentTarget(null); setRentNotice(""); setStale(false); setStep("confirm");
       // A refresh failure must not turn a successful purchase into an unknown purchase.
       void Promise.resolve().then(onChanged).catch(() => undefined);
@@ -430,11 +433,6 @@ export function useShareSeatCheckout({
       window.location.assign(connectHref(receipt.shareId, receipt.subscriptionId));
     }
   }, [receipt, isOpen, login, reminderScope, onConnect]);
-  React.useEffect(() => {
-    if (!isOpen || stay || receiptState !== "ready") return;
-    const timer = window.setTimeout(go, 2000);
-    return () => window.clearTimeout(timer);
-  }, [go, isOpen, stay, receiptState]);
   const title = receipt
     ? t(`shareRent.receipt.${receipt.state}`)
     : step === "topup" ? t("shareRent.topup.title")
@@ -460,7 +458,7 @@ export function useShareSeatCheckout({
           {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
 
           {receipt ? (
-            <ReceiptStep receipt={receipt} stay={stay} slow={slow} />
+            <ReceiptStep receipt={receipt} slow={slow} />
           ) : step === "topup" && rentTarget && funding ? (
             <InPlaceTopup
               active={isOpen && step === "topup"}
@@ -597,9 +595,7 @@ export function useShareSeatCheckout({
         <Modal.Footer className="flex-wrap justify-between gap-2">
           {receipt ? (
             <>
-              {receipt.state === "ready" && !stay
-                ? <Button className="min-h-11" variant="ghost" onPress={() => setStay(true)}>{t("onboard.stay")}</Button>
-                : <Button className="min-h-11" variant="ghost" onPress={closeRentDialog}>{t(receipt.state === "pending" ? "onboard.later" : "shareRent.done")}</Button>}
+              <Button className="min-h-11" variant="ghost" onPress={closeRentDialog}>{t(receipt.state === "pending" ? "onboard.later" : "shareRent.done")}</Button>
               <Link href={shareMarketTenantHref(receipt.subscriptionId)} className="button button--outline min-h-11" onClick={closeRentDialog}>
                 {t("shareRent.receipt.open")}
               </Link>
@@ -635,15 +631,15 @@ export function useShareSeatCheckout({
   return { open, dialog, busySeatId: visible ? busySeatId : "", error: visible ? error : "", setError, interactionActive: visible && (!!rentTarget || !!quoting || !!busySeatId || unknown || !!receipt) };
 }
 
-function ReceiptStep({ receipt, stay, slow }: { receipt: Receipt; stay: boolean; slow: boolean }) {
+function ReceiptStep({ receipt, slow }: { receipt: Receipt; slow: boolean }) {
   const { t } = useLocaleText();
   return (
     <div data-share-receipt className="grid gap-4">
       {receipt.subdomain && <p className="break-all text-sm font-medium">{receipt.subdomain}</p>}
       <p role="status" className="text-sm leading-6">
-        {receipt.state === "ready" && !stay ? t("onboard.auto") : receipt.state === "pending" && !stay ? t(slow ? "onboard.retry" : "onboard.waiting") : t(`shareRent.receipt.${receipt.state}Body`)}
+        {receipt.state === "pending" && slow ? t("onboard.retry") : t(`shareRent.receipt.${receipt.state}Body`)}
       </p>
-      {receipt.state === "ready" && stay && receipt.subdomain ? (
+      {receipt.state === "ready" && receipt.subdomain ? (
         <section className="grid gap-3 rounded-xl border border-border px-4 py-3">
           <h3 className="text-sm font-semibold">{t("shareRent.success.connect")}</h3>
           <ShareConnectCredentials apps={receipt.apps} shareId={receipt.shareId} subdomain={receipt.subdomain} />

@@ -10,6 +10,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { connectRequested, readConnectIntent } from "@/lib/share-onboarding";
 import { useRentalConnect } from "./use-rental-connect";
+import { canConnectShare } from "@/lib/share-onboarding";
 import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
 import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatmap";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
@@ -1079,8 +1080,8 @@ export function ClientBoard({
   }, [logClient, logClientId]);
 
   React.useEffect(() => {
-    if (connectShareId && !shareById.has(connectShareId)) setConnectShare(null);
-  }, [connectShareId, shareById]);
+    if (connectShareId && (!currentConnectShare || !canConnectShare(currentConnectShare))) setConnectShare(null);
+  }, [connectShareId, currentConnectShare]);
 
   React.useEffect(() => {
     if (!filtersOpen) return;
@@ -1634,7 +1635,7 @@ export function ClientBoard({
       <ShareConnectDialog
         share={currentConnectShare}
         directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
-        open={!!currentConnectShare}
+        open={!!currentConnectShare && canConnectShare(currentConnectShare)}
         onOpenChange={closeConnectDialog}
       />
       <ClientSubdomainChangeDialog

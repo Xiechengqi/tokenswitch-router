@@ -54,6 +54,7 @@ const shopChip = (selected: boolean) =>
 const shopChipCount = (selected: boolean) => cn("tabular-nums", selected ? "text-sky-600" : "text-slate-400");
 
 export function ClientShopFilters({
+  mine,
   cards,
   continent,
   onContinent,
@@ -65,6 +66,7 @@ export function ClientShopFilters({
   sort,
   onSort,
 }: {
+  mine?: { selected: boolean; count: number; select: () => void };
   cards: ShopCountryCard[];
   continent: ShopContinent;
   onContinent: (next: ShopContinent) => void;
@@ -91,9 +93,12 @@ export function ClientShopFilters({
           aria-label={t("clientMarket.shop.continentLabel")}
           className="flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto sm:basis-auto"
         >
+          {mine && <button type="button" className={shopChip(mine.selected)} aria-pressed={mine.selected} onClick={mine.select}>
+            {t("dashboard.mine")} <span className={shopChipCount(mine.selected)}>{mine.count}</span>
+          </button>}
           {SHOP_CONTINENTS.map((value) => {
             const members = inContinent(value);
-            const selected = value === continent;
+            const selected = !mine?.selected && value === continent;
             return (
               <button
                 key={value}
@@ -109,6 +114,7 @@ export function ClientShopFilters({
             );
           })}
         </div>
+        {!mine?.selected && <>
         <button
           type="button"
           aria-pressed={rentable.pressed}
@@ -146,8 +152,9 @@ export function ClientShopFilters({
             </button>
           ) : null}
         </label>
+        </>}
       </div>
-      {countries.length > 0 ? (
+      {!mine?.selected && countries.length > 0 ? (
         <div
           className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:thin]"
           role="group"

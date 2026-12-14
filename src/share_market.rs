@@ -6086,7 +6086,7 @@ impl AppStore {
             // catalog available, without falling back to retired ACL columns.
             let grants: BTreeMap<String, ShareUserGrant> =
                 serde_json::from_str(&grants_json).unwrap_or_default();
-            let reveal_account = crate::share_account_identity::can_view_account_identity(
+            let reveal_account = crate::share_account_identity::viewer_has_share_access(
                 Some(&current_owner_email),
                 free_access,
                 &grants,

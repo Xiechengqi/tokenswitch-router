@@ -9326,7 +9326,7 @@ impl AppStore {
             .ok_or_else(|| AppError::NotFound("share not found".into()))?;
         let active_edit = get_dashboard_active_share_edit(&conn, share_id)?;
         let can_manage = can_manage_share(&share, viewer_email);
-        let can_view_account_identity = crate::share_account_identity::can_view_account_identity(
+        let can_connect = crate::share_account_identity::viewer_has_share_access(
             share.owner_email.as_deref(),
             share.free_access,
             &share.user_grants,
@@ -9397,7 +9397,8 @@ impl AppStore {
             free_access: share.free_access,
             subdomain: share.subdomain,
             can_view_secret: false,
-            can_view_account_identity,
+            can_connect,
+            can_view_account_identity: can_connect,
             can_manage,
             can_edit_settings,
             active_edit: can_manage.then(|| active_edit.clone()).flatten(),
@@ -13741,14 +13742,13 @@ impl AppStore {
                 let observation_coverage_24h = observation_coverage(observed_minutes_24h);
                 let can_view_share = share_visible_to_email(&share, viewer_email);
                 let can_view_secret = can_view_share;
-                let can_view_account_identity =
-                    crate::share_account_identity::can_view_account_identity(
-                        share.owner_email.as_deref(),
-                        share.free_access,
-                        &share.user_grants,
-                        viewer_email,
-                        now.timestamp_millis(),
-                    );
+                let can_connect = crate::share_account_identity::viewer_has_share_access(
+                    share.owner_email.as_deref(),
+                    share.free_access,
+                    &share.user_grants,
+                    viewer_email,
+                    now.timestamp_millis(),
+                );
                 let can_manage = can_manage_share(&share, viewer_email);
                 let active_edit = active_edits_by_share.get(&share.share_id).cloned();
                 let can_edit_settings = can_manage
@@ -13815,7 +13815,8 @@ impl AppStore {
                     subdomain: share.subdomain,
                     app_type: share.app_type,
                     can_view_secret,
-                    can_view_account_identity,
+                    can_connect,
+                    can_view_account_identity: can_connect,
                     can_manage,
                     can_edit_settings,
                     active_edit: can_manage.then(|| active_edit.clone()).flatten(),
@@ -31459,7 +31460,7 @@ fn load_user_model_routing_response(
             .filter_map(|app| user_model_routing_share_capability(&share, app))
             .collect();
         let mut provider_identity = crate::provider_presentation::identity_for_share(&share);
-        let can_view_account_identity = crate::share_account_identity::can_view_account_identity(
+        let can_view_account_identity = crate::share_account_identity::viewer_has_share_access(
             share.owner_email.as_deref(),
             share.free_access,
             &share.user_grants,

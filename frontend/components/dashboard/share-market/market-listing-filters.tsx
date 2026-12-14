@@ -32,6 +32,7 @@ export function MarketListingFilters({
   onFamilyChange,
   onQueryChange,
   onOwnersChange,
+  mine,
   leading,
   trailing,
   rentableOnly = false,
@@ -49,6 +50,7 @@ export function MarketListingFilters({
   onFamilyChange: (family: ShareProviderCategory | "all") => void;
   onQueryChange: (query: string) => void;
   onOwnersChange?: (owners: string[]) => void;
+  mine?: { selected: boolean; count: number; select: () => void };
   leading?: ReactNode;
   trailing?: ReactNode;
   rentableOnly?: boolean;
@@ -62,13 +64,16 @@ export function MarketListingFilters({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       {leading}
-      {familyTabs.length || family !== "all" ? (
+      {mine || familyTabs.length || family !== "all" ? (
         <div className="flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto sm:basis-auto" role="group" aria-label={t("shareMarket.catalog.familyFilter")}>
-          <button type="button" aria-pressed={family === "all"} className={filterButton(family === "all")} onClick={() => onFamilyChange("all")}>
+          {mine && <button type="button" aria-pressed={mine.selected} className={filterButton(mine.selected)} onClick={mine.select}>
+            {t("dashboard.mine")} <span className="tabular-nums">{mine.count}</span>
+          </button>}
+          <button type="button" aria-pressed={!mine?.selected && family === "all"} className={filterButton(!mine?.selected && family === "all")} onClick={() => onFamilyChange("all")}>
             {t("shareMarket.catalog.all")} <span className="tabular-nums">{matchingListings.length}</span>
           </button>
           {familyTabs.map(({ value, count }) => {
-            const selected = family === value;
+            const selected = !mine?.selected && family === value;
             const label = t(rentableOnly ? "shareMarket.catalog.familyRentableHint" : "shareMarket.catalog.familyCountHint", { family: providerCategoryLabel(value, locale), count });
             return (
               <button type="button" key={value} aria-pressed={selected} aria-label={label} title={label}
@@ -80,6 +85,7 @@ export function MarketListingFilters({
           })}
         </div>
       ) : null}
+      {!mine?.selected && <>
       {onRentableOnlyChange ? (
         <button type="button" aria-pressed={rentableOnly} className={filterButton(rentableOnly)} onClick={() => onRentableOnlyChange(!rentableOnly)}>
           <CircleDot className="size-3.5" aria-hidden />
@@ -130,6 +136,7 @@ export function MarketListingFilters({
           </button>
         ) : null}
       </label>
+      </>}
       {trailing ? <div className="shrink-0">{trailing}</div> : null}
     </div>
   );

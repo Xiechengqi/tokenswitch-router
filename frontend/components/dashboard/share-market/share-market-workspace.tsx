@@ -7,6 +7,7 @@ import { Alert, Button } from "@heroui/react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { SegmentedControl } from "@/components/common/segmented-control";
+import { ClientShareMarketProvider } from "../client-share-market";
 import { ShareMarketBuyerCatalog } from "@/components/dashboard/share-market/buyer-catalog";
 import { shareMarketMutationError } from "@/components/dashboard/share-market/market-utils";
 import { ShareMarketOwnerWorkspace } from "@/components/dashboard/share-market/owner-workspace";
@@ -241,23 +242,25 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
       {error && workspace !== "audit" ? <Alert status="danger">{error}</Alert> : null}
       {workspace === "catalog" && !catalog && !error ? <MarketLoading /> : null}
       {workspace === "catalog" && catalog ? (
-        <ShareMarketBuyerCatalog
-          key={provider ?? "all"}
-          catalog={catalog}
-          authed={authed}
-          focusedShareId={focus}
-          marketProviderId={provider}
-          onClearMarketProvider={() => {
-            setClearedProviderQuery(query);
-            replaceCurrentSearch((params) => {
-              params.set("view", "catalog");
-              params.delete("provider");
-            });
-          }}
-          onChanged={onChanged}
-          onInteractionChange={setPausePolling}
-          onSwitchSelling={showSelling ? () => setWorkspace("selling") : undefined}
-        />
+        <ClientShareMarketProvider catalog onChanged={onChanged}>
+          <ShareMarketBuyerCatalog
+            key={provider ?? "all"}
+            catalog={catalog}
+            authed={authed}
+            focusedShareId={focus}
+            marketProviderId={provider}
+            onClearMarketProvider={() => {
+              setClearedProviderQuery(query);
+              replaceCurrentSearch((params) => {
+                params.set("view", "catalog");
+                params.delete("provider");
+              });
+            }}
+            onChanged={onChanged}
+            onInteractionChange={setPausePolling}
+            onSwitchSelling={showSelling ? () => setWorkspace("selling") : undefined}
+          />
+        </ClientShareMarketProvider>
       ) : null}
       {workspace === "selling" ? (
         <ShareMarketOwnerWorkspace

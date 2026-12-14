@@ -109,7 +109,7 @@ export function ClientRentalButton({
           onReceipt={(leaseId, state) => {
             setRent(null);
             toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
-            requestWorkspace(leaseId);
+            setOpen({ mode: "mine", highlightId: leaseId });
           }}
         />
       ) : null}
