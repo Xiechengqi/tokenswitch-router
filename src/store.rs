@@ -1197,6 +1197,18 @@ pub struct ShareRequestLogRecoverySummary {
     pub failed: usize,
 }
 
+/// Additional constraints for querying the Router's persisted history. Time
+/// bounds are Unix seconds, with the upper endpoint excluded.
+#[derive(Default)]
+pub(crate) struct ShareHistoryFilter<'a> {
+    pub request_id: Option<&'a str>,
+    pub from: Option<i64>,
+    pub until: Option<i64>,
+    pub app: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub user_email: Option<&'a str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShareRequestLogPage {
     pub logs: Vec<ShareRequestLogEntry>,
@@ -8970,6 +8982,44 @@ impl AppStore {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<ShareRequestLogPage, AppError> {
+        self.share_history_page(
+            share_id,
+            ShareHistoryFilter {
+                app: app_type,
+                kind: request_kind,
+                user_email,
+                ..Default::default()
+            },
+            cursor,
+            limit,
+        )
+        .await
+    }
+
+    pub(crate) async fn share_history_page(
+        &self,
+        share_id: &str,
+        filter: ShareHistoryFilter<'_>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ShareRequestLogPage, AppError> {
+        let ShareHistoryFilter {
+            request_id,
+            from,
+            until,
+            app: app_type,
+            kind: request_kind,
+            user_email,
+        } = filter;
+        if from.is_some_and(|v| v < 0)
+            || until.is_some_and(|v| v <= 0)
+            || from.zip(until).is_some_and(|(a, b)| a >= b)
+            || request_id.is_some_and(|s| {
+                s.is_empty() || s.len() > 256 || s.trim() != s || s.chars().any(char::is_control)
+            })
+        {
+            return Err(AppError::BadRequest("invalid Share history filter".into()));
+        }
         let app_type = app_type
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -9003,33 +9053,27 @@ impl AppStore {
         let cursor_request_id = cursor.as_ref().map(|cursor| cursor.request_id.as_str());
         let page_limit = limit.clamp(1, 100);
         let conn = self.conn.lock().await;
+        // Keep the point lookup indexable. Only constant SQL fragments
+        // participate in the query string, including when a filter is absent.
+        let point = if request_id.is_some() {
+            "request_id = ?10"
+        } else {
+            "?10 IS NULL"
+        };
         let mut stmt = conn
-            .prepare(
-                "SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
-                        request_model, request_agent, requested_model, actual_model, actual_model_source,
-                        requested_reasoning_effort, effective_reasoning_effort, client_service_tier,
-                        effective_service_tier, service_tier_decision, usage_state, stream_status, usage_revision,
-                        status_code, latency_ms, first_token_ms, input_tokens,
-                        output_tokens, cache_read_tokens, cache_creation_tokens, quota_tokens, is_streaming,
-                        session_id, user_country, user_country_iso3, user_email, is_health_check, created_at,
-                        request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
-                        video_duration_seconds, video_resolution, video_aspect_ratio,
-                        cache_usage_observed, usage_estimated,
-                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
-                 FROM share_request_logs
+            .prepare(&format!(
+                "{SHARE_LOG_SELECT} FROM share_request_logs
                  WHERE share_id = ?1
+                   AND installation_id = (SELECT installation_id FROM shares WHERE share_id = ?1)
                    AND COALESCE(is_health_check, 0) = 0
                    AND (?2 IS NULL OR lower(app_type) = ?2)
                    AND (?3 IS NULL OR lower(COALESCE(user_email, '')) = ?3)
                    AND (?4 IS NULL OR lower(request_kind) = ?4)
-                   AND (
-                       ?5 IS NULL
-                       OR created_at < ?5
-                       OR (created_at = ?5 AND request_id < ?6)
-                   )
+                   AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND request_id < ?6))
+                   AND created_at BETWEEN ?8 AND ?9 AND {point}
                  ORDER BY created_at DESC, request_id DESC
-                 LIMIT ?7",
-            )
+                 LIMIT ?7"
+            ))
             .map_err(|error| {
                 AppError::Internal(format!("prepare Share request log page failed: {error}"))
             })?;
@@ -9043,6 +9087,9 @@ impl AppStore {
                     cursor_created_at,
                     cursor_request_id,
                     page_limit.saturating_add(1) as i64,
+                    from.unwrap_or(i64::MIN),
+                    until.map_or(i64::MAX, |v| v - 1),
+                    request_id,
                 ],
                 map_share_request_log_row,
             )
@@ -14225,7 +14272,7 @@ impl AppStore {
         target: &ShareRouteTarget,
     ) -> Result<(usize, usize), AppError> {
         let mut cursor = self
-            .share_request_log_recovery_cursor(&target.share_id)
+            .share_request_log_recovery_cursor(&target.share_id, &target.installation_id)
             .await?;
         let mut pages = 0;
         let mut recovered = 0;
@@ -14279,11 +14326,15 @@ impl AppStore {
         Ok((pages, recovered))
     }
 
-    async fn share_request_log_recovery_cursor(&self, share_id: &str) -> Result<u64, AppError> {
+    async fn share_request_log_recovery_cursor(
+        &self,
+        share_id: &str,
+        installation_id: &str,
+    ) -> Result<u64, AppError> {
         let conn = self.conn.lock().await;
         conn.query_row(
-            "SELECT export_sequence FROM share_request_log_recovery_cursors WHERE share_id = ?1",
-            params![share_id],
+            "SELECT export_sequence FROM share_request_log_recovery_cursors WHERE share_id = ?1 AND installation_id=?2",
+            params![share_id, installation_id],
             |row| row.get::<_, i64>(0),
         )
         .optional()
@@ -14302,12 +14353,26 @@ impl AppStore {
         next_sequence: u64,
         logs: &[ShareRequestLogEntry],
     ) -> Result<(), AppError> {
+        let next_sequence = i64::try_from(next_sequence)
+            .map_err(|_| AppError::BadRequest("invalid Share history sequence".into()))?;
         let conn = self.conn.lock().await;
         let tx = conn.unchecked_transaction().map_err(|error| {
             AppError::Internal(format!(
                 "begin share request log recovery tx failed: {error}"
             ))
         })?;
+        // A share can change owners while the signed fetch is in flight.
+        // Recheck ownership inside the same transaction as logs and cursor.
+        let current: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM shares WHERE share_id=?1 AND installation_id=?2)",
+                params![share_id, installation_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| AppError::Internal(format!("check history owner failed: {e}")))?;
+        if !current || logs.iter().any(|log| log.share_id != share_id) {
+            return Err(AppError::Unauthorized("Share history owner changed".into()));
+        }
         for log in logs {
             if upsert_share_request_log_tx(&tx, installation_id, log.clone())?
                 && self.metrics_enabled
@@ -14322,12 +14387,14 @@ impl AppStore {
              ) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(share_id) DO UPDATE SET
                  installation_id = excluded.installation_id,
-                 export_sequence = max(share_request_log_recovery_cursors.export_sequence, excluded.export_sequence),
+                 export_sequence = CASE WHEN installation_id = excluded.installation_id
+                     THEN max(share_request_log_recovery_cursors.export_sequence, excluded.export_sequence)
+                     ELSE excluded.export_sequence END,
                  updated_at = excluded.updated_at",
             params![
                 share_id,
                 installation_id,
-                next_sequence.min(i64::MAX as u64) as i64,
+                next_sequence,
                 Utc::now().to_rfc3339(),
             ],
         )
@@ -19232,7 +19299,9 @@ fn upsert_share_request_log_tx(
                   WHEN excluded.status_code = share_request_logs.status_code
                    AND excluded.stream_status IS share_request_logs.stream_status THEN share_request_logs.service_terminal_json
                   ELSE NULL END
-        WHERE excluded.usage_revision >= share_request_logs.usage_revision
+        WHERE share_request_logs.installation_id=excluded.installation_id
+          AND share_request_logs.share_id=excluded.share_id
+          AND excluded.usage_revision >= share_request_logs.usage_revision
           AND (share_request_logs.service_terminal_json IS NULL OR excluded.usage_state != 'pending')",
         params![
             log.request_id,
@@ -19291,6 +19360,25 @@ fn upsert_share_request_log_tx(
         ],
     )
     .map_err(|e| AppError::Internal(format!("upsert share request log failed: {e}")))?;
+    if changed == 0 {
+        // A stale revision of the same request is idempotent. A colliding key
+        // from another installation or Share must not be acknowledged.
+        let same: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_request_logs
+                 WHERE request_id=?1 AND installation_id=?2 AND share_id=?3)",
+                params![log.request_id, installation_id, log.share_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                AppError::Internal(format!("check historical request owner failed: {e}"))
+            })?;
+        if !same {
+            return Err(AppError::BadRequest(
+                "invalid Share history identity".into(),
+            ));
+        }
+    }
     if changed > 0 {
         let attribution = log.quota_attribution.as_ref();
         if attribution
@@ -40043,6 +40131,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn share_request_log_page_filters_before_stable_cursor_pagination() {
         let (store, config) = setup_store("share-request-log-page-cursor").await;
+        insert_installation(&store, "inst-page").await;
+        insert_share(&store, "inst-page", "share-page", "page-sub", "active").await;
         let created_at = Utc::now().timestamp();
         let mut newest = test_share_request_log_entry("req-page-4", "share-page", created_at);
         newest.app_type = "codex".into();
@@ -40430,6 +40520,179 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn share_request_log_history_is_local_scoped_and_time_bounded() {
+        let (store, _cfg) = setup_store("share-log-archive").await;
+        insert_installation(&store, "inst-history").await;
+        insert_share(
+            &store,
+            "inst-history",
+            "share-history",
+            "history-sub",
+            "active",
+        )
+        .await;
+        insert_share(
+            &store,
+            "inst-history",
+            "other-history",
+            "other-sub",
+            "active",
+        )
+        .await;
+        let a = test_share_request_log_entry("req-history-a", "share-history", 100);
+        let mut b = test_share_request_log_entry("req-history-b", "share-history", 101);
+        let d = test_share_request_log_entry("req-history-d", "share-history", 102);
+        store
+            .persist_share_request_log_recovery_page(
+                "inst-history",
+                "share-history",
+                3,
+                &[a, b.clone(), d],
+            )
+            .await
+            .unwrap();
+        let filter = || ShareHistoryFilter {
+            from: Some(100),
+            until: Some(102),
+            ..Default::default()
+        };
+        let page = store
+            .share_history_page("share-history", filter(), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.logs[0].request_id, "req-history-b");
+        let page = store
+            .share_history_page("share-history", filter(), page.next_cursor.as_deref(), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.logs[0].request_id, "req-history-a");
+        assert!(!page.has_more);
+        let lookup = || ShareHistoryFilter {
+            request_id: Some("req-history-b"),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .share_history_page("other-history", lookup(), None, 5)
+                .await
+                .unwrap()
+                .logs
+                .is_empty()
+        );
+        let other = test_share_request_log_entry("req-rollback", "other-history", 101);
+        b.share_id = "other-history".into();
+        b.usage_revision += 1;
+        assert!(
+            store
+                .persist_share_request_log_recovery_page(
+                    "inst-history",
+                    "other-history",
+                    4,
+                    &[other, b]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .share_history_page("other-history", Default::default(), None, 5)
+                .await
+                .unwrap()
+                .logs
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .share_history_page("share-history", lookup(), None, 5)
+                .await
+                .unwrap()
+                .logs
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .share_history_page(
+                    "share-history",
+                    ShareHistoryFilter {
+                        from: Some(101),
+                        until: Some(101),
+                        ..Default::default()
+                    },
+                    None,
+                    5
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .persist_share_request_log_recovery_page(
+                    "wrong-installation",
+                    "share-history",
+                    9,
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .share_request_log_recovery_cursor("share-history", "wrong-installation")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .share_request_log_recovery_cursor("share-history", "inst-history")
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(
+            store
+                .persist_share_request_log_recovery_page(
+                    "inst-history",
+                    "share-history",
+                    u64::MAX,
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        insert_installation(&store, "inst-next").await;
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET installation_id='inst-next' WHERE share_id='share-history'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .share_history_page("share-history", lookup(), None, 5)
+                .await
+                .unwrap()
+                .logs
+                .is_empty()
+        );
+        store
+            .persist_share_request_log_recovery_page("inst-next", "share-history", 1, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .share_request_log_recovery_cursor("share-history", "inst-next")
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn share_request_log_recovery_page_commits_logs_and_monotonic_cursor_atomically() {
         let (store, config) = setup_store("share-request-log-recovery-page").await;
         insert_installation(&store, "inst-recovery").await;
@@ -40453,7 +40716,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             store
-                .share_request_log_recovery_cursor("share-recovery")
+                .share_request_log_recovery_cursor("share-recovery", "inst-recovery")
                 .await
                 .unwrap(),
             5
@@ -40471,7 +40734,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             store
-                .share_request_log_recovery_cursor("share-recovery")
+                .share_request_log_recovery_cursor("share-recovery", "inst-recovery")
                 .await
                 .unwrap(),
             5

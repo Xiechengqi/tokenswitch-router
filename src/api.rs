@@ -10679,6 +10679,9 @@ struct ImageGenerationRequestLogsQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareRequestLogsQuery {
+    request_id: Option<String>,
+    from: Option<i64>,
+    until: Option<i64>,
     #[serde(default)]
     app: Option<String>,
     #[serde(default, rename = "requestKind", alias = "request_kind")]
@@ -11495,11 +11498,16 @@ async fn list_share_request_logs(
     let visibility = share_email_visibility(&state, &headers, &share_id).await?;
     let mut page = state
         .store
-        .list_share_request_logs_page(
+        .share_history_page(
             &share_id,
-            query.app.as_deref(),
-            query.request_kind.as_deref(),
-            None,
+            crate::store::ShareHistoryFilter {
+                app: query.app.as_deref(),
+                kind: query.request_kind.as_deref(),
+                request_id: query.request_id.as_deref(),
+                from: query.from,
+                until: query.until,
+                user_email: None,
+            },
             query.cursor.as_deref(),
             query.limit.unwrap_or(50),
         )
