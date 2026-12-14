@@ -17,6 +17,7 @@ const RENTAL_CONTEXT: &str = "(sub.status NOT IN ('released','grant_failed')
 pub(super) struct ClientEntry {
     pub share_id: String,
     pub entry_kind: String,
+    pub rental_state: Option<ShareRentalOrderState>,
     pub vacant_seats: i64,
     pub subdomain: Option<String>,
     pub resource_state: String,
@@ -220,8 +221,8 @@ fn entries_tx(
     let actor = viewer.map(|v| v.user_id.as_str()).unwrap_or("");
     let public = publicly_listed_sql("s");
     let sql = format!("SELECT requested.value, s.subdomain, s.share_status, s.user_grants_json,
-        EXISTS(SELECT 1 FROM share_market_subscriptions sub WHERE sub.share_id=requested.value
-            AND sub.renter_user_id=?2 AND sub.status NOT IN ('released','grant_failed')),
+        (SELECT sub.status FROM share_market_subscriptions sub WHERE sub.share_id=requested.value
+            AND sub.renter_user_id=?2 AND sub.status NOT IN ('released','grant_failed') LIMIT 1),
         EXISTS(SELECT 1 FROM share_market_subscriptions sub WHERE sub.share_id=requested.value
             AND sub.renter_user_id=?2 AND {RENTAL_CONTEXT}),
         (SELECT COUNT(*) FROM share_market_seats seat JOIN share_market_listings listing ON listing.id=seat.listing_id
@@ -245,7 +246,8 @@ fn entries_tx(
                     viewer.map(|v| v.email.as_str()).unwrap_or("")
                 ],
                 |r| {
-                    let live: bool = r.get(4)?;
+                    let subscription: Option<String> = r.get(4)?;
+                    let live = subscription.is_some();
                     let pending: bool = r.get(5)?;
                     let vacant: i64 = r.get(6)?;
                     let public: bool = r.get(7)?;
@@ -277,6 +279,7 @@ fn entries_tx(
                     Ok(ClientEntry {
                         share_id: r.get(0)?,
                         entry_kind: kind.into(),
+                        rental_state: subscription.as_deref().map(ShareRentalOrderState::from),
                         vacant_seats: if public { vacant } else { 0 },
                         subdomain: if public || related { r.get(1)? } else { None },
                         resource_state: if public {

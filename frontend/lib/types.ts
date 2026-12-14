@@ -3625,6 +3625,8 @@ export type ShareMarketSubscriptions = {
 };
 
 export type ShareRentalOrderStatus = {
+  shareId?: string;
+  subdomain?: string | null;
   subscriptionId: string;
   state: "pending" | "ready" | "failed" | "inactive";
 };

@@ -1777,6 +1777,13 @@ export async function getShareMarketSellerSummary(signal?: AbortSignal) {
   }, readAuthState()));
 }
 
+export function recordShareOnboarding(shareId: string, event: "opened" | "address_copied" | "key_copied" | "load_failed") {
+  void authFetch("/v1/share-market/me/onboarding", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(5000), body: JSON.stringify({ shareId, event }),
+  }, readAuthState()).catch(() => undefined);
+}
+
 export async function getShareRentalOrderStatus(id: string, signal?: AbortSignal, legacyShareId = false) {
   const path = `/v1/share-market/me/subscriptions/${encodeURIComponent(id)}`;
   const timeout = AbortSignal.timeout(10_000);

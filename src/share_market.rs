@@ -906,10 +906,12 @@ pub struct CommitRentQuoteResponse {
     pub ok: bool,
     pub subscription_id: String,
     pub replayed: bool,
+    pub share_id: String,
+    pub subdomain: Option<String>,
     pub state: ShareRentalOrderState,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShareRentalOrderState {
     Pending,
@@ -992,6 +994,7 @@ pub fn router() -> Router<ServerState> {
             "/v1/share-market/me/subscriptions/:id",
             get(get_my_subscription_status),
         )
+        .route("/v1/share-market/me/onboarding", post(record_onboarding))
         .route(
             "/v1/share-market/me/seller-summary",
             get(get_seller_summary),
@@ -6857,6 +6860,63 @@ struct ShareSubscriptionStatusQuery {
     legacy_share_id: bool,
 }
 
+fn rental_subdomain(conn: &Connection, share_id: &str) -> Result<Option<String>, AppError> {
+    conn.query_row(
+        "SELECT subdomain FROM shares WHERE share_id = ?1 AND subdomain <> ''",
+        params![share_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(map_db("read rental Share address"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OnboardingEvent {
+    share_id: String,
+    event: String,
+}
+
+async fn record_onboarding(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<OnboardingEvent>,
+) -> Result<StatusCode, AppError> {
+    let session = require_session(&state, &headers).await?;
+    if !matches!(
+        input.event.as_str(),
+        "opened" | "address_copied" | "key_copied" | "load_failed"
+    ) {
+        return Err(AppError::BadRequest("Invalid onboarding event".into()));
+    }
+    let conn = state.store.conn.lock().await;
+    record_onboarding_event(&conn, &session.user_id, &input)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn record_onboarding_event(
+    conn: &Connection,
+    user_id: &str,
+    input: &OnboardingEvent,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO share_rental_onboarding(subscription_id,event,occurred_at)
+         SELECT id, ?3, ?4 FROM share_market_subscriptions
+         WHERE renter_user_id=?1 AND share_id=?2
+           AND status IN ('active_free','active_postpaid','active_prepaid')
+         ORDER BY activated_at DESC, id DESC LIMIT 1
+         ON CONFLICT(subscription_id,event) DO NOTHING",
+        params![
+            user_id,
+            input.share_id,
+            input.event,
+            Utc::now().to_rfc3339()
+        ],
+    )
+    .map_err(map_db("record Share onboarding"))?;
+    Ok(())
+}
+
 async fn get_my_subscription_status(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -6866,16 +6926,16 @@ async fn get_my_subscription_status(
     let session = require_session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
     let sql = if query.legacy_share_id {
-        "SELECT id, status FROM share_market_subscriptions
+        "SELECT id, status, share_id FROM share_market_subscriptions
          WHERE renter_user_id = ?1 AND (id = ?2 OR share_id = ?2)
          ORDER BY (id = ?2) DESC, (status NOT IN ('released', 'grant_failed')) DESC,
                   created_at DESC, id DESC LIMIT 1"
     } else {
-        "SELECT id, status FROM share_market_subscriptions WHERE renter_user_id = ?1 AND id = ?2"
+        "SELECT id, status, share_id FROM share_market_subscriptions WHERE renter_user_id = ?1 AND id = ?2"
     };
-    let (subscription_id, status): (String, String) = conn
+    let (subscription_id, status, share_id): (String, String, String) = conn
         .query_row(sql, params![session.user_id, id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()
         .map_err(map_db("read Share rental order status"))?
@@ -6884,6 +6944,9 @@ async fn get_my_subscription_status(
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(serde_json::json!({
             "subscriptionId": subscription_id,
+            "shareId": share_id,
+            "subdomain": rental_subdomain(&conn, &share_id)?,
+
             "state": ShareRentalOrderState::from(status.as_str()),
         })),
     ))
@@ -9485,7 +9548,7 @@ impl AppStore {
             .map_err(map_db("begin commit Share rent quote"))?;
         let existing = tx
             .query_row(
-                "SELECT id, rent_quote_id, request_fingerprint, status
+                "SELECT id, rent_quote_id, request_fingerprint, status, share_id
                  FROM share_market_subscriptions
                  WHERE renter_user_id = ?1 AND idempotency_key = ?2",
                 params![session.user_id, idempotency_key],
@@ -9495,12 +9558,15 @@ impl AppStore {
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_db("read idempotent Share rental"))?;
-        if let Some((subscription_id, stored_quote_id, stored_fingerprint, status)) = existing {
+        if let Some((subscription_id, stored_quote_id, stored_fingerprint, status, share_id)) =
+            existing
+        {
             if stored_quote_id.as_deref() != Some(quote_id)
                 || stored_fingerprint.as_deref() != Some(fingerprint.as_str())
             {
@@ -9508,12 +9574,15 @@ impl AppStore {
                     "idempotency key was already used for another Share rental".into(),
                 ));
             }
+            let subdomain = rental_subdomain(&tx, &share_id)?;
             tx.commit()
                 .map_err(map_db("commit idempotent Share rental"))?;
             return Ok(CommitRentQuoteResponse {
                 ok: true,
                 subscription_id,
                 replayed: true,
+                share_id,
+                subdomain,
                 state: ShareRentalOrderState::from(status.as_str()),
             });
         }
@@ -9649,11 +9718,14 @@ impl AppStore {
             &now,
         )?;
         consume_share_rent_quote_tx(&tx, quote_id, &subscription_id, &session.user_id, &now)?;
+        let subdomain = rental_subdomain(&tx, &snapshot.share_id)?;
         tx.commit().map_err(map_db("commit Share rent quote"))?;
         Ok(CommitRentQuoteResponse {
             ok: true,
             subscription_id,
             replayed: false,
+            share_id: snapshot.share_id,
+            subdomain,
             state: ShareRentalOrderState::Pending,
         })
     }
@@ -16952,6 +17024,9 @@ mod tests {
             .expect("replay committed Share quote");
         assert!(replayed.replayed);
         assert_eq!(replayed.subscription_id, committed.subscription_id);
+        assert_eq!(replayed.share_id, committed.share_id);
+        assert!(committed.subdomain.is_some());
+        assert_eq!(replayed.subdomain, committed.subdomain);
         assert!(matches!(replayed.state, ShareRentalOrderState::Pending));
 
         store

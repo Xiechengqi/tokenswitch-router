@@ -257,6 +257,11 @@ export function ShareConnectionTestRow({
     }
     launchLocalTest(rememberLocalTest);
   };
+  // Keep the live credential out of the DOM, including collapsed details.
+  const curlPreview = React.useMemo(
+    () => (baseUrl && probe ? buildShareProbeCurl(baseUrl, probe, "") : ""),
+    [baseUrl, probe],
+  );
   const curlCmd = React.useMemo(
     () => (baseUrl && probe ? buildShareProbeCurl(baseUrl, probe, apiToken) : ""),
     [baseUrl, probe, apiToken],
@@ -539,10 +544,11 @@ export function ShareConnectionTestRow({
           <summary className="flex cursor-pointer list-none items-center gap-2 py-1 text-xs font-medium text-slate-600 marker:content-none [&::-webkit-details-marker]:hidden">
             <ChevronDown className="h-3.5 w-3.5 shrink-0 -rotate-90 text-slate-400 transition-transform group-open:rotate-0" />
             <span className="min-w-0 flex-1 font-mono">{t("dashboard.connectDialog.test.curlLabel")}</span>
+            {apiToken && <span className="text-xs text-amber-800">{t("onboard.copyCurl")}</span>}
             <InlineCopyButton value={curlCmd} t={t} />
           </summary>
           <pre className="overflow-x-auto whitespace-pre-wrap break-all py-1.5 font-mono text-[11px] leading-relaxed text-slate-800">
-            {curlCmd}
+            {curlPreview}
           </pre>
         </details>
       ) : null}

@@ -624,3 +624,42 @@ async fn client_settlement_context_survives_release_and_deletion_and_reads_never
         .unwrap();
     assert_eq!(before, after, "all new projections must be read-only");
 }
+
+#[tokio::test]
+async fn onboarding_only_counts_first_event_for_active_buyer() {
+    let (store, owner, buyer, _, _, sub) = fixture().await;
+    let conn = store.conn.lock().await;
+    let event = OnboardingEvent {
+        share_id: "entry-share".into(),
+        event: "opened".into(),
+    };
+    let count = || {
+        conn.query_row("SELECT COUNT(*) FROM share_rental_onboarding", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    record_onboarding_event(&conn, &buyer.user_id, &event).unwrap();
+    assert_eq!(count(), 0);
+    conn.execute(
+        "UPDATE share_market_subscriptions SET status='active_free',activated_at=?2 WHERE id=?1",
+        params![sub, Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+    record_onboarding_event(&conn, &owner.user_id, &event).unwrap();
+    assert_eq!(count(), 0);
+    for _ in 0..2 {
+        record_onboarding_event(&conn, &buyer.user_id, &event).unwrap();
+    }
+    assert_eq!(count(), 1);
+    conn.query_row(
+        include_str!("../../../scripts/ops/share-onboarding.sql"),
+        [],
+        |row| {
+            assert_eq!(row.get::<_, i64>(0)?, 1);
+            assert_eq!(row.get::<_, i64>(2)?, 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+}

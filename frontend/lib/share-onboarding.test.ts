@@ -1,0 +1,45 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { activeRental, connectHref, readConnectIntent, remember, reminders } from "./share-onboarding";
+
+test("connection navigation preserves exact identities and ignores unrelated links", () => {
+  const href = new URL(connectHref("s&1", "sub/1"), "https://router.example");
+  assert.equal(href.pathname, "/");
+  assert.equal(href.searchParams.get("tab"), "mine");
+  assert.deepEqual(readConnectIntent(href.search), { shareId: "s&1", subscriptionId: "sub/1" });
+  assert.equal(readConnectIntent("?action=add-route&shareId=s1"), null);
+  assert.equal(readConnectIntent("?focusKind=share&focusId=s1"), null);
+});
+
+test("only activated free or paid subscriptions offer access", () => {
+  for (const status of ["active_free", "active_postpaid", "active_prepaid"]) assert(activeRental(status));
+  for (const status of ["grant_pending", "grant_failed", "released", "suspended", "other"])
+    assert(!activeRental(status));
+});
+
+test("reminders are scoped, deduplicated and contain no receipt contents", () => {
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => data.get(key),
+    setItem: (key: string, value: string) => data.set(key, value),
+  };
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { value: storage, configurable: true });
+  try {
+    const receipt = { shareId: "s1", subscriptionId: "one", state: "pending" as const, subdomain: "private" };
+    remember("login", receipt);
+    remember("login", { ...receipt, subscriptionId: "two" });
+    remember("login", receipt);
+    assert.equal(reminders("login").length, 2);
+    assert.equal(reminders("new").length, 0);
+    assert(![...data.values()].join("").includes("private"));
+    remember("login", receipt, true);
+    assert.deepEqual(
+      reminders("login").map((x) => x.subscriptionId),
+      ["two"],
+    );
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});

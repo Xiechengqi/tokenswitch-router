@@ -6,6 +6,9 @@ import { Check, Copy, ExternalLink, LogIn, Mail } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
+import { recordShareOnboarding } from "@/lib/api";
+import { DASHBOARD_ACCOUNT_SECURITY_PATH } from "@/lib/dashboard-nav";
+import { ShareSetupGuide } from "./share-setup-guide";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { ShareConnectionTestRow } from "@/components/dashboard/share-connection-test";
 import {
@@ -24,10 +27,12 @@ const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
  */
 export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   share,
+  directApiUrl,
   open,
   onOpenChange,
 }: {
   share: ShareView | null;
+  directApiUrl?: string;
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) {
@@ -42,12 +47,13 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   );
 
   const baseUrl = React.useMemo(() => {
+    if (directApiUrl) return directApiUrl;
     if (!share?.subdomain) return "";
     if (typeof window === "undefined") return "";
     const host = window.location.host;
     if (!host) return "";
     return `https://${share.subdomain}.${host}`;
-  }, [share?.subdomain]);
+  }, [share?.subdomain, directApiUrl]);
 
   const token = credentials.value?.token;
   const apiTokenPlain = credentials.value?.apiToken || "";
@@ -78,6 +84,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   const shareApps = shareEnabledApps(share);
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
+  useOnboarding(open && canViewSecret ? share?.shareId : undefined, credentials.actor, credentials.error);
   if (!share) return null;
 
   return (
@@ -107,8 +114,9 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
             </Modal.Header>
             <Modal.Body className="grid min-h-0 flex-1 gap-5 overflow-y-auto !px-6 !py-5 !text-slate-900">
               <ConnectSection title={t("dashboard.connectDialog.credentials")}>
-                <BaseUrlRow t={t} baseUrl={baseUrl} />
-                <ApiKeyRow
+                {!share.isOnline && <p className="text-sm text-amber-800">{t("onboard.offline")}</p>}
+                <BaseUrlRow t={t} baseUrl={baseUrl} shareId={share.shareId} />
+                <ApiKeyRow key={credentials.actor} shareId={share.shareId}
                   t={t}
                   state={
                     loading || (authenticated && tokenBusy)
@@ -130,7 +138,9 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </Button>
                 ) : null}
               </ConnectSection>
+              {canViewSecret && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
               <ConnectSection title={t("dashboard.connectDialog.test.section")}>
+                {canViewSecret && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}
                 {authenticated && !canViewSecret ? (
                   <p className="text-xs leading-5 text-slate-500">
                     {t("dashboard.connectDialog.test.needPermission")}
@@ -196,12 +206,23 @@ function ConnectSection({
   );
 }
 
+function useOnboarding(shareId: string | undefined, actor: string, error?: boolean) {
+  React.useEffect(() => {
+    if (shareId) recordShareOnboarding(shareId, "opened");
+  }, [shareId, actor]);
+  React.useEffect(() => {
+    if (shareId && error) recordShareOnboarding(shareId, "load_failed");
+  }, [shareId, actor, error]);
+}
+
 function BaseUrlRow({
+  shareId,
   t,
   baseUrl,
 }: {
   t: ReturnType<typeof useLocaleText>["t"];
   baseUrl: string;
+  shareId: string;
 }) {
   return (
     <div className="grid gap-1">
@@ -212,7 +233,7 @@ function BaseUrlRow({
         <div className="min-w-0 flex-1 break-all font-mono text-xs leading-5">
           {baseUrl || "-"}
         </div>
-        <CopyButton value={baseUrl} t={t} />
+        <CopyButton value={baseUrl} t={t} onCopied={() => recordShareOnboarding(shareId, "address_copied")} />
       </div>
     </div>
   );
@@ -225,6 +246,7 @@ type ApiKeyState =
   | "error";
 
 function ApiKeyRow({
+  shareId,
   t,
   state,
   apiKeyDisplay,
@@ -233,12 +255,14 @@ function ApiKeyRow({
   requestLogin,
 }: {
   t: ReturnType<typeof useLocaleText>["t"];
+  shareId: string;
   state: ApiKeyState;
   apiKeyDisplay: string;
   apiKeyIsPlaintext: boolean;
   tokenError: string;
   requestLogin: () => void;
 }) {
+  const [shown, setShown] = React.useState(false);
   return (
     <div className="grid gap-1">
       <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
@@ -265,17 +289,19 @@ function ApiKeyRow({
       ) : (
         // revealable
         <div className="grid gap-2">
-          <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-900">
-            <div className="min-w-0 flex-1 break-all font-mono text-xs">
-              {apiKeyDisplay || "-"}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900">
+            <div className="min-w-0 flex-1 basis-24 break-all font-mono text-xs">
+              {apiKeyIsPlaintext && !shown ? "••••••••••••••••" : apiKeyDisplay || "-"}
             </div>
-            <CopyButton value={apiKeyDisplay} t={t} />
+            {apiKeyIsPlaintext && <Button variant="ghost" size="sm" aria-pressed={shown} onPress={() => setShown(!shown)}>{t(shown ? "onboard.hide" : "onboard.reveal")}</Button>}
+            <CopyButton value={apiKeyIsPlaintext ? apiKeyDisplay : ""} t={t} onCopied={() => recordShareOnboarding(shareId, "key_copied")} />
           </div>
+          <p className="text-xs text-slate-600">{t("onboard.key")}</p>
           {apiKeyIsPlaintext ? null : (
-            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+            <a href={DASHBOARD_ACCOUNT_SECURITY_PATH} className="inline-flex items-center gap-1 text-xs text-primary underline">
               <ExternalLink className="h-3 w-3" />
               {t("dashboard.connectDialog.maskedHint")}
-            </span>
+            </a>
           )}
         </div>
       )}
@@ -284,12 +310,15 @@ function ApiKeyRow({
 }
 
 function CopyButton({
+  onCopied,
   value,
   t,
 }: {
+  onCopied: () => void;
   value: string;
   t: ReturnType<typeof useLocaleText>["t"];
 }) {
+  const [failed, setFailed] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const copy = React.useCallback(
     async (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -299,15 +328,18 @@ function CopyButton({
       event.preventDefault();
       event.stopPropagation();
       if (!value) return;
+      setCopied(false);
       try {
         await navigator.clipboard.writeText(value);
+        setFailed(false);
+        onCopied();
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
       } catch {
-        // 静默失败：用户可以手动复制——别用 alert 打断。
+        setFailed(true);
       }
     },
-    [value],
+    [value, onCopied],
   );
   return (
     <span className="relative inline-flex shrink-0">
@@ -317,10 +349,11 @@ function CopyButton({
         disabled={!value}
         title={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
         aria-label={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
-        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40"
+        className="inline-flex size-9 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-40"
       >
         <Copy className="h-4 w-4" />
       </button>
+      {failed && <span role="alert" className="absolute right-0 top-full z-10 w-44 rounded-lg bg-amber-50 p-2 text-xs text-amber-900">{t("onboard.copyFailed")}</span>}
       {copied ? (
         <span
           role="status"
@@ -343,15 +376,13 @@ export { ROUTER_OPEN_LOGIN_EVENT };
  * Base URL and API Key for one Share, without the dialog chrome. Used right
  * after renting a seat so the buyer can start immediately.
  */
-export function ShareConnectCredentials({ subdomain }: { subdomain: string }) {
+export function ShareConnectCredentials({ subdomain, shareId, apps = [] }: { subdomain: string; shareId: string; apps?: string[] }) {
   const { t } = useLocaleText();
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
   const credentials = useShareConnectionToken(!loading && authenticated, session?.user?.id, session?.user?.email);
-  const [baseUrl, setBaseUrl] = React.useState("");
-  React.useEffect(() => {
-    setBaseUrl(subdomain && window.location.host ? `https://${subdomain}.${window.location.host}` : "");
-  }, [subdomain]);
+  useOnboarding(authenticated ? shareId : undefined, credentials.actor, credentials.error);
+  const baseUrl = typeof window !== "undefined" && subdomain ? `https://${subdomain}.${window.location.host}` : "";
   const token = credentials.value?.token;
   const apiTokenPlain = credentials.value?.apiToken || "";
   const tokenBusy = credentials.loading || (authenticated && !credentials.matchesActor);
@@ -360,8 +391,8 @@ export function ShareConnectCredentials({ subdomain }: { subdomain: string }) {
   const requestLogin = () => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT));
   return (
     <div className="grid gap-3">
-      <BaseUrlRow t={t} baseUrl={baseUrl} />
-      <ApiKeyRow
+      <BaseUrlRow t={t} baseUrl={baseUrl} shareId={shareId} />
+      <ApiKeyRow key={credentials.actor} shareId={shareId}
         t={t}
         state={loading || (authenticated && tokenBusy) ? "loading" : !authenticated ? "unauth" : tokenError ? "error" : "revealable"}
         apiKeyDisplay={apiKeyDisplay}
@@ -369,6 +400,7 @@ export function ShareConnectCredentials({ subdomain }: { subdomain: string }) {
         tokenError={tokenError}
         requestLogin={requestLogin}
       />
+      <ShareSetupGuide apps={apps} baseUrl={baseUrl} />
       {credentials.error ? (
         <Button variant="ghost" size="sm" className="justify-self-start" onPress={credentials.retry}>{t("common.retry")}</Button>
       ) : null}

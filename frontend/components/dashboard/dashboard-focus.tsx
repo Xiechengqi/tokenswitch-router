@@ -184,6 +184,7 @@ export function DashboardFocusProvider({ data, children }: { data: DashboardResp
 
   React.useEffect(() => {
     if (!data || !target || focusExists(data, target)) return;
+    if (target.kind === "share" && new URLSearchParams(location.search).get("action") === "connect") return;
     clearFocus();
   }, [clearFocus, data, target]);
 

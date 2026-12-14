@@ -7,6 +7,8 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useClientChat } from "@/components/chat/client-chat";
 import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { connectHref, connectRequested, type RentalReceipt } from "@/lib/share-onboarding";
+import { ShareConnectCredentials } from "./share-connect-dialog";
 import { ShareRentalDetail } from "./account-share-rentals";
 import { ClientShareOwnerManagement } from "./client-share-owner-management";
 import { useShareMarketRentalActions } from "./share-market/rental-controls";
@@ -116,7 +118,13 @@ function ClientShareMarketSession({ children, actor, userId, onChanged }: {
     await onChanged();
   };
   const rentals = useShareMarketRentalActions(changed);
-  const checkout = useShareSeatCheckout({ onChanged: changed, onAccessRequired: (item, eligibility) => setAccess({ ...item, eligibility }) });
+  const onConnect = React.useCallback((receipt: RentalReceipt) => {
+    setSelection(null);
+    setDetail(null);
+    window.history.replaceState(window.history.state, "", connectHref(receipt.shareId, receipt.subscriptionId));
+    window.dispatchEvent(new Event(connectRequested));
+  }, []);
+  const checkout = useShareSeatCheckout({ onConnect, onChanged: changed, onAccessRequired: (item, eligibility) => setAccess({ ...item, eligibility }) });
   const blocked = checkout.interactionActive || rentals.interactionActive || !!access || passwordSettingsOpen || loginWaiting;
 
   React.useEffect(() => {
@@ -285,6 +293,10 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
   React.useEffect(() => register?.(shareId), [register, shareId]);
   const entry = context?.entries.get(shareId);
   if (!entry || entry.entryKind === "none") return null;
+  if (entry.entryKind === "rental") return <>
+    {entry.rentalState === "ready" && <span className="text-xs text-emerald-800">{t("onboard.rented")}</span>}
+    <Button size="sm" variant="outline" className="h-9" onPress={() => context?.open({ shareId })}>{t("onboard.manage")}</Button>
+  </>;
   const Icon = entry.entryKind === "manage" ? Settings2 : ShoppingCart;
   return <button type="button" data-no-row-drawer className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-semibold text-primary hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" onClick={event => { event.stopPropagation(); context?.open({ shareId }); }}><Icon className="size-3.5" />{t(clientShareEntryLabel(entry.entryKind))}</button>;
 }
@@ -292,6 +304,27 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
 export function useClientShareRecoveryCount(knownShareIds: string[]) {
   const context = React.useContext(MarketContext);
   return context?.recovery.filter(entry => !knownShareIds.includes(entry.shareId)).length ?? 0;
+}
+
+function RecoveryCard({ entry, open }: { entry: ClientShareEntry; open: Context["open"] }) {
+  const { t } = useLocaleText();
+  const [expanded, setExpanded] = React.useState(false);
+  const address = entry.rentalState === "ready" && ["listed", "unlisted"].includes(entry.resourceState) && entry.subdomain;
+  return <article className="grid min-w-0 content-start gap-3 rounded-lg border border-border bg-background p-4">
+    <div className="min-w-0">
+      <p className="break-all text-sm font-medium">{entry.subdomain || entry.shareId}</p>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {t(entry.resourceState === "missing" ? "clientShares.missing" : entry.rentalState === "pending" ? "shareRent.receipt.pending"
+          : entry.rentalState === "inactive" || entry.resourceState === "inactive" ? "shareRent.receipt.inactive"
+          : entry.resourceState === "listed" ? "clientShares.recovery" : "clientShares.unlisted")}
+      </p>
+    </div>
+    <div className="flex flex-wrap gap-2">
+      {address && <Button variant="primary" size="sm" aria-expanded={expanded} onPress={() => setExpanded(!expanded)}>{t("dashboard.connect")}</Button>}
+      <Button variant="outline" size="sm" onPress={() => open({ shareId: entry.shareId })}>{t(clientShareEntryLabel(entry.entryKind))}</Button>
+    </div>
+    {address && expanded && <ShareConnectCredentials shareId={entry.shareId} subdomain={address} />}
+  </article>;
 }
 
 export function ClientShareRecoveryCards({ knownShareIds }: { knownShareIds: string[] }) {
@@ -302,7 +335,7 @@ export function ClientShareRecoveryCards({ knownShareIds }: { knownShareIds: str
   if (!missing.length && !context.recoveryError && !context.summaryError && !context.more) return null;
   return <section className="grid gap-3" aria-label={t("clientShares.recovery")}>
     {context.recoveryError || context.summaryError ? <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-sm text-danger"><span>{t("clientShares.contextError")}</span><Button size="sm" variant="outline" onPress={context.retry}>{t("common.retry")}</Button></div> : null}
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{missing.map(entry => <article key={entry.shareId} className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background p-4"><div className="min-w-0"><p className="break-all text-sm font-medium">{entry.subdomain || entry.shareId}</p><p className="mt-1 text-xs text-muted-foreground">{t(entry.resourceState === "missing" ? "clientShares.missing" : entry.resourceState === "listed" ? "clientShares.recovery" : "clientShares.unlisted")}</p></div><Button variant="outline" size="sm" onPress={() => context.open({ shareId: entry.shareId })}>{t(clientShareEntryLabel(entry.entryKind))}</Button></article>)}</div>
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{missing.map(entry => <RecoveryCard key={entry.shareId} entry={entry} open={context.open} />)}</div>
     {context.more ? <Button variant="outline" isDisabled={context.loading} onPress={context.loadMore}>{context.loading ? t("common.loading") : t("clientShares.more")}</Button> : null}
   </section>;
 }

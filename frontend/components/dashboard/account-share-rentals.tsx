@@ -6,6 +6,8 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { activeRental, connectHref } from "@/lib/share-onboarding";
+import { ShareConnectCredentials } from "./share-connect-dialog";
 import { Button } from "@heroui/react";
 import { ArrowUpRight, ExternalLink } from "lucide-react";
 import { RentalHistorySection } from "@/components/common/rental-history-section";
@@ -184,6 +186,7 @@ function RentalDetail({
   const { locale, t } = useLocaleText();
   const trial = shareTrialSummary(subscription, locale, t);
   const usage = useRentalUsage(subscription);
+  const [showKey, setShowKey] = React.useState("");
   const realized = realizedValueText(
     useRentalValueUsage(subscription.id, subscription.status !== "released" && subscription.cyclePriceMinor != null, subscription.updatedAt),
     locale,
@@ -194,6 +197,17 @@ function RentalDetail({
     : t("account.share.activationPending");
   return (
     <div className="grid min-w-0 gap-3">
+      {activeRental(subscription.status) && subscription.subdomain && (
+        <section className="grid min-w-0 gap-3 rounded-lg border border-slate-300 bg-white p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button className="h-9" size="sm" variant="primary" aria-expanded={showKey === subscription.id}
+              onPress={() => setShowKey(showKey === subscription.id ? "" : subscription.id)}>{t("dashboard.connect")}</Button>
+            <a className={LINK_CLASS} href={connectHref(subscription.shareId, subscription.id)}>{t("onboard.locate")}<ArrowUpRight className="size-4" /></a>
+          </div>
+          {subscription.shareOnline === false && <p className="text-xs text-amber-800">{t("onboard.offline")}</p>}
+          {showKey === subscription.id && <ShareConnectCredentials shareId={subscription.shareId} subdomain={subscription.subdomain} apps={subscription.apps} />}
+        </section>
+      )}
       <RecordDetailList items={[
         { label: t("account.market.col.status"), value: statusText(subscription, t) },
         { label: t("account.share.seat"), value: `#${subscription.seatPosition}` },

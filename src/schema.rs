@@ -547,6 +547,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (161, include_str!("../schema/0161_moderation_decisions.sql")),
     (162, include_str!("../schema/0162_metrics_usage_outbox.sql")),
+    (163, include_str!("../schema/0163_share_onboarding.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1402,7 +1403,8 @@ mod tests {
     // Migration 158 adds the free-access intent, subdomain intent, and abandoned edit tables.
     // Migration 161 adds moderation trial comparisons, hourly metrics and revocation previews.
     // Migration 162 adds the usage outbox and the Gateway request bindings.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 345;
+    // Migration 163 stores first-use milestones for Share rentals.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 346;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

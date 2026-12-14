@@ -2505,7 +2505,7 @@ export const messages = {
     "dashboard.clientTotalTokensDetail": "{count} shares · {total} total",
     "dashboard.status": "Status",
     "dashboard.support": "Support",
-    "dashboard.connect": "Connect",
+    "dashboard.connect": "API & Key",
     "dashboard.clientTag": "client",
     "dashboard.clientFrame.title": "Client",
     "dashboard.clientFrame.openNewTab": "Open in new tab",
@@ -2633,7 +2633,7 @@ export const messages = {
       "Open consoles were minimized while viewing Markets.",
     "dashboard.clientConsole.autoSuspended":
       "Open consoles were suspended while leaving Clients. Click Resume in the dock to restore.",
-    "dashboard.connectDialog.title": "Connection info",
+    "dashboard.connectDialog.title": "API & Key",
     "dashboard.connectDialog.credentials": "Credentials",
     "dashboard.connectDialog.baseUrl": "Base URL",
     "dashboard.connectDialog.apiKey": "API Key",
@@ -2643,7 +2643,7 @@ export const messages = {
     "dashboard.connectDialog.copy": "Copy",
     "dashboard.connectDialog.copyOk": "Copied",
     "dashboard.connectDialog.maskedHint":
-      "Showing the prefix only. To reveal the full token, reset it from the API Token panel in the top bar.",
+      "Only the prefix is available. Manage your key in Account security. Resetting it affects all your apps.",
     "dashboard.connectDialog.appShared":
       "Same Base URL serves Claude / Codex / Gemini for this share.",
     "dashboard.connectDialog.appSharedSingle": "This share serves {app} only.",
@@ -5751,7 +5751,7 @@ export const messages = {
     "dashboard.clientTotalTokensDetail": "{count} 个 share · 合计 {total}",
     "dashboard.status": "状态",
     "dashboard.support": "支持",
-    "dashboard.connect": "连接",
+    "dashboard.connect": "API 和 Key",
     "dashboard.clientTag": "client",
     "dashboard.clientFrame.title": "Client",
     "dashboard.clientFrame.openNewTab": "新标签页打开",
@@ -5879,7 +5879,7 @@ export const messages = {
       "查看 Markets 时已自动最小化打开的控制台。",
     "dashboard.clientConsole.autoSuspended":
       "已离开 Client 页，打开的控制台已挂起为待恢复；点击任务栏可恢复。",
-    "dashboard.connectDialog.title": "连接信息",
+    "dashboard.connectDialog.title": "API 和 Key",
     "dashboard.connectDialog.credentials": "凭据",
     "dashboard.connectDialog.baseUrl": "Base URL",
     "dashboard.connectDialog.apiKey": "API Key",
@@ -5889,7 +5889,7 @@ export const messages = {
     "dashboard.connectDialog.copy": "复制",
     "dashboard.connectDialog.copyOk": "已复制",
     "dashboard.connectDialog.maskedHint":
-      "仅显示前缀。需要完整 Token 请在顶部 API Token 面板里重置。",
+      "仅保留了密钥前缀。请前往账户安全管理密钥，重置后需更新所有已配置的应用。",
     "dashboard.connectDialog.appShared":
       "Claude / Codex / Gemini 共用同一个 Base URL。",
     "dashboard.connectDialog.appSharedSingle": "此 share 仅服务 {app}。",

@@ -1,4 +1,5 @@
 "use client";
+import { recordShareOnboarding } from "@/lib/api";
 import { shareAccountPresentation } from "./share-account-presentation";
 
 import {ShareCapabilitySummary} from "./share-capability-summary";
@@ -288,22 +289,6 @@ export const ShareCard = React.memo(function ShareCard({
               <button
                 type="button"
                 data-no-row-drawer
-                disabled={connectDisabled}
-                title={
-                  connectDisabled ? issue || t("common.disabled") : undefined
-                }
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-primary/20 bg-primary/5 px-2 text-[10px] font-semibold text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (!connectDisabled) onConnect(share);
-                }}
-              >
-                <Link2 className="h-3 w-3" />
-                {t("dashboard.connect")}
-              </button>
-              <button
-                type="button"
-                data-no-row-drawer
                 disabled={editPending}
                 title={
                   editRejected
@@ -361,7 +346,7 @@ export const ShareCard = React.memo(function ShareCard({
                 onClick={(event) => {
                   event.stopPropagation();
                   void navigator.clipboard.writeText(directApiUrl).then(
-                    () => toast.success(t("common.copySuccess")),
+                    () => { recordShareOnboarding(share.shareId, "address_copied"); toast.success(t("common.copySuccess")); },
                     () => toast.danger(t("common.copyFailed")),
                   );
                 }}
@@ -486,7 +471,25 @@ export const ShareCard = React.memo(function ShareCard({
             </div>
           </div>
         </div>
-        <div className="flex justify-end" data-no-row-drawer><ClientShareMarketEntryButton shareId={share.shareId} /></div>
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
+          <button
+            type="button"
+            data-no-row-drawer data-connect-share
+            disabled={connectDisabled}
+            title={
+              connectDisabled ? issue || t("common.disabled") : undefined
+            }
+            className="inline-flex h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400"
+            onClick={(event) => {
+              event.stopPropagation();
+              if (!connectDisabled) onConnect(share);
+            }}
+          >
+            <Link2 className="h-3 w-3" />
+            {t("dashboard.connect")}
+          </button>
+          <ClientShareMarketEntryButton shareId={share.shareId} />
+        </div>
       </Card.Content>
     </Card>
   );

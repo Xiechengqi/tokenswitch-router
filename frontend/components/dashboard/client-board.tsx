@@ -5,6 +5,8 @@ import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, ScrollT
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { connectRequested, readConnectIntent } from "@/lib/share-onboarding";
+import { useRentalConnect } from "./use-rental-connect";
 import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
 import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatmap";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
@@ -667,7 +669,15 @@ export function ClientBoard({
 
   React.useEffect(() => {
     setUrlMine(windowHasMineClientListTab());
-  }, []);
+    const receive = () => {
+      const target = readConnectIntent(location.search);
+      if (!target) return;
+      setUrlMine(true);
+      focus.setFocus({ kind: "share", id: target.shareId, source: "activity" });
+    };
+    window.addEventListener(connectRequested, receive);
+    return () => window.removeEventListener(connectRequested, receive);
+  }, [focus.setFocus]);
 
   React.useEffect(() => {
     const control = new AbortController();
@@ -956,7 +966,16 @@ export function ClientBoard({
     [providerFilter, rentableShareIds],
   );
 
-  const visibleMineShares = React.useMemo(() => pickShares(mineSharesBase), [mineSharesBase, pickShares]);
+  const openConnectShare = React.useCallback((share: ShareView) => setConnectShare(share), []);
+  const rental = useRentalConnect(mineShares, hasViewerIdentity ? sessionEmail : "", openConnectShare);
+  React.useEffect(() => {
+    if (rental.pin && focus.target?.id !== rental.pin && !rental.notice) rental.cancel();
+  }, [rental.pin, focus.target?.id, rental.notice, rental.cancel]);
+  const visibleMineShares = React.useMemo(() => {
+    const visible = pickShares(mineSharesBase);
+    const target = mineShares.find(s => s.shareId === rental.pin);
+    return target && !visible.includes(target) ? [target, ...visible] : visible;
+  }, [mineShares, mineSharesBase, pickShares, rental.pin]);
   const visibleBoardShares = React.useMemo(() => pickShares(boardSharesBase), [boardSharesBase, pickShares]);
   const visibleOrphanShares = React.useMemo(() => pickShares(orphanSharesBase), [orphanSharesBase, pickShares]);
   const clientRows = React.useMemo(
@@ -987,7 +1006,6 @@ export function ClientBoard({
   }, [focus, selectedShareId]);
   const openEditShare = React.useCallback((share: ShareView) => setEditingShare(share), []);
   const closeEditShare = React.useCallback(() => setEditingShare(null), []);
-  const openConnectShare = React.useCallback((share: ShareView) => setConnectShare(share), []);
   const closeConnectDialog = React.useCallback((open: boolean) => { if (!open) setConnectShare(null); }, []);
   const handleSaved = React.useCallback(async ({ appliedSynchronously }: { appliedSynchronously: boolean }) => {
     if (appliedSynchronously) toast.success(t("dashboard.operationObserved"));
@@ -1136,6 +1154,7 @@ export function ClientBoard({
 
   return (
     <section className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
+      {rental.notice}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-4">
         <div className="flex w-full min-w-0 flex-wrap items-center gap-3 sm:w-auto">
           <div role="group" aria-label={t("dashboard.boardView")} className="inline-flex shrink-0 rounded-lg bg-slate-100 p-1 text-[11px]">
@@ -1165,7 +1184,7 @@ export function ClientBoard({
                 key={value}
                 type="button"
                 aria-pressed={statusFilter === value}
-                onClick={() => selectClientListTab(value)}
+                onClick={() => { rental.cancel(); selectClientListTab(value); }}
                 className={`rounded-md px-2.5 py-1.5 transition-colors ${statusFilter === value ? "bg-white font-medium text-foreground shadow-sm" : value === "mine" ? "text-primary" : value === "offline" ? "text-rose-700" : value === "reconnecting" ? "text-sky-700" : value === "degraded" ? "text-amber-700" : "text-muted-foreground"}`}
               >
                 {label} · {count}
@@ -1188,7 +1207,7 @@ export function ClientBoard({
             <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => { rental.cancel(); setQuery(event.target.value); }}
               className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
               placeholder={t(listsShares ? "dashboard.searchShares" : "dashboard.searchClients")}
               aria-label={t(listsShares ? "dashboard.searchShares" : "dashboard.searchClients")}
@@ -1301,7 +1320,7 @@ export function ClientBoard({
                 title={label}
                 disabled={!on && tab.count === 0}
                 className={providerTabClass(on)}
-                onClick={() => setProviderFilter(on ? ALL_PROVIDERS : tab.key)}
+                onClick={() => { rental.cancel(); setProviderFilter(on ? ALL_PROVIDERS : tab.key); }}
               >
                 <ShareProviderLogo provider={{ providerIdentity: tab.identity, providerName: tab.label }} size={16} />
                 <span className={cn("tabular-nums", on ? "text-sky-600" : "text-slate-400")}>{tab.count}</span>
@@ -1328,7 +1347,7 @@ export function ClientBoard({
               modelRoutesByShareId={modelRoutesByShareId}
               onAddModelRoute={addModelRouteForShare}
             />
-          ) : recoveryShareCount && mineShares.length === 0 ? null : (
+          ) : rental.notice || (recoveryShareCount && mineShares.length === 0) ? null : (
             <EmptyBlock>
               <div className="grid justify-items-center gap-2">
                 <span>{mineIsEmpty ? t("dashboard.noMyShares") : t("dashboard.noFilterResults")}</span>
@@ -1601,6 +1620,7 @@ export function ClientBoard({
       />
       <ShareConnectDialog
         share={currentConnectShare}
+        directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
         open={!!currentConnectShare}
         onOpenChange={closeConnectDialog}
       />

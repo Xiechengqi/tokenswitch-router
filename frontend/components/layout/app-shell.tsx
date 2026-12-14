@@ -16,6 +16,7 @@ import { NavbarWalletBalance } from "@/components/layout/navbar-wallet-balance";
 import { LanguageToggle } from "@/components/layout/preference-controls";
 import { MarketWalletBalanceProvider } from "@/components/market/market-wallet-balance-provider";
 import { refreshAccessToken } from "@/lib/auth";
+import { ShareRentalReminders } from "@/components/dashboard/share-rental-reminders";
 import { DashboardDataProvider } from "@/components/dashboard/dashboard-data";
 import { AnnouncementDialog } from "@/components/announcement/announcement-dialog";
 import {
@@ -399,6 +400,7 @@ export function AppShell({
             tabIndex={-1}
             className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5"
           >
+            <ShareRentalReminders />
             {children}
           </div>
           <AppFooter showPresence={!ADMIN_PAGES.includes(active)} />

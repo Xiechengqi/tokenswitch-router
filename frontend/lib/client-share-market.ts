@@ -5,6 +5,7 @@ import type { ShareMarketListing, ShareMarketSeat, ShareMarketSubscription } fro
 
 export type ClientShareEntry = {
   shareId: string;
+  rentalState?: "pending" | "ready" | "inactive" | "failed" | null;
   entryKind: "none" | "rent" | "rental" | "settlement" | "manage";
   vacantSeats: number;
   subdomain: string | null;
@@ -30,6 +31,7 @@ export function parseClientShareEntries(value: unknown, requested?: readonly str
   for (const v of value.items) {
     if (!object(v) || !id(v.shareId) || seen.has(v.shareId) || requested && !requested.includes(v.shareId)
       || !["none", "rent", "rental", "settlement", "manage"].includes(v.entryKind as string)
+      || (v.rentalState != null && !["ready", "pending", "inactive", "failed"].includes(v.rentalState as string))
       || !Number.isSafeInteger(v.vacantSeats) || (v.vacantSeats as number) < 0 || !resource(v.resourceState)
       || !(v.subdomain === null || typeof v.subdomain === "string")) throw new Error("Invalid Share entry");
     seen.add(v.shareId);

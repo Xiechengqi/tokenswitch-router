@@ -294,3 +294,4 @@ separate and is not versioned here.
 | 0160 | `0160_share_request_log_client_identity.sql` | Client identity on Share request logs |
 | 0161 | `0161_moderation_decisions.sql` | Moderation decisions, policy snapshots, trials and counters |
 | 0162 | `0162_metrics_usage_outbox.sql` | Durable usage observations for metrics replay and authenticated Gateway request bindings |
+| 0163 | `0163_share_onboarding.sql` | First Share rental connection and copy events, unique per subscription and event |
