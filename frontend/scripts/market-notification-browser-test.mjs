@@ -110,7 +110,7 @@ try {
   await panel.getByText("contract-failed-filter", { exact: true }).waitFor();
   console.log("PASS server-side filtering, page reset and failed-read recovery");
 
-  await page.getByRole("group", { name: "Site preferences", exact: true }).getByRole("button", { name: "中文", exact: true }).click();
+  await page.getByRole("group", { name: "Site preferences", exact: true }).getByRole("button", { name: /Switch to 中文/ }).click();
   await page.getByText("市场邮件投递", { exact: true }).waitFor();
   await page.getByText("已配置签名回调", { exact: false }).waitFor();
   admin = false;
@@ -122,6 +122,39 @@ try {
   assert.deepEqual(writes, []);
   assert.deepEqual(errors, []);
   console.log("PASS bilingual copy, admin-only visibility and read-only interaction");
+
+  // Owner configuration determines visibility, independently of a user's binding or choice.
+  let notificationSettings;
+  await page.route("**/v1/me/notifications", route => json(route, notificationSettings));
+  for (const [telegram, bark, preferred] of [
+    ["disabled", false, "telegram"],
+    ["ready", false, "email"],
+    ["disabled", true, "email"],
+    ["reconciling", true, "bark"],
+  ]) {
+    const configured = telegram !== "disabled";
+    notificationSettings = {
+      email: "admin@example.test", deliveryChannel: preferred,
+      telegramBotConfigured: configured, telegramBotStatus: telegram,
+      telegramBotUsername: telegram === "ready" ? "TestBot" : undefined,
+      channels: ["email", "telegram", "bark"].map(channel => ({
+        channel, enabled: channel === preferred,
+        available: channel === "email" || (channel === "telegram" ? telegram === "ready" : bark),
+        state: channel === "email" || channel === preferred ? "ready" : "unbound",
+      })),
+    };
+    await page.goto(base + "/account/notifications/?tab=channels");
+    const group = page.getByRole("radiogroup", { name: "Delivery channel" });
+    await group.waitFor();
+    const expected = ["email", ...(configured ? ["telegram"] : []), ...(bark ? ["bark"] : [])];
+    assert.deepEqual(await group.locator("input").evaluateAll(inputs => inputs.map(input => input.value)), expected);
+    assert.equal(await group.locator("input:checked").inputValue(), expected.includes(preferred) ? preferred : "email");
+    assert.equal(await page.locator("#notify-telegram").count(), Number(configured));
+    assert.equal(await page.locator("#notify-bark").count(), Number(bark));
+    assert.equal(await page.getByText(/alerts are temporarily delivered/).count(), Number(!expected.includes(preferred)));
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS account delivery options and binding sections follow Router channel configuration");
 
   // The shared navbar is exercised separately from the operator delivery view.
   const inbox = await browser.newPage({ viewport: { width: 375, height: 900 } });
@@ -228,15 +261,15 @@ try {
   // The avatar menu trigger names the signed-in account.
   await inbox.getByRole("button", { name: /^User menu · owner@example\.test/ }).waitFor();
   await bell().click();
-  await center.getByText("FD pressure", { exact: true }).waitFor();
+  await center.getByText(/^FD pressure · unread$/).waitFor();
   releaseFeed();
   await center.getByText("Owner alerts", { exact: true }).waitFor();
   assert.equal(await center.getByRole("link", { name: "View details", exact: true }).count(), 0,
     "Owner identity alone does not grant access to the administrator metrics page");
   assert.equal(await center.getByText(/^Client is offline/).count(), 0, "old-account response cannot repopulate the new inbox");
-  await inbox.getByRole("group", { name: "Site preferences", exact: true }).getByRole("button", { name: "中文", exact: true }).click();
+  await inbox.getByRole("group", { name: "Site preferences", exact: true }).getByRole("button", { name: /Switch to 中文/ }).click();
   await inbox.getByRole("button", { name: /^通知，/ }).click();
-  await inbox.getByRole("region", { name: "通知中心", exact: true }).getByText("FD 压力告警", { exact: true }).waitFor();
+  await inbox.getByRole("region", { name: "通知中心", exact: true }).getByText(/^FD 压力告警 · 未读$/).waitFor();
   actor = "";
   await inbox.evaluate(() => window.dispatchEvent(new Event("router-auth-changed")));
   await inbox.getByRole("button", { name: /^通知/ }).waitFor({ state: "hidden" });

@@ -35,7 +35,7 @@ const BOT_STATUS_POLL_INTERVAL_MS = 3_000;
 const BOT_ERROR_STATUS_POLL_INTERVAL_MS = 10_000;
 
 type ChannelOption = {
-  value: string;
+  value: "email" | "telegram" | "bark";
   icon: typeof Mail;
   labelKey:
     | "account.notifications.channel.email"
@@ -282,13 +282,16 @@ export function AccountNotificationsPanel() {
   const botReconciling = botConfigured && (botStatus === "reconciling" || botStatus === "disabled");
   const botError = botStatus === "error" || botTransportDegraded;
   const bound = telegram?.state === "ready";
-  const selectedChannel = settings?.deliveryChannel ?? "email";
-  // The backend silently delivers to email when the selection cannot carry the
-  // alert. Say so, instead of showing a Telegram selection that is not running.
-  const selectedSettings = channelSettings(settings, selectedChannel);
-  const fallbackActive = selectedChannel !== "email" && selectedSettings?.available !== true;
   const barkBound = bark?.state === "ready";
   const barkAvailable = bark?.available === true;
+  // Channel.enabled is the user's selection. A configured Telegram bot can
+  // temporarily be unavailable while it reconnects, so keep its diagnostics.
+  const offered = { email: true, telegram: botConfigured, bark: barkAvailable };
+  const options = CHANNEL_OPTIONS.filter(option => offered[option.value]);
+  const preferred = settings?.deliveryChannel ?? "email";
+  const selectedChannel = options.some(option => option.value === preferred) ? preferred : "email";
+  const fallbackActive = preferred !== selectedChannel
+    || (preferred !== "email" && channelSettings(settings, preferred)?.available !== true);
   const botHint = botReady
     ? t("account.notifications.telegramHint")
     : botReconciling
@@ -337,8 +340,7 @@ export function AccountNotificationsPanel() {
           aria-busy={busy}
           className="grid gap-2"
         >
-          {CHANNEL_OPTIONS.map((option) => {
-            const Icon = option.icon;
+          {options.map((option) => {
             const channel = channelSettings(settings, option.value);
             const selected = selectedChannel === option.value;
             // Email is always valid; external channels need a live provider
@@ -396,7 +398,7 @@ export function AccountNotificationsPanel() {
         </p>
       </section>
 
-      <section id="notify-telegram" className="grid scroll-mt-20 gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
+      {offered.telegram && <section id="notify-telegram" className="grid scroll-mt-20 gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
@@ -521,9 +523,9 @@ export function AccountNotificationsPanel() {
             </p>
           </div>
         ) : null}
-      </section>
+      </section>}
 
-      <section id="notify-bark" className="grid scroll-mt-20 gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
+      {offered.bark && <section id="notify-bark" className="grid scroll-mt-20 gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
@@ -633,7 +635,7 @@ export function AccountNotificationsPanel() {
             </Button>
           </div>
         ) : null}
-      </section>
+      </section>}
 
       </> : null}
 
@@ -642,7 +644,7 @@ export function AccountNotificationsPanel() {
       {tab === "history" ? <AccountNotificationHistory accountKey={session?.user?.email || ""} /> : null}
 
       <ConfirmAlertDialog
-        open={unbindOpen}
+        open={offered.telegram && unbindOpen}
         title={t("account.notifications.unbindConfirmTitle")}
         description={t("account.notifications.unbindConfirmDescription")}
         confirmLabel={t("account.notifications.unbind")}
@@ -653,7 +655,7 @@ export function AccountNotificationsPanel() {
         onOpenChange={(next) => !busy && setUnbindOpen(next)}
       />
       <ConfirmAlertDialog
-        open={barkUnbindOpen}
+        open={offered.bark && barkUnbindOpen}
         title={t("account.notifications.barkUnbindConfirmTitle")}
         description={t("account.notifications.barkUnbindConfirmDescription")}
         confirmLabel={t("account.notifications.unbind")}
