@@ -11,8 +11,7 @@ import { ProviderContactsList } from "@/components/common/provider-contacts";
 import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
-import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCardMetric, listingCardId, listingUptimeValue } from "./market-share-card";
-import { MarketProviderLogos } from "./market-share-identity";
+import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCard, MarketShareCardMetric, listingCardId, listingUptimeValue } from "./market-share-card";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
 import { ListingPricingCard } from "./listing-pricing-card";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
@@ -22,7 +21,7 @@ import { shareMarketTenantHref } from "@/lib/dashboard-nav";
 import type { MessageKey } from "@/lib/i18n";
 import type { MarketEligibility, ShareMarketCatalog, ShareMarketListing, ShareProviderCategory, ShareMarketSeat } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { formatSeatPrice, formatSeatQuota, isSeatIdle, listingPriceSummary, marketProviderStatusView } from "./market-utils";
+import { formatSeatPrice, formatSeatQuota, isSeatIdle, marketProviderStatusView } from "./market-utils";
 import {
   catalogOwnerOptions,
   filterMarketListings,
@@ -91,27 +90,14 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
   offers: SeatOffer[];
   focused: boolean;
   busy: boolean;
-  onOpen: () => void;
+  onOpen: (seat?: ShareMarketSeat) => void;
   onAction: (offer: SeatOffer) => void;
   onManage?: () => void;
 }) {
-  const { locale, t } = useLocaleText();
+  const { t } = useLocaleText();
   const choices = seatsToChoose(offers);
   const rentCount = offers.filter(({ action }) => isImmediatelyRentable(action)).length;
-  const prices = choices.length ? choices.map(({ seat }) => seat) : listing.seats;
-  const price = listingPriceSummary({ seats: prices }, locale, t("shareMarket.free"), t("market.day"), t("market.month"));
-  const priceLabel = price.isFrom ? t("shareMarket.catalog.fromPrice", { price: price.price }) : price.price;
-  const quotas = [...new Set(prices.map((seat) => seatQuota(seat, locale, t)))];
-  const models = listing.appCapabilities.filter((app) => app.available !== false).map((app) => {
-    const selection = app.modelMode === "passthrough"
-      ? [t("shareMarket.modelPassthrough"), requestFilterSummary(app.requestFilter, t)]
-      : [...new Set([...(app.models ?? []), app.upstreamModel])];
-    if (app.legacyBlockedModels?.length) {
-      selection.push(requestFilterSummary({ mode: "denylist", models: app.legacyBlockedModels }, t));
-    }
-    const label = selection.filter(Boolean).join(" · ");
-    return label && (listing.appCapabilities.length > 1 ? [app.app, label].join(" · ") : label);
-  }).filter(Boolean).join(" / ");
+  const singleChoice = choices.length === 1 ? choices[0] : undefined;
   const status = rentCount
     ? t("shareMarket.catalog.rentableSeats", { count: rentCount })
     : choices.length ? t("shareMarket.catalog.approvalRequired")
@@ -119,42 +105,30 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
         : listing.isOwner ? t("shareMarket.workspace.selling")
           : rentBlockReason(offers.find(({ seat }) => isSeatIdle(seat))?.seat.rentBlockReason
             ?? offers[0]?.seat.rentBlockReason, t);
-  const reliability = listing.reliability;
-  const uptime = reliability.onlineRate24h != null && reliability.sufficientCoverage
-    ? listingUptimeValue(listing)
-    : t(reliability.onlineRate24h == null ? "shareMarket.catalog.noObservations" : "shareMarket.catalog.thinSamples");
-
   return (
-    <article id={listingCardId("catalog", listing.shareId)} className={cn("grid min-w-0 scroll-mt-20 grid-rows-[auto_auto_1fr_auto] gap-2.5 rounded-xl border bg-white p-3 shadow-sm", focused ? "border-ring" : "border-border")}>
-      <div className="flex min-w-0 items-start justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <MarketProviderLogos source={listing} />
-          <button type="button" aria-haspopup="dialog" title={listing.shareName} onClick={onOpen}
-            className="min-w-0 truncate rounded text-left text-sm font-semibold hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-            {listing.shareName}
-          </button>
+    <MarketShareCard
+      workspace="catalog"
+      listing={listing}
+      focused={focused}
+      rented={!!listing.viewerSubscriptionId}
+      onOpen={onOpen}
+      footer={(
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-1">
+          <span className={cn("text-xs font-medium", rentCount ? "text-emerald-700" : choices.length ? "text-amber-800" : "text-slate-600")}>{status}</span>
+          {listing.viewerSubscriptionId ? (
+            <Link href={shareMarketTenantHref(listing.viewerSubscriptionId)} className="button button--outline h-9 shrink-0 whitespace-nowrap">{t("shareRent.receipt.open")}</Link>
+          ) : listing.isOwner && onManage ? (
+            <Button size="sm" variant="outline" className="h-9" onPress={onManage}>{t("shareMarket.workspace.selling")}</Button>
+          ) : choices.length ? (
+            <Button size="sm" variant="primary" className="h-9" isDisabled={busy}
+              onPress={() => singleChoice ? onAction(singleChoice) : onOpen()}>
+              {singleChoice ? seatActionLabel(singleChoice, t) : t("shareMarket.catalog.chooseSeat")}
+              {singleChoice && listing.seats.length > 1 ? ` #${singleChoice.seat.position}` : null}
+            </Button>
+          ) : null}
         </div>
-        <strong className="shrink-0 whitespace-nowrap text-sm font-semibold tabular-nums">{priceLabel}</strong>
-      </div>
-      <p className="truncate text-xs text-slate-600" title={models}>{models || listing.providerIdentity?.displayName || t("shareMarket.catalog.modelUnknown")}</p>
-      <dl className="grid grid-cols-2 gap-x-2 gap-y-1 rounded-lg bg-slate-50 px-2.5 py-2 leading-4">
-        <MarketShareCardMetric label={t("shareMarket.catalog.uptime24h")} value={uptime} />
-        <MarketShareCardMetric label={t("shareMarket.catalog.quotaCycle")} value={quotas.length === 1 ? quotas[0] : t("shareMarket.catalog.seatSpecificQuota")} />
-      </dl>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-border pt-2">
-        <span className={cn("text-xs font-medium", rentCount ? "text-emerald-700" : choices.length ? "text-amber-800" : "text-slate-600")}>{status}</span>
-        {listing.viewerSubscriptionId ? (
-          <Link href={shareMarketTenantHref(listing.viewerSubscriptionId)} className="button button--outline h-9 shrink-0 whitespace-nowrap">{t("shareRent.receipt.open")}</Link>
-        ) : listing.isOwner && onManage ? (
-          <Button size="sm" variant="outline" className="h-9" onPress={onManage}>{t("shareMarket.workspace.selling")}</Button>
-        ) : choices.length ? (
-          <Button size="sm" variant="primary" className="h-9" isDisabled={busy}
-            onPress={() => choices.length === 1 ? onAction(choices[0]) : onOpen()}>
-            {choices.length === 1 ? seatActionLabel(choices[0], t) : t("shareMarket.catalog.chooseSeat")}
-          </Button>
-        ) : null}
-      </div>
-    </article>
+      )}
+    />
   );
 }
 
@@ -267,11 +241,11 @@ export function ShareMarketBuyerCatalog({
   const detailOffers = detail ? offersByListing.get(detail.id) ?? detail.seats.map((seat) => ({ seat, action: shareSeatBuyerAction(detail, seat, authed) })) : [];
   const chosen = detailOffers.find(({ seat }) => seat.id === selected?.seatId);
 
-  const openListing = React.useCallback((listing: ShareMarketListing) => {
+  const openListing = React.useCallback((listing: ShareMarketListing, seat?: ShareMarketSeat) => {
     const choices = seatsToChoose(offersByListing.get(listing.id) ?? []);
     setError("");
     setShowDiagnostics(false);
-    setSelected({ listingId: listing.id, seatId: choices.length === 1 ? choices[0].seat.id : undefined });
+    setSelected({ listingId: listing.id, seatId: seat?.id ?? (choices.length === 1 ? choices[0].seat.id : undefined) });
   }, [offersByListing, setError]);
 
   const missingFocusedListing = !!focusedShareId && !focusedCatalogListing;
@@ -357,7 +331,7 @@ export function ShareMarketBuyerCatalog({
           <div className={MARKET_SHARE_CARD_GRID_CLASS}>
             {paged.items.map((listing) => <ListingCard key={listing.id} listing={listing} offers={offersByListing.get(listing.id) ?? []}
               focused={focusedShareId === listing.shareId} busy={!!busySeatId}
-              onOpen={() => openListing(listing)} onAction={(offer) => act(listing, offer)} onManage={onSwitchSelling} />)}
+              onOpen={(seat) => openListing(listing, seat)} onAction={(offer) => act(listing, offer)} onManage={onSwitchSelling} />)}
           </div>
           <MarketPagination page={paged.page} pageCount={paged.pageCount} onPageChange={setPage} />
         </>
@@ -393,6 +367,13 @@ export function ShareMarketBuyerCatalog({
                         passthrough: t("shareMarket.modelPassthrough"),
                       })}
                     />
+                    {detail.appCapabilities.filter(app => app.available !== false).map(app => {
+                      const filters = [
+                        app.modelMode === "passthrough" && requestFilterSummary(app.requestFilter, t),
+                        app.legacyBlockedModels?.length && requestFilterSummary({ mode: "denylist", models: app.legacyBlockedModels }, t),
+                      ].filter(Boolean).join(" · ");
+                      return filters ? <p key={app.app} className="break-words text-xs text-slate-600">{app.app} · {filters}</p> : null;
+                    })}
                   </section>
                   <details className="min-w-0 border-t border-border pt-3" onToggle={(event) => setShowDiagnostics(event.currentTarget.open)}>
                     <summary className="cursor-pointer rounded text-sm font-semibold focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">{t("shareMarket.catalog.serviceQuality")}</summary>

@@ -33,7 +33,6 @@ import { MarketListingFilters } from "@/components/dashboard/share-market/market
 import { ShareSellerRentalHistory } from "@/components/dashboard/share-market/seller-rental-history";
 import { MarketShareIdentity, OwnedShareOptionIdentity } from "@/components/dashboard/share-market/market-share-identity";
 import {
-  CatalogSeatPreviewList,
   MARKET_SHARE_CARD_GRID_CLASS,
   MarketShareCard,
   listingCardId,
@@ -1656,13 +1655,6 @@ export function ShareMarketOwnerWorkspace({
   }, [focusedShareId, listings, loading]);
   return <ShareMarketOwnerSeatManager key={actor} listings={listings} selected={selected} onClose={() => setSelectedId(null)} onChanged={onChanged} onInteractionChange={setManagementActive}>
     {({ renderListingActions, openReopenListing, error }) => {
-      const listingOccupancyLabel = (listing: ShareMarketListing) => {
-        if (listing.status === "closed") return t("shareMarket.closed");
-        if (listing.shareOnline && listing.serviceState === "unavailable") return t("shareMarket.blockReason.service_unavailable");
-        const counts = listingOccupancyCounts(listing);
-        return t("shareMarket.catalog.occupancy", { idle: counts.idle, total: counts.total || listing.seats.length });
-      };
-
       const renderListingCard = (listing: ShareMarketListing, muted = false) => {
         const counts = listingOccupancyCounts(listing);
         const reopenable = reopenableListingSeats(listing).length;
@@ -1675,16 +1667,10 @@ export function ShareMarketOwnerWorkspace({
             focused={focusedShareId === listing.shareId}
             muted={muted || listing.status !== "active"}
             attention={attention}
-            cardId={listingCardId("listing", listing.shareId)}
-            occupancy={listingOccupancyLabel(listing)}
+            workspace="listing"
             onOpen={() => setSelectedId(listing.id)}
             footer={(
-              <div className="grid content-start">
-                <CatalogSeatPreviewList
-                  listing={listing}
-                  seats={listing.seats}
-                  onOpen={() => setSelectedId(listing.id)}
-                />
+              <>
                 {listing.status !== "active" && (reopenable || remaining || counts.attention) ? (
                   <p className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 px-1.5 pt-1 text-[10px] text-slate-500">
                     {reopenable ? <span>{t("shareMarket.listings.reopenableSeats", { count: reopenable })}</span> : null}
@@ -1693,7 +1679,7 @@ export function ShareMarketOwnerWorkspace({
                   </p>
                 ) : null}
                 {renderListingActions(listing)}
-              </div>
+              </>
             )}
           />
         );

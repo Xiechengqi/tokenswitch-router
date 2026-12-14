@@ -7,6 +7,7 @@ import { MarketProviderLogos } from "@/components/dashboard/share-market/market-
 import { SubdomainCopyButton } from "@/components/dashboard/subdomain-copy-button";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { listingOccupancyCounts } from "./owner-workspace-utils";
 import { VerifiedClientsLine } from "./verified-clients";
 import type { ShareMarketListing, ShareMarketSeat } from "@/lib/types";
 import { formatTokenMillions } from "@/lib/token-units";
@@ -16,7 +17,6 @@ import {
   formatSeatPrice,
   formatSeatValueDiscount,
   isSeatIdle,
-  listingIdleCount,
   listingPriceSummary,
   marketProviderStatusView,
   seatValueDiscount,
@@ -286,8 +286,7 @@ export function MarketShareCard({
   muted = false,
   attention = false,
   rented = false,
-  cardId,
-  occupancy,
+  workspace,
   footer,
   onOpen,
 }: {
@@ -296,21 +295,19 @@ export function MarketShareCard({
   muted?: boolean;
   attention?: boolean;
   rented?: boolean;
-  cardId?: string;
-  occupancy?: React.ReactNode;
+  workspace: "catalog" | "listing";
   footer?: React.ReactNode;
-  onOpen?: () => void;
+  onOpen: (seat?: ShareMarketSeat) => void;
 }) {
   const { locale, t } = useLocaleText();
   const pointerDownRef = React.useRef<{ x: number; y: number } | null>(null);
-  const idleCount = listingIdleCount(listing);
   const performance = listingPerformanceValue(listing);
   const providerView = marketProviderStatusView(listing, locale, {
     unknown: t("shareMarket.catalog.providerUnknown"),
     passthrough: t("shareMarket.modelPassthrough"),
   });
   const subdomain = listing.subdomain?.trim() || listing.shareName;
-  const interactive = !!onOpen;
+  const counts = listingOccupancyCounts(listing);
   const price = listingPriceSummary(listing, locale, t("shareMarket.free"), t("market.day"), t("market.month"));
   const priceLabel = price.isFrom
     ? t("shareMarket.catalog.fromPrice", { price: price.price })
@@ -326,17 +323,18 @@ export function MarketShareCard({
   const performanceWarning = listing.performance.ttftSampleCount + listing.performance.tpsSampleCount
     ? undefined
     : t("shareMarket.catalog.thinSamples");
-  const occupancyLabel = occupancy
-    ?? t("shareMarket.catalog.occupancy", { idle: idleCount, total: listing.seats.length });
+  const occupancyLabel = listing.status === "closed"
+    ? t("shareMarket.closed")
+    : listing.shareOnline && listing.serviceState === "unavailable"
+      ? t("shareMarket.blockReason.service_unavailable")
+      : t("shareMarket.catalog.occupancy", { idle: counts.idle, total: counts.total || listing.seats.length });
   return (
     <article
-      id={cardId}
+      id={listingCardId(workspace, listing.shareId)}
       className={cn(
         "grid min-h-[15rem] min-w-0 scroll-mt-20 select-text grid-rows-[auto_auto_auto_auto_1fr] gap-2.5 rounded-xl border p-3 shadow-sm",
-        interactive
-          ? "cursor-pointer transition-[border-color,box-shadow,background-color] hover:border-primary/35"
-          : "cursor-default",
-        muted || (!idleCount && !attention && !rented) ? "bg-slate-50" : "bg-white",
+        "cursor-pointer transition-[border-color,box-shadow,background-color] hover:border-primary/35",
+        muted || (!counts.idle && !attention && !rented) ? "bg-slate-50" : "bg-white",
         focused
           ? "border-primary ring-2 ring-primary/20"
           : attention
@@ -345,14 +343,14 @@ export function MarketShareCard({
               ? "border-slate-200"
               : "border-rose-200",
       )}
-      onMouseDown={interactive ? (event) => {
+      onMouseDown={(event) => {
         pointerDownRef.current = { x: event.clientX, y: event.clientY };
-      } : undefined}
-      onClick={interactive ? (event) => {
+      }}
+      onClick={(event) => {
         if (!shouldOpenMarketShareCard(event, pointerDownRef.current)) return;
         pointerDownRef.current = null;
         onOpen();
-      } : undefined}
+      }}
     >
       <header className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -361,24 +359,16 @@ export function MarketShareCard({
             title={listing.shareOnline ? listing.shareStatus : t("shareMarket.blockReason.share_offline")}
           />
           <MarketProviderLogos source={listing} />
-          {interactive ? (
-            // The whole card opens on click, but a mouse-only affordance strands keyboard
-            // and screen-reader users. The name is the natural handle, so it carries the
-            // real button; the card keeps its click shortcut for everyone else.
-            <button
-              type="button"
-              className="min-w-0 truncate rounded font-mono text-xs font-semibold text-foreground hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-              title={subdomain}
-              aria-label={`${subdomain} · ${t("shareMarket.catalog.details")}`}
-              onClick={onOpen}
-            >
-              {subdomain}
-            </button>
-          ) : (
-            <strong className="min-w-0 truncate font-mono text-xs font-semibold text-foreground" title={subdomain}>
-              {subdomain}
-            </strong>
-          )}
+          <button
+            type="button"
+            className="min-w-0 truncate rounded font-mono text-xs font-semibold text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            title={subdomain}
+            aria-label={`${subdomain} · ${t("shareMarket.catalog.details")}`}
+            aria-haspopup="dialog"
+            onClick={() => onOpen()}
+          >
+            {subdomain}
+          </button>
           {listing.subdomain ? <SubdomainCopyButton subdomain={listing.subdomain} /> : null}
           {/* The seller's public label: the card stands for the seller's account. */}
           <ViolationBadge count={listing.violations30d} />
@@ -395,7 +385,7 @@ export function MarketShareCard({
       <p className="flex min-w-0 items-center gap-2 text-[11px]">
         <strong className={cn(
           "shrink-0 whitespace-nowrap font-semibold tabular-nums",
-          idleCount ? "text-slate-700" : "text-slate-400",
+          counts.idle ? "text-slate-700" : "text-slate-400",
         )}>
           {occupancyLabel}
         </strong>
@@ -422,8 +412,11 @@ export function MarketShareCard({
         </dl>
         <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
-      {footer}
-      <ShareTerminationRowAction shareId={listing.shareId} />
+      <div className="grid min-w-0 content-start">
+        <CatalogSeatPreviewList listing={listing} seats={listing.seats} onOpen={onOpen} />
+        {footer}
+      </div>
+      {workspace === "listing" && <ShareTerminationRowAction shareId={listing.shareId} />}
     </article>
   );
 }
