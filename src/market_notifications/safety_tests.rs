@@ -252,33 +252,37 @@ fn concurrent_connections_cannot_both_claim_the_final_budget_slot() {
             |r| r.get(0),
         )
         .unwrap();
+    // Match the local store's WAL mode. Finish opening both connections before
+    // racing the claims so startup and journal locks aren't part of the race.
+    c.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let contenders = [first, second].map(|item| {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "busy_timeout", 5_000_i64)
+            .unwrap();
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        (connection, item)
+    });
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let handles = [first, second]
-        .into_iter()
-        .map(|item| {
-            let barrier = barrier.clone();
-            let path = path.clone();
-            std::thread::spawn(move || {
-                let connection = Connection::open(path).unwrap();
-                connection
-                    .execute_batch("PRAGMA busy_timeout=5000")
-                    .unwrap();
-                barrier.wait();
-                let limits = ServiceNoticeLimits {
-                    email_daily_limit: 1,
-                    ..Default::default()
-                };
-                matches!(prepare(&connection, &item, AT, &limits), Prepared::Send(_))
-            })
+    let handles = contenders.map(|(connection, item)| {
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            let limits = ServiceNoticeLimits {
+                email_daily_limit: 1,
+                ..Default::default()
+            };
+            barrier.wait();
+            prepare(&connection, &item, AT, &limits)
         })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        handles
-            .into_iter()
-            .map(|h| usize::from(h.join().unwrap()))
-            .sum::<usize>(),
-        1
-    );
+    });
+    let [a, b] = handles.map(|handle| handle.join().unwrap());
+    match (a, b) {
+        (Prepared::Send(_), other) | (other, Prepared::Send(_)) => suppressed(other),
+        _ => panic!("expected exactly one notification to claim the final slot"),
+    }
 }
 #[test]
 fn service_mail_explains_reason_pause_start_and_original_event_time_in_english() {
