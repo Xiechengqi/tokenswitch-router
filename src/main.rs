@@ -617,6 +617,11 @@ async fn main() -> Result<()> {
         state.store.clone(),
         moderation_stopped,
     ));
+    let protection_task = spawn_background_task(
+        "Free Share protection",
+        background_shutdown_rx.clone(),
+        store::share_protection::run(state.store.clone()),
+    );
     let request_moderation_task = spawn_background_task(
         "request moderation",
         background_shutdown_rx.clone(),
@@ -1094,6 +1099,7 @@ async fn main() -> Result<()> {
         ("Share request watchdog", share_request_watchdog_task),
         ("Agent detection policy", agent_detect_task),
         ("Agent capture writer", agent_capture_task),
+        ("Free Share protection", protection_task),
         ("request moderation", request_moderation_task),
         ("IP blacklist logger", ip_blacklist_log_task),
         ("route health probe", probe_task),

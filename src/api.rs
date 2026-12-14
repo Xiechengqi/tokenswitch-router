@@ -586,6 +586,11 @@ pub fn router(state: ServerState) -> Router {
             "/v1/shares/:share_id/requested-model-blocks/:app/preview",
             get(preview_legacy_filter),
         )
+        .route("/v1/shares/:share_id/protection", get(share_protection))
+        .route(
+            "/v1/shares/:share_id/protection/manage",
+            get(share_protection_owner).post(change_share_protection),
+        )
         .route(
             "/v1/shares/:share_id/client-bans",
             get(list_share_client_bans),
@@ -7589,6 +7594,61 @@ async fn require_share_owner(
     Ok(email)
 }
 
+fn protection_response(value: serde_json::Value) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (
+                HeaderName::from_static("x-robots-tag"),
+                "noindex, noarchive",
+            ),
+        ],
+        Json(value),
+    )
+        .into_response()
+}
+async fn share_protection(
+    State(state): State<ServerState>,
+    Path(s): Path<String>,
+) -> Result<Response, AppError> {
+    let c = state.store.conn.lock().await;
+    Ok(protection_response(crate::store::share_protection::read(
+        &c, &s, None, 1,
+    )?))
+}
+async fn share_protection_owner(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(s): Path<String>,
+    Query(query): Query<ShareUsageByEmailQuery>,
+) -> Result<Response, AppError> {
+    let actor = require_share_owner(&state, &headers, &s).await?;
+    let days = match query.period.as_deref() {
+        Some("30d") => 30,
+        Some("7d") => 7,
+        _ => 1,
+    };
+    let c = state.store.conn.lock().await;
+    Ok(protection_response(crate::store::share_protection::read(
+        &c,
+        &s,
+        Some(&actor),
+        days,
+    )?))
+}
+async fn change_share_protection(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(s): Path<String>,
+    Json(input): Json<crate::store::share_protection::Change>,
+) -> Result<Response, AppError> {
+    let actor = require_share_owner(&state, &headers, &s).await?;
+    let c = state.store.conn.lock().await;
+    Ok(protection_response(crate::store::share_protection::change(
+        &c, &s, &actor, input,
+    )?))
+}
+
 async fn list_share_client_bans(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -11828,6 +11888,10 @@ async fn test_share_connection(
         .ok_or_else(|| AppError::NotFound("share not found".into()))?;
 
     let is_admin = state.dynamic.read().await.is_admin(&current_user_email);
+    state
+        .store
+        .ensure_not_blocked(&share_id, &current_user_email)
+        .await?;
     if !is_admin && !share.can_test_connection(&current_user_email) {
         return Err(AppError::Forbidden(
             "Share access is required to test this share".into(),

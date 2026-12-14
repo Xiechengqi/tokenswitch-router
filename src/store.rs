@@ -117,6 +117,7 @@ pub(crate) mod model_filters;
 pub(crate) mod model_health;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
+pub(crate) mod share_protection;
 pub(crate) mod share_value_quotas;
 
 const SHARE_REQUEST_LOG_RECOVERY_LIMIT: usize = 10;
@@ -9230,7 +9231,11 @@ impl AppStore {
         let conn = self.conn.lock().await;
         let active_edits = list_active_share_edits(&conn)?;
         let mut shares = Vec::new();
+        let denied = share_protection::denied_shares(&conn, Some(&email))?;
         for (_, share) in list_shares(&conn)? {
+            if denied.contains(&share.share_id) {
+                continue;
+            }
             let owner = share
                 .owner_email
                 .as_deref()
@@ -9301,13 +9306,15 @@ impl AppStore {
             .ok_or_else(|| AppError::NotFound("share not found".into()))?;
         let active_edit = get_dashboard_active_share_edit(&conn, share_id)?;
         let can_manage = can_manage_share(&share, viewer_email);
-        let can_connect = crate::share_account_identity::viewer_has_share_access(
-            share.owner_email.as_deref(),
-            share.free_access,
-            &share.user_grants,
-            viewer_email,
-            Utc::now().timestamp_millis(),
-        );
+        let user_blocked = share_protection::denied_shares(&conn, viewer_email)?.contains(share_id);
+        let can_connect = !user_blocked
+            && crate::share_account_identity::viewer_has_share_access(
+                share.owner_email.as_deref(),
+                share.free_access,
+                &share.user_grants,
+                viewer_email,
+                Utc::now().timestamp_millis(),
+            );
         let can_edit_settings = can_manage
             && active_edit
                 .as_ref()
@@ -9372,6 +9379,7 @@ impl AppStore {
             free_access: share.free_access,
             subdomain: share.subdomain,
             can_view_secret: false,
+            user_blocked,
             can_connect,
             can_view_account_identity: can_connect,
             can_manage,
@@ -9503,6 +9511,13 @@ impl AppStore {
             .is_some_and(|binding| action.is_none_or(|a| binding.accepts_action(a))))
     }
 
+    pub async fn ensure_not_blocked(&self, share_id: &str, email: &str) -> Result<(), AppError> {
+        let c = self.conn.lock().await;
+        if share_protection::blocked(&c, share_id, email)? {
+            return Err(share_protection::denied());
+        }
+        Ok(())
+    }
     pub async fn user_can_invoke_share(
         &self,
         user_email: &str,
@@ -13433,6 +13448,7 @@ impl AppStore {
         let (
             installations,
             shares,
+            denied,
             active_edits_by_share,
             health_by_share,
             health_timeline_by_share,
@@ -13485,6 +13501,7 @@ impl AppStore {
             (
                 list_installations(&conn)?,
                 shares,
+                share_protection::denied_shares(&conn, viewer_email)?,
                 list_active_share_edits(&conn)?,
                 list_health_checks(&conn, 10)?,
                 list_share_health_timeline_24h(&conn, now)?,
@@ -13730,15 +13747,17 @@ impl AppStore {
                 let online_rate_24h =
                     observed_online_rate(online_minutes_24h, observed_minutes_24h);
                 let observation_coverage_24h = observation_coverage(observed_minutes_24h);
-                let can_view_share = share_visible_to_email(&share, viewer_email);
+                let user_blocked = denied.contains(&share.share_id);
+                let can_view_share = !user_blocked && share_visible_to_email(&share, viewer_email);
                 let can_view_secret = can_view_share;
-                let can_connect = crate::share_account_identity::viewer_has_share_access(
-                    share.owner_email.as_deref(),
-                    share.free_access,
-                    &share.user_grants,
-                    viewer_email,
-                    now.timestamp_millis(),
-                );
+                let can_connect = !user_blocked
+                    && crate::share_account_identity::viewer_has_share_access(
+                        share.owner_email.as_deref(),
+                        share.free_access,
+                        &share.user_grants,
+                        viewer_email,
+                        now.timestamp_millis(),
+                    );
                 let can_manage = can_manage_share(&share, viewer_email);
                 let active_edit = active_edits_by_share.get(&share.share_id).cloned();
                 let can_edit_settings = can_manage
@@ -13805,6 +13824,7 @@ impl AppStore {
                     subdomain: share.subdomain,
                     app_type: share.app_type,
                     can_view_secret,
+                    user_blocked,
                     can_connect,
                     can_view_account_identity: can_connect,
                     can_manage,
@@ -31438,7 +31458,11 @@ fn load_user_model_routing_response(
     let (routes, agent_layers) = split_model_routing_layers(all_routes);
     let now_ms = Utc::now().timestamp_millis();
     let mut eligible_shares = Vec::new();
+    let denied = share_protection::denied_shares(conn, Some(email))?;
     for (_, share) in list_shares(conn)? {
+        if denied.contains(&share.share_id) {
+            continue;
+        }
         let Some(access) = share_model_routing_access(&share, email, now_ms) else {
             continue;
         };
@@ -31574,6 +31598,7 @@ struct ModelRouteTargetRow {
     enabled_codex: bool,
     enabled_gemini: bool,
     has_binding: bool,
+    blocked: bool,
 }
 
 /// Reads the target-Share column block of a model-route join, starting at `first`.
@@ -31597,6 +31622,7 @@ fn read_model_route_target(
         enabled_codex: row.get::<_, i64>(first + 6)? != 0,
         enabled_gemini: row.get::<_, i64>(first + 7)? != 0,
         has_binding: row.get::<_, i64>(first + 8)? != 0,
+        blocked: row.get(first + 9)?,
     }))
 }
 
@@ -31616,6 +31642,9 @@ fn classify_model_route_target(
     };
     if !row.has_binding || !app_enabled {
         return ModelRouteTargetAccess::AppUnavailable;
+    }
+    if row.free_access && row.blocked {
+        return ModelRouteTargetAccess::Unauthorized;
     }
     let authorized = row.free_access
         || row
@@ -31655,10 +31684,12 @@ fn inspect_model_route_target(
                     EXISTS (
                         SELECT 1 FROM share_bindings
                         WHERE share_id = shares.share_id AND app_type = ?2
-                    )
+                    ),
+                    EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
+                            WHERE b.share_id=shares.share_id AND b.released_ms IS NULL AND u.email_normalized=?3)
              FROM shares
              WHERE share_id = ?1",
-            params![share_id, app_type],
+            params![share_id, app_type, email],
             |row| {
                 Ok(ModelRouteTargetRow {
                     subdomain: row.get(0)?,
@@ -31669,6 +31700,7 @@ fn inspect_model_route_target(
                     enabled_codex: row.get::<_, i64>(5)? != 0,
                     enabled_gemini: row.get::<_, i64>(6)? != 0,
                     has_binding: row.get::<_, i64>(7)? != 0,
+                    blocked: row.get(8)?,
                 })
             },
         )
@@ -31758,6 +31790,8 @@ fn select_layered_model_route(
                         SELECT 1 FROM share_bindings b
                         WHERE b.share_id = r.target_share_id AND b.app_type = ?2
                     ),
+                    EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=r.target_share_id
+                            AND b.user_id=r.user_id AND b.released_ms IS NULL),
                     r.id,
                     COALESCE((SELECT revision FROM user_model_routing_profiles p WHERE p.user_id = r.user_id), 0),
                     r.agent_key
@@ -31781,9 +31815,9 @@ fn select_layered_model_route(
                     matched_model,
                     target_share_id,
                     target,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, u64>(12)?,
-                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, u64>(13)?,
+                    row.get::<_, String>(14)?,
                 ))
             },
         )
@@ -31892,7 +31926,9 @@ fn read_route_target_by_id(
                 EXISTS (
                     SELECT 1 FROM share_bindings b
                     WHERE b.share_id = r.target_share_id AND b.app_type = ?2
-                )
+                ),
+                EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=r.target_share_id
+                        AND b.user_id=r.user_id AND b.released_ms IS NULL)
          FROM user_model_routes r
          LEFT JOIN shares s ON s.share_id = r.target_share_id
          WHERE r.id = ?1",
@@ -31924,6 +31960,8 @@ fn load_route_candidates(
                         SELECT 1 FROM share_bindings b
                         WHERE b.share_id = c.target_share_id AND b.app_type = ?3
                     ),
+                    EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
+                            WHERE b.share_id=c.target_share_id AND b.released_ms IS NULL AND u.email_normalized=?2),
                     c.priority
              FROM user_model_route_candidates c
              LEFT JOIN shares s ON s.share_id = c.target_share_id
@@ -31935,7 +31973,7 @@ fn load_route_candidates(
         .query_map(params![route_id, email, app_type], |row| {
             let target_share_id = row.get::<_, String>(0)?;
             let target = read_model_route_target(row, 1)?;
-            Ok((target_share_id, target, row.get::<_, usize>(10)?))
+            Ok((target_share_id, target, row.get::<_, usize>(11)?))
         })
         .map_err(|e| AppError::Internal(format!("query route candidates failed: {e}")))?;
     let mut candidates = Vec::new();
@@ -36762,6 +36800,156 @@ pub(crate) mod tests {
             "unexpected list error: {list_error}"
         );
 
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn free_share_protection_scopes_public_rows_and_resets_evidence_on_release() {
+        use super::share_protection::*;
+        let (store, config) = setup_store("free-share-protection").await;
+        insert_installation(&store, "inst-1").await;
+        for s in ["one", "two"] {
+            insert_share(&store, "inst-1", s, s, "active").await;
+            set_share_bindings(&store, s, &["codex"]).await;
+        }
+        let owner = "owner@example.com";
+        let email = "visitor@example.com";
+        let now = Utc::now().timestamp();
+        let c = store.conn.lock().await;
+        c.execute("UPDATE shares SET free_access=1", []).unwrap();
+        for (id, email) in [("guest", email), ("peer", "peer@example.com")] {
+            c.execute("INSERT INTO users(id,email_normalized,created_at,last_login_at) VALUES(?1,?2,'','')",params![id,email]).unwrap();
+        }
+        let manual = || Change::Block {
+            email: email.into(),
+            note: "confidential".into(),
+        };
+        assert!(change(&c, "one", email, manual()).is_err());
+        assert!(
+            change(
+                &c,
+                "one",
+                owner,
+                Change::Block {
+                    email: owner.into(),
+                    note: String::new()
+                }
+            )
+            .is_err()
+        );
+        change(&c, "one", owner, manual()).unwrap();
+        change(&c, "one", owner, manual()).unwrap();
+        let public = read(&c, "one", None, 1).unwrap();
+        assert_eq!(public["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(public["blocks"][0]["email"], email);
+        assert!(!public.to_string().contains("confidential"));
+        assert!(public.get("events").is_none());
+        assert!(!blocked(&c, "two", email).unwrap());
+        assert!(denied_shares(&c, Some(email)).unwrap().contains("one"));
+        assert!(matches!(
+            inspect_model_route_target(&c, email, "one", "codex").unwrap(),
+            ModelRouteTargetAccess::Unauthorized
+        ));
+        c.execute("UPDATE shares SET free_access=0 WHERE share_id='one'", [])
+            .unwrap();
+        assert!(!blocked(&c, "one", email).unwrap());
+        assert!(read(&c, "one", None, 1).is_err());
+        c.execute("UPDATE shares SET free_access=1 WHERE share_id='one'", [])
+            .unwrap();
+        assert!(blocked(&c, "one", email).unwrap());
+        let release = || {
+            let private = read(&c, "one", Some(owner), 1).unwrap();
+            let id = private["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["released"].is_null())
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            change(&c, "one", owner, Change::Release { id }).unwrap();
+            assert_eq!(
+                read(&c, "one", None, 1).unwrap()["blocks"],
+                serde_json::json!([])
+            );
+        };
+        release();
+        let mut p = serde_json::to_value(Policy::default()).unwrap();
+        p["enabled"] = serde_json::json!(true);
+        let save = || Change::Policy {
+            policy: serde_json::from_value(p.clone()).unwrap(),
+            revision: 0,
+        };
+        change(&c, "one", owner, save()).unwrap();
+        assert!(change(&c, "one", owner, save()).is_err());
+        let usage = |i: i64, email: &str, read: u32| {
+            let mut l = test_share_request_log_entry(&format!("usage-{i}"), "one", now - 120 + i);
+            l.user_email = Some(email.into());
+            l.input_tokens = 10000;
+            l.cache_read_tokens = read;
+            upsert_share_request_log_tx(&c, "inst-1", l).unwrap();
+        };
+        for i in 0..10 {
+            usage(i, email, 0)
+        }
+        let preview = || {
+            change(
+                &c,
+                "one",
+                owner,
+                Change::Preview {
+                    policy: serde_json::from_value(p.clone()).unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(preview()["wouldBlock"], 0);
+        usage(11, "peer@example.com", 5000);
+        assert_eq!(
+            preview()["wouldBlock"],
+            0,
+            "release must reset the baseline"
+        );
+        c.execute(
+            "UPDATE share_user_blocks SET released_ms=?1",
+            params![(now - 200) * 1000],
+        )
+        .unwrap();
+        assert_eq!(preview()["wouldBlock"], 1);
+        assert!(!blocked(&c, "one", email).unwrap());
+        c.execute(
+            "UPDATE share_protection SET since_ms=?1",
+            params![(now - 200) * 1000],
+        )
+        .unwrap();
+        assert!(process(&c).unwrap());
+        assert!(blocked(&c, "one", email).unwrap());
+        release();
+        assert_eq!(preview()["wouldBlock"], 0);
+        c.execute("INSERT INTO request_moderation_events(request_id,created_ms,mode,action,source,category,ingress,method,path,user_id,share_id,ruleset_version,content_tag,counted) VALUES('strike',?1,'enforce','blocked','rule','test','share','POST','/','peer','one',1,'tag',1)",params![(now-1)*1000]).unwrap();
+        on_strike(&c, "one", "peer").unwrap();
+        assert!(blocked(&c, "one", "peer@example.com").unwrap());
+        c.execute(
+            "UPDATE request_moderation_events SET revoked_ms=?1",
+            params![now * 1000],
+        )
+        .unwrap();
+        assert_eq!(
+            read(&c, "one", None, 1).unwrap()["blocks"][0]["reason"],
+            "review"
+        );
+        assert!(blocked(&c, "one", "peer@example.com").unwrap());
+        c.execute(
+            "UPDATE shares SET owner_email='new@example.com' WHERE share_id='one'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            read(&c, "one", None, 1).unwrap()["blocks"],
+            serde_json::json!([])
+        );
+        drop(c);
         let _ = std::fs::remove_file(&config.database.path);
     }
 

@@ -327,6 +327,7 @@ export const ShareCard = React.memo(function ShareCard({
               </button>
             </div>
           </div>
+          {share.userBlocked && <p className="text-xs text-amber-800">{locale.startsWith("zh") ? "当前账号已被禁止使用此 Share" : "Your account is blocked from this Share"}</p>}
           <ShareCapabilitySummary operations={share.grantCapabilityPolicy && !share.canManage
             ? Object.values(share.userGrants ?? {}).find(grant => grant.active)?.effectiveOperations : undefined} />
           {description ? (

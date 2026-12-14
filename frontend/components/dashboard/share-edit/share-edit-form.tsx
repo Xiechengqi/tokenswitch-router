@@ -1,4 +1,5 @@
 "use client";
+import {ShareProtection} from "./share-protection";
 import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, prepareSettingsAttempt, type SettingsAttempt } from "@/lib/share-grant-capabilities";
 
 import { Checkbox, Input } from "@heroui/react";
@@ -486,7 +487,7 @@ export function ShareEditFormBody({
   const displayShare = liveShare || share;
 
   if (!shareApp) {
-    return <EmptyBlock>{t("dashboard.shareEditNoAppType")}</EmptyBlock>;
+    return <><EmptyBlock>{t("dashboard.shareEditNoAppType")}</EmptyBlock><ShareProtection share={displayShare} /></>;
   }
   const defaultUserPolicy = {
     parallelLimit: draft.parallelLimitUnlimited
@@ -647,6 +648,7 @@ export function ShareEditFormBody({
         }
         ceiling={ceiling}
         users={
+          <ShareProtection share={displayShare}>
           <ShareUserGrantsEditor grantCapabilities={displayShare.grantCapabilityPolicy} shareTokenLimit={draft.tokenLimitUnlimited ? -1 : millionsInputToTokens(draft.tokenLimitInput) ?? 0}
             value={draft.userGrants}
             ownerEmail={displayShare.ownerEmail || ""}
@@ -670,6 +672,7 @@ export function ShareEditFormBody({
             }
             freeAccess={draft.freeAccess}
           />
+          </ShareProtection>
         }
       />
     </>

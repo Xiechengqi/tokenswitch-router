@@ -549,6 +549,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (162, include_str!("../schema/0162_metrics_usage_outbox.sql")),
     (163, include_str!("../schema/0163_share_onboarding.sql")),
     (164, include_str!("../schema/0164_client_onboarding.sql")),
+    (165, include_str!("../schema/0165_share_protection.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1406,7 +1407,8 @@ mod tests {
     // Migration 162 adds the usage outbox and the Gateway request bindings.
     // Migration 163 stores first-use milestones for Share rentals.
     // Migration 164 stores Client rental milestones.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 347;
+    // Migration 165 adds Free Share policy, user blocks and events.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 350;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

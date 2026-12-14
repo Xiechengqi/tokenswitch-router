@@ -710,6 +710,17 @@ Responses 文字流测试仅在完整终态 JSON 证明 `status=incomplete`、`r
 
 Grok Share 的手动测试另支持 `image_generation`、`image_edit`、`video_generation`。媒体操作只允许 Codex binding，只在 `grokMediaPolicy` 对应权限开启时展示和执行；Router 使用固定安全 prompt、内置合法 1×1 PNG 和固定 6s/720p/16:9 视频参数。Router 发出的 dashboard 测试只有在 loopback peer、精确内部 User-Agent 和内部 marker 三项同时满足时才把签名 `IngressContext.isHealthCheck` 设为 `true`；公网同名 header 会被剥离，不能伪造 HealthProbe。
 
+#### Free Share 用户黑名单
+
+`freeAccess=true` 仍要求登录并使用调用者自己的 Router API Token。Router 以 Share ID 和用户 ID 保存永久限制。黑名单优先于普通授权，不能拉黑 Share Owner。直连和手动测试拒绝受限账号，错误码为 `share_user_blacklisted`（HTTP 403）。统一路由在主目标和候选的鉴权阶段跳过受限目标。Dashboard 为本人返回 `userBlocked=true`、`canConnect=false` 并隐藏上游账号身份。
+
+- `GET /v1/shares/:id/protection` 对匿名访客公开当前有效黑名单和自动规则。公开信息包括完整邮箱、封禁时间、原因分类及触发统计。私人备注、已解除记录和其他请求日志的隐私规则保持不变。响应禁止缓存并标记为不索引。
+- `GET /v1/shares/:id/protection/manage?period=24h|7d|30d` 仅 Share Owner 可读。返回使用用户、封禁历史、策略版本及最近 100 条操作和观察事件。
+- 同一管理路径的 `POST` 支持 `block`（已注册邮箱及私人备注）、`release`（有效封禁 ID）、`preview`（过去 24 小时模拟）和 `policy`（携带当前 revision 保存）。Router 独立保存，Client 描述同步不会覆盖。关闭 Free 暂停公示和执行，恢复 Free 后原封禁继续生效。删除 Share 或更换 Owner 会清理旧配置和记录。
+- 自动保护默认关闭。启用后默认豁免有效授权用户。仅计入该 Share 可归因到用户且已计数、未撤销的内容拦截。默认 24 小时内一次即永久封禁。撤销后标记待复核，只有 Owner 手动解除才能恢复使用。解除和保存策略均重置后续判断的时间起点。
+- 日志规则对有变化的 Share 每五分钟至多评估一次。只统计成功、用量已观测且未经估算的普通文本请求。缓存规则还要求明确报告缓存统计。按用户、Provider、应用及模型分组，默认一小时内连续十次零命中、每次至少 4096 输入 Token、累计至少 10 万才触发。任意有效命中重置连续计数。同组近一小时没有其他用户命中时只观察。
+- 低缓存命中率按 `sum(cacheReadTokens) / sum(inputTokens + cacheReadTokens)` 计算，默认 24 小时至少 30 次且低于 60% 时仅观察。高频请求默认仅观察，小时 Token 上限默认关闭。日志评估超过 5 万条时暂停本次判定，单轮涉及至少 5 名且不少于半数活跃账号的批量封禁转为复核。
+
 ### 8.3 Share 请求日志 usage 生命周期
 
 Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 `requestId` 的创建和终态记录。Token 数字字段为兼容字段，是否已经观测到真实 usage 必须由以下字段判定：

@@ -37,7 +37,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
   const canConnect = authenticated && !!share && canConnectShare(share);
@@ -139,6 +139,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </Button>
                 ) : null}
               </ConnectSection>
+              {share.freeAccess && <p className="text-xs leading-5 text-slate-600">{locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}</p>}
               {canConnect && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
               <ConnectSection title={t("dashboard.connectDialog.test.section")}>
                 {canConnect && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}

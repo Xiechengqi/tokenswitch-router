@@ -48,6 +48,7 @@ function Harness() {
     "b@example.com": { ...current.userGrants["b@example.com"], usageQuota: { ...current.userGrants["b@example.com"].usageQuota, observedTokensUsed: 3000000 } },
   }}));
   window.replaceSession = () => setShare(current => ({ ...initial, shareId: "share-2" }));
+  window.protectionDialog = owner => { setShare({...structuredClone(initial),shareId:owner?"free-owner":"free-visitor",freeAccess:true,canManage:owner}); setFull(true); };
   window.fullDialog = () => { setShare(structuredClone(initial)); setFull(true); };
   window.capabilityDialog = () => { setShare({...structuredClone(initial), grantCapabilityPolicy:true}); setFull(true); };
   window.appDialog = () => { setShare({
@@ -82,6 +83,10 @@ createRoot(document.getElementById("root")).render(<React.StrictMode><LocaleProv
 `;
 const bundle = await build({ stdin: { contents: source, loader: "tsx", resolveDir: root },
   absWorkingDir: root, bundle: true, write: false, format: "iife", platform: "browser",
+  plugins: [{ name:"anonymous-share-viewer", setup(b){
+    b.onResolve({filter:/\/auth-provider$/},()=>({path:"auth",namespace:"fixture"}));
+    b.onLoad({filter:/.*/,namespace:"fixture"},()=>({contents:"export function useAuth(){return {session:null,loading:false}}" }));
+  }}],
   define: { "process.env.NODE_ENV": '"production"' }, tsconfig: root + "tsconfig.json" });
 const server = createServer((request, response) => {
   response.setHeader("Content-Type", request.url === "/app.js" ? "text/javascript" : "text/html");
@@ -478,6 +483,54 @@ try {
   await page.getByRole("button", { name: "Cancel", exact:true }).click();
   await policyInput.waitFor({state:"hidden"});
   console.log("PASS the inline model policy saves and resets with the Share form and keeps rejected drafts open");
+  const protection = {
+    policy: {enabled:false,exemptGrants:true,moderation:"block",zero:"block",low:"observe",rate:"observe",volume:"off",strikes:1,consecutive:10,minInput:4096,minTotal:100000,hours:1,percent:60,samples:30,rpm:60,hourlyTokens:1000000},
+    blocks:[],revision:0,users:[],events:[],
+  };
+  const actions = [];
+  await page.route("**/v1/shares/*/protection**", async route => {
+    const req = route.request();
+    if (req.method() === "POST") {
+      const body = req.postDataJSON();
+      actions.push(body.action);
+      if(body.action==="block") protection.blocks.push({email:body.email,reason:"manual",created:Date.now(),note:body.note,id:"test-block"});
+      if(body.action==="release") protection.blocks = [];
+      if(body.action==="policy") protection.policy=body.policy;
+      return route.fulfill({json:{wouldBlock:0,observed:1}});
+    }
+    if(req.url().endsWith("/protection"))return route.fulfill({json:{policy:protection.policy,blocks:protection.blocks.map(({email,reason,created})=>({email,reason,created}))}});
+    return route.fulfill({json:protection});
+  });
+  const protectionButton = name => page.getByRole("button",{name,exact:true});
+  await page.evaluate(()=>window.protectionDialog(true));
+  await protectionButton("Blocklist 0").click();
+  await protectionButton("Add user").click();
+  await page.getByLabel("Email address",{exact:true}).fill("visitor@example.org");
+  await page.getByLabel("Private note",{exact:true}).fill("only-for-owner");
+  await protectionButton("Block permanently and publish email").click();
+  await protectionButton("Blocklist 1").waitFor();
+  await protectionButton("Rules").click();
+  await page.getByLabel("Enable automatic protection").check();
+  await protectionButton("Simulate last 24 hours").click();
+  await page.getByText(/24h simulation/).waitFor();
+  await protectionButton("Save rules").click();
+  await page.getByText(/Applied immediately/).waitFor();
+  await page.evaluate(()=>window.protectionDialog(false));
+  await protectionButton("Blocklist 1").click();
+  await page.getByText("visitor@example.org",{exact:true}).waitFor();
+  assert.equal(await page.getByText(/only-for-owner/).count(),0);
+  assert.equal(await protectionButton("Release").count(),0);
+  await protectionButton("Rules").click();
+  assert(await page.getByLabel("Enable automatic protection").isDisabled());
+  await page.evaluate(()=>window.protectionDialog(true));
+  await protectionButton("Blocklist 1").click();
+  await protectionButton("Release").click();
+  await protectionButton("Confirm release").click();
+  await protectionButton("Blocklist 0").waitFor();
+  assert.deepEqual(actions,["block","preview","policy","release"]);
+  await protectionButton("Cancel").click();
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  console.log("PASS permanent Free Share blocks, rule preview and read-only public email disclosure");
   // Pass a built tokenswitch-client web-dist to exercise both Web applications together.
   if (process.argv[2]) {
     const { testShareInterfaces } = await import("./share-interfaces-browser-fixture.mjs");

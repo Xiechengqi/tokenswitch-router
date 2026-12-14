@@ -2342,7 +2342,8 @@ pub struct ShareRequestLogEntry {
     pub cache_creation_1h_tokens: Option<u32>,
     /// True when the upstream reported cache-token fields. A false value means the
     /// numeric cache fields are compatibility placeholders, not observed zeroes.
-    #[serde(default = "default_true")]
+    /// Missing legacy evidence cannot establish a zero-cache streak.
+    #[serde(default)]
     pub cache_usage_observed: bool,
     /// True when token counts were estimated locally rather than reported upstream.
     #[serde(default)]
@@ -4656,6 +4657,8 @@ pub struct ShareView {
     pub can_view_secret: bool,
     /// Signed-in owner, public user or current grantee. Independent of service health.
     pub can_connect: bool,
+    #[serde(default)]
+    pub user_blocked: bool,
     /// Browser display permission, independent of management/secret access.
     pub can_view_account_identity: bool,
     pub can_manage: bool,

@@ -1,4 +1,5 @@
 "use client";
+import {ShareProtection} from "./share-protection";
 
 import { useAuth } from "@/components/auth/auth-provider";
 import { useShareValueQuotaSnapshot } from "@/lib/use-share-value-quota";
@@ -156,6 +157,7 @@ export function ShareEditReadView({
             />
           }
           users={
+            <ShareProtection share={share}>
             <div className="grid gap-3">
               <ShareEditSubheading hint={t("dashboard.userLimit.parallelScopeHint")}>
                 {t("dashboard.userLimit.usersHeading")}
@@ -192,10 +194,11 @@ export function ShareEditReadView({
                 <EmptyBlock>{t("dashboard.userLimit.empty")}</EmptyBlock>
               )}
             </div>
+            </ShareProtection>
           }
         />
       ) : (
-        <EmptyBlock>{t("dashboard.shareEditNoAppType")}</EmptyBlock>
+        <><EmptyBlock>{t("dashboard.shareEditNoAppType")}</EmptyBlock><ShareProtection share={share} /></>
       )}
       <ShareRecentErrorsPanel shareId={share.shareId} t={t} />
     </div>

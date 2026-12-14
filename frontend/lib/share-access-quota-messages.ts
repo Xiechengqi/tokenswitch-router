@@ -9,7 +9,7 @@ export const shareAccessQuotaMessagesEn = {
   "dashboard.access.private": "Private",
   "dashboard.access.privateHint": "Only the owner and the users below can call it.",
   "dashboard.access.public": "Public",
-  "dashboard.access.publicHint": "Any signed-in Router user can call it with their own API Token. Not anonymous.",
+  "dashboard.access.publicHint": "Signed-in users outside the blocklist can call this Share with their own API token.",
   "dashboard.access.selected": "Selected",
   "dashboard.access.publicUsersNote":
     "Public: users below only carry personal limits. Removing a user lifts their limit; it does not block them.",
@@ -79,7 +79,7 @@ export const shareAccessQuotaMessagesZh: Record<keyof typeof shareAccessQuotaMes
   "dashboard.access.private": "私有",
   "dashboard.access.privateHint": "仅所有者和下方用户可调用。",
   "dashboard.access.public": "公开",
-  "dashboard.access.publicHint": "任意已登录 Router 用户可用自己的 API Token 调用，不是匿名访问。",
+  "dashboard.access.publicHint": "除黑名单用户外，已登录的 Router 用户可用自己的 API Token 调用。",
   "dashboard.access.selected": "已选",
   "dashboard.access.publicUsersNote": "公开模式下，下方用户只是个人限额；移除用户只会取消其限额，不会阻止其调用。",
   "dashboard.userLimit.quota": "额度",

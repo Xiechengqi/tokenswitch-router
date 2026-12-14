@@ -5042,6 +5042,31 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     api_user_id = Some(principal.user_id.clone());
                 }
                 Ok(false) => {
+                    if let Err(error) = state
+                        .store
+                        .ensure_not_blocked(share_id, &principal.email)
+                        .await
+                    {
+                        if let AppError::Coded {
+                            status,
+                            code,
+                            message,
+                            details,
+                        } = error
+                        {
+                            let mut response =
+                                unified_api_error_response(status, code, &message, details);
+                            response
+                                .headers_mut()
+                                .insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+                            response.headers_mut().insert(
+                                "x-tokenswitch-error-scope",
+                                HeaderValue::from_static("share"),
+                            );
+                            return response;
+                        }
+                        return error.into_response();
+                    }
                     return simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user");
                 }
                 Err(err) => {
@@ -10992,6 +11017,20 @@ mod tests {
         let state = proxy_test_state(&config, proxy.clone());
         {
             let conn = state.store.conn.lock().await;
+            // Session-authenticated control requests must work with the debug
+            // login shortcut both enabled and disabled.
+            conn.execute("INSERT INTO auth_devices(id,public_key,kind,platform,app_version,status,created_at,last_seen_at)
+                VALUES('test-login','fixture','browser','test','test','active','2020-01-01','2020-01-01')",[]).unwrap();
+            for user in ["owner", "outsider"] {
+                let session = crate::market_finance_auth::test_session(&conn, user);
+                let hash = base64::engine::general_purpose::STANDARD
+                    .encode(Sha256::digest(format!("session-token-{user}")));
+                conn.execute(
+                    "UPDATE user_sessions SET access_token_hash=?2 WHERE id=?1",
+                    crate::db::params![session.session_id, hash],
+                )
+                .unwrap();
+            }
             for (id, subdomain) in [
                 ("cors-share", "cors-share"),
                 ("offline-share", "offline-share"),
@@ -11170,6 +11209,78 @@ mod tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .unwrap(),
             "*"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // The public endpoint discloses only active blocks. A valid token cannot
+        // bypass the restriction via the direct host or the dashboard probe.
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET free_access=1 WHERE share_id='cors-share'",
+                [],
+            )
+            .unwrap();
+        let protection = format!("http://{address}/v1/shares/cors-share/protection");
+        let manage = format!("{protection}/manage");
+        let action = serde_json::json!({"action":"block","email":"outsider@example.test","note":"owner only"});
+        let refused = client
+            .post(&manage)
+            .header("host", "router.test")
+            .bearer_auth("session-token-outsider")
+            .json(&action)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let added = client
+            .post(&manage)
+            .header("host", "router.test")
+            .bearer_auth("session-token-owner")
+            .json(&action)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(added.status(), StatusCode::OK, "{:?}", added.text().await);
+        let public = client
+            .get(&protection)
+            .header("host", "router.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(public.status(), StatusCode::OK);
+        let body = public.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["blocks"][0]["email"], "outsider@example.test");
+        assert!(!body.to_string().contains("owner only"));
+        let invoke = client
+            .post(&url)
+            .header("host", "cors-share.router.test")
+            .bearer_auth(&outsider_key)
+            .json(&serde_json::json!({"model":"fixture-model","messages":[]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invoke.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            invoke.headers()["x-tokenswitch-error-code"],
+            "share_user_blacklisted"
+        );
+        let probe = client
+            .post(format!(
+                "http://{address}/v1/shares/cors-share/test-connection"
+            ))
+            .header("host", "router.test")
+            .bearer_auth("session-token-outsider")
+            .json(&serde_json::json!({"app":"codex"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            probe.json::<serde_json::Value>().await.unwrap()["code"],
+            "share_user_blacklisted"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         state.dynamic.write().await.security.ip_blacklist =

@@ -738,6 +738,11 @@ fn record_event(tx: &Connection, event: &NewEvent) -> Result<(), AppError> {
         return Ok(());
     }
     let event_id = tx.last_insert_rowid();
+    if status == "counted"
+        && let (Some(s), Some(user)) = (&event.share_id, &event.user_id)
+    {
+        crate::store::share_protection::on_strike(tx, s, user)?;
+    }
     for hit in &event.hits {
         tx.execute(
             "INSERT INTO request_moderation_event_hits
