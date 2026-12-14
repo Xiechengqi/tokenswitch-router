@@ -305,7 +305,7 @@ pub(crate) async fn execute(
             activate_at_ms,
         )
         .await?;
-    let route = match active_target_route(&state, &plan).await {
+    let (route, _web) = match active_target_route(&state, &plan).await {
         Ok(route) => route,
         Err(error) => {
             settle_preparing_failure(&state, &plan, None, &error.to_string()).await?;
@@ -521,10 +521,28 @@ fn preparing_recovery_timing(activate_at_ms: i64, now_ms: i64) -> PreparingRecov
     }
 }
 
+type TargetRoute = (
+    crate::proxy::RouteEntry,
+    Option<crate::proxy::WebControlGuard>,
+);
+
+// Only an offline or reassigned target can be treated as absent. An
+// overloaded or rotating target must remain eligible for the next retry.
+async fn recovery_target(
+    state: &ServerState,
+    plan: &ClientSubdomainTakeoverPlan,
+) -> Result<Option<TargetRoute>, AppError> {
+    match active_target_route(state, plan).await {
+        Ok(target) => Ok(Some(target)),
+        Err(AppError::UnprocessableEntity(_) | AppError::Conflict(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn active_target_route(
     state: &ServerState,
     plan: &ClientSubdomainTakeoverPlan,
-) -> Result<crate::proxy::RouteEntry, AppError> {
+) -> Result<TargetRoute, AppError> {
     let route = state
         .proxy
         .active_client_route(&plan.target_original_subdomain)
@@ -537,7 +555,8 @@ async fn active_target_route(
             "target Client route does not match the installation".into(),
         ));
     }
-    Ok(route)
+    let guard = state.proxy.web_control(&route).await?;
+    Ok((route, guard))
 }
 
 async fn prepare_server(
@@ -682,15 +701,9 @@ async fn reconcile_recovery(
             finalize_committed_takeover(state, &plan, &committed, None).await?;
         }
         "server_prepared" => {
-            let backend = state
-                .proxy
-                .active_client_route(&plan.target_original_subdomain)
-                .await
-                .filter(|route| {
-                    route.installation_id() == Some(plan.target_installation_id.as_str())
-                })
-                .map(|route| route.route_target().to_string());
-            commit_recovery(state, &plan, backend.as_deref()).await?;
+            let target = recovery_target(state, &plan).await?;
+            let backend = target.as_ref().map(|(route, _)| route.route_target());
+            commit_recovery(state, &plan, backend).await?;
         }
         "preparing" => {
             match preparing_recovery_timing(
@@ -699,14 +712,12 @@ async fn reconcile_recovery(
             ) {
                 PreparingRecoveryTiming::NotDue => return Ok(()),
                 PreparingRecoveryTiming::Expired => {
-                    let backend = active_target_route(state, &plan)
-                        .await
-                        .ok()
-                        .map(|route| route.route_target().to_string());
+                    let target = recovery_target(state, &plan).await?;
+                    let backend = target.as_ref().map(|(route, _)| route.route_target());
                     settle_preparing_failure(
                         state,
                         &plan,
-                        backend.as_deref(),
+                        backend,
                         "target Client did not acknowledge takeover prepare before the recovery deadline",
                     )
                     .await?;
@@ -720,7 +731,7 @@ async fn reconcile_recovery(
                 plan.source_installation_id.as_deref(),
             )
             .await;
-            if let Ok(route) = active_target_route(state, &plan).await {
+            if let Some((route, _web)) = recovery_target(state, &plan).await? {
                 let backend = route.route_target().to_string();
                 match prepare_server(&plan, &backend).await {
                     Ok(()) => {

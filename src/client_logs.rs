@@ -178,6 +178,7 @@ async fn client_logs_inner(
         .installation_control_secret(installation_id)
         .await?
         .ok_or_else(|| AppError::ServiceUnavailable("Client control is unavailable".into()))?;
+    let _web = state.proxy.web_control(&route).await?;
     let reply = crate::ctl_client::fetch_client_log_tail(
         route.route_target(),
         installation_id,

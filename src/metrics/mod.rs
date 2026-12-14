@@ -128,6 +128,9 @@ pub struct MetricsRegistry {
     proxy_stream_idle_timeout_total: AtomicU64,
     proxy_stream_parser_overflow_total: AtomicU64,
     proxy_stream_upstream_errors_total: AtomicU64,
+    web_probe_recoveries: AtomicU64,
+    web_probe_retirements: AtomicU64,
+    web_probe_busy: AtomicU64,
     health_probe_failures_total: AtomicU64,
     health_probe_cached_failures_total: AtomicU64,
     db_errors_total: AtomicU64,
@@ -187,6 +190,9 @@ impl MetricsRegistry {
             proxy_stream_idle_timeout_total: AtomicU64::new(0),
             proxy_stream_parser_overflow_total: AtomicU64::new(0),
             proxy_stream_upstream_errors_total: AtomicU64::new(0),
+            web_probe_recoveries: AtomicU64::new(0),
+            web_probe_retirements: AtomicU64::new(0),
+            web_probe_busy: AtomicU64::new(0),
             health_probe_failures_total: AtomicU64::new(0),
             health_probe_cached_failures_total: AtomicU64::new(0),
             db_errors_total: AtomicU64::new(0),
@@ -472,6 +478,10 @@ impl MetricsRegistry {
             (total, window.count_at(second, total))
         };
         RouterMetricsStatus {
+            client_web: Some(proxy.web_metrics()),
+            web_probe_recoveries_total: self.web_probe_recoveries.load(Ordering::Relaxed),
+            web_probe_retirements_total: self.web_probe_retirements.load(Ordering::Relaxed),
+            web_probe_busy_total: self.web_probe_busy.load(Ordering::Relaxed),
             proxy_request_body: Some(proxy.request_body_metrics()),
             model_route_failover_total: Some(failover_total),
             model_route_failover_window_count: Some(failover_count),
@@ -588,6 +598,20 @@ impl MetricsRegistry {
         if status.is_server_error() {
             self.proxy_5xx_total.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn record_web_probe_result(&self, reason: &str) {
+        match reason {
+            "probe_busy" => &self.web_probe_busy,
+            "public_probe_failed_backend_reachable" => &self.web_probe_recoveries,
+            "probe_failure_confirmed" => {
+                self.health_probe_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                &self.web_probe_retirements
+            }
+            _ => return,
+        }
+        .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_proxy_upstream_error(&self, is_health_check: bool) {

@@ -377,6 +377,7 @@ async fn control_with<T: serde::de::DeserializeOwned>(
         .installation_control_secret(id)
         .await?
         .ok_or_else(|| conflict("missing Client control identity"))?;
+    let _web = s.proxy.web_control(&route).await?;
     crate::ctl_client::post_control_with_timeout(
         route.route_target(),
         id,

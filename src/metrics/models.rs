@@ -108,6 +108,12 @@ pub struct ProcessMetricsStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouterMetricsStatus {
+    /// Process totals by request class, without installation or user labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_web: Option<[crate::proxy::LaneMetrics; 4]>,
+    pub web_probe_recoveries_total: u64,
+    pub web_probe_retirements_total: u64,
+    pub web_probe_busy_total: u64,
     /// Live ingress counters and retained memory; absent on historical rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_request_body: Option<crate::proxy_request_body::BodyMetrics>,

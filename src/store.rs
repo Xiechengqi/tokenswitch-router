@@ -11302,12 +11302,24 @@ impl AppStore {
                     "candidate probe unavailable: installation control secret is missing".into(),
                 )
             })?;
+        let probe_slot = candidate.web_probe_slot(true).await?;
         const PROBE_PATH: &str = "/_share-router/health";
         let probe_url = format!("http://{}{PROBE_PATH}", candidate.route_target());
-        let probe = crate::ctl_client::authorize_control_request(
+        let probe_http = if candidate.is_client_web() {
+            crate::client_web_probe::http()?
+        } else {
             probe_http
-                .get(&probe_url)
-                .header("X-Share-Router-Probe", "1"),
+        };
+        let request = probe_http
+            .get(&probe_url)
+            .header("X-Share-Router-Probe", "1");
+        let request = if candidate.is_client_web() {
+            request.header("connection", "close")
+        } else {
+            request
+        };
+        let probe = crate::ctl_client::authorize_control_request(
+            request,
             "GET",
             PROBE_PATH,
             &input.installation_id,
@@ -11327,6 +11339,9 @@ impl AppStore {
             )));
         }
 
+        candidate.observe_web_capacity(probe_response.headers());
+        drop(probe_response);
+        drop(probe_slot);
         let runtime = proxy
             .promote_candidate(
                 &subdomain,

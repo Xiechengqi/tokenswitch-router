@@ -14,6 +14,7 @@ mod client_market_termination;
 mod client_meta;
 mod client_server_release;
 mod client_subdomain_takeover;
+mod client_web_probe;
 mod clock_health;
 mod config;
 mod ctl_client;
@@ -134,7 +135,7 @@ use crate::registration_admission::RegistrationAdmissionLimiter;
 use crate::scheduling_signals::OverrideStore;
 use crate::startup_config::{StartupConfigMode, ensure_startup_config};
 use crate::store::{
-    AppStore, ClientTunnelRouteTarget, RouteHealthStatus, RouteIntentKind, ShareRouteTarget,
+    AppStore, RouteHealthStatus, RouteIntentKind, ShareRouteTarget,
     fetch_share_runtime_snapshot_from_route,
 };
 
@@ -409,6 +410,7 @@ async fn main() -> Result<()> {
     let cleanup_overrides = state.scheduling_overrides.clone();
     let ip_blacklist_stats = state.ip_blacklist_stats.clone();
     let probe_store = state.store.clone();
+    let probe_metrics = state.metrics.clone();
     let probe_proxy = state.proxy.clone();
     let probe_config = config.clone();
     let probe_dynamic = state.dynamic.clone();
@@ -674,6 +676,7 @@ async fn main() -> Result<()> {
                 );
                 if let Err(err) = run_route_health_probe_cycle(
                     &probe_store,
+                    &probe_metrics,
                     &probe_proxy,
                     &probe_config,
                     &client,
@@ -1347,6 +1350,7 @@ async fn fetch_resend_usage(
 
 async fn run_route_health_probe_cycle(
     store: &AppStore,
+    metrics: &MetricsRegistry,
     proxy: &ProxyRegistry,
     config: &Config,
     client: &reqwest::Client,
@@ -1385,15 +1389,19 @@ async fn run_route_health_probe_cycle(
             .await
             .map(|snapshot| snapshot.state)
         {
-            Some(RouteAvailability::Active) => route_probe_observation(
-                probe_client_tunnel_route(store, config, client, &target).await,
-            ),
+            Some(RouteAvailability::Active) => {
+                client_web_probe::observe(store, proxy, config, &target).await
+            }
             Some(RouteAvailability::Reconnecting) => {
                 (RouteHealthStatus::Unknown, "route_reconnecting")
             }
             Some(RouteAvailability::Offline) => (RouteHealthStatus::Unhealthy, "route_offline"),
             None => (RouteHealthStatus::Unknown, "route_not_hydrated"),
         };
+        if reason == "route_changed" {
+            return;
+        }
+        metrics.record_web_probe_result(reason);
         if let Err(err) = store
             .record_installation_route_health(&target.installation_id, status, reason, router_epoch)
             .await
@@ -1514,22 +1522,6 @@ async fn probe_share_route(
     config: &Config,
     client: &reqwest::Client,
     target: &ShareRouteTarget,
-) -> TunnelRouteProbe {
-    probe_tunnel_route_health(
-        store,
-        config,
-        client,
-        &target.subdomain,
-        &target.installation_id,
-    )
-    .await
-}
-
-async fn probe_client_tunnel_route(
-    store: &AppStore,
-    config: &Config,
-    client: &reqwest::Client,
-    target: &ClientTunnelRouteTarget,
 ) -> TunnelRouteProbe {
     probe_tunnel_route_health(
         store,

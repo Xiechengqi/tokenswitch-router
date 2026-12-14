@@ -1799,6 +1799,7 @@ async fn read_bounded_upgrade_status_body(
 }
 
 struct ClientUpgradeTarget {
+    _web: Option<crate::proxy::WebControlGuard>,
     backend_base: String,
     ingress: crate::ingress_context::SignedIngressContext,
 }
@@ -1840,6 +1841,7 @@ async fn client_upgrade_target(
             "client tunnel route does not match installation".into(),
         ));
     }
+    let web_permit = state.proxy.web_control(&route).await?;
     let control_secret = state
         .store
         .installation_control_secret(installation_id)
@@ -1877,6 +1879,7 @@ async fn client_upgrade_target(
     )
     .map_err(|error| AppError::Internal(format!("sign client upgrade ingress failed: {error}")))?;
     Ok(ClientUpgradeTarget {
+        _web: web_permit,
         backend_base: format!("http://{}", route.route_target()),
         ingress,
     })

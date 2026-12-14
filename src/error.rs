@@ -116,6 +116,10 @@ impl IntoResponse for AppError {
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let retry_after_secs = match &self {
+            AppError::Coded {
+                code: "client_web_busy",
+                ..
+            } => Some(1),
             AppError::RateLimited {
                 retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),

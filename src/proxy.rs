@@ -1,3 +1,4 @@
+mod web_capacity;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -20,6 +21,8 @@ use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+pub use web_capacity::LaneMetrics;
+use web_capacity::Permit as WebPermit;
 
 use crate::ServerState;
 use crate::config::{Config, ProxyStreamConfig};
@@ -109,17 +112,25 @@ pub(crate) struct RouteEntry {
     generation: u64,
     rotation_id: String,
     transport: Arc<RouteTransportState>,
+    web: Option<Arc<web_capacity::Target>>,
 }
 
 #[derive(Debug, Default)]
 struct RouteTransportState {
     inflight: AtomicUsize,
     idle: Notify,
+    successful_probes: AtomicUsize,
 }
 
 #[derive(Debug)]
 struct RouteInflightGuard {
     transport: Arc<RouteTransportState>,
+}
+
+/// Direct control RPCs must drain with the transport, including legacy clients.
+pub(crate) struct WebControlGuard {
+    _slot: Option<WebPermit>,
+    _route: RouteInflightGuard,
 }
 
 impl Drop for RouteInflightGuard {
@@ -314,6 +325,7 @@ struct PendingRouteEntry {
 impl RouteEntry {
     #[allow(clippy::too_many_arguments)]
     fn new(
+        web_registry: &web_capacity::Registry,
         backend: String,
         route_kind: RouteKind,
         share_id: Option<String>,
@@ -327,7 +339,12 @@ impl RouteEntry {
         generation: u64,
         rotation_id: String,
     ) -> Self {
+        let web = installation_id
+            .as_deref()
+            .filter(|_| route_kind == RouteKind::ClientWeb)
+            .map(|id| web_registry.target(id));
         Self {
+            web,
             backend,
             route_kind,
             share_id,
@@ -342,6 +359,57 @@ impl RouteEntry {
             rotation_id,
             transport: Arc::new(RouteTransportState::default()),
         }
+    }
+
+    pub(crate) fn observe_web_capacity(&self, headers: &HeaderMap) {
+        if let Some(target) = &self.web {
+            target.observe(headers);
+            self.transport
+                .successful_probes
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn begin_web_recheck(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.web.as_ref()?.recheck()
+    }
+
+    pub(crate) fn probe_revision(&self) -> usize {
+        self.transport.successful_probes.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn web_probe_slot(
+        &self,
+        candidate: bool,
+    ) -> Result<Option<WebPermit>, AppError> {
+        self.web_slot(web_capacity::Kind::Probe, candidate, 0).await
+    }
+
+    async fn web_slot(
+        &self,
+        kind: web_capacity::Kind,
+        priority: bool,
+        metadata: u32,
+    ) -> Result<Option<WebPermit>, AppError> {
+        let Some(target) = &self.web else {
+            return Ok(None);
+        };
+        target
+            .acquire(kind, priority, metadata)
+            .await
+            .map_err(|()| {
+                debug!(
+                    ?kind,
+                    generation = self.generation,
+                    "Client Web request rejected before forwarding"
+                );
+                AppError::Coded {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "client_web_busy",
+                    message: "Client Web capacity reached".into(),
+                    details: serde_json::json!({"retryAfterSeconds":1}),
+                }
+            })
     }
 
     fn acquire(&self) -> RouteInflightGuard {
@@ -971,6 +1039,7 @@ impl ShareErrorSnapshotContext {
 
 #[derive(Debug, Default)]
 struct ProxyResponseLifecycle {
+    _web: Option<WebPermit>,
     _route: Option<RouteInflightGuard>,
     share: Option<ShareConcurrencyPermit>,
     _free_share_ip: Option<KeyedConcurrencyPermit>,
@@ -1252,6 +1321,7 @@ impl KeyedConcurrencyLimiter {
 
 #[derive(Debug, Default)]
 pub struct ProxyRegistry {
+    web_registry: web_capacity::Registry,
     request_body_budget: Arc<BodyBudget>,
     routes: Arc<RwLock<HashMap<String, LogicalRoute>>>,
     pending_routes: RwLock<HashMap<String, PendingRouteEntry>>,
@@ -1269,6 +1339,10 @@ pub struct ProxyRegistryCounts {
 }
 
 impl ProxyRegistry {
+    pub(crate) fn web_metrics(&self) -> [LaneMetrics; 4] {
+        self.web_registry.snapshot()
+    }
+
     pub(crate) fn request_body_metrics(&self) -> crate::proxy_request_body::BodyMetrics {
         self.request_body_budget.snapshot()
     }
@@ -1342,6 +1416,7 @@ impl ProxyRegistry {
                 .unwrap_or(0)
                 .saturating_add(1);
             let route = RouteEntry::new(
+                &self.web_registry,
                 backend,
                 route_kind,
                 share_id,
@@ -1404,6 +1479,7 @@ impl ProxyRegistry {
         slot.candidates.insert(
             generation,
             RouteEntry::new(
+                &self.web_registry,
                 backend,
                 route_kind,
                 share_id,
@@ -1856,6 +1932,40 @@ impl ProxyRegistry {
             .filter_map(|slot| slot.active.as_ref())
             .find(|route| route.share_id.as_deref() == Some(share_id))
             .cloned()
+    }
+
+    pub(crate) async fn current_web_target(&self, route: &RouteEntry) -> bool {
+        self.current_web_transport(&route.subdomain, route).await
+    }
+
+    async fn current_web_transport(&self, physical: &str, route: &RouteEntry) -> bool {
+        let routes = self.routes.read().await;
+        routes
+            .get(physical)
+            .and_then(|slot| slot.active.as_ref())
+            .is_some_and(|active| Arc::ptr_eq(&active.transport, &route.transport))
+    }
+
+    pub(crate) async fn web_control(
+        &self,
+        route: &RouteEntry,
+    ) -> Result<Option<WebControlGuard>, AppError> {
+        if !route.is_client_web() {
+            return Ok(None);
+        }
+        let permit = route.web_slot(web_capacity::Kind::Short, true, 0).await?;
+        let routes = self.routes.read().await;
+        let active = routes
+            .get(route.subdomain())
+            .and_then(|slot| slot.active.as_ref())
+            .filter(|current| Arc::ptr_eq(&current.transport, &route.transport))
+            .ok_or_else(|| {
+                AppError::ServiceUnavailable("Client route changed while waiting".into())
+            })?;
+        Ok(Some(WebControlGuard {
+            _slot: permit,
+            _route: active.acquire(),
+        }))
     }
 
     pub(crate) async fn active_client_route(&self, subdomain: &str) -> Option<RouteEntry> {
@@ -4532,6 +4642,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
         }
     };
+    let physical_subdomain = route.subdomain.clone();
     if let Some((_, installation, _)) = &alias {
         if !route.is_client_web() || route.installation_id() != Some(installation.as_str()) {
             return simple_response(StatusCode::NOT_FOUND, "lease-route-unavailable");
@@ -4570,8 +4681,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         );
         return simple_response(StatusCode::NOT_FOUND, "non-api-path");
     }
+    // Authenticate before admission. Only requests that actually waited
+    // repeat these read-only checks. The signed GET nonce was consumed above.
+    let mut web_permit = None;
     let mut client_web_session: Option<(String, bool)> = None;
-    if route.is_client_web() {
+    let mut queued_identity = None;
+    let mut check_web = route.is_client_web();
+    while check_web {
         // The internal GET health probe was authenticated above with the installation HMAC.
         let signed_health = method == axum::http::Method::GET && path == "/_share-router/health";
         if alias.is_none() && !signed_health {
@@ -4777,8 +4893,71 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 return simple_response(StatusCode::UNAUTHORIZED, "login-required");
             }
         }
+
+        if let Some((original_session, original_lease)) = queued_identity {
+            if client_web_session != original_session || alias != original_lease {
+                return simple_response(StatusCode::FORBIDDEN, "client-web-scope-changed");
+            }
+            break;
+        }
+        let kind = web_capacity::Kind::classify(&method, &path, is_share_router_probe);
+        let priority = matches!(
+            path.as_str(),
+            "/web-api/terminal/input"
+                | "/web-api/terminal/resize"
+                | "/web-api/terminal/session/end"
+        );
+        web_permit = match route
+            .web_slot(
+                kind,
+                priority,
+                web_capacity::metadata_size(&parts.headers, &path_and_query),
+            )
+            .await
+        {
+            Ok(slot) => slot,
+            Err(error) => return error.into_response(),
+        };
+        if !state
+            .proxy
+            .current_web_transport(&physical_subdomain, &route)
+            .await
+        {
+            return reconnecting_response(None);
+        }
+        check_web = web_permit.as_ref().is_some_and(WebPermit::waited);
+        if !check_web {
+            break;
+        }
+        queued_identity = Some((client_web_session.clone(), alias.clone()));
+        // A lease on the physical domain is looked up again at the top of
+        // the loop. A rental alias must still name the same physical route.
+        if physical_subdomain == route.subdomain {
+            alias = None;
+            continue;
+        }
+        if let Some((lease, installation, physical)) = &alias {
+            match crate::online_client_market::alias(&state, &route.subdomain).await {
+                Ok(Some((l, i, p, status)))
+                    if &l == lease
+                        && &i == installation
+                        && &p == physical
+                        && status == "active" => {}
+                Err(error) => return error.into_response(),
+                _ => {
+                    return AppError::Coded {
+                        status: StatusCode::GONE,
+                        code: "lease_ended",
+                        message: "Client lease ended".into(),
+                        details: Value::Null,
+                    }
+                    .into_response();
+                }
+            }
+        }
     }
     if is_health_check_request
+        && !route.is_client_web()
         && state
             .proxy
             .has_cached_health_probe_failure(&route.subdomain)
@@ -5100,14 +5279,36 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         body = Body::from(body_bytes);
     }
+    if web_permit.is_some()
+        && !state
+            .proxy
+            .current_web_transport(&physical_subdomain, &route)
+            .await
+    {
+        return reconnecting_response(None);
+    }
     let target = format!("http://{backend}{path_and_query}");
 
     let metrics_permit = state.metrics.proxy_request_started();
-    let mut builder = state.proxy_http.request(method.clone(), target);
+    let http = if route.is_client_web() && is_health_check_request {
+        match crate::client_web_probe::http() {
+            Ok(client) => client,
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        &state.proxy_http
+    };
+    let mut builder = http.request(method.clone(), target);
+    if route.is_client_web()
+        && (is_health_check_request || route.web.as_ref().is_some_and(|w| w.close_idle()))
+    {
+        builder = builder.header(header::CONNECTION, "close");
+    }
     let connection_listed_headers = connection_listed_header_names(&parts.headers);
     for (name, value) in &parts.headers {
         let n = name.as_str();
         if n.eq_ignore_ascii_case("host")
+            || n.eq_ignore_ascii_case(web_capacity::HEADER)
             || is_hop_by_hop_header(n)
             || connection_listed_headers.contains(n)
         {
@@ -5492,6 +5693,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         Ok(response) => response,
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
+            if let Some(permit) = &web_permit {
+                permit.failed();
+            }
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::GATEWAY_TIMEOUT);
             }
@@ -5525,6 +5729,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::SERVICE_UNAVAILABLE);
             }
+            if let Some(permit) = &web_permit {
+                permit.failed();
+            }
             if is_share_router_probe && state.proxy.has_pending_route(&route.subdomain).await {
                 debug!(
                     method = %method,
@@ -5541,16 +5748,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 );
                 return empty_response(StatusCode::NO_CONTENT);
             }
-            if is_health_check_request {
+            if is_health_check_request && !route.is_client_web() {
                 state
                     .proxy
                     .record_health_probe_failure(route.subdomain.clone())
                     .await;
-                retire_failed_client_web_probe(&state, &route).await;
             }
             state
                 .metrics
-                .record_proxy_upstream_error(is_health_check_request);
+                .record_proxy_upstream_error(is_health_check_request && !route.is_client_web());
             warn!(
                 method = %method,
                 host = %host,
@@ -5605,7 +5811,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if let Some(guard) = &mut share_llm_metrics_guard {
         guard.response_headers(status, &response_headers);
     }
-    if is_health_check_request {
+    if is_health_check_request && route.is_client_web() {
+        // Only the probe coordinator may retire a Web route. One closed
+        // channel is ambiguous and must never poison the next generation.
+        if method == axum::http::Method::GET && status.is_success() {
+            route.observe_web_capacity(&response_headers);
+        }
+    } else if is_health_check_request {
         if status.is_success() || !probe_status_indicts_route(status) {
             state
                 .proxy
@@ -5626,7 +5838,6 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .proxy
                 .record_health_probe_failure(route.subdomain.clone())
                 .await;
-            retire_failed_client_web_probe(&state, &route).await;
         }
     }
     if ingress_rejection.is_none()
@@ -5681,6 +5892,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         ProxyResponseTimeouts::from(&state.config.proxy_stream),
         state.metrics.clone(),
         ProxyResponseLifecycle {
+            _web: web_permit,
             _route: Some(route_inflight_guard),
             share: share_permit,
             _free_share_ip: free_share_ip_permit,
@@ -5784,7 +5996,7 @@ fn requested_model_blocked_response(app_type: &str, requested_model: &str) -> Re
 /// here is the router presenting the secret registered with this route, so a
 /// refusal is evidence the registration is stale, and retiring the route is the
 /// cure rather than the damage.
-fn probe_status_indicts_route(status: StatusCode) -> bool {
+pub(crate) fn probe_status_indicts_route(status: StatusCode) -> bool {
     !matches!(
         status,
         StatusCode::BAD_REQUEST
@@ -5795,26 +6007,36 @@ fn probe_status_indicts_route(status: StatusCode) -> bool {
     )
 }
 
-async fn retire_failed_client_web_probe(state: &ServerState, route: &RouteEntry) {
-    if !route.is_client_web() {
-        return;
-    }
-    let Some(connection_id) = route.connection_id() else {
-        return;
+/// A late recheck must never close a draining route (it may still be
+/// serving a response), a candidate, or a more recent active transport.
+pub(crate) async fn retire_failed_client_web_probe(
+    proxy: &ProxyRegistry,
+    route: &RouteEntry,
+    revision: usize,
+) -> bool {
+    let mut routes = proxy.routes.write().await;
+    let Some(slot) = routes.get_mut(route.subdomain()) else {
+        return false;
     };
-    if state
-        .proxy
-        .remove_route_target_if_generation(&route.subdomain, connection_id, route.generation)
-        .await
+    if !route.is_client_web()
+        || route.connection_id().is_none()
+        || !slot.candidates.is_empty()
+        || !slot.active.as_ref().is_some_and(|current| {
+            Arc::ptr_eq(&current.transport, &route.transport)
+                && current.probe_revision() == revision
+        })
     {
-        warn!(
-            subdomain = %route.subdomain,
-            installation_id = route.installation_id().unwrap_or("-"),
-            connection_id,
-            generation = route.generation,
-            "retired client web route after backend health probe failed"
-        );
+        return false;
     }
+    let removed = slot.active.take().unwrap();
+    slot.mark_reconnecting();
+    drop(routes);
+    if let Some(shutdown) = removed.shutdown {
+        shutdown.shutdown();
+    }
+    warn!(subdomain = %route.subdomain, installation_id = route.installation_id().unwrap_or("-"),
+        generation=route.generation, "retired client web route after confirmed backend health failure");
+    true
 }
 
 fn is_image_generation_submit_path(path: &str) -> bool {
@@ -7920,7 +8142,8 @@ fn is_internal_upstream_response_header(name: &str) -> bool {
 fn copy_upstream_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
     let connection_listed_headers = connection_listed_header_names(source);
     for (name, value) in source {
-        if name == header::SET_COOKIE
+        if name == web_capacity::HEADER
+            || name == header::SET_COOKIE
             || is_hop_by_hop_header(name.as_str())
             || is_internal_upstream_response_header(name.as_str())
             || connection_listed_headers.contains(name.as_str())
@@ -11789,15 +12012,36 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             .await
             .expect("client web route should start active");
         assert!(route.is_client_web());
+        let revision = route.probe_revision();
+        route.observe_web_capacity(&HeaderMap::new());
+        assert!(!retire_failed_client_web_probe(&registry, &route, revision).await);
+        let guard = registry.web_control(&route).await.unwrap().unwrap();
+        assert_eq!(route.transport.inflight.load(Ordering::Acquire), 1);
+        drop(guard);
+        assert_eq!(route.transport.inflight.load(Ordering::Acquire), 0);
 
+        registry
+            .set_route_with_kind(
+                "client-probe".into(),
+                "127.0.0.1:3001".into(),
+                RouteKind::ClientWeb,
+                Some("inst-client-probe".into()),
+                Some("connection-next".into()),
+                None,
+                None,
+                false,
+                -1,
+                None,
+            )
+            .await;
+        assert!(!retire_failed_client_web_probe(&registry, &route, route.probe_revision()).await);
+        assert!(registry.web_control(&route).await.is_err());
+        let current = registry
+            .active_client_route(route.subdomain())
+            .await
+            .unwrap();
         assert!(
-            registry
-                .remove_route_target_if_generation(
-                    route.subdomain(),
-                    route.connection_id().unwrap(),
-                    route.generation(),
-                )
-                .await
+            retire_failed_client_web_probe(&registry, &current, current.probe_revision()).await
         );
         assert!(matches!(
             registry
