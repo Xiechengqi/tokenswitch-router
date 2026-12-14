@@ -1,5 +1,6 @@
 "use client";
 
+import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { QuotaChargePanel } from "./quota-charge-panel";
 import { ShareRequestMetering } from "./share-request-metering";
@@ -397,11 +398,6 @@ export function ShareStatusCell({
         {t("common.offline")}
       </Chip>
     ) : null;
-  const onlineTitle = t("dashboard.uptimeObservation", {
-    healthy: (share.onlineRate24h || 0).toFixed(1),
-    observed: share.observedMinutes24h || 0,
-    coverage: (share.observationCoverage24h || 0).toFixed(1),
-  });
   return (
     <div className="grid min-w-0 gap-2 text-sm">
       {routeStatus}
@@ -445,14 +441,7 @@ export function ShareStatusCell({
         </span>
         <strong>{formatLatencySeconds(averageLatency)}</strong>
       </div>
-      <div className={rowClass}>
-        <span className="mono-label text-muted-foreground">
-          {t("dashboard.online")}
-        </span>
-        <strong title={onlineTitle}>
-          {(share.onlineRate24h || 0).toFixed(1)}%
-        </strong>
-      </div>
+      <ShareAvailabilityMetric share={share} inline />
       <div className={rowClass}>
         <span className="mono-label text-muted-foreground">
           {t("dashboard.health")}

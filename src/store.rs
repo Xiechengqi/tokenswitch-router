@@ -117,6 +117,7 @@ pub(crate) mod model_filters;
 pub(crate) mod model_health;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
+pub(crate) mod share_availability;
 pub(crate) mod share_protection;
 pub(crate) mod share_value_quotas;
 
@@ -9304,6 +9305,15 @@ impl AppStore {
             .into_iter()
             .find(|(_, share)| share.share_id == share_id)
             .ok_or_else(|| AppError::NotFound("share not found".into()))?;
+        let health_now = Utc::now();
+        let summary = share_availability::load(
+            &conn,
+            std::slice::from_ref(&share.share_id),
+            health_now.timestamp(),
+        )?
+        .remove(share_id)
+        .unwrap_or_default();
+        let (healthy, observed, _) = summary.tunnel.unwrap_or_default();
         let active_edit = get_dashboard_active_share_edit(&conn, share_id)?;
         let can_manage = can_manage_share(&share, viewer_email);
         let user_blocked = share_protection::denied_shares(&conn, viewer_email)?.contains(share_id);
@@ -9346,7 +9356,6 @@ impl AppStore {
             }
         }
         let (tokens_used_by_app, requests_count_by_app) = authoritative_share_usage_by_app(&share);
-        let health_now = Utc::now();
         let model_health_status = model_health::current_status(
             &conn,
             &share.share_id,
@@ -9410,10 +9419,11 @@ impl AppStore {
             active_requests_by_user: BTreeMap::new(),
             tokens_used_by_app,
             requests_count_by_app,
-            online_minutes_24h: 0,
-            online_rate_24h: 0.0,
-            observed_minutes_24h: 0,
-            observation_coverage_24h: 0.0,
+            availability_24h: summary.availability,
+            online_minutes_24h: healthy as usize,
+            online_rate_24h: observed_online_rate(healthy as usize, observed as usize),
+            observed_minutes_24h: observed as usize,
+            observation_coverage_24h: observation_coverage(observed as usize),
             recent_requests: Vec::new(),
             health_checks: Vec::new(),
             health_timeline: Vec::new(),
@@ -13452,8 +13462,7 @@ impl AppStore {
             active_edits_by_share,
             health_by_share,
             health_timeline_by_share,
-            online_by_share,
-            observed_by_share,
+            availability_by_share,
             health_by_installation,
             health_timeline_by_installation,
             health_minutes_by_installation,
@@ -13498,6 +13507,11 @@ impl AppStore {
                     .map(|status| (share.share_id.clone(), status))
                 })
                 .collect::<Result<HashMap<_, _>, _>>()?;
+            let ids = shares
+                .iter()
+                .map(|(_, share)| share.share_id.clone())
+                .collect::<Vec<_>>();
+            let availability = share_availability::load(&conn, &ids, now.timestamp())?;
             (
                 list_installations(&conn)?,
                 shares,
@@ -13505,8 +13519,7 @@ impl AppStore {
                 list_active_share_edits(&conn)?,
                 list_health_checks(&conn, 10)?,
                 list_share_health_timeline_24h(&conn, now)?,
-                list_online_minutes_24h(&conn)?,
-                list_observed_minutes_24h(&conn)?,
+                availability,
                 list_installation_health_checks(&conn, 10)?,
                 list_installation_health_timeline_24h(&conn, now)?,
                 installation_health_minutes_24h(&conn)?,
@@ -13736,14 +13749,10 @@ impl AppStore {
                 let (route_state, route_state_since) =
                     dashboard_route_state(route_availability.get(&share.subdomain));
                 let is_online = share.share_status == "active" && route_state == "active";
-                let mut online_minutes_24h =
-                    online_by_share.get(&share.share_id).copied().unwrap_or(0);
-                let mut observed_minutes_24h =
-                    observed_by_share.get(&share.share_id).copied().unwrap_or(0);
-                if is_online && observed_minutes_24h == 0 {
-                    online_minutes_24h = 1;
-                    observed_minutes_24h = 1;
-                }
+                let summary = availability_by_share.get(&share.share_id);
+                let (healthy, observed, _) = summary.and_then(|s| s.tunnel).unwrap_or_default();
+                let online_minutes_24h = healthy as usize;
+                let observed_minutes_24h = observed as usize;
                 let online_rate_24h =
                     observed_online_rate(online_minutes_24h, observed_minutes_24h);
                 let observation_coverage_24h = observation_coverage(observed_minutes_24h);
@@ -13856,6 +13865,7 @@ impl AppStore {
                     active_requests_by_user,
                     tokens_used_by_app,
                     requests_count_by_app,
+                    availability_24h: summary.map(|s| s.availability.clone()).unwrap_or_default(),
                     online_minutes_24h,
                     online_rate_24h,
                     observed_minutes_24h,
@@ -37780,6 +37790,83 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn share_availability_does_not_confuse_tunnel_uptime_with_model_success() {
+        let (store, config) = setup_store("share-availability").await;
+        insert_installation(&store, "inst").await;
+        let id = "share-availability";
+        insert_share(&store, "inst", id, "availability-sub", "active").await;
+        let current = 1_787_443_200;
+        let epoch = store
+            .sync_share_model_probe_epoch(
+                id,
+                current - 159 * 1800,
+                Some(&model_probe_epoch_input("pool", "fingerprint")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let conn = store.conn.lock().await;
+        let read = || {
+            share_availability::load(&conn, &[id.into()], current + 60)
+                .unwrap()
+                .remove(id)
+                .unwrap()
+        };
+        let empty = read();
+        assert_eq!(empty.tunnel, None);
+        assert_eq!(empty.availability.rate, None);
+        assert_eq!(empty.availability.monitoring_gap_checks, 48);
+        conn.execute("INSERT INTO share_health_checks (share_id,checked_at,is_healthy,status,reason,router_epoch)
+            VALUES (?1,?2,1,'healthy','test','test')",params![id,current]).unwrap();
+        conn.execute("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<159)
+            INSERT INTO share_model_health_slots (share_id,slot_start,claim_token,claimed_at,app_type,api_type,
+                requested_model,status,checked_at,source,updated_at,probe_epoch_id,outcome,reason_code,evidence_version)
+            SELECT ?1,?2-i*1800,'claim',?2-i*1800,'codex','openai','server-test-model@low','failed',
+                   ?2-i*1800+1,'test',?2,?3,'failure','provider_invalid_config',2 FROM n",
+            params![id,current,epoch]).unwrap();
+        let failed = read();
+        assert_eq!(failed.tunnel, Some((1, 1, current)));
+        let a = failed.availability;
+        assert_eq!((a.failed_checks, a.consecutive_failures), (48, 160));
+        assert_eq!(a.rate, Some(0.0));
+        assert_eq!(a.coverage_rate, Some(100.0));
+        assert_eq!(
+            a.latest_reason_code.as_deref(),
+            Some("provider_invalid_config")
+        );
+        assert_eq!(a.probe_app.as_deref(), Some("codex"));
+        conn.execute("UPDATE share_model_health_slots SET outcome='success',status='degraded' WHERE share_id=?1 AND slot_start<?2",params![id,current]).unwrap();
+        let a = read().availability;
+        assert_eq!(a.rate, Some(4700.0 / 48.0));
+        assert_eq!(a.consecutive_failures, 1);
+        conn.execute("UPDATE share_model_health_slots SET outcome='pending',status='pending',checked_at=NULL WHERE share_id=?1 AND slot_start=?2",params![id,current]).unwrap();
+        let a = read().availability;
+        assert_eq!(a.rate, Some(100.0));
+        assert_eq!(a.successful_checks, 48);
+        // A mismatched epoch cannot fill a slot, even with a successful result.
+        conn.execute(
+            "UPDATE share_model_health_slots SET probe_epoch_id='stale' WHERE share_id=?1 AND slot_start=?2",
+            params![id,current-1800],
+        ).unwrap();
+        let a = read().availability;
+        assert_eq!((a.successful_checks, a.monitoring_gap_checks), (47, 1));
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30)
+             INSERT INTO share_health_checks (share_id,checked_at,is_healthy,status,reason,router_epoch)
+             SELECT ?1,?2-i*60,0,'unhealthy','route_offline','test' FROM n",
+             params![id,current],
+        ).unwrap();
+        let a = read().availability;
+        assert_eq!(
+            (a.route_unavailable_checks, a.monitoring_gap_checks),
+            (1, 0)
+        );
+        assert_eq!(a.rate, Some(4700.0 / 48.0));
+        drop(conn);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
     async fn shared_provider_probe_is_canonical_and_rejects_content_drift() {
         let (store, config) = setup_store("share-model-health-shared-observation").await;
         insert_installation(&store, "health-shared-installation").await;
@@ -60561,6 +60648,9 @@ pub(crate) mod tests {
             .await
             .expect("dashboard snapshot");
         let share = snapshot.shares.first().expect("share view");
+        let wire = serde_json::to_value(share).unwrap();
+        assert_eq!(wire["availability24h"]["observedChecks"], 0);
+        assert!(wire["availability24h"]["rate"].is_null());
         assert_eq!(share.observed_minutes_24h, 2);
         assert_eq!(share.online_rate_24h, 50.0);
         assert!(

@@ -24,11 +24,7 @@ export function shareAccountHealthPresentation(
   );
 }
 
-export function modelHealthPresentation(
-  status?: ShareModelHealthStatus,
-  locale: AppLocale = "en",
-  now = Date.now(),
-) {
+export function modelHealthState(status?: ShareModelHealthStatus, now = Date.now()) {
   const observed =
     Number.isSafeInteger(status?.checkedAt) &&
     Number.isSafeInteger(status?.staleAt) &&
@@ -38,6 +34,15 @@ export function modelHealthPresentation(
   const stale = observed && Number(status?.staleAt) * 1000 <= now;
   const state = observed && !stale && status && Object.hasOwn(tones, status.state)
     ? status.state : "unknown";
+  return { state, stale };
+}
+
+export function modelHealthPresentation(
+  status?: ShareModelHealthStatus,
+  locale: AppLocale = "en",
+  now = Date.now(),
+) {
+  const { state, stale } = modelHealthState(status, now);
   const copy = messages[locale];
   const label = stale ? copy["dashboard.modelHealth.stale"] : copy[`dashboard.modelHealth.${state}`];
   const manual = state !== "unknown" && (status?.source === "server_manual" || status?.source === "router_connection_test");

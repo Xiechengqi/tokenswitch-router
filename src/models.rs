@@ -4707,6 +4707,7 @@ pub struct ShareView {
     pub tokens_used_by_app: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub requests_count_by_app: BTreeMap<String, i64>,
+    pub availability_24h: crate::store::share_availability::Availability,
     pub online_minutes_24h: usize,
     pub online_rate_24h: f64,
     pub observed_minutes_24h: usize,

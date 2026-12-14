@@ -510,7 +510,28 @@ export type ShareUserGrant = {
 
 export type ShareUserGrantMap = Record<string, ShareUserGrant>;
 
+export type ShareAvailability = {
+  rate: number | null;
+  modelSuccessRate: number | null;
+  verifiedRate: number | null;
+  coverageRate: number | null;
+  expectedChecks: number;
+  observedChecks: number;
+  successfulChecks: number;
+  failedChecks: number;
+  routeUnavailableChecks: number;
+  monitoringGapChecks: number;
+  consecutiveFailures: number;
+  sufficientCoverage: boolean;
+  probeApp: string | null;
+  probeModel: string | null;
+  latestReasonCode: string | null;
+  latestCheckedAt: number | null;
+  mixedEpoch: boolean;
+};
+
 export type ShareView = {
+  availability24h?: ShareAvailability;
   installationId?: string;
   grantCapabilityPolicy?: boolean;
   capabilityPolicy?: ShareCapabilityPolicy;
@@ -3543,6 +3564,7 @@ export type ShareMarketListing = {
 
   performance: ShareMarketPerformance;
   reliability: ShareMarketReliability;
+  availability24h?: ShareAvailability;
   tokenLimit?: number;
   parallelLimit?: number;
   tokensUsed?: number;

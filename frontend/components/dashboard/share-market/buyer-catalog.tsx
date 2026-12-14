@@ -1,5 +1,6 @@
 "use client";
 
+import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { useCatalogMinePreference } from "@/lib/use-market-tab-preference";
 import { replaceCurrentSearch } from "@/lib/url-search";
@@ -14,7 +15,7 @@ import { ProviderContactsList } from "@/components/common/provider-contacts";
 import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
-import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCard, MarketShareCardMetric, listingCardId, listingUptimeValue } from "./market-share-card";
+import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCard, MarketShareCardMetric, listingCardId } from "./market-share-card";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
 import { ListingPricingCard } from "./listing-pricing-card";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
@@ -463,14 +464,11 @@ export function ShareMarketBuyerCatalog({
                     <summary className="cursor-pointer rounded text-sm font-semibold focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">{t("shareMarket.catalog.serviceQuality")}</summary>
                     {showDiagnostics ? (
                       <div className="grid min-w-0 gap-3 pt-3">
-                        <dl className="grid grid-cols-3 gap-2">
+                        <dl className="grid grid-cols-2 gap-2">
                           <MarketShareCardMetric label="TTFT" value={detail.performance.averageTtftMs == null ? "-" : `${(detail.performance.averageTtftMs / 1_000).toFixed(2)}s`} />
                           <MarketShareCardMetric label="TPS" value={detail.performance.averageTps == null ? "-" : detail.performance.averageTps.toFixed(1)} />
-                          <MarketShareCardMetric label={t("shareMarket.catalog.uptime24h")} value={listingUptimeValue(detail)} />
                         </dl>
-                        <p className={cn("text-xs", detail.reliability.sufficientCoverage ? "text-slate-600" : "text-amber-800")}>
-                          {t(detail.reliability.sufficientCoverage ? "shareMarket.catalog.observedMinutesValue" : "shareMarket.catalog.coverageInsufficient", { count: detail.reliability.observedMinutes24h })}
-                        </p>
+                        <ShareAvailabilityMetric share={detail} inline />
                         <ShareModelHealthHeatmap shareId={detail.shareId} />
                         <ListingPricingCard listingId={detail.id} />
                       </div>

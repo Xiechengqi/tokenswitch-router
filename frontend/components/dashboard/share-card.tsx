@@ -1,4 +1,5 @@
 "use client";
+import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { shareAccountPresentation } from "./share-account-presentation";
 
@@ -170,14 +171,6 @@ export const ShareCard = React.memo(function ShareCard({
     !isUnlimited(tokenLimit) && Number(tokenLimit) > 0
       ? Math.min(100, Math.max(0, (tokensUsed / Number(tokenLimit)) * 100))
       : null;
-  const onlineRate = share.onlineRate24h || 0;
-  const observedMinutes = share.observedMinutes24h || 0;
-  const observationCoverage = share.observationCoverage24h || 0;
-  const onlineTitle = t("dashboard.uptimeObservation", {
-    healthy: onlineRate.toFixed(1),
-    observed: observedMinutes,
-    coverage: observationCoverage.toFixed(1),
-  });
   const expiryLabel = shareExpiryProgress(share, locale);
   const expiryHint = `${formatDateTime(share.createdAt)} / ${expiryTitle(share.expiresAt)}`;
   const parallelTitle = parallelOccupancyTitle(
@@ -191,8 +184,9 @@ export const ShareCard = React.memo(function ShareCard({
   const focused = standalone ? highlighted : focus.isFocused("share", share.shareId);
   const related = focus.isRelated("share", share.shareId);
   const dimmed = !standalone && Boolean(focus.target) && !related;
+  const unavailable = "state" in healthTone && healthTone.state === "unavailable";
   const stateTone =
-    summary.state === "offline"
+    unavailable || summary.state === "offline"
       ? "border-rose-200"
       : summary.state === "reconnecting"
         ? "border-sky-300"
@@ -202,7 +196,7 @@ export const ShareCard = React.memo(function ShareCard({
             ? "border-slate-300 opacity-70"
             : "border-slate-200";
   const statusDot =
-    summary.state === "offline"
+    unavailable || summary.state === "offline"
       ? "bg-rose-500"
       : summary.state === "reconnecting"
         ? "bg-sky-500"
@@ -260,7 +254,7 @@ export const ShareCard = React.memo(function ShareCard({
             <div className="flex min-w-0 flex-1 basis-24 items-center gap-1.5">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`}
-                title={issue || summary.state}
+                title={unavailable ? t("availability.now") : issue || summary.state}
               />
               <strong
                 className="min-w-0 truncate text-sm font-semibold text-foreground"
@@ -382,17 +376,7 @@ export const ShareCard = React.memo(function ShareCard({
                 {expiryLabel}
               </strong>
             </div>
-            <div className="min-w-0">
-              <span className="block text-muted-foreground">
-                {t("dashboard.uptime24h")}
-              </span>
-              <strong
-                className={`tabular-nums ${onlineRate < 90 ? "text-amber-700" : "text-emerald-700"}`}
-                title={onlineTitle}
-              >
-                {onlineRate.toFixed(1)}%
-              </strong>
-            </div>
+            <ShareAvailabilityMetric share={share} />
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div className="min-w-0">

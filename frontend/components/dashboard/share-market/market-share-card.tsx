@@ -1,5 +1,6 @@
 "use client";
 
+import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import * as React from "react";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
@@ -12,6 +13,7 @@ import { VerifiedClientsLine } from "./verified-clients";
 import type { ShareMarketListing, ShareMarketSeat } from "@/lib/types";
 import { formatTokenMillions } from "@/lib/token-units";
 import { formatUsdLimit } from "@/lib/share-value-quota";
+import { modelHealthState } from "@/lib/share-health";
 import { cn } from "@/lib/utils";
 import {
   formatSeatPrice,
@@ -28,12 +30,6 @@ import { USD_SEAT_PARALLEL_CAP } from "@/components/dashboard/share-market/seat-
 // the seat rows into unreadable stubs, and the market's whole job is comparing those.
 export const MARKET_SHARE_CARD_GRID_CLASS =
   "grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4";
-
-export function listingUptimeValue(listing: Pick<ShareMarketListing, "reliability">) {
-  return listing.reliability.onlineRate24h == null
-    ? "-"
-    : `${listing.reliability.onlineRate24h.toFixed(1)}%`;
-}
 
 export function listingPerformanceValue(listing: Pick<ShareMarketListing, "performance">) {
   const ttft = listing.performance.averageTtftMs == null
@@ -302,6 +298,8 @@ export function MarketShareCard({
   const { locale, t } = useLocaleText();
   const pointerDownRef = React.useRef<{ x: number; y: number } | null>(null);
   const performance = listingPerformanceValue(listing);
+  const { state } = modelHealthState(listing.liveModelHealthStatus ?? listing.modelHealthStatus);
+  const unavailable = state === "unavailable";
   const providerView = marketProviderStatusView(listing, locale, {
     unknown: t("shareMarket.catalog.providerUnknown"),
     passthrough: t("shareMarket.modelPassthrough"),
@@ -312,14 +310,6 @@ export function MarketShareCard({
   const priceLabel = price.isFrom
     ? t("shareMarket.catalog.fromPrice", { price: price.price })
     : price.price;
-  const reliability = listing.reliability;
-  // Only warn. A healthy signal keeps its detail in the tooltip, as before; a thin one has
-  // to say so on the card, because "0.0%" and "-" otherwise read as measured facts.
-  const uptimeWarning = reliability.onlineRate24h == null
-    ? t("shareMarket.catalog.noObservations")
-    : reliability.sufficientCoverage
-      ? undefined
-      : t("shareMarket.catalog.coverageInsufficient", { count: reliability.observedMinutes24h });
   const performanceWarning = listing.performance.ttftSampleCount + listing.performance.tpsSampleCount
     ? undefined
     : t("shareMarket.catalog.thinSamples");
@@ -355,8 +345,8 @@ export function MarketShareCard({
       <header className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span
-            className={cn("h-2 w-2 shrink-0 rounded-full", listing.shareOnline ? "bg-emerald-500" : "bg-rose-500")}
-            title={listing.shareOnline ? listing.shareStatus : t("shareMarket.blockReason.share_offline")}
+            className={cn("h-2 w-2 shrink-0 rounded-full", !listing.shareOnline || unavailable ? "bg-rose-500" : state === "degraded" ? "bg-amber-400" : "bg-emerald-500")}
+            title={unavailable ? t("availability.now") : listing.shareOnline ? listing.shareStatus : t("shareMarket.blockReason.share_offline")}
           />
           <MarketProviderLogos source={listing} />
           <button
@@ -396,20 +386,17 @@ export function MarketShareCard({
         ) : null}
       </p>
       <div className="min-w-0">
-        <dl className="grid grid-cols-2 gap-2">
-          <MarketShareCardMetric
-            label={t("shareMarket.catalog.uptime24h")}
-            value={listingUptimeValue(listing)}
-            title={`${t("shareMarket.catalog.coverage24hValue", { value: reliability.observationCoverage24h.toFixed(1) })} · ${t("shareMarket.catalog.observedMinutesValue", { count: reliability.observedMinutes24h })}`}
-            warning={uptimeWarning}
-          />
-          <MarketShareCardMetric
-            label={t("shareSeatTerms.performanceLabel")}
-            value={performance.label}
-            title={t("shareMarket.catalog.performanceSamples", { ttft: listing.performance.ttftSampleCount, tps: listing.performance.tpsSampleCount })}
-            warning={performanceWarning}
-          />
-        </dl>
+        <div className="grid grid-cols-2 gap-2">
+          <ShareAvailabilityMetric share={listing} />
+          <dl className="min-w-0">
+            <MarketShareCardMetric
+              label={t("shareSeatTerms.performanceLabel")}
+              value={performance.label}
+              title={t("shareMarket.catalog.performanceSamples", { ttft: listing.performance.ttftSampleCount, tps: listing.performance.tpsSampleCount })}
+              warning={performanceWarning}
+            />
+          </dl>
+        </div>
         <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
       <div className="grid min-w-0 content-start">

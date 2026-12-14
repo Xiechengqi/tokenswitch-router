@@ -594,7 +594,7 @@ Router 每五分钟主动探测，在 UTC 自然小时的 12 个时段里取得�
 
 v1 权重固定为服务质量 45%、有效选择 30%、履约 15%、供给广度 10%；正式名次要求至少 3 个不同 Router 买家账户和 7 个观测日。免费选择权重为付费选择的 0.25；pending Share grant、自租和一天内释放不算有效选择，`grant_failed` 进入履约失败分母。自租按用户 ID 和双方 canonical email 双重排除；Share 历史质量、选择、履约和性能按显式的 listing Provider 半开时间窗归属，关闭、重开或换主不会移动旧证据；当前供给只统计与公开 catalog 一致的 active Share/可见 seat。这里的账户去重不是 KYC 或完整反女巫证明。TTFT/TPS 明确为 display-only。官方身份没有 score boost，探索展示不改写 `rankPosition`。
 
-一个 generation 只有在完整 entries 与 `published` 状态同事务提交后才可见。`building` 或 `failed` generation 不得替换 last-good；超过 30 分钟只标记 `stale`，不能用不完整新数据覆盖。没有任何已发布代次时端点返回 503。推荐模式由 `TOKENSWITCH_ROUTER_MARKET_PROVIDER_RECOMMENDATION_MODE=off|shadow|on` 控制，默认 `shadow`；Share/Client 响应携带 `recommendationMode`，只有 `on` 改变推荐顺序，显式价格/空闲/在线率排序不受影响。
+一个 generation 只有在完整 entries 与 `published` 状态同事务提交后才可见。`building` 或 `failed` generation 不得替换 last-good；超过 30 分钟只标记 `stale`，不能用不完整新数据覆盖。没有任何已发布代次时端点返回 503。推荐模式由 `TOKENSWITCH_ROUTER_MARKET_PROVIDER_RECOMMENDATION_MODE=off|shadow|on` 控制，默认 `shadow`；Share/Client 响应携带 `recommendationMode`，只有 `on` 改变推荐顺序，显式价格、空闲和可用率排序不受推荐模式影响。
 
 所有供应商共用一份平台余额，不提供分户资金汇总。完整算法和运维边界见 [docs/market/provider-ranking.md](../market/provider-ranking.md)。
 
@@ -681,6 +681,15 @@ v2 每条结果必须携带 `observationId`、`outcome`、`failureDomain`、`rea
 故障域固定为:上游/网络/限流属于 `upstream`,账户额度阻断属于 `quota`,鉴权、模型名和 Provider 协议配置属于 `provider_config`,隧道与控制请求属于 `control_transport`,Router 编解码/校验/持久化属于 `router_monitor`,无法稳定分类才使用 `unknown`。前三类是已实际观察到的上游侧失败；后两类没有观察到 Provider,必须写成 `outcome=unobserved` 并计入 monitoring gap,不得伪装成上游失败。v1 回退结果标为 `share_legacy`/`evidenceVersion=1`,继续展示但不得用于供应商信誉、SLA、退款或结算。
 
 每次监测配置的有效期由 probe epoch 精确表达,包含 App、Provider、容量池、测试模型、模型策略和 health fingerprint。启用、暂停、恢复或配置切换均开启/关闭 epoch；当前槽已经被领取时,切换从下一槽生效。完整资格日分母为 48；首次启用日、暂停日和恢复日仅计算实际落在 epoch 内且已经开始的槽。Share 运行前、暂停窗口和未来槽不进分母。
+
+Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `availability24h`。它描述代表接口的历史抽样可用性，不能推断所有接口、模型或某次请求一定可用。只复用已有周期探测，手动测试不进入历史统计。窗口按 UTC 半小时对齐，当前槽取得最终模型成功或失败时纳入，否则取此前 48 个已结束槽。窗口内仅纳入落在资格 epoch 的时段，且仅采信同一 Share、同一 epoch 的结果。配置切换保留旧时段并标记 `mixedEpoch`，`probeApp/probeModel` 显示最近的探测配置。
+
+- `expectedChecks` 为应测时段 E。模型探测成功 S 含慢响应成功，失败 F 包含鉴权、配置、额度等已确认失败。
+- 缺少模型结果的已结束时段，至少有 24 个有效隧道观测分钟且其中至少 90% 明确为 `route_offline`，才记为确认离线 R。其他缺失记为监测缺口，不把控制面故障归为模型失败。
+- `observedChecks` 为 S + F + R，`monitoringGapChecks` 为 E 减去已观测时段。服务可用率 `rate` 为 S / (S + F + R)，模型成功率 `modelSuccessRate` 为 S / (S + F)，已验证可用率 `verifiedRate` 为 S / E，服务覆盖率 `coverageRate` 为 (S + F + R) / E。各比率按 0 到 100 返回，分母为零时为 `null`。
+- `consecutiveFailures` 按最近配置的相邻模型失败槽计数，可跨越 24 小时。缺口、配置变化或成功会中断计数。`latestCheckedAt` 使用 Unix 秒，`latestReasonCode` 只返回公开分类，省略原始错误。
+- 至少 24 个已观测时段且覆盖率不低于 90% 时 `sufficientCoverage=true`。市场可用率排序优先当前健康且样本充分的 Share，再按已验证可用率与观测数降序排列。当前不可用排在末尾。该投影不参与路由、下架、签约或结算。
+- Share 的 `onlineRate24h` 和 listing 的 `reliability.onlineRate24h` 仍表示隧道在线率。含当前分钟在内的最近 1440 分钟按每分钟最后一次有效观测统计，忽略 unknown。没有观测时以 `observedMinutes24h=0` 识别，界面显示「—」。Client 的在线率口径保持不变。
 
 Dashboard Share 与 Share Market listing 同时返回 Router 只读投影 `modelHealthStatus`，包含 `state`、可选的 `appType/model/healthFingerprint/checkedAt/staleAt/statusCode`、`reasonCode` 和最新优先的 `recentResults`。两处使用与自动调度相同的代表 App，不用 Share 主 App、信息最丰富的 App 或隧道在线状态代替模型检查。只读取匹配当前配置、当前资格 epoch、installation、容量池和模型的 v2 immutable observation：最近三次实际检查全失败为 `unavailable`（红），存在失败或 degraded 为 `degraded`（黄），已取得的最近检查全成功为 `healthy`（绿）。恢复时保留最近失败的黄色窗口，直到其退出最近三次；控制面 monitoring gap 与 pending 不算实际成功或失败。最新实际检查满 65 分钟、没有当前证据、配置已切换或不支持探针时为 `unknown`（灰），不得按缺失数据默认绿色。`checkedAt/staleAt` 为 Unix 秒；摘要不包含原始上游错误、账号或凭据。
 

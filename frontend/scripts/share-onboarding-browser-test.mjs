@@ -20,10 +20,20 @@ import { ShareRentalReminders } from "@/components/dashboard/share-rental-remind
 const share = {appRuntimes:{codex:{providerType:"custom",modelPolicy:{mode:"passthrough"},modelProbe:{method:"POST",path:"/v1/responses",requestedModel:"fixture",body:{model:"fixture"},responseMode:"json"}}},shareName:"Rented",support:{codex:true},routeState:"active",shareId: "s1", subdomain: "rented", isOnline:true, shareStatus:"active", canViewSecret:true, appType:"codex", bindings:{codex:"p"} };
 import { ShareMarketBuyerCatalog } from "@/components/dashboard/share-market/buyer-catalog";
 import { ClientShareMarketProvider } from "@/components/dashboard/client-share-market";
+const now = Math.floor(Date.now()/1000);
+Object.assign(share, {
+  onlineRate24h:100, observedMinutes24h:1436, observationCoverage24h:99.72,
+  liveModelHealthStatus:{state:"unavailable", checkedAt:now, staleAt:now+3900, reasonCode:"probe_failed"},
+  availability24h:{
+    rate:0, modelSuccessRate:0, verifiedRate:0, coverageRate:100, expectedChecks:48, observedChecks:48,
+    successfulChecks:0, failedChecks:48, routeUnavailableChecks:0, monitoringGapChecks:0, consecutiveFailures:160,
+    sufficientCoverage:true, probeApp:"codex", probeModel:"auto", latestCheckedAt:now, latestReasonCode:"provider_invalid_config"
+  }
+});
 globalThis.testShare = share;
 function Catalog() {
   const listing = { ...share, id:"l", ownerEmail:"seller@example.org", status:"active", shareOnline:true,
-    supportedApps:[], appCapabilities:[], reliability:{observationCoverage24h:100}, performance:{},
+    supportedApps:[], appCapabilities:[], reliability:{onlineRate24h:100,observedMinutes24h:1436,observationCoverage24h:99.72}, performance:{},
     seats:[{id:"seat", position:1, status:"available", isFree:true, canRent:true, eligibility:{allowed:true}}] };
   return <ClientShareMarketProvider catalog onChanged={()=>{}}>
     <ShareMarketBuyerCatalog authed catalog={{listings:[listing]}} onChanged={()=>{}}/>
@@ -39,7 +49,14 @@ function Client() {
   React.useEffect(()=>{ const timer=setTimeout(()=>set([share]),350); return ()=>clearTimeout(timer); },[]);
   const rental = useRentalConnect(mine,"test@example.org",open);
   return <>{rental.notice}
-    <ShareCard share={{...share,shareId:"forbidden",canConnect:false}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+    <ShareCard share={{...share,shareId:"forbidden",canConnect:false,availability24h:undefined}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
+    {location.search.includes("availabilityCases") && [
+      ["new",3,3],["thin",10,10],["gaps",24,48],["partial",40,48],["full",48,48]
+    ].map(([id,count,expected])=><ShareCard key={id} share={{...share,shareId:id,availability24h:{
+      ...share.availability24h,rate:100,modelSuccessRate:100,verifiedRate:100*count/expected,coverageRate:100*count/expected,
+      successfulChecks:count,failedChecks:0,expectedChecks:expected,observedChecks:count,monitoringGapChecks:expected-count,
+      consecutiveFailures:0,sufficientCoverage:count===48,latestReasonCode:"probe_succeeded"
+    }}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>)}
     {location.search.includes("freeShare") && <ShareCard share={{...share,shareId:"free",ownerEmail:"owner@example.org",freeAccess:true,canViewSecret:false,canConnect:true}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>}
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
     <ShareConnectDialog open={!!selected} share={selected} onOpenChange={v=>{if(!v)open(null)}}/></>;
@@ -111,6 +128,9 @@ try {
   await page.route("**/*", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const json = (value) => route.fulfill({ json: value });
+    if (path.endsWith("/model-health-calendar")) return json({
+      startDate:"2026-01-01",endDate:"2026-01-01",days:[],expectedChecksPerFullDay:48,timezone:"UTC"
+    });
     if (path === "/v1/dashboard") {
       await dashboardGate?.promise;
       return json({ generatedAt: new Date().toISOString(), clients: [], shares: dashboardShares });
@@ -190,12 +210,38 @@ try {
     });
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
+  async function checkAvailability(card, keyboard) {
+    const metric = card.getByRole("button", { name: /24h availability 0.0% Model unavailable now/ });
+    await metric.waitFor();
+    assert.match(await metric.getAttribute("title"), /Tunnel uptime 100.0%/);
+    if (keyboard) await metric.press("Enter");
+    else await metric.click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText(/Provider account configuration error/).waitFor();
+    await dialog.getByText(/Consecutive failed checks .*160/).waitFor();
+    await dialog.getByText(/Tunnel uptime 100.0%/).waitFor();
+    assert.equal(await dialog.count(), 1);
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"detached"});
+  }
   const rent = async () => {
     await page.goto("https://router.test/share-market/");
     await button("Start").click();
     if (pricing === "paid") await page.getByRole("button", { name: /Confirm .* rental/ }).click();
     else await button(pricing === "trial" ? "Start free trial" : "Rent for free").click();
   };
+  await page.goto("https://router.test/?availabilityCases");
+  for (const [id, text] of [
+    ["forbidden", "— Insufficient data"], ["new", "Monitoring · 3/3"],
+    ["thin", "100.0% Few samples"], ["gaps", "— Insufficient data"],
+    ["partial", "100.0% Low coverage"], ["full", "100.0% Model unavailable now"],
+  ]) {
+    const metric = page.locator(`[data-share-id="${id}"]`).getByRole("button", {name:/24h availability/});
+    await metric.waitFor();
+    assert((await metric.innerText()).replace(/\s+/g," ").includes(text), id);
+    assert.doesNotMatch(await metric.locator("strong").getAttribute("class"), /emerald/);
+  }
   await rent();
   await button("Connect now").click();
   await button("Show").waitFor();
@@ -212,6 +258,7 @@ try {
   assert.deepEqual(new Set(events.map((e) => e.event)), new Set(["opened", "address_copied", "key_copied"]));
   await page.reload();
   await button("Connect").waitFor();
+  await checkAvailability(page.locator('[data-share-id="s1"]'), true);
   assert.equal(await page.locator('[data-share-id="forbidden"] [data-connect-share]').count(), 0);
   assert.equal(await page.getByRole("dialog").count(), 0);
   await button("Connect").click();
@@ -267,6 +314,7 @@ try {
   initial = "ready";
   pricing = "free";
   await page.goto("https://router.test/share-market/?view=catalog");
+  await checkAvailability(page.locator("#share-market-catalog-s1"), false);
   dashboardShares = [await page.evaluate(() => globalThis.testShare)];
   dashboardGate = Promise.withResolvers();
   await button("Rent").click();

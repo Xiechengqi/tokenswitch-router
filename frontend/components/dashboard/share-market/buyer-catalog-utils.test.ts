@@ -612,3 +612,26 @@ test("primary account stays stable when another App gains quota data", () => {
   assert.equal(primaryMarketCapability([other, primary]), primary);
   assert.equal(primaryMarketCapability([other, primary], "codex"), other);
 });
+
+test("availability prioritizes healthy coverage, then verified rate and sample count", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const entry = (id: string, ok: number, count: number, state: "healthy" | "unavailable" | "degraded" = "healthy") =>
+    listing(id, {
+      serviceState: "available",
+      liveModelHealthStatus: { state, checkedAt: now, staleAt: now + 3900, reasonCode: "fixture", recentResults: [] },
+      availability24h: {
+        rate: 100 * ok / count, verifiedRate: 100 * ok / 48, modelSuccessRate: 100 * ok / count,
+        coverageRate: 100 * count / 48, expectedChecks: 48, observedChecks: count,
+        successfulChecks: ok, failedChecks: count - ok, monitoringGapChecks: 48 - count,
+        sufficientCoverage: count >= 44, routeUnavailableChecks: 0, consecutiveFailures: 0,
+        probeApp: "codex", probeModel: "auto", latestReasonCode: null, latestCheckedAt: now, mixedEpoch: false,
+      },
+    });
+  const rows = [
+    entry("down", 45, 48, "unavailable"), entry("thin", 3, 3), entry("recovering", 47, 48, "degraded"),
+    entry("gap", 44, 44), entry("complete", 44, 48), entry("best", 47, 48),
+    listing("legacy", { reliability: { onlineRate24h: 100, sufficientCoverage: true, observedMinutes24h: 1440, observationCoverage24h: 100 } }),
+  ];
+  assert.deepEqual(sortCatalogListings(rows, () => [], "uptime").map(item => item.id),
+    ["best", "complete", "gap", "recovering", "thin", "legacy", "down"]);
+});

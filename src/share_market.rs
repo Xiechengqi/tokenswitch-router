@@ -359,6 +359,7 @@ pub struct ListingView {
     pub contacts: Vec<ProviderContact>,
     #[serde(default)]
     pub performance: ShareMarketPerformance,
+    pub availability_24h: crate::store::share_availability::Availability,
     pub reliability: ShareMarketReliability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_limit: Option<i64>,
@@ -5288,70 +5289,17 @@ fn share_market_performance_batch(
         .collect())
 }
 
+#[cfg(test)]
 fn share_market_reliability(
     conn: &Connection,
     share_ids: &[String],
 ) -> Result<HashMap<String, (u32, u32, i64)>, AppError> {
-    let mut reliability = HashMap::new();
-    for share_ids in share_ids.chunks(MARKET_AGGREGATE_BATCH_SIZE) {
-        reliability.extend(share_market_reliability_batch(conn, share_ids)?);
-    }
-    Ok(reliability)
-}
-
-fn share_market_reliability_batch(
-    conn: &Connection,
-    share_ids: &[String],
-) -> Result<HashMap<String, (u32, u32, i64)>, AppError> {
-    let cutoff = Utc::now().timestamp() - i64::from(HEALTH_WINDOW_MINUTES) * 60;
-    let placeholders = std::iter::repeat_n("?", share_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "WITH ranked AS (
-             SELECT share_id, status, checked_at,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY share_id, checked_at / 60
-                        ORDER BY checked_at DESC, id DESC
-                    ) AS row_num
-             FROM share_health_checks
-             WHERE share_id IN ({placeholders}) AND checked_at >= ?
-               AND status IN ('healthy', 'unhealthy')
-         )
-         SELECT share_id,
-                SUM(CASE WHEN status = 'healthy' THEN 1 ELSE 0 END),
-                COUNT(*),
-                MAX(checked_at)
-         FROM ranked
-         WHERE row_num = 1
-         GROUP BY share_id"
-    );
-    let mut values = share_ids
-        .iter()
-        .cloned()
-        .map(crate::db::types::Value::Text)
-        .collect::<Vec<_>>();
-    values.push(crate::db::types::Value::Integer(cutoff));
-    conn.prepare(&sql)
-        .and_then(|mut statement| {
-            statement
-                .query_map(values, |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (
-                            row.get::<_, i64>(1)?
-                                .clamp(0, i64::from(HEALTH_WINDOW_MINUTES))
-                                as u32,
-                            row.get::<_, i64>(2)?
-                                .clamp(0, i64::from(HEALTH_WINDOW_MINUTES))
-                                as u32,
-                            row.get::<_, i64>(3)?,
-                        ),
-                    ))
-                })?
-                .collect::<Result<HashMap<_, _>, _>>()
-        })
-        .map_err(map_db("read Share Market reliability"))
+    Ok(
+        crate::store::share_availability::load(conn, share_ids, Utc::now().timestamp())?
+            .into_iter()
+            .filter_map(|(id, s)| s.tunnel.map(|t| (id, t)))
+            .collect(),
+    )
 }
 
 fn public_catalog_seat_visible(seat: &SeatView) -> bool {
@@ -6034,7 +5982,11 @@ impl AppStore {
             .collect::<Vec<_>>();
         let provider_contacts = provider_contacts(&conn, &related_user_ids)?;
         let mut performance_by_share = share_market_performance(&conn, &catalog_share_ids)?;
-        let reliability_by_share = share_market_reliability(&conn, &catalog_share_ids)?;
+        let summaries = crate::store::share_availability::load(
+            &conn,
+            &catalog_share_ids,
+            Utc::now().timestamp(),
+        )?;
         let viewer_subscriptions = viewer_active_share_subscriptions(&conn, viewer_user_id)?;
         let rank_projections = crate::market_provider_rank::latest_rank_projections(&conn)?;
         let mut eligibility_by_supplier_pricing = HashMap::<
@@ -6395,7 +6347,8 @@ impl AppStore {
                 && share_status == "active"
                 && current_owner_email.eq_ignore_ascii_case(&owner_email);
             let performance = performance_by_share.remove(&share_id).unwrap_or_default();
-            let reliability = reliability_view(reliability_by_share.get(&share_id).copied());
+            let summary = summaries.get(&share_id);
+            let reliability = reliability_view(summary.and_then(|s| s.tunnel));
             let delete_capability = listing_delete_capability_tx(&conn, &id, &status, is_owner)?;
             let reopen_capability = listing_reopen_capability_tx(&conn, &id, &status, is_owner)?;
             let rank = market_provider_id
@@ -6450,6 +6403,7 @@ impl AppStore {
                 contacts,
 
                 performance,
+                availability_24h: summary.map(|s| s.availability.clone()).unwrap_or_default(),
                 reliability,
                 token_limit,
                 parallel_limit,
@@ -15911,7 +15865,7 @@ mod tests {
                 "INSERT INTO share_health_checks (
                     share_id, checked_at, is_healthy, status, reason, router_epoch
                  ) VALUES (?1, ?2, 1, 'healthy', 'test', 'test')",
-                params![share_id, now + index as i64],
+                params![share_id, now - index as i64],
             )
             .expect("insert batched reliability observation");
         }

@@ -1,3 +1,4 @@
+import { modelHealthState } from "@/lib/share-health";
 import type {
   ShareMarketListing,
   ShareProviderCategory,
@@ -167,11 +168,20 @@ function listingSortValue(listing: ShareMarketListing, seats: ShareMarketSeat[],
       return listingLowestDailyRate({ seats });
     case "discount":
       return listingBestValueRatio({ seats });
-    case "uptime":
-      return listing.reliability.sufficientCoverage && listing.reliability.onlineRate24h != null
-        ? -listing.reliability.onlineRate24h
-        : Number.POSITIVE_INFINITY;
+    case "uptime": {
+      const { state } = modelHealthState(listing.liveModelHealthStatus ?? listing.modelHealthStatus);
+      if (!listing.shareOnline || listing.serviceState === "unavailable" || state === "unavailable") return 3;
+      if (!listing.availability24h?.sufficientCoverage) return 2;
+      return state === "healthy" && listing.serviceState !== "degraded" ? 0 : 1;
+    }
   }
+}
+
+function compareAvailability(left: ShareMarketListing, right: ShareMarketListing) {
+  const a = left.availability24h;
+  const b = right.availability24h;
+  return (b?.verifiedRate ?? -1) - (a?.verifiedRate ?? -1)
+    || (b?.observedChecks ?? 0) - (a?.observedChecks ?? 0);
 }
 
 export function sortCatalogListings(
@@ -182,6 +192,7 @@ export function sortCatalogListings(
 ) {
   return listings.map((listing) => ({ listing, value: listingSortValue(listing, rentableSeats(listing), sort, recommendationMode === "on") }))
     .sort((left, right) => left.value - right.value
+      || (sort === "uptime" ? compareAvailability(left.listing, right.listing) : 0)
       || listingCreatedAtMs(right.listing) - listingCreatedAtMs(left.listing)
       || right.listing.id.localeCompare(left.listing.id))
     .map(({ listing }) => listing);

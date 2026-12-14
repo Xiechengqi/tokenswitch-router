@@ -1,5 +1,6 @@
 "use client";
 
+import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { Loader2, RotateCcw, Save } from "lucide-react";
 import { Alert, Button, Modal } from "@heroui/react";
 import * as React from "react";
@@ -50,6 +51,7 @@ function ShareSettingsDialog({ share, policyClient, onClose, onSaved }: ShareEdi
                   <Modal.Heading>{readOnly ? t("dashboard.shareViewSettings") : t("dashboard.shareEditSettings")}</Modal.Heading>
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-slate-600">
                     <span className="break-all font-medium text-slate-900">{liveShare?.subdomain || liveShare?.shareName}</span>
+                    {liveShare && <ShareAvailabilityMetric share={liveShare} inline />}
                   </div>
                 </div>
               </Modal.Header>
