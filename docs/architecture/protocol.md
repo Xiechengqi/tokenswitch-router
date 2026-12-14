@@ -130,6 +130,23 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 ### 3.3 Client Web 窗口登录
 
+#### 安装、激活与本机密码
+
+新安装命令只携带 Router 地址和 Owner 邮箱。邮箱决定控制台归属，安装签名证明安装身份，不证明操作者拥有该邮箱。执行前需要核对账号。Router 不需要 Client 的本机密码。Client 默认禁用密码登录，管理员可从「设置 → 密码修改」按需启用。Router 不转发匿名首次设密路径 `/web-api/auth/password/setup`。已授权的管理员仍能使用 `/web-api/auth/password/set`，租户不能修改宿主凭据。
+
+`POST /v1/installations/setup-completed` 沿用 `protocolEpoch`、安装 ID、时间戳、nonce、签名和 `setup` 外层结构。签名中的 `payload_json` 是 `setup` 对象。版本间不可混用 action 和字段。
+
+| 版本 | action | 按序签名的字段 |
+| --- | --- | --- |
+| 2 | `installation_setup_completed_v2` | `protocolVersion` 为 2、`setupId` 为小写带连字符的 UUID v4。禁止携带 `passwordHint`，包括 null |
+| 1 | `installation_setup_completed_v1` | `protocolVersion` 为 1、`setupId`、`passwordHint`。兼容旧格式，两端为 ASCII 字母、数字或星号，中间为六个星号 |
+
+新版 Client 优先使用 v2。仅在旧 Router 返回 HTTP 422 且明确提示缺少 `passwordHint` 时，使用同一 `setupId`、新 nonce、固定值 `********` 重新签署一次 v1 请求。签名和授权失败不触发降级。Router 按安装身份幂等处理激活及通知，返回 `queued`、`already_recorded` 或 `suppressed_disabled`。新回执不保存密码提示。新生成的注册邮件引导进入 Router 控制台，原有已冻结投递按原幂等规则处理。
+
+#### 窗口凭据
+
+租约和签名 IngressContext 使用同一 `routerId`，取 Router 主机名的小写形式，去掉末尾的点和端口。连接地址、窗口的目标地址和 Origin 校验仍保留非默认端口。
+
 Router 主 Host 的 Session 鉴权 `POST /v1/auth/client-web-tickets` 接收 `{installationId,kind:"console"|"terminal",nonce}`，返回 `{ticket,origin}`，响应使用 `Cache-Control: no-store`。物理 Client 的目标 ID 为 installation ID，由已验证的当前卖家领票。租户控制台的目标 ID 为当前租约 ID，由原买家领票。票据绑定父 Session、用户、目标 Host revision、nonce 和能力，60 秒内可兑换一次。租户票据只开放控制台。自成交至释放，物理入口拒绝控制台和终端票据并撤销既有绑定。租户以 Router 原账号单点登录，原机密码保留，交还后须重新认证。
 
 Client 嵌入页的 `routerOrigin` 查询参数只携带父 origin。子页通过 `postMessage` 发出 `cc-client-login-request` 和随机 nonce；父页核对准确的 origin 与 iframe `contentWindow` 后签发并返回 `cc-client-login-ticket`。子页在本 Client Host 上 POST `/web-api/auth/router-exchange`，请求 `{ticket,nonce}` 且 Origin 必须匹配目标 Host。此端点由 Router 自身处理。兑换结果 `{token,expiresAt}` 最长有效 10 分钟，且不超过父 access Session 期限。

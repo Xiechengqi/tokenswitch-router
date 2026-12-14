@@ -66,7 +66,8 @@ import { CompactSelect } from "@/components/common/compact-select";
 import { CompactRegionMultiSelect } from "@/components/common/compact-region-multi-select";
 import { useClientChat } from "@/components/chat/client-chat";
 import { useAuth } from "@/components/auth/auth-provider";
-import { buildClientInstallCommand, InstallGuideDialog } from "@/components/dashboard/install-guide-dialog";
+import { buildClientInstallCommand } from "@/lib/client-install";
+import { InstallGuideDialog } from "@/components/dashboard/install-guide-dialog";
 
 import { ClientRentalButton } from "@/components/dashboard/client-rental-button";
 import { clientRentalMode } from "@/lib/client-rental-mode";

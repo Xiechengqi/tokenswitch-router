@@ -6,20 +6,6 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
 
-export function buildClientInstallCommand(options?: {
-  origin?: string;
-  ownerEmail?: string;
-  passwordPlaceholder?: string;
-}) {
-  const base = (options?.origin ?? (typeof window === "undefined" ? "https://[router_url]" : window.location.origin)).replace(
-    /\/$/,
-    "",
-  );
-  const ownerEmail = options?.ownerEmail?.trim() || "user-email";
-  const password = options?.passwordPlaceholder?.trim() || "web-login-password";
-  return `curl -SsL ${base}/install-client.sh | bash -s ${base} ${ownerEmail} ${password}`;
-}
-
 export function InstallGuideDialog({
   open,
   onOpenChange,

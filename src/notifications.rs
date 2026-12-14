@@ -2203,7 +2203,6 @@ pub struct RegistrationEmailData {
     pub setup_completed_at: String,
     pub owner_email: Option<String>,
     pub client_url: Option<String>,
-    pub password_hint: Option<String>,
     pub dashboard_url: String,
 }
 
@@ -2231,7 +2230,6 @@ pub struct OfflineEmailData {
 pub struct DigestEmailClient {
     pub installation_id: String,
     pub client_url: Option<String>,
-    pub password_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2249,10 +2247,6 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
     let rows = vec![
         ("Client", id),
         ("Client URL", display_value(data.client_url.as_deref())),
-        (
-            "Web password hint",
-            display_value(data.password_hint.as_deref()),
-        ),
         ("Owner", display_value(data.owner_email.as_deref())),
         ("Platform", display_value(Some(&data.platform))),
         ("Version", display_value(data.version.as_deref())),
@@ -2262,23 +2256,17 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
             display_value(Some(&data.setup_completed_at)),
         ),
     ];
-    let action_url = data.client_url.as_deref().unwrap_or(&data.dashboard_url);
-    let action_label = if data.client_url.is_some() {
-        "Open Client Web"
-    } else {
-        "Open Router dashboard"
-    };
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: NotificationSeverity::Success,
         title: "Client registration completed",
         preheader: "A Client completed trusted registration and is ready to use.",
         introduction: "A Client owned by this email address completed trusted registration with the Router.",
         rows: &rows,
-        action_label,
-        action_url,
+        action_label: "Open Router dashboard",
+        action_url: &data.dashboard_url,
         dashboard_url: &data.dashboard_url,
         note: Some(
-            "This is not the complete password. Use the full Web password configured during setup; the Router never receives or emails the complete password.",
+            "Open the Client console in Router. You can set a separate Client password in Settings if you need direct access.",
         ),
         extra_html: "",
         extra_text: "",
@@ -2391,14 +2379,8 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
                     )
                 },
             );
-            let password_hint = client.password_hint.as_deref().map_or_else(String::new, |hint| {
-                format!(
-                    "<br><span style=\"color:#64748b\">Web password hint:</span> <code>{}</code>",
-                    html_escape(hint)
-                )
-            });
             format!(
-                "<li style=\"margin:0 0 14px\"><strong>{id}</strong><br><span style=\"color:#64748b\">Client URL:</span> {client_url}{password_hint}</li>"
+                "<li style=\"margin:0 0 14px\"><strong>{id}</strong><br><span style=\"color:#64748b\">Client URL:</span> {client_url}</li>"
             )
         })
         .collect::<Vec<_>>()
@@ -2409,12 +2391,8 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         .take(MAX_DIGEST_CLIENTS)
         .map(|client| {
             let url = client.client_url.as_deref().unwrap_or("Not available");
-            let hint = client
-                .password_hint
-                .as_deref()
-                .map_or_else(String::new, |hint| format!("\n  Web password hint: {hint}"));
             format!(
-                "- {}\n  Client URL: {url}{hint}",
+                "- {}\n  Client URL: {url}",
                 short_installation_id(&client.installation_id)
             )
         })
@@ -2446,16 +2424,7 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
                 || "\n   <i>Client URL not available</i>".to_string(),
                 |url| format!("\n   {}", crate::telegram::escape_html(url)),
             );
-            let hint = client
-                .password_hint
-                .as_deref()
-                .map_or_else(String::new, |hint| {
-                    format!(
-                        "\n   Web password hint: <code>{}</code>",
-                        crate::telegram::escape_html(hint)
-                    )
-                });
-            format!("• <b>{id}</b>{url}{hint}")
+            format!("• <b>{id}</b>{url}")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -2468,10 +2437,6 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         data.clients.len(),
         event_label
     );
-    let includes_password_hints = data
-        .clients
-        .iter()
-        .any(|client| client.password_hint.is_some());
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: if data.incident {
             NotificationSeverity::Incident
@@ -2489,9 +2454,8 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         action_label: "Open Router dashboard",
         action_url: &data.dashboard_url,
         dashboard_url: &data.dashboard_url,
-        note: includes_password_hints.then_some(
-            "Each Web password hint is partial, not the complete password. Use the full password configured during that Client's setup.",
-        ),
+        note: (event_label == "registrations")
+            .then_some("Open the Client console in Router to manage your Clients."),
         extra_html: &extra_html,
         extra_text: &extra_text,
         extra_telegram: &extra_telegram,
@@ -3239,7 +3203,6 @@ mod tests {
             setup_completed_at: "2026-07-15T12:00:00Z".into(),
             owner_email: Some("owner@example.com".into()),
             client_url: Some("https://client.example.com/".into()),
-            password_hint: Some("hint".into()),
             dashboard_url: "https://router.example.com".into(),
         });
         assert!(
@@ -3255,7 +3218,6 @@ mod tests {
             clients: vec![DigestEmailClient {
                 installation_id: "client-0001".into(),
                 client_url: Some("https://client-0001.example.com/".into()),
-                password_hint: None,
             }],
             occurred_at: "2026-07-15T12:00:00Z".into(),
             dashboard_url: "https://router.example.com".into(),
@@ -3280,7 +3242,6 @@ mod tests {
                         "https://client-{index:04}.{}.example.com/",
                         "padding".repeat(12)
                     )),
-                    password_hint: Some("hint".repeat(16)),
                 })
                 .collect(),
             occurred_at: "2026-07-15T12:00:00Z".into(),
@@ -3469,7 +3430,6 @@ mod tests {
                 .map(|index| DigestEmailClient {
                     installation_id: format!("client-{index:04}"),
                     client_url: Some(format!("https://client-{index:04}.example.com/")),
-                    password_hint: None,
                 })
                 .collect(),
             occurred_at: "2026-07-15T12:00:00Z".into(),
@@ -3482,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_template_includes_authoritative_url_and_partial_password_hint() {
+    fn registration_template_includes_authoritative_url_without_password_hints() {
         let email = render_registration_email(&RegistrationEmailData {
             installation_id: "12345678-secret-rest".into(),
             platform: "linux".into(),
@@ -3491,20 +3451,19 @@ mod tests {
             setup_completed_at: "2026-07-15T12:00:00Z".into(),
             owner_email: Some("owner@example.com".into()),
             client_url: Some("https://client.example.com/".into()),
-            password_hint: Some("p******w".into()),
             dashboard_url: "https://router.example.com/".into(),
         });
 
         for body in [&email.html, &email.text] {
             assert!(body.contains("https://client.example.com/"));
-            assert!(body.contains("p******w"));
-            assert!(body.contains("not the complete password"));
+            assert!(!body.contains("Web password hint"));
+            assert!(body.contains("Open Router dashboard"));
             assert!(!body.contains("paraview"));
         }
     }
 
     #[test]
-    fn registration_digest_lists_each_url_and_partial_password_hint() {
+    fn registration_digest_lists_each_url_without_password_hints() {
         let email = render_digest_email(&DigestEmailData {
             event_label: "registrations".into(),
             incident: false,
@@ -3512,12 +3471,10 @@ mod tests {
                 DigestEmailClient {
                     installation_id: "client-a-long-id".into(),
                     client_url: Some("https://client-a.example.com/".into()),
-                    password_hint: Some("p******w".into()),
                 },
                 DigestEmailClient {
                     installation_id: "client-b-long-id".into(),
                     client_url: Some("https://client-b.example.com/".into()),
-                    password_hint: Some("s******t".into()),
                 },
             ],
             occurred_at: "2026-07-15T12:00:00Z".into(),
@@ -3527,9 +3484,9 @@ mod tests {
         for body in [&email.html, &email.text] {
             assert!(body.contains("https://client-a.example.com/"));
             assert!(body.contains("https://client-b.example.com/"));
-            assert!(body.contains("p******w"));
-            assert!(body.contains("s******t"));
-            assert!(body.contains("partial"));
+            assert!(!body.contains("Web password hint"));
+            assert!(body.contains("Open Router dashboard"));
+            assert!(body.contains("Client console"));
         }
     }
 

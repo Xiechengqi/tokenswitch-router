@@ -3,7 +3,7 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { ShareUsageEquivalent, ShareUsageTable, usageRowHitRate, visibleShareEmailUsage } from "./share-email-usage-table";
-import { buildClientInstallCommand } from "./install-guide-dialog";
+import { buildClientInstallCommand } from "@/lib/client-install";
 import { interpolate, messages } from "@/lib/i18n";
 import type { ShareUsageByEmailResponse } from "@/lib/types";
 
@@ -84,11 +84,11 @@ test("the Hit column is the cache hit rate and two masked emails can share a val
   assert.match(html, />-<\/td>/);
 });
 
-test("the install command placeholders follow the locale", () => {
-  const origin = "https://router.example";
-  assert.doesNotMatch(buildClientInstallCommand({ origin }), /[^\x00-\x7f]/);
-  assert.match(
-    buildClientInstallCommand({ origin, passwordPlaceholder: t("dashboard.installClientCommandPasswordPlaceholder") }),
-    / web-login-password$/,
-  );
+test("the install command carries only the Router origin and the shell-quoted owner", () => {
+  const origin = "https://router.example/";
+  const command = buildClientInstallCommand({ origin, ownerEmail: " owner+vps@example.com " });
+  assert.equal(command, "curl -fsSL 'https://router.example/install-client.sh' | bash -s -- 'https://router.example' 'owner+vps@example.com'");
+  const special = buildClientInstallCommand({ origin, ownerEmail: "a'b@example.com" });
+  assert.ok(special.endsWith(`'a'"'"'b@example.com'`));
+  assert.doesNotMatch(t("dashboard.installClientHint"), /last value|web login password/i);
 });

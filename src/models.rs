@@ -245,7 +245,29 @@ pub struct RegisterAuthDeviceResponse {
 pub struct InstallationSetupCompletedPayload {
     pub protocol_version: i64,
     pub setup_id: String,
-    pub password_hint: String,
+    // Only v1 carried a masked hint. Reject explicit null as well as unknown fields.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_setup_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_hint: Option<String>,
+}
+
+fn deserialize_setup_hint<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+impl InstallationSetupCompletedPayload {
+    pub fn signing_action(&self) -> &'static str {
+        if self.protocol_version == 2 {
+            "installation_setup_completed_v2"
+        } else {
+            "installation_setup_completed_v1"
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

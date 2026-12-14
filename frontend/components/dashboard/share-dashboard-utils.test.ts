@@ -4,6 +4,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 
 import {
+  clientTunnelDisplayUrl,
   formatCompactQuotaTier,
   formatUnobservedQuotaTier,
   providerAccountIdentity,
@@ -20,6 +21,19 @@ import {
 } from "@/components/dashboard/share-dashboard-utils";
 import type { ShareUpstreamProvider } from "@/lib/types";
 import type { ShareRequestLog } from "@/lib/types";
+
+test("Client console preserves only an explicit HTTP localhost ticket on the Router port", () => {
+  const target = "http://nodeabc.localhost:18780/";
+  const origin = "http://localhost:18780";
+  assert.equal(clientTunnelDisplayUrl(target, origin), target);
+  assert.equal(clientTunnelDisplayUrl("http://nodeabc.localhost", "http://localhost"), "http://nodeabc.localhost");
+  for (const other of ["", "http://localhost", "https://localhost:18780", "http://router.example:18780"]) {
+    assert.equal(clientTunnelDisplayUrl(target, other), "https://nodeabc.localhost:18780/");
+  }
+  assert.equal(clientTunnelDisplayUrl("http://nodeabc.localhost.example:18780", origin), "https://nodeabc.localhost.example:18780");
+  assert.equal(clientTunnelDisplayUrl("http://nodeabc.example", "http://example"), "https://nodeabc.example");
+  assert.equal(clientTunnelDisplayUrl("https://nodeabc.localhost:18780", origin), "https://nodeabc.localhost:18780");
+});
 
 const buddyQuota = JSON.parse(readFileSync(new URL("../../../tests/fixtures/buddy-quota-presentation-v1.json", import.meta.url), "utf8")) as NonNullable<ShareUpstreamProvider["quota"]>;
 

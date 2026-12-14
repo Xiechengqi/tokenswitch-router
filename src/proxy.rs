@@ -5375,11 +5375,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         let signed = match crate::ingress_context::sign(
             crate::ingress_context::IngressContext {
                 protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
-                router_id: state
-                    .config
-                    .tunnel_domain
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase(),
+                router_id: state.config.router_id(),
                 route_id,
                 installation_id: installation_id.to_string(),
                 target_lane_id: installation_id.to_string(),
@@ -8046,11 +8042,7 @@ async fn with_signed_ingress_context(
         crate::ingress_context::IngressContext {
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
-            router_id: state
-                .config
-                .tunnel_domain
-                .trim_end_matches('.')
-                .to_ascii_lowercase(),
+            router_id: state.config.router_id(),
             route_id,
             installation_id: installation_id.to_string(),
             target_lane_id: installation_id.to_string(),
@@ -8409,6 +8401,8 @@ fn is_allowed_client_web_path(path: &str) -> bool {
         || path.starts_with("/assets/")
         || path == "/web-api"
         || path.starts_with("/web-api/"))
+        // First-password setup is local bootstrap only, including for old Clients.
+        && path != "/web-api/auth/password/setup"
         && !path.starts_with("/_ctl/")
         && !path.starts_with("/_share-router/")
         && !is_allowed_direct_share_api_path(path)
@@ -8441,7 +8435,6 @@ fn is_public_client_web_path(path: &str) -> bool {
             | "/web-api/auth/email/request-code"
             | "/web-api/auth/email/verify-code"
             | "/web-api/auth/session/refresh"
-            | "/web-api/auth/password/setup"
             | "/web-api/auth/password/login"
             | "/web-api/auth/password/refresh"
             | "/web-api/auth/initial-setup"
@@ -9488,7 +9481,8 @@ mod tests {
 
     #[tokio::test]
     async fn signed_ingress_context_reuses_router_request_id() {
-        let config = proxy_test_config("signed-ingress-request-id");
+        let mut config = proxy_test_config("signed-ingress-request-id");
+        config.tunnel_domain = "router.test:18780".into();
         let proxy = Arc::new(ProxyRegistry::default());
         let state = proxy_test_state(&config, proxy.clone());
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[13_u8; 32]);
@@ -9547,6 +9541,8 @@ mod tests {
         let context: crate::ingress_context::IngressContext =
             serde_json::from_slice(&decoded).unwrap();
 
+        // Namespace leases and signed ingress use the same host identity.
+        assert_eq!(context.router_id, "router.test");
         assert_eq!(context.request_id, request_id);
         let _ = std::fs::remove_file(&config.database.path);
     }
@@ -12179,6 +12175,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         assert!(is_allowed_client_web_path("/web-api/context"));
         assert!(is_allowed_client_web_path("/web-api/auth/password/login"));
         assert!(is_allowed_client_web_path("/web-api/auth/password/set"));
+        assert!(!is_allowed_client_web_path("/web-api/auth/password/setup"));
         assert!(is_allowed_client_web_path("/web-api/auth/initial-setup"));
         assert!(is_allowed_client_web_path("/web-api/invoke/get_providers"));
         assert!(is_allowed_client_web_path(

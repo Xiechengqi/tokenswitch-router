@@ -4,8 +4,10 @@
 # 2026/07/13
 # install tokenswitch-client
 #
+set +x
 
-[ -r /etc/profile ] && . /etc/profile || true
+umask 077
+INSTALLER_SOURCE=${BASH_SOURCE[0]:-}
 
 # println information
 INFO() {
@@ -29,16 +31,6 @@ printf "\n"
 exit 1
 }
 
-# exec cmd and print error information
-EXEC() {
-local cmd="$1"
-INFO "${cmd}"
-eval ${cmd} 1> /dev/null
-if [ $? -ne 0 ]; then
-ERROR "Execution command (${cmd}) failed, please check it and try again."
-fi
-}
-
 check_if_in_china() {
 
 if ! hash ping || ! hash curl
@@ -58,9 +50,93 @@ done
 }
 
 USAGE() {
-YELLOW "Usage: printf '%s\\n' \"\${WEB_PASSWORD}\" | bash install-client.sh [Router_Url] [Owner_Email] --password-stdin [Client_Subdomain] [disableWebTerminal]"
-YELLOW "       Legacy mode accepts the password as argument 3 but exposes it through process arguments and shell history."
-YELLOW "       Client_Subdomain and disableWebTerminal are optional; disableWebTerminal disables the Client web terminal."
+  YELLOW "Usage: bash install-client.sh ROUTER_URL OWNER_EMAIL [--client-subdomain NAME] [--disable-web-terminal]"
+  YELLOW "Optional: download the script first, then use --password-stdin with a separate input stream."
+}
+
+parse_install_args() {
+  [ "$#" -ge 2 ] || { USAGE; exit 1; }
+  ROUTER=${1%/}
+  OWNER=$2
+  shift 2
+  [[ "$ROUTER" =~ ^https?://[^[:space:]]+$ ]] || ERROR "Invalid Router URL"
+  [[ "$OWNER" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || ERROR "Enter the email of the Router account that should own this Client"
+  CLIENT_SUBDOMAIN=""
+  DISABLE_WEB_TERMINAL=0
+  PASSWORD_MODE=off
+  unset INSTALL_PASSWORD
+  # Old scripts placed a password in the third position. Never forward it
+  # through argv, and never interpret an unknown option as a credential.
+  if [ "$#" -gt 0 ] && [[ $1 != -* && $1 != disableWebTerminal ]]; then
+    INSTALL_PASSWORD=$1
+    PASSWORD_MODE=explicit
+    shift
+    YELLOW "Legacy password argument detected. Use --password-stdin to avoid shell history and process arguments."
+  fi
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --password-stdin)
+        [ "$PASSWORD_MODE" = off ] || ERROR "Specify the password once"
+        [ -n "$INSTALLER_SOURCE" ] || ERROR "Download the script before using --password-stdin"
+        IFS= read -rs INSTALL_PASSWORD || [ -n "$INSTALL_PASSWORD" ] || ERROR "Unable to read password"
+        PASSWORD_MODE=explicit
+        ;;
+      --client-subdomain)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$CLIENT_SUBDOMAIN" ] || ERROR "Specify one Client subdomain"
+        CLIENT_SUBDOMAIN=$2
+        shift
+        ;;
+      --disable-web-terminal|disableWebTerminal) DISABLE_WEB_TERMINAL=1 ;;
+      -*) ERROR "Unknown installer option" ;;
+      *)
+        [ "$PASSWORD_MODE" = explicit ] && [ -n "$1" ] && [ -z "$CLIENT_SUBDOMAIN" ] || ERROR "Use --client-subdomain NAME"
+        CLIENT_SUBDOMAIN=$1
+        ;;
+    esac
+    shift
+  done
+  if [ "$PASSWORD_MODE" = explicit ]; then
+    local trimmed
+    trimmed="${INSTALL_PASSWORD#"${INSTALL_PASSWORD%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    case "$trimmed" in
+      ""|web登录密码|web-login-password|'[Web_Login_Password]') ERROR "Omit the password or supply a private password through stdin" ;;
+    esac
+    [[ "$INSTALL_PASSWORD" != *$'\n'* && "$INSTALL_PASSWORD" != *$'\r'* && ${#trimmed} -ge 8 ]] || ERROR "Use at least eight characters on a single line"
+  fi
+  if [ -n "$CLIENT_SUBDOMAIN" ]; then
+    [[ "$CLIENT_SUBDOMAIN" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || ERROR "Invalid Client subdomain"
+  fi
+}
+
+prepare_init() {
+  local help
+  help=$("$1" init --help) || ERROR "Cannot inspect Client init options"
+  INIT_ARGS=(init --router-url "$ROUTER" --owner-email "$OWNER")
+  [ -z "$CLIENT_SUBDOMAIN" ] || INIT_ARGS+=(--client-subdomain "$CLIENT_SUBDOMAIN")
+  if [ "$PASSWORD_MODE" = off ] && [[ "$help" == *--no-password* ]]; then
+    INIT_ARGS+=(--no-password)
+    return
+  fi
+  [[ "$help" == *--password-stdin* ]] || ERROR "This Client release is too old to install safely"
+  if [ "$PASSWORD_MODE" = off ]; then
+    # Older pinned Clients require a credential even for SSO. Generate one
+    # per installation and discard it immediately after init.
+    INSTALL_PASSWORD=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+    [[ "$INSTALL_PASSWORD" =~ ^[a-f0-9]{64}$ ]] || ERROR "Cannot generate a random legacy credential"
+    PASSWORD_MODE=legacy
+    YELLOW "This older Client requires a password. A random one will be discarded. Use Router to set your own."
+  fi
+  INIT_ARGS+=(--password-stdin)
+}
+
+run_init() {
+  if [ "$PASSWORD_MODE" = off ]; then
+    "$1" "${INIT_ARGS[@]}" </dev/null || ERROR "tokenswitch-client init failed"
+  else
+    printf '%s\n' "$INSTALL_PASSWORD" | "$1" "${INIT_ARGS[@]}" || ERROR "tokenswitch-client init failed"
+  fi
+  unset INSTALL_PASSWORD
 }
 
 export GITHUB_PROXY="https://gh-proxy.org"
@@ -69,11 +145,9 @@ SERVER_RELEASE="latest" # __TOKENSWITCH_CLIENT_RELEASE__
 disable_web_terminal() {
   local conf="${HOME}/.tokenswitch-client/server.json"
   [ -f "${conf}" ] || ERROR "server.json was not created"
-  if grep -q 'enableWebTerminal' "${conf}"; then
-    EXEC "sed -i 's/\"enableWebTerminal\"[[:space:]]*:[[:space:]]*true/\"enableWebTerminal\": false/g' ${conf}"
-  else
-    YELLOW "enableWebTerminal not found in server.json; skip disabling"
-  fi
+  sed -i 's/"enableWebTerminal"[[:space:]]*:[[:space:]]*true/"enableWebTerminal": false/g' "$conf" \
+    && grep -q '"enableWebTerminal"[[:space:]]*:[[:space:]]*false' "$conf" \
+    || ERROR "Unable to disable Web Terminal"
 }
 
 install_systemd_service() {
@@ -150,10 +224,18 @@ start_tokenswitch_client() {
     return 0
   fi
   YELLOW "No supported service manager found; using nohup fallback"
-  EXEC "nohup /usr/local/bin/${binary} </dev/null &> /dev/null &"
+  nohup "/usr/local/bin/$binary" </dev/null >/dev/null 2>&1 &
 }
 
 main() {
+parse_install_args "$@"
+set --
+[ "$EUID" = 0 ] || ERROR "Install the system service as root"
+[ "$HOME" = /root ] && [ "${TOKENSWITCH_CLIENT_CONFIG_DIR:-/root/.tokenswitch-client}" = /root/.tokenswitch-client ] \
+  || ERROR "Use root's default home and configuration directory for this system service"
+if [ -e "$HOME/.tokenswitch-client/server.json" ] || [ -L "$HOME/.tokenswitch-client/server.json" ]; then
+  ERROR "A Client configuration already exists. Start or upgrade that Client to preserve its identity and credentials."
+fi
 
 # check location
 if [ -n "${TOKENSWITCH_CLIENT_PREPARED_BINARY:-}" ]; then
@@ -191,39 +273,7 @@ if { command -v pgrep >/dev/null 2>&1 && pgrep -x "${binary}" >/dev/null 2>&1; }
 then
 [ -z "${TOKENSWITCH_CLIENT_PREPARED_BINARY:-}" ] || ERROR "tokenswitch-client is already running; allocation must be rechecked"
 YELLOW "${binary} is running, exit installing ..."
-command -v pgrep >/dev/null 2>&1 && pgrep -ax "${binary}" 2>/dev/null || ps -ef | grep "[c]c-switch-server" || true
 exit 0
-fi
-
-ROUTER=${1} && [ ".${ROUTER}" = "." ] && USAGE && exit 1
-ROUTER=$(echo ${ROUTER} | sed 's/\/$//')
-echo ${ROUTER} | grep -E '^https://|^http://' &> /dev/null || ERROR "ROUTER must be like https://xxx or http://xxx"
-OWNER=${2} && [ ".${OWNER}" = "." ] && USAGE && exit 1
-PASSWORD_ARG=${3} && [ ".${PASSWORD_ARG}" = "." ] && USAGE && exit 1
-PASSWORD_STDIN=0
-if [ "${PASSWORD_ARG}" = "--password-stdin" ]; then
-  PASSWORD_STDIN=1
-  IFS= read -r PASSWORD || ERROR "Unable to read Client Web password from stdin"
-else
-  PASSWORD="${PASSWORD_ARG}"
-fi
-[ ".${PASSWORD}" = "." ] && ERROR "Client Web password must not be empty"
-
-CLIENT_SUBDOMAIN=""
-DISABLE_WEB_TERMINAL=0
-shift 3 || true
-for arg in "$@"; do
-  if [ "${arg}" = "disableWebTerminal" ]; then
-    DISABLE_WEB_TERMINAL=1
-  elif [ ".${CLIENT_SUBDOMAIN}" = "." ]; then
-    CLIENT_SUBDOMAIN="${arg}"
-  else
-    ERROR "Unknown argument: ${arg}"
-  fi
-done
-if [ ".${CLIENT_SUBDOMAIN}" != "." ]; then
-  echo "${CLIENT_SUBDOMAIN}" | grep -E '^[a-z0-9][a-z0-9-]{0,62}$' &> /dev/null \
-    || ERROR "Client subdomain must be lowercase letters, digits, and hyphens"
 fi
 
 mkdir -p /usr/local/bin
@@ -302,45 +352,32 @@ if [ "${SERVER_RELEASE}" != "latest" ] || [ -n "${TOKENSWITCH_CLIENT_EXPECTED_CO
   esac
 fi
 
+prepare_init "$download_dir/$asset"
 installed_stage=$(mktemp "/usr/local/bin/.tokenswitch-client.XXXXXX") || ERROR "Unable to stage installed binary"
 install -m 0755 "${download_dir}/${asset}" "${installed_stage}" \
   && mv -f "${installed_stage}" "/usr/local/bin/${binary}" \
   || { rm -f "${installed_stage}"; ERROR "Unable to install tokenswitch-client"; }
 cleanup_download
 trap - EXIT
-EXEC "${binary} -V" && ${binary} -V
+"/usr/local/bin/$binary" -V || ERROR "Installed Client version check failed"
 
 # start
 INFO "Client Owner Email: ${OWNER}"
-INFO "Client Web Password: configured"
+[ "$PASSWORD_MODE" != off ] || INFO "Client sign-in: Router console. Local password login is disabled."
 INFO "Client Register To Router: ${ROUTER}"
 [ ".${CLIENT_SUBDOMAIN}" != "." ] && INFO "Client Subdomain: ${CLIENT_SUBDOMAIN}"
 [ "${DISABLE_WEB_TERMINAL}" -eq 1 ] && INFO "Web Terminal: disabled"
 if [ -z "${TOKENSWITCH_CLIENT_PREPARED_BINARY:-}" ]; then
-  YELLOW "Starting the installation in 3 seconds ..." && EXEC "sleep 3"
+  YELLOW "Starting the installation in 3 seconds ..." && sleep 3
 fi
 
-cd $HOME &> /dev/null && ls .tokenswitch-client &> /dev/null && INFO "Backup old local data ..." && EXEC "mv -v .tokenswitch-client .tokenswitch-client.bak.$(date +%s)"
-INIT_ARGS=(init --router-url "${ROUTER}" --owner-email "${OWNER}")
-[ ".${CLIENT_SUBDOMAIN}" != "." ] && INIT_ARGS+=(--client-subdomain "${CLIENT_SUBDOMAIN}")
-if [ "${PASSWORD_STDIN}" -eq 1 ]; then
-  printf '%s\n' "${PASSWORD}" | /usr/local/bin/${binary} "${INIT_ARGS[@]}" --password-stdin \
-    || ERROR "tokenswitch-client init failed"
-else
-  /usr/local/bin/${binary} "${INIT_ARGS[@]}" --password "${PASSWORD}" \
-    || ERROR "tokenswitch-client init failed"
-fi
-unset PASSWORD PASSWORD_ARG
+run_init "/usr/local/bin/$binary"
 [ "${DISABLE_WEB_TERMINAL}" -eq 1 ] && disable_web_terminal
 start_tokenswitch_client
 INFO "Client process manager: ${SERVICE_MANAGER} (manual restart policy)"
-SUBDOMAIN=$(grep tunnelSubdomain $HOME/.tokenswitch-client/server.json  | awk -F '"' '{print $(NF-1)}')
-SUBDOMAIN_URL=$(echo ${ROUTER} | sed "s/:\/\//:\/\/${SUBDOMAIN}\./")
-
-# info
-YELLOW "Please visit ${SUBDOMAIN_URL} with the browser ..."
-YELLOW "Web Password: configured during setup (not displayed)"
-
+YELLOW "Open $ROUTER and select this Client's console. You can set a separate password in Settings."
 }
 
-main "$@"
+if [[ -z "$INSTALLER_SOURCE" || "$INSTALLER_SOURCE" = "$0" ]]; then
+  main "$@"
+fi

@@ -1727,7 +1727,6 @@ struct PendingClientNotificationEvent {
     snapshot: serde_json::Value,
     verified_owner_email: Option<String>,
     tunnel_subdomain: Option<String>,
-    password_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1794,13 +1793,8 @@ impl NotificationLane {
         }
     }
 
-    /// Whether a lane may leave the mailbox.
-    ///
-    /// Registration mail carries the Client's setup password hint — a
-    /// credential the account owner proved control of by verifying the address.
-    /// A Telegram chat is bound with a deep link, which is a weaker proof, so
-    /// the hint never leaves email. Everything the offline lane says is already
-    /// visible on the dashboard to anyone holding the session.
+    /// Keep registration notices on the verified owner's email, including
+    /// retries of legacy deliveries. Offline notices follow channel settings.
     fn allows_push_channels(self) -> bool {
         match self {
             Self::Offline => true,
@@ -3852,7 +3846,7 @@ impl AppStore {
             &tx,
             &installation.public_key,
             &input.installation_id,
-            "installation_setup_completed_v1",
+            input.setup.signing_action(),
             &input.setup,
             input.timestamp_ms,
             &input.nonce,
@@ -3965,46 +3959,90 @@ impl AppStore {
         let legacy_state =
             prepare_legacy_setup_notification_adoption_tx(&tx, &installation.id, now)?;
         let notifications_enabled = client_notification_runtime_enabled(&tx)?;
-        let (event_id, notification_status, response_status, retain_password_hint) =
-            match legacy_state {
-                LegacySetupNotificationState::Sent { event_id }
-                | LegacySetupNotificationState::InFlight { event_id } => (
-                    Some(event_id),
-                    "queued",
-                    InstallationSetupCompletedStatus::AlreadyRecorded,
-                    false,
-                ),
-                LegacySetupNotificationState::Terminal {
-                    event_id,
-                    suppressed_disabled,
-                } => (
-                    Some(event_id),
-                    if suppressed_disabled {
-                        "suppressed_disabled"
+        let (event_id, notification_status, response_status) = match legacy_state {
+            LegacySetupNotificationState::Sent { event_id }
+            | LegacySetupNotificationState::InFlight { event_id } => (
+                Some(event_id),
+                "queued",
+                InstallationSetupCompletedStatus::AlreadyRecorded,
+            ),
+            LegacySetupNotificationState::Terminal {
+                event_id,
+                suppressed_disabled,
+            } => (
+                Some(event_id),
+                if suppressed_disabled {
+                    "suppressed_disabled"
+                } else {
+                    "queued"
+                },
+                if suppressed_disabled {
+                    InstallationSetupCompletedStatus::SuppressedDisabled
+                } else {
+                    InstallationSetupCompletedStatus::AlreadyRecorded
+                },
+            ),
+            LegacySetupNotificationState::Adopt { event_id } => {
+                let (event_status, suppression_reason, notification_status, response_status) =
+                    if !notifications_enabled {
+                        (
+                            "suppressed_disabled",
+                            Some("notifications disabled"),
+                            "suppressed_disabled",
+                            InstallationSetupCompletedStatus::SuppressedDisabled,
+                        )
                     } else {
-                        "queued"
-                    },
-                    if suppressed_disabled {
+                        (
+                            "pending",
+                            None,
+                            "queued",
+                            InstallationSetupCompletedStatus::Queued,
+                        )
+                    };
+                tx.execute(
+                    "UPDATE client_notification_events
+                         SET dedupe_key = ?2, status = ?3, occurred_at = ?4, not_before = ?4,
+                             snapshot_json = ?5, suppression_reason = ?6, updated_at = ?4
+                         WHERE id = ?1",
+                    params![
+                        event_id,
+                        format!("setup:{}", installation.id),
+                        event_status,
+                        now.to_rfc3339(),
+                        snapshot.to_string(),
+                        suppression_reason,
+                    ],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "adopt legacy setup notification event failed: {error}"
+                    ))
+                })?;
+                (Some(event_id), notification_status, response_status)
+            }
+            LegacySetupNotificationState::None if existing_setup.is_some() => {
+                let (_, notification_status, _, event_id) = existing_setup
+                    .as_ref()
+                    .expect("legacy setup receipt checked above");
+                (
+                    event_id.clone(),
+                    notification_status.as_str(),
+                    if notification_status == "suppressed_disabled" {
                         InstallationSetupCompletedStatus::SuppressedDisabled
                     } else {
                         InstallationSetupCompletedStatus::AlreadyRecorded
                     },
-                    false,
-                ),
-                LegacySetupNotificationState::Adopt { event_id } => {
-                    let (
-                        event_status,
-                        suppression_reason,
-                        notification_status,
-                        response_status,
-                        retain,
-                    ) = if !notifications_enabled {
+                )
+            }
+            LegacySetupNotificationState::None => {
+                let event_id = Uuid::new_v4().to_string();
+                let (event_status, suppression_reason, notification_status, response_status) =
+                    if !notifications_enabled {
                         (
                             "suppressed_disabled",
                             Some("notifications disabled"),
                             "suppressed_disabled",
                             InstallationSetupCompletedStatus::SuppressedDisabled,
-                            false,
                         )
                     } else {
                         (
@@ -4012,104 +4050,41 @@ impl AppStore {
                             None,
                             "queued",
                             InstallationSetupCompletedStatus::Queued,
-                            true,
                         )
                     };
-                    tx.execute(
-                        "UPDATE client_notification_events
-                         SET dedupe_key = ?2, status = ?3, occurred_at = ?4, not_before = ?4,
-                             snapshot_json = ?5, suppression_reason = ?6, updated_at = ?4
-                         WHERE id = ?1",
-                        params![
-                            event_id,
-                            format!("setup:{}", installation.id),
-                            event_status,
-                            now.to_rfc3339(),
-                            snapshot.to_string(),
-                            suppression_reason,
-                        ],
-                    )
-                    .map_err(|error| {
-                        AppError::Internal(format!(
-                            "adopt legacy setup notification event failed: {error}"
-                        ))
-                    })?;
-                    (Some(event_id), notification_status, response_status, retain)
-                }
-                LegacySetupNotificationState::None if existing_setup.is_some() => {
-                    let (_, notification_status, _, event_id) = existing_setup
-                        .as_ref()
-                        .expect("legacy setup receipt checked above");
-                    (
-                        event_id.clone(),
-                        notification_status.as_str(),
-                        if notification_status == "suppressed_disabled" {
-                            InstallationSetupCompletedStatus::SuppressedDisabled
-                        } else {
-                            InstallationSetupCompletedStatus::AlreadyRecorded
-                        },
-                        false,
-                    )
-                }
-                LegacySetupNotificationState::None => {
-                    let event_id = Uuid::new_v4().to_string();
-                    let (
-                        event_status,
-                        suppression_reason,
-                        notification_status,
-                        response_status,
-                        retain,
-                    ) = if !notifications_enabled {
-                        (
-                            "suppressed_disabled",
-                            Some("notifications disabled"),
-                            "suppressed_disabled",
-                            InstallationSetupCompletedStatus::SuppressedDisabled,
-                            false,
-                        )
-                    } else {
-                        (
-                            "pending",
-                            None,
-                            "queued",
-                            InstallationSetupCompletedStatus::Queued,
-                            true,
-                        )
-                    };
-                    tx.execute(
-                        "INSERT INTO client_notification_events (
+                tx.execute(
+                    "INSERT INTO client_notification_events (
                             id, dedupe_key, kind, installation_id, episode, status, occurred_at,
                             not_before, snapshot_json, suppression_reason, created_at, updated_at
                          ) VALUES (?1, ?2, 'client_registered', ?3, 0, ?4, ?5, ?5, ?6, ?7, ?5, ?5)",
-                        params![
-                            event_id,
-                            format!("setup:{}", installation.id),
-                            installation.id,
-                            event_status,
-                            now.to_rfc3339(),
-                            snapshot.to_string(),
-                            suppression_reason,
-                        ],
-                    )
-                    .map_err(|error| {
-                        AppError::Internal(format!(
-                            "insert setup-completed client notification failed: {error}"
-                        ))
-                    })?;
-                    (Some(event_id), notification_status, response_status, retain)
-                }
-            };
+                    params![
+                        event_id,
+                        format!("setup:{}", installation.id),
+                        installation.id,
+                        event_status,
+                        now.to_rfc3339(),
+                        snapshot.to_string(),
+                        suppression_reason,
+                    ],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "insert setup-completed client notification failed: {error}"
+                    ))
+                })?;
+                (Some(event_id), notification_status, response_status)
+            }
+        };
         if existing_setup.is_some() {
             tx.execute(
                 "UPDATE installation_setup_completions
-                 SET setup_id = ?2, source = 'explicit', password_hint = ?3,
-                     notification_status = ?4, event_id = COALESCE(?5, event_id),
-                     completed_at = ?6, updated_at = ?6
+                 SET setup_id = ?2, source = 'explicit', password_hint = NULL,
+                     notification_status = ?3, event_id = COALESCE(?4, event_id),
+                     completed_at = ?5, updated_at = ?5
                  WHERE installation_id = ?1 AND source = 'legacy_fallback'",
                 params![
                     input.installation_id,
                     input.setup.setup_id,
-                    retain_password_hint.then_some(input.setup.password_hint.as_str()),
                     notification_status,
                     event_id,
                     now.to_rfc3339(),
@@ -4125,11 +4100,10 @@ impl AppStore {
                 "INSERT INTO installation_setup_completions (
                     installation_id, setup_id, source, password_hint, notification_status,
                     event_id, completed_at, created_at, updated_at
-                 ) VALUES (?1, ?2, 'explicit', ?3, ?4, ?5, ?6, ?6, ?6)",
+                 ) VALUES (?1, ?2, 'explicit', NULL, ?3, ?4, ?5, ?5, ?5)",
                 params![
                     input.installation_id,
                     input.setup.setup_id,
-                    retain_password_hint.then_some(input.setup.password_hint.as_str()),
                     notification_status,
                     event_id,
                     now.to_rfc3339(),
@@ -21152,8 +21126,7 @@ fn load_pending_notification_events(
                                AND i.owner_email IS NOT NULL
                                AND TRIM(i.owner_email) != ''
                          THEN LOWER(i.owner_email) ELSE NULL END,
-                    ict.subdomain,
-                    isc.password_hint
+                    ict.subdomain
              FROM client_notification_events e
              LEFT JOIN installations i ON i.id = e.installation_id
              LEFT JOIN installation_client_tunnels ict
@@ -21191,7 +21164,6 @@ fn load_pending_notification_events(
                     snapshot,
                     verified_owner_email: row.get(5)?,
                     tunnel_subdomain: row.get(6)?,
-                    password_hint: row.get(7)?,
                 })
             },
         )
@@ -21232,12 +21204,11 @@ fn load_incident_clients(
 ) -> Result<Vec<DigestEmailClient>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT e.installation_id, ict.subdomain, MAX(isc.password_hint)
+            "SELECT e.installation_id, ict.subdomain
              FROM client_notification_events e
              LEFT JOIN installations i ON i.id = e.installation_id
              LEFT JOIN installation_client_tunnels ict
                ON ict.installation_id = e.installation_id AND ict.enabled = 1
-             LEFT JOIN installation_setup_completions isc ON isc.event_id = e.id
              WHERE e.occurred_at >= ?1
                AND e.occurred_at >= COALESCE(
                    (SELECT enabled_since FROM client_notification_runtime WHERE id = 1), ?1
@@ -21266,7 +21237,6 @@ fn load_incident_clients(
             Ok(DigestEmailClient {
                 installation_id,
                 client_url: notification_client_url(dashboard_url, subdomain.as_deref()),
-                password_hint: row.get(2)?,
             })
         })
         .map_err(|error| {
@@ -21372,7 +21342,6 @@ fn render_client_notification_batch(
                 .unwrap_or_else(|| first.occurred_at.to_rfc3339()),
                 owner_email: first.verified_owner_email.clone(),
                 client_url,
-                password_hint: first.password_hint.clone(),
                 dashboard_url: dashboard_url.to_string(),
             })),
             "client_offline" => Ok(render_offline_email(&OfflineEmailData {
@@ -21417,7 +21386,6 @@ fn render_client_notification_batch(
                             .and_then(serde_json::Value::as_str)
                     }),
                 ),
-                password_hint: event.password_hint.clone(),
             })
             .collect(),
         occurred_at: now.to_rfc3339(),
@@ -28816,7 +28784,7 @@ fn validate_request_nonce(nonce: &str) -> Result<(), AppError> {
 fn validate_installation_setup_completed_payload(
     payload: &InstallationSetupCompletedPayload,
 ) -> Result<(), AppError> {
-    if payload.protocol_version != 1 {
+    if !matches!(payload.protocol_version, 1 | 2) {
         return Err(AppError::BadRequest(
             "unsupported installation setup completion protocol version".into(),
         ));
@@ -28832,7 +28800,20 @@ fn validate_installation_setup_completed_payload(
         ));
     }
 
-    let hint = payload.password_hint.as_bytes();
+    if payload.protocol_version == 2 {
+        return if payload.password_hint.is_none() {
+            Ok(())
+        } else {
+            Err(AppError::BadRequest(
+                "setup v2 must omit passwordHint".into(),
+            ))
+        };
+    }
+    let hint = payload
+        .password_hint
+        .as_deref()
+        .unwrap_or_default()
+        .as_bytes();
     let valid_edge = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'*';
     if hint.len() != 8
         || !valid_edge(hint[0])
@@ -43474,7 +43455,7 @@ pub(crate) mod tests {
         InstallationSetupCompletedPayload {
             protocol_version: 1,
             setup_id: setup_id.into(),
-            password_hint: password_hint.into(),
+            password_hint: Some(password_hint.into()),
         }
     }
 
@@ -43488,7 +43469,7 @@ pub(crate) mod tests {
         let signature = sign_test_payload(
             signing_key,
             installation_id,
-            "installation_setup_completed_v1",
+            setup.signing_action(),
             &setup,
             timestamp_ms,
             nonce,
@@ -43813,9 +43794,21 @@ pub(crate) mod tests {
             assert!(validate_installation_setup_completed_payload(&invalid).is_err());
         }
 
-        let mut wrong_version = valid;
-        wrong_version.protocol_version = 2;
-        assert!(validate_installation_setup_completed_payload(&wrong_version).is_err());
+        let mut variant = valid;
+        variant.protocol_version = 2;
+        assert!(validate_installation_setup_completed_payload(&variant).is_err());
+        variant.password_hint = None;
+        validate_installation_setup_completed_payload(&variant).unwrap();
+        assert!(
+            serde_json::to_value(&variant)
+                .unwrap()
+                .get("passwordHint")
+                .is_none()
+        );
+        for version in [1, 3] {
+            variant.protocol_version = version;
+            assert!(validate_installation_setup_completed_payload(&variant).is_err());
+        }
         assert!(validate_request_nonce("short").is_err());
         assert!(validate_request_nonce("invalid nonce value").is_err());
     }
@@ -43836,6 +43829,11 @@ pub(crate) mod tests {
         });
         serde_json::from_value::<InstallationSetupCompletedRequest>(base.clone())
             .expect("strict request without extras");
+
+        let mut with_null = base.clone();
+        with_null["setup"]["protocolVersion"] = serde_json::json!(2);
+        with_null["setup"]["passwordHint"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<InstallationSetupCompletedRequest>(with_null).is_err());
 
         let mut extra_envelope = base.clone();
         extra_envelope["unexpected"] = serde_json::json!(true);
@@ -43868,6 +43866,28 @@ pub(crate) mod tests {
         assert_eq!(
             signature,
             "q48WYcP91n3DWTvRyw9WysgC9AN5T3GM/2DyaDz18x2yKzyz/4iBkbXD+DYup6MtBtSGi+vEuaWhtO8kC4znCg=="
+        );
+    }
+
+    #[test]
+    fn setup_completed_v2_matches_client_signature_without_password_hint() {
+        let payload: InstallationSetupCompletedPayload =
+            serde_json::from_value(serde_json::json!({
+                "protocolVersion": 2, "setupId":"123e4567-e89b-42d3-a456-426614174000"
+            }))
+            .unwrap();
+        validate_installation_setup_completed_payload(&payload).unwrap();
+        let signature = sign_test_payload(
+            &SigningKey::from_bytes(&[7_u8; 32]),
+            "fixture-installation",
+            payload.signing_action(),
+            &payload,
+            1_700_000_000_789,
+            "fixture-setup-123",
+        );
+        assert_eq!(
+            signature,
+            "DnM2s93Bx5xNaZZ0IY3xRdX8kdJskRUccKdfNhmbKwIztjKw91dt1SlVl6MUY/vXLUfsPDuEPNjgNSWtS0QjDA=="
         );
     }
 
@@ -43973,7 +43993,11 @@ pub(crate) mod tests {
             .complete_installation_setup(signed_setup_completed_request(
                 &signing_key,
                 &installation_id,
-                setup_completed_payload(&Uuid::new_v4().to_string(), "p******w"),
+                InstallationSetupCompletedPayload {
+                    protocol_version: 2,
+                    setup_id: Uuid::new_v4().to_string(),
+                    password_hint: None,
+                },
                 Utc::now().timestamp_millis(),
                 "activation-setup-complete",
             ))
@@ -44008,7 +44032,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn setup_completed_queues_one_redacted_notification_and_freezes_hint() {
+    async fn setup_completed_v1_queues_one_notification_and_discards_hint() {
         let config = enabled_notification_config("setup-completed-notification");
         let store = AppStore::new(&config).expect("create store");
         let installation_id = "inst-setup-completed";
@@ -44050,11 +44074,30 @@ pub(crate) mod tests {
                 .expect("read queued setup event");
             assert_eq!(dedupe_key, format!("setup:{installation_id}"));
             assert_eq!(status, "pending");
-            assert_eq!(password_hint.as_deref(), Some("p******w"));
+            assert!(password_hint.is_none());
             assert!(!snapshot.contains("p******w"));
             assert!(!snapshot.contains("passwordHint"));
             assert!(snapshot.contains("setupCompletedAt"));
         }
+
+        // The Client can upgrade between delivery and acknowledgment.
+        let upgraded = signed_setup_completed_request(
+            &signing_key,
+            installation_id,
+            InstallationSetupCompletedPayload {
+                protocol_version: 2,
+                setup_id: setup_id.clone(),
+                password_hint: None,
+            },
+            Utc::now().timestamp_millis(),
+            "setup-notification-v2-retry",
+        );
+        let ack = store.complete_installation_setup(upgraded).await.unwrap();
+        assert_eq!(
+            ack.status,
+            InstallationSetupCompletedStatus::AlreadyRecorded
+        );
+        assert_eq!(ack.setup_id, setup_id);
 
         let duplicate_nonce = "setup-notification-2";
         let duplicate = signed_setup_completed_request(
@@ -44090,9 +44133,9 @@ pub(crate) mod tests {
             .expect("read frozen setup email");
         for body in [&html, &text] {
             assert!(body.contains("https://setupclient.router.example.com/"));
-            assert!(body.contains("Web password hint"));
-            assert!(body.contains("p******w"));
-            assert!(body.contains("This is not the complete password"));
+            assert!(!body.contains("Web password hint"));
+            assert!(!body.contains("p******w"));
+            assert!(body.contains("Open Router dashboard"));
             assert!(!body.contains("这不是完整密码"));
             assert!(!body.contains("Web 密码提示"));
         }
@@ -44104,7 +44147,7 @@ pub(crate) mod tests {
                 |row| row.get(0),
             )
             .expect("read retained setup hint");
-        assert_eq!(retained_hint.as_deref(), Some("p******w"));
+        assert!(retained_hint.is_none());
         drop(conn);
 
         let batch = expect_notification_batch(
@@ -44313,7 +44356,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_setup_adopts_grace_fallback_and_freezes_hint_once() {
+    async fn explicit_setup_adopts_grace_fallback_and_discards_hint() {
         let config = enabled_notification_config("explicit-setup-adopts-fallback");
         let store = AppStore::new(&config).expect("create store");
         let installation_id = "inst-explicit-adopts-fallback";
@@ -44362,7 +44405,7 @@ pub(crate) mod tests {
         assert_eq!(state.1, format!("setup:{installation_id}"));
         assert_eq!(state.2, "pending");
         assert_eq!(state.3, "explicit");
-        assert_eq!(state.4.as_deref(), Some("a******z"));
+        assert!(state.4.is_none());
         drop(conn);
 
         let delivery_at = Utc::now() + Duration::seconds(6);
@@ -44383,7 +44426,7 @@ pub(crate) mod tests {
             )
             .expect("read adopted explicit batch");
         assert_eq!(batch_count, 1);
-        assert!(html.contains("a******z"));
+        assert!(!html.contains("a******z"));
         drop(conn);
         let _ = std::fs::remove_file(&config.database.path);
     }
@@ -44445,7 +44488,7 @@ pub(crate) mod tests {
                     "suppressed_config_changed".into(),
                     "pending".into(),
                     0,
-                    Some("r******d".into())
+                    None
                 )
             );
         }
@@ -44470,7 +44513,7 @@ pub(crate) mod tests {
             )
             .expect("read explicit replacement delivery");
         assert_eq!((state.0, state.1), (2, 1));
-        assert!(state.2.contains("r******d"));
+        assert!(!state.2.contains("r******d"));
         drop(conn);
         let _ = std::fs::remove_file(&config.database.path);
     }
@@ -45203,6 +45246,8 @@ pub(crate) mod tests {
 
         let conn = store.conn.lock().await;
         let tx = conn.unchecked_transaction().expect("begin hint cleanup tx");
+        // Simulate a queued receipt persisted by an older Router.
+        tx.execute("UPDATE installation_setup_completions SET password_hint='p******w' WHERE installation_id=?1", params![installation_id]).unwrap();
         assert_eq!(
             clear_inactive_setup_password_hints_tx(&tx, Utc::now()).unwrap(),
             0
@@ -51069,7 +51114,7 @@ pub(crate) mod tests {
         let rows = frozen_delivery_rows(&store).await;
         assert!(
             rows.iter().all(|row| row.0 == "email"),
-            "registration mail carries the web password hint and must not be \
+            "registration mail is an owner notification and must not be \
              mirrored into a chat: {rows:?}"
         );
         let _ = std::fs::remove_file(&config.database.path);
@@ -51342,7 +51387,7 @@ pub(crate) mod tests {
             "original owner registration batch",
         );
         assert_eq!(original.recipient, "owner@example.com");
-        assert!(original.html.contains("p******w"));
+        assert!(!original.html.contains("p******w"));
         {
             let conn = store.conn.lock().await;
             conn.execute(
@@ -51430,7 +51475,7 @@ pub(crate) mod tests {
                 ("new-owner@example.com", "pending"),
             ]
         );
-        assert!(batches[1].2.contains("p******w"));
+        assert!(!batches[1].2.contains("p******w"));
         assert!(
             batches[1]
                 .2

@@ -388,11 +388,19 @@ export function shareApiParts(
   return { apiUrl };
 }
 
-export function clientTunnelDisplayUrl(value?: string | null) {
+export function clientTunnelDisplayUrl(
+  value?: string | null,
+  routerOrigin = typeof window === "undefined" ? "" : window.location.origin,
+) {
   const trimmed = String(value || "").trim();
   if (!trimmed) return "";
-  if (/^http:\/\//i.test(trimmed))
+  if (/^http:\/\//i.test(trimmed)) {
+    // In local development the iframe must match the exact origin on the
+    // Router's ticket. Keep HTTPS enforcement outside this loopback pair.
+    const local = /^http:\/\/[a-z0-9-]+\.(localhost(?::\d+)?)\/?$/i.exec(trimmed);
+    if (local && routerOrigin === `http://${local[1].toLowerCase()}`) return trimmed;
     return `https://${trimmed.slice("http://".length)}`;
+  }
   if (/^https:\/\//i.test(trimmed)) return trimmed;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;

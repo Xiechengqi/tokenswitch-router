@@ -36,6 +36,7 @@ jobs:
           node scripts/audit/audit-provider-icon-provenance.mjs
           node scripts/audit/audit-brand-name.mjs
           node scripts/audit/audit-docs-index.mjs
+          bash scripts/ci/test-client-installer.sh
           node --test scripts/audit/source-provenance.test.mjs scripts/audit/provider-icon-provenance.test.mjs scripts/audit/provider-presentation.test.mjs scripts/audit/share-contract-versions.test.mjs scripts/ci/ci.test.mjs
 
       - name: Cache Twemoji flag sources
@@ -79,6 +80,7 @@ jobs:
           npm run test:router-upgrade
           npm run test:providers
           npm run test:share-model-probe
+          npm run test:share-email-usage
           npm run test:share-model-health-heatmap
           npm run test:share-account-identity
           npm run test:model-routing

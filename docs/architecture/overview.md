@@ -65,6 +65,10 @@ tokenswitch-router 是 TokenSwitch 的**公共汇聚层**。它为 `tokenswitch-
 
 **客户端**:`tokenswitch-client` 是唯一客户端。`install-client.sh` 负责在远程主机上部署它；Router 按动态 Settings 把 `latest` 或已验证的 7 位 Commit Release 写入每次返回的脚本，脚本在安装前校验对应架构的 checksum，Commit 模式还核对 staged binary 的构建 Commit。
 
+在「加入」对话框中核对有权管理主机的 Owner 邮箱，再执行命令。默认参数只有 Router 地址和邮箱。安装后从 Router 打开控制台。指定子域名可用 `--client-subdomain NAME`，禁用 Web 终端可用 `--disable-web-terminal`。自选密码应先下载脚本并核对，再向 `--password-stdin` 单独提供标准输入。历史明文位置参数仅为兼容旧调用，可能留在 shell 历史与进程列表。
+
+脚本检查已校验二进制的初始化能力。支持 `--no-password` 时默认关闭密码登录。旧版必须提供密码时，通过标准输入传入每次独立生成的 256 位随机值并丢弃明文，旧版仍会显示密码登录入口。缺少安全输入能力时停止。已有安装使用升级流程，保留身份和原密码。[安装回执及窗口授权](protocol.md#33-client-web-窗口登录)说明新旧版本互通规则。
+
 **多区域发现**。公网 Router 默认公开加入，通过新加坡和美国两个 HTTPS 种子加入网络。各站从加入公告、邻居推荐和 Owner 配置的额外种子获取候选地址。直接验证通过后，本站将对端列入页脚，对已知官方域名使用稳定的名称和排列顺序。Owner 在「设置 → 站点访问 → Router 节点发现」管理参与方式。[发现协议与生命周期](protocol.md#14-router-节点发现)
 
 ---
