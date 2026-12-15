@@ -19413,6 +19413,14 @@ fn upsert_share_request_log_tx(
     Ok(changed > 0)
 }
 
+// A same-cycle forward jump of the quota window end beyond this many
+// milliseconds is the corruption signature of an undetected early upstream
+// reset: the client swallowed the new window boundary as a same-cycle end
+// correction instead of advancing the cycle. Legitimate corrections are
+// receipt-time refinements or jitter of seconds to minutes; a jump of an
+// hour or more is never expected. Log-only: enforcement is unaffected.
+const QUOTA_WINDOW_END_FORWARD_JUMP_WARN_MS: i64 = 3_600_000;
+
 fn merge_account_quota_projections(
     conn: &Connection,
     share: &mut ShareDescriptor,
@@ -19610,6 +19618,27 @@ fn merge_account_quota_projections(
             return Err(AppError::Conflict(
                 "invalid quota cycle sequence advance".into(),
             ));
+        }
+        if same_stream && same_source && incoming.cycle_sequence == current.cycle_sequence && !stale
+        {
+            if let (Some(current_end), Some(incoming_end)) =
+                (current.ends_at_ms, incoming.ends_at_ms)
+            {
+                let jump = incoming_end - current_end;
+                if jump > QUOTA_WINDOW_END_FORWARD_JUMP_WARN_MS {
+                    tracing::warn!(
+                        share_id = %share.share_id,
+                        email = %next.email,
+                        cycle_id = %incoming.cycle_id,
+                        cycle_sequence = incoming.cycle_sequence,
+                        cycle_revision = incoming.cycle_revision,
+                        current_end,
+                        incoming_end,
+                        jump_ms = jump,
+                        "account quota window end jumped forward within one cycle; either upstream extended the current window, or an early upstream reset was absorbed as an end correction instead of a cycle advance"
+                    );
+                }
+            }
         }
         if stale {
             next.account_quota_cycle
@@ -39578,6 +39607,45 @@ pub(crate) mod tests {
                 .effective_tokens_used,
             3
         );
+    }
+
+    #[tokio::test]
+    async fn quota_window_end_forward_jump_is_accepted_and_only_logged() {
+        let (store, _config) = setup_store("quota-end-jump").await;
+        insert_installation(&store, "inst-quota").await;
+        let conn = store.conn.lock().await;
+        let mut initial = quota_test_descriptor("stream", 2, 10, 10);
+        {
+            let grant = initial.user_grants.get_mut("owner@example.com").unwrap();
+            let cycle = grant.account_quota_cycle.as_mut().unwrap();
+            cycle.ends_at_ms = Some(1_000_000);
+            let mut quota = grant.usage_quota.unwrap();
+            quota.window_ends_at_ms = Some(1_000_000);
+            grant.usage_quota = Some(quota);
+        }
+        upsert_share_tx(&conn, "inst-quota", initial).unwrap();
+        // The corruption signature of an early upstream reset swallowed as a
+        // same-cycle end correction: the window end jumps forward by days
+        // while the sequence does not advance. It is a client defect the
+        // router cannot prove, so the merge must still accept it; the only
+        // router reaction is a warning log. Pin that log-only contract.
+        let mut jumped = quota_test_descriptor("stream", 2, 11, 3);
+        {
+            let grant = jumped.user_grants.get_mut("owner@example.com").unwrap();
+            let cycle = grant.account_quota_cycle.as_mut().unwrap();
+            cycle.cycle_revision = 2;
+            cycle.ends_at_ms = Some(1_000_000 + 3 * 86_400_000);
+            let mut quota = grant.usage_quota.unwrap();
+            quota.window_ends_at_ms = Some(1_000_000 + 3 * 86_400_000);
+            grant.usage_quota = Some(quota);
+        }
+        merge_account_quota_projections(&conn, &mut jumped).unwrap();
+        let grant = &jumped.user_grants["owner@example.com"];
+        assert_eq!(
+            grant.account_quota_cycle.as_ref().unwrap().ends_at_ms,
+            Some(1_000_000 + 3 * 86_400_000)
+        );
+        assert_eq!(grant.usage_quota.unwrap().effective_tokens_used, 3);
     }
 
     #[tokio::test]
