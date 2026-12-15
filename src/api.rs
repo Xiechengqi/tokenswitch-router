@@ -2776,6 +2776,7 @@ fn confirmed_request_events(
         match events_by_id.get_mut(&event.request_id) {
             Some(existing) => {
                 merge_ticker_event_country(existing, event);
+                fill_ticker_identity(existing, event);
                 existing.is_inflight = event.is_inflight;
                 if event.share_subdomain.is_some() {
                     existing.share_subdomain = event.share_subdomain.clone();
@@ -2838,7 +2839,11 @@ fn apply_dashboard_request_log_visibility(
         if !can_view_all(&share.share_id) {
             remove_share_request_session_ids(&mut share.recent_requests);
             for log in &mut share.recent_requests {
-                mask_foreign_request_email(&mut log.user_email, viewer_email);
+                mask_dashboard_requester(
+                    &mut log.user_email,
+                    &mut log.client_version,
+                    viewer_email,
+                );
             }
         }
     }
@@ -2847,16 +2852,42 @@ fn apply_dashboard_request_log_visibility(
         if !can_view_all(&share.share_id) {
             remove_share_request_session_ids(&mut share.recent_requests);
             for log in &mut share.recent_requests {
-                mask_foreign_request_email(&mut log.user_email, viewer_email);
+                mask_dashboard_requester(
+                    &mut log.user_email,
+                    &mut log.client_version,
+                    viewer_email,
+                );
             }
         }
     }
 
     for event in &mut response.recent_request_events {
         if !can_view_all(&event.share_id) {
-            mask_foreign_request_email(&mut event.user_email, viewer_email);
+            mask_dashboard_requester(
+                &mut event.user_email,
+                &mut event.client_version,
+                viewer_email,
+            );
         }
     }
+}
+
+// Client family is public for the logo. Keep the exact version with the full identity.
+fn mask_dashboard_requester(
+    email: &mut Option<String>,
+    version: &mut Option<String>,
+    viewer_email: Option<&str>,
+) {
+    if !is_requester(email, viewer_email) {
+        *version = None;
+    }
+    mask_foreign_request_email(email, viewer_email);
+}
+
+fn is_requester(email: &Option<String>, viewer_email: Option<&str>) -> bool {
+    viewer_email.map(str::trim).is_some_and(|viewer| {
+        !viewer.is_empty() && viewer.eq_ignore_ascii_case(email.as_deref().unwrap_or("").trim())
+    })
 }
 
 /// Masks a requester email unless it is the viewer's own.
@@ -2864,10 +2895,7 @@ fn mask_foreign_request_email(email: &mut Option<String>, viewer_email: Option<&
     let Some(value) = email.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return;
     };
-    let own = viewer_email
-        .map(str::trim)
-        .is_some_and(|viewer| !viewer.is_empty() && viewer.eq_ignore_ascii_case(value));
-    if !own {
+    if !is_requester(email, viewer_email) {
         *email = Some(crate::store::mask_email(value));
     }
 }
@@ -2875,6 +2903,20 @@ fn mask_foreign_request_email(email: &mut Option<String>, viewer_email: Option<&
 fn remove_share_request_session_ids(logs: &mut [ShareRequestLogEntry]) {
     for log in logs {
         log.session_id = None;
+    }
+}
+
+fn fill_ticker_identity(target: &mut RecentRequestEvent, fallback: &RecentRequestEvent) {
+    if option_string_is_blank(&target.agent_key) {
+        target.agent_key = fallback.agent_key.clone();
+    }
+    if option_string_is_blank(&target.client_family) {
+        target.client_family = fallback.client_family.clone();
+        target.client_version = fallback.client_version.clone();
+    } else if target.client_family == fallback.client_family
+        && option_string_is_blank(&target.client_version)
+    {
+        target.client_version = fallback.client_version.clone();
     }
 }
 
@@ -2903,9 +2945,7 @@ fn merge_persisted_ticker_event(target: &mut RecentRequestEvent, mut source: Rec
     if source.request_agent.is_none() {
         source.request_agent = target.request_agent.clone();
     }
-    if source.agent_key.is_none() {
-        source.agent_key = target.agent_key.clone();
-    }
+    fill_ticker_identity(&mut source, target);
     if source.requested_model.is_none() {
         source.requested_model = target.requested_model.clone();
     }
@@ -3006,9 +3046,7 @@ fn merge_ticker_event_usage(target: &mut RecentRequestEvent, source: &RecentRequ
     if target.request_agent.is_none() {
         target.request_agent = source.request_agent.clone();
     }
-    if target.agent_key.is_none() {
-        target.agent_key = source.agent_key.clone();
-    }
+    fill_ticker_identity(target, source);
     if target.requested_model.is_none() {
         target.requested_model = source.requested_model.clone();
     }
@@ -3111,6 +3149,7 @@ fn persisted_ticker_request_events(
     let mut events = Vec::new();
     for log in global_share_logs {
         let fallback = DashboardTickerShare {
+            provider_identity: None,
             share_id: log.share_id.clone(),
             share_name: log.share_name.clone(),
             subdomain: String::new(),
@@ -3152,6 +3191,8 @@ fn share_log_to_ticker_event(
         usage_revision: Some(log.usage_revision),
         request_agent: (!log.request_agent.is_empty()).then(|| log.request_agent.clone()),
         agent_key: log.agent_key.clone(),
+        client_family: log.client_family.clone(),
+        client_version: log.client_version.clone(),
         requested_model: (!log.requested_model.is_empty()).then(|| log.requested_model.clone()),
         actual_model: (!log.actual_model.is_empty()).then(|| log.actual_model.clone()),
         model: (!log.model.is_empty()).then(|| log.model.clone()),
@@ -5939,6 +5980,8 @@ mod tests {
     fn share_log_ticker_event_preserves_email_and_usage() {
         let mut log = share_log("req-share-usage", 1);
         log.user_email = Some("share-user@example.com".into());
+        log.client_family = Some("codebuddy".into());
+        log.client_version = Some("2.191.1".into());
         log.input_tokens = 10;
         log.output_tokens = 20;
         log.cache_read_tokens = 3;
@@ -5953,6 +5996,8 @@ mod tests {
         assert_eq!(event.total_tokens, Some(37));
 
         let json = serde_json::to_value(event).expect("serialize ticker event");
+        assert_eq!(json["clientFamily"], "codebuddy");
+        assert_eq!(json["clientVersion"], "2.191.1");
         assert_eq!(json["inputTokens"], 10);
         assert_eq!(json["outputTokens"], 20);
         assert_eq!(json["cacheReadTokens"], 3);
@@ -5960,6 +6005,31 @@ mod tests {
         assert_eq!(json["totalTokens"], 37);
         assert_eq!(json["actualModel"], "gpt-5");
         assert_eq!(json["latencyMs"], 1);
+    }
+
+    #[test]
+    fn ticker_identity_survives_live_updates_without_mixing_versions() {
+        let mut log = share_log("req", 1);
+        log.client_family = Some("codebuddy".into());
+        log.client_version = Some("2.191.1".into());
+        let mut live = live_event("req", None, None, None);
+        live.agent_key = Some("codex".into());
+        let snapshot = RecentTrafficSnapshot {
+            recent_events: vec![live],
+            country_counts: HashMap::new(),
+            events: Vec::new(),
+        };
+        let (mut events, _) =
+            confirmed_request_events(&snapshot, &dashboard_response(vec![]), &[log]);
+        let event = &mut events[0];
+        assert_eq!(event.agent_key.as_deref(), Some("codex"));
+        assert_eq!(event.client_family.as_deref(), Some("codebuddy"));
+        assert_eq!(event.client_version.as_deref(), Some("2.191.1"));
+        let mut update = live_event("req", None, None, None);
+        update.client_family = Some("workbuddy".into());
+        merge_persisted_ticker_event(event, update);
+        assert_eq!(event.client_family.as_deref(), Some("workbuddy"));
+        assert_eq!(event.client_version, None);
     }
 
     #[test]
@@ -6039,6 +6109,7 @@ mod tests {
             clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
+                provider_identity: None,
                 share_id: "share-1".into(),
                 share_name: "Share".into(),
                 subdomain: "share-sub".into(),
@@ -6162,6 +6233,7 @@ mod tests {
             clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
+                provider_identity: None,
                 share_id: "share-1".into(),
                 share_name: "Share".into(),
                 subdomain: "share-sub".into(),
@@ -6216,6 +6288,7 @@ mod tests {
             clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
+                provider_identity: None,
                 share_id: "share-1".into(),
                 share_name: "Share".into(),
                 subdomain: "share-sub".into(),
@@ -6273,6 +6346,7 @@ mod tests {
             clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
+                provider_identity: None,
                 share_id: "share-1".into(),
                 share_name: "Persisted Share".into(),
                 subdomain: "persisted-sub".into(),
@@ -6325,6 +6399,7 @@ mod tests {
             clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
+                provider_identity: None,
                 share_id: "share-1".into(),
                 share_name: "Share".into(),
                 subdomain: "share-sub".into(),
@@ -6415,6 +6490,7 @@ mod tests {
         recent_requests: Vec<crate::models::ShareRequestLogEntry>,
     ) -> crate::models::DashboardTickerShare {
         crate::models::DashboardTickerShare {
+            provider_identity: None,
             share_id: "share-1".into(),
             share_name: "Share".into(),
             subdomain: "share-sub".into(),
@@ -6495,9 +6571,17 @@ mod tests {
             },
         ];
 
+        for event in &mut response.recent_request_events {
+            event.client_family = Some("codebuddy".into());
+            event.client_version = Some("2.191.1".into());
+        }
         // A signed-in viewer keeps their own email; another user's is masked.
         apply_dashboard_request_log_visibility(&mut response, false, Some("Viewer@Example.com"));
 
+        let events = &response.recent_request_events;
+        assert_eq!(events[0].client_version.as_deref(), Some("2.191.1"));
+        assert_eq!(events[1].client_family.as_deref(), Some("codebuddy"));
+        assert!(events[1].client_version.is_none());
         let ticker_logs = &response.ticker_shares[0].recent_requests;
         assert_eq!(ticker_logs.len(), 2);
         assert_eq!(

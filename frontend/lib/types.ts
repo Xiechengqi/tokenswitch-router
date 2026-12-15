@@ -1464,6 +1464,7 @@ export type ShareModelHealthCheck = {
 };
 
 export type DashboardTickerShare = {
+  providerIdentity?: PublicProviderIdentity;
   shareId: string;
   shareName: string;
   subdomain: string;
@@ -1471,6 +1472,8 @@ export type DashboardTickerShare = {
 };
 
 export type RecentRequestEvent = {
+  clientFamily?: string | null;
+  clientVersion?: string | null;
   requestId: string;
   shareId?: string;
   shareName?: string;

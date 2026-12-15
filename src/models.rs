@@ -4145,6 +4145,8 @@ pub struct OperationalReason {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardTickerShare {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_identity: Option<crate::provider_presentation::PublicProviderIdentity>,
     pub share_id: String,
     pub share_name: String,
     pub subdomain: String,

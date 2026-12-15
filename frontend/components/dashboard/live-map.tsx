@@ -7,9 +7,11 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import { useDashboardViewState } from "@/components/dashboard/dashboard-view-state";
 import { MapCountryTooltip } from "@/components/dashboard/map-country-tooltip";
-import type { CountryBoard, CountryMapPoint, DashboardResponse, MapPoint, RecentRequestEvent, ShareRequestLog } from "@/lib/types";
+import type { CountryBoard, CountryMapPoint, DashboardResponse, MapPoint, PublicProviderIdentity, RecentRequestEvent, ShareRequestLog } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { agentLogo } from "@/lib/agent-logos";
+import { reportedClientLabel } from "@/lib/agent-client-compatibility";
+import { AgentClientLogo, hasClientLogo } from "@/components/common/agent-client-logo";
+import { resolveShareProviderLogo, ShareProviderLogo } from "./share-provider-logo";
 import { computeMapOffsetY, DEFAULT_MAP_DISPLAY, MAP_VIEWPORT_HEIGHT_PX } from "@/lib/map-display-settings";
 import { usePersistentState } from "@/lib/use-persistent-state";
 import { AgentLogo } from "@/components/common/agent-logo";
@@ -146,36 +148,38 @@ function formatTickerLatency(value?: number) {
   return `${text.replace(/\.0+$/, "").replace(/(\.\d*[1-9])0+$/, "$1")}s`;
 }
 
-function tickerDetail(meta?: TickerMeta, { omitAgent = false }: { omitAgent?: boolean } = {}) {
-  const agent = omitAgent ? "" : meta?.requestAgent || "";
-  const requested = meta?.requestedModel || meta?.requestModel || "";
-  const actual = meta?.actualModel || meta?.model || "";
-  const modelName = [agent, requested && actual && requested !== actual ? `${requested} -> ${actual}` : actual || requested || "-"].filter(Boolean).join(" · ");
-  const latency = formatTickerLatency(meta?.latencyMs);
+function TickerDetail({ meta }: { meta: TickerMeta }) {
+  const requested = meta.requestedModel || meta.requestModel || "";
+  const actual = meta.actualModel || meta.model || "";
+  const modelName = requested && actual && requested !== actual ? `${requested} -> ${actual}` : actual || requested || "-";
+  const latency = formatTickerLatency(meta.latencyMs);
   const usageObserved = hasObservedTickerUsage(meta);
   const tokenTotal = usageObserved
-    ? meta?.totalTokens ?? usageBucketTotalTokens(meta)
+    ? meta.totalTokens ?? usageBucketTotalTokens(meta)
     : undefined;
   const tokens = tokenTotal == null
-    ? String(meta?.usageState || "").toLowerCase() === "pending" || meta?.isInflight
+    ? String(meta.usageState || "").toLowerCase() === "pending" || meta.isInflight
       ? "tokens …"
       : "tokens -"
-    : meta?.isInflight
+    : meta.isInflight
       ? tokenTotal > 0
         ? `${compactTickerTokens(tokenTotal)}+ tokens`
         : "tokens …"
       : `${compactTickerTokens(tokenTotal)} token${tokenTotal === 1 ? "" : "s"}`;
-  return [meta?.userEmail || "", modelName, latency, tokens].filter(Boolean).join(" · ");
-}
-
-/** Ticker detail text, led by the recognised Agent CLI's logo when there is one. */
-function TickerDetail({ meta }: { meta?: TickerMeta }) {
-  // An unknown key draws no logo, so the app-family text stays as before.
-  const hasLogo = agentLogo(meta?.agentKey) !== null;
+  const label = hasClientLogo(meta.clientFamily)
+    ? reportedClientLabel(meta.clientFamily, meta.clientVersion)
+    : null;
   return (
     <>
-      {hasLogo ? <AgentLogo agentKey={meta?.agentKey} className="mr-1 align-[-2px]" /> : null}
-      {tickerDetail(meta, { omitAgent: hasLogo })}
+      {meta.userEmail && <>{meta.userEmail} · </>}
+      {label ? (
+        <span role="img" aria-label={label} title={label} className="mr-1 inline-flex size-3.5 align-[-3px] [&>*]:size-full">
+          <AgentClientLogo client={meta.clientFamily} />
+        </span>
+      ) : (
+        <AgentLogo agentKey={meta.agentKey} className="mr-1 size-3.5 align-[-3px]" />
+      )}
+      {modelName} · {latency} · {tokens}
     </>
   );
 }
@@ -380,14 +384,6 @@ function buildRequestMeta(data: DashboardResponse | null) {
       meta.set(log.requestId, { ...meta.get(log.requestId), ...log, shareName: share.shareName || log.shareName, shareId: share.shareId || log.shareId, totalTokens: observedUsageBucketTotalTokens(log) });
     }
   }
-  for (const event of data?.recentRequestEvents || []) {
-    const existing = meta.get(event.requestId);
-    meta.set(event.requestId, {
-      ...existing,
-      ...event,
-      totalTokens: event.totalTokens ?? existing?.totalTokens ?? eventTotalTokens(event),
-    });
-  }
   return meta;
 }
 
@@ -398,12 +394,21 @@ function resolveIso3FromElement(element: Element | null) {
   return Array.from(countryElement.classList).find((name) => /^[A-Z]{3}$/.test(name)) || null;
 }
 
-function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
+export function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
   const { locale, t } = useLocaleText();
   const [expanded, setExpanded] = usePersistentState(MAP_REQUEST_TICKER_EXPANDED_KEY, true);
   const [isHovering, setIsHovering] = React.useState(false);
   const tickerScrollRef = React.useRef<HTMLDivElement | null>(null);
   const meta = React.useMemo(() => buildRequestMeta(data), [data]);
+  const providers = React.useMemo(() => {
+    const index = new Map<string, PublicProviderIdentity>();
+    for (const share of [...(data?.tickerShares || []), ...(data?.shares || [])]) {
+      if (!index.has(share.shareId) && share.providerIdentity && resolveShareProviderLogo(share)) {
+        index.set(share.shareId, share.providerIdentity);
+      }
+    }
+    return index;
+  }, [data]);
   const events = React.useMemo(() => {
     return [...(data?.recentRequestEvents || [])]
       .filter((event) => !event.isHealthCheck)
@@ -428,7 +433,7 @@ function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
   React.useLayoutEffect(() => {
     if (!expanded || !isHovering) return;
     scrollTickerToLatest();
-  }, [expanded, events, isHovering, scrollTickerToLatest]);
+  }, [expanded, newestRequestId, isHovering, scrollTickerToLatest]);
 
   if (!events.length) return null;
 
@@ -456,11 +461,15 @@ function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
               const item = meta.get(event.requestId);
               const eventTokenTotal = eventTotalTokens(event);
               const mergedItem: TickerMeta = {
-                ...(item || {}),
+                ...item,
+                ...event,
+                clientFamily: event.clientFamily || item?.clientFamily,
+                clientVersion: event.clientFamily
+                  ? event.clientVersion || (event.clientFamily === item?.clientFamily ? item.clientVersion : undefined)
+                  : item?.clientVersion,
                 userEmail: event.userEmail || item?.userEmail,
                 userCountry: item?.userCountry || event.userCountry,
                 userCountryIso3: item?.userCountryIso3 || event.userCountryIso3,
-                requestAgent: event.requestAgent || item?.requestAgent,
                 agentKey: event.agentKey || item?.agentKey,
                 requestedModel: event.requestedModel || item?.requestedModel,
                 actualModel: event.actualModel || item?.actualModel,
@@ -479,7 +488,7 @@ function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
               };
               const countryCode = resolveTickerCountry(event, mergedItem, data);
               const subdomain = event.shareSubdomain || event.subdomain || event.shareName || mergedItem?.shareName || "share";
-              const eventKey = [event.requestId, event.startedAt || event.createdAt || ""].join(":");
+              const providerIdentity = providers.get(event.shareId || item?.shareId || "");
               const statusCode = Number(mergedItem?.statusCode || 0);
               const rawStatus = String(mergedItem?.status || "").toLowerCase();
               const failed = statusCode >= 400 || ["failed", "error", "offline"].includes(rawStatus);
@@ -487,12 +496,21 @@ function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
               return (
                 <div
                   data-map-control
-                  key={eventKey}
+                  key={event.requestId}
                   className={`pointer-events-auto flex w-full select-text items-start gap-2 rounded-md bg-transparent px-1 py-0.5 text-left text-[10px] leading-relaxed text-slate-700 ${index === visibleEvents.length - 1 && event.requestId === newestRequestId ? "activity-feed-enter" : ""}`}
                 >
                   <span className="inline-flex h-4 shrink-0 select-text items-center font-mono text-slate-500">{formatTickerTime(event.startedAt || event.createdAt, item?.createdAt, locale)}</span>
                   <span className={`inline-flex h-4 shrink-0 select-none items-center rounded px-1.5 font-mono text-[10px] font-semibold ${failed ? "bg-rose-100 text-rose-700" : "bg-emerald-100 text-emerald-700"}`}>{badge}</span>
-                  <span className="min-w-0 flex-1 select-text whitespace-normal break-words text-[11px] leading-4 text-slate-700"><strong className="font-semibold">{subdomain}</strong>{countryCode ? <> · <CountryFlag code={countryCode} size="compact" title={countryCode} /></> : null} · <TickerDetail meta={mergedItem} /></span>
+                  <span className="min-w-0 flex-1 select-text whitespace-normal break-words text-[11px] leading-4 text-slate-700">
+                    {providerIdentity && (
+                      <span className="mr-1 inline-flex align-[-3px]">
+                        <ShareProviderLogo provider={{ providerIdentity }} size={14} />
+                      </span>
+                    )}
+                    <strong className="font-semibold">{subdomain}</strong>
+                    {countryCode ? <> · <CountryFlag code={countryCode} size="compact" title={countryCode} /></> : null}
+                    {" · "}<TickerDetail meta={mergedItem} />
+                  </span>
                 </div>
               );
             })}

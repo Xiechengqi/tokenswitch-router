@@ -13869,6 +13869,7 @@ impl AppStore {
         let ticker_shares = share_views
             .iter()
             .map(|share| DashboardTickerShare {
+                provider_identity: Some(share.provider_identity.clone()),
                 share_id: share.share_id.clone(),
                 share_name: share.share_name.clone(),
                 subdomain: share.subdomain.clone(),

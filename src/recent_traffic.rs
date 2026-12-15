@@ -70,6 +70,11 @@ pub struct RecentRequestEvent {
     /// `codex`, ...). Display only; `request_agent` above is the app family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_key: Option<String>,
+    /// Client-reported display identity, independent of the routing agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +120,8 @@ impl Default for RecentRequestEvent {
             usage_revision: None,
             request_agent: None,
             agent_key: None,
+            client_family: None,
+            client_version: None,
             requested_model: None,
             actual_model: None,
             model: None,
@@ -214,6 +221,8 @@ impl RecentTraffic {
             usage_revision: None,
             request_agent: None,
             agent_key: agent_key.map(|key| key.as_str().to_string()),
+            client_family: None,
+            client_version: None,
             requested_model: None,
             actual_model: None,
             model: None,
@@ -269,6 +278,8 @@ impl RecentTraffic {
             usage_revision: None,
             request_agent: None,
             agent_key: None,
+            client_family: None,
+            client_version: None,
             requested_model: None,
             actual_model: None,
             model: None,
