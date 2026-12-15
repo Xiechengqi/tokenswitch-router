@@ -1,0 +1,678 @@
+//! Share discovery uses the signed Client control plane. Only a Client that
+//! advertises a catalog generation can opt into shared, user-independent data.
+use super::*;
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+pub(crate) const SCOPE: &str = "x-tokenswitch-catalog-scope";
+const TTL: u64 = 900;
+const ACTIVE: u64 = 1800;
+const MAX_AGE: u64 = 3600;
+const MAX_SLOTS: usize = 96;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const APPS: [&str; 3] = ["codex", "claude", "gemini"];
+
+#[derive(Default)]
+pub(crate) struct Catalogs {
+    scopes: Mutex<HashMap<String, (String, String, Instant)>>,
+    slots: Mutex<HashMap<Key, Arc<Mutex<Slot>>>>,
+}
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct Key {
+    id: String,
+    installation: String,
+    domain: String,
+    scope: String,
+    revision: i64,
+    provider: String,
+    app: String,
+    version: Option<String>,
+    blocks: u64,
+    policy: String,
+}
+#[derive(Default)]
+struct Slot {
+    value: Option<Arc<Catalog>>,
+    used: Option<Instant>,
+    attempt: Option<Instant>,
+    failures: u32,
+    reads: u64,
+    hits: u64,
+    refreshes: u64,
+    errors: u64,
+}
+struct Catalog {
+    body: Bytes,
+    filtered: Vec<String>,
+    etag: String,
+    updated: i64,
+    when: Instant,
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Read {
+    Peek,
+    User,
+    Manual,
+    Maintain,
+}
+impl Catalogs {
+    pub(super) async fn observe(&self, id: &str, installation: &str, scope: Option<String>) {
+        let mut scopes = self.scopes.lock().await;
+
+        if let Some(scope) =
+            scope.filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            scopes.insert(id.into(), (installation.into(), scope, Instant::now()));
+        } else {
+            scopes.remove(id);
+        }
+    }
+    async fn slot(&self, key: &Key, read: Read) -> Option<Arc<Mutex<Slot>>> {
+        let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get(key) {
+            return Some(slot.clone());
+        }
+        if read == Read::Peek {
+            return None;
+        }
+        // Never evict a hot entry just to prewarm an idle Share.
+        slots.retain(|old, slot| {
+            let superseded = old.id == key.id
+                && (old.scope != key.scope || (old.app == key.app && old.version == key.version));
+            !superseded
+                && slot.try_lock().map_or(true, |s| {
+                    s.attempt.is_none_or(|at| at.elapsed().as_secs() < MAX_AGE)
+                })
+        });
+        if slots.len() >= MAX_SLOTS && read == Read::Maintain {
+            return None;
+        }
+        if slots.len() >= MAX_SLOTS {
+            let victim = slots
+                .iter()
+                .filter(|(_, s)| Arc::strong_count(s) == 1)
+                .filter_map(|(k, s)| s.try_lock().ok().map(|s| (k.clone(), s.used.or(s.attempt))))
+                .min_by_key(|(_, time)| *time)?
+                .0;
+            slots.remove(&victim);
+        }
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        slots.insert(key.clone(), slot.clone());
+        Some(slot)
+    }
+}
+impl Slot {
+    fn fresh(&self) -> bool {
+        self.value
+            .as_ref()
+            .is_some_and(|v| v.when.elapsed().as_secs() < TTL)
+    }
+    fn should_fetch(&self, read: Read) -> bool {
+        // A hit marks the directory active. The independent maintenance loop
+        // refreshes soft-expired entries without adding latency to CLI startup.
+        if read == Read::Peek
+            || (read == Read::User
+                && self
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| v.when.elapsed().as_secs() < MAX_AGE))
+        {
+            return false;
+        }
+        if read == Read::Maintain
+            && self.attempt.is_some()
+            && self.used.is_none_or(|v| v.elapsed().as_secs() > ACTIVE)
+        {
+            return false;
+        }
+        let retry = match self.failures {
+            0 | 1 => 30,
+            2 => 60,
+            _ => 300,
+        };
+        if self.attempt.is_some_and(|v| v.elapsed().as_secs() < retry) {
+            return false;
+        }
+        read == Read::Manual || !self.fresh()
+    }
+}
+
+impl AppStore {
+    async fn catalog_key(&self, id: &str, app: &str, version: Option<&str>) -> Option<Key> {
+        let (installation, scope, seen) = self.catalogs.scopes.lock().await.get(id)?.clone();
+        if seen.elapsed().as_secs() > 660 {
+            return None;
+        }
+        let conn = self.conn.lock().await;
+        if !crate::online_client_market::allow_traffic(&conn, &installation, id).ok()? {
+            return None;
+        }
+        let (domain, revision, provider, runtimes, blocks) = conn
+            .query_row(
+                "SELECT s.subdomain, s.config_revision, b.provider_id, s.app_runtimes_json,
+                    COALESCE((SELECT revision FROM share_requested_model_block_policies
+                              WHERE share_id=s.share_id), 0)
+               FROM shares s
+               JOIN share_bindings b ON s.share_id=b.share_id
+               JOIN installations i ON i.id=s.installation_id AND i.lifecycle='active'
+              WHERE s.share_id=?1 AND s.installation_id=?2 AND b.app_type=?3
+                AND s.share_status='active'
+                AND (s.expires_at IS NULL OR julianday(s.expires_at)>julianday('now'))
+                AND CASE ?3 WHEN 'claude' THEN s.enabled_claude
+                            WHEN 'codex' THEN s.enabled_codex
+                            WHEN 'gemini' THEN s.enabled_gemini END=1",
+                params![id, installation, app],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        parse_app_runtimes(row.get(3)?)?,
+                        row.get::<_, u64>(4)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let runtime = runtime_provider_for_app(&runtimes, app)?;
+        if runtime.available == Some(false)
+            || runtime.quota_blocked == Some(true)
+            || crate::share_market::provider_auth_failed(runtime.health.as_ref())
+        {
+            return None;
+        }
+        let policy = serde_json::to_string(&runtime.model_policy).ok()?;
+        Some(Key {
+            id: id.into(),
+            installation,
+            scope,
+            domain,
+            revision,
+            provider,
+            app: app.into(),
+            version: version.map(str::to_owned),
+            blocks,
+            policy,
+        })
+    }
+
+    async fn catalog_read(&self, config: &Config, key: &Key, read: Read) -> Option<Arc<Catalog>> {
+        let handle = self.catalogs.slot(key, read).await?;
+        let mut slot = if read == Read::Peek {
+            handle.try_lock().ok()?
+        } else {
+            handle.lock().await
+        };
+        if read == Read::User || read == Read::Manual {
+            slot.used = Some(Instant::now());
+            slot.reads += 1;
+            if read == Read::User
+                && slot
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| v.when.elapsed().as_secs() < MAX_AGE)
+            {
+                slot.hits += 1;
+            }
+        }
+        if slot.should_fetch(read) {
+            slot.refreshes += 1;
+            let start = Instant::now();
+            let result = timeout(Duration::from_secs(15), self.fetch_catalog(config, key))
+                .await
+                .unwrap_or(Err(true));
+            slot.attempt = Some(Instant::now());
+            match result {
+                Ok(value) => {
+                    slot.value = Some(Arc::new(value));
+                    slot.failures = 0;
+                }
+                Err(transient) => {
+                    slot.errors += 1;
+                    slot.failures = slot.failures.saturating_add(1);
+                    if !transient {
+                        slot.value = None;
+                    }
+                }
+            }
+            tracing::debug!(share_id=%key.id,app=%key.app,elapsed_ms=start.elapsed().as_millis(),failures=slot.failures,"Share catalog refresh");
+        }
+        if read == Read::Maintain {
+            return None;
+        }
+        let value = slot.value.clone()?;
+        if value.when.elapsed().as_secs() >= MAX_AGE {
+            return None;
+        }
+        drop(slot);
+        // Recheck after a slow fetch or waiting on another caller.
+        (self
+            .catalog_key(&key.id, &key.app, key.version.as_deref())
+            .await
+            .as_ref()
+            == Some(key))
+        .then_some(value)
+    }
+
+    async fn fetch_catalog(&self, config: &Config, key: &Key) -> Result<Catalog, bool> {
+        let secret = self
+            .installation_control_secret(&key.installation)
+            .await
+            .map_err(|_| false)?
+            .filter(|s| !s.is_empty())
+            .ok_or(false)?;
+        let query = {
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("shareId", &key.id)
+                .append_pair("app", &key.app)
+                .append_pair("providerId", &key.provider)
+                .append_pair("scope", &key.scope);
+            if let Some(version) = &key.version {
+                q.append_pair("version", version);
+            }
+            q.finish()
+        };
+        let path = format!("/_share-router/model-catalog?{query}");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| false)?;
+        let mut response = authorize_control_request(
+            client.get(format!("{}{path}", config.tunnel_url(&key.domain))),
+            "GET",
+            &path,
+            &key.installation,
+            &secret,
+            &[],
+        )
+        .send()
+        .await
+        .map_err(|_| true)?;
+        if response.status() != StatusCode::OK {
+            return Err(matches!(response.status().as_u16(), 429 | 502 | 504));
+        }
+        if response.headers().get(SCOPE).and_then(|v| v.to_str().ok()) != Some(&key.scope) {
+            return Err(false);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| true)? {
+            if bytes.len() + chunk.len() > MAX_BYTES {
+                return Err(false);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| false)?;
+        let policy: Option<crate::models::ShareProviderModelPolicy> =
+            serde_json::from_str(&key.policy).map_err(|_| false)?;
+        let rows = doc[if key.version.is_some() {
+            "models"
+        } else {
+            "data"
+        }]
+        .as_array_mut()
+        .ok_or(false)?;
+        if rows.len() > 4096 {
+            return Err(false);
+        }
+        let before = rows.len();
+        let mut filtered = Vec::new();
+        rows.retain(|row| {
+            model_id(row).is_some_and(|id| {
+                if self.is_requested_model_blocked(&key.id, &key.app, id) {
+                    filtered.push(id.to_owned());
+                    return false;
+                }
+                policy
+                    .as_ref()
+                    .and_then(|p| p.request_filter())
+                    .is_none_or(|f| f.allows(id))
+            })
+        });
+        if before != rows.len() {
+            bytes = serde_json::to_vec(&doc).map_err(|_| false)?
+        }
+        let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
+        Ok(Catalog {
+            body: bytes.into(),
+            filtered,
+            etag,
+            updated: Utc::now().timestamp(),
+            when: Instant::now(),
+        })
+    }
+
+    pub(crate) async fn refresh_active_catalogs(&self, config: &Config, active: HashSet<String>) {
+        let ids = {
+            let mut scopes = self.catalogs.scopes.lock().await;
+            scopes.retain(|_, (_, _, at)| at.elapsed().as_secs() < MAX_AGE);
+            scopes.keys().cloned().collect::<Vec<_>>()
+        };
+        stream::iter(ids)
+            .for_each_concurrent(4, |id| {
+                let active = &active;
+                async move {
+                    if self.catalog_online(&id, active).await.unwrap_or(false) {
+                        self.maintain_catalogs(config, &id).await;
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn maintain_catalogs(&self, config: &Config, id: &str) {
+        for app in APPS {
+            let version = (app == "codex").then_some("0.177.0");
+            if let Some(key) = self.catalog_key(id, app, version).await {
+                self.catalog_read(config, &key, Read::Maintain).await;
+            }
+        }
+        let active = self
+            .catalogs
+            .slots
+            .lock()
+            .await
+            .keys()
+            .filter(|k| k.id == id && k.app == "codex" && k.version.as_deref() != Some("0.177.0"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in active {
+            if self
+                .catalog_key(id, "codex", key.version.as_deref())
+                .await
+                .as_ref()
+                == Some(&key)
+            {
+                self.catalog_read(config, &key, Read::Maintain).await;
+            }
+        }
+    }
+
+    pub(crate) async fn cached_models(
+        &self,
+        config: &Config,
+        id: &str,
+        email: &str,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Option<Response> {
+        let (app, version) = variant(path, headers)?;
+        let key = self.catalog_key(id, app, version).await?;
+        let Some(value) = self.catalog_read(config, &key, Read::User).await else {
+            // A rejected control read cannot authorize a stale response. Defer
+            // to the original per-user endpoint for its normal error semantics.
+            return None;
+        };
+        if !matches!(
+            self.user_can_invoke_share(email, id, Some(app)).await,
+            Ok(true)
+        ) {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+        tracing::info!(
+            share_id = id,
+            app,
+            age_seconds = value.when.elapsed().as_secs(),
+            "Share model catalog served"
+        );
+        let mut response = if headers
+            .get("if-none-match")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|s| s.trim().trim_start_matches("W/") == value.etag)
+            }) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            ([("content-type", "application/json")], value.body.clone()).into_response()
+        };
+        response
+            .headers_mut()
+            .insert("etag", value.etag.parse().ok()?);
+        response
+            .headers_mut()
+            .insert("cache-control", "private, no-cache".parse().ok()?);
+        Some(response)
+    }
+}
+
+fn model_id(row: &Value) -> Option<&str> {
+    row.get("slug")
+        .or_else(|| row.get("id"))?
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
+}
+
+// The Client projects downstream modes into two compatibility classes (see
+// codex_models::modern_modes). Unknown variants keep the original proxy path.
+fn variant(path: &str, headers: &HeaderMap) -> Option<(&'static str, Option<&'static str>)> {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    if path != "/v1/models" || headers.contains_key("anthropic-version") {
+        return None;
+    }
+    let mut app = None;
+    let mut version = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "app" if app.is_none() => {
+                app = Some(match value.as_ref() {
+                    "codex" => "codex",
+                    "claude" => "claude",
+                    "gemini" => "gemini",
+                    _ => return None,
+                })
+            }
+            "client_version" if version.is_none() => {
+                let mut parts = value.trim_start_matches('v').split('.');
+                let major = parts.next()?.parse::<u32>().ok()?;
+                let minor = parts.next()?.parse::<u32>().ok()?;
+                parts.next()?.parse::<u32>().ok()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                version = Some(if (major, minor) >= (0, 177) {
+                    "0.177.0"
+                } else {
+                    "0.176.0"
+                });
+            }
+            _ => return None,
+        }
+    }
+    let app = app.unwrap_or("codex");
+    if version.is_some() && app != "codex" {
+        return None;
+    }
+    Some((app, version))
+}
+
+// Browser projections are allowlisted. Raw manifests can contain instructions,
+// account metadata and client-specific fields that do not belong on the dashboard.
+fn public_model(row: &Value) -> Option<Value> {
+    let id = model_id(row)?;
+    if row
+        .get("visibility")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v != "list")
+        || row.get("supported_in_api") == Some(&Value::Bool(false))
+    {
+        return None;
+    }
+    let field = |raw: &str, standard: &str| row.get(raw).unwrap_or(&row[standard]);
+    let levels = field("supported_reasoning_levels", "reasoningEfforts")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("effort").unwrap_or(v).as_str())
+        .filter(|v| v.len() < 32)
+        .take(12)
+        .collect::<Vec<_>>();
+    let modalities = field("input_modalities", "inputModalities")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| matches!(*s, "text" | "image" | "audio" | "video"))
+        .collect::<Vec<_>>();
+    Some(json!({
+        "id": id,
+        "contextWindow":field("context_window","contextWindow").as_u64(),
+        "maxOutput":field("max_output_tokens","maxOutputTokens").as_u64(),
+        "reasoning":levels,
+        "defaultReasoning":field("default_reasoning_level","defaultReasoningEffort").as_str().filter(|s|levels.contains(s)),
+        "inputs":modalities,
+        "tools":field("supports_tools","supportsTools").as_bool().or_else(||row["supports_parallel_tool_calls"].as_bool().filter(|v|*v))
+    }))
+}
+
+impl AppStore {
+    pub(crate) async fn catalog_online(
+        &self,
+        id: &str,
+        active: &HashSet<String>,
+    ) -> Result<bool, AppError> {
+        let conn = self.conn.lock().await;
+        let domain = conn
+            .query_row(
+                "SELECT COALESCE(subdomain,'') FROM shares WHERE share_id=?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .ok_or_else(|| AppError::NotFound("Share not found".into()))?;
+        Ok(active.contains(&domain))
+    }
+
+    pub(crate) async fn browser_catalog(
+        &self,
+        config: &Config,
+        id: &str,
+        email: Option<&str>,
+        manual: bool,
+        online: bool,
+    ) -> Result<Value, AppError> {
+        let owner = if let Some(email) = email {
+            self.lookup_share_owner_email(id)
+                .await?
+                .is_some_and(|o| o.eq_ignore_ascii_case(email))
+        } else {
+            false
+        };
+        let mut apps = Vec::new();
+        for app in APPS {
+            let version = (app == "codex").then_some("0.177.0");
+            let Some(key) = self.catalog_key(id, app, version).await else {
+                continue;
+            };
+            let allowed = if let Some(email) = email {
+                self.user_can_invoke_share(email, id, Some(app)).await?
+            } else {
+                false
+            };
+            let mode = if !online {
+                Read::Peek
+            } else if manual {
+                Read::Manual
+            } else if allowed {
+                Read::User
+            } else {
+                Read::Peek
+            };
+            let Some(value) = self.catalog_read(config, &key, mode).await else {
+                apps.push(json!({"app":app,"state":"pending","models":[]}));
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<Value>(&value.body) else {
+                continue;
+            };
+            let rows = doc[if version.is_some() { "models" } else { "data" }]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(public_model)
+                .collect::<Vec<_>>();
+            let mut group = json!({
+                "app":app, "updatedAt":value.updated,
+                "state":if online && value.when.elapsed().as_secs()<TTL {"ready"} else {"stale"},
+                "models":rows
+            });
+            if owner
+                && let Some(handle) = self.catalogs.slot(&key, Read::Peek).await
+                && let Ok(slot) = handle.try_lock()
+            {
+                group["filtered"] = json!(value.filtered);
+                group["cache"] = json!({"reads":slot.reads,"hits":slot.hits,"refreshes":slot.refreshes,"errors":slot.errors});
+            }
+            apps.push(group);
+        }
+        Ok(
+            json!({"shareId":id,"apps":apps,"supported":self.catalogs.scopes.lock().await.contains_key(id)}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn separates_wire_shapes_and_bypasses_ambiguous_requests() {
+        let h = HeaderMap::new();
+        assert_eq!(variant("/v1/models", &h), Some(("codex", None)));
+        assert_eq!(
+            variant("/v1/models?client_version=0.177.3", &h),
+            Some(("codex", Some("0.177.0")))
+        );
+        assert_eq!(
+            variant("/v1/models?client_version=0.176.9", &h),
+            Some(("codex", Some("0.176.0")))
+        );
+        for path in [
+            "/v1/models?app=codex&app=claude",
+            "/v1/models?expectedProviderId=old",
+            "/v1/models?client_version=bogus",
+            "/v1beta/models",
+        ] {
+            assert!(variant(path, &h).is_none());
+        }
+    }
+    #[test]
+    fn only_discloses_listed_capabilities() {
+        assert!(public_model(&json!({"slug":"hidden","visibility":"hide"})).is_none());
+        let out = public_model(&json!({
+            "slug":"one", "base_instructions":"private", "account":"private",
+            "input_modalities":["image"],
+            "supported_reasoning_levels":[{"effort":"low","description":"private"}]
+        }))
+        .unwrap();
+        assert_eq!(out["reasoning"][0], "low");
+        assert!(!out.to_string().contains("private"));
+    }
+    #[test]
+    fn idle_warmup_and_retry_limits() {
+        let mut slot = Slot::default();
+        assert!(slot.should_fetch(Read::Maintain));
+        assert!(!slot.should_fetch(Read::Peek));
+        slot.attempt = Some(Instant::now());
+        assert!(!slot.should_fetch(Read::Manual));
+        slot.attempt = Some(Instant::now() - Duration::from_secs(1000));
+        assert!(!slot.should_fetch(Read::Maintain));
+        slot.used = Some(Instant::now());
+        assert!(slot.should_fetch(Read::Maintain));
+        slot.value = Some(Arc::new(Catalog {
+            when: Instant::now() - Duration::from_secs(TTL + 1),
+            body: Bytes::new(),
+            filtered: vec![],
+            etag: String::new(),
+            updated: 0,
+        }));
+        assert!(!slot.should_fetch(Read::User));
+        assert!(slot.should_fetch(Read::Maintain));
+        Arc::get_mut(slot.value.as_mut().unwrap()).unwrap().when =
+            Instant::now() - Duration::from_secs(MAX_AGE + 1);
+        assert!(slot.should_fetch(Read::User));
+    }
+}

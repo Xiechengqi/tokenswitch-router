@@ -1,5 +1,6 @@
 "use client";
 
+import { MarketCatalogButton } from "../share-catalog-panel";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import * as React from "react";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
@@ -379,6 +380,8 @@ export function MarketShareCard({
         )}>
           {occupancyLabel}
         </strong>
+        <MarketCatalogButton listing={listing} />
+
         {!listing.shareOnline ? (
           <span className="min-w-0 truncate text-rose-700" title={t("shareMarket.catalog.offlineHint")}>
             {t("shareMarket.catalog.offlineHint")}

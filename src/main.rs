@@ -697,6 +697,25 @@ async fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
+    // Catalog discovery must not delay the health and market runtime sweep.
+    let catalog_store = runtime_store.clone();
+    let catalog_proxy = runtime_proxy.clone();
+    let catalog_config = runtime_config.clone();
+    let catalog_task = spawn_background_task(
+        "Share catalog refresh",
+        background_shutdown_rx.clone(),
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let active = catalog_proxy.active_subdomains().await;
+                catalog_store
+                    .refresh_active_catalogs(&catalog_config, active.into_iter().collect())
+                    .await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        },
+    );
     let runtime_task = spawn_background_task(
         "Share runtime refresh",
         background_shutdown_rx.clone(),
@@ -1104,6 +1123,7 @@ async fn main() -> Result<()> {
         ("IP blacklist logger", ip_blacklist_log_task),
         ("route health probe", probe_task),
         ("Share runtime refresh", runtime_task),
+        ("Share catalog refresh", catalog_task),
         ("Share model health", model_health_task),
         ("Share request log recovery", request_log_recovery_task),
         ("Share listing usage rollup", usage_rollup_task),

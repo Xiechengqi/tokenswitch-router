@@ -5125,6 +5125,17 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .clone();
         return client_banned_response(remaining, "share", Some(&capture));
     }
+    // Model discovery shares only the Client-approved catalog after edge auth and bans.
+    if method == axum::http::Method::GET
+        && path == "/v1/models"
+        && let (Some(id), Some(email)) = (route.share_id.as_deref(), api_user_email.as_deref())
+        && let Some(response) = state
+            .store
+            .cached_models(&state.config, id, email, &path_and_query, &parts.headers)
+            .await
+    {
+        return response;
+    }
     // Request moderation (docs/routing/router-request-moderation-plan.md): after the
     // caller, ACL and bans are settled, before model blocks, permits and the
     // upstream send. A unified-API candidate was already judged there.

@@ -1,4 +1,5 @@
 "use client";
+import { ShareCatalogPanel } from "../share-catalog-panel";
 import {ShareProtection} from "./share-protection";
 import { needsGrantCapabilityReview, prepareGrantSettingsAttempt, prepareSettingsAttempt, type SettingsAttempt } from "@/lib/share-grant-capabilities";
 
@@ -635,6 +636,8 @@ export function ShareEditFormBody({
         onDescriptionChange={form.onDescriptionChange}
         onDraftChange={form.onDraftChange}
       />
+
+      <ShareCatalogPanel share={share} editable />
 
       <ShareAccessQuotaSection
         t={t}

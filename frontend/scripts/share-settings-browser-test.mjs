@@ -154,6 +154,11 @@ try {
   let reviews = 0;
   await page.route("**/v1/**", async route => {
     const request = route.request();
+    if (request.url().endsWith("/v1/shares/share-1/models")) {
+      return route.fulfill({json:{ shareId:"share-1", supported:true, apps:[{
+        app:"codex",state:"ready",updatedAt:1700000000,models:Array.from({length:7},(_,i)=>({id:"catalog-"+i,contextWindow:128000,reasoning:["low","high"]})),
+      }] }});
+    }
     if (request.method() === "PATCH") {
       const input = request.postDataJSON();
       writes.push(input);
@@ -348,6 +353,15 @@ try {
   mode = "applied";
   await page.evaluate(() => window.fullDialog());
   await page.getByRole("dialog").waitFor();
+  const catalogSearch = page.getByRole("searchbox", { name:"Search model IDs" });
+  await catalogSearch.waitFor({timeout:5000});
+  assert.equal(await page.getByText("catalog-6", {exact:true}).count(),0);
+  await page.getByRole("button",{name:"Show all 7 models"}).click();
+  await catalogSearch.fill("catalog-6");
+  await page.getByText("catalog-6",{exact:true}).click();
+  await page.getByText("low / high",{exact:true}).waitFor();
+  await catalogSearch.fill("");
+  console.log("PASS Share model catalog expands, searches and shows model capabilities");
   await page.clock.runFor(1000);
   await page.getByRole("button", { name: "Batch edit", exact: true }).click({ timeout: 5000 }).catch(async error => {
     console.error(await page.locator("body").innerText());

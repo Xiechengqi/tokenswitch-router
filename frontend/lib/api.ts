@@ -1978,3 +1978,11 @@ export async function getShareRequestMetering(shareId: string, requestId: string
   if (!sameLoginContext(started, readAuthState())) throw new DOMException("Sign-in session changed", "AbortError");
   return parseRequestMetering(result, shareId, requestId);
 }
+
+export async function getShareCatalog(shareId: string, refresh: boolean, signal: AbortSignal) {
+  return parseJson<import("./share-catalog").ShareCatalog>(
+    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/models`, {
+      method: refresh ? "POST" : "GET", cache: "no-store", signal,
+    }),
+  );
+}

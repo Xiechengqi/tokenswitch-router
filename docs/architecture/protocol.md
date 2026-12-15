@@ -656,6 +656,7 @@ Router 经隧道拉取 share 侧运行时数据。Server 需实现:
 | `GET /_share-router/health` | 健康探测(`probe_tunnel_route_health`,`src/main.rs:1532`) |
 | `GET /_share-router/request-logs` | 请求日志拉取 |
 | `GET /_share-router/share-runtime` | share 运行时状态(额度、用量、模型健康) |
+| `GET /_share-router/model-catalog` | 已绑定 Share 的模型目录，签名覆盖完整查询串 |
 | `POST /_share-router/model-health` | 单 Share、单 App 实时模型探测；Server 保留,当前 Router 不再调用 |
 | `POST /_share-router/model-health/batch` | 模型健康批协议 v1,仅用于滚动升级回退 |
 | `POST /_share-router/model-health/batch-v2` | 当前模型健康批协议 v2;同一 installation 最多 256 个目标 |
@@ -772,6 +773,16 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 ---
 
+### 8.4 Share 模型目录
+
+Client 在已签名的 `share-runtime` 响应头中以 `x-tokenswitch-catalog-scope` 声明可共享目录版本。该值包含绑定、配置、供应商及账号身份代际的摘要。Router 经原 Share 隧道请求 `GET /_share-router/model-catalog?shareId=…&app=…&providerId=…&scope=…`，Codex 原生菜单另带 `version`。Client 校验控制签名、入口 Share 和绑定，使用 Share 所有者身份调用现有目录读取逻辑，回源完成时再次核对版本。供应商凭据只在 Client 使用。
+
+Router 在完成调用方认证、授权和封禁检查后，允许直连和单通配路由共用同一份 `GET /v1/models` 缓存。缓存隔离安装、Share、App、绑定、策略、过滤版本及协议格式。Codex 菜单按 Client 的 0.177.0 模式兼容边界分组。普通 OpenAI 列表独立存储。旧 Client 未声明版本、发现失败、附带绑定校验参数、带 `anthropic-version` 的请求、原生 Gemini 路径和未知参数均保留原转发逻辑。缓存命中可按 ETag 返回 304，响应使用 `private, no-cache`。
+
+每个 Router 进程最多保存 96 个目录，每个响应上限 2 MiB、4096 条。同一目录同时最多一次控制回源，首次收到运行时版本后预热，缓存有效期 15 分钟，30 分钟没有访问后停止主动刷新。过期后再次访问时，在配置和权限仍有效的前提下可先返回一小时内的旧目录，由每 30 秒运行的后台任务刷新。刷新超时为 15 秒，失败退避依次为 30、60、300 秒。临时网络错误或 429、502、504 时，仅在版本仍有效的情况下允许使用一小时以内的快照。距运行时版本确认超过 11 分钟停止复用，权限和配置变更按 Router 已接收的最新状态判断。
+
+浏览器通过 `GET /v1/shares/{shareId}/models` 读取公开的模型 ID 与能力摘要。匿名和无调用权限的访问只读缓存。所有者可用同路径 POST 请求刷新，最近 30 秒内刷新过的目录复用结果。弹窗只展示有证据的模型能力，市场还按发布策略过滤。目录查询不等于模型健康探测。Client 为普通模型列表查询保留请求审计，跳过推理用量终结，避免补写 `Unresolved route`。
+
 ## 9. 用户统一模型入口
 
 每个 Router 区域保留 `api.<tunnel_domain>` 作为所有用户共用的可选推理入口。它与 `<share-subdomain>.<tunnel_domain>` 直连并存，不创建第三种 tunnel，也不改变 Server 协议。`api` 是 namespace 保留标签，不能被 Client / Share claim。
@@ -870,7 +881,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 **有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 只含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
 
-**透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，由目标 Share 返回其真实 catalog，Router 不解析、不重排、不合成 envelope。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
+**透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，按第 8.4 节读取目标 Share 的真实目录，并应用 Router 模型限制。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
 Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `models[].slug` 选择模型。生成的连接配置显式指定与推理同源、同 Agent 路径的 `model_catalog_url`，例如 `https://<统一入口>/agent/codex/v1/models`。连接示例使用 `web_search = "disabled"`，纯文本 Share 可直接完成 CLI 请求。需要托管搜索时，可在 Share 已授权该能力后启用。单通配可获得绑定 Share 按策略发布的菜单。直连 Share 的地址为 `https://<Share 主机>/v1/models`。省略版本的 OpenAI SDK 请求仍读取 `data[].id`。
 

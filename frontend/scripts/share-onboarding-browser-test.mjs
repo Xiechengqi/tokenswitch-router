@@ -33,7 +33,7 @@ Object.assign(share, {
 globalThis.testShare = share;
 function Catalog() {
   const listing = { ...share, id:"l", ownerEmail:"seller@example.org", status:"active", shareOnline:true,
-    supportedApps:[], appCapabilities:[], reliability:{onlineRate24h:100,observedMinutes24h:1436,observationCoverage24h:99.72}, performance:{},
+    supportedApps:["codex"], appCapabilities:[{app:"codex",modelMode:"passthrough",providerFamily:"other",legacyBlockedModels:["hidden-model"]}], reliability:{onlineRate24h:100,observedMinutes24h:1436,observationCoverage24h:99.72}, performance:{},
     seats:[{id:"seat", position:1, status:"available", isFree:true, canRent:true, eligibility:{allowed:true}}] };
   return <ClientShareMarketProvider catalog onChanged={()=>{}}>
     <ShareMarketBuyerCatalog authed catalog={{listings:[listing]}} onChanged={()=>{}}/>
@@ -142,6 +142,9 @@ try {
     const entry = {shareId:"s1",entryKind:"rental",rentalState:"ready",vacantSeats:1,subdomain:"rented",resourceState:"listed"};
     if (path.endsWith("/client-rental-contexts") || path.endsWith("/client-entries"))
       return json({items:purchases > 6 ? [entry] : [],nextCursor:null});
+    if (path === "/v1/shares/s1/models") return json({
+      shareId:"s1",supported:true,apps:[{app:"codex",state:"ready",models:[{id:"catalog-test"},{id:"hidden-model"}]}],
+    });
     const lease = {id:"sub1",shareId:"s1",seatId:"seat",seatPosition:1,status:"active_free",isFree:true,
         ownerEmail:"seller@example.org",canRelease:false,canTerminateImmediately:false,subdomain:"rented",updatedAt:new Date().toISOString()};
     const past = { ...lease, id:"past", subdomain:"past", status:"released", releasedAt:lease.updatedAt };
@@ -314,6 +317,14 @@ try {
   initial = "ready";
   pricing = "free";
   await page.goto("https://router.test/share-market/?view=catalog");
+  await page.locator("#share-market-catalog-s1").getByRole("button",{name:"Models",exact:true}).click();
+  const modelDialog=page.getByRole("dialog");
+  await modelDialog.getByText("catalog-test",{exact:true}).waitFor();
+  assert.equal(await modelDialog.getByText("hidden-model",{exact:true}).count(),0);
+  await modelDialog.getByRole("button",{name:"Copy catalog-test"}).click();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()),"catalog-test");
+  await page.keyboard.press("Escape");
+  await modelDialog.waitFor({state:"hidden"});
   await checkAvailability(page.locator("#share-market-catalog-s1"), false);
   dashboardShares = [await page.evaluate(() => globalThis.testShare)];
   dashboardGate = Promise.withResolvers();

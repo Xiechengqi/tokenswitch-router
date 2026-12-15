@@ -666,6 +666,10 @@ pub fn router(state: ServerState) -> Router {
             get(list_share_image_generation_request_logs),
         )
         .route(
+            "/v1/shares/:share_id/models",
+            get(share_catalog).post(share_catalog),
+        )
+        .route(
             "/v1/shares/:share_id/recent-errors",
             get(list_share_recent_errors),
         )
@@ -11643,6 +11647,32 @@ async fn list_share_request_logs(
         next_cursor: page.next_cursor,
         has_more: page.has_more,
     }))
+}
+
+async fn share_catalog(
+    State(state): State<ServerState>,
+    method: Method,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let manual = method == Method::POST;
+    let email = if manual {
+        Some(require_share_owner(&state, &headers, &id).await?)
+    } else {
+        resolve_router_session(&state, &headers)
+            .await?
+            .map(|s| s.email)
+    };
+    let active = state.proxy.active_subdomains().await;
+    let online = state
+        .store
+        .catalog_online(&id, &active.into_iter().collect())
+        .await?;
+    let catalog = state
+        .store
+        .browser_catalog(&state.config, &id, email.as_deref(), manual, online)
+        .await?;
+    Ok(protection_response(catalog))
 }
 
 async fn list_share_recent_errors(

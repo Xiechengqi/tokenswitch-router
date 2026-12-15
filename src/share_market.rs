@@ -1754,7 +1754,7 @@ fn app_provider_candidates<'a>(
     }
 }
 
-fn provider_auth_failed(health: Option<&crate::models::ShareProviderHealth>) -> bool {
+pub(crate) fn provider_auth_failed(health: Option<&crate::models::ShareProviderHealth>) -> bool {
     health.is_some_and(|health| {
         matches!(health.last_status_code, Some(401 | 403))
             || health.reason.as_deref().is_some_and(|reason| {

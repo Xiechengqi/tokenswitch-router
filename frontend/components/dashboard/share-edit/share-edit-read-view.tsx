@@ -1,4 +1,5 @@
 "use client";
+import { ShareCatalogPanel } from "../share-catalog-panel";
 import {ShareProtection} from "./share-protection";
 
 import { useAuth } from "@/components/auth/auth-provider";
@@ -139,6 +140,8 @@ export function ShareEditReadView({
         <ShareProviderPolicies share={share} t={t} />
         <ShareRequestedModelBlocksPanel shareId={share.shareId} editable={false} t={t} />
       </ShareEditSection>
+
+      <ShareCatalogPanel share={share} />
 
       {shareApp ? (
         <ShareAccessQuotaSection

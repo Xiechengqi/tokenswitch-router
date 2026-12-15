@@ -110,6 +110,7 @@ use crate::registration_admission::{
 mod browser_sessions;
 mod client_identities;
 pub use client_identities::ClientIdentityRecoveryRequest;
+pub(crate) mod catalog;
 pub(crate) mod client_chat;
 pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
@@ -1039,6 +1040,7 @@ fn build_dashboard_country_aggregation(
 
 #[derive(Clone)]
 pub struct AppStore {
+    pub(crate) catalogs: Arc<catalog::Catalogs>,
     metrics_enabled: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
@@ -1894,6 +1896,7 @@ impl AppStore {
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
+            catalogs: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -2165,6 +2168,7 @@ impl AppStore {
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
+            catalogs: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -17060,11 +17064,20 @@ pub async fn fetch_share_runtime_snapshot_from_route(
         )));
     }
 
+    let scope = response
+        .headers()
+        .get(catalog::SCOPE)
+        .and_then(|s| s.to_str().ok())
+        .map(str::to_owned);
     let snapshot = response
         .json::<ShareRuntimeSnapshotResponse>()
         .await
         .map_err(|e| AppError::Internal(format!("decode share runtime failed: {e}")))?;
     validate_share_runtime_snapshot_target(&snapshot, share_id)?;
+    store
+        .catalogs
+        .observe(share_id, installation_id, scope)
+        .await;
     Ok(snapshot)
 }
 
@@ -46774,6 +46787,98 @@ pub(crate) mod tests {
             .expect_err("replacement exits on two installations must trip guard");
         assert!(blocked.to_string().contains("replacement_exited"));
 
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn share_catalog_single_flight_public_projection_and_generation_fence() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (store, mut config) = setup_store("catalog-flight").await;
+        insert_installation(&store, "inst-1").await;
+        insert_share(&store, "inst-1", "menu", "127", "active").await;
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE shares SET app_runtimes_json=?1 WHERE share_id='menu'",
+                params![r#"{"codex":{"app":"codex","kind":"test"}}"#],
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.use_localhost = true;
+        config.tunnel_domain = format!("0.0.1:{}", listener.local_addr().unwrap().port());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/_share-router/model-catalog",
+            get(move |h: HeaderMap| {
+                let count = count.clone();
+                async move {
+                    assert!(h.contains_key("x-ctl-signature"));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(StdDuration::from_millis(30)).await;
+                    let body = serde_json::json!({"models":[
+                        {"slug":"test","base_instructions":"private"},
+                        {"slug":"other","visibility":"hide"}
+                    ]});
+                    ([(catalog::SCOPE, "a".repeat(64))], Json(body))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = "/v1/models?client_version=0.177.3";
+        let headers = HeaderMap::new();
+        let read = || store.cached_models(&config, "menu", "owner@example.com", path, &headers);
+        assert!(read().await.is_none());
+        store
+            .catalogs
+            .observe("menu", "inst-1", Some("a".repeat(64)))
+            .await;
+        let public = || store.browser_catalog(&config, "menu", None, false, true);
+        assert_eq!(public().await.unwrap()["apps"][0]["state"], "pending");
+        let (one, two) = tokio::join!(read(), read());
+        let response = one.unwrap();
+        assert_eq!(two.unwrap().status(), StatusCode::OK);
+        let mut conditional = HeaderMap::new();
+        conditional.insert("if-none-match", response.headers()["etag"].clone());
+        assert_eq!(
+            store
+                .cached_models(&config, "menu", "owner@example.com", path, &conditional)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let summary = public().await.unwrap();
+        assert_eq!(summary["apps"][0]["models"].as_array().unwrap().len(), 1);
+        assert!(!summary.to_string().contains("private"));
+        assert!(!summary.to_string().contains("cache"));
+        let owner = store
+            .browser_catalog(&config, "menu", Some("owner@example.com"), false, true)
+            .await
+            .unwrap();
+        assert_eq!(owner["apps"][0]["cache"]["refreshes"], 1);
+        assert_eq!(
+            store
+                .cached_models(&config, "menu", "other@example.com", path, &headers)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        store
+            .catalogs
+            .observe("menu", "inst-1", Some("b".repeat(64)))
+            .await;
+        assert_eq!(public().await.unwrap()["apps"][0]["state"], "pending");
+        server.abort();
         let _ = std::fs::remove_file(&config.database.path);
     }
 
