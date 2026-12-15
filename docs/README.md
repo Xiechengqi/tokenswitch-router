@@ -17,6 +17,7 @@
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [overview.md](architecture/overview.md) | 权威 | Router 架构总览、模块职责与术语表。**架构叙述的真值来源** |
+| [request-debug.md](architecture/request-debug.md) | 权威 | Owner 联动调试、协议采集与离线重放 |
 | [protocol.md](architecture/protocol.md) | 权威 | Router 与 Client 线协议契约：SSH 隧道、ctl 方法、IngressContext v2、统一入口 |
 | [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0161 逐条说明 |
 | [password-authentication.md](architecture/password-authentication.md) | 权威 | 密码登录、CLI 改密与限流 |

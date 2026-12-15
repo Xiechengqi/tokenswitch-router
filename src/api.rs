@@ -467,6 +467,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/auth/session/refresh", post(refresh_session))
         .route("/v1/auth/session/logout", post(logout_session))
         .route("/v1/auth/session/me", get(session_me))
+        .route("/v1/admin/debug/*path", axum::routing::any(debug_api))
         .route("/share-api/context", get(share_api_context))
         .route("/v1/ui/context", get(ui_context))
         .route("/share-api/share", get(share_api_share))
@@ -12500,4 +12501,31 @@ async fn admin_edit_resource_prices(
             .edit_resource_prices(input, &session.email)
             .await?,
     ))
+}
+
+async fn debug_api(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    method: axum::http::Method,
+    axum::extract::Path(path): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<crate::debug_capture::Wait>,
+    body: bytes::Bytes,
+) -> Response {
+    if extract_bearer_token(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(actor) = require_owner_session(&state, &headers).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    crate::debug_capture::api(
+        &state.config.data_dir,
+        &actor.email,
+        method,
+        path,
+        query,
+        body,
+        crate::debug_capture::transport_replay,
+    )
+    .await
+    .into_response()
 }

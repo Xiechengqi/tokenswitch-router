@@ -5714,6 +5714,36 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         None
     };
 
+    let debug_capture = match (&live_request_id, &route.share_id, &api_user_email) {
+        (Some(id), Some(share), Some(email))
+            if !is_health_check_request && is_text_metric_request(&method, &path) =>
+        {
+            let capture = crate::debug_capture::begin(
+                &state.config.data_dir,
+                id,
+                share,
+                email,
+                "",
+                parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+            );
+            if capture.enabled() {
+                capture.input(&body);
+                capture.event(
+                    "route",
+                    serde_json::json!({
+                        "shareId":share, "subdomain":route.subdomain, "path":path,
+                        "unified":model_route_dispatch.is_some()
+                    }),
+                );
+            }
+            capture
+        }
+        _ => Default::default(),
+    };
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
         if dispatch.started.load(Ordering::Relaxed)
@@ -5924,7 +5954,16 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // This is critical for SSE (text/event-stream) responses so that
     // downstream clients receive chunks in real time.
     let body_stream = proxy_response_body_stream(
-        upstream.bytes_stream(),
+        upstream.bytes_stream().inspect({
+            let capture = debug_capture.clone();
+            move |chunk| {
+                if let Ok(bytes) = chunk {
+                    capture.chunk("client-response", bytes);
+                } else {
+                    capture.incomplete("client_read_error");
+                }
+            }
+        }),
         is_event_stream
             .then(|| ProxyStreamProtocol::from_path(&path))
             .flatten(),
@@ -5998,7 +6037,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             "proxy request completed"
         );
     }
-    response
+    debug_capture.response(response)
 }
 
 #[derive(Debug, Clone)]

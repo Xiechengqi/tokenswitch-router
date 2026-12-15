@@ -34,3 +34,7 @@
   - Field borders use `border-input` (slate-300), never `border-border` (slate-200).
   - Don't strip the tinted `<Alert>` statuses with `bg-white`, `border-0` or `shadow-*`.
 - When a HeroUI default looks too faint, override it once in `@layer components` in `globals.css`, then add a marker to `scripts/audit/audit-ui-contrast.mjs`. Run `npm run audit:ui-contrast` in `frontend/` before you finish UI work.
+
+## Share 请求调试
+
+根据 [联动调试操作说明](docs/architecture/request-debug.md) 使用 Router 仓库的 `scripts/debug/tokenswitch-debug.mjs`。先用 `doctor` 核对权限和绑定，仅采集授权测试请求。优先检查摘要，原始数据不得提交或输出到公共日志。调试结束后停止会话。

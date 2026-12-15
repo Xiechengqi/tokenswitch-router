@@ -1,4 +1,5 @@
 mod abuse;
+mod debug_capture;
 mod admin;
 mod agent_audit;
 mod agent_detect;
