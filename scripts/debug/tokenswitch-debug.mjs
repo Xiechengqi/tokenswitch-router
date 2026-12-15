@@ -115,7 +115,10 @@ export async function run(args, loadConfig = config, login = connect) {
   } = parseArgs({
     args,
     allowPositionals: true,
-    options: Object.fromEntries(flags.map((k) => [k, { type: "string" }])),
+    options: {
+      ...Object.fromEntries(flags.map((k) => [k, { type: "string" }])),
+      "progress-only": { type: "boolean" },
+    },
   });
   if (unexpected) throw Error("Unexpected argument");
   if (
@@ -140,6 +143,8 @@ export async function run(args, loadConfig = config, login = connect) {
     throw Error(
       "Use doctor, status, start, sessions, requests, wait, inspect, timeline, artifacts, export, replay, extend, stop, stop-all or delete",
     );
+  if (v["progress-only"] && cmd !== "wait")
+    throw Error("--progress-only is a wait filter");
   const cfg = await loadConfig(v.env);
   const peers = [];
   try {
@@ -234,6 +239,12 @@ export async function run(args, loadConfig = config, login = connect) {
         );
         for (const row of rows) {
           after = row.sequence;
+          if (
+            v["progress-only"] &&
+            (!row.captureComplete ||
+              row.summary.diagnosis !== "possible_progress_only_stop")
+          )
+            continue;
           if (
             v["finish-reason"] &&
             row.summary.finishReason !== v["finish-reason"]

@@ -57,7 +57,10 @@ test("the two capture engines match in a paired checkout", async (t) => {
   const client = await readFile(
     root
       ? join(root, "src/debug_capture.rs")
-      : new URL("../../../tokenswitch-client/src/debug_capture.rs", import.meta.url),
+      : new URL(
+          "../../../tokenswitch-client/src/debug_capture.rs",
+          import.meta.url,
+        ),
   ).catch((error) => {
     if (!root && error.code === "ENOENT") return null;
     throw error;
@@ -115,4 +118,27 @@ test("start keeps both sessions authenticated through the second acknowledgement
   });
   await run(["start", "--share", "share"], async () => cfg, login);
   assert.deepEqual(log, ["client", "router", "logout client", "logout router"]);
+});
+
+test("wait --progress-only skips normal stops and incomplete traces", async () => {
+  const signal = { diagnosis: "possible_progress_only_stop" };
+  const login = async () => ({
+    debug: async () => [
+      {
+        sequence: 1,
+        captureComplete: true,
+        summary: { diagnosis: "text_stop_no_published_tools" },
+      },
+      { sequence: 2, captureComplete: false, summary: signal },
+      { sequence: 3, captureComplete: true, summary: signal },
+    ],
+    logout: async () => {},
+  });
+  const row = await run(
+    ["wait", "--session", "example", "--progress-only"],
+    async () => ({}),
+    login,
+  );
+  assert.equal(row.sequence, 3);
+  await assert.rejects(run(["start", "--progress-only"]), /wait filter/);
 });
