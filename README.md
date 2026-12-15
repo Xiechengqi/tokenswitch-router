@@ -28,6 +28,21 @@
 
 同一份数据的 JSON 出口:`GET /v1/public/usage/global?period=24h`(另有 `7d`/`30d`)。响应为纯聚合量——总量、输入/输出/缓存分项、逐模型明细、逐桶趋势、活跃 Share 与 Client 数,不含邮箱、账号或金额。默认返回**全部**模型行,`?models=N` 才截断;跨区域汇总必须先合并再截断,否则长尾模型会被静默丢掉。[发现协议](docs/architecture/protocol.md#14-router-节点发现)
 
+<!-- BEGIN GENERATED AGENT COMPATIBILITY -->
+
+## 供应商与 Agent 客户端兼容性
+
+| 供应商 | <img src="docs/assets/compatibility/claude-code.svg" width="22" height="22" alt=""><br>Claude Code | <img src="docs/assets/compatibility/codex.svg" width="22" height="22" alt=""><br>Codex | <img src="docs/assets/compatibility/workbuddy.svg" width="22" height="22" alt=""><br>WorkBuddy | <img src="docs/assets/compatibility/codebuddy.svg" width="22" height="22" alt=""><br>CodeBuddy Code |
+| :--- | :---: | :---: | :---: | :---: |
+| <img src="docs/assets/compatibility/devin.svg" width="20" height="20" alt="">&nbsp;**Devin** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |
+| <img src="docs/assets/compatibility/workbuddy.svg" width="20" height="20" alt="">&nbsp;**WorkBuddy（中国站）** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  |  |
+
+勾选表示已通过兼容性审核，依据包括请求重放、受控测试或真实环境测试。空白表示尚未确认完整支持。
+
+[查看版本、模型和验证范围](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/coverage.md#agent-client-compatibility) · [全部供应商](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/vendors/README.md)
+
+<!-- END GENERATED AGENT COMPATIBILITY -->
+
 ## 架构一览
 
 ```mermaid

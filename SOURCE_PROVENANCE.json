@@ -18,6 +18,16 @@
   ],
   "vendoredSources": [
     {
+      "id": "readme-product-icons",
+      "repository": "tokenswitch-client (explicit README export)",
+      "scope": ["docs/assets/compatibility"],
+      "license": "MIT",
+      "copyright": "Copyright LobeHub",
+      "technicalInput": false,
+      "notice": "docs/legal/third-party-notices.md",
+      "note": "The Client exports its audited provider icons, product marks from @lobehub/icons-static-svg@1.91.0 and a project-owned check mark. File hashes are in docs/assets/compatibility/manifest.json."
+    },
+    {
       "id": "tokenswitch-provider-presentation-v1",
       "repository": "tokenswitch-client (reviewed, explicit frozen release export)",
       "license": "MIT (catalog and LobeHub assets)",

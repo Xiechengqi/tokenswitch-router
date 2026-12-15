@@ -36,6 +36,7 @@ jobs:
           node scripts/audit/audit-provider-icon-provenance.mjs
           node scripts/audit/audit-brand-name.mjs
           node scripts/audit/audit-docs-index.mjs
+          node --test scripts/audit/readme-compatibility.test.mjs
           bash scripts/ci/test-client-installer.sh
           node --test scripts/audit/source-provenance.test.mjs scripts/audit/provider-icon-provenance.test.mjs scripts/audit/provider-presentation.test.mjs scripts/audit/share-contract-versions.test.mjs scripts/ci/ci.test.mjs
 
