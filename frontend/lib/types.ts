@@ -1108,6 +1108,7 @@ export type ShareRequestLogsPage = {
 };
 
 export type ShareRecentError = {
+  requestSource?: string;
   id: string;
   shareId: string;
   requestId?: string;
@@ -1130,6 +1131,14 @@ export type ShareRecentError = {
 
 export type ShareRecentErrorsResponse = {
   errors: ShareRecentError[];
+  // Older Routers only return errors.
+  mode?: "history" | "recent";
+  canViewErrorHistory?: boolean;
+  retentionDays?: number;
+  availableStatusCodes?: number[];
+  pageCursor?: string;
+  nextCursor?: string;
+  hasMore?: boolean;
 };
 
 export type ShareRequestedModelBlocks = {

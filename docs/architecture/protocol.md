@@ -756,7 +756,24 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - `not_applicable` 不代表 token 为零；Image/Video 卡片不得渲染 token grid。`GET /v1/shares/:id/request-logs?requestKind=text|image|video` 在分页前过滤，并排除 `isHealthCheck=true` 记录。Dashboard 侧边栏以三个 Tab 读取同一接口；Image Tab 可用同一个 canonical `requestId` 关联旧图片结果表中的受控预览 URL。
 - `GET /v1/shares/:id/request-logs` 可组合 `requestId` 精确匹配与 `from`、`until` 两个 Unix 秒时间边界，按 `created_at` 取左闭右开区间。时间不能为负，提供两端时须满足 `from < until`。先按当前安装实例、Share、时间和既有条件筛选，再按创建时间及请求 ID 倒序分页。下一页沿用原筛选和返回的游标。接口只查 Router 本地保留的日志，继续隐藏会话 ID 并按访问者身份遮罩邮箱。无结果不能证明 Client 没有历史用量。
 - Router 仍通过签名接口补拉。每页日志和游标在同一事务内提交，再次核对 Share 归属。导出序号只在同一安装实例内单调前进。跨安装实例或跨 Share 的请求 ID 冲突会拒绝整批。Router 的 `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` 默认 30 天，确认收到某个修订不授权清除 Client 账本或原始证据。
-- `GET /v1/shares/:id/recent-errors` 是公开只读接口，返回该 Share 最近 3 条已提交 HTTP 状态的非 2xx 快照（文本/图片共用槽位）。响应体按原样保存，截断仅发生在 8192 字节并追加 `...`。Owner/admin 看到完整 caller email；匿名与非 owner 看到 `mask_email` 后的邮箱。本接口不返回请求体、Authorization 或 IP，也不改写 `share_request_logs`。
+
+#### Share 异常请求
+
+`GET /v1/shares/:id/recent-errors` 读取 Router 本地保留的、调用方认证成功后的 LLM API 非 2xx 响应快照。文本和图片共用时间线，包含控制台连接测试和 Router 本地推理错误。认证失败、健康探测和 HTTP 200 后的流中断不在此范围。该接口不写入请求计量日志。
+
+| 请求 | 行为 |
+|---|---|
+| 无参数 | 兼容旧版，最多返回最新 3 条 |
+| `view=auto` | 有权限时返回历史首页，其他用户返回最近 3 条 |
+| `view=history` 或指定任一查询条件 | 每次校验历史权限。未登录返回 401，无权限返回 403 |
+| `statusCode` | 精确匹配一个三位非 2xx 状态码，在分页之前过滤 |
+| `limit` | 历史模式默认 10，允许 1–50 |
+| `cursor` | 下一页用 `nextCursor`，返回已浏览页用该页的 `pageCursor`。保持相同 Share、归属和状态码条件。无效参数返回 400 |
+
+- Router Owner 和 Router 管理员可查该 Share 保留期内的全部记录。当前 Share Owner 及该 Share 已生效且未到期的市场租户（`active_free`、`active_prepaid`、`active_postpaid`）可查当前归属期间所有调用方的记录。租户按登录账号 ID、安装实例和租约核对。公开调用权限、单独的手动授权、待开通、暂停或已释放的租约均不赋予历史查询权。
+- 返回 `mode`、`canViewErrorHistory` 和按 `capturedAt`、`id` 倒序排列的 `errors`。历史响应附 `retentionDays`、`hasMore` 和可用游标，首次查询还附整个可见范围的 `availableStatusCodes`。最近 3 条模式不披露额外统计和游标。响应使用 `Cache-Control: private, no-store`。
+- 仅 Router Owner、Router 管理员和当前 Share Owner 看到完整调用方邮箱。路径省略查询串，正文对已知凭据和联系方式脱敏，采集上限 8192 字节。截断标记为 `bodyTruncated`，SSE 响应仅记录 `sse_not_buffered`。不保存请求正文、认证头和 IP。
+- `TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS` 默认 3 天，范围 1–365，重启后生效。查询立即排除过期记录，后台分批清理。升级保留原有快照，旧版本已删除的正文无法恢复。Share 删除时移除对应快照。归属变化隔离新旧记录，延迟写入需核对请求开始时的归属。
 
 #### 管理端 LLM 指标
 

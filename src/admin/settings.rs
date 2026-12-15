@@ -1884,6 +1884,19 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         tier: SettingsTier::Essential,
     },
     SettingsField {
+        key: "TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS",
+        label: "Share error history retention (days)",
+        group: "Retention",
+        field_type: FieldType::Int,
+        required: false,
+        restart_required: true,
+        default: Some("3"),
+        description: "Keep Share error snapshots and response bodies for this many days (1-365).",
+        placeholder: Some("3"),
+        dynamic_group: None,
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
         key: "TOKENSWITCH_ROUTER_SERVER_LOG_RETENTION_DAYS",
         label: "Server log retention (days)",
         group: "Retention",
@@ -2628,7 +2641,8 @@ fn constraints_for_field(key: &str) -> FieldConstraints {
         "TOKENSWITCH_ROUTER_LEASE_RETENTION_SECS"
         | "TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS" => Some((60.0, 31_536_000.0)),
         "TOKENSWITCH_ROUTER_PAUSED_SHARE_STALE_SECS" => Some((60.0, 2_592_000.0)),
-        "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS" => Some((1.0, 365.0)),
+        "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS"
+        | "TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS" => Some((1.0, 365.0)),
         "TOKENSWITCH_ROUTER_SERVER_LOG_RETENTION_DAYS" => Some((1.0, 90.0)),
         "TOKENSWITCH_ROUTER_SERVER_LOG_MAX_TOTAL_MIB" => Some((16.0, 1_048_576.0)),
         "TOKENSWITCH_ROUTER_CLIENT_STALE_SECS" => Some((60.0, 604_800.0)),
@@ -3612,10 +3626,13 @@ fn normalize_value(field: &SettingsField, raw: &str) -> Result<Option<String>, A
                     constraints.max.unwrap_or(f64::MAX),
                 )));
             }
-            if field.key == "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS"
-                && !(i64::from(MIN_REQUEST_LOG_RETENTION_DAYS)
-                    ..=i64::from(MAX_REQUEST_LOG_RETENTION_DAYS))
-                    .contains(&value)
+            if matches!(
+                field.key,
+                "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS"
+                    | "TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS"
+            ) && !(i64::from(MIN_REQUEST_LOG_RETENTION_DAYS)
+                ..=i64::from(MAX_REQUEST_LOG_RETENTION_DAYS))
+                .contains(&value)
             {
                 return Err(AppError::BadRequest(format!(
                     "{} must be between {} and {}, got: {value}",
@@ -5113,11 +5130,16 @@ mod tests {
 
     #[test]
     fn request_history_retention_enforces_supported_range() {
-        let field = field_by_key("TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS").unwrap();
-        assert!(normalize_value(field, "0").is_err());
-        assert_eq!(normalize_value(field, "1").unwrap(), Some("1".into()));
-        assert_eq!(normalize_value(field, "365").unwrap(), Some("365".into()));
-        assert!(normalize_value(field, "366").is_err());
+        for key in [
+            "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS",
+            "TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS",
+        ] {
+            let field = field_by_key(key).unwrap();
+            assert!(normalize_value(field, "0").is_err());
+            assert_eq!(normalize_value(field, "1").unwrap(), Some("1".into()));
+            assert_eq!(normalize_value(field, "365").unwrap(), Some("365".into()));
+            assert!(normalize_value(field, "366").is_err());
+        }
     }
 
     #[test]
@@ -6105,8 +6127,8 @@ mod tests {
     #[test]
     fn settings_contract_places_every_field_in_one_section() {
         let schema = schema_response();
-        assert_eq!(SETTINGS_FIELDS.len(), 135);
-        assert_eq!(schema.fields.len(), 135);
+        assert_eq!(SETTINGS_FIELDS.len(), 136);
+        assert_eq!(schema.fields.len(), 136);
         assert_eq!(schema.categories.len(), SettingsCategory::ALL.len());
         assert!(
             SETTINGS_FIELDS
@@ -6647,6 +6669,7 @@ mod tests {
             cleanup_interval_secs: 300,
             lease_retention_secs: 24 * 60 * 60,
             request_log_retention_days: 30,
+            share_error_retention_days: crate::config::DEFAULT_SHARE_ERROR_RETENTION_DAYS,
             client_stale_secs: 60 * 60,
             client_installation_retention_secs: 6 * 60 * 60,
             paused_share_stale_secs: 60 * 60,

@@ -550,6 +550,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (163, include_str!("../schema/0163_share_onboarding.sql")),
     (164, include_str!("../schema/0164_client_onboarding.sql")),
     (165, include_str!("../schema/0165_share_protection.sql")),
+    (166, include_str!("../schema/0166_share_error_history.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1102,6 +1103,53 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_166_preserves_error_snapshots_and_isolates_later_owners() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 165);
+        conn.execute_batch(
+            "INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,
+                                app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at)
+             VALUES('s','pool','install','s','owner@example.com','codex',-1,0,0,'active','2026-12-01','2099-01-01','2026-12-01');
+             INSERT INTO share_request_error_snapshots
+                (id,share_id,captured_at,status_code,body_text,body_capture_reason)
+             VALUES('old','s','2026-12-02T00:00:00+00:00',429,'busy','buffered');",
+        )
+        .unwrap();
+        upgrade_schema_through(&conn, 166);
+        let visible = || {
+            conn.query_row(
+                "SELECT count(*) FROM share_request_error_snapshots e JOIN shares s USING (share_id)
+                 WHERE e.history_scope=s.error_history_scope AND e.body_text='busy'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(visible(), 1);
+        conn.execute(
+            "UPDATE shares SET owner_email='OWNER@example.com',installation_id='install'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(visible(), 1);
+        conn.execute("UPDATE shares SET owner_email='next@example.com'", [])
+            .unwrap();
+        assert_eq!(visible(), 0);
+        conn.execute("UPDATE shares SET owner_email='owner@example.com'", [])
+            .unwrap();
+        assert_eq!(visible(), 0);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM share_request_error_snapshots",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

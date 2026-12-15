@@ -10827,12 +10827,6 @@ struct ShareRequestLogsResponse {
     has_more: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ShareRecentErrorsResponse {
-    errors: Vec<crate::store::ShareRequestErrorSnapshot>,
-}
-
 #[derive(Debug, Deserialize)]
 struct ImageGenerationResultQuery {
     token: Option<String>,
@@ -11679,29 +11673,30 @@ async fn list_share_recent_errors(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(share_id): Path<String>,
-) -> Result<Json<ShareRecentErrorsResponse>, AppError> {
-    let share = state
-        .store
-        .get_share_for_test(&share_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("share not found".into()))?;
-    let viewer_email = extract_session_email(&state, &headers).await?;
-    let is_admin = {
-        let dynamic = state.dynamic.read().await;
-        viewer_email
-            .as_deref()
-            .is_some_and(|email| dynamic.is_admin(email))
+    Query(query): Query<crate::store::share_error_history::Query>,
+) -> Result<impl IntoResponse, AppError> {
+    let session = resolve_router_session(&state, &headers).await?;
+    let viewer = if let Some(actor) = session.as_ref() {
+        Some(crate::store::share_error_history::Viewer {
+            user_id: &actor.user_id,
+            email: &actor.email,
+            operator: is_finance_owner(&state.config, &actor.email)
+                || state.dynamic.read().await.is_admin(&actor.email),
+        })
+    } else {
+        None
     };
-    let is_owner = viewer_email
-        .as_deref()
-        .is_some_and(|email| share.owner_email.eq_ignore_ascii_case(email));
-    let reveal_email = is_admin || is_owner;
-    let mut errors = state
+    let mut page = state
         .store
-        .list_share_request_error_snapshots(&share_id)
+        .share_error_page(
+            &share_id,
+            viewer,
+            state.config.share_error_retention_days,
+            query,
+        )
         .await?;
-    apply_recent_error_email_visibility(&mut errors, reveal_email);
-    Ok(Json(ShareRecentErrorsResponse { errors }))
+    apply_recent_error_email_visibility(&mut page.errors, page.reveal_email);
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 fn apply_recent_error_email_visibility(

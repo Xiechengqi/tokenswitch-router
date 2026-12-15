@@ -1008,6 +1008,7 @@ struct ShareLlmProxyMetricsGuard {
 
 #[derive(Clone)]
 struct ShareErrorSnapshotContext {
+    history_scope: i64,
     store: AppStore,
     share_id: String,
     request_id: Option<String>,
@@ -2316,6 +2317,7 @@ async fn gateway_proxy_handler_inner(
     let text_inference = is_text_metric_request(&method, &forwarded_path);
     let admission_request_id = format!("req_gwrouter_{}", Uuid::new_v4().simple());
     let error_capture = ShareErrorCapture {
+        history_scope: None,
         store: state.store.clone(),
         share_id: Some(share_id.clone()),
         skip: true,
@@ -4494,11 +4496,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         "user"
     };
     let error_capture = StdMutex::new(ShareErrorCapture {
+        history_scope: None,
         store: state.store.clone(),
         share_id: None,
         skip: true,
         method: method.as_str().to_string(),
-        path: path_and_query.clone(),
+        path: path.clone(),
         request_id: None,
         caller_email: None,
         request_source: request_source.into(),
@@ -4982,6 +4985,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // the internal share secret registered with this tunnel route.
     let mut api_user_email = None;
     let mut api_user_id: Option<String> = None;
+    let mut history_scope = None;
     if !skips_share_edge_auth {
         if let Some(share_id) = route.share_id.as_deref() {
             let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
@@ -5017,31 +5021,30 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     );
                 }
             };
-            error_capture
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .caller_email = Some(principal.email.clone());
-            if is_llm_inference_request(&method, &path) {
-                error_capture
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .skip = false;
-            }
-            match state
+            let access = state
                 .store
-                .user_can_invoke_share(
+                .share_invocation_access(
                     &principal.email,
                     share_id,
                     infer_share_request_app_with_headers(&path_and_query, &parts.headers)
                         .as_deref(),
                 )
-                .await
-            {
-                Ok(true) => {
+                .await;
+            if let Ok((_, scope)) = &access {
+                history_scope = *scope;
+                let mut capture = error_capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                capture.history_scope = history_scope;
+                capture.caller_email = Some(principal.email.clone());
+                capture.skip = !is_llm_inference_request(&method, &path);
+            }
+            match access {
+                Ok((true, _)) => {
                     api_user_email = Some(principal.email.clone());
                     api_user_id = Some(principal.user_id.clone());
                 }
-                Ok(false) => {
+                Ok((false, _)) => {
                     if let Err(error) = state
                         .store
                         .ensure_not_blocked(share_id, &principal.email)
@@ -5305,6 +5308,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 route_inflight_guard,
                 prepared,
                 api_user_email,
+                history_scope,
                 user_ip,
                 user_country.to_string(),
                 request_source,
@@ -5940,8 +5944,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 share_error_snapshot_context(
                     &state,
                     route.share_id.as_deref(),
+                    history_scope,
                     method.as_str(),
-                    &path_and_query,
+                    &path,
                     live_request_id.as_deref(),
                     api_user_email.as_deref(),
                     status,
@@ -6248,6 +6253,7 @@ async fn handle_image_generation_stream_submit(
     route_inflight_guard: RouteInflightGuard,
     prepared: (Bytes, String, String),
     api_user_email: Option<String>,
+    history_scope: Option<i64>,
     user_ip: String,
     user_country: String,
     request_source: &str,
@@ -6258,6 +6264,7 @@ async fn handle_image_generation_stream_submit(
         return json_error_response(StatusCode::NOT_FOUND, "share-not-found");
     };
     let error_capture = ShareErrorCapture {
+        history_scope,
         store: state.store.clone(),
         share_id: Some(share_id.to_string()),
         skip: false,
@@ -6663,27 +6670,30 @@ async fn handle_image_generation_stream_submit(
             Some(body) if !body.is_empty() => truncate_error_snapshot_body(body),
             _ => (String::new(), false),
         };
-        spawn_share_error_snapshot(
-            state.store.clone(),
-            NewShareRequestErrorSnapshot {
-                share_id: log_meta.share_id.clone(),
-                request_id: Some(log_meta.request_id.clone()),
-                status_code: status_code.as_u16(),
-                method: Some("POST".into()),
-                path: Some("/v1/images/generations".into()),
-                content_type: response_headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-                caller_email: api_user_email.clone(),
-                body_text: snapshot_text,
-                body_truncated: snapshot_truncated,
-                body_capture_reason: snapshot_reason.into(),
-                request_source: request_source.to_string(),
-            },
-        );
+        if let Some(history_scope) = history_scope {
+            spawn_share_error_snapshot(
+                state.store.clone(),
+                NewShareRequestErrorSnapshot {
+                    history_scope,
+                    share_id: log_meta.share_id.clone(),
+                    request_id: Some(log_meta.request_id.clone()),
+                    status_code: status_code.as_u16(),
+                    method: Some("POST".into()),
+                    path: Some("/v1/images/generations".into()),
+                    content_type: response_headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    caller_email: api_user_email.clone(),
+                    body_text: snapshot_text,
+                    body_truncated: snapshot_truncated,
+                    body_capture_reason: snapshot_reason.into(),
+                    request_source: request_source.to_string(),
+                },
+            );
+        }
         if let Err(err) = record_image_stream_log(
             &state.store,
             &state.config,
@@ -7667,58 +7677,6 @@ fn json_error_response(status: StatusCode, message: &str) -> Response {
     response
 }
 
-fn capture_router_local_error_snapshot(
-    store: &AppStore,
-    share_id: Option<&str>,
-    skip: bool,
-    status: StatusCode,
-    method: &str,
-    path: &str,
-    request_id: Option<&str>,
-    caller_email: Option<&str>,
-    body: &[u8],
-    content_type: Option<&str>,
-    request_source: &str,
-) {
-    let Some(share_id) = share_id.filter(|value| !value.is_empty()) else {
-        return;
-    };
-    if skip || (200..300).contains(&status.as_u16()) {
-        return;
-    }
-    let (body_text, body_truncated) = if body.is_empty() {
-        (String::new(), false)
-    } else {
-        truncate_error_snapshot_body(body)
-    };
-    spawn_share_error_snapshot(
-        store.clone(),
-        NewShareRequestErrorSnapshot {
-            share_id: share_id.to_string(),
-            request_id: request_id
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-            status_code: status.as_u16(),
-            method: Some(method.to_string()),
-            path: Some(path.to_string()),
-            content_type: content_type.map(str::to_string),
-            caller_email: caller_email
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-            body_text,
-            body_truncated,
-            body_capture_reason: if body.is_empty() {
-                "empty_body".into()
-            } else {
-                "router_local".into()
-            },
-            request_source: request_source.to_string(),
-        },
-    );
-}
-
 fn spawn_share_error_snapshot(store: AppStore, snapshot: NewShareRequestErrorSnapshot) {
     tokio::spawn(async move {
         if let Err(error) = store.insert_share_request_error_snapshot(snapshot).await {
@@ -7729,6 +7687,7 @@ fn spawn_share_error_snapshot(store: AppStore, snapshot: NewShareRequestErrorSna
 
 #[derive(Clone)]
 struct ShareErrorCapture {
+    history_scope: Option<i64>,
     store: AppStore,
     share_id: Option<String>,
     skip: bool,
@@ -7741,54 +7700,46 @@ struct ShareErrorCapture {
 
 impl ShareErrorCapture {
     fn simple(&self, status: StatusCode, reason: &str) -> Response {
-        capture_router_local_error_snapshot(
-            &self.store,
-            self.share_id.as_deref(),
-            self.skip,
-            status,
-            &self.method,
-            &self.path,
-            self.request_id.as_deref(),
-            self.caller_email.as_deref(),
-            reason.as_bytes(),
-            Some("text/plain"),
-            &self.request_source,
-        );
+        self.record_body(status, reason.as_bytes(), Some("text/plain"));
         simple_response(status, reason)
     }
 
     fn json_message(&self, status: StatusCode, message: &str) -> Response {
         let body = serde_json::to_vec(&serde_json::json!({ "message": message }))
             .unwrap_or_else(|_| b"{}".to_vec());
-        capture_router_local_error_snapshot(
-            &self.store,
-            self.share_id.as_deref(),
-            self.skip,
-            status,
-            &self.method,
-            &self.path,
-            self.request_id.as_deref(),
-            self.caller_email.as_deref(),
-            &body,
-            Some("application/json"),
-            &self.request_source,
-        );
+        self.record_body(status, &body, Some("application/json"));
         json_error_response(status, message)
     }
 
     fn record_body(&self, status: StatusCode, body: &[u8], content_type: Option<&str>) {
-        capture_router_local_error_snapshot(
-            &self.store,
-            self.share_id.as_deref(),
-            self.skip,
-            status,
-            &self.method,
-            &self.path,
-            self.request_id.as_deref(),
-            self.caller_email.as_deref(),
-            body,
-            content_type,
-            &self.request_source,
+        let (Some(share_id), Some(history_scope)) = (&self.share_id, self.history_scope) else {
+            return;
+        };
+        if self.skip || status.is_success() {
+            return;
+        }
+        let (body_text, body_truncated) = truncate_error_snapshot_body(body);
+        spawn_share_error_snapshot(
+            self.store.clone(),
+            NewShareRequestErrorSnapshot {
+                share_id: share_id.clone(),
+                history_scope,
+                request_id: self.request_id.clone(),
+                status_code: status.as_u16(),
+                method: Some(self.method.clone()),
+                path: Some(self.path.clone()),
+                content_type: content_type.map(str::to_string),
+                caller_email: self.caller_email.clone(),
+                body_text,
+                body_truncated,
+                body_capture_reason: if body.is_empty() {
+                    "empty_body"
+                } else {
+                    "router_local"
+                }
+                .into(),
+                request_source: self.request_source.clone(),
+            },
         );
     }
 }
@@ -7816,6 +7767,7 @@ fn persist_stream_error_snapshot(
         ctx.store,
         NewShareRequestErrorSnapshot {
             share_id: ctx.share_id,
+            history_scope: ctx.history_scope,
             request_id: ctx.request_id,
             status_code: ctx.status_code,
             method: Some(ctx.method),
@@ -7833,6 +7785,7 @@ fn persist_stream_error_snapshot(
 fn share_error_snapshot_context(
     state: &ServerState,
     share_id: Option<&str>,
+    history_scope: Option<i64>,
     method: &str,
     path: &str,
     request_id: Option<&str>,
@@ -7847,6 +7800,7 @@ fn share_error_snapshot_context(
     }
     let share_id = share_id.filter(|value| !value.is_empty())?;
     Some(ShareErrorSnapshotContext {
+        history_scope: history_scope?,
         store: state.store.clone(),
         share_id: share_id.to_string(),
         request_id: request_id
@@ -9250,6 +9204,7 @@ mod tests {
     mod model_routing;
     mod request_moderation;
     mod router_upgrade;
+    mod share_error_history;
 
     #[tokio::test]
     async fn financial_http_signatures_fence_tampering_replay_and_share_control_hosts() {
@@ -10026,6 +9981,7 @@ mod tests {
             cleanup_interval_secs: 300,
             lease_retention_secs: 24 * 60 * 60,
             request_log_retention_days: 30,
+            share_error_retention_days: crate::config::DEFAULT_SHARE_ERROR_RETENTION_DAYS,
             client_stale_secs: 60 * 60,
             client_installation_retention_secs: 6 * 60 * 60,
             paused_share_stale_secs: 60 * 60,
@@ -13014,6 +12970,17 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
                 [],
             )
             .expect("insert snapshot share");
+        let history_scope = state
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT error_history_scope FROM shares WHERE share_id=?1",
+                crate::db::params!["share-snap"],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
         let body_bytes = Bytes::from_static(br#"{"error":{"code":"tokenswitch_rate_limited"}}"#);
         let stream = proxy_response_body_stream(
             futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
@@ -13028,6 +12995,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             state.metrics.clone(),
             ProxyResponseLifecycle {
                 error_snapshot: Some(ShareErrorSnapshotContext {
+                    history_scope,
                     store: state.store.clone(),
                     share_id: "share-snap".into(),
                     request_id: Some("req-snap".into()),
@@ -13076,6 +13044,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         let snapshot = share_error_snapshot_context(
             &state,
             Some("share-probe"),
+            Some(1),
             "GET",
             "/_share-router/health",
             Some("req-probe"),
@@ -13094,6 +13063,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         let snapshot = share_error_snapshot_context(
             &state,
             Some("share-test"),
+            Some(1),
             "POST",
             "/v1/messages",
             Some("req-test"),
@@ -13111,6 +13081,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             share_error_snapshot_context(
                 &state,
                 Some("share-ok"),
+                Some(1),
                 "GET",
                 "/_share-router/health",
                 None,
@@ -13152,6 +13123,17 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
                 [],
             )
             .expect("insert sse share");
+        let history_scope = state
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT error_history_scope FROM shares WHERE share_id=?1",
+                crate::db::params!["share-sse"],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
         let body_bytes = Bytes::from_static(b"data: nope\n\n");
         let stream = proxy_response_body_stream(
             futures_util::stream::once(async move { Ok::<_, std::io::Error>(body_bytes) }),
@@ -13166,6 +13148,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             state.metrics.clone(),
             ProxyResponseLifecycle {
                 error_snapshot: Some(ShareErrorSnapshotContext {
+                    history_scope,
                     store: state.store.clone(),
                     share_id: "share-sse".into(),
                     request_id: Some("req-sse".into()),

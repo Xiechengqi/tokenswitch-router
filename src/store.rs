@@ -119,12 +119,12 @@ pub(crate) mod model_health;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
 pub(crate) mod share_availability;
+pub(crate) mod share_error_history;
 pub(crate) mod share_protection;
 pub(crate) mod share_value_quotas;
 
 const SHARE_REQUEST_LOG_RECOVERY_LIMIT: usize = 10;
 pub const IMAGE_GENERATION_REQUEST_LOG_RETAIN_PER_SHARE: usize = 10;
-pub const SHARE_REQUEST_ERROR_SNAPSHOT_RETAIN_PER_SHARE: usize = 3;
 pub const SHARE_REQUEST_ERROR_SNAPSHOT_BODY_LIMIT_BYTES: usize = 8192;
 const SHARE_MODEL_HEALTH_CHECK_LIMIT: usize = 10;
 const SHARE_REQUEST_LOG_RECOVERY_PAGE_LIMIT: usize = 100;
@@ -1245,6 +1245,7 @@ pub struct ShareRequestErrorSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct NewShareRequestErrorSnapshot {
+    pub history_scope: i64,
     pub share_id: String,
     pub request_id: Option<String>,
     pub status_code: u16,
@@ -1810,6 +1811,7 @@ const OWNER_NOTIFICATION_RECIPIENT_PRIORITY: i64 = 0;
 #[derive(Debug, Default)]
 pub struct CleanupResult {
     pub deleted_leases: usize,
+    pub deleted_share_errors: usize,
     pub deleted_shares: usize,
     pub deleted_installations: usize,
     pub deleted_notification_batches: usize,
@@ -1822,6 +1824,7 @@ pub struct CleanupResult {
 impl CleanupResult {
     pub fn has_changes(&self) -> bool {
         self.deleted_leases > 0
+            || self.deleted_share_errors > 0
             || self.deleted_shares > 0
             || self.deleted_installations > 0
             || self.deleted_notification_batches > 0
@@ -9097,61 +9100,6 @@ impl AppStore {
         })
     }
 
-    pub async fn insert_share_request_error_snapshot(
-        &self,
-        snapshot: NewShareRequestErrorSnapshot,
-    ) -> Result<(), AppError> {
-        let conn = self.conn.lock().await;
-        let tx = conn.unchecked_transaction().map_err(|error| {
-            AppError::Internal(format!(
-                "begin share request error snapshot tx failed: {error}"
-            ))
-        })?;
-        insert_share_request_error_snapshot_tx(&tx, &snapshot)?;
-        tx.commit().map_err(|error| {
-            AppError::Internal(format!(
-                "commit share request error snapshot failed: {error}"
-            ))
-        })?;
-        Ok(())
-    }
-
-    pub async fn list_share_request_error_snapshots(
-        &self,
-        share_id: &str,
-    ) -> Result<Vec<ShareRequestErrorSnapshot>, AppError> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, share_id, request_id, captured_at, status_code, method, path,
-                        content_type, caller_email, body_text, body_truncated, body_capture_reason,
-                        request_source
-                   FROM share_request_error_snapshots
-                  WHERE share_id = ?1
-                  ORDER BY captured_at DESC, id DESC
-                  LIMIT ?2",
-            )
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "prepare share request error snapshots failed: {error}"
-                ))
-            })?;
-        let rows = stmt
-            .query_map(
-                params![
-                    share_id,
-                    SHARE_REQUEST_ERROR_SNAPSHOT_RETAIN_PER_SHARE as i64
-                ],
-                map_share_request_error_snapshot_row,
-            )
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "query share request error snapshots failed: {error}"
-                ))
-            })?;
-        collect_rows(rows)
-    }
-
     pub async fn get_image_generation_result_for_access(
         &self,
         request_id: &str,
@@ -9538,15 +9486,30 @@ impl AppStore {
         share_id: &str,
         app_type: Option<&str>,
     ) -> Result<bool, AppError> {
+        Ok(self
+            .share_invocation_access(user_email, share_id, app_type)
+            .await?
+            .0)
+    }
+
+    /// Take the diagnostic scope from the same row as the ACL. A delayed
+    /// response must never be attributed to a subsequent owner.
+    pub(crate) async fn share_invocation_access(
+        &self,
+        user_email: &str,
+        share_id: &str,
+        app_type: Option<&str>,
+    ) -> Result<(bool, Option<i64>), AppError> {
         let email = normalize_email(user_email)?;
         let Some(app_type) = app_type else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
-        Ok(matches!(
-            inspect_model_route_target(&conn, &email, share_id, &app_type)?,
-            ModelRouteTargetAccess::Eligible { .. }
+        let (access, scope) = inspect_share_access(&conn, &email, share_id, &app_type)?;
+        Ok((
+            matches!(access, ModelRouteTargetAccess::Eligible { .. }),
+            scope,
         ))
     }
 
@@ -14890,6 +14853,7 @@ impl AppStore {
                         + deleted_paused_shares
                         + deleted_old_shares,
                     deleted_installations,
+                    deleted_share_errors: 0,
                     deleted_notification_batches,
                     deleted_notification_events,
                     deleted_notification_send_logs,
@@ -14919,6 +14883,9 @@ impl AppStore {
             }
         }
 
+        result.deleted_share_errors = self
+            .prune_share_errors(config.share_error_retention_days)
+            .await?;
         Ok(result)
     }
 
@@ -25949,66 +25916,6 @@ fn share_model_health_check_request_id(
     format!("share-model-health:{share_id}:{app_type}:{requested_model}:{checked_at}")
 }
 
-fn insert_share_request_error_snapshot_tx(
-    conn: &Connection,
-    snapshot: &NewShareRequestErrorSnapshot,
-) -> Result<(), AppError> {
-    if snapshot.share_id.trim().is_empty() {
-        return Err(AppError::BadRequest(
-            "share request error snapshot requires share_id".into(),
-        ));
-    }
-    let captured_at = Utc::now().to_rfc3339();
-    let id = Uuid::new_v4().to_string();
-    conn.execute(
-        "INSERT INTO share_request_error_snapshots (
-            id, share_id, request_id, captured_at, status_code, method, path,
-            content_type, caller_email, body_text, body_truncated, body_capture_reason,
-            request_source
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            id,
-            snapshot.share_id,
-            snapshot.request_id,
-            captured_at,
-            snapshot.status_code as i64,
-            snapshot.method,
-            snapshot.path,
-            snapshot.content_type,
-            snapshot.caller_email,
-            snapshot.body_text,
-            if snapshot.body_truncated { 1 } else { 0 },
-            snapshot.body_capture_reason,
-            snapshot.request_source,
-        ],
-    )
-    .map_err(|error| {
-        AppError::Internal(format!(
-            "insert share request error snapshot failed: {error}"
-        ))
-    })?;
-    conn.execute(
-        "DELETE FROM share_request_error_snapshots
-          WHERE share_id = ?1
-            AND id NOT IN (
-                SELECT id FROM share_request_error_snapshots
-                 WHERE share_id = ?1
-                 ORDER BY captured_at DESC, id DESC
-                 LIMIT ?2
-            )",
-        params![
-            snapshot.share_id,
-            SHARE_REQUEST_ERROR_SNAPSHOT_RETAIN_PER_SHARE as i64
-        ],
-    )
-    .map_err(|error| {
-        AppError::Internal(format!(
-            "trim share request error snapshots failed: {error}"
-        ))
-    })?;
-    Ok(())
-}
-
 fn recent_model_health_check_fingerprint(check: &ShareModelHealthCheckEntry) -> String {
     format!(
         "{}|{}|{}|{}|{}",
@@ -30259,14 +30166,13 @@ fn hash_token(value: &str) -> String {
 }
 
 pub fn truncate_error_snapshot_body(bytes: &[u8]) -> (String, bool) {
-    let truncated = bytes.len() > SHARE_REQUEST_ERROR_SNAPSHOT_BODY_LIMIT_BYTES;
-    let slice = if truncated {
-        &bytes[..SHARE_REQUEST_ERROR_SNAPSHOT_BODY_LIMIT_BYTES]
-    } else {
-        bytes
-    };
+    let limit = SHARE_REQUEST_ERROR_SNAPSHOT_BODY_LIMIT_BYTES;
+    let slice = &bytes[..bytes.len().min(limit)];
     let mut text = String::from_utf8_lossy(slice).into_owned();
+    // Each invalid byte can expand to a three-byte replacement character.
+    let truncated = bytes.len() > limit || text.len() > limit;
     if truncated {
+        text.truncate(text.floor_char_boundary(limit));
         text.push_str("...");
     }
     (text, truncated)
@@ -31699,6 +31605,15 @@ fn inspect_model_route_target(
     share_id: &str,
     app_type: &str,
 ) -> Result<ModelRouteTargetAccess, AppError> {
+    Ok(inspect_share_access(conn, email, share_id, app_type)?.0)
+}
+
+fn inspect_share_access(
+    conn: &Connection,
+    email: &str,
+    share_id: &str,
+    app_type: &str,
+) -> Result<(ModelRouteTargetAccess, Option<i64>), AppError> {
     let record = conn
         .query_row(
             "SELECT COALESCE(subdomain, ''), owner_email, COALESCE(user_grants_json, '{}'),
@@ -31709,12 +31624,13 @@ fn inspect_model_route_target(
                         WHERE share_id = shares.share_id AND app_type = ?2
                     ),
                     EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
-                            WHERE b.share_id=shares.share_id AND b.released_ms IS NULL AND u.email_normalized=?3)
+                            WHERE b.share_id=shares.share_id AND b.released_ms IS NULL AND u.email_normalized=?3),
+                    error_history_scope
              FROM shares
              WHERE share_id = ?1",
             params![share_id, app_type, email],
             |row| {
-                Ok(ModelRouteTargetRow {
+                let target = ModelRouteTargetRow {
                     subdomain: row.get(0)?,
                     owner_email: row.get(1)?,
                     user_grants: parse_share_user_grants(row.get(2)?)?,
@@ -31724,12 +31640,14 @@ fn inspect_model_route_target(
                     enabled_gemini: row.get::<_, i64>(6)? != 0,
                     has_binding: row.get::<_, i64>(7)? != 0,
                     blocked: row.get(8)?,
-                })
+                };
+                Ok((target, row.get::<_, i64>(9)?))
             },
         )
         .optional()
         .map_err(|e| AppError::Internal(format!("inspect model route target failed: {e}")))?;
-    Ok(classify_model_route_target(record, email, app_type))
+    let (record, scope) = record.unzip();
+    Ok((classify_model_route_target(record, email, app_type), scope))
 }
 
 /// Loads the ordered failover candidates for one route, each live-validated
@@ -33160,6 +33078,7 @@ pub(crate) mod tests {
             cleanup_interval_secs: 300,
             lease_retention_secs: 24 * 60 * 60,
             request_log_retention_days: 30,
+            share_error_retention_days: crate::config::DEFAULT_SHARE_ERROR_RETENTION_DAYS,
             client_stale_secs: 60 * 60,
             client_installation_retention_secs: 6 * 60 * 60,
             paused_share_stale_secs: 60 * 60,
@@ -64186,7 +64105,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn share_request_error_snapshots_keep_last_three_and_delete_with_share() {
+    async fn share_request_error_snapshots_preview_last_three_and_delete_with_share() {
         let (store, config) = setup_store("share-request-error-snapshots").await;
         insert_installation(&store, "snap-installation").await;
         insert_share(
@@ -64198,9 +64117,15 @@ pub(crate) mod tests {
         )
         .await;
 
+        let (_, scope) = store
+            .share_invocation_access("owner@example.com", "share-snap", Some("codex"))
+            .await
+            .unwrap();
+        let scope = scope.unwrap();
         for index in 0..4 {
             store
                 .insert_share_request_error_snapshot(NewShareRequestErrorSnapshot {
+                    history_scope: scope,
                     share_id: "share-snap".into(),
                     request_id: Some(format!("req-{index}")),
                     status_code: 429,
@@ -64248,6 +64173,14 @@ pub(crate) mod tests {
 
         {
             let conn = store.conn.lock().await;
+            let retained: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM share_request_error_snapshots WHERE share_id='share-snap'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, 4);
             delete_share_auxiliary_rows_tx(&conn, "share-snap").expect("delete auxiliary rows");
             let remaining: i64 = conn
                 .query_row(

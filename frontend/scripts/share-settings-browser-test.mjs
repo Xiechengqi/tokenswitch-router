@@ -48,6 +48,10 @@ function Harness() {
     "b@example.com": { ...current.userGrants["b@example.com"], usageQuota: { ...current.userGrants["b@example.com"].usageQuota, observedTokensUsed: 3000000 } },
   }}));
   window.replaceSession = () => setShare(current => ({ ...initial, shareId: "share-2" }));
+  window.errorDialog = (id, owner) => {
+    setShare({...structuredClone(initial),shareId:id,canManage:owner});
+    setFull(true);
+  };
   window.protectionDialog = owner => { setShare({...structuredClone(initial),shareId:owner?"free-owner":"free-visitor",freeAccess:true,canManage:owner}); setFull(true); };
   window.fullDialog = () => { setShare(structuredClone(initial)); setFull(true); };
   window.capabilityDialog = () => { setShare({...structuredClone(initial), grantCapabilityPolicy:true}); setFull(true); };
@@ -545,6 +549,117 @@ try {
   await protectionButton("Cancel").click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
   console.log("PASS permanent Free Share blocks, rule preview and read-only public email disclosure");
+  let lostRental = false;
+  let releaseSlowError;
+  const errorReads = [];
+  await page.route("**/v1/shares/*/recent-errors**", async route => {
+    const url = new URL(route.request().url());
+    const share = url.pathname.split("/")[3];
+    const params = url.searchParams;
+    errorReads.push(params);
+    const canRead = share !== "visitor" && !lostRental;
+    if (!canRead && params.get("view") === "history") return route.fulfill({status:403,json:{message:"expired"}});
+    const cursor = params.get("cursor");
+    const code = Number(params.get("statusCode")) || 429;
+    if (code === 408) await new Promise(resolve => { releaseSlowError = resolve; });
+    const error = (index) => ({
+      id: "err-" + index, shareId: share, requestId:"req-" + index, requestSource:"user",
+      statusCode:code, method:"POST", path:"/v1/messages", callerEmail:"b***r@example.test",
+      bodyText:JSON.stringify({error:"Error body " + index}), bodyCaptureReason:"buffered",
+      capturedAt:"2026-12-01T10:11:12Z", contentType:"application/json", bodyTruncated:false,
+    });
+    if (!canRead) return route.fulfill({json:{mode:"recent",canViewErrorHistory:false,errors:[1,2,3].map(error)}});
+    return route.fulfill({json:{
+      mode:"history",canViewErrorHistory:true, retentionDays:3,
+      availableStatusCodes:cursor ? undefined : [429,503,529],
+      pageCursor:cursor || "first", nextCursor:cursor === "second" ? undefined : "second",
+      hasMore:cursor !== "second", errors:code===404 ? [] : [cursor === "second" ? 4 : 5, 6].map(error),
+    }});
+  });
+  await page.evaluate(()=>window.errorDialog("visitor",false));
+  await page.getByText("Error body 3",{exact:false}).waitFor();
+  assert.equal(await page.getByLabel("Error status code").count(),0);
+  assert.equal(await page.getByLabel("Error history pages").count(),0);
+  assert.equal(errorReads.at(-1).toString(),"view=auto");
+  await page.evaluate(()=>window.errorDialog("owner",true));
+  const statusFilter = page.getByLabel("Error status code",{exact:true});
+  const pages = page.getByRole("navigation",{name:"Error history pages"});
+  const nextError = pages.getByRole("button",{name:"Next"});
+  const previousError = pages.getByRole("button",{name:"Previous"});
+  await statusFilter.waitFor();
+  await page.getByText("Last 3 days",{exact:true}).waitFor();
+  await page.getByText("Error body 5",{exact:false}).waitFor();
+  await description.fill("Unsaved while reading errors");
+  await page.evaluate(() => {
+    window.copiedErrorFields = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => window.copiedErrorFields.push(text) },
+    });
+  });
+  await page.getByRole("button", { name: "Copy request ID", exact: true }).click();
+  await page.getByRole("button", { name: "Copy response body", exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => window.copiedErrorFields), ["req-5", JSON.stringify({error:"Error body 5"})]);
+  await page.evaluate(() => { delete navigator.clipboard; });
+  assert.equal(await page.getByText("Error body 6",{exact:false}).isVisible(),false);
+  await page.locator("details summary").filter({hasText:"HTTP 429"}).last().click();
+  await page.getByText("Error body 6",{exact:false}).waitFor();
+  const initialReads = errorReads.length;
+  await statusFilter.fill("200");
+  assert.equal(await statusFilter.getAttribute("aria-invalid"), "true");
+  await statusFilter.blur();
+  assert.equal(await statusFilter.inputValue(), "");
+  assert.equal(errorReads.length, initialReads);
+  await statusFilter.fill("408");
+  await runUntil(() => !!releaseSlowError, "slow error filter");
+  await statusFilter.fill("529");
+  await page.locator("summary").filter({hasText:"HTTP 529"}).first().waitFor();
+  releaseSlowError();
+  assert.equal(errorReads.at(-1).get("statusCode"),"529");
+  await nextError.click();
+  await page.getByText("Error body 4",{exact:false}).waitFor();
+  assert.equal(await page.locator("summary").filter({hasText:"HTTP 408"}).count(), 0);
+  assert.equal(errorReads.at(-1).get("cursor"),"second");
+  assert(await nextError.isDisabled());
+  const codeList = await statusFilter.getAttribute("list");
+  assert.deepEqual(await page.locator("datalist").evaluateAll((lists,id)=>Array.from(lists.find(l=>l.id===id).options,o=>o.value),codeList),["429","503","529"]);
+  await previousError.click();
+  await page.getByText("Error body 5",{exact:false}).waitFor();
+  assert.equal(errorReads.at(-1).get("cursor"),"first");
+  await pages.getByLabel("Per page").selectOption("50");
+  await page.waitForFunction(()=>document.querySelector("nav[aria-label='Error history pages'] select").value==="50");
+  await page.getByText("Error body 5",{exact:false}).waitFor();
+  assert.equal(errorReads.at(-1).get("limit"),"50");
+  assert.equal(errorReads.at(-1).has("cursor"),false);
+  await statusFilter.fill("404");
+  await page.getByText("No matching errors for HTTP 404.").waitFor();
+  await page.getByRole("button",{name:"All status codes"}).click();
+  await page.getByText("Error body 5",{exact:false}).waitFor();
+  assert.equal(errorReads.at(-1).has("statusCode"),false);
+  assert.equal(await description.inputValue(), "Unsaved while reading errors");
+  // The other three privileged roles enter through the read-only dialog.
+  await page.setViewportSize({width:375,height:812});
+  await page.evaluate(()=>window.errorDialog("tenant",false));
+  await pages.getByLabel("Per page").waitFor();
+  await statusFilter.fill("503");
+  await page.locator("summary").filter({hasText:"HTTP 503"}).first().waitFor();
+  await nextError.click();
+  await page.getByText("Error body 4",{exact:false}).waitFor();
+  await page.getByRole("button",{name:"Refresh error history"}).click();
+  await page.getByText("Error body 5",{exact:false}).waitFor();
+  assert.equal(errorReads.at(-1).get("statusCode"),"503");
+  assert.equal(errorReads.at(-1).has("cursor"),false);
+  lostRental=true;
+  await nextError.click();
+  await page.getByText("Error body 3",{exact:false}).waitFor();
+  assert.equal(await pages.count(),0);
+  assert.equal(await page.getByText("Error body 5",{exact:false}).count(),0);
+  await page.setViewportSize({width:1280,height:720});
+  await page.evaluate(()=>window.errorDialog("owner",true));
+  await protectionButton("Cancel").click();
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  console.log("PASS Share error previews, history in both dialogs, status filters, paging and rental expiry");
+
   // Pass a built tokenswitch-client web-dist to exercise both Web applications together.
   if (process.argv[2]) {
     const { testShareInterfaces } = await import("./share-interfaces-browser-fixture.mjs");

@@ -526,19 +526,25 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | S-56 | 承上，活跃用户 ≥ 3 | 同上 | 渲染四类占比条与免责文案；条上不含绝对 token 数 |
 | S-57 | 非 `publicly_listed` 的 listing | 直接访问 `/pricing` | 404（非 403，不泄露存在性） |
 
-### 11.6 Share 最近错误(S-59~S-65)
+### 11.6 Share 异常请求 (S-59~S-71)
 
-覆盖 owner 编辑弹窗与只读查看弹窗中的最近 3 条非 2xx 快照。市场卡片不变。
+覆盖 Share 编辑和查看弹窗。使用同一 Share 的 24 条非 2xx 记录，其中仅最早一条为 529。
 
 | ID | 前置 | 步骤 | 预期 |
 |---|---|---|---|
-| S-59 | Share 最近有非 2xx | 打开编辑弹窗 | 「最近错误」表格显示最多 3 行，按时间倒序 |
-| S-60 | 承上，匿名/非 owner 打开查看弹窗 | 观察 caller | 邮箱被 mask（`a***e@domain`）；owner/admin 看到完整邮箱 |
-| S-61 | 承上，上游返回 JSON 429 | 观察正文 | `<pre>` 显示原始 HTTP 错误体，不是短码 paraphrase |
+| S-59 | 普通用户或访客 | 打开查看弹窗 | 「最近错误」仅显示最近 3 条，按时间倒序，不显示筛选和分页 |
+| S-60 | 分别用四类可查历史的账号登录 | 观察调用方 | 两类 Owner 和 Router Admin 看到完整调用方邮箱，租户看到掩码 |
+| S-61 | 上游返回带凭据的 JSON 429 | 展开并复制错误正文、请求 ID | 显示脱敏诊断文本，路径不含查询参数，不执行 HTML |
 | S-62 | SSE 非 2xx | 观察原因 | 显示「流式响应，未缓存正文」，正文为空 |
-| S-63 | 正文 > 8 KiB | 观察正文 | 截到 8192 字节并带 `...`，并有截断说明 |
+| S-63 | 正文超过 8 KiB | 观察正文 | 在 8192 字节处截断并有提示 |
 | S-64 | 无快照 | 打开弹窗 | 空状态，不报错 |
 | S-65 | 市场目录 | 打开 listing 卡片 | 不出现最近错误表 |
+| S-66 | Share Owner 编辑或 Router Owner、Router Admin、有效租户查看 | 打开面板 | 显示「异常请求」，默认每页 10 条，首条展开，能看到其他调用方的异常 |
+| S-67 | 第一页不含 529 | 选择 529，再切换或清空筛选 | 可选 529，匹配最早记录；变更后回到第一页 |
+| S-68 | 浏览第二页时新增异常 | 返回上一页，切换每页 20、50 条，刷新 | 已浏览页不漂移，刷新回到最新页，保留筛选，不影响编辑草稿 |
+| S-69 | 过期、暂停或退租 | 尝试翻页 | 历史接口拒绝，清除历史列表和游标，回到最近 3 条 |
+| S-70 | Share 归属变化，存在过期快照 | 尝试使用旧游标或筛选 | 新 Owner 无权查看旧归属数据，保留期外的异常不会出现在列表或状态码选项中 |
+| S-71 | 中英文桌面及移动端 | 快速切换筛选和 Share | 无横向溢出，旧请求结果不会覆盖新页面 |
 
 ---
 
@@ -577,7 +583,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | ID | 前置 | 步骤 | 预期 |
 |---|---|---|---|
 | X-01 | 非管理员 | 打开 `/settings` | 提示无权限;**仍显示只读的版本面板与地图面板** |
-| X-02 | 管理员 | 打开 | 左侧分组导航 + 表单；135 个字段 / 26 个分组 |
+| X-02 | 管理员 | 打开 | 左侧分组导航和表单包含 136 个字段。Share 异常历史默认保留 3 天，普通请求记录默认保留 30 天，两项可独立设置 |
 | X-03 | 管理员 | 修改任意字段 | 该分组出现未保存计数角标;顶部保存按钮显示总数 |
 | X-04 | 管理员 | 点保存 | 返回更新/未变/需重启的键数量 |
 | X-05 | 管理员 | 改需重启字段 | 字段显示「需重启」chip |
@@ -747,7 +753,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `dashboard/account-client-section.tsx`、`client-market/rental-records.tsx`、`client-market/lease-actions.tsx` | H-02、H-31、H-32、H-40、R-01、R-12、R-32 |
 | `market/client-termination-dialog.tsx`、`client-market/rental-audit-panel.tsx` | R-20、R-21、R-32 |
 | `dashboard/client-console/*` | C-15, T-30~T-36 |
-| `dashboard/share-edit-dialog.tsx`, `share-edit/*` | S-08~S-25, S-47~S-53, S-58, S-59~S-65 |
+| `dashboard/share-edit-dialog.tsx`, `share-edit/*` | S-08~S-25, S-47~S-53, S-58, S-59~S-71 |
 | `dashboard/share-connect-dialog.tsx` | S-01~S-07 |
 | `dashboard/account-shell.tsx` | AC-01（`/account` 跳转） |
 | `dashboard/account-notifications-panel.tsx` | X-40~X-43 |
@@ -792,7 +798,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 市场准入与授信 | `getMarketAccessDashboard`、`updateMarketAccessPolicy`、`upsertMarketCounterparty`、`updateMarketCounterparty`、`updateMarketCounterpartyCredit`、`updateMarketPublicCredit` | MA-01~MA-15 |
 | 聊天 | `getClientChat*`、`postClientChatMessage` | CH-01~CH-19 |
 | 指标 | `getMetrics*`、`getLlmMetrics*` | N-02~N-14 |
-| Shares | `updateShareSettings`、`getShareUsageByEmail`、`refreshShareUsage`、`getShareUserUsageBreakdown`、`getShareRecentErrors` | S-05, S-06, S-08~S-25, S-34, S-35, S-47~S-53, S-58, S-59~S-65 |
+| Shares | `updateShareSettings`、`getShareUsageByEmail`、`refreshShareUsage`、`getShareUserUsageBreakdown`、`getShareRecentErrors` | S-05, S-06, S-08~S-25, S-34, S-35, S-47~S-53, S-58, S-59~S-71 |
 | Dashboard | `getDashboard`、`getMapDisplay` | C-01, C-22 |
 | Installations 升级 | `upgradeClientInstallation`、`getClientInstallationUpgradeStatus` | C-21, D-08, D-08a~D-08d, D-09 |
 | Installations 重启/关闭 | `restartClientInstallation`、`getClientRestartStatus`、`shutdownClientInstallation` | D-09d~D-09j |
@@ -892,3 +898,4 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 2026-09-14 | Share 编辑/查看弹窗新增最近 3 条非 2xx 快照表（S-59~S-65）；公开 `GET /v1/shares/:id/recent-errors`，匿名 mask 邮箱、正文原样截到 8 KiB。 |
 | 2026-09-14 | Client 升级失败闩不再写入 sessionStorage；同 tab 仅在 live commit 相对失败快照变化且隧道在线时静默清除。新增 D-08b~D-08d。 |
 | 2026-11-26 | 同步 Client 上架、选购、零价自租、租户独占与交还的验收条件。补充供给状态、出口网段、旧列表兼容和有效签名迁移用例。本轮未运行 UI 验收。 |
+| 2026-12-15 | Share 编辑和查看弹窗按权限展示异常历史或最近 3 条记录。补充状态码筛选、翻页、租约失效和归属变化用例（S-59~S-71）。 |

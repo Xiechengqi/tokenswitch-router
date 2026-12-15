@@ -54,6 +54,9 @@
     "share_contract_reader": [],
     "share_user": [],
     "share_account_identity": [],
+    "share_error_history": [],
+    "share_request_error_snapshots": [],
+    "sse_error_stream": [],
     "browser_share_cors": [],
     "value_usage_initialization_tests": []
   }

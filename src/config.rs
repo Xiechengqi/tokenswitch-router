@@ -11,6 +11,7 @@ const APP_NAME: &str = "tokenswitch-router";
 #[cfg(test)]
 pub const DEFAULT_FOOTER_TELEGRAM_URL: &str = "https://t.me/tokenswitchorg";
 pub const DEFAULT_REQUEST_LOG_RETENTION_DAYS: u32 = 30;
+pub const DEFAULT_SHARE_ERROR_RETENTION_DAYS: u32 = 3;
 pub const MIN_REQUEST_LOG_RETENTION_DAYS: u32 = 1;
 pub const MAX_REQUEST_LOG_RETENTION_DAYS: u32 = 365;
 
@@ -844,6 +845,7 @@ pub struct Config {
     pub cleanup_interval_secs: u64,
     pub lease_retention_secs: i64,
     pub request_log_retention_days: u32,
+    pub share_error_retention_days: u32,
     pub client_stale_secs: i64,
     pub client_installation_retention_secs: i64,
     pub paused_share_stale_secs: i64,
@@ -1035,6 +1037,12 @@ impl Config {
                 .unwrap_or(24 * 60 * 60),
             request_log_retention_days: parse_request_log_retention_days(
                 env_var("TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS").as_deref(),
+            )
+            .unwrap_or_else(|message| panic!("{message}")),
+            share_error_retention_days: parse_retention_days(
+                "TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS",
+                env_var("TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS").as_deref(),
+                DEFAULT_SHARE_ERROR_RETENTION_DAYS,
             )
             .unwrap_or_else(|message| panic!("{message}")),
             client_stale_secs: env_var("TOKENSWITCH_ROUTER_CLIENT_STALE_SECS")
@@ -1610,6 +1618,7 @@ TOKENSWITCH_ROUTER_HOST_KEY_PATH=
 TOKENSWITCH_ROUTER_CLEANUP_INTERVAL_SECS=300
 TOKENSWITCH_ROUTER_LEASE_RETENTION_SECS=86400
 TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS=30
+TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS=3
 TOKENSWITCH_ROUTER_SERVER_LOG_INGEST_ENABLED=true
 TOKENSWITCH_ROUTER_SERVER_LOG_PUBLIC_ENABLED=true
 TOKENSWITCH_ROUTER_SERVER_LOG_DATA_DIR=
@@ -1835,18 +1844,30 @@ fn validate_usize_range(
 }
 
 fn parse_request_log_retention_days(value: Option<&str>) -> std::result::Result<u32, String> {
+    parse_retention_days(
+        "TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS",
+        value,
+        DEFAULT_REQUEST_LOG_RETENTION_DAYS,
+    )
+}
+
+fn parse_retention_days(
+    name: &str,
+    value: Option<&str>,
+    default: u32,
+) -> std::result::Result<u32, String> {
     let Some(value) = value else {
-        return Ok(DEFAULT_REQUEST_LOG_RETENTION_DAYS);
+        return Ok(default);
     };
     let days = value.parse::<u32>().map_err(|_| {
         format!(
-            "invalid TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS: expected an integer between {} and {}",
+            "invalid {name}: expected an integer between {} and {}",
             MIN_REQUEST_LOG_RETENTION_DAYS, MAX_REQUEST_LOG_RETENTION_DAYS
         )
     })?;
     if !(MIN_REQUEST_LOG_RETENTION_DAYS..=MAX_REQUEST_LOG_RETENTION_DAYS).contains(&days) {
         return Err(format!(
-            "invalid TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS: expected an integer between {} and {}, got {days}",
+            "invalid {name}: expected an integer between {} and {}, got {days}",
             MIN_REQUEST_LOG_RETENTION_DAYS, MAX_REQUEST_LOG_RETENTION_DAYS
         ));
     }
@@ -1956,6 +1977,7 @@ mod tests {
             cleanup_interval_secs: 300,
             lease_retention_secs: 60,
             request_log_retention_days: DEFAULT_REQUEST_LOG_RETENTION_DAYS,
+            share_error_retention_days: crate::config::DEFAULT_SHARE_ERROR_RETENTION_DAYS,
             client_stale_secs: 60,
             client_installation_retention_secs: 6 * 60 * 60,
             paused_share_stale_secs: 60,

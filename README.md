@@ -132,6 +132,7 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 | `TOKENSWITCH_ROUTER_OWNER_EMAIL` | `router@{TUNNEL_DOMAIN}` | 官方 Host Provider 邮箱 |
 | `TOKENSWITCH_ROUTER_LEASE_TTL_SECS` / `LEASE_RETENTION_SECS` | `60` / `86400` | lease 有效期与过期保留 |
 | `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` | `30` | Share 请求记录保留(1-365),不影响累计用量 |
+| `TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS` | `3` | Share 异常请求快照及响应正文保留天数（1–365），独立于普通请求记录 |
 | `TOKENSWITCH_ROUTER_USE_LOCALHOST` / `CLEANUP_INTERVAL_SECS` | `false` / `300` | 本地模式与清理周期 |
 
 完整逐行注释版见 git 历史或旧版 README;运行时字段以「设置」页 schema 为准。

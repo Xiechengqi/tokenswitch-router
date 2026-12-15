@@ -1506,10 +1506,15 @@ export async function getShareImageGenerationRequestLogs(
 
 export async function getShareRecentErrors(
   shareId: string,
-  signal?: AbortSignal,
+  options: { statusCode?: number; limit?: number; cursor?: string },
+  signal: AbortSignal,
 ): Promise<ShareRecentErrorsResponse> {
+  const params = new URLSearchParams({ view: options.limit ? "history" : "auto" });
+  if (options.statusCode !== undefined) params.set("statusCode", String(options.statusCode));
+  if (options.limit) params.set("limit", String(options.limit));
+  if (options.cursor) params.set("cursor", options.cursor);
   return parseJson<ShareRecentErrorsResponse>(
-    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/recent-errors`, {
+    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/recent-errors?${params}`, {
       cache: "no-store",
       signal,
     }),
