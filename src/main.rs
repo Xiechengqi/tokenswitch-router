@@ -1,5 +1,4 @@
 mod abuse;
-mod debug_capture;
 mod admin;
 mod agent_audit;
 mod agent_detect;
@@ -20,6 +19,7 @@ mod clock_health;
 mod config;
 mod ctl_client;
 mod db;
+mod debug_capture;
 mod dynamic_settings;
 mod embed_usage;
 mod error;

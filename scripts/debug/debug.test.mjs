@@ -53,9 +53,15 @@ test("the two capture engines match in a paired checkout", async (t) => {
   const router = await readFile(
     new URL("../../src/debug_capture.rs", import.meta.url),
   );
+  const root = process.env.TOKENSWITCH_CLIENT_ROOT;
   const client = await readFile(
-    new URL("../../../cc-switch-server/src/debug_capture.rs", import.meta.url),
-  ).catch(() => null);
+    root
+      ? join(root, "src/debug_capture.rs")
+      : new URL("../../../tokenswitch-client/src/debug_capture.rs", import.meta.url),
+  ).catch((error) => {
+    if (!root && error.code === "ENOENT") return null;
+    throw error;
+  });
   if (!client) return t.skip("independent checkout");
   assert.ok(router.equals(client));
 });
