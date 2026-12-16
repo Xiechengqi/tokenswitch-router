@@ -26,9 +26,7 @@ import {
   replacePassthroughTargets,
   MAX_MODEL_ROUTE_TARGETS,
   canonicalModelRoutes,
-  clientBelongsToViewer,
   listViewerShares,
-  shareBelongsToViewer,
   defaultModelRoutingProtocol,
   defaultTestModelForProtocol,
   firstShareForProtocol,
@@ -252,92 +250,34 @@ test("only currently eligible configured targets extend the mine view", () => {
   );
 });
 
-test("mine membership accepts owners, live ShareTo grants, and explicitly routed free Shares", () => {
-  const client = {
-    installation: { id: "client-1", ownerEmail: "host@example.com" },
-    shareIds: ["owned", "shared", "free"],
-  } as DashboardClient;
-  const baseShare = {
-    shareName: "Share",
-    subdomain: "share-name",
-    userGrants: {},
-  } as ShareView;
-  const shareById = new Map<string, ShareView>([
-    ["owned", { ...baseShare, shareId: "owned", ownerEmail: "owner@example.com" }],
-    [
-      "shared",
-      {
-        ...baseShare,
-        shareId: "shared",
-        userGrants: {
-          alias: {
-            email: "viewer@example.com",
-            role: "shareto",
-            active: true,
-            policy: { tokenPeriod: "lifetime", expiresAt: 2_000 },
-          },
-        },
-      },
-    ],
-    ["free", { ...baseShare, shareId: "free", freeAccess: true }],
-  ]);
-
-  assert.equal(
-    clientBelongsToViewer(client, shareById, "OWNER@example.com", new Set(), 1_000),
-    true,
-  );
-  assert.equal(
-    clientBelongsToViewer(client, shareById, "viewer@example.com", new Set(), 1_000),
-    true,
-  );
-  assert.equal(
-    clientBelongsToViewer(client, shareById, "viewer@example.com", new Set(), 3_000),
-    false,
-  );
-  assert.equal(
-    clientBelongsToViewer(client, shareById, "free-user@example.com", new Set(["free"]), 3_000),
-    true,
-  );
-
-  assert.equal(shareBelongsToViewer(shareById.get("owned")!, "owner@example.com"), true);
-  assert.equal(shareBelongsToViewer(shareById.get("shared")!, "viewer@example.com", new Set(), 1_000), true);
-  assert.equal(shareBelongsToViewer(shareById.get("shared")!, "viewer@example.com", new Set(), 3_000), false);
-  assert.equal(shareBelongsToViewer(shareById.get("free")!, "free-user@example.com"), false);
-  assert.equal(
-    shareBelongsToViewer(shareById.get("free")!, "free-user@example.com", new Set(["free"])),
-    true,
-  );
-
-  const hosted = {
-    installation: { id: "host-1", ownerEmail: "host@example.com" },
-    shareIds: ["sibling"],
-  } as DashboardClient;
-  const sibling = { ...baseShare, shareId: "sibling", ownerEmail: "other@example.com" };
-  const orphanOwned = { ...baseShare, shareId: "orphan", ownerEmail: "host@example.com" };
-  const listed = listViewerShares(
-    [shareById.get("owned")!, shareById.get("shared")!, shareById.get("free")!, sibling, orphanOwned],
-    [client, hosted],
-    "host@example.com",
-    new Set(["free"]),
-    1_000,
-  );
-  assert.deepEqual(
-    listed.map((share) => share.shareId),
-    ["owned", "shared", "free", "sibling", "orphan"],
-  );
+test("Mine lists callable non-free Shares including grants and rentals, without host or route inference", () => {
+  const viewer = "me@example.org";
+  const rows = [
+    { shareId: "owner", ownerEmail: viewer, canConnect: true },
+    { shareId: "grant", ownerEmail: "other@example.org", canConnect: true },
+    { shareId: "rental", canConnect: true },
+    { shareId: "rental", canConnect: true },
+    { shareId: "revoked", ownerEmail: viewer, canConnect: false },
+    { shareId: "private", canConnect: false },
+    { shareId: "public", canConnect: true, freeAccess: true },
+    { shareId: "own-free", ownerEmail: viewer, canConnect: true, freeAccess: true },
+  ] as ShareView[];
+  assert.deepEqual(listViewerShares(rows, viewer).map(s => s.shareId), ["owner", "grant", "rental"]);
+  assert.deepEqual(listViewerShares(rows, ""), []);
 });
 
-test("Mine respects the current access decision before host ownership and saved routes", () => {
-  const ownedHost = { installation: { id: "host", ownerEmail: "viewer@example.com" }, shareIds: ["private"] } as DashboardClient;
-  const items = [
-    { shareId: "private", canConnect: false },
-    { shareId: "revoked", canConnect: false },
-    { shareId: "shared", canConnect: true, freeAccess: false },
-    { shareId: "public", canConnect: true, freeAccess: true },
-    { shareId: "routed", canConnect: true, freeAccess: true },
+test("older snapshots require ownership or a live grant and still exclude free Shares", () => {
+  const viewer = "me@example.org";
+  const grant = { email: viewer, role: "shareto", active: true, policy: { expiresAt: 2000 } };
+  const rows = [
+    { shareId: "own", ownerEmail: "ME@example.org" },
+    { shareId: "shared", userGrants: { alias: grant } },
+    { shareId: "free", ownerEmail: viewer, freeAccess: true },
+    { shareId: "blocked", canConnect: false, userGrants: { alias: grant } },
+    { shareId: "other", ownerEmail: "other@example.org" },
   ] as ShareView[];
-  const mine = listViewerShares(items, [ownedHost], "viewer@example.com", new Set(["revoked", "routed"]));
-  assert.deepEqual(mine.map(item => item.shareId), ["shared", "routed"]);
+  assert.deepEqual(listViewerShares(rows, viewer, 1000).map(s => s.shareId), ["own", "shared"]);
+  assert.deepEqual(listViewerShares(rows, viewer, 2000).map(s => s.shareId), ["own"]);
 });
 
 test("the standalone wildcard is accepted but partial patterns are not", () => {

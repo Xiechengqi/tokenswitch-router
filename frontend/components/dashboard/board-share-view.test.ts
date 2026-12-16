@@ -4,6 +4,8 @@ import test from "node:test";
 
 import {
   ALL_PROVIDERS,
+  BOARD_VIEWS,
+  personalClients,
   boardProviderTabs,
   boardViewFrom,
   groupSharesByClient,
@@ -39,11 +41,12 @@ function share(shareId: string, familyId?: string, overrides: Partial<ShareView>
   };
 }
 
-test("an unknown stored view falls back to the Client view", () => {
+test("an unknown stored view falls back to the first view, Share", () => {
+  assert.deepEqual(BOARD_VIEWS, ["share", "client"]);
   assert.equal(boardViewFrom("share"), "share");
   assert.equal(boardViewFrom("client"), "client");
-  assert.equal(boardViewFrom("grid"), "client");
-  assert.equal(boardViewFrom(null), "client");
+  assert.equal(boardViewFrom("grid"), "share");
+  assert.equal(boardViewFrom(null), "share");
 });
 
 test("provider tabs list every provider and count only what the other filters leave", () => {
@@ -79,7 +82,7 @@ test("status tabs read a Share's own state and count available as online", () =>
 
 test("the board has a Client/Share view switch, provider tabs and no rentable-only filter", () => {
   const board = readFileSync(new URL("./client-board.tsx", import.meta.url), "utf8");
-  assert.match(board, /usePersistentState<BoardView>\("tokenswitch_router_board_view_v1", "client"\)/);
+  assert.match(board, /usePersistentState<BoardView>\("tokenswitch_router_board_view_v2", "share"\)/);
   assert.match(board, /aria-label=\{t\("dashboard\.providerFilter"\)\}/);
   assert.doesNotMatch(board, /rentableSharesOnly|filterRentableShares/);
   assert.match(board, /rentableFirst\(list\.filter\(\(share\) => matchesProvider\(share, providerFilter\)\), rentableShareIds\)/);
@@ -100,4 +103,21 @@ test("Mine keeps direct access in the connection dialog and routing controls off
   const board = readFileSync(new URL("./client-board.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(card, /directApiUrl|modelRoutes|onAddModelRoute|modelHub\.(directEndpoint|mapModel)/);
   assert.match(board, /<ShareConnectDialog\b[^>]*directApiUrl=\{routingShareById\.get\(connectShareId\)\?\.directApiUrl\}/);
+});
+
+test("Mine includes empty owned clients and unique rented installations, never a grant's host", () => {
+  const clients = [
+    { installation: { id: "empty", ownerEmail: "ME@example.org" }, shareIds: [] },
+    { installation: { id: "host", ownerEmail: "other@example.org" }, shareIds: ["granted"] },
+    { installation: { id: "both", ownerEmail: "me@example.org" } },
+  ] as DashboardClient[];
+  const rentals = ["both", "remote", "remote"].map(installationId => ({ installationId }));
+  const mine = personalClients(clients, "me@example.org", rentals);
+  assert.deepEqual([...mine.boardIds], ["empty"]);
+  assert.equal(mine.count, 3);
+  assert.equal(mine.workspaces.length, 2);
+  assert.equal(personalClients(clients, "", rentals).count, 0);
+  const tenant = { installation: { id: "tenant" }, rental: { tenantEmail: "me@example.org" } } as DashboardClient;
+  assert.equal(personalClients([tenant], "me@example.org", []).count, 1);
+  assert.equal(personalClients([tenant], "other@example.org", [{installationId: "old", releasedAt: 1}]).count, 0);
 });

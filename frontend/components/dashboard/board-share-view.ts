@@ -4,17 +4,18 @@
  * easy to read and to test.
  */
 import { shareOperationalSummary } from "@/components/dashboard/operational-status";
-import type { ClientListTab } from "@/lib/model-routing";
+import { clientRentalMode } from "@/lib/client-rental-mode";
+import { clientOwnedByViewer, type ClientListTab } from "@/lib/model-routing";
 import type { DashboardClient, PublicProviderIdentity, ShareView } from "@/lib/types";
 
 export type BoardView = "client" | "share";
 
-export const BOARD_VIEWS: readonly BoardView[] = ["client", "share"];
+export const BOARD_VIEWS: readonly BoardView[] = ["share", "client"];
 
 export const ALL_PROVIDERS = "all";
 
 export function boardViewFrom(value: unknown): BoardView {
-  return value === "share" ? "share" : "client";
+  return value === "client" ? "client" : "share";
 }
 
 /** The provider family a Share sells, the key of its provider tab. */
@@ -90,4 +91,26 @@ export function groupSharesByClient(shares: ShareView[], hosts: ReadonlyMap<stri
     else byClient.set(id, [share]);
   }
   return { byClient, unlinked };
+}
+
+// Rented workspaces have their own cards and can be absent from the board.
+// A Share grant alone must never bring its host into the personal Client list.
+export function personalClients<T extends { installationId: string; releasedAt?: number | null }>(
+  clients: DashboardClient[], viewer: string, rentals: readonly T[],
+) {
+  const leased = new Map<string, T>();
+  const boardIds = new Set<string>();
+  if (viewer.trim()) {
+    for (const row of rentals) {
+      if (row.releasedAt == null && !leased.has(row.installationId)) leased.set(row.installationId, row);
+    }
+    for (const client of clients) {
+      // The dashboard can arrive before the workspace list, or outlive a failed refresh.
+      if (!leased.has(client.installation.id) &&
+          (clientOwnedByViewer(client, viewer) || clientRentalMode(client, viewer) === "mine")) {
+        boardIds.add(client.installation.id);
+      }
+    }
+  }
+  return { boardIds, workspaces: [...leased.values()], count: boardIds.size + leased.size };
 }

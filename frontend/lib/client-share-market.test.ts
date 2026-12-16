@@ -58,7 +58,7 @@ test("seat actions distinguish occupancy and gate approval on the same service p
     assert.equal(clientSeatAction({ ...seat, readOnly: true }, authenticated), "unavailable");
   }
 });
-test("homepage integration batches cards, preserves missing-resource contexts and uses shared financial dialogs", () => {
+test("homepage batches cards and missing rental contexts stay in the market", () => {
   const source=(file:string)=>readFileSync(new URL(file,import.meta.url),"utf8");
   const provider=source("../components/dashboard/client-share-market.tsx");
   assert.match(provider,/useShareSeatCheckout\(/);
@@ -69,7 +69,8 @@ test("homepage integration batches cards, preserves missing-resource contexts an
   assert.match(provider,/key=\{`\$\{userId\}:\$\{actor\}`\}/);
   assert.match(provider,/!ownLive && !detailError && \["login", "rent", "approval"\]/);
   assert.match(provider,/event.stopPropagation\(\)/);
-  assert.match(source("../components/dashboard/client-board.tsx"),/ClientShareRecoveryCards knownShareIds=\{mineShares.map/);
+  assert.doesNotMatch(source("../components/dashboard/client-board.tsx"), /ClientShareRecoveryCards/);
+  assert.match(source("../components/dashboard/share-market/buyer-catalog.tsx"), /ClientShareRecoveryCards rentalsOnly/);
   assert.match(source("../components/dashboard/share-card.tsx"),/ClientShareMarketEntryButton shareId=\{share.shareId\}/);
 });
 test("both management entrances reuse the same manager with cancellation and no implicit writes", () => {

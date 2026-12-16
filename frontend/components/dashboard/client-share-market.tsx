@@ -364,11 +364,6 @@ export function useCatalogRentals() {
   };
 }
 
-export function useClientShareRecoveryCount(knownShareIds: string[]) {
-  const context = React.useContext(MarketContext);
-  return context?.recovery.filter(entry => !knownShareIds.includes(entry.shareId)).length ?? 0;
-}
-
 function RecoveryCard({ entry, open }: { entry: ClientShareEntry; open: Context["open"] }) {
   const { t } = useLocaleText();
   const [expanded, setExpanded] = React.useState(false);

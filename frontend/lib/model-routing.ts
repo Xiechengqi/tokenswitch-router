@@ -832,63 +832,19 @@ export function clientOwnedByViewer(
   );
 }
 
-export function shareBelongsToViewer(
-  share: ShareView,
-  viewerEmailValue: string,
-  explicitlyRoutedShareIds: ReadonlySet<string> = new Set<string>(),
-  nowMs = Date.now(),
-) {
-  const viewerEmail = normalizeEmail(viewerEmailValue);
-  if (!viewerEmail) return false;
-  if (explicitlyRoutedShareIds.has(share.shareId)) return true;
-  return (
-    normalizeEmail(share.ownerEmail) === viewerEmail ||
-    shareGrantAllowsViewer(share, viewerEmail, nowMs)
-  );
-}
-
-export function listViewerShares(
-  shares: ShareView[],
-  clients: DashboardClient[],
-  viewerEmailValue: string,
-  explicitlyRoutedShareIds: ReadonlySet<string> = new Set<string>(),
-  nowMs = Date.now(),
-) {
-  const viewerEmail = normalizeEmail(viewerEmailValue);
-  if (!viewerEmail) return [];
-  const hostedShareIds = new Set(
-    clients
-      .filter((client) => clientOwnedByViewer(client, viewerEmail))
-      .flatMap((client) => client.shareIds || []),
-  );
+// The Router resolves owners, direct grants and market rentals into canConnect.
+// Older snapshots may omit it. Neither host ownership nor a route grants access.
+export function listViewerShares(shares: ShareView[], viewerEmailValue: string, nowMs = Date.now()) {
+  const viewer = normalizeEmail(viewerEmailValue);
+  if (!viewer) return [];
   const seen = new Set<string>();
-  return shares.filter((share) => {
-    // A host may carry another user's private Shares. Explicit denial also
-    // takes precedence over a stale configured route after a grant is revoked.
-    if (share.canConnect === false || seen.has(share.shareId)) return false;
-    const mine =
-      (share.canConnect === true && !share.freeAccess) ||
-      hostedShareIds.has(share.shareId) ||
-      shareBelongsToViewer(share, viewerEmail, explicitlyRoutedShareIds, nowMs);
-    if (!mine) return false;
+  return shares.filter(share => {
+    if (share.freeAccess || seen.has(share.shareId)) return false;
+    const allowed = share.canConnect ??
+      (normalizeEmail(share.ownerEmail) === viewer || shareGrantAllowsViewer(share, viewer, nowMs));
+    if (!allowed) return false;
     seen.add(share.shareId);
     return true;
-  });
-}
-
-export function clientBelongsToViewer(
-  client: DashboardClient,
-  shareById: ReadonlyMap<string, ShareView>,
-  viewerEmailValue: string,
-  explicitlyRoutedShareIds: ReadonlySet<string> = new Set<string>(),
-  nowMs = Date.now(),
-) {
-  if (clientOwnedByViewer(client, viewerEmailValue)) return true;
-  return (client.shareIds || []).some((shareId) => {
-    const share = shareById.get(shareId);
-    return share
-      ? shareBelongsToViewer(share, viewerEmailValue, explicitlyRoutedShareIds, nowMs)
-      : explicitlyRoutedShareIds.has(shareId);
   });
 }
 
