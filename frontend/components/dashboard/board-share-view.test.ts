@@ -121,3 +121,22 @@ test("Mine includes empty owned clients and unique rented installations, never a
   assert.equal(personalClients([tenant], "me@example.org", []).count, 1);
   assert.equal(personalClients([tenant], "other@example.org", [{installationId: "old", releasedAt: 1}]).count, 0);
 });
+
+test("Mine and All select the resource scope independently of the provider buttons", () => {
+  const board = readFileSync(new URL("./client-board.tsx", import.meta.url), "utf8");
+  const scope = board.slice(board.indexOf('t("dashboard.boardScope")'), board.indexOf('t("dashboard.providerFilter")'));
+  const providers = board.slice(board.indexOf("{providerTabs.map"), board.indexOf("{showWorkspaces &&"));
+  assert.match(scope, /aria-pressed=\{personal === mine\}/);
+  assert.match(scope, /selectScope\(mine\)/);
+  assert.doesNotMatch(scope, /setProviderFilter/);
+  assert.match(providers, /setProviderFilter\(on \? ALL_PROVIDERS : tab.key\)/);
+  assert.doesNotMatch(providers, /selectScope|setUrlMine/);
+  const all = [share("a", "alpha"), share("b", "beta"), share("c", "beta")];
+  const mine = all.slice(0, 2);
+  for (const list of [mine, all]) {
+    const shown = list.filter(item => matchesProvider(item, "beta"));
+    const beta = boardProviderTabs(all, list).find(tab => tab.key === "beta");
+    assert.equal(beta?.count, shown.length);
+    assert.deepEqual(shown.map(item => item.shareId), list === mine ? ["b"] : ["b", "c"]);
+  }
+});
