@@ -239,7 +239,15 @@ try {
     });
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
+  async function checkCardLink(card) {
+    const before = page.url();
+    await card.getByRole("button", { name: "Share card link" }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "https://router.test/?focusKind=share&focusId=s1");
+    assert.equal(page.url(), before);
+    assert.equal(await page.getByRole("dialog").count(), 0);
+  }
   async function checkAvailability(card, keyboard) {
+    await checkCardLink(card);
     const metric = card.getByRole("button", { name: /24h availability 0.0% Model unavailable now/ });
     await metric.waitFor();
     assert.equal(await metric.getAttribute("title"), "View the last 24 hours");

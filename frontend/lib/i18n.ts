@@ -2565,6 +2565,10 @@ export const messages = {
     "dashboard.client": "Client",
     "dashboard.subdomain": "Subdomain",
     "dashboard.copySubdomain": "Copy subdomain",
+    "dashboard.shareCardLink": "Share card link",
+    "dashboard.shareLinkCopied": "Share link copied",
+    "dashboard.copyShareLink": "Copy the Share link",
+    "dashboard.sharedCardMissing": "This Share is unavailable or no longer visible.",
     "dashboard.installClient": "Install client",
     "dashboard.installClientTitle": "Install tokenswitch-client",
     "dashboard.installClientDescription":
@@ -5942,6 +5946,10 @@ export const messages = {
     "dashboard.client": "Client",
     "dashboard.subdomain": "子域名",
     "dashboard.copySubdomain": "复制子域名",
+    "dashboard.shareCardLink": "分享卡片链接",
+    "dashboard.shareLinkCopied": "已复制 Share 分享链接",
+    "dashboard.copyShareLink": "请复制 Share 分享链接",
+    "dashboard.sharedCardMissing": "该 Share 不存在或当前不可见。",
     "dashboard.installClient": "安装 Client",
     "dashboard.installClientTitle": "安装 tokenswitch-client",
     "dashboard.installClientDescription":

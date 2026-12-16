@@ -6,7 +6,7 @@ import * as React from "react";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
-import { SubdomainCopyButton } from "@/components/dashboard/subdomain-copy-button";
+import { ShareCardLinkButton } from "../share-card-link-button";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { listingOccupancyCounts } from "./owner-workspace-utils";
@@ -360,7 +360,7 @@ export function MarketShareCard({
           >
             {subdomain}
           </button>
-          {listing.subdomain ? <SubdomainCopyButton subdomain={listing.subdomain} /> : null}
+          <ShareCardLinkButton shareId={listing.shareId} />
           {/* The seller's public label: the card stands for the seller's account. */}
           <ViolationBadge count={listing.violations30d} />
         </div>

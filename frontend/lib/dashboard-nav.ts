@@ -142,6 +142,12 @@ export function buildDashboardHref(route: DashboardRoute, params?: URLSearchPara
   return `${route}${search.startsWith("?") ? search : `?${search}`}`;
 }
 
+/** A public card location, independent of the sender's filters, drawer and rental flow. */
+export function shareCardUrl(origin: string, shareId: string) {
+  const params = new URLSearchParams({ focusKind: "share", focusId: shareId });
+  return new URL(buildDashboardHref(DASHBOARD_CLIENTS_PATH, params), origin).href;
+}
+
 export function pathnameForDashboardShell(pathname: string): DashboardShellActive {
   if (pathname.startsWith("/account")) return "account";
   if (pathname.startsWith("/client-market")) return "client-market";

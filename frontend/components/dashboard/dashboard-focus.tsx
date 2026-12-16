@@ -1,6 +1,8 @@
 "use client";
 
 import * as React from "react";
+import { toast } from "@heroui/react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { usePathname, useRouter } from "next/navigation";
 import type { DashboardResponse } from "@/lib/types";
 import {
@@ -11,7 +13,7 @@ import {
 } from "@/lib/dashboard-nav";
 
 export type DashboardFocusKind = "request" | "client" | "share" | "country";
-export type DashboardFocusSource = "map" | "client-board" | "drawer" | "activity";
+export type DashboardFocusSource = "map" | "client-board" | "drawer" | "activity" | "share-link";
 export type DashboardFocusTarget = { kind: DashboardFocusKind; id: string; source: DashboardFocusSource };
 
 type DashboardFocusValue = {
@@ -36,7 +38,8 @@ function targetFromUrl(): DashboardFocusTarget | null {
   const kind = params.get("focusKind") as DashboardFocusKind | null;
   const id = params.get("focusId") || "";
   if (!id || !kind || !["request", "client", "share", "country"].includes(kind)) return null;
-  return { kind, id, source: "activity" };
+  const cardLink = kind === "share" && !params.has("tab") && !params.has("action") && !params.has("drawerKind");
+  return { kind, id, source: cardLink ? "share-link" : "activity" };
 }
 
 function syncDrawerToUrl(target: { kind: "client" | "share"; id: string } | null, pathname: string) {
@@ -95,11 +98,11 @@ function focusExists(data: DashboardResponse, target: DashboardFocusTarget) {
 }
 
 export function DashboardFocusProvider({ data, children }: { data: DashboardResponse | null; children: React.ReactNode }) {
+  const { t } = useLocaleText();
   const router = useRouter();
   const pathname = usePathname() || "/";
   const [target, setTarget] = React.useState<DashboardFocusTarget | null>(null);
   const [drawerTarget, setDrawerTarget] = React.useState<{ kind: "client" | "share"; id: string } | null>(null);
-  const restoredRef = React.useRef(false);
 
   const navigateForDrawer = React.useCallback(
     (kind: "client" | "share", id: string) => {
@@ -137,13 +140,6 @@ export function DashboardFocusProvider({ data, children }: { data: DashboardResp
     [pathname, router],
   );
 
-  React.useEffect(() => {
-    if (restoredRef.current) return;
-    restoredRef.current = true;
-    setTarget(targetFromUrl());
-    setDrawerTarget(drawerFromUrl());
-  }, []);
-
   const setFocus = React.useCallback(
     (next: DashboardFocusTarget) => {
       setTarget(next);
@@ -169,9 +165,13 @@ export function DashboardFocusProvider({ data, children }: { data: DashboardResp
   }, [pathname]);
 
   React.useEffect(() => {
-    if (!restoredRef.current) return;
-    setDrawerTarget(drawerFromUrl());
-    setTarget(targetFromUrl());
+    const restore = () => {
+      setDrawerTarget(drawerFromUrl());
+      setTarget(targetFromUrl());
+    };
+    restore();
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
   }, [pathname]);
 
   React.useEffect(() => {
@@ -185,8 +185,9 @@ export function DashboardFocusProvider({ data, children }: { data: DashboardResp
   React.useEffect(() => {
     if (!data || !target || focusExists(data, target)) return;
     if (target.kind === "share" && new URLSearchParams(location.search).get("action") === "connect") return;
+    if (target.source === "share-link") toast.warning(t("dashboard.sharedCardMissing"));
     clearFocus();
-  }, [clearFocus, data, target]);
+  }, [clearFocus, data, target, t]);
 
   React.useEffect(() => {
     if (!data || !drawerTarget) return;

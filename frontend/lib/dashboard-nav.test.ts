@@ -7,6 +7,7 @@ import {
   normalizeDashboardPath,
   pathnameForDashboardShell,
   shareMarketHref,
+  shareCardUrl,
   accountNavHrefFromPathname, isAccountNavHref, PROVIDER_ACCESS_HREF, PROVIDER_INCOME_HREF, providerCenterTab,
   accountMarketFilter, accountUsageView, legacyAccountHref, notificationSettingsTab,
 } from "./dashboard-nav";
@@ -121,4 +122,12 @@ test("Provider center tabs come from the query and still honor the old income an
   // Without a tab the page opens at once on what the Provider rents out.
   assert.equal(providerCenterTab("unknown", ""), "listings");
   assert.equal(providerCenterTab(null), "listings");
+});
+
+test("a shared card URL contains only the stable encoded Share focus on the Router home page", () => {
+  const url = new URL(shareCardUrl("https://router.test:8080/share-market/?tab=mine&action=connect&rental=private#details", "share/a +?#&"));
+  assert.equal(url.origin, "https://router.test:8080");
+  assert.equal(url.pathname, "/");
+  assert.equal(url.hash, "");
+  assert.deepEqual([...url.searchParams], [["focusKind", "share"], ["focusId", "share/a +?#&"]]);
 });

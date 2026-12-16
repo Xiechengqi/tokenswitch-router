@@ -33,6 +33,7 @@ import { ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
 import { ClientRemovalSchedule, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
+import { FocusBar } from "./focus-bar";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import { useDashboardViewState } from "@/components/dashboard/dashboard-view-state";
 import { useOperationVerification } from "@/components/dashboard/operation-verification";
@@ -629,7 +630,11 @@ export function ClientBoard({
   const [filtersOpen, setFiltersOpen] = React.useState(false);
   const [installOpen, setInstallOpen] = React.useState(false);
   const [boardViewRaw, setBoardView] = usePersistentState<BoardView>("tokenswitch_router_board_view_v2", "share");
-  const boardView = boardViewFrom(boardViewRaw);
+  // A link temporarily pins the target above the filtered results. Never
+  // overwrite the recipient's preferred view, region, status or provider.
+  const linkedId = focus.target?.source === "share-link" ? focus.target.id : "";
+  const boardView = linkedId ? "share" : boardViewFrom(boardViewRaw);
+  const leaveLink = () => { if (linkedId) focus.clearFocus(); };
   const [providerFilterRaw, setProviderFilter] = usePersistentState("tokenswitch_router_board_provider_v1", ALL_PROVIDERS);
   // Shares with a free seat to rent; both views list them first.
   const [rentableShareIds, setRentableShareIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -638,7 +643,7 @@ export function ClientBoard({
   const hasSearchTerm = query.trim().length > 0;
   const [statusFilterRaw, setStatusFilter] = usePersistentState<ClientListTab>("tokenswitch_router_client_status_v1", "all");
   const [urlMine, setUrlMine] = React.useState(false);
-  const personal = hasViewerIdentity && urlMine;
+  const personal = hasViewerIdentity && urlMine && !linkedId;
   const statusFilter = clientListTabFromQuery(statusFilterRaw, null, hasViewerIdentity);
   const modelRouting = useModelRoutingController(
     personal,
@@ -978,7 +983,11 @@ export function ClientBoard({
   React.useEffect(() => {
     if (rental.pin && focus.target?.id !== rental.pin && !rental.notice) rental.cancel();
   }, [rental.pin, focus.target?.id, rental.notice, rental.cancel]);
-  const visibleBoardShares = React.useMemo(() => pickShares(scopedBoardShares), [scopedBoardShares, pickShares]);
+  const linkedShare = linkedId ? shareById.get(linkedId) : undefined;
+  const visibleBoardShares = React.useMemo(() => {
+    const visible = pickShares(scopedBoardShares);
+    return linkedShare ? [linkedShare, ...visible.filter(share => share.shareId !== linkedShare.shareId)] : visible;
+  }, [scopedBoardShares, pickShares, linkedShare]);
   const pinnedShare = rental.pin && mineShares.find(share => share.shareId === rental.pin);
   const visibleMineShares = pinnedShare && !visibleBoardShares.includes(pinnedShare)
     ? [pinnedShare, ...visibleBoardShares] : visibleBoardShares;
@@ -1038,7 +1047,7 @@ export function ClientBoard({
   }, [defaultExpandedClientId, personal, setExpandedClientIds]);
 
   React.useEffect(() => {
-    if (!focus.target || focus.target.source === "client-board" || focus.target.source === "map") return;
+    if (!focus.target || focus.target.source === "share-link" || focus.target.source === "client-board" || focus.target.source === "map") return;
     const focusKey = `${focus.target.kind}:${focus.target.id}`;
     if (lastLocatedFocusRef.current === focusKey) return;
     lastLocatedFocusRef.current = focusKey;
@@ -1166,7 +1175,7 @@ export function ClientBoard({
                   key={view}
                   type="button"
                   aria-pressed={on}
-                  onClick={() => { rental.cancel(); workspaces.cancel(); setBoardView(view); }}
+                  onClick={() => { leaveLink(); rental.cancel(); workspaces.cancel(); setBoardView(view); }}
                   className={switchButtonClass(on)}
                 >
                   <Icon aria-hidden className="h-3.5 w-3.5" />
@@ -1182,6 +1191,7 @@ export function ClientBoard({
                 type="button"
                 aria-pressed={statusFilter === value}
                 onClick={() => {
+                  leaveLink();
                   rental.cancel();
                   workspaces.cancel();
                   setStatusFilter(value);
@@ -1209,7 +1219,7 @@ export function ClientBoard({
             <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               value={query}
-              onChange={(event) => { rental.cancel(); setQuery(event.target.value); }}
+              onChange={(event) => { leaveLink(); rental.cancel(); setQuery(event.target.value); }}
               className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
               placeholder={t(listsShares ? "dashboard.searchShares" : "dashboard.searchClients")}
               aria-label={t(listsShares ? "dashboard.searchShares" : "dashboard.searchClients")}
@@ -1253,7 +1263,7 @@ export function ClientBoard({
                     {t("dashboard.region")}
                     <CompactRegionMultiSelect
                       values={regionFilters}
-                      onChange={setRegionFilters}
+                      onChange={values => { leaveLink(); setRegionFilters(values); }}
                       options={regions.map((region) => ({ value: region, label: region }))}
                       allLabel={t("dashboard.allRegions")}
                       moreLabel={(count) => t("dashboard.regionsMore", { count })}
@@ -1266,7 +1276,7 @@ export function ClientBoard({
                     {t("dashboard.filterGeneral")}
                     <CompactSelect
                       value={sortOrder === "registered" ? "running" : sortOrder}
-                      onChange={setSortOrder}
+                      onChange={value => { leaveLink(); setSortOrder(value); }}
                       options={[
                         { value: "issues", label: t("dashboard.sortIssues") },
                         { value: "name", label: t("dashboard.sortName") },
@@ -1283,7 +1293,7 @@ export function ClientBoard({
                     <button
                       type="button"
                       className="justify-self-start text-xs font-medium text-primary hover:underline"
-                      onClick={clearRegionFilters}
+                      onClick={() => { leaveLink(); clearRegionFilters(); }}
                     >
                       {t("dashboard.clearFilters")}
                     </button>
@@ -1306,6 +1316,7 @@ export function ClientBoard({
                   aria-pressed={personal === mine}
                   className={switchButtonClass(personal === mine)}
                   onClick={() => {
+                    leaveLink();
                     if (personal === mine) return;
                     rental.cancel();
                     workspaces.cancel();
@@ -1332,7 +1343,7 @@ export function ClientBoard({
                   title={label}
                   disabled={!on && tab.count === 0}
                   className={providerTabClass(on)}
-                  onClick={() => { rental.cancel(); workspaces.cancel(); setProviderFilter(on ? ALL_PROVIDERS : tab.key); }}
+                  onClick={() => { leaveLink(); rental.cancel(); workspaces.cancel(); setProviderFilter(on ? ALL_PROVIDERS : tab.key); }}
                 >
                   <ShareProviderLogo provider={{ providerIdentity: tab.identity, providerName: tab.label }} size={16} />
                   <span className={cn("tabular-nums", on ? "text-sky-600" : "text-slate-400")}>{tab.count}</span>
@@ -1343,6 +1354,7 @@ export function ClientBoard({
         </div>
       ) : null}
 
+      {linkedShare && <FocusBar />}
       {showWorkspaces && (
         <RentedWorkspaces model={{ ...workspaces, rows: workspaceRows }} clients={clientById} shares={visibleWorkspaceShares} connect={openConnectShare} />
       )}

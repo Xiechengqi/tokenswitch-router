@@ -49,7 +49,7 @@ import {
   SHARE_APP_LABELS,
 } from "@/lib/share-app";
 import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
-import { SubdomainCopyButton } from "@/components/dashboard/subdomain-copy-button";
+import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 
 function requestBelongsToApp(request: ShareRequestLog, app: CoreShareApp) {
@@ -164,8 +164,6 @@ export const ShareCard = React.memo(function ShareCard({
     ? operationalReasonLabel(summary.primaryReason, t)
     : null;
   const title = shareDisplayTitle(share);
-  const subdomain = share.subdomain || "";
-  const hasSubdomain = Boolean(subdomain.trim());
   const description = share.description?.trim() || "";
   const usagePercent =
     !isUnlimited(tokenLimit) && Number(tokenLimit) > 0
@@ -217,19 +215,19 @@ export const ShareCard = React.memo(function ShareCard({
     "inline-flex h-6 max-w-[160px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
 
   const openShareDrawer = React.useCallback(() => {
-    if (!standalone) focus.setFocus({
+    if (!standalone && !(focused && focus.target?.source === "share-link")) focus.setFocus({
       kind: "share",
       id: share.shareId,
       source: "client-board",
     });
     onOpen(share);
-  }, [focus, onOpen, share, standalone]);
+  }, [focus, focused, onOpen, share, standalone]);
 
   React.useEffect(() => {
     if (!focused || (!standalone && focus.target?.source === "client-board")) return;
     cardRef.current?.scrollIntoView({
       behavior: preferredScrollBehavior(),
-      block: "nearest",
+      block: focus.target?.source === "share-link" ? "center" : "nearest",
       inline: "center",
     });
   }, [focus.target?.source, focused, standalone]);
@@ -262,9 +260,7 @@ export const ShareCard = React.memo(function ShareCard({
               >
                 {title}
               </strong>
-              {hasSubdomain ? (
-                <SubdomainCopyButton subdomain={subdomain} />
-              ) : null}
+              <ShareCardLinkButton shareId={share.shareId} />
               {providerLogos.length > 0 ? (
                 <span className="inline-flex shrink-0 items-center gap-1">
                   {providerLogos.map((entry) => (
