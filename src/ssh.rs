@@ -1,4 +1,5 @@
 mod bridge;
+mod response_window;
 
 use std::future::Future;
 use std::io;
@@ -7,7 +8,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -34,6 +35,7 @@ use crate::metrics::{
 use crate::proxy::{ProxyRegistry, RouteKind, RouteShutdown};
 use crate::secure_file::{AtomicCreateOutcome, atomic_create_file_mode, enforce_file_mode};
 use crate::store::AppStore;
+use response_window::ResponseWindow;
 
 #[derive(Clone)]
 pub struct SshServer {
@@ -115,6 +117,7 @@ struct ClientHandler {
     global_forward_capacity: Arc<Semaphore>,
     forward_tasks: Arc<ForwardTaskTracker>,
     session_abort: Option<IoAbortHandle>,
+    response_window: ResponseWindow,
     transport: SshTransportConfig,
     lease: Option<crate::models::TunnelLease>,
     backend: Option<String>,
@@ -130,6 +133,7 @@ impl Clone for ClientHandler {
             global_forward_capacity: self.global_forward_capacity.clone(),
             forward_tasks: self.forward_tasks.clone(),
             session_abort: self.session_abort.clone(),
+            response_window: ResponseWindow::default(),
             transport: self.transport.clone(),
             lease: self.lease.clone(),
             backend: self.backend.clone(),
@@ -147,6 +151,7 @@ const FORWARD_CHANNEL_FAILURE_LIMIT: u32 = 3;
 const SESSION_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const SESSION_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const FORWARD_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LATE_OPEN_WAIT: Duration = Duration::from_secs(180);
 
 struct IoAbortState {
     aborted: AtomicBool,
@@ -317,6 +322,7 @@ struct ForwardListenerContext {
     transport: SshTransportConfig,
     global_forward_capacity: Arc<Semaphore>,
     session_abort: IoAbortHandle,
+    received: Arc<AtomicU64>,
     route_shutdown: RouteShutdown,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -360,6 +366,7 @@ impl SshServer {
     ) -> Result<()> {
         self.transport.validate().map_err(anyhow::Error::msg)?;
         let mut config = server::Config {
+            window_size: response_window::INITIAL,
             inactivity_timeout: Some(Duration::from_secs(self.transport.inactivity_timeout_secs)),
             keepalive_interval: Some(Duration::from_secs(self.transport.keepalive_interval_secs)),
             keepalive_max: self.transport.keepalive_max,
@@ -421,6 +428,7 @@ impl SshServer {
                 global_forward_capacity: global_forward_capacity.clone(),
                 forward_tasks: forward_tasks.clone(),
                 session_abort: None,
+                response_window: ResponseWindow::default(),
                 transport: self.transport.clone(),
                 lease: None,
                 backend: None,
@@ -518,6 +526,21 @@ impl server::Server for ClientHandler {
 
 impl server::Handler for ClientHandler {
     type Error = anyhow::Error;
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // russh has already delivered the payload to the channel reader.
+        self.response_window.record(data.len());
+        Ok(())
+    }
+
+    fn adjust_window(&mut self, _channel: ChannelId, _current: u32) -> u32 {
+        self.response_window.target()
+    }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         if !is_valid_lease_username(user) {
@@ -654,6 +677,7 @@ impl server::Handler for ClientHandler {
             .clone()
             .context("SSH session abort handle is unavailable")?;
         let listener_shutdown = route_shutdown.clone();
+        let received = self.response_window.received.clone();
         let listener_metrics_guard = self.metrics.forward_listener_started();
         self.forward_tasks.spawn(async move {
             let _listener_metrics_guard = listener_metrics_guard;
@@ -670,6 +694,7 @@ impl server::Handler for ClientHandler {
                 transport,
                 global_forward_capacity,
                 session_abort,
+                received,
                 route_shutdown: listener_shutdown,
                 shutdown_rx,
             })
@@ -739,7 +764,7 @@ struct ForwardBridgeContext {
 enum ForwardChannelOpenResult {
     Opened(OpenedForwardChannel),
     ExplicitFailure { peer: SocketAddr, reason: String },
-    TimedOut { peer: SocketAddr },
+    TimedOut { peer: SocketAddr, elapsed: Duration },
     LateReplyClosed,
     SessionError { peer: SocketAddr, reason: String },
     Cancelled,
@@ -754,6 +779,7 @@ struct ForwardChannelOpenContext {
     connected_port: u16,
     timeout: Duration,
     bridges_active: watch::Receiver<bool>,
+    received: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
 }
@@ -768,9 +794,11 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
         connected_port,
         timeout: open_timeout,
         mut bridges_active,
+        received,
         mut shutdown_rx,
         metrics,
     } = context;
+    let started = Instant::now();
     let metrics_guard = metrics.forward_channel_open_started();
     let opening = handle.channel_open_forwarded_tcpip(
         connected_address,
@@ -813,8 +841,12 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
         Err(_) => {
             metrics_guard.finish(ForwardChannelOpenMetricOutcome::TimedOut);
             drop(stream);
+            let timed_out = || ForwardChannelOpenResult::TimedOut {
+                peer,
+                elapsed: started.elapsed(),
+            };
             if !*bridges_active.borrow() {
-                return ForwardChannelOpenResult::TimedOut { peer };
+                return timed_out();
             }
             // A large response can delay another channel's OPEN_CONFIRMATION.
             // russh has no cancellation message for an unconfirmed open. Keep
@@ -832,14 +864,29 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
             tokio::select! {
                 biased;
                 () = wait_for_route_shutdown(&mut shutdown_rx) => ForwardChannelOpenResult::Cancelled,
-                closed = timeout(grace, close_late) => match closed {
-                    Ok(Ok(())) => ForwardChannelOpenResult::LateReplyClosed,
-                    Ok(Err(error)) => ForwardChannelOpenResult::SessionError { peer, reason: error.to_string() },
-                    Err(_) => ForwardChannelOpenResult::TimedOut { peer },
+                closed = close_late => match closed {
+                    Ok(()) => ForwardChannelOpenResult::LateReplyClosed,
+                    Err(error) => ForwardChannelOpenResult::SessionError { peer, reason: error.to_string() },
                 },
-                _ = bridges_active.wait_for(|active| !active) => ForwardChannelOpenResult::TimedOut { peer },
+                _ = bridges_active.wait_for(|active| !active) => timed_out(),
+                () = wait_for_response_stall(&received, grace) => timed_out(),
             }
         }
+    }
+}
+
+// Observe the same session while the original open is pending. Even a busy
+// tunnel cannot keep an unanswered open and its two permits indefinitely.
+async fn wait_for_response_stall(received: &AtomicU64, grace: Duration) {
+    let deadline = Instant::now() + MAX_LATE_OPEN_WAIT;
+    let mut previous = received.load(Ordering::Relaxed);
+    loop {
+        tokio::time::sleep_until((Instant::now() + grace).min(deadline)).await;
+        let current = received.load(Ordering::Relaxed);
+        if current == previous || Instant::now() >= deadline {
+            return;
+        }
+        previous = current;
     }
 }
 
@@ -970,6 +1017,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
         transport,
         global_forward_capacity,
         session_abort,
+        received,
         route_shutdown,
         mut shutdown_rx,
     } = context;
@@ -1030,10 +1078,9 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                         }
                     }
                     Some(Ok(ForwardChannelOpenResult::LateReplyClosed)) => {}
-                    Some(Ok(ForwardChannelOpenResult::TimedOut { peer })) => {
+                    Some(Ok(ForwardChannelOpenResult::TimedOut { peer, elapsed })) => {
                         terminal_error = Some(anyhow::anyhow!(
-                            "forwarded TCP channel open for {peer} timed out after {} seconds",
-                            transport.channel_open_timeout_secs
+                            "forwarded TCP channel open for {peer} timed out after {elapsed:?}"
                         ));
                         break 'serve;
                     }
@@ -1107,6 +1154,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                     connected_port,
                     timeout: channel_open_timeout,
                     bridges_active: bridges_active.clone(),
+                    received: received.clone(),
                     shutdown_rx: shutdown_rx.clone(),
                     metrics: metrics.clone(),
                 }));
@@ -1241,7 +1289,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
 
     use russh::client;
@@ -1262,10 +1310,10 @@ mod tests {
 
     use super::{
         AbortableIo, ForwardCapacityScope, ForwardChannelOpenContext, ForwardChannelOpenResult,
-        ForwardListenerContext, ForwardTaskTracker, IoAbortHandle, disconnect_and_abort_session,
-        drain_forward_work, host_key_fingerprint, is_valid_lease_username,
-        load_or_generate_host_key, open_forward_channel, serve_forward_listener,
-        try_acquire_forward_capacity,
+        ForwardListenerContext, ForwardTaskTracker, IoAbortHandle, MAX_LATE_OPEN_WAIT,
+        ResponseWindow, disconnect_and_abort_session, drain_forward_work, host_key_fingerprint,
+        is_valid_lease_username, load_or_generate_host_key, open_forward_channel,
+        serve_forward_listener, try_acquire_forward_capacity, wait_for_response_stall,
     };
 
     #[test]
@@ -1513,6 +1561,7 @@ mod tests {
             },
             global_forward_capacity: global.clone(),
             session_abort: session.server_abort.clone(),
+            received: session.received.clone(),
             route_shutdown: route_shutdown.clone(),
             shutdown_rx,
         }));
@@ -1587,6 +1636,7 @@ mod tests {
             },
             global_forward_capacity: global.clone(),
             session_abort: session.server_abort.clone(),
+            received: session.received.clone(),
             route_shutdown: route_shutdown.clone(),
             shutdown_rx,
         }));
@@ -1608,7 +1658,19 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::UnexpectedEof
         );
-        // The unconfirmed channel counts against capacity until cleaned up.
+        // Keep transferring a response beyond the old fixed one-second grace.
+        // The unanswered open must neither kill the transfer nor free its slot.
+        for part in [1_u8, 2, 3] {
+            sleep(Duration::from_millis(400)).await;
+            let data = [part; 8192];
+            writer.write_all(&data).await.unwrap();
+            let mut output = [0; 8192];
+            timeout(Duration::from_secs(1), reader.read_exact(&mut output))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(data, output);
+        }
         assert_eq!(global.available_permits(), 0);
         let mut closed = late.accept().await;
         assert!(matches!(
@@ -1657,6 +1719,7 @@ mod tests {
             connected_port: 1,
             timeout: Duration::from_millis(100),
             bridges_active,
+            received: session.received.clone(),
             shutdown_rx,
             metrics: test_metrics(),
         }));
@@ -1671,6 +1734,35 @@ mod tests {
         assert_eq!(global.available_permits(), 1);
         assert_eq!(tunnel.available_permits(), 1);
         session.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_open_wait_ends_when_progress_stops_or_reaches_the_hard_limit() {
+        let received = AtomicU64::new(0);
+        let grace = Duration::from_secs(13);
+        let started = tokio::time::Instant::now();
+        let stalled = wait_for_response_stall(&received, grace);
+        tokio::pin!(stalled);
+        assert!(
+            timeout(Duration::from_secs(10), &mut stalled)
+                .await
+                .is_err()
+        );
+        received.fetch_add(1024, Ordering::Relaxed);
+        stalled.await;
+        assert_eq!(started.elapsed(), grace * 2);
+
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            () = wait_for_response_stall(&received, grace) => {}
+            () = async {
+                for _ in 0..20 {
+                    sleep(Duration::from_secs(10)).await;
+                    received.fetch_add(1024, Ordering::Relaxed);
+                }
+            } => panic!("continuous traffic held a pending open past its deadline"),
+        }
+        assert_eq!(started.elapsed(), MAX_LATE_OPEN_WAIT);
     }
 
     #[tokio::test]
@@ -1762,7 +1854,7 @@ mod tests {
             .expect("forwarded channel timeout task failed");
         assert!(matches!(
             result,
-            ForwardChannelOpenResult::TimedOut { peer: result_peer } if result_peer == peer
+            ForwardChannelOpenResult::TimedOut { peer: result_peer, .. } if result_peer == peer
         ));
 
         disconnect_and_abort_session(
@@ -1813,6 +1905,7 @@ mod tests {
             connected_port: 1,
             timeout: Duration::from_secs(5),
             bridges_active: watch::channel(false).1,
+            received: session.received.clone(),
             shutdown_rx,
             metrics: metrics.clone(),
         }));
@@ -2002,6 +2095,7 @@ mod tests {
             connected_port: 1,
             timeout: open_timeout,
             bridges_active: watch::channel(false).1,
+            received: Arc::default(),
             shutdown_rx,
             metrics,
         }))
@@ -2075,10 +2169,24 @@ mod tests {
         }
     }
 
-    struct ControlledServer;
+    struct ControlledServer(ResponseWindow);
 
     impl russh::server::Handler for ControlledServer {
         type Error = anyhow::Error;
+
+        async fn data(
+            &mut self,
+            _channel: russh::ChannelId,
+            data: &[u8],
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.record(data.len());
+            Ok(())
+        }
+
+        fn adjust_window(&mut self, _channel: russh::ChannelId, _current: u32) -> u32 {
+            self.0.target()
+        }
 
         async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
             Ok(Auth::Accept)
@@ -2088,6 +2196,7 @@ mod tests {
     struct ControlledSshSession {
         server_handle: russh::server::Handle,
         server_abort: IoAbortHandle,
+        received: Arc<AtomicU64>,
         server_task: Option<JoinHandle<Result<(), anyhow::Error>>>,
         client: Option<client::Handle<ControlledClient>>,
         requests: mpsc::UnboundedReceiver<ControlledForwardOpen>,
@@ -2096,6 +2205,7 @@ mod tests {
     impl ControlledSshSession {
         async fn start() -> Self {
             let server_config = Arc::new(russh::server::Config {
+                window_size: super::response_window::INITIAL,
                 keys: vec![
                     russh::keys::PrivateKey::random(
                         &mut rand_0_10::rng(),
@@ -2120,9 +2230,12 @@ mod tests {
                     requests: request_tx,
                 },
             ));
-            let running = russh::server::run_stream(server_config, server_io, ControlledServer)
-                .await
-                .expect("start controlled SSH server");
+            let window = ResponseWindow::default();
+            let received = window.received.clone();
+            let running =
+                russh::server::run_stream(server_config, server_io, ControlledServer(window))
+                    .await
+                    .expect("start controlled SSH server");
             let server_handle = running.handle();
             let server_task = tokio::spawn(running);
             let mut client = client_connect
@@ -2139,6 +2252,7 @@ mod tests {
             Self {
                 server_handle,
                 server_abort,
+                received,
                 server_task: Some(server_task),
                 client: Some(client),
                 requests,

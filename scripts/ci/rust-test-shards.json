@@ -20,6 +20,7 @@
     "failover_candidates": [],
     "route_breaker": [],
     "metrics::tests": [],
+    "ssh::": [],
     "notification_kinds::tests": [],
     "proxy_request_body::tests": [],
     "config::tests::request_body_": [],
