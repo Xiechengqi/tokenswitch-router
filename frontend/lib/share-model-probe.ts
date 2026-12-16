@@ -1,4 +1,18 @@
-import type { ProviderModelProbe } from "@/lib/types";
+import type { ProviderModelProbe, ShareAppProvider, ShareConnectionTestRequest } from "@/lib/types";
+
+export function codexImageTestModelLabel(
+  operation: ShareConnectionTestRequest["operation"],
+  policy: NonNullable<ShareAppProvider["codexImagePolicy"]>,
+  imageModel?: string,
+  probe?: ProviderModelProbe,
+) {
+  if (operation === "codex_chat_image" || operation === "codex_chat_auto") {
+    return probe?.requestedModel;
+  }
+  if (operation !== "codex_image_generation" && operation !== "codex_image_edit") return;
+  if (policy.api === "images") return imageModel;
+  if (policy.api === "images-bridge") return [policy.driver, imageModel].filter(Boolean).join(" → ");
+}
 
 export function shellQuote(value: string) {
   return `'${value.replace(/'/g, "'\"'\"'")}'`;

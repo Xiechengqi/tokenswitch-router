@@ -12,7 +12,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { codexAccessConfig } from "@/lib/agent-access";
 import { recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
-import { buildShareProbeCurl } from "@/lib/share-model-probe";
+import { buildShareProbeCurl, codexImageTestModelLabel } from "@/lib/share-model-probe";
 import { loadZenCliCatalog, zenClaudeCodeCommand, zenCodexCliCommand, ZenCliCatalogError, type ZenCliApp, type ZenCliCatalog } from "@/lib/zen-cli";
 import { openShareLocalTest, SHARE_LOCAL_TEST_ORIGIN, shareLocalTestUnavailable } from "@/lib/share-local-test";
 import { forgetShareLocalTestConsent, hasShareLocalTestConsent, rememberShareLocalTestConsent } from "@/lib/share-local-test-consent";
@@ -226,6 +226,9 @@ export function ShareConnectionTestRow({
   const probe = runtime?.modelProbe;
   const images = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled)?.codexImagePolicy : undefined;
   const isImageTest = operation.startsWith("codex_");
+  const imageTestModel = isImageTest && images
+    ? codexImageTestModelLabel(operation, images, share.codexImageTestModel, probe)
+    : undefined;
   const [imageConfirmation, setImageConfirmation] = React.useState<string>();
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
     ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
@@ -478,8 +481,8 @@ export function ShareConnectionTestRow({
       </div>
 
       {isImageTest && images && <p className="text-xs text-muted-foreground">
-        {operation.startsWith("codex_chat") ? probe?.requestedModel : images.api === "images" ? "gpt-image-2" : images.driver + " → gpt-image-2"}
-        {" · "}{t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}
+        {imageTestModel && <>{imageTestModel}{" · "}</>}
+        {t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}
       </p>}
       <ConfirmAlertDialog open={imageConfirmation === localIdentity && isImageTest && isCurrentActor()}
         title={t("dashboard.images.confirm")} description={t("dashboard.images.charge")}

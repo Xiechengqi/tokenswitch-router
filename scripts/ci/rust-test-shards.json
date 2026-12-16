@@ -37,6 +37,7 @@
     "alerting::store::tests": [],
     "model_health": [],
     "connection_live_health": [],
+    "codex_image": [],
     "password_auth::tests": [],
     "password_": ["password_auth::tests"],
     "user_cli::tests": [],

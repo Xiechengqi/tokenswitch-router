@@ -2312,6 +2312,9 @@ pub struct CodexImagePolicy {
     pub driver: String,
 }
 
+/// Router owns the paid image test payload. Keep its model out of signed Client policies.
+pub(crate) const CODEX_IMAGE_TEST_MODEL: &str = "gpt-image-2";
+
 impl ImageSummary {
     pub fn valid(&self) -> bool {
         matches!(
@@ -3815,6 +3818,28 @@ pub struct ShareAppProviders {
     pub gemini: Vec<ShareAppProvider>,
 }
 
+impl ShareAppProviders {
+    pub(crate) fn bound_codex_image_policy(
+        &self,
+        bindings: &BTreeMap<String, String>,
+    ) -> Option<&CodexImagePolicy> {
+        let id = bindings.get("codex")?;
+        self.codex
+            .iter()
+            .find(|p| p.enabled && &p.id == id)?
+            .codex_image_policy
+            .as_ref()
+    }
+
+    pub(crate) fn codex_image_test_model(
+        &self,
+        bindings: &BTreeMap<String, String>,
+    ) -> Option<&'static str> {
+        self.bound_codex_image_policy(bindings)
+            .map(|_| CODEX_IMAGE_TEST_MODEL)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareAppRuntimes {
@@ -4772,6 +4797,8 @@ pub struct ShareView {
     pub app_runtimes: ShareAppRuntimes,
     #[serde(default)]
     pub app_providers: ShareAppProviders,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_image_test_model: Option<&'static str>,
     pub installation_id: String,
     pub is_online: bool,
     pub route_state: String,

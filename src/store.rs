@@ -9359,6 +9359,7 @@ impl AppStore {
             &model_health_status,
         )?;
         let mut view = ShareView {
+            codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
                 == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
             model_health_status,
@@ -13812,6 +13813,9 @@ impl AppStore {
                     _ => share.owner_email.clone(),
                 };
                 let mut view = ShareView {
+                    codex_image_test_model: share
+                        .app_providers
+                        .codex_image_test_model(&share.bindings),
                     grant_capability_policy: share.contract_version
                         == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
                     live_model_health_status: live_model_health_status_by_share

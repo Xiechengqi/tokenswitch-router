@@ -602,6 +602,7 @@ export type ShareView = {
   upstreamProvider?: ShareUpstreamProvider;
   appRuntimes?: ShareAppRuntimes;
   appProviders?: ShareAppProviders;
+  codexImageTestModel?: string;
   modelHealth?: ShareModelHealthSummary;
   modelHealthStatus?: ShareModelHealthStatus;
   liveModelHealthStatus?: ShareModelHealthStatus;

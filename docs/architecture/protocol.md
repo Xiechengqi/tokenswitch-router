@@ -763,6 +763,8 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 心跳能力 `codexImagesV1` 允许 Client 向 `appProviders` 附加 `codexImagePolicy`。`api` 可为 `disabled`、`images` 或 `images-bridge`，`chat` 可为 `disabled`、`explicit` 或 `auto`，`driver` 表示兼容生图的文本驱动。旧 Client 未发送策略时不提供这些新测试。
 
+绑定的 Codex 供应商已启用且带有图片策略时，Router 在浏览器的 `ShareView` 中返回 `codexImageTestModel`。生成和编辑测试显示该模型，兼容模式同时显示 `driver`，对话测试显示 `modelProbe.requestedModel`。旧 Router 缺少该字段时，页面省略图片模型名。该字段仅用于展示，不写入 Client 签名载荷。
+
 请求主记录可带 `imageSummary`。其中 `entry`、`transport`、`trigger` 和 `action` 描述调用方式，`status`、`outputCount`、`referenceCount`、`width`、`height`、`format`、`bytes` 反映结果。可选的 `subscriptionCredits` 表示订阅积分估算。上游请求标识和订阅估算只向授权管理视图展示。摘要不承载提示词、图片、访问 URL 或凭据。缺少回执时保留未知，实际扣费仍从同一请求的计费明细读取。
 
 `requestKind=image` 包含原有图片记录及实际执行的对话生图。新过滤值 `image-direct`、`image-bridge`、`image-chat`、`image-edit` 在分页前生效。`declared` 与 `unused` 的普通对话只保留在文本视图。对话图片沿用原请求 ID 和文本计量，不通过增加账本行来支持多视图。

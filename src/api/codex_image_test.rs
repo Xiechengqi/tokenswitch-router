@@ -1,6 +1,7 @@
 //! Only use the bound Share transport. These calls participate in regular
 //! authorization, metering and request history, independently of text health.
 use super::*;
+use crate::models::CODEX_IMAGE_TEST_MODEL;
 use serde_json::{Value, json};
 
 const TEST_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -12,10 +13,8 @@ pub(super) fn prepare(
 ) -> Result<PreparedConnectionTest, AppError> {
     let policy = share
         .app_providers
-        .codex
-        .iter()
-        .find(|p| app == "codex" && p.enabled && share.bindings.get(app) == Some(&p.id))
-        .and_then(|p| p.codex_image_policy.as_ref())
+        .bound_codex_image_policy(&share.bindings)
+        .filter(|_| app == "codex")
         .ok_or_else(|| {
             AppError::Conflict(
                 "The bound Codex image policy is unavailable. Sync the client first.".into(),
@@ -43,13 +42,13 @@ pub(super) fn prepare(
             .ok_or_else(|| AppError::Conflict("Missing Codex model probe".into()))?;
         let mut body = json!({"model":model.requested_model,"messages":[{"role":"user","content":prompt}],"stream":false});
         if !auto {
-            body["tools"] = json!([{"type":"image_generation","model":"gpt-image-2","action":"generate","quality":"medium","size":"1024x1024","output_format":"png"}]);
+            body["tools"] = json!([{"type":"image_generation","model":CODEX_IMAGE_TEST_MODEL,"action":"generate","quality":"medium","size":"1024x1024","output_format":"png"}]);
             body["max_tool_calls"] = json!(1);
             body["tool_choice"] = json!({"type":"image_generation"});
         }
         ("/v1/chat/completions", body)
     } else {
-        let mut body = json!({"model":"gpt-image-2","prompt":prompt,"quality":"medium","size":"1024x1024","n":1,"stream":false,"output_format":"png"});
+        let mut body = json!({"model":CODEX_IMAGE_TEST_MODEL,"prompt":prompt,"quality":"medium","size":"1024x1024","n":1,"stream":false,"output_format":"png"});
         if edit {
             body["prompt"] = json!("Replace this pixel with a blue circle on white.");
             body["image"] = json!(TEST_IMAGE);
@@ -190,12 +189,21 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
         grok_media_policy: Default::default(),
     };
     assert!(prepare(&share, "codex", "codex_image_generation").is_err());
+    let displayed_model =
+        |share: &ShareForTest| share.app_providers.codex_image_test_model(&share.bindings);
+    assert_eq!(displayed_model(&share), None);
     let provider = serde_json::from_value(json!({
         "id":"x","name":"oauth","app":"codex","enabled":true,
         "codexImagePolicy":{"api":"images","chat":"disabled","driver":"gpt-6.2-sol"}
     }))
     .unwrap();
     share.app_providers.codex.push(provider);
+    let model = displayed_model(&share).unwrap();
+    let generation = prepare(&share, "codex", "codex_image_generation").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&generation.echo_body).unwrap()["model"],
+        model
+    );
     assert!(prepare(&share, "codex", "codex_chat_image").is_err());
     assert!(prepare(&share, "codex", "codex_chat_auto").is_err());
     assert!(prepare(&share, "claude", "codex_image_edit").is_err());
@@ -206,6 +214,11 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
         panic!("expected JSON")
     };
     assert!(body.contains(TEST_IMAGE));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["model"],
+        model
+    );
     share.app_providers.codex[0].enabled = false;
+    assert_eq!(displayed_model(&share), None);
     assert!(prepare(&share, "codex", "codex_image_edit").is_err());
 }

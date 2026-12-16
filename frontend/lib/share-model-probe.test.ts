@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildShareProbeCurl, shellQuote } from "@/lib/share-model-probe";
+import { buildShareProbeCurl, codexImageTestModelLabel, shellQuote } from "@/lib/share-model-probe";
 import type { ProviderModelProbe } from "@/lib/types";
 
 function probe(overrides: Partial<ProviderModelProbe> = {}): ProviderModelProbe {
@@ -47,4 +47,18 @@ test("JSON probes omit streaming curl flags", () => {
   assert.ok(!command.includes("curl -N"));
   assert.ok(!command.includes("Accept: text/event-stream"));
   assert.match(command, /Bearer <your-api-token>/);
+});
+
+test("image test labels follow Router's image model, the bound driver and the chat probe", () => {
+  const direct = { api: "images", chat: "auto", driver: "text/driver" } as const;
+  const bridge = { ...direct, api: "images-bridge" } as const;
+  for (const operation of ["codex_image_generation", "codex_image_edit"] as const) {
+    assert.equal(codexImageTestModelLabel(operation, direct, "image/a"), "image/a");
+    assert.equal(codexImageTestModelLabel(operation, bridge, "image/b"), "text/driver → image/b");
+    assert.equal(codexImageTestModelLabel(operation, direct), undefined);
+    assert.equal(codexImageTestModelLabel(operation, bridge), "text/driver");
+  }
+  for (const operation of ["codex_chat_image", "codex_chat_auto"] as const) {
+    assert.equal(codexImageTestModelLabel(operation, bridge, "image/c", probe()), "vendor/model@low");
+  }
 });
