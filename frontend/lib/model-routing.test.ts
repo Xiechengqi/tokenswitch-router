@@ -7,6 +7,7 @@ import {
   effectiveModelRoutes,
   inheritedRoutes,
   layerProtocols,
+  routingTestLayers,
   modelRoutingErrorMessageKey,
   modelRoutingLayerLabel,
   totalModelRouteCount,
@@ -827,8 +828,10 @@ test("layer protocols follow plan §8", () => {
   assert.deepEqual(layerProtocols("default"), ["claude", "codex", "gemini"]);
   assert.deepEqual(layerProtocols("claude-code"), ["claude"]);
   assert.deepEqual(layerProtocols("grok"), ["codex", "claude"]);
+  assert.deepEqual(layerProtocols("codebuddy"), ["codex"]);
+  assert.deepEqual(layerProtocols("workbuddy"), ["codex"]);
   assert.deepEqual(layerProtocols("agy"), ["gemini", "codex"]);
-  assert.deepEqual(Object.keys(AGENT_PROTOCOLS), ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+  assert.deepEqual(Object.keys(AGENT_PROTOCOLS), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"]);
 });
 
 test("draftAgentLayers is null without layer support", () => {
@@ -881,4 +884,22 @@ test("Router error codes map to translated messages", () => {
   assert.equal(modelRoutingErrorMessageKey(undefined), null);
   assert.equal(modelRoutingLayerLabel("agy", "Default"), "Antigravity");
   assert.equal(modelRoutingLayerLabel("default", "Default"), "Default");
+});
+
+test("gateway curl uses the selected Agent and Chat for Buddy layers", () => {
+  for (const key of ["codebuddy", "workbuddy"] as const) {
+    const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType: "codex", requestedModel: "demo" }, key);
+    assert.ok(curl.includes(`/agent/${key}/v1/chat/completions`));
+    assert.ok(curl.includes('"messages"'));
+    assert.ok(!curl.includes("/responses"));
+  }
+});
+
+test("the test drawer lists Buddy for Chat and preserves explicit protocol exceptions", () => {
+  const layers = [{ agentKey: "codebuddy", routes: [] }, { agentKey: "workbuddy", routes: [] }] as const;
+  assert.deepEqual(routingTestLayers(layers, "codex").slice(-2), ["codebuddy", "workbuddy"]);
+  assert.equal(routingTestLayers([], "codex").includes("codebuddy"), false);
+  assert.equal(routingTestLayers(layers, "claude").includes("codebuddy"), false);
+  assert.equal(routingTestLayers(layers, "gemini").includes("workbuddy"), false);
+  assert.ok(routingTestLayers([{ agentKey: "workbuddy", routes: [{ appType: "gemini" }] }], "gemini").includes("workbuddy"));
 });

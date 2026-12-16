@@ -343,7 +343,8 @@ export function ModelHubPanel({
   // Agent layers exist only when the Router returned them (plan §7.2); without
   // them the hub is the single default layer it has always been.
   const layered = !!controller.agentLayers && !!profile?.agentLayers;
-  const activeLayer: ModelRoutingLayer = layered ? selectedLayer : DEFAULT_MODEL_ROUTING_LAYER;
+  const activeLayer: ModelRoutingLayer = layered && controller.agentLayers?.some(layer => layer.agentKey === selectedLayer)
+    ? selectedLayer : DEFAULT_MODEL_ROUTING_LAYER;
   const activeAgent: AgentKey | null = activeLayer === DEFAULT_MODEL_ROUTING_LAYER ? null : activeLayer;
   const agentLayer = activeAgent ? controller.agentLayers?.find(layer => layer.agentKey === activeAgent) || null : null;
   const layerRoutes = React.useMemo(

@@ -14,7 +14,7 @@ import type {
   StartCaptureRequest,
 } from "./types";
 
-export const AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi"] as const satisfies readonly AgentKey[];
+export const AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"] as const satisfies readonly AgentKey[];
 
 export const AGENT_DISPLAY_NAMES: Record<AgentKey, string> = {
   "claude-code": "Claude Code",
@@ -23,11 +23,13 @@ export const AGENT_DISPLAY_NAMES: Record<AgentKey, string> = {
   agy: "Antigravity",
   opencode: "OpenCode",
   pi: "pi",
+  codebuddy: "CodeBuddy",
+  workbuddy: "WorkBuddy",
 };
 
 export const DETECTION_MODES = ["off", "observe", "route"] as const satisfies readonly DetectionMode[];
 
-/** Label options in menu order: the six Agents, then "other" and "unknown". */
+/** Label options in menu order: the registered Agents, then "other" and "unknown". */
 export const CAPTURE_LABELS = [...AGENT_KEYS, "other", "unknown"] as const satisfies readonly CaptureLabel[];
 
 export const VERDICT_FILTERS = ["all", "pending", "match", "mismatch", "conflict", "unidentified"] as const satisfies readonly CaptureVerdictFilter[];

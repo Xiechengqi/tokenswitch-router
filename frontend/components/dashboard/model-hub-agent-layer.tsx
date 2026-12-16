@@ -13,7 +13,7 @@ import type { MessageKey } from "@/lib/i18n";
 import {
   AGENT_DISPLAY_NAMES,
   DEFAULT_MODEL_ROUTING_LAYER,
-  MODEL_ROUTING_LAYERS,
+  supportedRoutingLayers,
   isWildcardModel,
   type DraftAgentLayer,
   type DraftModelRoute,
@@ -25,7 +25,7 @@ import { cn } from "@/lib/utils";
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
 
 const chip = (on: boolean) => cn(
-  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:pointer-events-none disabled:opacity-50",
+  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary disabled:pointer-events-none disabled:opacity-50",
   on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900",
 );
 const heading = "shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-slate-500";
@@ -38,7 +38,7 @@ export function modelHubLayerTabId(layer: ModelRoutingLayer) {
   return `model-hub-layer-${layer}`;
 }
 
-/** `默认通用 | Claude Code | … | pi`: which layer the editor below shows. */
+/** `默认通用 | Claude Code | … | WorkBuddy`: which layer the editor below shows. */
 export function ModelHubLayerTabs({ value, onChange, defaultCount, layers, recent, t }: {
   value: ModelRoutingLayer;
   onChange: (layer: ModelRoutingLayer) => void;
@@ -48,22 +48,23 @@ export function ModelHubLayerTabs({ value, onChange, defaultCount, layers, recen
   recent: Partial<Record<AgentKey, number>>;
   t: Translate;
 }) {
+  const tabs = supportedRoutingLayers(layers);
   const refs = React.useRef(new Map<ModelRoutingLayer, HTMLButtonElement>());
   const move = (event: React.KeyboardEvent, index: number) => {
-    const last = MODEL_ROUTING_LAYERS.length - 1;
+    const last = tabs.length - 1;
     const next = event.key === "ArrowRight" ? (index === last ? 0 : index + 1)
       : event.key === "ArrowLeft" ? (index === 0 ? last : index - 1)
         : event.key === "Home" ? 0 : event.key === "End" ? last : null;
     if (next == null) return;
     event.preventDefault();
-    const layer = MODEL_ROUTING_LAYERS[next];
+    const layer = tabs[next];
     onChange(layer);
     refs.current.get(layer)?.focus();
   };
   return (
     <div role="tablist" aria-label={t("modelHub.agent.layer.tabs")}
-      className="flex min-w-0 items-center gap-1 overflow-x-auto">
-      {MODEL_ROUTING_LAYERS.map((layer, index) => {
+      className="flex min-w-0 flex-wrap items-center gap-1">
+      {tabs.map((layer, index) => {
         const on = layer === value;
         const agent = layer === DEFAULT_MODEL_ROUTING_LAYER ? null : layers.find(item => item.agentKey === layer);
         const count = layer === DEFAULT_MODEL_ROUTING_LAYER ? defaultCount : agent?.routes.length || 0;
@@ -160,7 +161,7 @@ export function ModelHubInheritedRoutes({ agentKey, routes, shares, onOpen, t }:
             <li key={route.clientId}>
               <button type="button" onClick={() => onOpen(route)}
                 aria-label={t("modelHub.agent.inherited.open", { model })}
-                className="group flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-left text-xs shadow-sm transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                className="group flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-left text-xs shadow-sm transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
                 <span className={cn("min-w-0 truncate text-slate-900", !isWildcardModel(route.requestedModel) && "font-mono")}>{model}</span>
                 <span className="min-w-0 flex-1 truncate text-slate-500">
                   → {shareName(route.targetShareId)}{backups ? ` · ${t("modelHub.agent.inherited.backups", { count: backups })}` : ""}
@@ -176,6 +177,7 @@ export function ModelHubInheritedRoutes({ agentKey, routes, shares, onOpen, t }:
 }
 
 const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
+  buddyChat: "modelHub.agent.access.note.buddyChat",
   noVersion: "modelHub.agent.access.note.noVersion",
   noVersionPi: "modelHub.agent.access.note.noVersionPi",
   v1beta: "modelHub.agent.access.note.v1beta",
@@ -196,7 +198,7 @@ export function ModelHubAgentAccess({ agentKey, apiBaseUrl, onCopy, t }: {
   return (
     <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby={id}>
       <details className="group min-w-0">
-        <summary className="flex min-h-9 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+        <summary className="flex min-h-9 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
           <h3 id={id} className={heading}>{t("modelHub.agent.access.title")}</h3>
           <span className="min-w-0 flex-1 text-xs text-slate-500">{t("modelHub.agent.access.hint")}</span>
           <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 group-open:rotate-180" aria-hidden />

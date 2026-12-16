@@ -298,3 +298,4 @@ separate and is not versioned here.
 | 0164 | `0164_client_onboarding.sql` | Client rental onboarding milestones |
 | 0165 | `0165_share_protection.sql` | Free Share protection policies, user blocks and events |
 | 0166 | `0166_share_error_history.sql` | Share error history ownership scopes and indexes for status filtering, pagination and expiry |
+| 0167 | `0167_buddy_agent_layers.sql` | CodeBuddy and WorkBuddy routing keys and audit labels, preserving candidates and signature users |

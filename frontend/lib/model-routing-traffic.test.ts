@@ -133,6 +133,6 @@ test("only detections that picked the layer count as routed, and counts are per 
   assert.equal(trafficAgentRouted(trafficAgentInfo(conflict)), false);
   assert.equal(trafficAgentRouted(trafficAgentInfo(event(6))), false);
   assert.deepEqual(agentTrafficCounts([routed, fingerprint, observed, conflict, pi, event(6)]), {
-    "claude-code": 0, codex: 2, grok: 0, agy: 0, opencode: 0, pi: 1,
+    "claude-code": 0, codex: 2, grok: 0, agy: 0, opencode: 0, pi: 1, codebuddy: 0, workbuddy: 0,
   });
 });

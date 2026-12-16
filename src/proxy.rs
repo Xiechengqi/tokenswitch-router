@@ -3874,6 +3874,25 @@ pub struct UserModelRouteTestProbe {
     pub agent: Option<crate::agent_detect::AgentKey>,
 }
 
+impl UserModelRouteTestProbe {
+    pub fn for_agent(mut self, agent: Option<crate::agent_detect::AgentKey>) -> Self {
+        use crate::agent_detect::AgentKey;
+        self.agent = agent;
+        if self.app_type == "codex"
+            && matches!(agent, Some(AgentKey::CodeBuddy | AgentKey::WorkBuddy))
+        {
+            self.path = "/v1/chat/completions".into();
+            self.body = serde_json::json!({
+                "model": self.requested_model,
+                "messages": [{"role":"user","content":"Hello"}],
+                "max_tokens": 32,
+            })
+            .to_string();
+        }
+        self
+    }
+}
+
 pub fn build_user_model_route_test_probe(
     app_type: &str,
     requested_model: &str,
@@ -3946,7 +3965,11 @@ fn shell_quote_for_curl(value: &str) -> String {
 }
 
 pub fn unified_model_test_curl(base_url: &str, probe: &UserModelRouteTestProbe) -> String {
-    let url = format!("{}{}", base_url.trim_end_matches('/'), probe.path);
+    let base = base_url.trim_end_matches('/');
+    let url = match probe.agent {
+        Some(agent) => format!("{base}/agent/{agent}{}", probe.path),
+        None => format!("{base}{}", probe.path),
+    };
     let auth = match probe.app_type.as_str() {
         "claude" => "x-api-key: <YOUR_API_KEY>",
         "gemini" => "x-goog-api-key: <YOUR_API_KEY>",

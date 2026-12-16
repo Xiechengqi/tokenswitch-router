@@ -6,8 +6,7 @@ use crate::models::UserModelRoutingAgentLayerInput;
 
 impl QueueFixture {
     /// Default layer `*` → queue-1, Codex layer `*` → queue-0, pi layer `*` →
-    /// queue-2, Grok layer only an exact `grok-only` → queue-3. The other
-    /// layers are empty.
+    /// queue-2, Grok layer only an exact `grok-only` → queue-3. CodeBuddy and WorkBuddy use queues 4 and 5.
     async fn with_agent_layers() -> Self {
         let f = Self::new([true; 6], [StatusCode::OK; 6]).await;
         let wildcard = |target: &str| UserModelRouteInput {
@@ -30,6 +29,8 @@ impl QueueFixture {
                 Some(vec![
                     layer("codex", vec![wildcard("queue-0")]),
                     layer("pi", vec![wildcard("queue-2")]),
+                    layer("codebuddy", vec![wildcard("queue-4")]),
+                    layer("workbuddy", vec![wildcard("queue-5")]),
                     layer(
                         "grok",
                         vec![UserModelRouteInput {
@@ -178,4 +179,69 @@ async fn agent_layer_with_rules_never_falls_back_to_the_default_layer() {
     assert_eq!(json["details"]["appType"], "codex");
     assert_eq!(json["details"]["requestedModel"], "fixture-model");
     assert_eq!(f.counts(), vec![0; 6]);
+}
+
+/// Chat fingerprints observed with CodeBuddy CLI 2.191.3 and WorkBuddy 5.13.1.
+/// Exercise catalog lookup, inference, explicit overrides and the test curl.
+#[tokio::test]
+async fn buddy_agent_layers_route_catalog_and_chat_to_the_same_share() {
+    use crate::agent_detect::AgentKey;
+    let f = QueueFixture::with_agent_layers().await;
+    let chat = "/v1/chat/completions";
+    for (agent, ua, index) in [
+        (AgentKey::CodeBuddy, "CLI/2.191.3 CodeBuddy/2.191.3", 4),
+        (
+            AgentKey::WorkBuddy,
+            "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+            5,
+        ),
+    ] {
+        let response = f.send_with_headers(chat, &[("user-agent", ua)]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let request = Request::builder()
+            .uri("/v1/models")
+            .header("host", format!("api.{}", f.config.tunnel_domain))
+            .header("authorization", format!("Bearer {}", f.token))
+            .header("user-agent", ua)
+            .body(Body::empty())
+            .unwrap();
+        let response = user_model_proxy_handler(
+            State(f.state.clone()),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+            request,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            f.take_seen(),
+            vec![
+                (index, chat.into(), false),
+                (index, "/v1/models".into(), false)
+            ]
+        );
+        let probe = build_user_model_route_test_probe("codex", "fixture-model")
+            .unwrap()
+            .for_agent(Some(agent));
+        assert_eq!(probe.path, chat);
+        assert!(probe.body.contains("messages"));
+        assert!(
+            unified_model_test_curl("https://example.test/", &probe)
+                .contains(&format!("/agent/{agent}{chat}"))
+        );
+    }
+    let ua = ("user-agent", "CLI/2.191.3 CodeBuddy/2.191.3");
+    let other = (crate::agent_detect::AGENT_HEADER, "workbuddy");
+    f.send_with_headers(chat, &[ua, other]).await;
+    f.send_with_headers("/agent/codebuddy/v1/chat/completions", &[other])
+        .await;
+    f.send_with_headers(chat, &[("user-agent", "CLI/2.191.3")])
+        .await;
+    assert_eq!(
+        f.take_seen(),
+        vec![
+            (5, chat.into(), false),
+            (4, chat.into(), false),
+            (1, chat.into(), false)
+        ]
+    );
 }

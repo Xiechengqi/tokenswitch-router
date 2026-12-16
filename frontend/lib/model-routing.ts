@@ -11,6 +11,7 @@ import type {
   UserModelRoutingShareCapability,
 } from "@/lib/types";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS, isAgentKey } from "@/lib/agent-detection";
+import { agentPathBase } from "@/lib/agent-access";
 import { shellQuote } from "@/lib/share-model-probe";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import type { Announcements } from "@dnd-kit/core";
@@ -376,8 +377,9 @@ export function buildUnifiedModelCurl(
   baseUrlValue: string,
   token: string,
   route?: Pick<UserModelRouteInput, "appType" | "requestedModel">,
+  agent?: AgentKey | null,
 ) {
-  const baseUrl = baseUrlValue.replace(/\/+$/, "");
+  const baseUrl = agent ? agentPathBase(baseUrlValue, agent) : baseUrlValue.replace(/\/+$/, "");
   const apiKey = token || "<YOUR_API_KEY>";
   // A wildcard route has no callable model name of its own — it forwards
   // whatever the client asks for — so the sample stays a placeholder.
@@ -388,7 +390,10 @@ export function buildUnifiedModelCurl(
   let body: unknown = { model, input: "Hello", max_output_tokens: 32 };
 
   const extraHeaders: string[] = [];
-  if (route?.appType === "claude") {
+  if (route?.appType === "codex" && (agent === "codebuddy" || agent === "workbuddy")) {
+    url = `${baseUrl}/v1/chat/completions`;
+    body = { model, messages: [{ role: "user", content: "Hello" }], max_tokens: 32 };
+  } else if (route?.appType === "claude") {
     url = `${baseUrl}/v1/messages`;
     authHeader = `x-api-key: ${apiKey}`;
     extraHeaders.push("anthropic-version: 2023-06-01");
@@ -890,16 +895,25 @@ export function clientBelongsToViewer(
 // ---- Agent layers (plan §5, §7) ----
 //
 // The top-level `routes` stay the default layer. A Router that supports Agent
-// layers also returns `agentLayers` (always six, fixed order); every helper below
+// layers also returns `agentLayers` (fixed registry order); every helper below
 // treats a missing `agentLayers` as "no layer support" so old Routers keep the
 // exact legacy editor.
 
 export { AGENT_DISPLAY_NAMES, AGENT_KEYS, isAgentKey };
-/** Routes across the default layer and all six Agent layers. */
+/** Routes across the default layer and all Agent layers. */
 export const MAX_TOTAL_MODEL_ROUTES = 500;
 export const DEFAULT_MODEL_ROUTING_LAYER = "default" as const;
 export type ModelRoutingLayer = typeof DEFAULT_MODEL_ROUTING_LAYER | AgentKey;
-export const MODEL_ROUTING_LAYERS: readonly ModelRoutingLayer[] = [DEFAULT_MODEL_ROUTING_LAYER, ...AGENT_KEYS];
+// Older Routers reject unknown keys on PUT. Use the returned layer keys as
+// capabilities for additions to the original registry, including empty layers.
+function supportedAgentKeys(layers: readonly { agentKey: AgentKey }[]) {
+  return AGENT_KEYS.filter(key => (key !== "codebuddy" && key !== "workbuddy")
+    || layers.some(layer => layer.agentKey === key));
+}
+
+export function supportedRoutingLayers(layers: readonly { agentKey: AgentKey }[]): ModelRoutingLayer[] {
+  return [DEFAULT_MODEL_ROUTING_LAYER, ...supportedAgentKeys(layers)];
+}
 
 export function isModelRoutingLayer(value: unknown): value is ModelRoutingLayer {
   return value === DEFAULT_MODEL_ROUTING_LAYER || isAgentKey(value);
@@ -914,10 +928,23 @@ export const AGENT_PROTOCOLS: Record<AgentKey, readonly ModelRoutingProtocol[]> 
   agy: ["gemini", "codex"],
   opencode: ["claude", "codex", "gemini"],
   pi: ["claude", "codex", "gemini"],
+  codebuddy: ["codex"],
+  workbuddy: ["codex"],
 };
 
 export function layerProtocols(layer: ModelRoutingLayer): readonly ModelRoutingProtocol[] {
   return layer === DEFAULT_MODEL_ROUTING_LAYER ? MODEL_ROUTING_PROTOCOLS : AGENT_PROTOCOLS[layer];
+}
+
+/** The drawer tests the current protocol. Keep explicitly saved exceptions
+ * reachable, just like the protocol tabs in the editor. */
+export function routingTestLayers(
+  layers: readonly { agentKey: AgentKey; routes: readonly { appType: ModelRoutingProtocol }[] }[],
+  app: ModelRoutingProtocol,
+): ModelRoutingLayer[] {
+  return supportedRoutingLayers(layers).filter(key =>
+    layerProtocols(key).includes(app) ||
+    layers.some(layer => layer.agentKey === key && layer.routes.some(route => route.appType === app)));
 }
 
 export type DraftAgentLayer = {
@@ -938,7 +965,7 @@ function emptyAgentLayer(agentKey: AgentKey): DraftAgentLayer {
  * no layer support. A missing or unknown entry is an empty layer. */
 export function draftAgentLayers(profile: Pick<UserModelRoutingResponse, "agentLayers">): DraftAgentLayer[] | null {
   if (!profile.agentLayers) return null;
-  return AGENT_KEYS.map(agentKey => {
+  return supportedAgentKeys(profile.agentLayers).map(agentKey => {
     const saved = profile.agentLayers!.find(layer => layer.agentKey === agentKey);
     if (!saved) return emptyAgentLayer(agentKey);
     return {
@@ -954,7 +981,7 @@ export function draftAgentLayers(profile: Pick<UserModelRoutingResponse, "agentL
 export function canonicalAgentLayers<T extends UserModelRouteInput>(
   layers: Array<AgentLayerLike<T>>,
 ): UserModelRoutingAgentLayerInput[] {
-  return AGENT_KEYS.map(agentKey => {
+  return supportedAgentKeys(layers).map(agentKey => {
     const layer = layers.find(item => item.agentKey === agentKey);
     return layer
       ? { agentKey, routes: canonicalModelRoutes(layer.routes) }

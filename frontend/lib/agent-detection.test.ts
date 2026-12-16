@@ -201,11 +201,11 @@ test("unidentifiedShare and agentCounterRows", () => {
   assert.equal(unidentifiedShare({ total: 10, unidentified: 20 }), 1);
 
   const rows = agentCounterRows({ byAgent: [{ agentKey: "codex", path: 1, header: 2, fingerprint: 3 }] });
-  assert.equal(rows.length, 6);
-  assert.deepEqual(rows.map((row) => row.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+  assert.equal(rows.length, 8);
+  assert.deepEqual(rows.map((row) => row.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"]);
   assert.deepEqual(rows[1], { agentKey: "codex", path: 1, header: 2, fingerprint: 3, total: 6 });
   assert.equal(rows[0].total, 0);
-  assert.equal(agentCounterRows(null).length, 6);
+  assert.equal(agentCounterRows(null).length, 8);
 });
 
 test("fixtureFilename uses a sanitized 8-char id", () => {

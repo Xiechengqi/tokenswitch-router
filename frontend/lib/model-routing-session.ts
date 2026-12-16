@@ -279,7 +279,7 @@ export class ModelRoutingSession {
   command = (command: ModelRouteCommand, layer: ModelRoutingLayer = DEFAULT_MODEL_ROUTING_LAYER) => {
     const { profile, routes, agentLayers } = this.state;
     if (!this.active || !this.visible || !profile || this.state.busy || this.state.loading) return;
-    if (layer !== DEFAULT_MODEL_ROUTING_LAYER && !agentLayers) return;
+    if (layer !== DEFAULT_MODEL_ROUTING_LAYER && !agentLayers?.some(item => item.agentKey === layer)) return;
     if (command.kind === "restore_change" && this.state.conflict) {
       this.patch({ commandError: "stale_diff" }); return;
     }

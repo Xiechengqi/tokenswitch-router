@@ -4,8 +4,6 @@ import catalog from "@/lib/generated/provider-presentation.json";
 
 // The usage registry includes products without a Model Hub routing key.
 function clientAsset(client?: string | null) {
-  if (client === "workbuddy") return catalog.icons.workbuddy;
-  if (client === "codebuddy") return catalog.icons.codebuddy;
   if (client === "gemini-cli") return catalog.icons.gemini;
   return undefined;
 }

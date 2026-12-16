@@ -97,3 +97,13 @@ test("header forms use the plain entry and declare the Agent", () => {
   assert.match(byId("grok").get("grok:header:extra_headers")?.code || "", /extra_headers = /);
   assert.equal(byId("claude-code").get("claude-code:header:ANTHROPIC_CUSTOM_HEADERS")?.baseUrl, entry);
 });
+
+test("Buddy clients use distinct OpenAI Chat gateway bases", () => {
+  const [code] = agentAccessSnippets("codebuddy", entry);
+  const [work] = agentAccessSnippets("workbuddy", entry);
+  assert.equal(code.baseUrl, entry + "/agent/codebuddy/v1");
+  assert.match(code.code, /CODEBUDDY_API_KEY="<YOUR_API_KEY>"/);
+  assert.match(code.code, /CODEBUDDY_MODEL="<MODEL>"/);
+  assert.equal(work.code, entry + "/agent/workbuddy/v1");
+  assert.deepEqual([code.protocol, work.protocol], ["codex", "codex"]);
+});

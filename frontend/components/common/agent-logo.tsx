@@ -14,6 +14,10 @@ export function AgentLogo({ agentKey, className, decorative = false }: {
 }) {
   const logo = agentLogo(agentKey);
   if (!logo) return null;
+  if ("image" in logo) {
+    return <img src={logo.image} alt={decorative ? "" : logo.label} title={decorative ? undefined : logo.label}
+      width={16} height={16} className={cn("size-3 shrink-0 object-contain", className)} />;
+  }
   return (
     <span
       {...(decorative ? { "aria-hidden": true } : { role: "img", "aria-label": logo.label, title: logo.label })}

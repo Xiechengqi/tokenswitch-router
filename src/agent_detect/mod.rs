@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a rule in `rules.rs` changes. Written to the traffic view
 /// and to audit samples so results under different rule sets can be compared.
-pub const AGENT_DETECT_RULESET: &str = "2026-11-30.1";
+pub const AGENT_DETECT_RULESET: &str = "2026-12-16.1";
 
 /// Explicit declaration header. Removed before forwarding to a Share.
 pub const AGENT_HEADER: &str = "x-tokenswitch-agent";
@@ -69,16 +69,22 @@ pub enum AgentKey {
     OpenCode,
     #[serde(rename = "pi")]
     Pi,
+    #[serde(rename = "codebuddy")]
+    CodeBuddy,
+    #[serde(rename = "workbuddy")]
+    WorkBuddy,
 }
 
 impl AgentKey {
-    pub const ALL: [AgentKey; 6] = [
+    pub const ALL: [AgentKey; 8] = [
         AgentKey::ClaudeCode,
         AgentKey::Codex,
         AgentKey::Grok,
         AgentKey::Agy,
         AgentKey::OpenCode,
         AgentKey::Pi,
+        AgentKey::CodeBuddy,
+        AgentKey::WorkBuddy,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -89,6 +95,8 @@ impl AgentKey {
             AgentKey::Agy => "agy",
             AgentKey::OpenCode => "opencode",
             AgentKey::Pi => "pi",
+            AgentKey::CodeBuddy => "codebuddy",
+            AgentKey::WorkBuddy => "workbuddy",
         }
     }
 

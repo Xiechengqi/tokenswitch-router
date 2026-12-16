@@ -9,7 +9,7 @@ import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { resolveUserModelRouting, testUserModelRouting } from "@/lib/api";
 import {
-  AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_LAYERS, buildUnifiedModelCurl, isModelRoutingLayer,
+  AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, routingTestLayers, buildUnifiedModelCurl, isModelRoutingLayer,
   isWildcardModel, modelRoutingErrorMessageKey, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingTestSession } from "@/lib/model-routing-test-session";
@@ -41,7 +41,9 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, profile,
 }) {
   const { t } = useLocaleText();
   const layered = !!profile?.agentLayers;
-  const [agent, setAgent] = React.useState<ModelRoutingLayer>(layer);
+  const [selection, setAgent] = React.useState<ModelRoutingLayer>(layer);
+  const choices = routingTestLayers(profile?.agentLayers || [], app);
+  const agent = layered && choices.includes(selection) ? selection : DEFAULT_MODEL_ROUTING_LAYER;
   const [dryRun, setDryRun] = React.useState(false);
   const [resolve, setResolve] = React.useState<ResolveState>(RESOLVE_IDLE);
   const resolveSequence = React.useRef(0);
@@ -74,21 +76,21 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, profile,
     if (!supportsDiagnostic && mode === "saved_route") { session.invalidate(); setMode("primary"); }
   }, [supportsDiagnostic, mode, session]);
   const [copied, setCopied] = React.useState(false);
-  const curl = buildUnifiedModelCurl(profile?.apiBaseUrl || "https://api.example.test", "", { appType: app, requestedModel: model });
+  const curl = buildUnifiedModelCurl(profile?.apiBaseUrl || "https://api.example.test", "", { appType: app, requestedModel: model }, agentKey);
   const running = state.running || resolve.running;
   const toggle = (on: boolean) => cn(
-    "inline-flex h-11 w-fit shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-50",
+    "inline-flex h-11 w-fit shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary disabled:opacity-50",
     on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900",
   );
   return <Drawer.Backdrop isOpen={open} onOpenChange={onOpenChange}>
     <Drawer.Content placement="right"><Drawer.Dialog className="w-full max-w-2xl bg-card text-foreground">
-      <Drawer.CloseTrigger className="!h-11 !w-11" />
+      <Drawer.CloseTrigger />
       <Drawer.Header><Drawer.Heading className="pr-12 text-base">{t("modelHub.test.title")}</Drawer.Heading></Drawer.Header>
       <Drawer.Body className="grid min-w-0 content-start gap-4 overflow-y-auto pb-6">
         <p className="text-sm leading-relaxed text-muted-foreground">{t("modelHub.test.scope")}</p>
         {layered ? <div className="grid min-w-0 gap-2 text-sm">
           <span>{t("modelHub.agent.test.agent")}</span>
-          <CompactSelect value={agent} options={MODEL_ROUTING_LAYERS.map(item => ({
+          <CompactSelect value={agent} options={choices.map(item => ({
             value: item, label: item === DEFAULT_MODEL_ROUTING_LAYER ? t("modelHub.agent.test.noAgent") : AGENT_DISPLAY_NAMES[item],
           }))} onChange={value => { if (isModelRoutingLayer(value)) setAgent(value); }} disabled={running}
             ariaLabel={t("modelHub.agent.test.agent")} triggerClassName="h-11 w-full" />
@@ -106,7 +108,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, profile,
         {unavailable && !dryRun ? <p role="status" className="text-sm text-amber-800">{t("modelHub.test.capabilityMissing")}</p> : null}
         <label className="grid min-w-0 gap-2 text-sm">{t("modelHub.test.model")}
           <input value={model} disabled={running} onChange={event => { session.invalidate(); onModel(Array.from(event.target.value).slice(0, 200).join("")); }}
-            className="h-11 min-w-0 rounded border border-input bg-card px-3 hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50" />
+            className="h-11 min-w-0 rounded border border-input bg-card px-3 hover:bg-secondary focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50" />
         </label>
         {dryRun ? <Button className="min-h-11 whitespace-nowrap" isDisabled={disabled || !profile || !model.trim() || isWildcardModel(model) || running}
           onClick={() => void runResolve()}>

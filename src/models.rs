@@ -483,7 +483,7 @@ pub struct UserModelRoutingResponse {
     pub updated_at: Option<DateTime<Utc>>,
     pub test_capabilities: ModelRouteTestCapabilities,
     pub route_recent_results: Vec<ModelRouteRecentResult>,
-    /// Always the six Agent layers in `AgentKey::ALL` order. `routes` above
+    /// Always the registered Agent layers in `AgentKey::ALL` order. `routes` above
     /// stays the default layer only, so clients without layer support keep
     /// working unchanged.
     pub agent_layers: Vec<UserModelRoutingAgentLayerView>,
@@ -587,8 +587,8 @@ pub struct ModelRouteRecentResult {
 pub struct ReplaceUserModelRoutingRequest {
     pub expected_revision: u64,
     pub routes: Vec<UserModelRouteInput>,
-    /// Present: replaces every Agent layer (an omitted Agent becomes empty and
-    /// inherits the default layer). Absent: only the default layer is replaced.
+    /// Absent updates only the default layer. Legacy lists replace the original
+    /// six layers. Lists including newer keys replace only listed layers.
     #[serde(default)]
     pub agent_layers: Option<Vec<UserModelRoutingAgentLayerInput>>,
 }

@@ -69,7 +69,7 @@ struct Counters {
     unidentified: u64,
     conflicts: u64,
     /// Per Agent: path, header, fingerprint.
-    by_agent: [[u64; 3]; 6],
+    by_agent: [[u64; 3]; AgentKey::ALL.len()],
 }
 
 #[derive(Debug, Clone, Serialize)]

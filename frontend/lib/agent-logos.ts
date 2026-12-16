@@ -1,6 +1,6 @@
-// Logos for the six recognised Agent CLIs. Pure data, no React: runs under
-// `tsx --test`. Four marks reuse the audited provider catalog; Antigravity and
-// pi are not providers, so their marks are frozen here. Every mark draws in
+// Logos for the recognised Agent CLIs. Pure data, no React: runs under
+// `tsx --test`. Six marks reuse the audited provider catalog; Antigravity and
+// pi are not providers, so their marks are frozen here. Every inline mark draws in
 // `currentColor`, so it sits quietly in dense rows; an Agent whose brand is
 // a colour (Claude's orange) also carries that colour from the catalog.
 import catalog from "./generated/provider-presentation.json";
@@ -10,11 +10,9 @@ import type { AgentKey } from "./types";
 export type AgentLogo = {
   key: AgentKey;
   label: string;
-  /** Frozen local SVG markup; never built from Server data. */
-  svg: string;
   /** Brand colour from the audited catalog, or undefined to inherit the text colour. */
   color?: string;
-};
+} & ({ svg: string } | { image: string });
 
 // Google Antigravity mark (monochrome), from @lobehub/icons-static-svg 1.107.0.
 const ANTIGRAVITY_SVG =
@@ -29,6 +27,8 @@ const CATALOG_ICON_BY_AGENT: Partial<Record<AgentKey, string>> = {
   codex: "openai",
   grok: "grok",
   opencode: "opencode",
+  codebuddy: "codebuddy",
+  workbuddy: "workbuddy",
 };
 
 // Agents drawn in their catalog brand colour instead of the row's text colour.
@@ -55,6 +55,7 @@ export function agentLogo(key: unknown): AgentLogo | null {
   const catalogKey = CATALOG_ICON_BY_AGENT[key];
   const icons = catalog.icons as Record<string, { mode: string; content: string; defaultColor?: string }>;
   const asset = catalogKey && Object.hasOwn(icons, catalogKey) ? icons[catalogKey] : undefined;
+  if (asset?.mode === "image") return { key, label: AGENT_DISPLAY_NAMES[key], image: asset.content };
   const svg = FROZEN_SVG_BY_AGENT[key] ?? (asset?.mode === "inline" ? monochrome(asset.content) : undefined);
   if (!svg) return null;
   const brand = BRAND_COLORED_AGENTS.has(key) ? asset?.defaultColor : undefined;

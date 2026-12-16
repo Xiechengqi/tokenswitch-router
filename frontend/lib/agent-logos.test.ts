@@ -4,11 +4,16 @@ import test from "node:test";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "./agent-detection";
 import { agentLogo } from "./agent-logos";
 
-test("every recognised Agent has a currentColor logo with its display name", () => {
+test("every recognised Agent has a catalog image or currentColor logo with its display name", () => {
   for (const key of AGENT_KEYS) {
     const logo = agentLogo(key);
     assert.ok(logo, `missing logo for ${key}`);
     assert.equal(logo.label, AGENT_DISPLAY_NAMES[key]);
+    if ("image" in logo) {
+      assert.ok(key === "codebuddy" || key === "workbuddy");
+      assert.match(logo.image, /^data:image\/svg\+xml;base64,/);
+      continue;
+    }
     assert.match(logo.svg, /^<svg[\s>]/);
     assert.match(logo.svg, /currentColor/);
     // No fixed brand colours, sizes or embedded titles survive.

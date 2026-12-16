@@ -4231,8 +4231,8 @@ pub(crate) async fn test_my_model_routing_at(
     input: UserModelRoutingTestRequest,
     deadline: tokio::time::Instant,
 ) -> Result<Json<UserModelRoutingTestResponse>, AppError> {
-    let mut probe = build_user_model_route_test_probe(&input.app_type, &input.requested_model)?;
-    probe.agent = parse_routing_agent_key(input.agent_key.as_deref())?;
+    let probe = build_user_model_route_test_probe(&input.app_type, &input.requested_model)?
+        .for_agent(parse_routing_agent_key(input.agent_key.as_deref())?);
     let curl = unified_model_test_curl(&state.config.tunnel_url("api"), &probe);
     let started = std::time::Instant::now();
     let identity = tokio::time::timeout_at(deadline, async {

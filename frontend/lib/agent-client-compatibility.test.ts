@@ -84,7 +84,8 @@ test("reported clients read as product name and version", () => {
   assert.equal(reportedClientLabel("other", "1.0"), null);
   assert.equal(reportedClientLabel(undefined, "1.0"), null);
   assert.equal(reportedClientAgentKey("claude-code"), "claude-code");
-  assert.equal(reportedClientAgentKey("workbuddy"), null);
+  assert.equal(reportedClientAgentKey("workbuddy"), "workbuddy");
+  assert.equal(reportedClientAgentKey("codebuddy"), "codebuddy");
 });
 
 test("family, site, profile, protocol and Client version do not leak across interfaces", () => {

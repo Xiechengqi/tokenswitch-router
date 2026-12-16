@@ -785,7 +785,7 @@ export type UserModelRoutingResponse = {
   testCapabilities?: { savedRoute: boolean; revisionCheck: boolean; totalTimeoutMs: number; maxAttempts: number; responsePreviewBytes: number };
   routeRecentResults?: ModelRouteRecentResult[];
   /** Agent-aware routing (plan §6.2). Present only on Routers that support
-   * layers: always six entries in fixed order. `routes` stays the default layer. */
+   * layers: registered keys in fixed order. `routes` stays the default layer. */
   agentLayers?: UserModelRoutingAgentLayer[];
   agentDetection?: { mode: DetectionMode; ruleset: string };
   /** Only while an Owner capture session covers this user (plan §10.9). */
@@ -810,7 +810,7 @@ export type UserModelRoutingAgentLayerInput = {
 export type ReplaceUserModelRoutingRequest = {
   expectedRevision: number;
   routes: UserModelRouteInput[];
-  /** Replaces every Agent layer. Sent only to Routers whose GET returned `agentLayers`. */
+  /** Send each supported key, including empty layers to clear them. Sent only to Routers whose GET returned `agentLayers`. */
   agentLayers?: UserModelRoutingAgentLayerInput[];
 };
 
@@ -1920,7 +1920,7 @@ export type AdminAuditResponse = {
 // the user-side Model Hub types.
 // ---------------------------------------------------------------------------
 
-export type AgentKey = "claude-code" | "codex" | "grok" | "agy" | "opencode" | "pi";
+export type AgentKey = "claude-code" | "codex" | "grok" | "agy" | "opencode" | "pi" | "codebuddy" | "workbuddy";
 export type AgentDetectionSource = "path" | "header" | "fingerprint" | "none";
 /** off = fingerprints not run; observe = run but never route; route = fingerprints pick the layer. */
 export type DetectionMode = "off" | "observe" | "route";
@@ -1996,7 +1996,7 @@ export type StartCaptureRequest = {
   reason: string;
 };
 
-/** The six Agents, `other` (a known non-Agent client, named in the note) or `unknown`. */
+/** The registered Agents, `other` (a known non-Agent client, named in the note) or `unknown`. */
 export type CaptureLabel = AgentKey | "other" | "unknown";
 /** Computed per signature, never stored (plan §10.8). */
 export type CaptureVerdict = "pending" | "match" | "misdetected" | "missed";

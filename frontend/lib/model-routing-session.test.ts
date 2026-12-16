@@ -449,6 +449,8 @@ function layeredProfile(revision = 1): UserModelRoutingResponse {
     ...base,
     agentLayers: [
       // Out of order on purpose: drafts follow AGENT_KEYS.
+      { agentKey: "workbuddy", routes: [] },
+      { agentKey: "codebuddy", routes: [] },
       { agentKey: "grok", routes: [
         { id: "grok-route", appType: "codex", requestedModel: "grok-4", targetShareId: "share", candidates: [], createdAt: "", updatedAt: "" },
       ] },
@@ -475,7 +477,7 @@ test("layer drafts follow AGENT_KEYS order and fill missing Agents with the PUT 
   const f = layeredFixture();
   await f.session.load();
   const layers = f.session.getSnapshot().agentLayers!;
-  assert.deepEqual(layers.map(layer => layer.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+  assert.deepEqual(layers.map(layer => layer.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"]);
   assert.deepEqual(layers[1], { agentKey: "codex", routes: [] });
   assert.equal(layers[2].routes[0].clientId, "grok-route");
   assert.equal(routingDraftIsDirty(f.session.getSnapshot()), false);
@@ -504,7 +506,7 @@ test("a layer edit is a change and is saved with every layer", async () => {
   f.session.command({ kind: "set_model", clientId: "new:p", value: "gpt-5" }, "pi");
   await f.session.save();
   const input = f.inputs[0];
-  assert.deepEqual(input.agentLayers!.map(layer => layer.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+  assert.deepEqual(input.agentLayers!.map(layer => layer.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"]);
   assert.deepEqual(input.agentLayers![2], {
     agentKey: "grok",
     routes: [{ appType: "codex", requestedModel: "grok-4", targetShareId: "share", candidates: [] }],
@@ -586,6 +588,31 @@ test("a background refresh keeps edited layer drafts and their saved baseline", 
   const state = f.session.getSnapshot();
   assert.equal(state.conflict, true);
   assert.deepEqual(state.agentLayers!.find(layer => layer.agentKey === "agy")!.routes.map(route => route.clientId), ["new:a"]);
-  assert.equal(state.profile!.agentLayers!.length, 2);
+  assert.deepEqual(state.profile!.agentLayers, layeredProfile().agentLayers);
   assert.equal(routingDraftIsDirty(state), true);
+});
+
+test("an older Router never receives unsupported Buddy layer keys", async () => {
+  const profile = layeredProfile();
+  profile.agentLayers = profile.agentLayers!.filter(({ agentKey }) => !agentKey.endsWith("buddy"));
+  const f = layeredFixture(profile);
+  await f.session.load();
+  assert.equal(f.session.command({ kind: "add_exact", clientId: "new:c", appType: "codex" }, "codebuddy"), undefined);
+  f.session.command({ kind: "set_model", clientId: "grok-route", value: "other" }, "grok");
+  await f.session.save();
+  assert.deepEqual(f.inputs[0].agentLayers!.map(({ agentKey }) => agentKey),
+    ["claude-code", "codex", "grok", "agy", "opencode", "pi"]);
+});
+
+test("Buddy drafts keep independent mappings for the same requested model", async () => {
+  const f = layeredFixture();
+  await f.session.load();
+  for (const key of ["codebuddy", "workbuddy"] as const) {
+    f.session.command({ kind: "add_exact", clientId: key, appType: "codex", shareId: "share" }, key);
+    f.session.command({ kind: "set_model", clientId: key, value: "same-model" }, key);
+  }
+  await f.session.save();
+  for (const key of ["codebuddy", "workbuddy"] as const) {
+    assert.equal(f.inputs[0].agentLayers!.find(layer => layer.agentKey === key)?.routes[0].requestedModel, "same-model");
+  }
 });

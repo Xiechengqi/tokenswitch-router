@@ -8098,9 +8098,8 @@ impl AppStore {
         .await
     }
 
-    /// Replaces the default layer and, when `agent_layers` is present, every
-    /// Agent layer (plan §5.4 item 7). Layers not being replaced keep their
-    /// rules, route ids and breaker state.
+    /// Replaces the default layer plus the Agent layers the editor understands.
+    /// Other layers keep their rules, route ids and breaker state.
     pub async fn replace_user_model_routing_layers(
         &self,
         config: &Config,
@@ -8142,8 +8141,22 @@ impl AppStore {
             ));
         }
 
-        let replaces_agents = agent_layers.is_some();
-        let replaced = |agent_key: &str| agent_key.is_empty() || replaces_agents;
+        // Legacy clients replace all six original layers (including [] to
+        // reset them). New layers must be explicitly sent, even when empty.
+        const LEGACY_KEYS: [&str; 6] = ["claude-code", "codex", "grok", "agy", "opencode", "pi"];
+        let mut replace_keys = vec![""];
+        if let Some(layers) = &agent_layers {
+            if layers
+                .iter()
+                .all(|layer| LEGACY_KEYS.contains(&layer.agent_key.as_str()))
+            {
+                replace_keys.extend(LEGACY_KEYS);
+            } else {
+                // Buddy-aware editors list the exact keys they manage.
+                replace_keys.extend(layers.iter().map(|layer| layer.agent_key.as_str()));
+            }
+        }
+        let replaced = |agent_key: &str| replace_keys.contains(&agent_key);
         let existing_all = list_user_model_routes(&tx, &user.id)?;
         // The full post-save state of the replaced layers, as (layer, rule)
         // pairs. Layers not being replaced carry over unchanged.
@@ -8206,6 +8219,7 @@ impl AppStore {
             .filter(|route| !replaced(&route.agent_key))
             .map(|route| (route.agent_key.clone(), route_input(route)))
             .collect();
+        check_total_model_routes(next_rules.len() + carried_rules.len())?;
         let existing_by_key = existing_all
             .into_iter()
             .filter(|route| replaced(&route.agent_key))
@@ -8278,11 +8292,13 @@ impl AppStore {
         )
         .map_err(|e| AppError::Internal(format!("update model routing profile failed: {e}")))?;
 
-        tx.execute(
-            "DELETE FROM user_model_routes WHERE user_id = ?1 AND (agent_key = '' OR ?2)",
-            params![user.id, replaces_agents],
-        )
-        .map_err(|e| AppError::Internal(format!("replace model routes failed: {e}")))?;
+        for key in replace_keys {
+            tx.execute(
+                "DELETE FROM user_model_routes WHERE user_id = ?1 AND agent_key = ?2",
+                params![user.id, key],
+            )
+            .map_err(|e| AppError::Internal(format!("replace model routes failed: {e}")))?;
+        }
         for (agent_key, route) in &next_rules {
             let existing = existing_by_key.get(&(
                 agent_key.clone(),
@@ -30967,12 +30983,23 @@ struct NormalizedAgentLayer {
     routes: Vec<UserModelRouteInput>,
 }
 
+fn check_total_model_routes(total: usize) -> Result<(), AppError> {
+    if total > MAX_USER_MODEL_ROUTES_TOTAL {
+        return Err(model_routing_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "model_routing_layer_limit",
+            format!("at most {MAX_USER_MODEL_ROUTES_TOTAL} rules across all layers"),
+            serde_json::json!({ "agentKey": null, "limit": MAX_USER_MODEL_ROUTES_TOTAL }),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates `agentLayers`: known keys, each at most once, at most
 /// [`MAX_USER_MODEL_ROUTES`] rules per layer and
 /// [`MAX_USER_MODEL_ROUTES_TOTAL`] together with the default layer. Rules
 /// inside a layer follow the same checks as the default layer, including one
-/// `*` per protocol. An omitted Agent is simply absent: no rules, so every
-/// protocol inherits the default layer.
+/// `*` per protocol.
 fn normalize_agent_layers(
     layers: Vec<crate::models::UserModelRoutingAgentLayerInput>,
     default_rules: usize,
@@ -31006,14 +31033,7 @@ fn normalize_agent_layers(
             ));
         }
         total += layer.routes.len();
-        if total > MAX_USER_MODEL_ROUTES_TOTAL {
-            return Err(model_routing_error(
-                axum::http::StatusCode::BAD_REQUEST,
-                "model_routing_layer_limit",
-                format!("at most {MAX_USER_MODEL_ROUTES_TOTAL} rules across all layers"),
-                serde_json::json!({ "agentKey": null, "limit": MAX_USER_MODEL_ROUTES_TOTAL }),
-            ));
-        }
+        check_total_model_routes(total)?;
         normalized.push(NormalizedAgentLayer {
             agent_key,
             routes: normalize_user_model_routes(layer.routes)?,
@@ -31058,7 +31078,7 @@ fn check_model_route_target(
 /// `user_model_route_events.routes_json` for one save: the full post-save
 /// configuration. A user with no Agent layer state keeps the original array
 /// of default rules, byte-compatible with earlier rows; otherwise it is
-/// `{"routes": [...], "agentLayers": [...]}` with all six layers.
+/// `{"routes": [...], "agentLayers": [...]}` with all registered layers.
 fn model_route_event_json(
     default_routes: &[UserModelRouteInput],
     carried_rules: Vec<(String, UserModelRouteInput)>,
@@ -31211,7 +31231,7 @@ fn list_user_model_routes(
     Ok(routes)
 }
 
-/// Splits all rules into the default layer and the six Agent layers, always
+/// Splits all rules into the default layer and the registered Agent layers, always
 /// in `AgentKey::ALL` order.
 fn split_model_routing_layers(
     routes: Vec<UserModelRouteView>,
@@ -36173,7 +36193,7 @@ pub(crate) mod tests {
         assert_eq!(layers[1]["routes"][0]["targetShareId"], "share-codex");
         assert_eq!(layers[2]["routes"][0]["requestedModel"], "grok-only");
 
-        // Replacing with an empty `agentLayers` resets every layer.
+        // An empty legacy payload resets the original layers.
         let saved = store
             .replace_user_model_routing_layers(
                 &config,
@@ -36194,6 +36214,83 @@ pub(crate) mod tests {
         let hit = resolve(Some(AgentKey::Codex), "gpt-5.6").await.unwrap();
         assert_eq!(hit.target_share_id, "share-default-wild");
         assert!(hit.inherited);
+
+        let save_layers = |rev, layers| {
+            let store = &store;
+            let config = &config;
+            let active = &active_subdomains;
+            async move {
+                store
+                    .replace_user_model_routing_layers(
+                        config,
+                        email,
+                        rev,
+                        vec![codex_route("*", "share-default-wild")],
+                        Some(layers),
+                        active,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut primary = codex_route("*", "share-codex");
+        primary.candidates.push("share-grok".into());
+        let saved = save_layers(
+            saved.revision,
+            vec![
+                agent_layer("codebuddy", vec![primary]),
+                agent_layer("workbuddy", vec![codex_route("gpt-5.6", "share-grok")]),
+            ],
+        )
+        .await;
+        let code_id = resolve(Some(AgentKey::CodeBuddy), "gpt-5.6")
+            .await
+            .unwrap()
+            .route_id;
+        // An old editor saves its own changes without knowing the Buddy layers.
+        let saved = save_layers(
+            saved.revision,
+            vec![agent_layer("pi", vec![codex_route("*", "share-default")])],
+        )
+        .await;
+        let code = resolve(Some(AgentKey::CodeBuddy), "gpt-5.6").await.unwrap();
+        assert_eq!(code.route_id, code_id);
+        assert_eq!(code.target_share_id, "share-codex");
+        assert_eq!(code.candidates.len(), 1);
+        assert_eq!(code.candidates[0].target_share_id, "share-grok");
+        assert_eq!(
+            resolve(Some(AgentKey::WorkBuddy), "gpt-5.6")
+                .await
+                .unwrap()
+                .target_share_id,
+            "share-grok"
+        );
+        assert!(
+            resolve(Some(AgentKey::WorkBuddy), "missing")
+                .await
+                .is_none()
+        );
+        save_layers(saved.revision, vec![agent_layer("codebuddy", vec![])]).await;
+        assert!(
+            resolve(Some(AgentKey::CodeBuddy), "gpt-5.6")
+                .await
+                .unwrap()
+                .inherited
+        );
+        assert!(
+            !resolve(Some(AgentKey::WorkBuddy), "gpt-5.6")
+                .await
+                .unwrap()
+                .inherited
+        );
+
+        assert_eq!(
+            resolve(Some(AgentKey::Pi), "gpt-5.6")
+                .await
+                .unwrap()
+                .target_share_id,
+            "share-default"
+        );
 
         let _ = std::fs::remove_file(&config.database.path);
     }

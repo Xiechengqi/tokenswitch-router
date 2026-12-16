@@ -6,8 +6,8 @@
 //! A rule reads only the values of [`super::VALUE_HEADERS`], the presence of
 //! any other header, the protocol and the path template; `value()` asserts it.
 //!
-//! Sources were checked at the commits in `clients/SOURCES.tsv` as of
-//! 2026-11-30 (plan §3.1). Bump the ruleset when anything here changes.
+//! Original sources: plan §3.1. Updates: docs/architecture/agent-routing.md.
+//! Bump the ruleset when anything here changes.
 use super::{AgentKey, HeaderView, is_value_header, truncate};
 
 pub(super) struct RuleMatch {
@@ -30,7 +30,10 @@ pub(super) fn fingerprint(
     headers: &impl HeaderView,
 ) -> Vec<RuleMatch> {
     let user_agent = value(headers, "user-agent").unwrap_or("");
+    let [codebuddy, workbuddy] = buddy(user_agent, app_type, path_template);
     [
+        codebuddy,
+        workbuddy,
         claude_code(user_agent, headers),
         codex(user_agent, headers),
         grok(user_agent, headers),
@@ -41,6 +44,53 @@ pub(super) fn fingerprint(
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Observed Chat UAs: CodeBuddy CLI 2.191.1–2.191.3 and WorkBuddy
+/// 5.11.3/5.12.3/5.13.1 (embedded CLI 2.176.0/2.181.0/2.185.0).
+/// Apply identical evidence to model discovery. Never match inside comments.
+/// WorkBuddy may repeat its product. Distinct products remain a conflict.
+fn buddy(ua: &str, app: Option<&str>, path: &str) -> [Option<RuleMatch>; 2] {
+    if app != Some("codex") || !matches!(path, "/v1/chat/completions" | "/v1/models") {
+        return [None, None];
+    }
+    let (mut cli, mut code, mut work) = (false, false, false);
+    for token in ua
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+    {
+        let Some((product, version)) = token.split_once('/') else {
+            continue;
+        };
+        let mut parts = version.split('.');
+        if !(0..3).all(|_| {
+            parts.next().is_some_and(|n| {
+                !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
+            })
+        }) || parts.next().is_some()
+        {
+            continue;
+        }
+        cli |= product.eq_ignore_ascii_case("cli");
+        code |= product.eq_ignore_ascii_case("codebuddy");
+        work |= product.eq_ignore_ascii_case("workbuddy");
+    }
+    let identify = |present: bool, agent: AgentKey| {
+        (cli && present).then(|| RuleMatch {
+            agent,
+            variant: None,
+            signals: vec![
+                format!("user-agent:{}", agent.as_str()),
+                "user-agent:cli".into(),
+            ],
+        })
+    };
+    [
+        identify(code, AgentKey::CodeBuddy),
+        identify(work, AgentKey::WorkBuddy),
+    ]
 }
 
 /// Claude Code. Closed bundle: installed 2.1.329 binary strings (UA builder,

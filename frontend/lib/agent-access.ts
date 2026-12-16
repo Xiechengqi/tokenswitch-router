@@ -25,9 +25,9 @@ export const AGENT_ACCESS_PROVIDER_ID = "tokenswitch";
 
 export type AgentAccessForm = "path" | "header";
 export type AgentAccessVersionSegment = "none" | "v1" | "v1beta";
-export type AgentAccessLanguage = "shell" | "toml" | "json";
+export type AgentAccessLanguage = "shell" | "toml" | "json" | "text";
 /** Notes the UI translates (`modelHub.agent.access.note.*`). */
-export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "agyGeminiSettings";
+export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "agyGeminiSettings" | "buddyChat";
 
 export type AgentAccessSnippet = {
   /** Stable across renders, e.g. `pi:path:anthropic-messages`. */
@@ -234,6 +234,19 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
   agy: agySpecs,
   opencode: openCodeSpecs,
   pi: piSpecs,
+  codebuddy: () => [{
+    form: "path", protocol: "codex", variant: "CodeBuddy CLI", file: null,
+    language: "shell", versionSegment: "v1", notes: ["buddyChat"],
+    render: base => [
+      `export CODEBUDDY_BASE_URL=${JSON.stringify(base)}`,
+      `export CODEBUDDY_API_KEY="${AGENT_ACCESS_API_KEY_PLACEHOLDER}"`,
+      `export CODEBUDDY_MODEL="${AGENT_ACCESS_MODEL_PLACEHOLDER}"`,
+    ].join("\n"),
+  }],
+  workbuddy: () => [{
+    form: "path", protocol: "codex", variant: "WorkBuddy", file: "Base URL",
+    language: "text", versionSegment: "v1", notes: ["buddyChat"], render: base => base,
+  }],
 };
 
 /** Path-prefix snippets first, then the header form where the CLI supports it. */

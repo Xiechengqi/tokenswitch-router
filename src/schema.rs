@@ -551,6 +551,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (164, include_str!("../schema/0164_client_onboarding.sql")),
     (165, include_str!("../schema/0165_share_protection.sql")),
     (166, include_str!("../schema/0166_share_error_history.sql")),
+    (167, include_str!("../schema/0167_buddy_agent_layers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -7029,6 +7030,52 @@ mod tests {
         // Migration 142 completes the cutover when C2C retires. The legacy
         // voucher switch columns stay 0; nothing reads them any more.
         assert_eq!(conn.query_row("SELECT cutover*10+issuing+trading+exporting+(SELECT COUNT(*) FROM market_voucher_cards) FROM market_voucher_policy",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    }
+
+    #[test]
+    fn migration_167_keeps_agent_routes_and_labeled_signatures() {
+        let conn = memory_connection();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        install_schema_through(&conn, 166);
+        conn.execute_batch("
+          INSERT INTO users (id,email_normalized,created_at,last_login_at) VALUES ('u','u@example.com','t','t');
+          INSERT INTO user_model_routes VALUES ('r','u','pi','codex','*','s','t','t');
+          INSERT INTO user_model_route_candidates VALUES ('c','r','b',1,'t','t');
+          INSERT INTO user_model_routing_agents VALUES ('u','pi',1,0,'t','t');
+          INSERT INTO agent_capture_sessions (id,created_by,created_at,reason,scope_kind,filter,sample_rate_percent,max_signatures,expires_at)
+            VALUES ('a','u','t','check','all','all',100,100,'t');
+          INSERT INTO agent_capture_signatures (session_id,signature,method,path_template,headers_json,detected_agent,detection_source,ruleset,first_seen_at,last_seen_at,label)
+            VALUES ('a',hex(zeroblob(32)),'POST','/v1/chat/completions','[]','pi','fingerprint','v1','t','t','other');
+          INSERT INTO agent_capture_signature_users VALUES ('a',hex(zeroblob(32)),'u');
+        ").unwrap();
+        apply(&conn).unwrap();
+        let kept:i64=conn.query_row("SELECT count(*) FROM user_model_routes r
+          JOIN user_model_route_candidates c ON c.route_id=r.id
+          JOIN user_model_routing_agents a ON a.user_id=r.user_id AND a.agent_key=r.agent_key
+          JOIN agent_capture_signature_users u ON u.user_id=a.user_id
+          JOIN agent_capture_signatures s ON s.session_id=u.session_id AND s.signature=u.signature
+          WHERE s.detected_agent='pi' AND s.label='other' AND r.agent_key='pi' AND c.target_share_id='b'",[],|r|r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(
+            conn.execute(
+                "UPDATE agent_capture_signatures SET detected_agent='codebuddy', label='workbuddy'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            conn.execute("UPDATE user_model_routes SET agent_key='unknown'", [])
+                .is_err()
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
