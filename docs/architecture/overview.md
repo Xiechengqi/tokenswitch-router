@@ -230,7 +230,9 @@ routes: Arc<RwLock<HashMap<String, LogicalRoute>>>
 
 路由处于 `Reconnecting` 状态时,新请求经 `watch` channel 最多阻塞等待 3 秒(`ROUTE_RECONNECT_WAIT_TIMEOUT`),每条路由最多 128 个等待者,超时返回 `503 tunnel-reconnecting`,而非立即 502。
 
-响应体由独立 pump 任务经容量为 8 的 channel 流式透传,`ProxyResponseLifecycle`(`src/proxy.rs`)持有并发许可与流量记录直至流关闭;首个事件、空闲与最长生命周期超时分别为 120 / 900 / 7200 秒。SSH 侧的双向桥另有写阻塞与半关闭空闲各 300 秒超时。
+响应体由独立 pump 任务经容量为 8 的 channel 流式透传，`ProxyResponseLifecycle`（`src/proxy.rs`）持有并发许可与流量记录直至流关闭。首个事件、空闲与最长生命周期超时分别为 120 / 900 / 7200 秒。SSH 侧的双向桥另有写阻塞与半关闭空闲各 300 秒超时。
+
+SSH 转发通道建立超时（默认 15 秒）时，Router 立即断开该通道的本地 TCP 连接，不转发或重试该请求。同一条 SSH 隧道仍有其他桥接连接时，Router 暂时保留原通道的确认等待和并发许可，给已有响应留出传输时间。额外等待时间取通道建立超时与 30 秒的较小值。迟到的成功确认会立即触发通道关闭，迟到的拒绝也会结束等待，两者均释放许可。若确认一直未到、其他桥接连接已全部结束或 SSH 会话报错，Router 仍会回收异常隧道。显式关停无需等待这个窗口。
 
 > **已知行为**:排空窗口内新老两条 SSH 连接可同时为同一子域名转发流量。这是优雅轮换的设计取舍。
 

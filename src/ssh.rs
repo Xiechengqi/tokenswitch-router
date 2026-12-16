@@ -740,6 +740,7 @@ enum ForwardChannelOpenResult {
     Opened(OpenedForwardChannel),
     ExplicitFailure { peer: SocketAddr, reason: String },
     TimedOut { peer: SocketAddr },
+    LateReplyClosed,
     SessionError { peer: SocketAddr, reason: String },
     Cancelled,
 }
@@ -752,6 +753,7 @@ struct ForwardChannelOpenContext {
     connected_address: String,
     connected_port: u16,
     timeout: Duration,
+    bridges_active: watch::Receiver<bool>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
 }
@@ -765,24 +767,24 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
         connected_address,
         connected_port,
         timeout: open_timeout,
+        mut bridges_active,
         mut shutdown_rx,
         metrics,
     } = context;
     let metrics_guard = metrics.forward_channel_open_started();
+    let opening = handle.channel_open_forwarded_tcpip(
+        connected_address,
+        connected_port as u32,
+        peer.ip().to_string(),
+        peer.port() as u32,
+    );
+    tokio::pin!(opening);
     let opened = tokio::select! {
         biased;
         () = wait_for_route_shutdown(&mut shutdown_rx) => {
             return ForwardChannelOpenResult::Cancelled;
         }
-        opened = timeout(
-            open_timeout,
-            handle.channel_open_forwarded_tcpip(
-                connected_address,
-                connected_port as u32,
-                peer.ip().to_string(),
-                peer.port() as u32,
-            ),
-        ) => opened,
+        opened = timeout(open_timeout, &mut opening) => opened,
     };
     match opened {
         Ok(Ok(channel)) => {
@@ -810,7 +812,33 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
         }
         Err(_) => {
             metrics_guard.finish(ForwardChannelOpenMetricOutcome::TimedOut);
-            ForwardChannelOpenResult::TimedOut { peer }
+            drop(stream);
+            if !*bridges_active.borrow() {
+                return ForwardChannelOpenResult::TimedOut { peer };
+            }
+            // A large response can delay another channel's OPEN_CONFIRMATION.
+            // russh has no cancellation message for an unconfirmed open. Keep
+            // the original future and capacity permits until we can close a
+            // late channel, without ever forwarding the timed-out request.
+            let grace = open_timeout.min(Duration::from_secs(30));
+            warn!(%peer, ?grace, "forward channel timed out while other bridges are active");
+            let close_late = async {
+                match opening.await {
+                    Ok(channel) => channel.close().await,
+                    Err(RusshError::ChannelOpenFailure(_)) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wait_for_route_shutdown(&mut shutdown_rx) => ForwardChannelOpenResult::Cancelled,
+                closed = timeout(grace, close_late) => match closed {
+                    Ok(Ok(())) => ForwardChannelOpenResult::LateReplyClosed,
+                    Ok(Err(error)) => ForwardChannelOpenResult::SessionError { peer, reason: error.to_string() },
+                    Err(_) => ForwardChannelOpenResult::TimedOut { peer },
+                },
+                _ = bridges_active.wait_for(|active| !active) => ForwardChannelOpenResult::TimedOut { peer },
+            }
         }
     }
 }
@@ -954,6 +982,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
     let channel_open_timeout = Duration::from_secs(transport.channel_open_timeout_secs);
     let mut pending_opens = JoinSet::new();
     let mut bridges = JoinSet::new();
+    let (bridge_activity, bridges_active) = watch::channel(false);
     let mut consecutive_channel_failures = 0_u32;
     let mut terminal_error = None;
     let mut backoff = AcceptBackoff::default();
@@ -966,6 +995,9 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                 match joined {
                     Some(Ok(ForwardChannelOpenResult::Opened(opened))) => {
                         consecutive_channel_failures = 0;
+                        if bridges.is_empty() {
+                            bridge_activity.send_replace(true);
+                        }
                         spawn_forward_bridge(
                             &mut bridges,
                             ForwardBridgeContext {
@@ -997,6 +1029,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                             break 'serve;
                         }
                     }
+                    Some(Ok(ForwardChannelOpenResult::LateReplyClosed)) => {}
                     Some(Ok(ForwardChannelOpenResult::TimedOut { peer })) => {
                         terminal_error = Some(anyhow::anyhow!(
                             "forwarded TCP channel open for {peer} timed out after {} seconds",
@@ -1020,6 +1053,9 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                 }
             }
             joined = bridges.join_next(), if !bridges.is_empty() => {
+                if bridges.is_empty() {
+                    bridge_activity.send_replace(false);
+                }
                 if let Some(Err(error)) = joined {
                     warn!(
                         subdomain = %subdomain,
@@ -1070,6 +1106,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                     connected_address: connected_address.clone(),
                     connected_port,
                     timeout: channel_open_timeout,
+                    bridges_active: bridges_active.clone(),
                     shutdown_rx: shutdown_rx.clone(),
                     metrics: metrics.clone(),
                 }));
@@ -1525,6 +1562,117 @@ mod tests {
         assert_eq!(status.ssh_bridge_cancelled_total, 2);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_forward_open_is_closed_without_truncating_an_active_response() {
+        let mut session = ControlledSshSession::start().await;
+        let metrics = test_metrics();
+        let global = Arc::new(tokio::sync::Semaphore::new(2));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (route_shutdown, shutdown_rx) = RouteShutdown::new();
+        let listener_task = tokio::spawn(serve_forward_listener(ForwardListenerContext {
+            listener,
+            handle: session.server_handle.clone(),
+            connected_address: "127.0.0.1".into(),
+            connected_port: 1,
+            proxy: Arc::new(ProxyRegistry::default()),
+            metrics: metrics.clone(),
+            subdomain: "test-forward".into(),
+            connection_id: "test-connection".into(),
+            generation: 1,
+            transport: SshTransportConfig {
+                channel_open_timeout_secs: 1,
+                max_forward_connections_per_tunnel: 2,
+                ..Default::default()
+            },
+            global_forward_capacity: global.clone(),
+            session_abort: session.server_abort.clone(),
+            route_shutdown: route_shutdown.clone(),
+            shutdown_rx,
+        }));
+
+        let mut reader = TcpStream::connect(address).await.unwrap();
+        let mut writer = session.next_request().await.accept().await.into_stream();
+        writer.write_all(b"200").await.unwrap();
+        let mut header = [0; 3];
+        reader.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header, b"200");
+
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        let late = session.next_request().await;
+        assert_eq!(
+            timeout(Duration::from_secs(3), stalled.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // The unconfirmed channel counts against capacity until cleaned up.
+        assert_eq!(global.available_permits(), 0);
+        let mut closed = late.accept().await;
+        assert!(matches!(
+            timeout(Duration::from_secs(1), closed.wait()).await,
+            Ok(None | Some(ChannelMsg::Close))
+        ));
+        let body = vec![42; 1_200_000];
+        let mut output = vec![0; body.len()];
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(writer.write_all(&body), reader.read_exact(&mut output))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output, body);
+        let status = metrics.router_status(&ProxyRegistry::default()).await;
+        assert_eq!(status.ssh_channel_open_timeout_total, 1);
+        assert_eq!(status.ssh_active_bridges, 1);
+        assert_eq!(global.available_permits(), 1);
+        let _next = TcpStream::connect(address).await.unwrap();
+        let _channel = session.next_request().await.accept().await;
+        route_shutdown.shutdown();
+        timeout(Duration::from_secs(2), listener_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        session.wait_for_stop().await;
+        assert_eq!(global.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn missing_forward_reply_cannot_hold_capacity_indefinitely_with_active_bridges() {
+        let mut session = ControlledSshSession::start().await;
+        let global = Arc::new(tokio::sync::Semaphore::new(1));
+        let tunnel = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_peer_stream, stream, peer) = tcp_pair().await;
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (_active, bridges_active) = watch::channel(true);
+        let opening = tokio::spawn(open_forward_channel(ForwardChannelOpenContext {
+            stream,
+            peer,
+            permits: try_acquire_forward_capacity(&global, &tunnel).unwrap(),
+            handle: session.server_handle.clone(),
+            connected_address: "127.0.0.1".into(),
+            connected_port: 1,
+            timeout: Duration::from_millis(100),
+            bridges_active,
+            shutdown_rx,
+            metrics: test_metrics(),
+        }));
+        let _unanswered = session.next_request().await;
+        assert!(matches!(
+            timeout(Duration::from_secs(1), opening)
+                .await
+                .unwrap()
+                .unwrap(),
+            ForwardChannelOpenResult::TimedOut { .. }
+        ));
+        assert_eq!(global.available_permits(), 1);
+        assert_eq!(tunnel.available_permits(), 1);
+        session.shutdown().await;
+    }
+
     #[tokio::test]
     async fn forwarded_channel_explicit_rejection_and_route_cancellation_are_classified() {
         let mut session = ControlledSshSession::start().await;
@@ -1664,6 +1812,7 @@ mod tests {
             connected_address: "127.0.0.1".to_string(),
             connected_port: 1,
             timeout: Duration::from_secs(5),
+            bridges_active: watch::channel(false).1,
             shutdown_rx,
             metrics: metrics.clone(),
         }));
@@ -1852,6 +2001,7 @@ mod tests {
             connected_address: "127.0.0.1".to_string(),
             connected_port: 1,
             timeout: open_timeout,
+            bridges_active: watch::channel(false).1,
             shutdown_rx,
             metrics,
         }))
