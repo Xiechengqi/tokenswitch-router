@@ -623,7 +623,7 @@ export function ClientBoard({
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
   const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
-  const [connectShare, setConnectShare] = React.useState<ShareView | null>(null);
+  const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: { provider: string; model: string } } | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -972,7 +972,8 @@ export function ClientBoard({
     [providerFilter, rentableShareIds],
   );
 
-  const openConnectShare = React.useCallback((share: ShareView) => setConnectShare(share), []);
+  const openConnectShare = React.useCallback((share: ShareView, image?: { provider: string; model: string }) =>
+    setConnectShare({ shareId: share.shareId, image }), []);
   const rental = useRentalConnect(mineShares, hasViewerIdentity ? sessionEmail : "", openConnectShare);
   React.useEffect(() => {
     if (rental.pin && focus.target?.id !== rental.pin && !rental.notice) rental.cancel();
@@ -1628,6 +1629,7 @@ export function ClientBoard({
       />
       <ShareConnectDialog
         share={currentConnectShare}
+        autoImage={connectShare?.image}
         directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
         open={!!currentConnectShare && canConnectShare(currentConnectShare)}
         onOpenChange={closeConnectDialog}

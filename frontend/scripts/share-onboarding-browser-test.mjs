@@ -30,6 +30,11 @@ Object.assign(share, {
     sufficientCoverage:true, probeApp:"codex", probeModel:"auto", latestCheckedAt:now, latestReasonCode:"provider_invalid_config"
   }
 });
+if (location.search.includes("imageTest")) {
+  share.appProviders = {codex:[{id:"p",enabled:true,codexImagePolicy:{api:"images-bridge",chat:"auto",driver:"gpt-6.2-sol"}}]};
+  share.appRuntimes.codex.modelProbe.requestedModel = "gpt-5.6-luna@low";
+  share.appRuntimes.codex.modelProbe.wireModel = "gpt-5.6-luna";
+}
 globalThis.testShare = share;
 function Catalog() {
   const listing = { ...share, id:"l", ownerEmail:"seller@example.org", status:"active", shareOnline:true,
@@ -47,7 +52,9 @@ function Client() {
   const [selected,open] = React.useState(null);
   const [mine,set] = React.useState([]);
   React.useEffect(()=>{ const timer=setTimeout(()=>set([share]),350); return ()=>clearTimeout(timer); },[]);
-  const rental = useRentalConnect(mine,"test@example.org",open);
+  const [image,setImage] = React.useState();
+  const onIntent = React.useCallback((s,hint)=>{setImage(hint);open(s);},[]);
+  const rental = useRentalConnect(mine,"test@example.org",onIntent);
   return <>{rental.notice}
     <ShareCard share={{...share,shareId:"forbidden",canConnect:false,availability24h:undefined}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
     {location.search.includes("availabilityCases") && [
@@ -59,7 +66,7 @@ function Client() {
     }}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>)}
     {location.search.includes("freeShare") && <ShareCard share={{...share,shareId:"free",ownerEmail:"owner@example.org",freeAccess:true,canViewSecret:false,canConnect:true}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>}
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
-    <ShareConnectDialog open={!!selected} share={selected} onOpenChange={v=>{if(!v)open(null)}}/></>;
+    <ShareConnectDialog open={!!selected} share={selected} autoImage={image} onOpenChange={v=>{if(!v){setImage(undefined);open(null);}}}/></>;
 }
 createRoot(document.querySelector("main")).render(<LocaleProvider><DashboardDataProvider enabled={false}><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</DashboardDataProvider></LocaleProvider>);
 `;
@@ -125,6 +132,7 @@ try {
     purchases = 0,
     pricing = "free";
   const calendarDays = [];
+  const imageTests = [];
   let availabilityRequests = 0;
   let dashboardShares = [];
   let dashboardGate;
@@ -215,6 +223,11 @@ try {
     if (path.endsWith("/subscriptions/sub1")) return json(order);
     if (path.endsWith("/api-token"))
       return json({ token: { prefix: "sk-", scopes: [] }, apiToken: legacy ? null : "sk-fixture-secret" });
+    if (path === "/v1/shares/s1/test-connection") {
+      imageTests.push(route.request().postDataJSON());
+      return json({ success:true, durationMs:20, request:{method:"POST",path:"/v1/chat/completions",body:"{}"},
+        response:{ statusCode:200, headers:[["x-tokenswitch-image-trigger","auto"]], body:"{}" } });
+    }
     if (path.endsWith("/onboarding")) {
       events.push(route.request().postDataJSON());
       return route.fulfill({ status: 204 });
@@ -437,6 +450,28 @@ try {
   await page.locator('[data-record-key="failed"]').waitFor();
   assert.equal(await page.locator('[data-record-key="past"]').count(), 1);
   assert.equal(await button("Manage rental").count(), 1);
+  // The Client handoff may only preselect an operation. A paid request
+  // requires a second click on the confirmation, with the same binding.
+  const handoff = "https://router.test/?tab=mine&focusKind=share&focusId=s1&action=connect&imageTest=auto&chatModel=gpt-6.2-sol&imageProvider=";
+  await page.goto(handoff + "previous");
+  await page.getByText(/This Share has not synced/).waitFor();
+  assert.equal(await page.getByText(/No tool is declared/).count(), 0);
+  await page.goto(handoff + "p");
+  await page.getByText(/No tool is declared/).waitFor();
+  assert.equal(new URL(page.url()).search, "?tab=mine&focusKind=share&focusId=s1");
+  assert.equal(await page.getByText("gpt-6.2-sol", { exact: true }).count(), 1);
+  await button("Test").click();
+  const confirm = page.getByRole("alertdialog");
+  await confirm.getByText("gpt-6.2-sol").waitFor();
+  assert.equal(imageTests.length, 0);
+  await confirm.getByRole("button", {name:"Cancel"}).click();
+  await confirm.waitFor({state:"detached"});
+  await button("Test").click();
+  assert.equal(imageTests.length, 0);
+  const paid = page.waitForResponse("**/v1/shares/s1/test-connection");
+  await button("Run once").click();
+  await paid;
+  assert.deepEqual(imageTests, [{app:"codex", operation:"codex_chat_auto", chatModel:"gpt-6.2-sol", expectedProviderId:"p", timeoutMs:180000}]);
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");
 } finally {

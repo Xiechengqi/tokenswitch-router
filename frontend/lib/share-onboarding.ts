@@ -17,7 +17,12 @@ export function readConnectIntent(search: string) {
   const q = new URLSearchParams(search);
   const id = q.get("focusId");
   if (q.get("action") !== "connect" || q.get("focusKind") !== "share" || !id || id.length > 256) return null;
-  return { shareId: id, subscriptionId: q.get("rental") || undefined };
+  const model = q.get("chatModel");
+  const provider = q.get("imageProvider");
+  const autoImage = q.get("imageTest") === "auto" && !q.has("rental")
+    && provider && provider.length <= 256 && model && /^[a-zA-Z0-9._-]{1,128}$/.test(model)
+    && !model.toLowerCase().startsWith("gpt-image-") ? { model, provider } : null;
+  return { shareId: id, subscriptionId: q.get("rental") || undefined, ...(autoImage && { autoImage }) };
 }
 
 // Older Routers only project owner and direct-grant access.

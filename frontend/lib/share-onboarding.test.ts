@@ -50,3 +50,12 @@ test("reminders are scoped, deduplicated and contain no receipt contents", () =>
     else Reflect.deleteProperty(globalThis, "sessionStorage");
   }
 });
+
+test("Client auto image handoff needs a plain chat model and a bound provider", () => {
+  const target = connectHref("saved") + "&imageTest=auto&imageProvider=bound&chatModel=";
+  const read = (model: string) => readConnectIntent(new URL(target + model, "https://router.example").search);
+  assert.deepEqual(read("gpt-6.2-sol")?.autoImage, { model: "gpt-6.2-sol", provider: "bound" });
+  for (const id of ["", "x@low", "x%23high", "gpt-image-2", "a".repeat(129), "x&rental=1"]) {
+    assert.equal(read(id)?.autoImage, undefined);
+  }
+});

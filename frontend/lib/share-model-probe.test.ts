@@ -59,6 +59,7 @@ test("image test labels follow Router's image model, the bound driver and the ch
     assert.equal(codexImageTestModelLabel(operation, bridge), "text/driver");
   }
   for (const operation of ["codex_chat_image", "codex_chat_auto"] as const) {
-    assert.equal(codexImageTestModelLabel(operation, bridge, "image/c", probe()), "vendor/model@low");
+    assert.equal(codexImageTestModelLabel(operation, bridge, "image/c", probe()), "vendor/model");
+    assert.equal(codexImageTestModelLabel(operation, bridge, "image/c", probe(), "gpt-6.2-sol"), "gpt-6.2-sol");
   }
 });

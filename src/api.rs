@@ -10752,6 +10752,12 @@ struct ShareConnectionTestRequest {
     /// Legacy callers may still send "text"; all other old probe kinds are retired.
     #[serde(default)]
     kind: Option<String>,
+    /// Optional wire ID carried over from a successful Client chat image test.
+    #[serde(default)]
+    chat_model: Option<String>,
+    /// A paid test must not use a provider changed since confirmation.
+    #[serde(default)]
+    expected_provider_id: Option<String>,
     /// Text, Grok media or one explicitly selected Codex image operation
     #[serde(default)]
     operation: Option<String>,
@@ -12101,6 +12107,19 @@ async fn test_share_connection(
             "share does not enable the {app} API"
         )));
     }
+    if input.chat_model.is_some()
+        && !matches!(operation.as_str(), "codex_chat_image" | "codex_chat_auto")
+    {
+        return Err(AppError::BadRequest(
+            "chatModel requires a Codex chat image test".into(),
+        ));
+    }
+    let codex_image = operation.starts_with("codex_");
+    if input.expected_provider_id.is_some() && !codex_image {
+        return Err(AppError::BadRequest(
+            "expectedProviderId requires a Codex image test".into(),
+        ));
+    }
     let live_health_context = if operation == "text" {
         if let Some(probe) = share_model_probe_for_app(&share, &app) {
             match state
@@ -12120,9 +12139,14 @@ async fn test_share_connection(
     } else {
         None
     };
-    let codex_image = operation.starts_with("codex_");
     let prepared = if codex_image {
-        codex_image_test::prepare(&share, &app, &operation)?
+        codex_image_test::prepare(
+            &share,
+            &app,
+            &operation,
+            input.chat_model.as_deref(),
+            input.expected_provider_id.as_deref(),
+        )?
     } else if operation == "text" {
         let probe = share_model_probe_for_app(&share, &app)
             .cloned()

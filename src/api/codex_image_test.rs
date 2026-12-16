@@ -10,7 +10,16 @@ pub(super) fn prepare(
     share: &ShareForTest,
     app: &str,
     operation: &str,
+    chat_model: Option<&str>,
+    expected_provider_id: Option<&str>,
 ) -> Result<PreparedConnectionTest, AppError> {
+    if expected_provider_id
+        .is_some_and(|id| share.bindings.get("codex").map(String::as_str) != Some(id))
+    {
+        return Err(AppError::Conflict(
+            "The bound provider changed. Reopen the Share before testing.".into(),
+        ));
+    }
     let policy = share
         .app_providers
         .bound_codex_image_policy(&share.bindings)
@@ -37,10 +46,51 @@ pub(super) fn prepare(
     }
     let prompt = "Generate one image of a blue circle on a white background using the image generation tool.";
     let (path, mut body) = if chat {
-        let model = share_model_probe_for_app(share, app)
-            .filter(|p| p.api_type == "openai" && !p.requested_model.is_empty())
+        let probe = share_model_probe_for_app(share, app)
+            .filter(|p| p.api_type == "openai" && !p.wire_model.is_empty())
             .ok_or_else(|| AppError::Conflict("Missing Codex model probe".into()))?;
-        let mut body = json!({"model":model.requested_model,"messages":[{"role":"user","content":prompt}],"stream":false});
+        // requested_model can include @low or #high. Neither the suffix nor
+        // a health-check effort belongs in an automatic image request.
+        let model = chat_model.unwrap_or(&probe.wire_model);
+        if model.is_empty()
+            || model.len() > 128
+            || model.to_ascii_lowercase().starts_with("gpt-image-")
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(AppError::BadRequest("Invalid chat image model".into()));
+        }
+        let runtime = share
+            .app_runtimes
+            .codex
+            .as_ref()
+            .and_then(|p| p.model_policy.as_ref());
+        let bound = share
+            .app_providers
+            .codex
+            .iter()
+            .find(|p| p.enabled && Some(&p.id) == share.bindings.get("codex"))
+            .and_then(|p| p.model_policy.as_ref());
+        for policy in [runtime, bound].into_iter().flatten() {
+            let allowed = match policy {
+                crate::models::ShareProviderModelPolicy::Single { upstream_model } => {
+                    model == upstream_model
+                }
+                crate::models::ShareProviderModelPolicy::Passthrough { request_filter } => {
+                    request_filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.allows(model))
+                }
+            };
+            if !allowed {
+                return Err(AppError::Forbidden(
+                    "The provider does not allow this chat model".into(),
+                ));
+            }
+        }
+        let mut body =
+            json!({"model":model,"messages":[{"role":"user","content":prompt}],"stream":false});
         if !auto {
             body["tools"] = json!([{"type":"image_generation","model":CODEX_IMAGE_TEST_MODEL,"action":"generate","quality":"medium","size":"1024x1024","output_format":"png"}]);
             body["max_tool_calls"] = json!(1);
@@ -188,7 +238,7 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
         app_providers: Default::default(),
         grok_media_policy: Default::default(),
     };
-    assert!(prepare(&share, "codex", "codex_image_generation").is_err());
+    assert!(prepare(&share, "codex", "codex_image_generation", None, None).is_err());
     let displayed_model =
         |share: &ShareForTest| share.app_providers.codex_image_test_model(&share.bindings);
     assert_eq!(displayed_model(&share), None);
@@ -199,15 +249,15 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
     .unwrap();
     share.app_providers.codex.push(provider);
     let model = displayed_model(&share).unwrap();
-    let generation = prepare(&share, "codex", "codex_image_generation").unwrap();
+    let generation = prepare(&share, "codex", "codex_image_generation", None, None).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&generation.echo_body).unwrap()["model"],
         model
     );
-    assert!(prepare(&share, "codex", "codex_chat_image").is_err());
-    assert!(prepare(&share, "codex", "codex_chat_auto").is_err());
-    assert!(prepare(&share, "claude", "codex_image_edit").is_err());
-    let edit = prepare(&share, "codex", "codex_image_edit").unwrap();
+    assert!(prepare(&share, "codex", "codex_chat_image", None, None).is_err());
+    assert!(prepare(&share, "codex", "codex_chat_auto", None, None).is_err());
+    assert!(prepare(&share, "claude", "codex_image_edit", None, None).is_err());
+    let edit = prepare(&share, "codex", "codex_image_edit", None, None).unwrap();
     assert_eq!(edit.path, "/v1/images/edits");
     assert!(!edit.echo_body.contains("base64"));
     let ConnectionTestBody::Json(body) = edit.body else {
@@ -218,7 +268,54 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
         serde_json::from_str::<Value>(&body).unwrap()["model"],
         model
     );
+    share.app_providers.codex[0]
+        .codex_image_policy
+        .as_mut()
+        .unwrap()
+        .chat = "auto".into();
+    share.app_runtimes.codex = Some(serde_json::from_value(json!({
+        "kind":"oauth", "app":"codex",
+        "modelPolicy":{"mode":"passthrough","requestFilter":{"mode":"denylist","models":["denied"]}},
+        "modelProbe":{"apiType":"openai","requestedModel":"gpt-5.6-luna@low","wireModel":"gpt-5.6-luna",
+            "path":"/v1/responses","method":"POST","body":{},"responseMode":"json","stream":false,"payloadRevision":2}
+    })).unwrap());
+    assert!(matches!(
+        prepare(&share, "codex", "codex_chat_auto", None, Some("previous")),
+        Err(AppError::Conflict(_))
+    ));
+    for operation in ["codex_chat_image", "codex_chat_auto"] {
+        for (selected, expected) in [(None, "gpt-5.6-luna"), (Some("gpt-6.2-sol"), "gpt-6.2-sol")] {
+            let request = prepare(&share, "codex", operation, selected, Some("x")).unwrap();
+            let body: Value = serde_json::from_str(&request.echo_body).unwrap();
+            assert_eq!(body["model"], expected);
+            assert!(body.get("reasoning_effort").is_none());
+            assert_eq!(body.get("tools").is_some(), operation == "codex_chat_image");
+        }
+        for bad in [
+            "gpt-5.6-luna@low",
+            "gpt-5.6-luna#high",
+            "denied",
+            "gpt-image-2",
+            "",
+        ] {
+            assert!(prepare(&share, "codex", operation, Some(bad), None).is_err());
+        }
+    }
+    share.app_providers.codex[0].model_policy =
+        Some(crate::models::ShareProviderModelPolicy::Single {
+            upstream_model: "gpt-5.6-luna".into(),
+        });
+    assert!(
+        prepare(
+            &share,
+            "codex",
+            "codex_chat_auto",
+            Some("gpt-6.2-sol"),
+            None
+        )
+        .is_err()
+    );
     share.app_providers.codex[0].enabled = false;
     assert_eq!(displayed_model(&share), None);
-    assert!(prepare(&share, "codex", "codex_image_edit").is_err());
+    assert!(prepare(&share, "codex", "codex_image_edit", None, None).is_err());
 }

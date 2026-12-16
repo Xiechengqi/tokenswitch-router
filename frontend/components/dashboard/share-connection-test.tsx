@@ -180,6 +180,7 @@ function InlineCopyButton({ value, t }: { value: string; t: TFn }) {
 type TestState = "idle" | "running" | "done" | "error";
 
 export function ShareConnectionTestRow({
+  autoImageModel,
   share,
   app,
   apiToken,
@@ -192,6 +193,7 @@ export function ShareConnectionTestRow({
   accountId,
 }: {
   share: ShareView;
+  autoImageModel?: string;
   app: TestApp;
   apiToken: string;
   baseUrl: string;
@@ -209,7 +211,7 @@ export function ShareConnectionTestRow({
   const [errorMsg, setErrorMsg] = React.useState("");
   const [refreshState, setRefreshState] = React.useState<TestState>("idle");
   const [refreshMsg, setRefreshMsg] = React.useState("");
-  const [operation, setOperation] = React.useState<TestOperation>("text");
+  const [operation, setOperation] = React.useState<TestOperation>(autoImageModel ? "codex_chat_auto" : "text");
   const [recoveryState, setRecoveryState] = React.useState<TestState>("idle");
   const [recoveryMsg, setRecoveryMsg] = React.useState("");
   const [localConfirmation, setLocalConfirmation] = React.useState<string | null>(null);
@@ -226,15 +228,18 @@ export function ShareConnectionTestRow({
   const probe = runtime?.modelProbe;
   const images = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled)?.codexImagePolicy : undefined;
   const isImageTest = operation.startsWith("codex_");
+  const expectedProviderId = isImageTest ? share.bindings?.codex : undefined;
+  const chatModel = operation === "codex_chat_auto" || operation === "codex_chat_image"
+    ? autoImageModel ?? probe?.wireModel : undefined;
   const imageTestModel = isImageTest && images
-    ? codexImageTestModelLabel(operation, images, share.codexImageTestModel, probe)
+    ? codexImageTestModelLabel(operation, images, share.codexImageTestModel, probe, chatModel)
     : undefined;
   const [imageConfirmation, setImageConfirmation] = React.useState<string>();
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
     ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
   const localUnavailable = shareLocalTestUnavailable(localInput);
-  const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint]);
+  const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint, share.bindings?.[app], images, chatModel]);
   const localDialogOpen = localConfirmation === localIdentity && !localUnavailable && isCurrentActor();
   const launchLocalTest = (remember: boolean) => {
     if (localUnavailable || !isCurrentActor()) {
@@ -287,6 +292,8 @@ export function ShareConnectionTestRow({
       const response = await testShareConnection(share.shareId, {
         app,
         operation,
+        chatModel,
+        expectedProviderId,
         timeoutMs: operation.startsWith("codex_") ? 180000 : 30000,
       });
       if (!isCurrentActor()) return;
@@ -298,7 +305,7 @@ export function ShareConnectionTestRow({
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setTestState("error");
     }
-  }, [canExecute, isBound, probe, testState, share.shareId, app, operation, isCurrentActor, refreshDashboard]);
+  }, [canExecute, isBound, probe, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard]);
 
   const runUsageRefresh = React.useCallback(async () => {
     if (!canExecute || !isBound || refreshState === "running") return;
@@ -480,15 +487,20 @@ export function ShareConnectionTestRow({
         )}
       </div>
 
-      {isImageTest && images && <p className="text-xs text-muted-foreground">
-        {imageTestModel && <>{imageTestModel}{" · "}</>}
+      {isImageTest && images && <p className="text-xs leading-5 text-slate-600">
+        {imageTestModel && <><span className="break-all font-mono text-slate-900">{imageTestModel}</span>{" · "}</>}
         {t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}
       </p>}
       <ConfirmAlertDialog open={imageConfirmation === localIdentity && isImageTest && isCurrentActor()}
         title={t("dashboard.images.confirm")} description={t("dashboard.images.charge")}
+        extra={imageTestModel ? <p className="break-all font-mono text-xs">{imageTestModel}</p> : undefined}
         confirmLabel={t("dashboard.images.run")} cancelLabel={t("common.cancel")}
         onOpenChange={open => { if (!open) setImageConfirmation(undefined); }}
-        onConfirm={() => { setImageConfirmation(undefined); void runTest(); }} />
+        onConfirm={() => {
+          if (imageConfirmation !== localIdentity || !isImageTest || !isCurrentActor()) return;
+          setImageConfirmation(undefined);
+          void runTest();
+        }} />
       <ConfirmAlertDialog
         open={localDialogOpen}
         title={t("dashboard.connectDialog.localTest.title")}

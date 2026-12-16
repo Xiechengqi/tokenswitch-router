@@ -14,10 +14,13 @@ function consumeIntent() {
   if (url.searchParams.get("action") !== "connect") return;
   url.searchParams.delete("action");
   url.searchParams.delete("rental");
+  url.searchParams.delete("imageTest");
+  url.searchParams.delete("imageProvider");
+  url.searchParams.delete("chatModel");
   history.replaceState(history.state, "", url);
 }
 
-export function useRentalConnect(mine: ShareView[], email: string, open: (share: ShareView) => void) {
+export function useRentalConnect(mine: ShareView[], email: string, open: (share: ShareView, image?: { provider: string; model: string }) => void) {
   const { t } = useLocaleText();
   const { refresh, stale, error } = useDashboardData();
   const login = useLoginContextKey();
@@ -137,7 +140,7 @@ export function useRentalConnect(mine: ShareView[], email: string, open: (share:
       setIntent(null);
       card.scrollIntoView({ block: "center" });
       card.querySelector<HTMLButtonElement>("[data-connect-share]")?.focus({ preventScroll: true });
-      open(share);
+      open(share, intent.autoImage);
     };
     const frame = requestAnimationFrame(present);
     return () => {
@@ -178,9 +181,9 @@ export function useRentalConnect(mine: ShareView[], email: string, open: (share:
           {t("common.retry")}
         </Button>
       )}
-      <a href={shareMarketTenantHref(intent.subscriptionId)} className="button button--outline h-9">
+      {!intent.autoImage && <a href={shareMarketTenantHref(intent.subscriptionId)} className="button button--outline h-9">
         {t("shareRent.receipt.open")}
-      </a>
+      </a>}
       <Button variant="ghost" size="sm" onPress={cancel}>
         {t("common.close")}
       </Button>

@@ -29,11 +29,13 @@ const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
 export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   share,
   directApiUrl,
+  autoImage,
   open,
   onOpenChange,
 }: {
   share: ShareView | null;
   directApiUrl?: string;
+  autoImage?: { provider: string; model: string };
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) {
@@ -83,6 +85,12 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   }, [ownerEmail, share?.subdomain, share?.shareId]);
 
   const shareApps = shareEnabledApps(share);
+  const target = autoImage && share?.bindings?.codex === autoImage.provider
+    && share.appProviders?.codex?.some(p => p.id === autoImage.provider && p.enabled && p.codexImagePolicy?.chat === "auto")
+    && share.appRuntimes?.codex?.modelProbe && shareApps.includes("codex") ? autoImage.model : undefined;
+  const testApps = target
+    ? [...shareApps].sort((a, b) => Number(b === "codex") - Number(a === "codex"))
+    : shareApps;
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
   useOnboarding(open && canConnect ? share?.shareId : undefined, credentials.actor, credentials.error);
@@ -140,9 +148,10 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 ) : null}
               </ConnectSection>
               {share.freeAccess && <p className="text-xs leading-5 text-slate-600">{locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}</p>}
-              {canConnect && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
+              {canConnect && !autoImage && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
               <ConnectSection title={t("dashboard.connectDialog.test.section")}>
                 {canConnect && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}
+                {canConnect && autoImage && !target && <p role="status" className="text-sm text-amber-800">{t("dashboard.images.stale")}</p>}
                 {authenticated && !canConnect ? (
                   <p className="text-xs leading-5 text-slate-500">
                     {t("dashboard.connectDialog.test.needPermission")}
@@ -161,10 +170,11 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </p>
                 ) : null}
                 <div className="divide-y divide-slate-100">
-                  {shareApps.map((app) => (
+                  {testApps.map((app) => (
                     <ShareConnectionTestRow
-                      key={`${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${app}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+                      key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${app}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                       share={share}
+                      autoImageModel={app === "codex" ? target : undefined}
                       app={app}
                       apiToken={apiTokenPlain}
                       baseUrl={baseUrl}
@@ -178,6 +188,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   ))}
                 </div>
               </ConnectSection>
+              {canConnect && autoImage && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
             </Modal.Body>
             <Modal.Footer className="sticky bottom-0 shrink-0 border-0 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/80">
               <Button

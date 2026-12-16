@@ -5,9 +5,10 @@ export function codexImageTestModelLabel(
   policy: NonNullable<ShareAppProvider["codexImagePolicy"]>,
   imageModel?: string,
   probe?: ProviderModelProbe,
+  chatModel?: string,
 ) {
   if (operation === "codex_chat_image" || operation === "codex_chat_auto") {
-    return probe?.requestedModel;
+    return chatModel ?? probe?.wireModel;
   }
   if (operation !== "codex_image_generation" && operation !== "codex_image_edit") return;
   if (policy.api === "images") return imageModel;

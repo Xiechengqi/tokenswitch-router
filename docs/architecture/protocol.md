@@ -771,6 +771,10 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，响应只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
 
+Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imageTest=auto&imageProvider=<provider>&chatModel=<model>` 打开对应 Share。Router 验证登录和访问权限，检查当前启用的 Codex 供应商、自动策略和模型探测配置后预选自动生图。链接中没有密钥、确认票据和图片。打开链接不会发出测试请求。用户在弹窗中确认后，前端才调用 `POST /v1/shares/{id}/test-connection`。
+
+四种生图测试均可传 `expectedProviderId`。绑定已变化时请求会被拒绝。仅对话生图两项接受可选的 `chatModel`，值为纯文本模型 ID。省略时沿用该 Share 探测配置的 `wireModel`，不传健康检查中的推理强度后缀。必须符合绑定供应商及运行时的固定模型与请求过滤策略。Client 在实际转发时仍会校验自动添加工具的条件及计价权限。
+
 新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，默认关闭，仅采集所有者本人后续 HTTP 请求。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。已有流式图片生成的历史预览沿用原权限和保留策略。
 
 #### Share 异常请求
