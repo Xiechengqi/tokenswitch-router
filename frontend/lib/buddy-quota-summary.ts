@@ -1,6 +1,7 @@
 import type { ShareUpstreamProvider } from "@/lib/types";
 import { messages, type AppLocale } from "@/lib/i18n";
-type QuotaTier = NonNullable<NonNullable<ShareUpstreamProvider["quota"]>["tiers"]>[number];
+type Quota = NonNullable<ShareUpstreamProvider["quota"]>;
+type QuotaTier = NonNullable<Quota["tiers"]>[number];
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
@@ -19,7 +20,7 @@ function number(value: number): string {
   return numberFormat.format(value);
 }
 
-function amount(tier: QuotaTier): boolean {
+function amount(tier: QuotaTier): tier is QuotaTier & { used: number; limit: number } {
   return typeof tier.used === "number" && Number.isFinite(tier.used) && tier.used >= 0
     && typeof tier.limit === "number" && Number.isFinite(tier.limit) && tier.limit >= tier.used;
 }
@@ -113,11 +114,74 @@ export function buildBuddyQuotaSummary(
   return { text: parts.join(" · "), details: details.join("\n") };
 }
 
-/** Local presentation rules; no Server source or runtime dependency. */
-export function buddyQuotaPresentation(tiers: QuotaTier[], locale: AppLocale, now = Date.now(), partial = false) {
-  const t: Translate = (key, options) => {
+function buddyTranslator(locale: AppLocale): Translate {
+  return (key, options) => {
     const template = messages[locale][(key === "subscription.numericQuotaNotExposed" ? "quota.buddy.numericNotExposed" : key.replace("subscription.", "quota.buddy.")) as keyof typeof messages[typeof locale]];
     return String(template).replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(options?.[name] ?? ""));
   };
-  return buildBuddyQuotaSummary(tiers, t, now, partial);
+}
+
+export function buddyQuotaPresentation(tiers: QuotaTier[], locale: AppLocale, now = Date.now(), partial = false) {
+  return buildBuddyQuotaSummary(tiers, buddyTranslator(locale), now, partial);
+}
+
+/** Share and market projections can omit package names. Sum one WorkBuddy account by unit. */
+export function workBuddyQuotaPresentation(quota: Quota, locale: AppLocale, now = Date.now()) {
+  const t = buddyTranslator(locale);
+  let partial = Boolean(quota.unobservedTiers?.length);
+  let spent = false;
+  let expired = false;
+  let unknownExpiry = false;
+  let earliest = Infinity;
+  let used = 0;
+  let limit = 0;
+  let remaining = 0;
+  for (const tier of quota.tiers ?? []) {
+    if (tier.scope && tier.scope !== "account") continue;
+    if (!/^credits?$/i.test(tier.unit?.trim() ?? "") || !amount(tier)) {
+      partial = true;
+      continue;
+    }
+    if (tier.used === tier.limit) {
+      spent = true;
+      continue;
+    }
+    const at = time(tier.expiresAt);
+    if (at !== null && at <= now) {
+      expired = true;
+      continue;
+    }
+    if (at === null) unknownExpiry = true;
+    else earliest = Math.min(earliest, at);
+    used += tier.used;
+    limit += tier.limit;
+    remaining += tier.limit - tier.used;
+  }
+
+  if (limit === 0 || !Number.isFinite(limit)) {
+    let text = t("subscription.workBuddyCreditsUnavailable");
+    if (limit === 0 && !partial) {
+      if (expired) text = t("subscription.buddyExpiryPending");
+      else if (spent) text = t("subscription.workBuddyNoCredits");
+    }
+    return { text, details: text, countdown: null };
+  }
+
+  const formatted = { used: number(used), limit: number(limit) };
+  const remainingText = number(remaining);
+  const balance = t("subscription.buddyRemaining", {
+    amount: remainingText === "0" ? "<0.01" : remainingText, unit: "credits",
+  });
+  const usage = formatted.used === formatted.limit ? balance
+    : t(partial ? "subscription.workBuddyPartialUsage" : "subscription.workBuddyCreditUsage", formatted);
+  const expiry = partial || unknownExpiry ? "subscription.buddyNextKnownExpiry" : "subscription.buddyNextExpiry";
+  const relative = Number.isFinite(earliest) ? countdown(earliest, now) : null;
+  const absolute = Number.isFinite(earliest) ? new Date(earliest).toLocaleString() : null;
+  const deadline = (value: string | null) => value
+    ? t(expiry, { time: value }) : t("subscription.buddyExpiryUnknown");
+  return {
+    text: [usage, deadline(relative)].join(" · "),
+    details: [usage, usage !== balance && balance, deadline(absolute)].filter(Boolean).join("\n"),
+    countdown: relative,
+  };
 }

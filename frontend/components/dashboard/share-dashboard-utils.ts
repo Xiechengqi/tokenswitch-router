@@ -1,7 +1,7 @@
 "use client";
 
 import { requestFilterSummary } from "@/lib/provider-request-filter";
-import { buddyQuotaPresentation } from "@/lib/buddy-quota-summary";
+import { buddyQuotaPresentation, workBuddyQuotaPresentation } from "@/lib/buddy-quota-summary";
 
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -1162,6 +1162,11 @@ export function quotaSummary(
       buddyOfficialUsageText(quota.providerUsage, locale),
     ].filter(Boolean).join(" · ");
   }
+  // WorkBuddy credits are account-wide. Claude's preferred window labels do not apply.
+  if (normalizedProviderType(runtime) === "workbuddy_oauth") {
+    return [workBuddyQuotaPresentation(quota, locale).text, buddyOfficialUsageText(quota.providerUsage, locale)]
+      .filter(Boolean).join(" · ");
+  }
   const observedTiers = (quota.tiers || [])
     .map((tier) => ({ ...tier, label: tier.label || tier.name }))
     .filter((tier) => tier.label);
@@ -1356,6 +1361,8 @@ export function providerQuotaStatusLine(
 
 export function providerAccountTierLabel(runtime?: ShareUpstreamProvider) {
   if (!runtime) return "-";
+  // The legacy plan field can name a spent WorkBuddy grant.
+  if (normalizedProviderType(runtime) === "workbuddy_oauth") return runtime.providerName || "WorkBuddy";
   if (isCursorApiKeyRuntime(runtime)) {
     const quota = runtime.quota;
     if (quota) {
@@ -1391,6 +1398,11 @@ export function providerQuotaExpiry(
   locale: AppLocale = "en",
 ) {
   if (!runtime?.quota) return "-";
+  if (normalizedProviderType(runtime) === "workbuddy_oauth") {
+    const status = runtime.quota.status?.toLowerCase();
+    if (status && !["ok", "success", "valid"].includes(status)) return "-";
+    return workBuddyQuotaPresentation(runtime.quota, locale).countdown ?? "-";
+  }
   const tiers = preferredQuotaTiers(runtime);
   const resets = tiers
     .map((tier) => tier.resetsAt)
@@ -1629,6 +1641,10 @@ export function providerQuotaDetails(runtime?: ShareUpstreamProvider, locale: Ap
   if (!runtime || !isBuddyOAuthRuntime(runtime) || !runtime.quota) return providerQuotaStatusLine(runtime, locale);
   const status = String(runtime.quota.status || "").toLowerCase();
   if (status && !["ok", "success", "valid"].includes(status)) return quotaSummary(runtime, locale);
+  if (normalizedProviderType(runtime) === "workbuddy_oauth") {
+    return [workBuddyQuotaPresentation(runtime.quota, locale).details,
+      buddyOfficialUsageText(runtime.quota.providerUsage, locale)].filter(Boolean).join("\n");
+  }
   return [buddyQuotaPresentation(runtime.quota.tiers || [], locale).details,
     ...(runtime.quota.unobservedTiers || []).map(tier => formatUnobservedQuotaTier(tier, locale)),
     buddyOfficialUsageText(runtime.quota.providerUsage, locale)].filter(Boolean).join("\n");

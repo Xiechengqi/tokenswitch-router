@@ -582,7 +582,7 @@ test("rental history page count uses the full total, not the loaded page", () =>
 });
 
 
-test("market and Client account views share Buddy summaries and batch details", () => {
+test("market and Client account views share the product's credit summary and title", () => {
   const tiers = [100, 200].map(limit => ({ label: "CodeBuddy个人版国内运营裂变包", utilization: 0,
     used: 0, limit, unit: "credits", source: "codebuddy_billing_resource_v2", expiresAt: "2099-01-01T00:00:00Z" }));
   for (const providerType of ["workbuddy_oauth", "codebuddy_oauth"]) {
@@ -591,6 +591,12 @@ test("market and Client account views share Buddy summaries and batch details", 
     const client = shareAccountPresentation({ app: input.app, providerType, quota: input.quota }, "zh-CN");
     assert.equal(market.primaryLine, client.primaryLine);
     assert.equal(market.primaryTitle, client.primaryTitle);
+    if (providerType === "workbuddy_oauth") {
+      assert.match(market.primaryLine, /^已用 0\/300 credits · 最近到期/);
+      assert.match(market.primaryTitle!, /剩余 300 credits/);
+      assert.doesNotMatch(market.primaryTitle!, /100 credits|200 credits/);
+      continue;
+    }
     assert.match(market.primaryLine, /签到 0\/300 credits/);
     assert.match(market.primaryTitle!, /100 credits/);
     assert.match(market.primaryTitle!, /200 credits/);

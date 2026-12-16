@@ -10,6 +10,7 @@ import {
   providerAccountIdentity,
   providerAccountLevel,
   providerAccountTierLabel,
+  providerQuotaExpiry,
   providerQuotaStatusLine,
   providerStatusIdentity,
   quotaSummary,
@@ -43,10 +44,13 @@ test("Buddy quota cards compact packages and use actual expiry without a line br
     for (const app of ["claude", "codex", "gemini"]) {
       const runtime: ShareUpstreamProvider = { providerType: product, kind: "official_oauth", app, quota: structuredClone(buddyQuota) };
       const text = quotaSummary(runtime, "zh-CN");
-      assert.equal(text, "注册积分奖励 0/1500 credits · 基础积分 0.5/500 credits · 最近到期 28d9h · 官方用量（账号）： 今日 0.45 · 本月 0.45 credits");
+      const credits = product === "workbuddy_oauth"
+        ? "已用 0.5/2000 credits"
+        : "注册积分奖励 0/1500 credits · 基础积分 0.5/500 credits";
+      assert.equal(text, `${credits} · 最近到期 28d9h · 官方用量（账号）： 今日 0.45 · 本月 0.45 credits`);
       assert.doesNotMatch(text, /codebuddy package|%|采集|范围|7 日|周期结束|UTC|2026-|其他 share/);
       const english = quotaSummary(runtime, "en");
-      assert.match(english, /^Registration reward 0\/1500 credits/);
+      assert.match(english, product === "workbuddy_oauth" ? /^Used 0\.5\/2000 credits/ : /^Registration reward 0\/1500 credits/);
       assert.match(english, /Official usage \(account\): today 0.45 · this month 0.45 credits/);
       assert.equal(english.split("\n").length, 1);
     }
@@ -420,7 +424,7 @@ test("observed Fable quota wins over a duplicate unobserved hint", () => {
   assert.doesNotMatch(line, /awaiting observation/);
 });
 
-test("Buddy summary matches Server rules for the reported account and retains batch details", (t) => {
+test("WorkBuddy combines active credits and CodeBuddy retains package details across all apps", (t) => {
   t.mock.method(Date, "now", () => Date.parse("2026-11-07T00:00:00Z"));
   const tiers = [
     buddyTier("CodeBuddy个人版拉新权益包", 1084.52, 1500, 25 * 24 + 4),
@@ -434,8 +438,17 @@ test("Buddy summary matches Server rules for the reported account and retains ba
     for (const app of ["claude", "codex", "gemini"]) {
       const runtime = { providerType, app, quota: { ...structuredClone(buddyQuota), tiers,
         providerUsage: { ...buddyQuota.providerUsage!, usageToday: 1.67, usageThisMonth: 1584.45 } } };
-      assert.equal(quotaSummary(runtime, "zh-CN"), "注册积分奖励 1084.52/1500 credits · 签到 0/300 credits · 基础积分 500/500 credits · 最近到期 25d4h · 官方用量（账号）： 今日 1.67 · 本月 1584.45 credits");
       const details = providerQuotaDetails(runtime, "zh-CN");
+      if (providerType === "workbuddy_oauth") {
+        assert.equal(quotaSummary(runtime, "zh-CN"), "已用 1084.52/1800 credits · 最近到期 25d4h · 官方用量（账号）： 今日 1.67 · 本月 1584.45 credits");
+        assert.match(details, /剩余 715.48 credits/);
+        assert.equal(details.match(/最近到期/g)?.length, 1);
+        assert.ok(details.includes(new Date(tiers[0].expiresAt).toLocaleString()));
+        assert.doesNotMatch(details, /CodeBuddy|500\/500|周期重置|100 credits/);
+        assert.match(quotaSummary(runtime, "en"), /^Used 1084\.52\/1800 credits/);
+        continue;
+      }
+      assert.equal(quotaSummary(runtime, "zh-CN"), "注册积分奖励 1084.52/1500 credits · 签到 0/300 credits · 基础积分 500/500 credits · 最近到期 25d4h · 官方用量（账号）： 今日 1.67 · 本月 1584.45 credits");
       assert.equal(details.split(checkinLabel).length - 1, 3);
       assert.match(details, /剩余 415.48 credits/);
       assert.match(details, /积分到期：/);
@@ -451,7 +464,63 @@ function buddyTier(label: string, used = 0, limit = 100, hours = 24) {
     source: "codebuddy_billing_resource_v2", expiresAt: new Date(Date.now() + hours * 3600000).toISOString() };
 }
 
-test("Buddy merging preserves duplicate batches and excludes invalid values and units", (t) => {
+test("WorkBuddy changes both totals and the only deadline at each exact expiry", (t) => {
+  let now = Date.parse("2026-11-07T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const tiers = [
+    { ...buddyTier("5h", 10, 50, 48), source: "codebuddy_billing_resource" },
+    { ...buddyTier("Bonus Pack", 0.25, 100, 24), source: undefined, unit: " CREDIT ", resetsAt: "2026-11-07T01:00:00Z" },
+    buddyTier("Spent", 100, 100, 2),
+    buddyTier("Expired", 20, 50, 0),
+    buddyTier("5h", 10, 50, 48),
+  ];
+  const runtime = { kind: "workbuddy_oauth", app: "claude", quota: { status: "ok", tiers } };
+  const before = structuredClone(runtime);
+  assert.equal(providerQuotaStatusLine(runtime, "zh-CN"), "已用 20.25/200 credits · 最近到期 1d0h");
+  assert.equal(providerQuotaDetails(runtime, "zh-CN"),
+    `已用 20.25/200 credits\n剩余 179.75 credits\n最近到期 ${new Date(tiers[1].expiresAt).toLocaleString()}`);
+  assert.equal(providerQuotaExpiry(runtime), "1d0h");
+  now = Date.parse(tiers[1].expiresAt);
+  assert.equal(quotaSummary(runtime, "en"), "Used 20/100 credits · Next expiry 1d0h");
+  assert.ok(providerQuotaDetails(runtime).includes(new Date(tiers[0].expiresAt).toLocaleString()));
+  now = Date.parse(tiers[0].expiresAt);
+  assert.equal(quotaSummary(runtime, "zh-CN"), "到期状态待刷新");
+  assert.equal(providerQuotaExpiry(runtime), "-");
+  assert.deepEqual(runtime, before);
+});
+
+test("WorkBuddy never revives a spent package from a plan label, reset or official usage", () => {
+  const providerType = "workbuddy_oauth";
+  const spent = { ...buddyTier("Spent", 500, 500), resetsAt: "2099-01-01T00:00:00Z" };
+  const runtime = { providerType, subscriptionLevel: "Spent", quota: { ...buddyQuota, plan: "Spent", tiers: [spent] } };
+  for (const line of [quotaSummary(runtime, "zh-CN"), providerQuotaDetails(runtime, "zh-CN")]) {
+    assert.match(line, /^暂无可用积分/);
+    assert.match(line, /今日 0.45/);
+    assert.doesNotMatch(line, /到期|Spent|500|2099/);
+  }
+  assert.equal(providerQuotaExpiry(runtime), "-");
+  assert.equal(providerQuotaStatusLine({ providerType, subscriptionLevel: "Spent" }), "WorkBuddy");
+  assert.equal(quotaSummary({ providerType, quota: { tiers: [] } }), "Credit balance unavailable");
+  assert.equal(providerQuotaExpiry({ providerType, quota: { status: "failed", tiers: [buddyTier("Plan")] } }), "-");
+});
+
+test("WorkBuddy isolates invalid values and never infers expiry from resets or rounded utilization", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-07T00:00:00Z"));
+  const summary = (tiers: NonNullable<ShareUpstreamProvider["quota"]>["tiers"]) =>
+    quotaSummary({ providerType: "workbuddy_oauth", quota: { tiers } }, "zh-CN");
+  const unknown = { ...buddyTier("Bonus"), expiresAt: "invalid", resetsAt: "2026-11-07T01:00:00Z" };
+  const valid = buddyTier("Plan", 10, 50, 48);
+  assert.equal(summary([unknown]), "已用 0/100 credits · 到期时间未知");
+  assert.equal(summary([unknown, valid]), "已用 10/150 credits · 最近已知到期 2d0h");
+  assert.equal(summary([{ ...unknown, used: 100 }, valid]), "已用 10/50 credits · 最近到期 2d0h");
+  assert.equal(summary([{ ...valid, used: 49.9999, utilization: 100 }]), "剩余 <0.01 credits · 最近到期 2d0h");
+  assert.equal(summary([valid, { ...buddyTier("Other"), scope: "model_family" },
+    { ...buddyTier("Unknown"), unit: "USD" }, buddyTier("Invalid", NaN), buddyTier("Overspent", 110)]),
+    "已用 10/50 credits（部分数据） · 最近已知到期 2d0h");
+  assert.equal(summary([buddyTier("a", 0, Number.MAX_VALUE), buddyTier("b", 0, Number.MAX_VALUE)]), "积分余额暂不可用");
+});
+
+test("CodeBuddy merging preserves duplicate batches and excludes invalid values and units", (t) => {
   t.mock.method(Date, "now", () => Date.parse("2026-11-07T00:00:00Z"));
   const tiers = [buddyTier(checkinLabel, 12.34, 80, 48), buddyTier(checkinLabel, 1.11, 120), buddyTier(checkinLabel, 1.11, 120)];
   assert.equal(buddyQuotaPresentation(tiers, "zh-CN").text, "签到 14.56/320 credits · 最近到期 1d0h");

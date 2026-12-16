@@ -515,8 +515,10 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 - **阻断**：目标离线、隧道停用、已有进行中修改、在 Client 市场挂售/出租（来源同样检查）、目标 Share 有在租用户、重启/关闭进行中、新后缀下 Share 标签冲突，以及每 Client 滚动 24 小时最多 5 次非失败修改（`429`）。
 - **名字复用**：tombstone 状态的 public host 在复用前移入 `public_host_label_history`，catalog 中每个 label 只保留一行。
 
-### Buddy 积分摘要展示（2026-11-07）
+### Buddy 积分摘要展示
 
-Router 使用 `frontend/lib/buddy-quota-summary.ts` 在展示层简写已核对的国内积分包名称、合并签到批次金额，并仅显示仍有余额的最近失效时间。Share descriptor 不含内部 package name 时，仅凭已核对的 `codebuddy_billing_resource_v2` 来源识别名称映射；未知名称不合并。失效时间仅使用 expiresAt，不以周期 resetsAt 替代。期限不完整提示最近已知到期，已过期批次隐藏并提示待刷新；原始批次、余额及期限仍保留在卡片/详情/市场状态行的 title 中。同步协议和服务端额度数据不变。该本地实现不依赖 Server 源码或构建产物；规则与 Server Web 对齐，回归覆盖双产品和三种 App 投影。
+Router 在 `frontend/lib/buddy-quota-summary.ts` 处理分享卡片、供应商详情及市场状态行。每次只汇总当前账号的单份快照，原始批次与同步协议保持不变。
 
-本轮验证：摘要相关 24 项及完整前端 532 项测试通过，TypeScript 类型检查与 git diff --check 通过。生产构建尝试因 Google Fonts 下载 TLS 连接失败而阻塞，独立 curl 复核亦失败；未更改字体配置，未部署，不能据此声明线上生效。
+- WorkBuddy 将账号内各类有效 credits 合并为一项“已用/总额”，悬浮显示剩余积分。已用完和已过期批次同时退出金额与期限计算。只显示仍有余额的最早未来 `expiresAt`，悬浮只列同一时刻的本地日期时间。期限不全时提示最近已知到期，缺少期限时提示未知。全部用完显示暂无可用积分，仅剩过期余额时提示待刷新。官方用量独立展示。
+- CodeBuddy 保留国内已知包的简名和签到批次汇总，未知包名保留原样。Share 描述缺少内部包名时，以 `codebuddy_billing_resource_v2` 来源识别别名，悬浮可查看每批额度与期限。
+- 两种产品的 `resetsAt` 只表示周期重置，不能当作积分失效时间。
