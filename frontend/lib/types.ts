@@ -1063,7 +1063,31 @@ export type UpdateUsageCardSettingsRequest = {
   publicStatsEnabled: boolean;
 };
 
+export type ImageLogFilter = "image" | "image-direct" | "image-bridge" | "image-chat" | "image-edit";
+
+export type CodexImageSummary = {
+  entry: "chat" | "api";
+  transport: "images" | "images-bridge" | "http" | "ws";
+  trigger: "api" | "explicit" | "auto";
+  action: "generate" | "edit" | "auto";
+  status: "pending" | "declared" | "unused" | "completed" | "cancelled" | "failed" | "unknown";
+  imageModel?: string | null;
+  driverModel?: string | null;
+  requestedSize?: string | null;
+  quality?: string | null;
+  format?: string | null;
+  outputCount?: number | null;
+  referenceCount?: number | null;
+  width?: number | null;
+  height?: number | null;
+  bytes?: number | null;
+  subscriptionCredits?: string | null;
+  upstreamRequestId?: string | null;
+  isTest: boolean;
+  specMismatch: boolean;
+};
 export type ShareRequestLog = {
+  imageSummary?: CodexImageSummary | null;
   exportSequence?: number;
   requestId: string;
   requestKind?: "text" | "image" | "video" | string;
@@ -1681,6 +1705,7 @@ export type ShareAppProvider = {
   isCurrent?: boolean;
   enabled?: boolean;
   codexImageGenerationEnabled?: boolean;
+  codexImagePolicy?: { api: "images" | "images-bridge" | "disabled"; chat: "disabled" | "explicit" | "auto"; driver: string };
   /** Read-only display values: masked by Router for unauthorized viewers. */
   accountLabel?: string;
   accountEmail?: string;
@@ -2731,7 +2756,7 @@ export type ClientChatVisit = {
 // P18: test-connection types
 export type ShareConnectionTestRequest = {
   app: "claude" | "codex" | "gemini";
-  operation?: "text" | "image_generation" | "image_edit" | "video_generation";
+  operation?: "text" | "image_generation" | "image_edit" | "video_generation" | "codex_image_generation" | "codex_image_edit" | "codex_chat_image" | "codex_chat_auto";
   timeoutMs?: number;
 };
 

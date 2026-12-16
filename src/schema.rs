@@ -552,6 +552,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (165, include_str!("../schema/0165_share_protection.sql")),
     (166, include_str!("../schema/0166_share_error_history.sql")),
     (167, include_str!("../schema/0167_buddy_agent_layers.sql")),
+    (168, include_str!("../schema/0168_codex_images.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

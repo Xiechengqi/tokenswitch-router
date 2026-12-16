@@ -2280,9 +2280,88 @@ pub(crate) fn is_devin_request_rejection(code: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImageSummary {
+    pub entry: String,
+    pub transport: String,
+    pub trigger: String,
+    pub action: String,
+    pub status: String,
+    pub image_model: Option<String>,
+    pub driver_model: Option<String>,
+    pub requested_size: Option<String>,
+    pub quality: Option<String>,
+    pub format: Option<String>,
+    pub output_count: Option<u32>,
+    pub reference_count: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes: Option<u64>,
+    pub is_test: bool,
+    pub spec_mismatch: bool,
+    pub upstream_request_id: Option<String>,
+    pub subscription_credits: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexImagePolicy {
+    pub api: String,
+    pub chat: String,
+    pub driver: String,
+}
+
+impl ImageSummary {
+    pub fn valid(&self) -> bool {
+        matches!(
+            (
+                self.entry.as_str(),
+                self.transport.as_str(),
+                self.trigger.as_str()
+            ),
+            ("api", "images" | "images-bridge", "api")
+                | ("chat", "http" | "ws", "auto" | "explicit")
+        ) && matches!(
+            self.status.as_str(),
+            "declared" | "pending" | "completed" | "unused" | "unknown" | "cancelled" | "failed"
+        ) && matches!(self.action.as_str(), "edit" | "generate" | "auto")
+            && self.subscription_credits.as_ref().is_none_or(|s| {
+                s.len() <= 36
+                    && s.split_once('.').is_some_and(|(i, f)| {
+                        !i.is_empty()
+                            && f.len() == 8
+                            && i.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
+                    })
+            })
+            && self
+                .format
+                .as_deref()
+                .is_none_or(|f| matches!(f, "jpg" | "jpeg" | "webp" | "png"))
+            && [
+                &self.image_model,
+                &self.driver_model,
+                &self.requested_size,
+                &self.quality,
+                &self.format,
+                &self.upstream_request_id,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+            })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRequestLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_summary: Option<ImageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3654,6 +3733,8 @@ pub struct ShareAppProvider {
     #[serde(default, skip_serializing_if = "is_false")]
     pub codex_image_generation_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_image_policy: Option<CodexImagePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_email: Option<String>,
@@ -3701,6 +3782,7 @@ impl Default for ShareAppProvider {
             provider_type: None,
             is_current: false,
             enabled: false,
+            codex_image_policy: None,
             codex_image_generation_enabled: false,
             account_label: None,
             account_email: None,

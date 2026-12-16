@@ -3790,6 +3790,7 @@ impl AppStore {
                 "valuePricingActivationV1".into(),
                 "resourceValueQuotaV2".into(),
                 "codexHostedToolsV1".into(),
+                "codexImagesV1".into(),
                 "quotaUnitConversionV1".into(),
                 "shareCapabilityPolicyV1".into(),
                 "shareGrantCapabilitiesV1".into(),
@@ -9036,10 +9037,18 @@ impl AppStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase);
-        if request_kind
-            .as_deref()
-            .is_some_and(|kind| !matches!(kind, "text" | "image" | "video"))
-        {
+        if request_kind.as_deref().is_some_and(|kind| {
+            !matches!(
+                kind,
+                "text"
+                    | "image"
+                    | "video"
+                    | "image-direct"
+                    | "image-bridge"
+                    | "image-chat"
+                    | "image-edit"
+            )
+        }) {
             return Err(AppError::BadRequest(
                 "unsupported Share request log kind".into(),
             ));
@@ -9068,7 +9077,15 @@ impl AppStore {
                    AND COALESCE(is_health_check, 0) = 0
                    AND (?2 IS NULL OR lower(app_type) = ?2)
                    AND (?3 IS NULL OR lower(COALESCE(user_email, '')) = ?3)
-                   AND (?4 IS NULL OR lower(request_kind) = ?4)
+                   AND (?4 IS NULL OR lower(request_kind) = ?4
+                       OR (?4 IN ('image','image-direct','image-bridge','image-chat','image-edit') AND image_summary_json IS NOT NULL
+                         AND json_extract(image_summary_json,'$.status') NOT IN ('declared','unused')
+                         AND (?4='image'
+                           OR (?4='image-direct' AND json_extract(image_summary_json,'$.transport')='images')
+                           OR (?4='image-bridge' AND json_extract(image_summary_json,'$.transport')='images-bridge')
+                           OR (?4='image-chat' AND json_extract(image_summary_json,'$.entry')='chat')
+                           OR (?4='image-edit' AND json_extract(image_summary_json,'$.action')='edit')))
+                       OR (?4='image-edit' AND request_kind='image' AND operation='image_edit'))
                    AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND request_id < ?6))
                    AND created_at BETWEEN ?8 AND ?9 AND {point}
                  ORDER BY created_at DESC, request_id DESC
@@ -19264,8 +19281,8 @@ fn upsert_share_request_log_tx(
             is_streaming, session_id, user_country, user_country_iso3, user_email, is_health_check, created_at,
             request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
             video_duration_seconds, video_resolution, video_aspect_ratio,
-            cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53)
+            cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54)
         ON CONFLICT(request_id) DO UPDATE SET
             installation_id = excluded.installation_id,
             share_id = excluded.share_id,
@@ -19302,6 +19319,7 @@ fn upsert_share_request_log_tx(
             user_country = COALESCE(excluded.user_country, share_request_logs.user_country),
             user_country_iso3 = COALESCE(excluded.user_country_iso3, share_request_logs.user_country_iso3),
             user_email = COALESCE(excluded.user_email, share_request_logs.user_email),
+            image_summary_json=COALESCE(excluded.image_summary_json,share_request_logs.image_summary_json),
             agent_key = COALESCE(excluded.agent_key, share_request_logs.agent_key),
             client_family = COALESCE(excluded.client_family, share_request_logs.client_family),
             client_version = CASE
@@ -19384,6 +19402,7 @@ fn upsert_share_request_log_tx(
             log.agent_key,
             client_family,
             client_version,
+            log.image_summary.as_ref().filter(|m|m.valid()).map(serde_json::to_string).transpose().map_err(|e|AppError::Internal(e.to_string()))?,
         ],
     )
     .map_err(|e| AppError::Internal(format!("upsert share request log failed: {e}")))?;
@@ -23447,6 +23466,7 @@ mod token_period_window_tests {
                 cache_creation_tokens: 25,
                 cache_creation_5m_tokens: None,
                 cache_creation_1h_tokens: None,
+                image_summary: None,
                 service_terminal: None,
                 cache_usage_observed: true,
                 usage_estimated: false,
@@ -26931,7 +26951,7 @@ const SHARE_LOG_SELECT: &str = "SELECT request_id, share_id, share_name, provide
                     request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                     video_duration_seconds, video_resolution, video_aspect_ratio,
                     cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version";
+                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json";
 
 fn list_global_recent_share_request_logs(
     conn: &Connection,
@@ -26970,7 +26990,7 @@ fn list_recent_share_request_logs(
                     request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                     video_duration_seconds, video_resolution, video_aspect_ratio,
                     cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version
+                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json
              FROM (
                  SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
                         request_model, request_agent, requested_model, actual_model, actual_model_source,
@@ -26982,7 +27002,7 @@ fn list_recent_share_request_logs(
                         request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
                         video_duration_seconds, video_resolution, video_aspect_ratio,
                         cache_usage_observed, usage_estimated,
-                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version,
+                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json,
                         ROW_NUMBER() OVER (
                             PARTITION BY share_id
                             ORDER BY created_at DESC, request_id DESC
@@ -27087,6 +27107,9 @@ fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<Shar
         agent_key: row.get(53)?,
         client_family: row.get(54)?,
         client_version: row.get(55)?,
+        image_summary: row
+            .get::<_, Option<String>>(56)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -40371,6 +40394,7 @@ pub(crate) mod tests {
             cache_creation_tokens: 0,
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
+            image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
             usage_estimated: false,
@@ -40525,6 +40549,56 @@ pub(crate) mod tests {
         assert_eq!(read[0].cache_creation_1h_tokens, None);
     }
 
+    #[tokio::test]
+    async fn codex_image_history_has_one_identity_and_no_false_positives() {
+        let (store, config) = setup_store("codex-image-history").await;
+        insert_installation(&store, "inst-img").await;
+        insert_share(&store, "inst-img", "share-img", "img-sub", "active").await;
+        let now = Utc::now().timestamp();
+        {
+            let conn = store.conn.lock().await;
+            for (id, status) in [("a", "completed"), ("b", "unused"), ("c", "declared")] {
+                let mut log = test_share_request_log_entry(id, "share-img", now);
+                log.app_type = "codex".into();
+                log.image_summary = Some(crate::models::ImageSummary {
+                    entry: "chat".into(),
+                    transport: "http".into(),
+                    trigger: "explicit".into(),
+                    action: "edit".into(),
+                    status: status.into(),
+                    output_count: Some(u32::from(status == "completed")),
+                    ..Default::default()
+                });
+                upsert_share_request_log_tx(&conn, "inst-img", log).unwrap();
+            }
+        }
+        for kind in [
+            None,
+            Some("image"),
+            Some("image-chat"),
+            Some("image-edit"),
+            Some("image-direct"),
+            Some("text"),
+        ] {
+            let page = store
+                .list_share_request_logs_page("share-img", None, kind, None, None, 10)
+                .await
+                .unwrap();
+            match kind {
+                None | Some("text") => assert_eq!(page.logs.len(), 3),
+                Some("image-direct") => assert!(page.logs.is_empty()),
+                _ => {
+                    assert_eq!(page.logs.len(), 1);
+                    assert_eq!(page.logs[0].request_id, "a");
+                    assert_eq!(
+                        page.logs[0].image_summary.as_ref().unwrap().output_count,
+                        Some(1)
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&config.database.path);
+    }
     #[tokio::test]
     async fn share_request_log_page_filters_before_stable_cursor_pagination() {
         let (store, config) = setup_store("share-request-log-page-cursor").await;
@@ -57451,6 +57525,7 @@ pub(crate) mod tests {
                     cache_creation_tokens: 0,
                     cache_creation_5m_tokens: None,
                     cache_creation_1h_tokens: None,
+                    image_summary: None,
                     service_terminal: None,
                     cache_usage_observed: true,
                     usage_estimated: false,
@@ -57646,6 +57721,7 @@ pub(crate) mod tests {
             cache_creation_tokens: 0,
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
+            image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
             usage_estimated: false,
@@ -61739,6 +61815,7 @@ pub(crate) mod tests {
                         provider_type: Some("codex_oauth".into()),
                         is_current: true,
                         enabled: true,
+                        codex_image_policy: None,
                         codex_image_generation_enabled: false,
                         account_email: Some("account@example.com".into()),
                         api_url: None,

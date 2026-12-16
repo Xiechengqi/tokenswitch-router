@@ -6,6 +6,14 @@ import { OPERATION_LABELS } from "@/lib/share-capabilities";
 import { preciseRequestAmount, type RequestMeteringLoader, type RequestMeteringRow } from "@/lib/share-request-metering";
 import { useLoginContextKey } from "@/lib/use-login-context";
 
+function dimensionName(name: string, zh: boolean) {
+  const match = /^image\.output\/codex-v1\/(images|images-bridge|http|ws)\/([^/]+)\/(.+)$/.exec(name);
+  if (!match) return name;
+  const [,route,model,spec] = match;
+  const label = spec.startsWith("reference/") ? zh ? "编辑参考图" : "Edit reference" : zh ? "图片产出" : "Image output";
+  return [label, route, model, spec.replace("reference/","")].join(" · ");
+}
+
 export function ShareRequestMetering({
   shareId, requestId, load, zh, login,
 }: { shareId: string; requestId: string; load: RequestMeteringLoader; zh: boolean; login?: string }) {
@@ -47,7 +55,7 @@ export function ShareRequestMetering({
           return (
             <div key={row.attempt} className="space-y-1 border-t border-border pt-2">
               <p>{t("dashboard.metering.attempt", { attempt: row.attempt, status })}</p>
-              {row.grossPicos != null && <p>{t("dashboard.metering.gross", {amount: preciseRequestAmount(row.grossPicos) ?? "$0"})} · {t("dashboard.metering.absorbed", {amount: preciseRequestAmount(row.absorbedPicos) ?? "$0"})}</p>}
+              {row.grossPicos != null && <p>{t("dashboard.metering.gross", {amount: preciseRequestAmount(row.grossPicos) ?? "—"})} · {t("dashboard.metering.absorbed", {amount: preciseRequestAmount(row.absorbedPicos) ?? "—"})}</p>}
               {!!operations.length && <p>{operations.join(t("dashboard.metering.listSeparator"))}</p>}
               {row.fallbackPicos != null && <p>{t("dashboard.metering.fallback", {amount: preciseRequestAmount(row.fallbackPicos)!})}</p>}
               {row.fallbackPicos == null && row.settlementBasis && <p>{t(row.settlementBasis === "legacy" ? "dashboard.userLimit.ledger.legacy"
@@ -61,7 +69,7 @@ export function ShareRequestMetering({
                 <div className="mt-1 space-y-1 break-all text-muted-foreground">
                   <p>{[row.model, row.meteringStatus, row.unpricedReason].filter(Boolean).join(" · ")}</p>
                   {row.chargeMode !== "debited" && amount && <p>{t("dashboard.metering.recorded", { amount })}</p>}
-                  {row.dimensions.map(dimension => <p key={dimension.dimension}>{dimension.dimension} · {dimension.quantity}{dimension.pricing === "explicit_free" ? " · " + t("dashboard.metering.free")
+                  {row.dimensions.map(dimension => <p key={dimension.dimension}>{dimensionName(dimension.dimension, zh)} · {dimension.quantity}{dimension.pricing === "explicit_free" ? " · " + t("dashboard.metering.free")
                     : preciseRequestAmount(dimension.amountPicos) ? " · " + preciseRequestAmount(dimension.amountPicos) : ""}</p>)}
                   {row.pricingRevision && <p>{t("dashboard.metering.revision", { revision: row.pricingRevision })}</p>}
                 </div>

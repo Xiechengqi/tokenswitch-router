@@ -59,6 +59,9 @@ export function GrantCapabilityFields({
             </Switch>
             {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
               <p>{entry.app} · {t(`dashboard.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
+              {entry.imagePrices?.map(check => <p key={check.surface + check.variant}>
+                {check.surface === "images" ? t("dashboard.images.direct") : check.surface === "images-bridge" ? t("dashboard.images.bridge") : t("dashboard.images.chat") + " " + check.surface.toUpperCase()} · {check.model} · {check.variant} · {t(`dashboard.grantMedia.billing.${check.status}`)}
+              </p>)}
               {entry.status !== "container" && <details><summary className="cursor-pointer">{t("dashboard.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
             </div>)}
             {enabled && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && <button type="button"

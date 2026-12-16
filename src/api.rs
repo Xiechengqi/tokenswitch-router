@@ -667,6 +667,10 @@ pub fn router(state: ServerState) -> Router {
             get(list_share_request_logs),
         )
         .route(
+            "/v1/shares/:share_id/image-previews",
+            get(owner_image_previews).post(set_owner_image_previews),
+        )
+        .route(
             "/v1/shares/:share_id/image-request-logs",
             get(list_share_image_generation_request_logs),
         )
@@ -2844,6 +2848,7 @@ fn apply_dashboard_request_log_visibility(
         if !can_view_all(&share.share_id) {
             remove_share_request_session_ids(&mut share.recent_requests);
             for log in &mut share.recent_requests {
+                hide_image_account_details(log);
                 mask_dashboard_requester(
                     &mut log.user_email,
                     &mut log.client_version,
@@ -2857,6 +2862,7 @@ fn apply_dashboard_request_log_visibility(
         if !can_view_all(&share.share_id) {
             remove_share_request_session_ids(&mut share.recent_requests);
             for log in &mut share.recent_requests {
+                hide_image_account_details(log);
                 mask_dashboard_requester(
                     &mut log.user_email,
                     &mut log.client_version,
@@ -2902,6 +2908,13 @@ fn mask_foreign_request_email(email: &mut Option<String>, viewer_email: Option<&
     };
     if !is_requester(email, viewer_email) {
         *email = Some(crate::store::mask_email(value));
+    }
+}
+
+fn hide_image_account_details(log: &mut ShareRequestLogEntry) {
+    if let Some(summary) = log.image_summary.as_mut() {
+        summary.upstream_request_id = None;
+        summary.subscription_credits = None;
     }
 }
 
@@ -6461,6 +6474,7 @@ mod tests {
             cache_creation_tokens: 0,
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
+            image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
             usage_estimated: false,
@@ -10738,7 +10752,7 @@ struct ShareConnectionTestRequest {
     /// Legacy callers may still send "text"; all other old probe kinds are retired.
     #[serde(default)]
     kind: Option<String>,
-    /// text | image_generation | image_edit | video_generation
+    /// Text, Grok media or one explicitly selected Codex image operation
     #[serde(default)]
     operation: Option<String>,
     /// 可选，毫秒；默认 15000，上限 30000
@@ -11673,6 +11687,42 @@ async fn refresh_share_usage(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewPreference {
+    enabled: bool,
+}
+
+async fn set_owner_image_previews(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<PreviewPreference>,
+) -> Result<impl IntoResponse, AppError> {
+    let owner = require_share_owner(&state, &headers, &id).await?;
+    if !state
+        .proxy
+        .image_previews
+        .configure(&id, &owner, input.enabled)
+    {
+        return Err(AppError::Conflict("Preview capacity reached".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn owner_image_previews(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let owner = require_share_owner(&state, &headers, &id).await?;
+    let (remaining, images) = state.proxy.image_previews.read(&id, &owner);
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({"remaining":remaining,"images":images})),
+    ))
+}
+
 async fn list_share_image_generation_request_logs(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -11723,6 +11773,9 @@ async fn list_share_request_logs(
         .await?;
     remove_share_request_session_ids(&mut page.logs);
     for log in &mut page.logs {
+        if !visibility.reveal_all {
+            hide_image_account_details(log);
+        }
         visibility.mask(&mut log.user_email);
     }
     Ok(Json(ShareRequestLogsResponse {
@@ -11986,6 +12039,7 @@ async fn get_client_online_calendar(
     Ok(Json(calendar))
 }
 
+mod codex_image_test;
 async fn test_share_connection(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -12007,7 +12061,14 @@ async fn test_share_connection(
         .to_ascii_lowercase();
     if !matches!(
         operation.as_str(),
-        "text" | "image_generation" | "image_edit" | "video_generation"
+        "text"
+            | "image_generation"
+            | "image_edit"
+            | "video_generation"
+            | "codex_image_generation"
+            | "codex_image_edit"
+            | "codex_chat_image"
+            | "codex_chat_auto"
     ) {
         return Err(AppError::BadRequest(
             "unsupported Share connection test operation".into(),
@@ -12059,7 +12120,10 @@ async fn test_share_connection(
     } else {
         None
     };
-    let prepared = if operation == "text" {
+    let codex_image = operation.starts_with("codex_");
+    let prepared = if codex_image {
+        codex_image_test::prepare(&share, &app, &operation)?
+    } else if operation == "text" {
         let probe = share_model_probe_for_app(&share, &app)
             .cloned()
             .ok_or_else(|| {
@@ -12213,13 +12277,7 @@ async fn test_share_connection(
 
     // Echo headers with redacted token for response
     let echo_headers = vec![
-        [
-            "Authorization".to_string(),
-            format!(
-                "Bearer {}...(redacted)",
-                &api_token.chars().take(14).collect::<String>()
-            ),
-        ],
+        ["Authorization".to_string(), "Bearer [redacted]".to_string()],
         [
             "Content-Type".to_string(),
             if matches!(&prepared.body, ConnectionTestBody::Json(_)) {
@@ -12231,7 +12289,11 @@ async fn test_share_connection(
         ],
     ];
 
-    let timeout_ms = input.timeout_ms.unwrap_or(15_000).min(30_000);
+    let timeout_ms = if codex_image {
+        input.timeout_ms.unwrap_or(180_000).min(180_000)
+    } else {
+        input.timeout_ms.unwrap_or(15_000).min(30_000)
+    };
     let client = reqwest::Client::builder()
         .user_agent("tokenswitch-router/0.1 test-connection")
         .timeout(std::time::Duration::from_millis(timeout_ms))
@@ -12273,7 +12335,11 @@ async fn test_share_connection(
                 ),
         ),
     };
-    if response_mode != ProbeResponseMode::Json {
+    if codex_image {
+        request = request
+            .header("x-tokenswitch-image-test", "1")
+            .header("Accept", "application/json");
+    } else if response_mode != ProbeResponseMode::Json {
         request = request.header("Accept", "text/event-stream");
     }
     let result = request.send().await;
@@ -12311,9 +12377,24 @@ async fn test_share_connection(
             let resp_headers: Vec<[String; 2]> = resp
                 .headers()
                 .iter()
+                .filter(|(k, _)| {
+                    !codex_image
+                        || matches!(
+                            k.as_str(),
+                            "x-tokenswitch-request-id"
+                                | "x-tokenswitch-image-trigger"
+                                | "content-type"
+                                | "retry-after"
+                                | "x-tokenswitch-error-code"
+                        )
+                })
                 .map(|(k, v)| [k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
                 .collect();
-            let body = read_probe_body(resp, response_mode, prepared.expected_output_limit).await;
+            let body = if codex_image {
+                codex_image_test::read(resp, operation.starts_with("codex_chat")).await
+            } else {
+                read_probe_body(resp, response_mode, prepared.expected_output_limit).await
+            };
             let duration_ms = started.elapsed().as_millis() as u64;
             let body_truncated = body.total_bytes > body.preview.len();
             let body_text = String::from_utf8_lossy(&body.preview).into_owned();

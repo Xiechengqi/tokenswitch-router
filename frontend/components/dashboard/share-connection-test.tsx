@@ -24,7 +24,7 @@ import type {
 
 type TFn = ReturnType<typeof useLocaleText>["t"];
 type TestApp = "claude" | "codex" | "gemini";
-type TestOperation = "text" | "image_generation" | "image_edit" | "video_generation";
+type TestOperation = NonNullable<import("@/lib/types").ShareConnectionTestRequest["operation"]>;
 
 function runtimeForApp(share: ShareView, app: TestApp) {
   return share.appRuntimes?.[app];
@@ -224,6 +224,9 @@ export function ShareConnectionTestRow({
   const isBound = !!(share.bindings?.[app]);
   const runtime = runtimeForApp(share, app);
   const probe = runtime?.modelProbe;
+  const images = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled)?.codexImagePolicy : undefined;
+  const isImageTest = operation.startsWith("codex_");
+  const [imageConfirmation, setImageConfirmation] = React.useState<string>();
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
     ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
@@ -281,7 +284,7 @@ export function ShareConnectionTestRow({
       const response = await testShareConnection(share.shareId, {
         app,
         operation,
-        timeoutMs: 30000,
+        timeoutMs: operation.startsWith("codex_") ? 180000 : 30000,
       });
       if (!isCurrentActor()) return;
       setResult(response);
@@ -331,6 +334,7 @@ export function ShareConnectionTestRow({
       if (recovery.outcome === "recovered" || recovery.outcome === "not_blocked") {
         setRecoveryState("done");
         setRecoveryMsg(t("dashboard.connectDialog.test.recoveryDone"));
+        if (operation.startsWith("codex_")) { void refreshDashboard(); return; }
         const response = await testShareConnection(share.shareId, { app, operation, timeoutMs: 30000 });
         if (!isCurrentActor()) return;
         setResult(response);
@@ -349,13 +353,15 @@ export function ShareConnectionTestRow({
     }
   }, [app, operation, recoveryState, share.canManage, share.shareId, t, isCurrentActor, refreshDashboard]);
 
+  const imageTrigger = result?.response?.headers.find(([k]) => k === "x-tokenswitch-image-trigger")?.[1];
+  const imageRequestId = result?.response?.headers.find(([k]) => k === "x-tokenswitch-request-id")?.[1];
   const running = testState === "running";
   const refreshing = refreshState === "running";
   const canRefreshUsage = share.canManage;
 
   let disabledReason: string | null = null;
   if (!isBound) disabledReason = t("dashboard.connectDialog.test.notBound");
-  else if (operation === "text" && !probe) disabledReason = t("dashboard.connectDialog.test.probeUnavailable");
+  else if (operation === "text" && !probe && (!images || images.api === "disabled")) disabledReason = t("dashboard.connectDialog.test.probeUnavailable");
   else if (!authenticated) disabledReason = t("dashboard.connectDialog.test.needAuth");
   else if (!canExecute) disabledReason = t("dashboard.connectDialog.test.needPermission");
 
@@ -395,6 +401,10 @@ export function ShareConnectionTestRow({
                 value={operation}
                 onChange={(value) => {
                   setLocalConfirmation(null);
+                  setImageConfirmation(undefined);
+                  setResult(null);
+                  setErrorMsg("");
+                  setTestState("idle");
                   setOperation(value as TestOperation);
                 }}
                 disabled={running}
@@ -402,6 +412,12 @@ export function ShareConnectionTestRow({
                 triggerClassName="h-8 min-h-8"
                 options={[
                   { value: "text", label: t("dashboard.connectDialog.test.operationText") },
+                  ...(images && images.api !== "disabled" ? [
+                    { value: "codex_image_generation", label: t(images.api === "images" ? "dashboard.images.direct" : "dashboard.images.bridge") },
+                    { value: "codex_image_edit", label: t("dashboard.images.edit") },
+                  ] : []),
+                  ...(images && images.chat !== "disabled" && probe ? [{ value: "codex_chat_image", label: t("dashboard.images.explicit") }] : []),
+                  ...(images?.chat === "auto" && probe ? [{ value: "codex_chat_auto", label: t("dashboard.images.auto") }] : []),
                   ...(share.grokMediaPolicy?.imageGenerationEnabled ? [{ value: "image_generation", label: t("dashboard.connectDialog.test.operationImageGeneration") }] : []),
                   ...(share.grokMediaPolicy?.imageEditEnabled ? [{ value: "image_edit", label: t("dashboard.connectDialog.test.operationImageEdit") }] : []),
                   ...(share.grokMediaPolicy?.videoGenerationEnabled ? [{ value: "video_generation", label: t("dashboard.connectDialog.test.operationVideoGeneration") }] : []),
@@ -427,8 +443,8 @@ export function ShareConnectionTestRow({
             <Button
               size="sm"
               variant="outline"
-              isDisabled={running}
-              onClick={running ? undefined : runTest}
+              isDisabled={running || (operation === "text" && !probe)}
+              onClick={running ? undefined : isImageTest ? () => setImageConfirmation(localIdentity) : runTest}
             >
               {running ? (
                 <>
@@ -461,6 +477,15 @@ export function ShareConnectionTestRow({
         )}
       </div>
 
+      {isImageTest && images && <p className="text-xs text-muted-foreground">
+        {operation.startsWith("codex_chat") ? probe?.requestedModel : images.api === "images" ? "gpt-image-2" : images.driver + " → gpt-image-2"}
+        {" · "}{t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}
+      </p>}
+      <ConfirmAlertDialog open={imageConfirmation === localIdentity && isImageTest && isCurrentActor()}
+        title={t("dashboard.images.confirm")} description={t("dashboard.images.charge")}
+        confirmLabel={t("dashboard.images.run")} cancelLabel={t("common.cancel")}
+        onOpenChange={open => { if (!open) setImageConfirmation(undefined); }}
+        onConfirm={() => { setImageConfirmation(undefined); void runTest(); }} />
       <ConfirmAlertDialog
         open={localDialogOpen}
         title={t("dashboard.connectDialog.localTest.title")}
@@ -600,8 +625,14 @@ export function ShareConnectionTestRow({
             </div>
           ) : null}
 
+          {isImageTest && <div className="grid gap-1 break-all text-xs text-muted-foreground">
+            {imageRequestId && <code>{imageRequestId}</code>}
+            {result.success && <span>{t("dashboard.images.completed")}</span>}
+            {operation === "codex_chat_auto" && imageTrigger === "auto" && <span>{t("dashboard.images.injected")}</span>}
+            {operation === "codex_chat_auto" && imageTrigger === "none" && <span>{t("dashboard.images.skipped")}</span>}
+          </div>}
           {result.error ? (
-            <p className="text-xs text-red-600">{result.error}</p>
+            <p className="text-xs text-red-600">{result.error === "Chat did not return a final image" ? t("dashboard.images.noResult") : result.error}</p>
           ) : null}
 
           {result.failure?.code === "tokenswitch_rate_limited"

@@ -32,3 +32,35 @@ export function parseResourceRate(usd: string, unit: bigint): string | undefined
   if (amount % unit !== 0n || amount / unit > 9223372036854775807n) return undefined;
   return (amount / unit).toString();
 }
+
+export const imageVariants = ["1024x1024/medium", "reference/high/plain", "reference/high/mask", "reference/low/plain", "reference/low/mask"] as const;
+export const imageSurfaces = ["images","images-bridge","http","ws"] as const;
+type ImageRate = { model: string; dimension: "image.output"; qualifier: string; usd: string; bindings: string };
+
+export function codexImageTemplate(
+  surfaces: readonly (typeof imageSurfaces)[number][], textModels: string, prices: string[], binding: string,
+  existing: ReadonlyArray<Pick<ImageRate, "model" | "qualifier"> & { dimension: string }>,
+): { rows: ImageRate[]; duplicates: number } | undefined {
+  const drivers = [...new Set(textModels.trim().split(/[\s,]+/).filter(Boolean))];
+  const bindings = [...new Set(binding.trim().split(/\s+/).filter(Boolean))];
+  if (!surfaces.length || surfaces.some(s => s !== "images") && (!drivers.length || drivers.length > 16
+      || drivers.some(model => !/^[a-zA-Z0-9][\w./-]{0,127}$/.test(model) || model.startsWith("gpt-image-")))) return;
+  if (bindings.some(v => !/^[0-9a-f]{64}$/.test(v)) || !prices[0]?.trim()) return;
+  const seen = new Set(existing.filter(r => r.dimension === "image.output").map(r => JSON.stringify([r.model.trim(),r.qualifier.trim()])));
+  const rows: ImageRate[] = [];
+  let duplicates = 0;
+  for (const surface of new Set(surfaces)) {
+    for (const model of surface === "images" ? ["gpt-image-2"] : drivers) {
+      for (const [i, variant] of imageVariants.entries()) {
+        const usd = prices[i]?.trim();
+        if (!usd) continue;
+        const amount = parseResourceRate(usd,1n);
+        if (!amount || amount === "0") return;
+        const qualifier = "codex-v1/" + surface + "/gpt-image-2/" + variant;
+        if (seen.has(JSON.stringify([model,qualifier]))) { duplicates++; continue; }
+        rows.push({ model, dimension: "image.output", qualifier, usd, bindings: bindings.join("\n") });
+      }
+    }
+  }
+  return { rows, duplicates };
+}

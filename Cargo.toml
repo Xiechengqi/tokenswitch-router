@@ -15,6 +15,7 @@ async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["json", "ws", "http2"] }
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 bs58 = { version = "0.5", features = ["check"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }

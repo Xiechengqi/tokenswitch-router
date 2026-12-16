@@ -4,12 +4,46 @@ import { Button } from "@heroui/react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getAdminResourcePrices, updateAdminResourcePrices } from "@/lib/api";
-import { RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
+import { codexImageTemplate, imageSurfaces, imageVariants, RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
 import type { MessageKey } from "@/lib/i18n";
 
 type RateRow = { id: number; model: string; dimension: ResourceDimension; qualifier: string; usd: string; bindings: string };
 type AliasRow = { id: number; alias: string; target: string };
 const inputClass = "min-w-0 rounded-md border border-input focus-visible:ring-inset bg-background px-2 py-1.5 text-sm";
+function ImageTemplate({ rates, busy, add }: { rates: RateRow[]; busy: boolean; add: (rows: Omit<RateRow,"id">[]) => void }) {
+  const { t } = useLocaleText();
+  const [surfaces, setSurfaces] = React.useState<readonly (typeof imageSurfaces)[number][]>(imageSurfaces);
+  const [models, setModels] = React.useState("gpt-6.2-sol");
+  const [prices, setPrices] = React.useState<string[]>(imageVariants.map(()=>""));
+  const [binding,setBinding] = React.useState("");
+  const [verified,setVerified] = React.useState(false);
+  const preview = codexImageTemplate(surfaces, models, prices, binding, rates);
+  return <details className="rounded-md border border-input p-3 text-sm">
+    <summary className="cursor-pointer font-medium">{t("settings.resources.images")}</summary>
+    <fieldset disabled={busy} className="mt-3 grid min-w-0 gap-3" onChange={() => setVerified(false)}>
+      <p className="text-xs text-muted-foreground">{t("settings.resources.imageHint")}</p>
+      <div className="flex flex-wrap gap-3">{imageSurfaces.map(s => <label key={s} className="flex items-center gap-1">
+        <input type="checkbox" checked={surfaces.includes(s)} onChange={e => setSurfaces(e.target.checked ? [...surfaces,s] : surfaces.filter(v => v!==s))}/>
+        {s === "images" ? t("dashboard.images.direct") : s === "images-bridge" ? t("dashboard.images.bridge") : t("dashboard.images.chat") + " " + s.toUpperCase()}
+      </label>)}</div>
+      {surfaces.some(s=>s!=="images") && <label className="grid gap-1">{t("settings.resources.drivers")}
+        <input className={inputClass} value={models} onChange={e => setModels(e.target.value)}/></label>}
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{imageVariants.map((v,i)=><label key={v} className="grid gap-1 text-xs">
+        {v} · USD<input className={inputClass} inputMode="decimal" value={prices[i]} onChange={e => setPrices(prices.map((p,n)=>n===i?e.target.value:p))}/>
+      </label>)}</div>
+      <label className="grid gap-1">{t("settings.resources.verification")}
+        <textarea className={inputClass} value={binding} onChange={e=>setBinding(e.target.value)} /></label>
+    </fieldset>
+    {binding.trim() && <label className="mt-2 flex items-center gap-2"><input type="checkbox" disabled={busy} checked={verified} onChange={e=>setVerified(e.target.checked)}/>{t("settings.resources.imageVerify")}</label>}
+    <div className="mt-2 flex flex-wrap items-center gap-3">
+      <Button size="sm" variant="outline" isDisabled={busy || !preview?.rows.length || (!!binding.trim() && !verified)}
+        onClick={() => { if (preview) { add(preview.rows); setVerified(false); } }}>{t("settings.resources.imageAdd")}</Button>
+      <span className="text-xs text-muted-foreground">{preview ? t("settings.resources.imagePreview",{n:preview.rows.length,skipped:preview.duplicates}) : t("settings.resources.invalid")}</span>
+    </div>
+    {!!preview?.rows.length && <ul className="mt-2 max-h-40 overflow-auto break-all font-mono text-xs">{preview.rows.map(r=><li key={r.model+":"+r.qualifier}>{r.model} · {r.qualifier} · {r.usd} USD</li>)}</ul>}
+  </details>;
+}
+
 export function ResourcePricesEditor() {
   const { t } = useLocaleText();
   const [state, setState] = React.useState<ResourcePriceState>();
@@ -70,6 +104,10 @@ export function ResourcePricesEditor() {
   };
   return <div className="grid gap-3 border-t pt-5">
     <div className="flex min-w-0 items-center gap-1"><h3 className="font-medium">{t("settings.resources.title")}</h3><InfoHint>{t("settings.resources.hint")} {t("settings.resources.verificationHint")}</InfoHint></div>
+    <ImageTemplate rates={rates} busy={busy || !state} add={rows => {
+      const additions = rows.map(r => ({...r,id:nextId.current++}));
+      setRates(current => [...current,...additions]); setDirty(true);
+    }} />
     {(["image.output", "tool.web_search"] as const).map(dimension => <datalist key={dimension} id={`codex-price-${dimension}`}>
       {(dimension === "image.output" ? ["http", "ws", "images", "images-bridge"] : ["http", "ws"]).flatMap(surface =>
         (dimension === "image.output" ? ["gpt-image-2/1024x1024/medium", ...["low","high"].flatMap(f => ["plain","mask"].map(m => `gpt-image-2/reference/${f}/${m}`))]
@@ -84,7 +122,7 @@ export function ResourcePricesEditor() {
           {(Object.keys(RESOURCE_UNITS) as ResourceDimension[]).map(key => <option key={key} value={key}>{t(("settings.resources.kind." + key) as MessageKey)}</option>)}
         </select></td>
         <td className="pb-2 pr-2"><input aria-label={t("settings.resources.variant")} className={inputClass} value={row.qualifier} disabled={busy} list={`codex-price-${row.dimension}`} placeholder="1024x1024/high" onChange={e => editRate(row.id, { qualifier: e.target.value, bindings: "" })} /></td>
-        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.price")} className={inputClass + " w-32"} value={row.usd} disabled={busy} inputMode="decimal" placeholder="0.00" onChange={e => editRate(row.id, { usd: e.target.value })} />
+        <td className="pb-2 pr-2"><input aria-label={t("settings.resources.price")} className={inputClass + " w-32"} value={row.usd} disabled={busy} inputMode="decimal" placeholder="0.00" onChange={e => editRate(row.id, { usd: e.target.value, bindings: "" })} />
           <span className="ml-1 text-muted-foreground">{t(RESOURCE_UNITS[row.dimension] === 1000000n ? "settings.resources.perMillion" : RESOURCE_UNITS[row.dimension] === 1000n ? "settings.resources.perSecond" : "settings.resources.perItem")}</span></td>
         <td className="pb-2 pr-2">{row.qualifier.startsWith("codex-v1/") && <textarea aria-label={t("settings.resources.verification")} title={t("settings.resources.verificationHint")} className={inputClass} value={row.bindings} disabled={busy} onChange={e => editRate(row.id, { bindings: e.target.value })} />}</td>
         <td className="pb-2"><Button size="sm" variant="ghost" isDisabled={busy} onClick={() => { setRates(rows => rows.filter(r => r.id !== row.id)); setDirty(true); }}>{t("common.delete")}</Button></td>

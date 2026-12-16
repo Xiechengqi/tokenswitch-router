@@ -1,3 +1,4 @@
+pub(crate) mod image_previews;
 mod web_capacity;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -1322,6 +1323,7 @@ impl KeyedConcurrencyLimiter {
 
 #[derive(Debug, Default)]
 pub struct ProxyRegistry {
+    pub(crate) image_previews: Arc<image_previews::Sessions>,
     web_registry: web_capacity::Registry,
     request_body_budget: Arc<BodyBudget>,
     routes: Arc<RwLock<HashMap<String, LogicalRoute>>>,
@@ -5435,8 +5437,18 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .as_deref()
         .map(mask_token)
         .unwrap_or_else(|| "-".to_string());
-    let admission_request_id =
-        (!skips_share_edge_auth && route.is_share()).then(|| Uuid::new_v4().to_string());
+    let admission_request_id = (!skips_share_edge_auth && route.is_share()).then(|| {
+        if is_dashboard_test
+            && parts
+                .headers
+                .get("x-tokenswitch-image-test")
+                .is_some_and(|v| v == "1")
+        {
+            format!("req_image_test_{}", Uuid::new_v4().simple())
+        } else {
+            Uuid::new_v4().to_string()
+        }
+    });
 
     let body =
         match read_proxy_request_body(&state, &body_context, &parts.headers, body, &path, "direct")
@@ -6022,12 +6034,37 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             ..Default::default()
         },
     );
-    let body = Body::from_stream(body_stream);
+    let preview = if status.is_success() && !response_headers.contains_key(header::CONTENT_ENCODING)
+    {
+        state.proxy.image_previews.capture(
+            route.share_id.as_deref(),
+            live_request_id.as_deref(),
+            api_user_email.as_deref(),
+            &path,
+        )
+    } else {
+        None
+    };
+    let body = if let Some(capture) = preview {
+        Body::from_stream(capture.observe(body_stream, is_event_stream))
+    } else {
+        Body::from_stream(body_stream)
+    };
 
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response.headers_mut().clear();
     copy_upstream_response_headers(&response_headers, response.headers_mut());
+    if is_dashboard_test
+        && let Some(id) = live_request_id
+            .as_deref()
+            .filter(|id| id.starts_with("req_image_test_"))
+        && let Ok(id) = HeaderValue::from_str(id)
+    {
+        response
+            .headers_mut()
+            .insert("x-tokenswitch-request-id", id);
+    }
     if is_event_stream {
         response.headers_mut().remove(header::CONTENT_LENGTH);
     }
@@ -8406,6 +8443,7 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | "x-user-country-iso3"
                 | "x-share-router-health-check"
                 | "x-share-router-probe"
+                | "x-tokenswitch-image-test"
                 | "x-tokenswitch-dashboard-test"
                 | crate::ingress_context::INGRESS_CONTEXT_HEADER
                 | crate::ingress_context::INGRESS_SIGNATURE_HEADER

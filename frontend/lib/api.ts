@@ -1502,6 +1502,19 @@ export async function refreshShareUsage(
   );
 }
 
+export type OwnerImagePreviews = { remaining: number; images: Record<string,string> };
+
+export async function getOwnerImagePreviews(id: string): Promise<OwnerImagePreviews> {
+  return parseJson(await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-previews", { cache: "no-store" }));
+}
+
+export async function setOwnerImagePreviews(id: string, enabled: boolean) {
+  const response = await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-previews", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+  });
+  if (!response.ok) await parseJson(response);
+}
+
 export async function getShareImageGenerationRequestLogs(
   shareId: string,
   limit = 50,
@@ -1536,7 +1549,7 @@ export async function getShareRequestLogs(
   shareId: string,
   options: {
     app?: "claude" | "codex" | "gemini";
-    requestKind?: "text" | "image" | "video";
+    requestKind?: "text" | import("./types").ImageLogFilter | "video";
     cursor?: string;
     limit?: number;
   } = {},

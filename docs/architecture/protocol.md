@@ -759,6 +759,18 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - `GET /v1/shares/:id/request-logs` 可组合 `requestId` 精确匹配与 `from`、`until` 两个 Unix 秒时间边界，按 `created_at` 取左闭右开区间。时间不能为负，提供两端时须满足 `from < until`。先按当前安装实例、Share、时间和既有条件筛选，再按创建时间及请求 ID 倒序分页。下一页沿用原筛选和返回的游标。接口只查 Router 本地保留的日志，继续隐藏会话 ID 并按访问者身份遮罩邮箱。无结果不能证明 Client 没有历史用量。
 - Router 仍通过签名接口补拉。每页日志和游标在同一事务内提交，再次核对 Share 归属。导出序号只在同一安装实例内单调前进。跨安装实例或跨 Share 的请求 ID 冲突会拒绝整批。Router 的 `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` 默认 30 天，确认收到某个修订不授权清除 Client 账本或原始证据。
 
+#### OpenAI OAuth 图片记录与连接测试
+
+心跳能力 `codexImagesV1` 允许 Client 向 `appProviders` 附加 `codexImagePolicy`。`api` 可为 `disabled`、`images` 或 `images-bridge`，`chat` 可为 `disabled`、`explicit` 或 `auto`，`driver` 表示兼容生图的文本驱动。旧 Client 未发送策略时不提供这些新测试。
+
+请求主记录可带 `imageSummary`。其中 `entry`、`transport`、`trigger` 和 `action` 描述调用方式，`status`、`outputCount`、`referenceCount`、`width`、`height`、`format`、`bytes` 反映结果。可选的 `subscriptionCredits` 表示订阅积分估算。上游请求标识和订阅估算只向授权管理视图展示。摘要不承载提示词、图片、访问 URL 或凭据。缺少回执时保留未知，实际扣费仍从同一请求的计费明细读取。
+
+`requestKind=image` 包含原有图片记录及实际执行的对话生图。新过滤值 `image-direct`、`image-bridge`、`image-chat`、`image-edit` 在分页前生效。`declared` 与 `unused` 的普通对话只保留在文本视图。对话图片沿用原请求 ID 和文本计量，不通过增加账本行来支持多视图。
+
+连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，响应只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
+
+新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，默认关闭，仅采集所有者本人后续 HTTP 请求。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。已有流式图片生成的历史预览沿用原权限和保留策略。
+
 #### Share 异常请求
 
 `GET /v1/shares/:id/recent-errors` 读取 Router 本地保留的、调用方认证成功后的 LLM API 非 2xx 响应快照。文本和图片共用时间线，包含控制台连接测试和 Router 本地推理错误。认证失败、健康探测和 HTTP 200 后的流中断不在此范围。该接口不写入请求计量日志。
