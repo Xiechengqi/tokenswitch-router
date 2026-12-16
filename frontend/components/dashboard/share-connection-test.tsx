@@ -13,6 +13,7 @@ import { codexAccessConfig } from "@/lib/agent-access";
 import { recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import { buildShareProbeCurl, codexImageTestModelLabel } from "@/lib/share-model-probe";
+import { imageTestResult } from "@/lib/share-image-test";
 import { loadZenCliCatalog, zenClaudeCodeCommand, zenCodexCliCommand, ZenCliCatalogError, type ZenCliApp, type ZenCliCatalog } from "@/lib/zen-cli";
 import { openShareLocalTest, SHARE_LOCAL_TEST_ORIGIN, shareLocalTestUnavailable } from "@/lib/share-local-test";
 import { forgetShareLocalTestConsent, hasShareLocalTestConsent, rememberShareLocalTestConsent } from "@/lib/share-local-test-consent";
@@ -205,7 +206,7 @@ export function ShareConnectionTestRow({
   accountId: string;
 }) {
   const { t } = useLocaleText();
-  const { refresh: refreshDashboard } = useDashboardData();
+  const { refresh: refreshDashboard, imageTests, rememberImageTest } = useDashboardData();
   const [testState, setTestState] = React.useState<TestState>("idle");
   const [result, setResult] = React.useState<ShareConnectionTestResponse | null>(null);
   const [errorMsg, setErrorMsg] = React.useState("");
@@ -294,10 +295,14 @@ export function ShareConnectionTestRow({
         operation,
         chatModel,
         expectedProviderId,
-        timeoutMs: operation.startsWith("codex_") ? 180000 : 30000,
+        imagePreview: isImageTest || undefined,
+        timeoutMs: isImageTest ? 180000 : 30000,
       });
       if (!isCurrentActor()) return;
-      setResult(response);
+      const image = isImageTest && imageTestResult(share.shareId, response, Date.now());
+      if (image) rememberImageTest(image);
+      // The dialog reads from the same expiring entry as the request history.
+      setResult({ ...response, imagePreview: undefined });
       setTestState(response.success ? "done" : "error");
       void refreshDashboard();
     } catch (err) {
@@ -305,7 +310,7 @@ export function ShareConnectionTestRow({
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setTestState("error");
     }
-  }, [canExecute, isBound, probe, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard]);
+  }, [canExecute, isBound, probe, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
 
   const runUsageRefresh = React.useCallback(async () => {
     if (!canExecute || !isBound || refreshState === "running") return;
@@ -365,6 +370,7 @@ export function ShareConnectionTestRow({
 
   const imageTrigger = result?.response?.headers.find(([k]) => k === "x-tokenswitch-image-trigger")?.[1];
   const imageRequestId = result?.response?.headers.find(([k]) => k === "x-tokenswitch-request-id")?.[1];
+  const thumbnail = imageTests.find(test => test.shareId === share.shareId && test.requestId === imageRequestId)?.thumbnail;
   const running = testState === "running";
   const refreshing = refreshState === "running";
   const canRefreshUsage = share.canManage;
@@ -493,7 +499,10 @@ export function ShareConnectionTestRow({
       </p>}
       <ConfirmAlertDialog open={imageConfirmation === localIdentity && isImageTest && isCurrentActor()}
         title={t("dashboard.images.confirm")} description={t("dashboard.images.charge")}
-        extra={imageTestModel ? <p className="break-all font-mono text-xs">{imageTestModel}</p> : undefined}
+        extra={<div className="grid gap-2 text-xs text-slate-700">
+          {imageTestModel && <p className="break-all font-mono">{imageTestModel}</p>}
+          <p>{t("dashboard.images.testPreviewHint")}</p>
+        </div>}
         confirmLabel={t("dashboard.images.run")} cancelLabel={t("common.cancel")}
         onOpenChange={open => { if (!open) setImageConfirmation(undefined); }}
         onConfirm={() => {
@@ -640,14 +649,20 @@ export function ShareConnectionTestRow({
             </div>
           ) : null}
 
-          {isImageTest && <div className="grid gap-1 break-all text-xs text-muted-foreground">
-            {imageRequestId && <code>{imageRequestId}</code>}
-            {result.success && <span>{t("dashboard.images.completed")}</span>}
-            {operation === "codex_chat_auto" && imageTrigger === "auto" && <span>{t("dashboard.images.injected")}</span>}
-            {operation === "codex_chat_auto" && imageTrigger === "none" && <span>{t("dashboard.images.skipped")}</span>}
+          {isImageTest && <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            {thumbnail && <img className="size-28 rounded-lg border border-input object-contain" src={thumbnail} alt={t("dashboard.imageLog.preview")} />}
+            <div className="grid min-w-0 flex-1 gap-1">
+              {result.success && <span className="font-medium text-emerald-700">{t("dashboard.images.received")}</span>}
+              {result.success && !thumbnail && <span>{t("dashboard.images.previewMissing")}</span>}
+              {imageRequestId && <code className="break-all">{imageRequestId}</code>}
+              {operation === "codex_chat_auto" && imageTrigger === "auto" && <span>{t("dashboard.images.injected")}</span>}
+              {operation === "codex_chat_auto" && imageTrigger === "none" && <span>{t("dashboard.images.skipped")}</span>}
+            </div>
           </div>}
           {result.error ? (
-            <p className="text-xs text-red-600">{result.error === "Chat did not return a final image" ? t("dashboard.images.noResult") : result.error}</p>
+            <p role="alert" className="text-xs text-red-700">{result.error === "Image response interrupted"
+              ? t("dashboard.images.interrupted")
+              : result.error === "Chat did not return a final image" ? t("dashboard.images.noResult") : result.error}</p>
           ) : null}
 
           {result.failure?.code === "tokenswitch_rate_limited"

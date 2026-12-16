@@ -126,28 +126,56 @@ impl Capture {
         self,
         stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
         sse: bool,
+        content_length: Option<u64>,
     ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
         async_stream::stream! {
             futures_util::pin_mut!(stream);
-            let mut buf=Some(Vec::new());
-            while let Some(chunk)=stream.next().await{
-                if let (Some(data),Ok(bytes))=(&mut buf,&chunk) && data.len()+bytes.len()<=MAX_BYTES && Instant::now()<self.end{
-                    data.extend_from_slice(bytes);
-                }else{buf=None;}
+            let expected = content_length.filter(|_| !sse);
+            let mut pending = Some((self, Vec::new()));
+            while let Some(chunk) = stream.next().await {
+                if let Some((capture, data)) = &mut pending {
+                    if let Ok(bytes) = &chunk
+                        && data.len().saturating_add(bytes.len()) <= MAX_BYTES
+                        && Instant::now() < capture.end
+                    {
+                        data.extend_from_slice(bytes);
+                        // Hyper may drop the stream after the final fixed-length
+                        // chunk without polling for EOF. Finish before yielding it.
+                        if expected == Some(data.len() as u64)
+                            && let Some((capture, data)) = pending.take()
+                        {
+                            capture.finish(data, sse);
+                        }
+                    } else {
+                        pending = None;
+                    }
+                }
                 yield chunk;
             }
-            if let Some(data)=buf && !data.is_empty(){
-                tokio::task::spawn_blocking(move||{
-                    let Some(thumbnail)=thumbnail(&data,sse) else{return};
-                    if let Ok(mut windows)=self.sessions.windows.lock()
-                        && let Some(w)=windows.get_mut(&self.share).filter(|w|w.end==self.end&&w.end>Instant::now()){
-                        w.images.push_front((self.request,thumbnail));
-                        w.images.truncate(10);
-                    }
-                    drop(self._permit);
-                });
+            if expected.is_none() && let Some((capture, data)) = pending {
+                capture.finish(data, sse);
             }
         }
+    }
+
+    fn finish(self, data: Vec<u8>, sse: bool) {
+        if data.is_empty() || Instant::now() >= self.end {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = self._permit;
+            let Some(thumbnail) = thumbnail(&data, sse) else {
+                return;
+            };
+            if let Ok(mut windows) = self.sessions.windows.lock()
+                && let Some(w) = windows
+                    .get_mut(&self.share)
+                    .filter(|w| w.end == self.end && w.end > Instant::now())
+            {
+                w.images.push_front((self.request, thumbnail));
+                w.images.truncate(10);
+            }
+        });
     }
 }
 
@@ -209,12 +237,51 @@ fn thumbnail(data: &[u8], sse: bool) -> Option<String> {
     } else {
         extract(data)?
     };
+    jpeg_thumbnail(&decode(&bytes)?)
+}
+
+pub(crate) fn jpeg_thumbnail(decoded: &image::DynamicImage) -> Option<String> {
     let mut jpg = Vec::new();
-    let small = decode(&bytes)?.thumbnail(160, 160).to_rgb8();
+    let small = decoded.thumbnail(160, 160).to_rgb8();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 75)
         .encode_image(&small)
         .ok()?;
     (jpg.len() <= 48 * 1024).then(|| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpg)))
+}
+
+#[tokio::test]
+async fn codex_image_preview_finishes_at_content_length_and_drops_interrupted_bodies() {
+    let cache = Arc::new(Sessions::default());
+    assert!(cache.configure("s", "owner", true));
+    let capture = |id| {
+        cache
+            .capture(Some("s"), Some(id), Some("owner"), "/v1/images/generations")
+            .unwrap()
+    };
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let body = Bytes::from(serde_json::json!({"data":[{"b64_json":png}]}).to_string());
+    let length = body.len() as u64;
+    let chunks = || futures_util::stream::iter([Ok(body.slice(..12)), Ok(body.slice(12..))]);
+    let mut fixed = Box::pin(capture("fixed").observe(chunks(), false, Some(length)));
+    assert_eq!(fixed.next().await.unwrap().unwrap(), body.slice(..12));
+    assert_eq!(fixed.next().await.unwrap().unwrap(), body.slice(12..));
+    drop(fixed); // No EOF poll from an HTTP/1.1 response writer.
+    let mut truncated = Box::pin(capture("short").observe(chunks(), false, Some(length + 1)));
+    while truncated.next().await.is_some() {}
+    let broken = chunks().chain(futures_util::stream::iter([Err(std::io::Error::from(
+        std::io::ErrorKind::UnexpectedEof,
+    ))]));
+    let mut interrupted = Box::pin(capture("broken").observe(broken, false, None));
+    while interrupted.next().await.is_some() {}
+    let mut chunked = Box::pin(capture("chunked").observe(chunks(), false, None));
+    while chunked.next().await.is_some() {}
+    let _finished = tokio::time::timeout(Duration::from_secs(3), cache.capacity.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, images) = cache.read("s", "owner");
+    assert_eq!(images.len(), 2);
+    assert!(images.contains_key("fixed") && images.contains_key("chunked"));
 }
 
 #[tokio::test]

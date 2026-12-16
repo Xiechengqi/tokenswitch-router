@@ -10758,6 +10758,9 @@ struct ShareConnectionTestRequest {
     /// A paid test must not use a provider changed since confirmation.
     #[serde(default)]
     expected_provider_id: Option<String>,
+    /// Return a single verified thumbnail to this caller. Never starts a capture window.
+    #[serde(default)]
+    image_preview: bool,
     /// Text, Grok media or one explicitly selected Codex image operation
     #[serde(default)]
     operation: Option<String>,
@@ -10770,6 +10773,8 @@ struct ShareConnectionTestRequest {
 #[serde(rename_all = "camelCase")]
 struct ShareConnectionTestResponse {
     success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_preview: Option<String>,
     request: TestRequestEcho,
     response: Option<TestResponseEcho>,
     duration_ms: u64,
@@ -12051,7 +12056,7 @@ async fn test_share_connection(
     headers: HeaderMap,
     Path(share_id): Path<String>,
     Json(input): Json<ShareConnectionTestRequest>,
-) -> Result<Json<ShareConnectionTestResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let current_user_email = require_user_email(&state, &headers, "share:read").await?;
     let app = input.app.trim().to_ascii_lowercase();
     if !matches!(app.as_str(), "claude" | "codex" | "gemini") {
@@ -12367,7 +12372,7 @@ async fn test_share_connection(
         request = request.header("Accept", "text/event-stream");
     }
     let result = request.send().await;
-    match result {
+    let result = match result {
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             tracing::info!(
@@ -12378,8 +12383,9 @@ async fn test_share_connection(
                 duration_ms,
                 "test-connection network error"
             );
-            Ok(Json(ShareConnectionTestResponse {
+            ShareConnectionTestResponse {
                 success: false,
+                image_preview: None,
                 request: request_echo,
                 response: None,
                 duration_ms,
@@ -12387,7 +12393,7 @@ async fn test_share_connection(
                 failure: None,
                 terminal_event: None,
                 scheduling_recovery: None,
-            }))
+            }
         }
         Ok(resp) => {
             let status_code = resp.status().as_u16();
@@ -12414,10 +12420,18 @@ async fn test_share_connection(
                 })
                 .map(|(k, v)| [k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
                 .collect();
-            let body = if codex_image {
-                codex_image_test::read(resp, operation.starts_with("codex_chat")).await
+            let (body, image_preview) = if codex_image {
+                codex_image_test::read(
+                    resp,
+                    operation.starts_with("codex_chat"),
+                    input.image_preview,
+                )
+                .await
             } else {
-                read_probe_body(resp, response_mode, prepared.expected_output_limit).await
+                (
+                    read_probe_body(resp, response_mode, prepared.expected_output_limit).await,
+                    None,
+                )
             };
             let duration_ms = started.elapsed().as_millis() as u64;
             let body_truncated = body.total_bytes > body.preview.len();
@@ -12478,8 +12492,9 @@ async fn test_share_connection(
             } else {
                 None
             };
-            Ok(Json(ShareConnectionTestResponse {
+            ShareConnectionTestResponse {
                 success,
+                image_preview,
                 request: request_echo,
                 response: Some(TestResponseEcho {
                     status_code,
@@ -12493,9 +12508,10 @@ async fn test_share_connection(
                 failure,
                 terminal_event: body.terminal_event,
                 scheduling_recovery,
-            }))
+            }
         }
-    }
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }
 
 #[derive(Debug, Deserialize)]

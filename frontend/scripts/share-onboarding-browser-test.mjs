@@ -16,6 +16,7 @@ import { useShareSeatCheckout } from "@/components/dashboard/share-market/share-
 import { useRentalConnect } from "@/components/dashboard/use-rental-connect";
 import { ShareCard } from "@/components/dashboard/share-card";
 import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
+import { ShareProviderRequestsPanel } from "@/components/dashboard/drawer-panels";
 import { ShareRentalReminders } from "@/components/dashboard/share-rental-reminders";
 const share = {appRuntimes:{codex:{providerType:"custom",modelPolicy:{mode:"passthrough"},modelProbe:{method:"POST",path:"/v1/responses",requestedModel:"fixture",body:{model:"fixture"},responseMode:"json"}}},shareName:"Rented",support:{codex:true},routeState:"active",shareId: "s1", subdomain: "rented", isOnline:true, shareStatus:"active", canViewSecret:true, appType:"codex", bindings:{codex:"p"} };
 import { ShareMarketBuyerCatalog } from "@/components/dashboard/share-market/buyer-catalog";
@@ -66,6 +67,7 @@ function Client() {
     }}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>)}
     {location.search.includes("freeShare") && <ShareCard share={{...share,shareId:"free",ownerEmail:"owner@example.org",freeAccess:true,canViewSecret:false,canConnect:true}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>}
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
+    {share.appProviders && <ShareProviderRequestsPanel share={share}/>}
     <ShareConnectDialog open={!!selected} share={selected} autoImage={image} onOpenChange={v=>{if(!v){setImage(undefined);open(null);}}}/></>;
 }
 createRoot(document.querySelector("main")).render(<LocaleProvider><DashboardDataProvider enabled={false}><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</DashboardDataProvider></LocaleProvider>);
@@ -133,6 +135,8 @@ try {
     pricing = "free";
   const calendarDays = [];
   const imageTests = [];
+  const imageId = n => "req_image_test_" + String(n).padStart(32, "0");
+  let previewRequests = 0;
   let availabilityRequests = 0;
   let dashboardShares = [];
   let dashboardGate;
@@ -225,8 +229,20 @@ try {
       return json({ token: { prefix: "sk-", scopes: [] }, apiToken: legacy ? null : "sk-fixture-secret" });
     if (path === "/v1/shares/s1/test-connection") {
       imageTests.push(route.request().postDataJSON());
-      return json({ success:true, durationMs:20, request:{method:"POST",path:"/v1/chat/completions",body:"{}"},
-        response:{ statusCode:200, headers:[["x-tokenswitch-image-trigger","auto"]], body:"{}" } });
+      const success = imageTests.length === 1;
+      const imagePreview = success ? await page.evaluate(() => document.createElement("canvas").toDataURL("image/jpeg")) : undefined;
+      return json({ success, imagePreview, terminalEvent:success ? "image.completed" : undefined,
+        error:success ? null : "Image response interrupted", durationMs:20, request:{method:"POST",path:"/v1/chat/completions",body:"{}"},
+        response:{ statusCode:200, headers:[["x-tokenswitch-request-id",imageId(imageTests.length)],["x-tokenswitch-image-trigger","auto"]], bodyText:"{}" } });
+    }
+    if (path.endsWith("/image-previews")) previewRequests++;
+    if (path === "/v1/shares/s1/request-logs") {
+      const images = new URL(route.request().url()).searchParams.get("requestKind") === "image";
+      return json({ logs: images ? imageTests.map((_, i) => ({
+        requestId:imageId(i+1), shareId:"s1", model:"gpt-image-2", requestKind:"image", statusCode:200,
+        userEmail:"test@example.org", latencyMs:20, createdAt:Math.floor(Date.now()/1000),
+        imageSummary:{isTest:true,entry:"api",action:"generate",transport:"images-bridge",status:"completed",outputCount:1},
+      })) : [] });
     }
     if (path.endsWith("/onboarding")) {
       events.push(route.request().postDataJSON());
@@ -479,7 +495,32 @@ try {
   const paid = page.waitForResponse("**/v1/shares/s1/test-connection");
   await button("Run once").click();
   await paid;
-  assert.deepEqual(imageTests, [{app:"codex", operation:"codex_chat_auto", chatModel:"gpt-6.2-sol", expectedProviderId:"p", timeoutMs:180000}]);
+  assert.deepEqual(imageTests, [{app:"codex", operation:"codex_chat_auto", chatModel:"gpt-6.2-sol", expectedProviderId:"p", imagePreview:true, timeoutMs:180000}]);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Complete image received and verified").waitFor();
+  const thumbnail = dialog.getByRole("img", { name:"Preview", exact:true });
+  await thumbnail.waitFor();
+  assert.ok(await thumbnail.evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }));
+  await button("Test").click();
+  await button("Run once").click();
+  await dialog.getByText(/Transfer interrupted/).waitFor();
+  assert.equal(await thumbnail.count(), 0);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({state:"hidden"});
+  await page.getByRole("tab", {name:"Images"}).click();
+  await page.getByText(/Transfer interrupted/).waitFor();
+  assert.equal(await page.getByText("Caller · test@example.org").count(), 2);
+  const historyPreview = page.getByRole("img", { name:"Preview", exact:true });
+  assert.equal(await historyPreview.count(), 1);
+  assert.equal(previewRequests, 0);
+  assert.equal(imageTests.length, 2);
+  await page.evaluate(() => {
+    localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({email:"test@example.org", loginEpoch:"b", accessToken:"fixture-b"}));
+    window.dispatchEvent(new Event("router-auth-changed"));
+  });
+  await historyPreview.waitFor({state:"detached"});
+  assert.equal(await page.getByText(/Transfer interrupted/).count(), 0);
+  assert.equal(await page.getByText(/generation record alone/).count(), 2);
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");
 } finally {

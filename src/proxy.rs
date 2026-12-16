@@ -5984,6 +5984,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         return response;
     }
     let is_event_stream = is_event_stream_response(&response_headers);
+    let response_length = upstream.content_length();
 
     // Stream the response body instead of buffering it entirely.
     // This is critical for SSE (text/event-stream) responses so that
@@ -6046,7 +6047,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         None
     };
     let body = if let Some(capture) = preview {
-        Body::from_stream(capture.observe(body_stream, is_event_stream))
+        Body::from_stream(capture.observe(body_stream, is_event_stream, response_length))
     } else {
         Body::from_stream(body_stream)
     };

@@ -6,6 +6,8 @@ import { QuotaChargePanel } from "./quota-charge-panel";
 import { ShareRequestMetering } from "./share-request-metering";
 import { getShareRequestMetering, getOwnerImagePreviews, setOwnerImagePreviews, type OwnerImagePreviews } from "@/lib/api";
 import { useLoginContextKey } from "@/lib/use-login-context";
+import { useDashboardData } from "./dashboard-data";
+import type { ImageTestResult } from "@/lib/share-image-test";
 import { CompactSelect } from "@/components/common/compact-select";
 import type { CodexImageSummary, ImageLogFilter } from "@/lib/types";
 import type { RequestMeteringLoader } from "@/lib/share-request-metering";
@@ -2012,6 +2014,9 @@ export function ShareProviderRequestsPanel({
   const { t } = useLocaleText();
   const [selectedKey, setSelectedKey] = React.useState<RequestLogTab>("text");
   const account = useLoginContextKey();
+  const { imageTests } = useDashboardData();
+  const testResults = selectedKey === "image" ? imageTests.filter(test => test.shareId === share.shareId) : [];
+  const latestTest = testResults[0]?.requestId;
   const previewKey = JSON.stringify([share.shareId,account,selectedKey,share.canManage]);
   const [previewState,setPreviewState] = React.useState<{key:string; data:OwnerImagePreviews}>();
   const previews = previewState?.key === previewKey && selectedKey === "image" && share.canManage ? previewState.data : undefined;
@@ -2080,7 +2085,7 @@ export function ShareProviderRequestsPanel({
     return () => {
       requestSequence.current += 1;
     };
-  }, [loadLogs, loadPreviews, recentRequestVersion]);
+  }, [loadLogs, loadPreviews, recentRequestVersion, latestTest]);
 
   return (
     <div className="grid gap-3">
@@ -2125,8 +2130,8 @@ export function ShareProviderRequestsPanel({
             { value:"image-chat",label:t("dashboard.images.chat") },
             { value:"image-edit",label:t("dashboard.images.edit") },
           ]}/>}
-        {selectedKey === "image" && share.canManage && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <Button isDisabled={changing} variant="outline" size="sm" onPress={async () => {
+        {selectedKey === "image" && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {share.canManage && <Button isDisabled={changing} variant="outline" size="sm" onPress={async () => {
             setChanging(true);
             try {
               await setOwnerImagePreviews(share.shareId,!previews?.remaining);
@@ -2134,11 +2139,14 @@ export function ShareProviderRequestsPanel({
               await loadPreviews();
             } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
             finally { setChanging(false); }
-          }}>{t(previews?.remaining ? "dashboard.images.previewOff" : "dashboard.images.previewOn")}</Button>
-          {previews?.remaining ? <Button variant="ghost" size="sm" onPress={() => void loadPreviews()}>{t("common.reload")}</Button> : null}
-          <span>{t("dashboard.images.previewHint")}</span>
+          }}>{t(previews?.remaining ? "dashboard.images.previewOff" : "dashboard.images.previewOn")}</Button>}
+          <Button variant="ghost" size="sm" onPress={() => { void loadLogs(); void loadPreviews(); }}>
+            {t("common.reload")}
+          </Button>
+          {share.canManage && <span>{t("dashboard.images.previewHint")}</span>}
+          <span>{t("dashboard.images.testPreviewHint")}</span>
         </div>}
-        <ShareRequestLogs logs={logs} thumbnails={previews?.images} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
+        <ShareRequestLogs logs={logs} testResults={testResults} thumbnails={previews?.images} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
         {error ? <EmptyBlock>{error}</EmptyBlock> : null}
       </div>
     </div>
@@ -2323,6 +2331,7 @@ export function ShareImageRequestLogs({ shareId }: { shareId: string }) {
 
 export function ShareRequestLogs({
   logs,
+  testResults = [],
   imagePreviews = {},
   thumbnails = {},
   meteringShareId,
@@ -2330,6 +2339,7 @@ export function ShareRequestLogs({
   meteringLogin,
 }: {
   logs: ShareRequestLog[];
+  testResults?: ImageTestResult[];
   imagePreviews?: Record<string, ImageGenerationRequestLog>;
   thumbnails?: Record<string,string>;
   meteringShareId?: string;
@@ -2343,6 +2353,9 @@ export function ShareRequestLogs({
     <div className="grid gap-2">
       {logs.slice(0, 10).map((log) => {
         const imagePreview = imagePreviews[log.requestId];
+        const test = log.imageSummary?.isTest ? testResults.find(item => item.requestId === log.requestId) : undefined;
+        const deliveryFailed = test && test.delivery !== "received";
+        const thumbnail = deliveryFailed ? undefined : test?.thumbnail ?? thumbnails[log.requestId];
         return (
         <Card key={log.requestId} className="rounded-lg border p-0 shadow-none">
           <Card.Content className="gap-3 p-3">
@@ -2365,7 +2378,11 @@ export function ShareRequestLogs({
                       {t("dashboard.healthCheck")}
                     </Chip>
                   ) : null}
-                  {log.userEmail ? <span>{log.userEmail}</span> : null}
+                  {log.imageSummary ? (
+                    <span className="break-all">{log.userEmail
+                      ? `${t("dashboard.shareRecentErrors.caller")} · ${log.userEmail}`
+                      : t("dashboard.shareRecentErrors.anonymous")}</span>
+                  ) : log.userEmail ? <span>{log.userEmail}</span> : null}
                   <span>{log.providerName || log.providerId || "-"}</span>
                   <span>{log.requestedModel || log.requestModel || "-"}</span>
                   <ReportedClient family={log.clientFamily} version={log.clientVersion} />
@@ -2403,7 +2420,7 @@ export function ShareRequestLogs({
               <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
                 <Chip
                   color={
-                    log.statusCode >= 200 && log.statusCode < 400
+                    deliveryFailed ? "warning" : log.statusCode >= 200 && log.statusCode < 400
                       ? "success"
                       : "danger"
                   }
@@ -2416,8 +2433,15 @@ export function ShareRequestLogs({
               </div>
             </div>
             {log.imageSummary && <div className="flex flex-wrap items-center gap-2">
-              {typeof thumbnails[log.requestId] === "string" && thumbnails[log.requestId].startsWith("data:image/jpeg;base64,") && <img className="h-16 w-16 rounded-md border border-input object-contain" src={thumbnails[log.requestId]} alt={t("dashboard.imageLog.preview")}/>}
-              <div className="min-w-0 flex-1"><ImageFacts image={log.imageSummary} /></div>
+              {typeof thumbnail === "string" && thumbnail.startsWith("data:image/jpeg;base64,") && <img className="size-24 rounded-md border border-input object-contain" src={thumbnail} alt={t("dashboard.imageLog.preview")}/>}
+              <div className="grid min-w-0 flex-1 gap-1">
+                <ImageFacts image={log.imageSummary} />
+                {deliveryFailed ? (
+                  <p className="text-xs text-amber-800">{t(test.delivery === "interrupted" ? "dashboard.images.interrupted" : "dashboard.images.unverified")}</p>
+                ) : log.imageSummary.isTest && log.imageSummary.status === "completed" && !thumbnail && !imagePreview?.resultUrl ? (
+                  <p className="text-xs text-muted-foreground">{t(test ? "dashboard.images.previewMissing" : "dashboard.images.noReceipt")}</p>
+                ) : null}
+              </div>
             </div>}
             {(log.requestKind || "text") === "text" || log.imageSummary?.entry === "chat" ? (
               <TokenGrid log={log} />

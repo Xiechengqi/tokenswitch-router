@@ -126,7 +126,7 @@ pub(super) fn prepare(
     })
 }
 
-fn verify(body: &[u8], chat: bool) -> Result<Value, &'static str> {
+fn verify(body: &[u8], chat: bool, preview: bool) -> Result<(Value, Option<String>), &'static str> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "Invalid image JSON")?;
     if !v["error"].is_null() {
         return Err("Image response contains an error");
@@ -148,10 +148,20 @@ fn verify(body: &[u8], chat: bool) -> Result<Value, &'static str> {
         .map_err(|_| "Invalid image encoding")?;
     let decoded =
         crate::proxy::image_previews::decode(&bytes).ok_or("Invalid or incomplete image")?;
-    Ok(json!({"width":decoded.width(),"height":decoded.height(),"bytes":bytes.len()}))
+    let summary = json!({"width":decoded.width(),"height":decoded.height(),"bytes":bytes.len()});
+    let thumbnail = if preview {
+        crate::proxy::image_previews::jpeg_thumbnail(&decoded)
+    } else {
+        None
+    };
+    Ok((summary, thumbnail))
 }
 
-pub(super) async fn read(resp: reqwest::Response, chat: bool) -> ProbeBodyRead {
+pub(super) async fn read(
+    resp: reqwest::Response,
+    chat: bool,
+    preview: bool,
+) -> (ProbeBodyRead, Option<String>) {
     if !resp.status().is_success() {
         let status = resp.status();
         let mut body = read_probe_body(resp, ProbeResponseMode::ImageJson, None).await;
@@ -175,15 +185,20 @@ pub(super) async fn read(resp: reqwest::Response, chat: bool) -> ProbeBodyRead {
             code.unwrap_or("image_request_failed")
         ));
         body.total_bytes = body.preview.len();
-        return body;
+        return (body, None);
     }
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
-    let failure = |message: &str| ProbeBodyRead {
-        preview: vec![],
-        total_bytes: 0,
-        terminal_event: None,
-        error: Some(message.into()),
+    let failure = |message: &str| {
+        (
+            ProbeBodyRead {
+                preview: vec![],
+                total_bytes: 0,
+                terminal_event: None,
+                error: Some(message.into()),
+            },
+            None,
+        )
     };
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
@@ -194,15 +209,18 @@ pub(super) async fn read(resp: reqwest::Response, chat: bool) -> ProbeBodyRead {
         }
         buf.extend_from_slice(&chunk);
     }
-    match tokio::task::spawn_blocking(move || verify(&buf, chat)).await {
-        Ok(Ok(value)) => {
+    match tokio::task::spawn_blocking(move || verify(&buf, chat, preview)).await {
+        Ok(Ok((value, thumbnail))) => {
             let preview = value.to_string().into_bytes();
-            ProbeBodyRead {
-                total_bytes: preview.len(),
-                preview,
-                terminal_event: Some("image.completed".into()),
-                error: None,
-            }
+            (
+                ProbeBodyRead {
+                    total_bytes: preview.len(),
+                    preview,
+                    terminal_event: Some("image.completed".into()),
+                    error: None,
+                },
+                thumbnail,
+            )
         }
         Ok(Err(e)) => failure(e),
         Err(_) => failure("Image validation failed"),
@@ -213,15 +231,50 @@ fn codex_image_probe_requires_complete_decodable_image() {
     let chat = |url: &str| {
         json!({"choices":[{"message":{"images":[{"image_url":{"url":url}}]}}]}).to_string()
     };
-    assert!(verify(chat(TEST_IMAGE).as_bytes(), true).is_ok());
-    assert!(verify(chat(&TEST_IMAGE[..50]).as_bytes(), true).is_err());
-    assert!(verify(br#"{"choices":[{"message":{"content":"ok"}}]}"#, true).is_err());
-    assert!(verify(br#"{"data":[{"b64_json":"aGVsbG8="}]}"#, false).is_err());
-    let image = json!({"data":[{"b64_json":TEST_IMAGE.split_once(',').unwrap().1}]});
-    assert_eq!(
-        verify(image.to_string().as_bytes(), false).unwrap()["height"],
-        1
+    assert!(
+        verify(chat(TEST_IMAGE).as_bytes(), true, true)
+            .unwrap()
+            .1
+            .is_some()
     );
+    assert!(verify(chat(&TEST_IMAGE[..50]).as_bytes(), true, true).is_err());
+    assert!(verify(br#"{"choices":[{"message":{"content":"ok"}}]}"#, true, true).is_err());
+    assert!(verify(br#"{"data":[{"b64_json":"aGVsbG8="}]}"#, false, true).is_err());
+    let image = json!({"data":[{"b64_json":TEST_IMAGE.split_once(',').unwrap().1}]});
+    let (summary, thumbnail) = verify(image.to_string().as_bytes(), false, false).unwrap();
+    assert_eq!(summary["height"], 1);
+    assert!(thumbnail.is_none());
+}
+
+#[tokio::test]
+async fn codex_image_test_preview_requires_confirmation_and_a_complete_response() {
+    let request: ShareConnectionTestRequest =
+        serde_json::from_value(json!({"app":"codex","operation":"codex_image_generation"}))
+            .unwrap();
+    assert!(!request.image_preview);
+    let png = TEST_IMAGE.split_once(',').unwrap().1;
+    let image = json!({"data":[{"b64_json":png}]}).to_string();
+    let response = |body: reqwest::Body| reqwest::Response::from(http::Response::new(body));
+    let (body, thumbnail) = read(response(image.clone().into()), false, true).await;
+    assert_eq!(body.terminal_event.as_deref(), Some("image.completed"));
+    let summary = String::from_utf8(body.preview).unwrap();
+    assert!(!summary.contains("base64") && !summary.contains(png));
+    let jpeg = thumbnail.unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(jpeg.strip_prefix("data:image/jpeg;base64,").unwrap())
+        .unwrap();
+    assert!(bytes.len() <= 48 * 1024);
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    let chunks = futures_util::stream::iter([
+        Ok(image),
+        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+    ]);
+    let (body, thumbnail) = read(response(reqwest::Body::wrap_stream(chunks)), false, true).await;
+    assert_eq!(body.error.as_deref(), Some("Image response interrupted"));
+    assert!(body.preview.is_empty() && thumbnail.is_none() && body.terminal_event.is_none());
 }
 
 #[test]

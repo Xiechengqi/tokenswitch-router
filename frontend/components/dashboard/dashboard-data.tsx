@@ -6,6 +6,7 @@ import { getDashboard } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { loginContextKey } from "@/lib/password-auth";
 import { useLoginContextKey } from "@/lib/use-login-context";
+import { addImageTest, type ImageTestResult } from "@/lib/share-image-test";
 import type { DashboardResponse } from "@/lib/types";
 import { bindVisibleInterval } from "@/lib/visible-interval";
 
@@ -19,10 +20,13 @@ type DashboardDataValue = {
   refreshing: boolean;
   fresh: boolean;
   refresh: () => Promise<void>;
+  imageTests: ImageTestResult[];
+  rememberImageTest: (result: ImageTestResult) => void;
 };
 
 const DashboardDataContext = React.createContext<DashboardDataValue | null>(null);
 const DASHBOARD_REFRESH_TIMEOUT_MS = 15_000;
+const NO_IMAGE_TESTS: ImageTestResult[] = [];
 
 type DashboardRefreshFlight = {
   contextKey: string;
@@ -44,6 +48,24 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
   const actor = useLoginContextKey();
   const { loading: authLoading, session } = useAuth();
   const refreshContextKey = `${session?.authenticated ? "authenticated" : "anonymous"}:${session?.user?.email?.trim().toLowerCase() || "-"}:${actor}`;
+  const [tests, setTests] = React.useState<{ context: string; entries: ImageTestResult[] }>();
+  const rememberImageTest = React.useCallback((result: ImageTestResult) => {
+    if (actor !== loginContextKey(readAuthState()) || refreshContextKey !== dataContextRef.current) return;
+    const now = Date.now();
+    setTests(previous => ({
+      context: refreshContextKey,
+      entries: addImageTest(previous?.context === refreshContextKey ? previous.entries : [], result, now),
+    }));
+  }, [actor, refreshContextKey]);
+  React.useEffect(() => {
+    if (!tests?.entries.length) return;
+    const deadline = Math.min(...tests.entries.map(entry => entry.expiresAt));
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setTests(previous => previous && { ...previous, entries: previous.entries.filter(entry => entry.expiresAt > now) });
+    }, Math.max(0, deadline - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [tests]);
 
   const refresh = React.useCallback(() => {
     if (!enabled || authLoading || actor !== loginContextKey(readAuthState())) return Promise.resolve();
@@ -95,6 +117,7 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
     // at once and refreshes it; a different account never sees it.
     if (dataContextRef.current !== refreshContextKey) {
       dataContextRef.current = refreshContextKey;
+      setTests(undefined);
       dataRef.current = null;
       setData(null);
     }
@@ -122,11 +145,12 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
   // and an old owner snapshot must not flash under a new login context.
   const current = !authLoading && actor === loginContextKey(readAuthState()) && dataContextRef.current === refreshContextKey;
   const visibleData = current ? data : null;
+  const imageTests = current && tests?.context === refreshContextKey ? tests.entries : NO_IMAGE_TESTS;
   const generatedAt = visibleData ? Date.parse(visibleData.generatedAt) : 0;
   const fresh = Boolean(visibleData && !error && Number.isFinite(generatedAt) && clock - generatedAt < 20_000);
   const value = React.useMemo(
-    () => ({ data: visibleData, stale: current && stale, error: current ? error : "", loading: !current || loading, refreshing: current && refreshing, fresh, refresh }),
-    [current, visibleData, error, fresh, loading, refresh, refreshing, stale],
+    () => ({ data: visibleData, stale: current && stale, error: current ? error : "", loading: !current || loading, refreshing: current && refreshing, fresh, refresh, imageTests, rememberImageTest }),
+    [current, visibleData, error, fresh, loading, refresh, refreshing, stale, imageTests, rememberImageTest],
   );
   return <DashboardDataContext.Provider value={value}>{children}</DashboardDataContext.Provider>;
 }

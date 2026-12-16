@@ -2758,6 +2758,7 @@ export type ClientChatVisit = {
 export type ShareConnectionTestRequest = {
   chatModel?: string;
   expectedProviderId?: string;
+  imagePreview?: boolean;
   app: "claude" | "codex" | "gemini";
   operation?: "text" | "image_generation" | "image_edit" | "video_generation" | "codex_image_generation" | "codex_image_edit" | "codex_chat_image" | "codex_chat_auto";
   timeoutMs?: number;
@@ -2765,6 +2766,7 @@ export type ShareConnectionTestRequest = {
 
 export type ShareConnectionTestResponse = {
   success: boolean;
+  imagePreview?: string;
   request: {
     method: string;
     url: string;

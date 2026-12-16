@@ -769,7 +769,11 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 `requestKind=image` 包含原有图片记录及实际执行的对话生图。新过滤值 `image-direct`、`image-bridge`、`image-chat`、`image-edit` 在分页前生效。`declared` 与 `unused` 的普通对话只保留在文本视图。对话图片沿用原请求 ID 和文本计量，不通过增加账本行来支持多视图。
 
-连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，响应只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
+连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，`response.bodyText` 只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
+
+弹窗在用户确认后随本次请求发送 `imagePreview: true`，缺省为 `false`。Router 验证成功后可在顶层 `imagePreview` 返回一张重新编码的 JPEG 缩略图（data URI，最长边 160 像素，编码前的 JPEG 最多 48 KiB）。测试响应使用 `Cache-Control: private, no-store`，缩略图不写入请求日志。此选项不会开启所有者的 HTTP 预览窗口。当前标签页按登录会话、Share 和 `x-tokenswitch-request-id` 将测试结果与图片记录关联，最多暂存最近 10 次，每次最多 10 分钟，登录切换或页面刷新即清除。
+
+Client 上报的 `imageSummary.status=completed` 表示上游已出图。HTTP 200 后若传输中断，连接测试仍返回 `success=false` 和 `Image response interrupted`，不返回缩略图，也不自动重试。普通请求记录保留原始 HTTP 状态和计费信息。仅凭旧记录无法推断 Router 是否完整收到图片。
 
 Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imageTest=auto&imageProvider=<provider>&chatModel=<model>` 打开对应 Share。Router 验证登录和访问权限，检查当前启用的 Codex 供应商、自动策略和模型探测配置后预选自动生图。链接中没有密钥、确认票据和图片。打开链接不会发出测试请求。用户在弹窗中确认后，前端才调用 `POST /v1/shares/{id}/test-connection`。
 
