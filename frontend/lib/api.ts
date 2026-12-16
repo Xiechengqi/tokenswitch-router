@@ -21,6 +21,7 @@ import type {
   ShareConnectionTestResponse,
   ClientOnlineCalendar,
   ShareModelHealthCalendar,
+  ShareAvailabilityTimeline,
   ShareUsageRefreshRequest,
   ShareUsageRefreshResponse,
   ImageGenerationRequestLog,
@@ -1462,6 +1463,16 @@ export async function getClientOnlineCalendar(
       { cache: "no-store", signal },
     ),
   );
+}
+
+export async function getShareAvailability(shareId: string, signal: AbortSignal) {
+  const data = await parseJson<ShareAvailabilityTimeline>(
+    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/availability`, { cache: "no-store", signal }),
+  );
+  if (!data.summary || data.slotMinutes !== 30 || data.slots?.length !== 48) {
+    throw new Error("Incomplete availability timeline");
+  }
+  return data;
 }
 
 export async function getShareModelHealthCalendar(

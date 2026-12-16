@@ -103,6 +103,7 @@ const browser = await chromium.launch({
 try {
   const page = await browser.newPage({
     viewport: { width: 375, height: 780 },
+    hasTouch: true,
     permissions: ["clipboard-write", "clipboard-read"],
   });
   page.setDefaultTimeout(12000);
@@ -123,11 +124,23 @@ try {
     initial = "pending",
     purchases = 0,
     pricing = "free";
+  const calendarDays = [];
+  let availabilityRequests = 0;
   let dashboardShares = [];
   let dashboardGate;
   await page.route("**/*", async (route) => {
     const path = new URL(route.request().url()).pathname;
     const json = (value) => route.fulfill({ json: value });
+    if (path.endsWith("/availability")) {
+      availabilityRequests++;
+      if (availabilityRequests === 1) return route.fulfill({ status: 503, json: {} });
+      const summary = await page.evaluate(() => globalThis.testShare.availability24h);
+      return json({ slotMinutes: 30, summary, slots: Array.from({length:48}, (_,i)=>({
+        startAt: 1787443200 + i*1800, checkedAt: 1787443220 + i*1800, state:"failure", reasonCode:"provider_invalid_config",
+        statusCode:502, latencyMs: i===47?910:1230, model:"auto"
+      })) });
+    }
+    if (path.endsWith("/model-health-calendar")) calendarDays.push(new URL(route.request().url()).searchParams.get("days"));
     if (path.endsWith("/model-health-calendar")) return json({
       startDate:"2026-01-01",endDate:"2026-01-01",days:[],expectedChecksPerFullDay:48,timezone:"UTC"
     });
@@ -216,13 +229,50 @@ try {
   async function checkAvailability(card, keyboard) {
     const metric = card.getByRole("button", { name: /24h availability 0.0% Model unavailable now/ });
     await metric.waitFor();
-    assert.match(await metric.getAttribute("title"), /Tunnel uptime 100.0%/);
+    assert.equal(await metric.getAttribute("title"), "View the last 24 hours");
+    const historyBefore = calendarDays.length;
+    if (keyboard) assert.equal(availabilityRequests, 0);
     if (keyboard) await metric.press("Enter");
     else await metric.click();
     const dialog = page.getByRole("dialog");
+    if (keyboard) await dialog.getByRole("button", {name:"Retry"}).click();
     await dialog.getByText(/Provider account configuration error/).waitFor();
-    await dialog.getByText(/Consecutive failed checks .*160/).waitFor();
-    await dialog.getByText(/Tunnel uptime 100.0%/).waitFor();
+    await dialog.getByText("160 consecutive probe failures").waitFor();
+    const strip = dialog.getByRole("slider");
+    assert.equal(await strip.locator(":scope > span").count(), 48);
+    await dialog.getByText("HTTP 502 · 0.91 s").waitFor();
+    await dialog.getByText(/Checked at/).waitFor();
+    const waitForSlot = (number) => dialog.locator(`[role=slider][aria-valuenow="${number}"]`).waitFor();
+    await strip.hover({position:{x:2,y:22}});
+    const box = await strip.boundingBox();
+    const y = box.y + box.height / 2;
+    await waitForSlot(1);
+    await page.mouse.move(0, 0);
+    await waitForSlot(48);
+    const cdp = await page.context().newCDPSession(page);
+    for (const [type, x] of [["touchStart",box.x+2],["touchMove",box.x+box.width-2],["touchEnd",null]]) {
+      await cdp.send("Input.dispatchTouchEvent", {type,touchPoints:x===null?[]:[{x,y}]});
+      if (type==="touchStart") await waitForSlot(1);
+    }
+    await cdp.detach();
+    await waitForSlot(48);
+    await strip.press("Home");
+    await waitForSlot(1);
+    await dialog.getByText("HTTP 502 · 1.23 s").waitFor();
+    await strip.press("ArrowRight");
+    await waitForSlot(2);
+    await strip.press("End");
+    await waitForSlot(48);
+    await dialog.getByRole("button", {name:"Statistics"}).click();
+    await dialog.getByText("Tunnel uptime",{exact:true}).waitFor();
+    assert.equal(calendarDays.length, historyBefore);
+    await dialog.getByRole("button", {name:"History"}).click();
+    for (const days of ["30","90","365"]) {
+      if (days !== "30") await dialog.getByRole("button",{name:"Last "+days+" days"}).click();
+      await dialog.getByText(/48 half-hour/).first().waitFor();
+      assert.equal(calendarDays.at(-1),days);
+    }
+    assert.equal(calendarDays.length,historyBefore+3);
     assert.equal(await dialog.count(), 1);
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await page.keyboard.press("Escape");

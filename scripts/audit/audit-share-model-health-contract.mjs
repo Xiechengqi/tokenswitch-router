@@ -172,7 +172,8 @@ requireMarkers("frontend/lib/share-model-probe.ts", [
   "probe.responseMode",
 ]);
 requireMarkers("frontend/components/dashboard/share-model-health-heatmap.tsx", [
-  "getShareModelHealthCalendar(shareId, 365",
+  "days = 365",
+  "getShareModelHealthCalendar(shareId, days",
   "buildHeatmapCells",
   "dashboard.healthCalendar.inactiveDay",
   "dashboard.healthCalendar.currentProbe",

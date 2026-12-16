@@ -647,6 +647,10 @@ pub fn router(state: ServerState) -> Router {
             post(recover_share_account_rate_limit),
         )
         .route(
+            "/v1/shares/:share_id/availability",
+            get(get_share_availability),
+        )
+        .route(
             "/v1/shares/:share_id/model-health-calendar",
             get(get_share_model_health_calendar),
         )
@@ -11926,6 +11930,25 @@ async fn get_image_generation_result(
         .header(header::CACHE_CONTROL, "private, max-age=3600")
         .body(Body::from(bytes))
         .map_err(|e| AppError::Internal(format!("build image result response failed: {e}")))
+}
+
+async fn get_share_availability(
+    State(state): State<ServerState>,
+    Path(share_id): Path<String>,
+) -> Result<Json<crate::store::share_availability::Timeline>, AppError> {
+    if !state
+        .store
+        .can_view_share_model_health_calendar(&share_id)
+        .await?
+    {
+        return Err(AppError::NotFound("Share availability not found".into()));
+    }
+    Ok(Json(
+        state
+            .store
+            .share_availability_timeline(&share_id, Utc::now().timestamp())
+            .await?,
+    ))
 }
 
 async fn get_share_model_health_calendar(

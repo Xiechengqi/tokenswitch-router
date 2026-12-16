@@ -29,7 +29,7 @@ function appLabel(value: string) {
   return SHARE_APP_LABELS[value as CoreShareApp] || value;
 }
 
-export function ShareModelHealthHeatmap({ shareId }: { shareId: string }) {
+export function ShareModelHealthHeatmap({ shareId, days = 365 }: { shareId: string; days?: number }) {
   const { locale, t } = useLocaleText();
   const [calendar, setCalendar] = React.useState<ShareModelHealthCalendar | null>(null);
   const [error, setError] = React.useState(false);
@@ -38,7 +38,7 @@ export function ShareModelHealthHeatmap({ shareId }: { shareId: string }) {
     const controller = new AbortController();
     setCalendar(null);
     setError(false);
-    getShareModelHealthCalendar(shareId, 365, controller.signal)
+    getShareModelHealthCalendar(shareId, days, controller.signal)
       .then((response) => {
         if (!controller.signal.aborted) setCalendar(response);
       })
@@ -49,7 +49,7 @@ export function ShareModelHealthHeatmap({ shareId }: { shareId: string }) {
         }
       });
     return () => controller.abort();
-  }, [shareId]);
+  }, [shareId, days]);
 
   const dayFormatter = React.useMemo(
     () => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }),

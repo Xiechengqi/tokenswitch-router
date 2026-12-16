@@ -510,6 +510,22 @@ export type ShareUserGrant = {
 
 export type ShareUserGrantMap = Record<string, ShareUserGrant>;
 
+export type AvailabilitySlot = {
+  startAt: number;
+  state: "success" | "degraded" | "failure" | "offline" | "gap" | "inactive";
+  model?: string;
+  checkedAt?: number;
+  reasonCode?: string;
+  statusCode?: number;
+  latencyMs?: number;
+};
+
+export type ShareAvailabilityTimeline = {
+  slotMinutes: number;
+  summary: ShareAvailability;
+  slots: AvailabilitySlot[];
+};
+
 export type ShareAvailability = {
   rate: number | null;
   modelSuccessRate: number | null;

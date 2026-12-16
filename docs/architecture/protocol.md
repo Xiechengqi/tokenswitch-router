@@ -683,6 +683,8 @@ v2 每条结果必须携带 `observationId`、`outcome`、`failureDomain`、`rea
 
 每次监测配置的有效期由 probe epoch 精确表达,包含 App、Provider、容量池、测试模型、模型策略和 health fingerprint。启用、暂停、恢复或配置切换均开启/关闭 epoch；当前槽已经被领取时,切换从下一槽生效。完整资格日分母为 48；首次启用日、暂停日和恢复日仅计算实际落在 epoch 内且已经开始的槽。Share 运行前、暂停窗口和未来槽不进分母。
 
+点击卡片后按需请求 `GET /v1/shares/:share_id/availability`。返回 `slotMinutes=30`、与列表同口径的 `summary` 和按时间升序排列的 48 个 `slots`。每个时段包括 Unix 秒 `startAt` 和 `state`。正常与慢响应成功分别为 `success`、`degraded`，模型失败与确认离线分别为 `failure`、`offline`，监测缺口为 `gap`，监测范围外为 `inactive`。仅最后两类不进入可用率分母。按记录提供代表模型 `model`、Unix 秒 `checkedAt`、公开原因分类 `reasonCode`、HTTP `statusCode` 和正值 `latencyMs`，不返回原始错误或供应商账号。界面按浏览器本地时间展示时段。
+
 Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `availability24h`。它描述代表接口的历史抽样可用性，不能推断所有接口、模型或某次请求一定可用。只复用已有周期探测，手动测试不进入历史统计。窗口按 UTC 半小时对齐，当前槽取得最终模型成功或失败时纳入，否则取此前 48 个已结束槽。窗口内仅纳入落在资格 epoch 的时段，且仅采信同一 Share、同一 epoch 的结果。配置切换保留旧时段并标记 `mixedEpoch`，`probeApp/probeModel` 显示最近的探测配置。
 
 - `expectedChecks` 为应测时段 E。模型探测成功 S 含慢响应成功，失败 F 包含鉴权、配置、额度等已确认失败。
@@ -700,7 +702,7 @@ Dashboard Share 与 Share Market listing 同时返回 Router 只读投影 `model
 
 `GET /_share-router/share-runtime` 根对象新增可选 `manualModelHealth` 数组与 `modelHealthDegradedThresholdMs`（1000..30000，来自 Server 当前配置）。每条手动证据包含 `observationId/appType/providerId/healthFingerprint/requestedModel/actualModel/status/statusCode/latencyMs/checkedAt`，不含账号、凭据或原始错误。仅从当前配置已接受的真实 `tokenswitch-manual` 检查日志生成，发送最新结果及有效期内最新的非正常结果（去重，最多两条），不从调度容错后的 `healthy/available` 推断。Router 经受认证的控制 RPC 接收，幂等存入独立展示表，保留七天，不回填半小时槽。旧 Router 忽略这两个根字段；旧 Server 缺字段时新 Router 回退周期结果，不把旧摘要当作可信手动证据。Share descriptor 及其签名结构不增加字段。
 
-`GET /v1/shares/:share_id/model-health-calendar?days=N` 返回 UTC 日历聚合,`N` 被限制在 1..400,Dashboard 默认读取 365 天。每个 active 日同时返回 eligible、completed、observed、successful、已确认上游侧失败、monitoring gap、成功率和覆盖率；成功率固定为 `successful / eligible`,覆盖率为 `observed / eligible`,缺失检查不能算成功。历史槽、canonical observation 与已结束 epoch 保留 400 天。日历只对以下调用方可见:活跃公开 Share Market listing 的访客、Share Owner、管理员、活跃 ShareTo 用户。
+`GET /v1/shares/:share_id/model-health-calendar?days=N` 返回 UTC 日历聚合,`N` 被限制在 1..400,Dashboard 默认读取 365 天。每个 active 日同时返回 eligible、completed、observed、successful、已确认上游侧失败、monitoring gap、成功率和覆盖率；成功率固定为 `successful / eligible`,覆盖率为 `observed / eligible`,缺失检查不能算成功。历史槽、canonical observation 与已结束 epoch 保留 400 天。日历与可用率时间轴对已存在的 Share 公开。可用率弹窗仅在展开历史日历后加载，默认近 30 天，可切换到 90 或 365 天。
 
 Client 页和 Share Market 页的 Share 侧边栏使用同一个日历组件:日期方块按红、黄、浅绿、绿表达上游模型可用率,并显示月份横轴和星期纵轴。Tooltip 必须同时说明已观测数、确认的上游侧失败、监测缺口、覆盖率和同日配置切换；共享结果只标记“共享上游探针”,不披露其他 Share 数量。这一图表不能混用 30 秒连通率。
 

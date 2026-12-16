@@ -16399,6 +16399,15 @@ impl AppStore {
         Ok(deleted)
     }
 
+    pub(crate) async fn share_availability_timeline(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<share_availability::Timeline, AppError> {
+        let conn = self.conn.lock().await;
+        share_availability::timeline(&conn, id, now)
+    }
+
     pub async fn can_view_share_model_health_calendar(
         &self,
         share_id: &str,
@@ -37884,6 +37893,15 @@ pub(crate) mod tests {
                    ?2-i*1800+1,'test',?2,?3,'failure','provider_invalid_config',2 FROM n",
             params![id,current,epoch]).unwrap();
         let failed = read();
+        let detail =
+            serde_json::to_value(share_availability::timeline(&conn, id, current + 60).unwrap())
+                .unwrap();
+        assert_eq!(
+            detail["summary"],
+            serde_json::to_value(&failed.availability).unwrap()
+        );
+        assert_eq!(detail["slots"][47]["startAt"], current);
+        assert_eq!(detail["slots"][47]["state"], "failure");
         assert_eq!(failed.tunnel, Some((1, 1, current)));
         let a = failed.availability;
         assert_eq!((a.failed_checks, a.consecutive_failures), (48, 160));

@@ -49,7 +49,35 @@ struct Epoch {
     checks: HashMap<i64, Check>,
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Timeline {
+    slot_minutes: u32,
+    summary: Availability,
+    slots: Vec<Slot>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Slot {
+    start_at: i64,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<i64>,
+}
+
 struct Check {
+    status_code: Option<u16>,
+    latency_ms: i64,
+    degraded: bool,
     outcome: String,
     reason: Option<String>,
     at: i64,
@@ -60,7 +88,9 @@ impl Check {
     // categories and never infer a success from a reason string.
     fn public_reason(&self) -> &'static str {
         match (self.outcome.as_str(), self.reason.as_deref()) {
-            ("success", Some("probe_degraded")) => "probe_degraded",
+            ("success", _) if self.degraded || self.reason.as_deref() == Some("probe_degraded") => {
+                "probe_degraded"
+            }
             ("success", _) => "probe_succeeded",
             ("failure", Some("provider_auth" | "provider_missing_credential")) => "provider_auth",
             (
@@ -89,7 +119,7 @@ fn percent(n: u32, d: u32) -> Option<f64> {
 }
 
 impl Window {
-    fn finish(mut self, current: i64) -> Summary {
+    fn finish(mut self, current: i64, mut slots: Option<&mut Vec<Slot>>) -> Summary {
         let a = &mut self.summary.availability;
         // Slide only when the current slot is final. A new pending claim must
         // neither drop a sample nor introduce a gap on the half hour.
@@ -102,6 +132,21 @@ impl Window {
         } else {
             current
         };
+        if let Some(list) = slots.as_deref_mut() {
+            list.extend(
+                (end - DAY..end)
+                    .step_by(SLOT as usize)
+                    .map(|start_at| Slot {
+                        start_at,
+                        state: "inactive",
+                        model: None,
+                        checked_at: None,
+                        reason_code: None,
+                        status_code: None,
+                        latency_ms: None,
+                    }),
+            );
+        }
         for epoch in self.epochs {
             a.mixed_epoch |= a.expected_checks > 0;
             a.probe_app = Some(epoch.app);
@@ -116,23 +161,49 @@ impl Window {
                     a.latest_checked_at = Some(c.at);
                     a.latest_reason_code = Some(c.public_reason().into());
                 }
-                match check.map(|c| c.outcome.as_str()) {
-                    Some("success") => a.successful_checks += 1,
+                let state = match check.map(|c| c.outcome.as_str()) {
+                    Some("success") => {
+                        a.successful_checks += 1;
+                        if check.is_some_and(|c| c.public_reason() == "probe_degraded") {
+                            "degraded"
+                        } else {
+                            "success"
+                        }
+                    }
                     Some("failure") => {
                         a.failed_checks += 1;
                         a.consecutive_failures += 1;
-                        continue;
+                        "failure"
                     }
                     _ if slot < current
                         && self.routes.get(&slot).is_some_and(|&(valid, offline)| {
                             valid >= 24 && offline * 10 >= valid * 9
                         }) =>
                     {
-                        a.route_unavailable_checks += 1
+                        a.route_unavailable_checks += 1;
+                        "offline"
                     }
-                    _ => a.monitoring_gap_checks += 1,
+                    _ => {
+                        a.monitoring_gap_checks += 1;
+                        "gap"
+                    }
+                };
+                if state != "failure" {
+                    a.consecutive_failures = 0;
                 }
-                a.consecutive_failures = 0;
+                if let Some(list) = slots.as_deref_mut() {
+                    let entry = &mut list[((slot - (end - DAY)) / SLOT) as usize];
+                    entry.state = state;
+                    entry.model = a.probe_model.clone();
+                    if let Some(c) =
+                        check.filter(|c| matches!(c.outcome.as_str(), "success" | "failure"))
+                    {
+                        entry.checked_at = Some(c.at);
+                        entry.reason_code = Some(c.public_reason());
+                        entry.status_code = c.status_code;
+                        entry.latency_ms = (c.latency_ms > 0).then_some(c.latency_ms);
+                    }
+                }
             }
         }
         let model = a.successful_checks + a.failed_checks;
@@ -154,10 +225,24 @@ pub(crate) fn load(
 ) -> Result<HashMap<String, Summary>, AppError> {
     let mut result = HashMap::new();
     for batch in ids.chunks(200) {
-        load_batch(conn, batch, now, &mut result)
+        load_batch(conn, batch, now, &mut result, None)
             .map_err(|err| map_database_error("aggregate Share availability", err))?;
     }
     Ok(result)
+}
+
+// Only the single-Share endpoint materializes the slots. List queries still
+// use the same window, epoch boundaries and outcome counters.
+pub(crate) fn timeline(conn: &Connection, id: &str, now: i64) -> Result<Timeline, AppError> {
+    let mut result = HashMap::new();
+    let mut slots = Vec::with_capacity(48);
+    load_batch(conn, &[id.to_owned()], now, &mut result, Some(&mut slots))
+        .map_err(|err| map_database_error("load Share availability timeline", err))?;
+    Ok(Timeline {
+        slot_minutes: (SLOT / 60) as u32,
+        summary: result.remove(id).unwrap_or_default().availability,
+        slots,
+    })
 }
 
 fn load_batch(
@@ -165,9 +250,13 @@ fn load_batch(
     ids: &[String],
     now: i64,
     result: &mut HashMap<String, Summary>,
+    mut slots: Option<&mut Vec<Slot>>,
 ) -> Result<(), crate::db::Error> {
     let current = now.div_euclid(SLOT) * SLOT;
     let mut windows = HashMap::<String, Window>::new();
+    if slots.is_some() {
+        windows.insert(ids[0].clone(), Window::default());
+    }
     let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
         .join(",");
@@ -209,7 +298,7 @@ fn load_batch(
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT e.share_id,e.epoch_id,e.starts_at_slot,e.ends_at_slot,e.app_type,e.requested_model,
-                s.slot_start,s.outcome,s.reason_code,s.checked_at
+                s.slot_start,s.outcome,s.reason_code,s.checked_at,s.status_code,s.latency_ms,s.status
          FROM share_model_probe_epochs e LEFT JOIN share_model_health_slots s
            ON s.share_id=e.share_id AND s.probe_epoch_id=e.epoch_id
            AND s.slot_start BETWEEN ? AND ? AND s.slot_start>=e.starts_at_slot
@@ -245,6 +334,9 @@ fn load_batch(
                         outcome: r.get(7)?,
                         reason: r.get(8)?,
                         at: r.get(9)?,
+                        status_code: r.get(10)?,
+                        latency_ms: r.get(11)?,
+                        degraded: r.get::<_, String>(12)? == "degraded",
                     },
                 ))
             } else {
@@ -263,7 +355,7 @@ fn load_batch(
     }
     let mut long = Vec::new();
     for (id, w) in windows {
-        let summary = w.finish(current);
+        let summary = w.finish(current, slots.as_deref_mut());
         if summary.availability.consecutive_failures == 48 {
             long.push(Value::Text(id.clone()));
         }
@@ -314,6 +406,9 @@ mod tests {
                         i * SLOT,
                         Check {
                             at: i * SLOT,
+                            status_code: None,
+                            latency_ms: 0,
+                            degraded: false,
                             outcome: "success".into(),
                             reason: None,
                         },
@@ -331,7 +426,7 @@ mod tests {
                 routes: (0..48).map(|i| (i * SLOT, (valid, offline))).collect(),
                 ..Default::default()
             }
-            .finish(DAY)
+            .finish(DAY, None)
             .availability
         };
         let offline = sample(30, 27);
@@ -354,11 +449,46 @@ mod tests {
             epochs: vec![epoch(39, 41, 2), epoch(46, 49, 3)],
             ..Default::default()
         }
-        .finish(DAY)
+        .finish(DAY, None)
         .availability;
         assert_eq!((a.expected_checks, a.successful_checks), (5, 5));
         assert!(a.mixed_epoch);
         assert_eq!(a.probe_model.as_deref(), Some("model-46"));
         assert!(!a.sufficient_coverage);
+    }
+
+    #[test]
+    fn timeline_keeps_pending_boundary_and_distinguishes_inactive_and_missing() {
+        let mut e = epoch(44, 49, 3);
+        e.checks.get_mut(&(44 * SLOT)).unwrap().degraded = true;
+        let failed = e.checks.get_mut(&(45 * SLOT)).unwrap();
+        failed.outcome = "failure".into();
+        failed.reason = Some("private error".into());
+        failed.status_code = Some(502);
+        failed.latency_ms = 910;
+        let mut slots = vec![];
+        let a = Window {
+            epochs: vec![epoch(41, 42, 0), e],
+            routes: HashMap::from([(41 * SLOT, (30, 30))]),
+            ..Default::default()
+        }
+        .finish(DAY, Some(&mut slots))
+        .availability;
+        assert_eq!(slots.len(), 48);
+        assert_eq!(slots[0].start_at, 0);
+        assert_eq!(
+            slots[41..].iter().map(|s| s.state).collect::<Vec<_>>(),
+            [
+                "offline", "inactive", "inactive", "degraded", "failure", "success", "gap"
+            ]
+        );
+        assert_eq!(slots[45].reason_code, Some("probe_failed"));
+        assert_eq!(slots[45].status_code, Some(502));
+        assert_eq!(slots[45].latency_ms, Some(910));
+        assert_eq!(
+            (a.rate, a.expected_checks, a.observed_checks),
+            (Some(50.0), 5, 4)
+        );
+        assert!(a.mixed_epoch);
     }
 }
