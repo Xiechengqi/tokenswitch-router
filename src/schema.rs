@@ -1468,7 +1468,8 @@ mod tests {
     // Migration 163 stores first-use milestones for Share rentals.
     // Migration 164 stores Client rental milestones.
     // Migration 165 adds Free Share policy, user blocks and events.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 351;
+    // Migration 172 adds Client lifecycle operations and pending file cleanup.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 353;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3421,6 +3422,15 @@ mod tests {
             )
             .expect("count baseline tables");
         assert_eq!(table_count, CURRENT_SCHEMA_TABLE_COUNT);
+        let lifecycle_table_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('client_lifecycle_operations', 'client_lifecycle_files')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count Client lifecycle tables");
+        assert_eq!(lifecycle_table_count, 2);
         let removed_client_recovery_table_count = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
