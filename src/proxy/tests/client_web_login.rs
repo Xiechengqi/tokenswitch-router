@@ -119,6 +119,24 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         landing.headers()["location"],
         "https://router.test/client-activation/?id=installation&client=client-alpha"
     );
+    // Debug builds may omit frontend assets. With an export, follow the
+    // redirect through the Router document handler, including password reset.
+    if std::path::Path::new("frontend/out/index.html").exists() {
+        let location = landing.headers()["location"].to_str().unwrap();
+        let path = location.strip_prefix("https://router.test").unwrap();
+        for suffix in ["", "&password=1", "&reject=1"] {
+            let page = client
+                .get(format!("http://{addr}{path}{suffix}"))
+                .header("host", "router.test")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = page.text().await.unwrap();
+            assert!(html.contains("name=\"robots\" content=\"noindex\""));
+            assert!(html.contains(r#"\"client-activation\""#));
+        }
+    }
     let login = client
         .post(format!("http://{addr}/web-api/auth/password/login"))
         .header("host", "client-alpha.router.test")

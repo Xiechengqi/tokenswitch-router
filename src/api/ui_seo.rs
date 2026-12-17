@@ -86,8 +86,8 @@ fn classify_route(path: &str) -> Option<RouteClass> {
         "client-market" => RouteClass::Public(PublicPage::ClientMarket),
         "vouchers" => RouteClass::Public(PublicPage::Vouchers),
         "providers" => RouteClass::Public(PublicPage::Providers),
-        "clients" | "gateway" | "logs" | "markets" | "rentals" | "metrics" | "operations"
-        | "settings" | "wallet-checkout" => RouteClass::Console,
+        "client-activation" | "clients" | "gateway" | "logs" | "markets" | "rentals"
+        | "metrics" | "operations" | "settings" | "wallet-checkout" => RouteClass::Console,
         rest if rest == "account" || rest.starts_with("account/") => RouteClass::Console,
         _ => return None,
     };
@@ -930,6 +930,16 @@ mod tests {
         assert_eq!(classify_route("/about/"), None);
         assert_eq!(classify_route("/login/"), None);
         assert_eq!(classify_route("/no-such-page/"), None);
+    }
+
+    #[test]
+    fn activation_uses_the_private_client_document() {
+        let path = "/client-activation/";
+        let class = classify_route(path).expect("activation link must resolve");
+        assert_eq!(class, RouteClass::Console);
+        assert_eq!(robots_meta_for(true, class), Some("noindex"));
+        assert_eq!(shell_asset_path(path), "client-activation/index.html");
+        assert_eq!(classify_route("/client-activation/other/"), None);
     }
 
     #[test]
