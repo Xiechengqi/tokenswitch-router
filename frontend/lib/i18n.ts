@@ -1,5 +1,6 @@
 "use client";
 
+import { clientLifecycleEn, clientLifecycleZh } from "@/lib/client-lifecycle-messages";
 import {
   settingsMessagesEn,
   settingsMessagesZh,
@@ -81,6 +82,7 @@ export const messages = {
     "quota.buddy.unavailable": "Official usage is temporarily unavailable",
 
     ...clientShareMessagesEn,
+    ...clientLifecycleEn,
     ...shareRentMessagesEn,
     ...shareSeatTermsMessagesEn,
     ...rentalAuditMessagesEn,
@@ -1122,7 +1124,7 @@ export const messages = {
     "online.unlocking": "Removing listing",
     "online.egressDiffers": "Egress differs from the tunnel address",
     "online.rent": "Rent Client",
-    "online.unlist": "Remove listing",
+    "online.unlist": "Stop selling",
     "online.unlistNotice": "Remove this Client from the market now. Any current rental continues; the host will sync when it reconnects.",
     "online.empty": "No online Clients listed for this region.",
     "online.myLeases": "My Client rentals",
@@ -3516,6 +3518,7 @@ export const messages = {
     "quota.buddy.unavailable": "官方用量暂不可用",
 
     ...clientShareMessagesZh,
+    ...clientLifecycleZh,
     ...shareRentMessagesZh,
     ...shareSeatTermsMessagesZh,
     ...rentalAuditMessagesZh,
@@ -4526,7 +4529,7 @@ export const messages = {
     "online.unknown": "暂无数据",
     "online.probe": "Router 最近探测",
     "online.routerDisconnected": "与此 Router 连接中断",
-    "online.unlisted": "已下架",
+    "online.unlisted": "已停止挂售",
     "online.hostSyncWaiting": "已下架，Client 状态在重新连接此 Router 后同步。",
     "online.hostSyncPending": "已下架，Client 状态待同步。",
     "online.hostSyncAfterRental": "已下架，Client 在当前租约收尾后完成同步。",
@@ -4537,10 +4540,10 @@ export const messages = {
     "online.offline": "离线",
     "online.occupied": "已出租",
     "online.locking": "等待上架确认",
-    "online.unlocking": "正在下架",
+    "online.unlocking": "正在停止挂售",
     "online.egressDiffers": "实际出口与隧道来源不同",
     "online.rent": "租用 Client",
-    "online.unlist": "下架",
+    "online.unlist": "停止挂售",
     "online.unlistNotice": "立即停止市场挂售。当前租约继续，主机状态在重新连接后同步。",
     "online.empty": "当前地区暂无上架的在线 Client。",
     "online.myLeases": "我的 Client 租约",

@@ -43,6 +43,10 @@ pub(crate) struct WindowSessions {
 }
 
 impl WindowSessions {
+    pub(super) fn revoke_installation(&mut self, id: &str) {
+        self.tickets.retain(|_, g| g.installation_id != id);
+        self.sessions.retain(|_, g| g.installation_id != id);
+    }
     fn prune(&mut self) {
         let now = Utc::now();
         self.tickets.retain(|_, grant| grant.expires_at > now);
@@ -682,8 +686,12 @@ pub(crate) async fn middleware(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let document = matches!(request.uri().path(), "/" | "/web-api/auth/router-launch");
     let headers = request.headers().clone();
     let mut response = next.run(request).await;
+    if document && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        crate::proxy::client_lifecycle::reset_origin(&state, host, &headers, &mut response).await;
+    }
     if !headers.contains_key(WINDOW_HEADER)
         || !response
             .headers()

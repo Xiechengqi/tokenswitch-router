@@ -173,6 +173,29 @@ Client 请求通过 `x-tokenswitch-client-web-session` 携带内存凭据。Rout
 
 独立工作区向本域 `POST /web-api/auth/router-renew` 提交窗口头。成功时原 token 失效，返回新的 `{token,expiresAt}`。窗口最长十分钟，截止时间受父 access Session 约束。已有登录的独立工作区如遇父会话轮换或过期，经别名根路径回主域恢复登录。主动退出关闭当前窗口授权。租约结束返回 `410 lease_ended`。匿名读取租户 context 返回 `401 tenant_session_required` 和 `details.openUrl`，登录方式列表为空。Client 已出租时访问物理控制台返回 `403 workspace_leased`。挂售期间修改主机绑定需先下架，返回 `403 unlist_first`。
 
+#### Client 关闭、卸载与下架
+
+先升级 Router 并应用迁移 0172，再升级 Client。旧 Client 不支持清理预检时，Router 拒绝在线清理并提示升级。原有 `shutdown` 路径继续只执行关闭。主站使用真实用户会话，浏览器请求校验 Origin。来自单个安装的会话只在该安装范围内生效。普通 API Key、租户和匿名请求无权关闭或卸载。
+
+| 接口 | 用途 |
+|---|---|
+| `POST /v1/installations/:id/lifecycle/preview` | `action` 取 `shutdown`、`uninstall` 或 `delist`。返回 `operationId`、`label`、`revision`、`online`、`cleanupLocal`、`forced`、`listed`、`shareCount` 和 `userCount`。涉及本机清理时先请求 Client 只读预检 |
+| `POST /v1/installations/:id/shutdown` | 仅已激活的 Client 所有者可关闭在线 Client。保留可选 `reason`，返回 `ok` 和 `operationId` |
+| `POST /v1/installations/:id/uninstall`、`POST /v1/installations/:id/delist` | 使用同名 `action` 和预检的 `operationId`、`revision`、`online`、`cleanupLocal`，`confirmation` 必须匹配当前 `label`。卸载可传 `release: true` 同时下架。Router 所有者下架他人 Client 必须提供 `reason`，最长 200 字 |
+| `GET /v1/client-lifecycle/reserved` | 返回已完成运行数据回收但仍保留子域名的安装。普通用户仅能看到本人已确认归属的记录 |
+| `GET /v1/client-lifecycle/operations/:id` | 操作者查询卸载或下架结果。这里的 `:id` 为操作 ID |
+| `POST /v1/client-lifecycle/operations/:id/receipt` | Client 在清理后提交 `{receipt,ok}`。凭据限本次操作，24 小时有效。失败后可补交成功回执，成功即失效 |
+
+Client Web 使用同源 `POST /web-api/lifecycle/{preview,shutdown,uninstall}`。公网入口验证真实 Owner 会话、窗口授权，或回源核对密码会话的 `localOwner` 和 `canManageProcess`。直连本机时 Client 验证交互式所有者会话，使用安装私钥签署 `client_lifecycle_v1` 的 `{command}`，向 Router 提交 `POST /v1/client-lifecycle/local`。`command` 是包含 `path` 和 `input` 的 JSON 字符串。两种入口都需要可用的 Router 和在线控制通道。`POST /web-api/owner/backup` 导出当前所有者的可迁移工作区，压缩前最多 128 MiB，包含敏感凭据。
+
+存在未释放租约或待完成结算时返回 `409 client_rental_active`。关闭前仍有挂售返回 `409 client_listed`。卸载和下架会停止空闲挂售。重复提交同一卸载或下架操作和目标时返回已记录状态。
+
+Router 分别记录 `removal`（`pending`、`completed`、`retained`）和 `cleanup`（`requested`、`accepted`、`completed`、`failed`、`offline`、`not_requested`、`unknown`）。本人在线下架需要本机受理响应或有效回执，清理失败仍单独报告。离线下架与平台强制下架不发送本机指令。控制请求超时或 5 分钟未收到清理确认时，`cleanup` 显示 `unknown`。收到迟到回执时，Router 重新核对归属、公钥、域名和版本。目标已变更则只更新清理结果，保留当前安装。
+
+首次响应的 `poll` 只允许在原域名以 `x-client-operation` 请求 `GET /web-api/lifecycle/operations/:id`，有效期 15 分钟。Router 在解析活动隧道前处理该请求，凭据不会转发给复用域名的 Client。本机服务退出后，直连本机的页面可通过 Router 核实结果。Router 只保存回执和轮询凭据的哈希。
+
+公网 Client 页面读取持久化登录信息前，先无凭据请求 `GET /web-api/router/client-binding`。响应 `{binding,reused}` 绑定安装 ID 和 Host revision。后续请求使用 `x-client-binding`。下架后的域名被复用时，首个页面响应要求浏览器清除该源的存储和缓存，缺少绑定的敏感请求或绑定不匹配的请求返回 `409 client_binding_changed`。Router 撤销原安装窗口并拒绝旧公钥重新注册，返回 `403 client_delisted`。
+
 #### Client Web 通道容量与健康检查
 
 每个已认证的控制台文档按当前工作区复用一条 `GET /web-api/events`。终端与升级输出保留独立流。不同窗口、租约、用户的事件和凭据互相隔离，已有的窗口有效性复核继续生效。
@@ -395,7 +418,8 @@ Router 调用的方法:
 | `POST /_ctl/preview_share_capabilities` | Share 权限预览 |
 | `POST /_ctl/client-subdomain-adoption/{prepare,commit,abort}` | Client 子域名接管两阶段提交 |
 | `GET /_ctl/logs/tail?lines=1..100` | 读取 Server 日志尾部 |
-| `POST /_ctl/process/shutdown` | Router Web 发起的 Client 关机,带 `requestId`、操作者与原因 |
+| `POST /_ctl/process/shutdown` | 关闭 Client 进程。带 `requestId`、`actorRole: "client_owner"`、`actorEmail` 和可选 `reason`，写入停用标记后返回受理结果 |
+| `POST /_ctl/process/uninstall` | 带 `requestId`、`installationId`、`actorEmail`、`receipt` 和 `preview`。`preview: true` 仅检查，正式操作在持久化清理任务后返回 `accepted`、`requestId` 和 `preview`。本机清理结果另行回报 |
 | `/_ctl/market/{check,command,status,restart,restart-status,upgrade,upgrade-status}` | 在线 Client Market 租约操作；响应上限 512 KiB,非 2xx 记为 `Malformed` |
 
 **HMAC 规范串**(`src/ctl_client.rs:277-322`):

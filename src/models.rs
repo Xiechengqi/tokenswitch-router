@@ -4618,10 +4618,13 @@ pub struct DashboardClientView {
     /// Same rule as `can_upgrade`: restart goes to whoever may upgrade.
     #[serde(default)]
     pub can_restart: bool,
-    /// The verified owner, or the Router owner, while the Client is online and
-    /// not rented. Nobody can shut down a rented Client.
+    /// Process controls are restricted to the verified owner.
     #[serde(default)]
     pub can_shutdown: bool,
+    #[serde(default)]
+    pub can_uninstall: bool,
+    #[serde(default)]
+    pub can_delist: bool,
     /// An open restart or shutdown, shown only to the viewers who may act on
     /// the Client.
     #[serde(default, skip_serializing_if = "Option::is_none")]

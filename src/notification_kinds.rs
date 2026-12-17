@@ -392,6 +392,16 @@ pub const KINDS: &[NoticeKind] = &[
         Some("Run `tokenswitch-client resume` on the host to start it again."),
         Some("在主机上运行 `tokenswitch-client resume` 重新启动。"),
     ),
+    attention(
+        "client_delisted_by_router_owner",
+        NO_FLAP,
+        "Client removed by the Router owner",
+        "Router 所有者已下架 Client",
+        "{clientLabel} was removed. Its address has been released. Local files were left intact.",
+        "{clientLabel} 已下架，子域名已释放，服务器本地文件已保留。",
+        None,
+        None,
+    ),
     record(
         "client_removed",
         NO_FLAP,

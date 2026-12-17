@@ -105,6 +105,22 @@ fn registry() -> &'static Registry {
         lost: AtomicUsize::new(0),
     })
 }
+pub(crate) fn remove_shares(root: &Path, shares: &[String]) {
+    if let Some(reg) = REG.get()
+        && let Ok(mut sessions) = reg.sessions.lock()
+    {
+        sessions.retain(|_, s| {
+            if s.dir.parent().and_then(Path::parent) == Some(root)
+                && shares.contains(&s.options.share_id)
+            {
+                let _ = std::fs::remove_dir_all(&s.dir);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
 fn sweep() {
     let Ok(mut map) = registry().sessions.lock() else {
         return;

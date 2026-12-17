@@ -397,6 +397,7 @@ async fn main() -> Result<()> {
         "restored known route intentions"
     );
     crate::client_subdomain_takeover::spawn_recovery(state.clone());
+    crate::store::client_lifecycle::spawn_recovery(state.clone());
 
     let ssh_server = ssh::SshServer {
         store: state.store.clone(),

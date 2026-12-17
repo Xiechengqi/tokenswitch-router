@@ -1063,8 +1063,7 @@ export async function getClientRestartStatus(id: string, operationId: string, le
 
 /**
  * Ask a Client to exit gracefully and stay stopped until `tokenswitch-client
- * resume` runs on its host. The Router owner must give a reason for a Client
- * they do not own.
+ * resume` runs on its host. Restricted to its owner.
  */
 export async function shutdownClientInstallation(installationId: string, reason?: string, signal?: AbortSignal) {
   const trimmed = reason?.trim();
@@ -1076,6 +1075,36 @@ export async function shutdownClientInstallation(installationId: string, reason?
       signal,
     }),
   );
+}
+
+export type ClientLifecycleAction = "uninstall" | "delist";
+export type ClientLifecyclePlan = {
+  label: string; revision: number; operationId: string; shareCount: number; userCount: number;
+  online: boolean; forced: boolean; cleanupLocal: boolean; listed: boolean;
+};
+export type ClientLifecycleResult = {
+  operationId: string;
+  removal: "retained" | "completed" | "pending";
+  cleanup: "requested" | "accepted" | "failed" | "completed" | "offline" | "not_requested" | "unknown";
+};
+export async function previewClientLifecycle(id: string, action: ClientLifecycleAction, signal: AbortSignal) {
+  return parseJson<ClientLifecyclePlan>(await authFetch(`/v1/installations/${encodeURIComponent(id)}/lifecycle/preview`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal, body: JSON.stringify({ action }),
+  }));
+}
+export async function runClientLifecycle(id: string, action: ClientLifecycleAction, plan: ClientLifecyclePlan, confirmation: string, reason: string, release: boolean) {
+  const { revision, operationId, online, cleanupLocal } = plan;
+  return parseJson<ClientLifecycleResult>(await authFetch(`/v1/installations/${encodeURIComponent(id)}/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(45_000),
+    body: JSON.stringify({ action, confirmation, revision, operationId, online, cleanupLocal, reason, release }),
+  }));
+}
+export async function clientLifecycleStatus(id: string) {
+  return parseJson<ClientLifecycleResult>(await authFetch(`/v1/client-lifecycle/operations/${encodeURIComponent(id)}`, { cache: "no-store", signal: AbortSignal.timeout(8_000) }));
+}
+export async function reservedClients(signal: AbortSignal) {
+  return parseJson<{items: Array<{id: string; label: string; revision: number}>}>(await authFetch("/v1/client-lifecycle/reserved", { cache: "no-store", signal }));
 }
 
 export type ClientInstallationUpgradeLog = {

@@ -113,6 +113,7 @@ pub use client_identities::ClientIdentityRecoveryRequest;
 pub(crate) mod catalog;
 pub(crate) mod client_activation;
 pub(crate) mod client_chat;
+pub(crate) mod client_lifecycle;
 pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
 pub(crate) mod model_filters;
@@ -2554,6 +2555,13 @@ impl AppStore {
                     AppError::Internal(format!("check installation fence failed: {error}"))
                 })?;
             if let Some(reason) = fenced {
+                if reason == "client_delisted" {
+                    return Err(AppError::coded_forbidden(
+                        "client_delisted",
+                        "Client registration has been removed",
+                        serde_json::Value::Null,
+                    ));
+                }
                 return Err(AppError::Forbidden(format!(
                     "installation identity is permanently fenced: {reason}"
                 )));
@@ -13592,6 +13600,8 @@ impl AppStore {
             market_capable,
             mut current_rentals,
             lease_bound_shares,
+            lifecycle_owners,
+            cleanup_busy,
         ) = {
             let conn = self.conn.lock().await;
             let mut shares = list_shares(&conn)?;
@@ -13718,6 +13728,8 @@ impl AppStore {
                     .and_then(|rows| rows.collect::<crate::db::Result<HashMap<_, _>>>())
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 },
+                client_lifecycle::owned_targets(&conn, viewer_email)?,
+                client_lifecycle::busy_targets(&conn)?,
             )
         };
         let client_tunnels_by_installation = client_tunnels
@@ -14117,17 +14129,29 @@ impl AppStore {
                         Utc::now(),
                     )
                 });
-                // Nobody shuts down a rented Client, and the request needs a
-                // live route to reach it.
-                let can_shutdown = rental.is_none()
+                let lifecycle_owner = owner && lifecycle_owners.contains(&installation.id);
+                let available = rental.is_none() && !cleanup_busy.contains(&installation.id);
+                let can_shutdown = available
                     && client_tunnel_online
                     && process_operation.is_none()
-                    && AppStore::viewer_may_shut_down(config, &installation, viewer_email);
+                    && lifecycle_owner;
+                let can_delist = available
+                    && process_operation
+                        .as_ref()
+                        .is_none_or(|op| !client_tunnel_online && op.kind == "shutdown")
+                    && (lifecycle_owner
+                        || viewer_email.is_some_and(|e| {
+                            config
+                                .official_provider_email()
+                                .is_some_and(|o| o.eq_ignore_ascii_case(e))
+                        }));
                 let sees_process_operation = owner || viewer_sees_full_client_ip || can_upgrade;
                 let mut view = DashboardClientView {
                     can_upgrade,
                     can_restart: can_upgrade,
                     can_shutdown,
+                    can_uninstall: can_shutdown,
+                    can_delist,
                     process_operation: process_operation.filter(|_| sees_process_operation),
                     chat_available: installation.owner_email.is_some(),
                     // Logs stay public while the Client is rented.

@@ -906,22 +906,30 @@ fn contains_credential_fragment(value: &str) -> bool {
         || lower.contains(" sk-")
 }
 
+/// Explicit delisting skips the archive retention period. Both cleanup paths
+/// preserve any discussion still required to resolve a financial dispute.
+pub(super) fn delete_archived_rooms_tx(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    delisted: Option<&str>,
+) -> Result<usize, AppError> {
+    conn.execute(
+        "DELETE FROM chat_rooms
+         WHERE status='archived'
+           AND ((?2 IS NULL AND delete_after IS NOT NULL AND delete_after <= ?1)
+                OR installation_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM client_market_terminations t WHERE t.installation_id=chat_rooms.installation_id
+               AND t.responsibility='undetermined' AND t.dispute_used=1
+               AND (t.compensation_cap_units>0 OR t.compensation_units>0 OR t.held_units>0))",
+        params![now.to_rfc3339(), delisted],
+    ).map_err(|error| AppError::Internal(format!("delete archived chat rooms failed: {error}")))
+}
+
 pub(super) fn cleanup_expired_rooms_tx(
     conn: &Connection,
     now: DateTime<Utc>,
 ) -> Result<usize, AppError> {
-    let deleted = conn
-        .execute(
-            "DELETE FROM chat_rooms
-         WHERE status = 'archived' AND delete_after IS NOT NULL AND delete_after <= ?1
-           AND NOT EXISTS(SELECT 1 FROM client_market_terminations t WHERE t.installation_id=chat_rooms.installation_id
-               AND t.responsibility='undetermined' AND t.dispute_used=1
-               AND (t.compensation_cap_units>0 OR t.compensation_units>0 OR t.held_units>0))",
-            params![now.to_rfc3339()],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("delete expired chat rooms failed: {error}"))
-        })?;
+    let deleted = delete_archived_rooms_tx(conn, now, None)?;
     conn.execute(
         "DELETE FROM chat_rate_limit WHERE bucket_start < ?1",
         params![now.timestamp() - 2 * 60 * 60],

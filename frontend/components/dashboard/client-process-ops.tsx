@@ -6,15 +6,11 @@
  *   while rented). The Router reports it done once the Client heartbeats as a
  *   new process; the hook polls that and survives a page reload through the
  *   card's `processOperation`.
- * - Shutdown is for the verified owner and the Router owner, never while
- *   rented. The Client finishes in-flight work, exits and stays stopped until
- *   `tokenswitch-client resume` runs on its host. The Router owner acting on
- *   somebody else's Client gives a reason and types the subdomain.
+ * - Shutdown preserves the installation and is available to its owner.
  */
-import { Input, TextArea, toast } from "@heroui/react";
+import { TextArea, toast } from "@heroui/react";
 import { Power, RotateCw } from "lucide-react";
 import * as React from "react";
-import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError, getClientRestartStatus, restartClientInstallation, shutdownClientInstallation } from "@/lib/api";
@@ -183,32 +179,19 @@ export function useClientRestart(client: DashboardClient, allowed: boolean) {
   };
 }
 
-function normalizedEmail(value?: string | null) {
-  return value?.trim().toLowerCase() || "";
-}
-
 export function useClientShutdown(client: DashboardClient, allowed: boolean) {
   const { t } = useLocaleText();
-  const { session } = useAuth();
   const { id, label } = processTarget(client);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [reason, setReason] = React.useState("");
-  const [confirmation, setConfirmation] = React.useState("");
   const [error, setError] = React.useState("");
-  const ownerEmail = normalizedEmail(client.installation.ownerEmail);
-  // Only the verified owner acts as the owner; the Router owner acting on
-  // anybody else's Client must say why and type the subdomain.
-  const asRouterOwner = !ownerEmail || ownerEmail !== normalizedEmail(session?.user?.email);
   const trimmedReason = reason.trim();
   const reasonTooLong = trimmedReason.length > CLIENT_SHUTDOWN_REASON_MAX;
-  const confirmationMatches = confirmation.trim().toLowerCase() === label.toLowerCase();
-  const ready = allowed && !reasonTooLong && (!asRouterOwner || (!!trimmedReason && confirmationMatches));
-
+  const ready = allowed && !reasonTooLong;
   const openDialog = () => {
     if (!allowed || busy) return;
     setReason("");
-    setConfirmation("");
     setError("");
     setConfirmOpen(true);
   };
@@ -227,7 +210,8 @@ export function useClientShutdown(client: DashboardClient, allowed: boolean) {
       });
     } catch (failure) {
       // Keep the dialog open so the reason is not lost.
-      setError(errorText(failure));
+      setError(failure instanceof ApiError && failure.code === "client_rental_active" ? t("lifecycle.blocked")
+        : failure instanceof ApiError && failure.code === "client_listed" ? t("lifecycle.stopSales") : errorText(failure));
     } finally {
       window.clearTimeout(requestTimeout);
       setBusy(false);
@@ -261,13 +245,8 @@ export function useClientShutdown(client: DashboardClient, allowed: boolean) {
               {command}
             </code>
           </div>
-          {asRouterOwner ? (
-            <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm leading-6 text-amber-900">
-              {t("dashboard.clientShutdownRouterOwnerNotice")}
-            </p>
-          ) : null}
           <label className="grid gap-1.5 text-sm text-slate-700">
-            <span>{t(asRouterOwner ? "dashboard.clientShutdownReasonRequired" : "dashboard.clientShutdownReason")}</span>
+            <span>{t("dashboard.clientShutdownReason")}</span>
             <TextArea
               value={reason}
               onChange={(event) => setReason(event.target.value)}
@@ -281,20 +260,6 @@ export function useClientShutdown(client: DashboardClient, allowed: boolean) {
               {trimmedReason.length}/{CLIENT_SHUTDOWN_REASON_MAX}
             </span>
           </label>
-          {asRouterOwner ? (
-            <label className="grid gap-1.5 text-sm text-slate-700">
-              <span>{t("dashboard.clientShutdownConfirmPrompt", { target: label })}</span>
-              <Input
-                value={confirmation}
-                onChange={(event) => setConfirmation(event.target.value)}
-                autoComplete="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                placeholder={label}
-                aria-label={t("dashboard.clientShutdownConfirmInput")}
-              />
-            </label>
-          ) : null}
           {error ? <p className="break-words text-sm text-rose-700" role="alert">{error}</p> : null}
         </div>
       }

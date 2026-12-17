@@ -255,7 +255,7 @@ struct ShutdownInstallationRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProcessOperationStartedResponse {
+pub(crate) struct ProcessOperationStartedResponse {
     ok: bool,
     operation_id: String,
 }
@@ -320,6 +320,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(crate::federation::router())
         .merge(crate::store::client_web_sessions::router())
         .merge(crate::store::client_activation::router())
+        .merge(crate::store::client_lifecycle::router())
         .merge(crate::online_client_market::router())
         .merge(crate::online_client_seller_summary::router())
         .merge(crate::market_provider_contacts::router())
@@ -959,6 +960,11 @@ fn source_ip_from_request(req: &Request) -> Option<std::net::IpAddr> {
 
 fn private_control_plane_path(path: &str) -> bool {
     path.starts_with("/v1/admin/")
+        || path.starts_with("/v1/client-lifecycle/")
+        || (path.starts_with("/v1/installations/")
+            && ["/shutdown", "/uninstall", "/delist", "/lifecycle/preview"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix)))
         || (path.starts_with("/v1/client-market/online/leases/") && path.ends_with("/backup"))
         || path.starts_with("/v1/auth/")
         || path == "/v1/market-wallet"
@@ -1593,21 +1599,31 @@ async fn restart_installation_status(
 
 /// Stops the Client process for good: its service manager will not start it
 /// again until someone runs `tokenswitch-client resume` on the host. The
-/// verified owner may, and the Router owner may for any Client; nobody may
-/// while the Client is rented.
+/// verified Client owner may do this when no rentals are in progress.
 async fn shutdown_installation(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(installation_id): Path<String>,
     Json(input): Json<ShutdownInstallationRequest>,
 ) -> Result<Json<ProcessOperationStartedResponse>, AppError> {
+    let session_email =
+        crate::store::client_lifecycle::router_actor(&state, &headers, Some(&installation_id))
+            .await?;
+    shutdown_for_owner(&state, installation_id, session_email, input.reason).await
+}
+
+pub(crate) async fn shutdown_for_owner(
+    state: &ServerState,
+    installation_id: String,
+    session_email: String,
+    reason: Option<String>,
+) -> Result<Json<ProcessOperationStartedResponse>, AppError> {
+    let _action = state.client_market_actions.lock(&installation_id).await;
     use crate::store::process_operations::{
         MAX_SHUTDOWN_REASON_CHARS, NewProcessOperation, ProcessActorRole, ProcessOperationKind,
         ProcessOperationOutcome,
     };
-    let session_email = require_session_email(&state, &headers).await?;
-    let reason = input
-        .reason
+    let reason = reason
         .as_deref()
         .map(str::trim)
         .filter(|reason| !reason.is_empty());
@@ -1616,15 +1632,11 @@ async fn shutdown_installation(
             "reason must not exceed {MAX_SHUTDOWN_REASON_CHARS} characters"
         )));
     }
-    let actor_role = state
+    state
         .store
-        .prepare_installation_shutdown(&state.config, &installation_id, &session_email)
+        .require_activated_owner(&installation_id, &session_email)
         .await?;
-    if actor_role == ProcessActorRole::RouterOwner && reason.is_none() {
-        return Err(AppError::BadRequest(
-            "a reason is required to shut down another owner's Client".into(),
-        ));
-    }
+    let actor_role = ProcessActorRole::ClientOwner;
     if state
         .proxy
         .active_client_route_for_installation(&installation_id)
@@ -4654,6 +4666,13 @@ async fn ui_or_proxy_handler(
     let host = request_host(&req);
     if crate::online_client_market::rental_label(&host)
         && crate::proxy::subdomain_for_host(&host, &state.config.tunnel_domain).is_some()
+    {
+        return proxy_handler(State(state), ConnectInfo(peer), req).await;
+    }
+    if req
+        .uri()
+        .path()
+        .starts_with("/web-api/lifecycle/operations/")
     {
         return proxy_handler(State(state), ConnectInfo(peer), req).await;
     }

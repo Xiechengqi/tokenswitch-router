@@ -364,6 +364,30 @@ impl ServerLogStore {
         &self.config
     }
 
+    pub(crate) fn remove_installation(&self, id: &str) -> Result<(), AppError> {
+        // Turning off ingestion does not erase earlier segments and cursors.
+        let poisoned = || AppError::Internal("Client log catalog unavailable".into());
+        let mut cache = self
+            .public_installation_cache
+            .lock()
+            .map_err(|_| poisoned())?;
+        let mut streams = self.streams.lock().map_err(|_| poisoned())?;
+        let _files = self.files_guard.write().map_err(|_| poisoned())?;
+        let mut segments = self.segments.write().map_err(|_| poisoned())?;
+        let dir = self.config.root.join(hash_component(id));
+        if let Err(e) = std::fs::remove_dir_all(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(AppError::Internal(format!("remove Client logs: {e}")));
+        }
+        streams.streams.retain(|(key, _), _| key != id);
+        segments.retain(|segment| segment.installation_id != id);
+        *cache = None;
+        write_segment_manifest(&self.config.root, &segments)?;
+        self.request_maintenance();
+        Ok(())
+    }
+
     pub(crate) fn installation_ids_with_log_state(&self) -> Result<HashSet<String>, AppError> {
         let _files = self
             .files_guard
@@ -1276,16 +1300,26 @@ async fn ingest_installation_audit_events(
     Json(input): Json<InstallationAuditBatchRequest>,
 ) -> Result<Json<InstallationAuditBatchResponse>, AppError> {
     validate_batch(&input.payload)?;
+    let guard = state
+        .client_market_actions
+        .lock(&input.installation_id)
+        .await;
     state
         .store
         .authenticate_installation_audit_batch(&input)
         .await?;
-    Ok(Json(
+    // Keep the target locked through the blocking write even after disconnect.
+    // A Client cannot repopulate its logs after delisting has removed them.
+    tokio::spawn(async move {
+        let _guard = guard;
         state
             .server_logs
             .ingest(input.installation_id, input.payload)
-            .await?,
-    ))
+            .await
+            .map(Json)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("join Client log upload failed: {e}")))?
 }
 
 async fn server_log_meta(
@@ -3283,6 +3317,32 @@ mod tests {
             .await
             .expect("query redacted public logs");
         assert!(side_channel.events.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn delisting_erases_old_segments_even_when_ingestion_is_disabled() {
+        let (store, root) = test_store();
+        for id in ["installation-a", "installation-b"] {
+            store.ingest(id.into(), payload(1)).await.unwrap();
+        }
+        drop(store);
+        let disabled = ServerLogStore::disabled_for_tests(root.clone());
+        assert!(
+            disabled
+                .installation_ids_with_log_state()
+                .unwrap()
+                .contains("installation-a")
+        );
+        disabled.remove_installation("installation-a").unwrap();
+        disabled.remove_installation("installation-a").unwrap();
+        drop(disabled);
+        let reopened = ServerLogStore::disabled_for_tests(root.clone());
+        assert_eq!(
+            reopened.installation_ids_with_log_state().unwrap(),
+            HashSet::from(["installation-b".to_string()]),
+        );
+        assert!(!root.join(hash_component("installation-a")).exists());
         let _ = fs::remove_dir_all(root);
     }
 

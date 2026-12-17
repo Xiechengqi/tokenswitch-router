@@ -1,4 +1,5 @@
 mod client_connection;
+pub(crate) mod client_lifecycle;
 pub(crate) mod image_previews;
 mod web_capacity;
 use axum::body::Body;
@@ -1705,6 +1706,34 @@ impl ProxyRegistry {
         let mut pending = self.pending_routes.write().await;
         pending.retain(|_, entry| entry.expires_at > now);
         pending.contains_key(subdomain)
+    }
+
+    /// A replacement may already own the label. Only retire transports of this installation.
+    pub(crate) async fn retire_installation(&self, id: &str) {
+        let mut routes = self.routes.write().await;
+        routes.retain(|_, slot| {
+            let keep = |route: &RouteEntry| {
+                if route.installation_id() != Some(id) {
+                    return true;
+                }
+                if let Some(s) = &route.shutdown {
+                    s.shutdown()
+                }
+                false
+            };
+            let n = slot.candidates.len() + slot.draining.len();
+            let retire = slot.active.as_ref().is_some_and(|r| !keep(r));
+            if retire {
+                slot.active = None;
+            }
+            slot.candidates.retain(|_, r| keep(r));
+            slot.draining.retain(|_, r| keep(r));
+            if !retire && n == slot.candidates.len() + slot.draining.len() {
+                return true;
+            }
+            slot.transition.notify();
+            slot.active.is_some() || !slot.candidates.is_empty() || !slot.draining.is_empty()
+        });
     }
 
     pub async fn remove_route(&self, subdomain: &str) {
@@ -4554,6 +4583,27 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
 
     let hostname_label = subdomain_for_host(&host, &state.config.tunnel_domain);
+    if let Some(op) = path.strip_prefix("/web-api/lifecycle/operations/") {
+        let Some(label) = hostname_label.as_deref() else {
+            return simple_response(StatusCode::NOT_FOUND, "invalid-host");
+        };
+        let proof = parts
+            .headers
+            .get("x-client-operation")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if method != axum::http::Method::GET || proof.len() != 48 {
+            return simple_response(StatusCode::NOT_FOUND, "invalid-operation");
+        }
+        let mut response = crate::store::client_lifecycle::poll(&state, label, op, proof)
+            .await
+            .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return response;
+    }
     let mut alias = if let Some(label) = hostname_label
         .as_deref()
         .filter(|label| crate::online_client_market::rental_label(label))
@@ -4671,6 +4721,13 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
         }
     };
+    if route.is_client_web() && alias.is_none() {
+        match client_lifecycle::binding(&state, &route, &parts).await {
+            Ok(Some(response)) => return response,
+            Err(e) => return e.into_response(),
+            Ok(None) => {}
+        }
+    }
     let physical_subdomain = route.subdomain.clone();
     if let Some((_, installation, _)) = &alias {
         if !route.is_client_web() || route.installation_id() != Some(installation.as_str()) {
@@ -5069,6 +5126,48 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 return e.into_response();
             }
         }
+    }
+    if route.is_client_web() && path == "/web-api/owner/backup" {
+        if alias.is_some()
+            || method != axum::http::Method::POST
+            || parts
+                .headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                != Some(state.config.tunnel_url(route.subdomain()).as_str())
+        {
+            return simple_response(StatusCode::FORBIDDEN, "client-owner-required");
+        }
+        if let Some((email, _)) = &client_web_session {
+            if let Err(e) = state
+                .store
+                .allow_password_write(
+                    &parts.headers,
+                    route.installation_id().unwrap_or_default(),
+                    email,
+                )
+                .await
+            {
+                return e.into_response();
+            }
+        }
+    }
+    if route.is_client_web() && path.starts_with("/web-api/lifecycle/") {
+        let mut response = Box::pin(client_lifecycle::handle(
+            &state,
+            &route,
+            &parts,
+            body,
+            client_web_session,
+            alias.is_some(),
+        ))
+        .await
+        .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return response;
     }
     if route.is_client_web() && path == "/web-api/router/share-connection" {
         let mut response = match Box::pin(client_connection::handle(
@@ -8557,6 +8656,8 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | crate::ingress_context::INGRESS_CONTEXT_HEADER
                 | crate::ingress_context::INGRESS_SIGNATURE_HEADER
                 | crate::ingress_context::INGRESS_BODY_LIMIT_HEADER
+                | "x-client-binding"
+                | "x-client-operation"
                 | crate::store::client_web_sessions::WINDOW_HEADER
         )
 }
@@ -9415,6 +9516,7 @@ mod tests {
     use super::*;
 
     mod client_web_login;
+    mod lifecycle_ops;
     mod model_routing;
     mod request_moderation;
     mod router_upgrade;

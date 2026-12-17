@@ -450,6 +450,8 @@ pub(crate) async fn post_control_with_timeout<T: serde::de::DeserializeOwned>(
     let sig = signature(path, control_secret, &body, timestamp_ms, &nonce);
 
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .map_err(|e| CtlError::Unreachable(format!("build http client failed: {e}")))?;

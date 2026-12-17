@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod reconcile;
 pub(crate) use reconcile::run;
 mod seller;
@@ -346,7 +346,7 @@ fn process_control_error(error: crate::ctl_client::CtlError) -> AppError {
     match (error.http_status(), error.error_code()) {
         // Clients older than the process control paths answer 404 or 405.
         (Some(404 | 405), _) => conflict(
-            "This Client version cannot be restarted or shut down remotely; upgrade it first",
+            "This Client version does not support the requested operation. Upgrade it first",
         ),
         (Some(403), Some("workspace_leased")) => {
             conflict("The Client is rented; end the lease first")

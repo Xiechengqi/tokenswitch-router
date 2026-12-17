@@ -232,8 +232,10 @@ export type DashboardClient = {
   canUpgrade?: boolean;
   /** Same rule as `canUpgrade`: the owner while not rented, the tenant while rented. */
   canRestart?: boolean;
-  /** The verified owner or the Router owner, while the Client is online and not rented. */
+  /** Process controls belong to the verified Client owner. */
   canShutdown?: boolean;
+  canUninstall?: boolean;
+  canDelist?: boolean;
   /** An open restart or shutdown; only viewers who may act on the Client see it. */
   processOperation?: DashboardClientProcessOperation;
   chatAvailable?: boolean;

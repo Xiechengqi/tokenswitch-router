@@ -10,9 +10,10 @@
  * ends the hover the moment the menu opens.
  */
 import { Dropdown } from "@heroui/react";
-import { ChevronDown, Loader2, PencilLine, Power, RotateCw, Terminal, Wrench } from "lucide-react";
+import { ChevronDown, Loader2, PencilLine, Power, RotateCw, Terminal, Wrench, Trash2, Unplug } from "lucide-react";
 import * as React from "react";
 import { useClientConsole } from "@/components/dashboard/client-console";
+import { ClientLifecycleDialog } from "./client-lifecycle";
 import { clientOpsAccess } from "@/components/dashboard/client-ops";
 import { useClientRestart, useClientShutdown } from "@/components/dashboard/client-process-ops";
 import { clientUpgradeInput, UpgradeStateIcon, useClientUpgrade } from "@/components/dashboard/client-upgrade-button";
@@ -136,6 +137,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
   const upgrade = useClientUpgrade(clientUpgradeInput(client));
   const restart = useClientRestart(client, access.restart);
   const shutdown = useClientShutdown(client, access.shutdown);
+  const [action, setAction] = React.useState<"delist" | "uninstall">();
   const menu = useHoverMenu();
   const tunnelUrl = clientTunnelDisplayUrl(client.clientTunnel?.tunnelUrl);
   // Without a tunnel nothing can be upgraded; only an upgrade already under way
@@ -148,10 +150,11 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
       {upgrade.dialog}
       {restart.dialog}
       {shutdown.dialog}
+      {action && <ClientLifecycleDialog id={client.installation.id} label={client.clientTunnel?.subdomain} action={action} close={() => setAction(undefined)} />}
     </>
   );
   const showMain = access.console || access.terminal || showUpgrade || showRestart || access.changeSubdomain;
-  if (!showMain && !access.shutdown) return dialogs;
+  if (!showMain && !access.shutdown && !access.uninstall && !access.delist) return dialogs;
 
   const title = client.clientTunnel?.subdomain || tunnelUrl;
   const upgradeIconTone = upgrade.state.phase === "failed"
@@ -276,7 +279,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
                     ) : null}
                   </Dropdown.Section>
                 ) : null}
-                {/* Set apart: the one operation that does not come back by itself. */}
+                {/* Keep destructive controls separate from restart and upgrades. */}
                 {access.shutdown ? (
                   <Dropdown.Section>
                     <Dropdown.Item
@@ -289,6 +292,16 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
                       <Power className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden />
                       {t("dashboard.clientShutdown")}
                     </Dropdown.Item>
+                  </Dropdown.Section>
+                ) : null}
+                {access.uninstall || access.delist ? (
+                  <Dropdown.Section>
+                    {access.uninstall && <Dropdown.Item id="uninstall" textValue={t("lifecycle.uninstall")} className="gap-2 text-sm font-medium text-rose-700" onAction={() => setAction("uninstall")}>
+                      <Trash2 aria-hidden className="size-3.5" />{t("lifecycle.uninstall")}
+                    </Dropdown.Item>}
+                    {access.delist && <Dropdown.Item id="delist" textValue={t("lifecycle.delist")} className="gap-2 text-sm font-medium text-rose-700" onAction={() => setAction("delist")}>
+                      <Unplug aria-hidden className="size-3.5" />{t("lifecycle.delist")}
+                    </Dropdown.Item>}
                   </Dropdown.Section>
                 ) : null}
               </Dropdown.Menu>

@@ -562,6 +562,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0170_client_owner_activation.sql"),
     ),
     (171, include_str!("../schema/0171_share_visibility.sql")),
+    (172, include_str!("../schema/0172_client_lifecycle.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

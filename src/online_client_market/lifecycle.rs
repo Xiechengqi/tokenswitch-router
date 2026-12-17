@@ -1,7 +1,7 @@
 //! The marketplace decision is local to Router; host delivery is an outbox.
 use super::*;
 
-pub(super) fn request_unlist(c: &Connection, id: &str, now: i64) -> Result<(), AppError> {
+pub(crate) fn request_unlist(c: &Connection, id: &str, now: i64) -> Result<(), AppError> {
     c.execute("UPDATE online_client_listings SET state='unlisted',unlist_pending=1,
         unlisted_at=?2,revision=revision+1,challenge=NULL,challenge_until=NULL,paused_at=NULL,updated_at=?2
         WHERE installation_id=?1 AND state!='unlisted'",params![id,now]).market()?;

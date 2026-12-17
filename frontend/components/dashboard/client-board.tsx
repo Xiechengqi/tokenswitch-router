@@ -29,6 +29,7 @@ import {
   shareInStatusTab,
   type BoardView,
 } from "@/components/dashboard/board-share-view";
+import { ReservedClientAddresses } from "./client-lifecycle";
 import { ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
@@ -1329,6 +1330,7 @@ export function ClientBoard({
               ))}
             </div>
           )}
+          {personal && !listsShares && <ReservedClientAddresses key={sessionEmail} />}
           <div role="group" aria-label={t("dashboard.providerFilter")}
             className="flex min-w-0 items-center gap-1 overflow-x-auto">
             {providerTabs.map((tab) => {

@@ -383,15 +383,26 @@ pub(crate) fn client_event_tx(
     episode: i64,
     time: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    let target: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT LOWER(TRIM(i.owner_email)), t.subdomain FROM installations i
+    // Explicit removal can also target a reserved hostname after runtime GC.
+    // Resolve its last verified identity before the reservation is released.
+    let recipient = if event_kind == "client_delisted_by_router_owner" {
+        "SELECT lower(trim(i.owner_email)), coalesce(p.label,t.subdomain)
+         FROM client_identities i
+         LEFT JOIN public_hosts p ON p.kind='client' AND p.subject_id=i.installation_id
+            AND p.lifecycle!='tombstoned'
+         LEFT JOIN installation_client_tunnels t ON t.installation_id=i.installation_id
+         WHERE i.installation_id=?1 AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL
+           AND i.owner_email IS NOT NULL AND trim(i.owner_email)<>''"
+    } else {
+        "SELECT LOWER(TRIM(i.owner_email)), t.subdomain FROM installations i
          LEFT JOIN installation_client_tunnels t ON t.installation_id = i.id
          WHERE i.id = ?1 AND i.owner_verified_at IS NOT NULL
-           AND i.owner_email IS NOT NULL AND TRIM(i.owner_email) <> ''",
-            params![installation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+           AND i.owner_email IS NOT NULL AND TRIM(i.owner_email) <> ''"
+    };
+    let target: Option<(String, Option<String>)> = conn
+        .query_row(recipient, params![installation_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(db_error("read Client notification recipient"))?;
     if let Some((email, subdomain)) = target {

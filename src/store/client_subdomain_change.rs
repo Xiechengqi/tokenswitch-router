@@ -211,12 +211,22 @@ pub(super) fn active_share_tenants(
 }
 
 /// The open restart or shutdown of a Client, if it still counts.
-fn live_process_operation(
+pub(super) fn live_process_operation(
     conn: &Connection,
     installation_id: &str,
     client_online: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, AppError> {
+    if conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_cleanup_busy WHERE installation_id=?1)",
+            params![installation_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db_error("check Client lifecycle"))?
+    {
+        return Ok(Some("maintenance".into()));
+    }
     let open = conn
         .query_row(
             "SELECT kind, status, created_at FROM installation_process_operations
@@ -344,7 +354,7 @@ fn evaluate_change(
         let tunnel = get_client_tunnel_by_installation(conn, installation_id)?
             .ok_or_else(|| AppError::Conflict("source Client has no subdomain".into()))?;
         source_restarting = live_process_operation(conn, installation_id, false, now)?
-            .is_some_and(|kind| kind == "restart");
+            .is_some_and(|kind| kind == "restart" || kind == "maintenance");
         source_blocked_by_market = client_market_pins_installation(conn, installation_id)?;
         source = Some(SubdomainChangeSource {
             installation_id: installation_id.clone(),

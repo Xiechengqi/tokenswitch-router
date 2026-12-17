@@ -61,6 +61,17 @@ enum Read {
     Maintain,
 }
 impl Catalogs {
+    pub(super) async fn retire_installation(&self, installation: &str) {
+        self.scopes
+            .lock()
+            .await
+            .retain(|_, (id, _, _)| id != installation);
+        self.slots
+            .lock()
+            .await
+            .retain(|key, _| key.installation != installation);
+    }
+
     pub(super) async fn observe(&self, id: &str, installation: &str, scope: Option<String>) {
         let mut scopes = self.scopes.lock().await;
 

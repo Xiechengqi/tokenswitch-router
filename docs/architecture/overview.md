@@ -509,15 +509,24 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 
 `src/admin/upgrade_task.rs` 将最近任务及最多 1000 条有序日志原子写入 `data_dir/upgrade/current.json`；broadcast 仅唤醒 SSE，快照和序号负责重放与补发。Operations 在版本卡下方显示固定高度的浅色面板，刷新恢复，结果须手动关闭。准备／下载／校验／哈希可中断，取消接受与进入安装共用同一状态锁；安装和重启不可中断。升级、重启、回滚共用服务操作锁。journal 故障隔离维护操作，不阻塞 Router 启动；替换后失败保留实际安装状态和备份，不自动回滚数据库。旧深色弹窗、断线就解锁和 health HTTP 200 就自动刷新升级页的逻辑已移除。[完整设计、协议和验证范围](../operations/router-upgrade-progress-and-cancellation.md)
 
-### Client 远程重启与关闭
+### Client 重启、关闭、卸载与下架
 
-首页 Client 卡片「运维」菜单可重启或关闭 tokenswitch-client 进程，记录在 `installation_process_operations`（migration 0144），每个 installation 同时只有一条 `requested`/`accepted` 操作。
+首页 Client 卡片的「运维」菜单按 `canRestart`、`canShutdown`、`canUninstall` 和 `canDelist` 提供入口。Client Web「设置」也提供关闭和卸载。两端都由 Router 复核当前归属、激活状态、在线情况、Client 和 Share 租约及结算进度。控制指令通过当前安装的签名通道下发。
 
-- **权限**：重启与升级相同，未出租时为已验证所有者（`POST /v1/installations/:id/restart`），出租期间为租户（`POST /v1/client-market/online/leases/:id/restart`），经签名 ctl `/_ctl/market/restart` 下发。关闭只给已验证所有者和 Router 所有者（`official_provider_email`，写死的平台规则），出租中任何人都不能关闭：Router 见到未释放租约返回 409，Client 端以 `workspace_leased` 拒绝。Router 所有者关闭他人 Client 必须填写原因（≤200 字），并向所有者发 `client_shutdown_by_router_owner` 站内通知。关闭经 `/_ctl/process/shutdown` 下发。
-- **完成判定**：操作行记下创建时的 `last_boot_id`；心跳带来不同 `boot_id`（Client 进程实例 ID）即置为 `cleared`，无已知 boot id 时 120 秒后的心跳即算。重启 15 分钟未回来、请求 120 秒未被确认、已接受的关闭 120 秒后 Client 仍在线，都视为失效：Dashboard 和状态接口立即按失败处理，下一次发起时把行关闭为 `failed`；同一进程在关闭请求 5 分钟后仍在心跳，则心跳直接把关闭行置为 `failed`，免得它屏蔽之后真实的离线告警。
-- **不再拉起**：Client 关闭前写入数据目录的 `shutdown-latch.json`，并 disable systemd 单元或移出 OpenRC runlevel；闩锁存在时任何拉起的进程都只驻留，直到主机上运行 `tokenswitch-client resume`。
-- **通知**：有效重启窗口内或已接受关闭后的离线不发离线通知（事件状态 `suppressed_intentional`，运营信号原因 `intentional_stop`），`presence_state` 仍照常转为离线以保证指标与清理正确；该离线周期恢复时（resume 后）同样不发「已恢复在线」通知，运营信号仍照常 resolve。
-- **可见性**：`DashboardClientView.canRestart`=`canUpgrade`；`canShutdown` 要求未出租、隧道在线、无进行中操作；`processOperation` 只发给可操作该 Client 的查看者。
+| 操作 | 谁能执行 | 本机与 Router 的结果 |
+|---|---|---|
+| 重启 | 沿用升级权限，未出租时为所有者，出租期间按租约授权租户 | 保留数据，等待新进程心跳 |
+| 关闭 | 已激活的 Client 所有者，要求在线 | 停止服务并退出进程。保留本机数据、安装身份和子域名。主机上执行 `tokenswitch-client resume` 可恢复 |
+| 卸载 | 已激活的 Client 所有者，要求在线 | 清理本机应用数据并退出，保留程序和服务定义。默认保留 Router 身份和子域名，也可以选中同时下架 |
+| 下架 | Client 所有者或 Router 所有者 | 解除平台接入，立即释放域名并从在线、离线列表移除。本人下架在线 Client 时先让本机受理清理。离线下架或 Router 所有者下架他人 Client 时仅处理平台数据 |
+
+Client 或 Share 尚在租用、清理交接或结算时，三种停用操作都会被拒绝。关闭前还要先停止挂售。卸载和下架在受理后同步结束空闲挂售。市场里的「停止挂售」只阻止新订单，现有租约继续履行，子域名保留。预检与执行之间如果安装、域名版本、在线情况或清理范围发生变化，需要重新确认。数据库在处理期间阻止抢先成交、重新挂售、变更所有者及冲突的运维操作。
+
+`installation_process_operations` 保存重启和关闭的记录。新 `boot_id` 结束原操作。重启窗口为 15 分钟，未确认请求或关闭后仍在线的确认窗口为 120 秒。Client 在关闭前写入 `shutdown-latch.json`，按实际托管方式禁用自启。只要停用标记仍在，再次拉起就会退出。预期离线仍计入在线状态，抑制相应的离线和恢复通知。
+
+`client_lifecycle_operations` 单独记录卸载和下架。平台下架与本机清理分别显示结果。Router 收到受理响应或有效清理回执后推进平台操作，每 30 秒补处理未完成记录和待删文件。只有本机成功回执能确认清理完成，断开连接无法证明成功。Router 所有者下架他人 Client 须填写 1 至 200 字的原因，系统向原所有者发出 `client_delisted_by_router_owner` 通知。
+
+下架会撤销安装来源的会话和窗口凭据，移除 Client、关联 Share、路由、运行日志及缓存。该 Client 的聊天室随下架清理，尚需用于处理交易争议的记录按争议保留规则处理。平台保留必要交易、结算、审计、域名版本历史和隔离旧公钥的 `installation_fences`。旧公钥再次注册得到 `403 client_delisted`。常规离线回收仍保留安装身份和子域名，回收后的域名可在「Client → 我的 → 已保留子域名」中下架。接口和回执字段见[协议说明](protocol.md)。
 
 ### Client 修改子域
 

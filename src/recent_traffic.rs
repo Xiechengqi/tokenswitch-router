@@ -163,6 +163,26 @@ impl RecentTraffic {
         Self::default()
     }
 
+    pub(crate) async fn remove_shares(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let ids = ids.iter().collect::<HashSet<_>>();
+        let mut state = self.inner.write().await;
+        let State {
+            events,
+            inflight_request_ids,
+        } = &mut *state;
+        events.retain(|e| {
+            if ids.contains(&e.share_id) {
+                inflight_request_ids.remove(&e.request_id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Record a request entering the proxy. Cheap: one write lock + a couple of
     /// VecDeque ops. The returned id is also stored as in-flight; call
     /// [`Self::complete`] when the upstream response stream ends so the ticker

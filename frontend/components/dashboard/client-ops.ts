@@ -8,7 +8,7 @@ import type { DashboardClient } from "@/lib/types";
  *
  * - owner, not rented: console, terminal, upgrade, restart, subdomain change, shutdown
  * - tenant: console, upgrade and restart (never the terminal on the seller's machine)
- * - the Router owner, not rented: shutdown (a fixed platform rule)
+ * - the Router owner, not rented: remove the registration only
  * - owner while the Client is rented out, and everyone else: nothing
  *
  * Nobody shuts down a rented Client.
@@ -26,10 +26,12 @@ export type ClientOpsAccess = {
   changeSubdomain: boolean;
   /** Graceful exit; the Client stays stopped until `tokenswitch-client resume`. */
   shutdown: boolean;
+  uninstall: boolean;
+  delist: boolean;
 };
 
 const NO_OPS: ClientOpsAccess = {
-  console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false,
+  console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false,
 };
 
 export function clientOpsAccess(client: DashboardClient, canChangeSubdomain: boolean): ClientOpsAccess {
@@ -47,6 +49,8 @@ export function clientOpsAccess(client: DashboardClient, canChangeSubdomain: boo
     // The board offers the change from emails and route state; the Router's
     // owner check (the console flag of an unrented Client) has the last word.
     changeSubdomain: !rented && canChangeSubdomain && client.canOpenClientConsole === true,
-    shutdown: !rented && client.canShutdown === true,
+    shutdown: !rented && client.canShutdown === true && client.canOpenClientConsole === true,
+    uninstall: !rented && client.canUninstall === true,
+    delist: !rented && client.canDelist === true,
   };
 }

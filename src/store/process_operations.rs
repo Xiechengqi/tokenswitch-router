@@ -58,7 +58,6 @@ impl ProcessOperationKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessActorRole {
     ClientOwner,
-    RouterOwner,
     Tenant,
 }
 
@@ -66,7 +65,6 @@ impl ProcessActorRole {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::ClientOwner => "client_owner",
-            Self::RouterOwner => "router_owner",
             Self::Tenant => "tenant",
         }
     }
@@ -111,80 +109,7 @@ fn db_error(context: &'static str) -> impl Fn(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context}: {error}"))
 }
 
-/// Who may shut a Client down. The verified owner may; the Router owner may
-/// shut down any Client (a fixed rule). Nobody may while it is rented.
-fn shutdown_actor(
-    conn: &Connection,
-    config: &Config,
-    installation_id: &str,
-    session_email: &str,
-) -> Result<ProcessActorRole, AppError> {
-    let installation = get_installation(conn, installation_id)?
-        .ok_or_else(|| AppError::NotFound("installation not found".into()))?;
-    let session = session_email.trim().to_ascii_lowercase();
-    let client_owner = verified_installation_owner_email(&installation)
-        .is_ok_and(|owner_email| owner_email == session);
-    let role = if client_owner {
-        ProcessActorRole::ClientOwner
-    } else if config
-        .official_provider_email()
-        .is_some_and(|router_owner| router_owner.eq_ignore_ascii_case(&session))
-    {
-        ProcessActorRole::RouterOwner
-    } else {
-        return Err(AppError::Forbidden(
-            "only the Client owner or the Router owner can shut down a Client".into(),
-        ));
-    };
-    let leased: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM online_client_leases
-             WHERE installation_id = ?1 AND released_at IS NULL)",
-            params![installation_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error("read Client lease for shutdown"))?;
-    if leased {
-        return Err(AppError::Conflict(
-            "The Client is rented; end the lease first".into(),
-        ));
-    }
-    Ok(role)
-}
-
 impl AppStore {
-    /// The gate for a shutdown request. Returns the role the actor acts in.
-    pub(crate) async fn prepare_installation_shutdown(
-        &self,
-        config: &Config,
-        installation_id: &str,
-        session_email: &str,
-    ) -> Result<ProcessActorRole, AppError> {
-        let conn = self.conn.lock().await;
-        shutdown_actor(&conn, config, installation_id, session_email)
-    }
-
-    /// Whether the viewer may shut this Client down. Used by the board, which
-    /// also requires the Client to be online and not rented.
-    pub(crate) fn viewer_may_shut_down(
-        config: &Config,
-        installation: &InstallationView,
-        viewer_email: Option<&str>,
-    ) -> bool {
-        let Some(viewer) = viewer_email.map(str::trim).filter(|v| !v.is_empty()) else {
-            return false;
-        };
-        // The board only carries a verified owner's email.
-        let client_owner = installation
-            .owner_email
-            .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(viewer));
-        client_owner
-            || config
-                .official_provider_email()
-                .is_some_and(|router_owner| router_owner.eq_ignore_ascii_case(viewer))
-    }
-
     /// Opens an operation. Abandoned ones are closed first; a live one makes
     /// this a conflict, so two people cannot restart and shut down at once.
     pub(crate) async fn begin_installation_process_operation(
@@ -219,6 +144,9 @@ impl AppStore {
             ],
         )
         .map_err(db_error("close abandoned Client process operations"))?;
+        if input.kind == ProcessOperationKind::Shutdown {
+            client_lifecycle::check_shutdown(&tx, input.installation_id, input.actor_email)?;
+        }
         let open: Option<String> = tx
             .query_row(
                 "SELECT kind FROM installation_process_operations
@@ -293,25 +221,6 @@ impl AppStore {
                     params![operation_id, strategy, client_operation_id, timestamp],
                 )
                 .map_err(db_error("accept Client process operation"))?;
-                // Tell the Client owner when the Router owner shut their Client down.
-                let forced: Option<String> = tx
-                    .query_row(
-                        "SELECT installation_id FROM installation_process_operations
-                         WHERE id = ?1 AND kind = 'shutdown' AND actor_role = 'router_owner'",
-                        params![operation_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error("read forced Client shutdown"))?;
-                if let Some(installation_id) = forced {
-                    crate::user_notifications::client_event_tx(
-                        &tx,
-                        &installation_id,
-                        "client_shutdown_by_router_owner",
-                        now.timestamp_millis(),
-                        now,
-                    )?;
-                }
             }
             ProcessOperationOutcome::Failed(error) => {
                 tx.execute(
@@ -459,14 +368,17 @@ pub(super) fn clear_process_operations_on_heartbeat_tx(
 
 /// SQL for the presence scan: the Client stopped on purpose, so going offline
 /// is expected. `?1` is the start of the restart window.
-pub(super) const INTENTIONAL_STOP_SQL: &str = "EXISTS(
+pub(super) const INTENTIONAL_STOP_SQL: &str = "(EXISTS(
+    SELECT 1 FROM client_lifecycle_operations lo WHERE lo.installation_id = ns.installation_id
+    AND lo.accepted_at>=unixepoch()-900
+) OR EXISTS(
     SELECT 1 FROM installation_process_operations po
     WHERE po.installation_id = ns.installation_id
       AND (
           (po.kind = 'shutdown' AND po.status IN ('requested', 'accepted'))
           OR (po.kind = 'restart' AND po.status <> 'failed' AND po.created_at >= ?1)
       )
-)";
+))";
 
 #[cfg(test)]
 mod tests {
@@ -535,8 +447,8 @@ mod tests {
         {
             let conn = store.conn.lock().await;
             conn.execute(
-                "INSERT INTO installations (id, public_key, platform, app_version, created_at, last_seen_at, control_secret_b64)
-                 VALUES ('inst-1', 'pk', 'linux', '1.0.0', ?1, ?1, 'fixture')",
+                "INSERT INTO installations (id, public_key, platform, app_version, created_at, last_seen_at, control_secret_b64,owner_email,owner_verified_at,client_activated_at)
+                 VALUES ('inst-1', 'pk', 'linux', '1.0.0', ?1, ?1, 'fixture','owner@example.com',?1,?1)",
                 params![Utc::now().to_rfc3339()],
             )
             .unwrap();

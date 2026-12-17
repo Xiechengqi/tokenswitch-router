@@ -13,11 +13,11 @@ function client(overrides: Partial<DashboardClient> = {}): DashboardClient {
   } as DashboardClient;
 }
 
-const none = { console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false };
+const none = { console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false };
 
 test("the owner of an unrented Client gets every operation", () => {
-  const owner = client({ canOpenClientConsole: true, canOpenClientTerminal: true, canUpgrade: true, canRestart: true, canShutdown: true });
-  assert.deepEqual(clientOpsAccess(owner, true), { console: true, terminal: true, upgrade: true, restart: true, changeSubdomain: true, shutdown: true });
+  const owner = client({ canOpenClientConsole: true, canOpenClientTerminal: true, canUpgrade: true, canRestart: true, canShutdown: true, canUninstall: true, canDelist: true });
+  assert.deepEqual(clientOpsAccess(owner, true), { console: true, terminal: true, upgrade: true, restart: true, changeSubdomain: true, shutdown: true, uninstall: true, delist: true });
 });
 
 test("visitors get no operations, so the card shows no Ops button", () => {
@@ -35,9 +35,9 @@ test("the tenant gets the console and upgrade but never the terminal", () => {
     canUpgrade: true,
     canRestart: true,
     // Nobody shuts down a rented Client, whatever the flag says.
-    canShutdown: true,
+    canShutdown: true, canUninstall: true, canDelist: true,
   });
-  assert.deepEqual(clientOpsAccess(tenant, true), { console: true, terminal: false, upgrade: true, restart: true, changeSubdomain: false, shutdown: false });
+  assert.deepEqual(clientOpsAccess(tenant, true), { console: true, terminal: false, upgrade: true, restart: true, changeSubdomain: false, shutdown: false, uninstall: false, delist: false });
 });
 
 test("the owner sees no operations while the Client is rented out", () => {
@@ -47,7 +47,7 @@ test("the owner sees no operations while the Client is rented out", () => {
     canOpenClientTerminal: true,
     canUpgrade: true,
     canRestart: true,
-    canShutdown: true,
+    canShutdown: true, canUninstall: true, canDelist: true,
   });
   assert.deepEqual(clientOpsAccess(rentedOut, true), none);
 });
@@ -58,8 +58,8 @@ test("the subdomain switch follows the Router's owner check, not the email match
   assert.equal(clientOpsAccess(client({ canOpenClientConsole: true }), true).changeSubdomain, true);
 });
 
-test("the Router owner of somebody else's Client gets only the shutdown", () => {
-  assert.deepEqual(clientOpsAccess(client({ canShutdown: true }), false), { ...none, shutdown: true });
+test("the Router owner of somebody else's Client gets only delisting", () => {
+  assert.deepEqual(clientOpsAccess(client({ canShutdown: true, canDelist: true }), false), { ...none, delist: true });
 });
 
 test("console and terminal need a tunnel address", () => {
@@ -94,7 +94,7 @@ test("the name row shows only who manages the Client: the tenant while rented, e
 
 test("the Ops button renders only when an operation is allowed", () => {
   assert.match(menu, /const showMain = access\.console \|\| access\.terminal \|\| showUpgrade \|\| showRestart \|\| access\.changeSubdomain;/);
-  assert.match(menu, /if \(!showMain && !access\.shutdown\) return dialogs;/);
+  assert.match(menu, /if \(!showMain && !access\.shutdown && !access\.uninstall && !access\.delist\) return dialogs;/);
   // Shutdown sits in its own section after everything else.
   assert.match(menu, /<Dropdown\.Section>\s*<Dropdown\.Item\s+id="shutdown"/);
   // Hover would end at once under a modal popover's underlay.
