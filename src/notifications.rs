@@ -31,6 +31,8 @@ pub(crate) const MIN_OFFLINE_ALERT_SECS: i64 = 180;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientNotificationPolicy {
+    pub offline_enabled: bool,
+    pub registration_enabled: bool,
     pub enabled: bool,
     pub offline_alert_secs: i64,
     pub recovery_stable_secs: i64,
@@ -55,6 +57,8 @@ impl From<&ClientNotificationSettings> for ClientNotificationPolicy {
             .clamp(1, 10_000)
             .max(registration_recipient_hourly_limit);
         Self {
+            registration_enabled: settings.registration_enabled,
+            offline_enabled: settings.offline_enabled,
             enabled: settings.enabled,
             offline_alert_secs: settings
                 .offline_alert_secs
@@ -2196,6 +2200,8 @@ pub struct RenderedNotificationEmail {
 
 #[derive(Debug, Clone)]
 pub struct RegistrationEmailData {
+    pub server_ip: Option<String>,
+    pub login_methods: Option<crate::models::SetupLoginMethods>,
     pub installation_id: String,
     pub platform: String,
     pub version: Option<String>,
@@ -2228,6 +2234,7 @@ pub struct OfflineEmailData {
 
 #[derive(Debug, Clone)]
 pub struct DigestEmailClient {
+    pub login_methods: Option<crate::models::SetupLoginMethods>,
     pub installation_id: String,
     pub client_url: Option<String>,
 }
@@ -2241,32 +2248,67 @@ pub struct DigestEmailData {
     pub dashboard_url: String,
 }
 
+fn sign_in_help(methods: Option<crate::models::SetupLoginMethods>) -> &'static str {
+    match methods {
+        Some(m) if m.email && m.password => {
+            "Use your Client password or select Email and request a verification code."
+        }
+        Some(m) if m.email => {
+            "Enter your owner email and request a verification code on the Router. Confirm ownership to sign in."
+        }
+        Some(m) if m.password => "Use the Client password you set during installation.",
+        _ => "Open the Client URL and choose an available sign-in method.",
+    }
+}
+
 pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotificationEmail {
     let id = short_installation_id(&data.installation_id);
-    let subject = format!("Client registered and ready: {id}");
-    let rows = vec![
+    let label = data
+        .client_url
+        .as_deref()
+        .and_then(|url| url::Url::parse(url).ok())
+        .and_then(|url| url.host_str()?.split('.').next().map(str::to_owned))
+        .unwrap_or_else(|| id.clone());
+    let subject = format!("TokenSwitch Client installed: {label}");
+    let mut rows = vec![
         ("Client", id),
         ("Client URL", display_value(data.client_url.as_deref())),
+        ("Sign in", sign_in_help(data.login_methods).to_owned()),
         ("Owner", display_value(data.owner_email.as_deref())),
         ("Platform", display_value(Some(&data.platform))),
         ("Version", display_value(data.version.as_deref())),
+        ("Server IP", display_value(data.server_ip.as_deref())),
         ("Country", display_value(data.country_code.as_deref())),
         (
             "Setup completed",
             display_value(Some(&data.setup_completed_at)),
         ),
     ];
+    if data.client_url.is_some()
+        && let Ok(mut url) =
+            url::Url::parse(&data.dashboard_url).and_then(|base| base.join("/client-activation/"))
+    {
+        url.query_pairs_mut()
+            .append_pair("id", &data.installation_id)
+            .append_pair("client", &label)
+            .append_pair("reject", "1");
+        rows.push(("Not your installation? Decline on Router", url.to_string()));
+    }
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: NotificationSeverity::Success,
-        title: "Client registration completed",
-        preheader: "A Client completed trusted registration and is ready to use.",
-        introduction: "A Client owned by this email address completed trusted registration with the Router.",
+        title: "Your Client is installed",
+        preheader: "Save your Client URL and sign-in instructions.",
+        introduction: "Only claim a server you trust. Its administrator may read saved provider credentials. Open the Client URL to verify your email on the Router or decline an installation you do not recognize.",
         rows: &rows,
-        action_label: "Open Router dashboard",
-        action_url: &data.dashboard_url,
+        action_label: if data.client_url.is_some() {
+            "Open my Client"
+        } else {
+            "Open Router dashboard"
+        },
+        action_url: data.client_url.as_deref().unwrap_or(&data.dashboard_url),
         dashboard_url: &data.dashboard_url,
         note: Some(
-            "Open the Client console in Router. You can set a separate Client password in Settings if you need direct access.",
+            "Add a provider, enable sharing, then select Connect to get your API URL and personal API key. Never share your key.",
         ),
         extra_html: "",
         extra_text: "",
@@ -2369,6 +2411,7 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         .iter()
         .take(MAX_DIGEST_CLIENTS)
         .map(|client| {
+            let help = if event_label=="registrations" { sign_in_help(client.login_methods) } else { "" };
             let id = html_escape(&short_installation_id(&client.installation_id));
             let client_url = client.client_url.as_deref().map_or_else(
                 || "Not available".to_string(),
@@ -2380,7 +2423,7 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
                 },
             );
             format!(
-                "<li style=\"margin:0 0 14px\"><strong>{id}</strong><br><span style=\"color:#64748b\">Client URL:</span> {client_url}</li>"
+                "<li style=\"margin:0 0 14px\"><strong>{id}</strong><br><span style=\"color:#64748b\">Client URL:</span> {client_url} {help}</li>"
             )
         })
         .collect::<Vec<_>>()
@@ -2392,8 +2435,13 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         .map(|client| {
             let url = client.client_url.as_deref().unwrap_or("Not available");
             format!(
-                "- {}\n  Client URL: {url}",
-                short_installation_id(&client.installation_id)
+                "- {}\n  Client URL: {url} {}",
+                short_installation_id(&client.installation_id),
+                if event_label == "registrations" {
+                    sign_in_help(client.login_methods)
+                } else {
+                    ""
+                }
             )
         })
         .collect::<Vec<_>>()
@@ -2455,7 +2503,7 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         action_url: &data.dashboard_url,
         dashboard_url: &data.dashboard_url,
         note: (event_label == "registrations")
-            .then_some("Open the Client console in Router to manage your Clients."),
+            .then_some("Use each Client URL above to sign in to its Client console."),
         extra_html: &extra_html,
         extra_text: &extra_text,
         extra_telegram: &extra_telegram,
@@ -3196,6 +3244,8 @@ mod tests {
     #[test]
     fn severity_badges_separate_the_lanes() {
         let registration = render_registration_email(&RegistrationEmailData {
+            server_ip: None,
+            login_methods: None,
             installation_id: "abcdef12-rest".into(),
             platform: "linux".into(),
             version: Some("1.2.3".into()),
@@ -3216,6 +3266,7 @@ mod tests {
             event_label: "offline clients".into(),
             incident: true,
             clients: vec![DigestEmailClient {
+                login_methods: None,
                 installation_id: "client-0001".into(),
                 client_url: Some("https://client-0001.example.com/".into()),
             }],
@@ -3237,6 +3288,7 @@ mod tests {
             incident: true,
             clients: (0..MAX_DIGEST_CLIENTS)
                 .map(|index| DigestEmailClient {
+                    login_methods: None,
                     installation_id: format!("client-{index:04}"),
                     client_url: Some(format!(
                         "https://client-{index:04}.{}.example.com/",
@@ -3428,6 +3480,7 @@ mod tests {
             incident: true,
             clients: (0..55)
                 .map(|index| DigestEmailClient {
+                    login_methods: None,
                     installation_id: format!("client-{index:04}"),
                     client_url: Some(format!("https://client-{index:04}.example.com/")),
                 })
@@ -3444,6 +3497,8 @@ mod tests {
     #[test]
     fn registration_template_includes_authoritative_url_without_password_hints() {
         let email = render_registration_email(&RegistrationEmailData {
+            server_ip: None,
+            login_methods: None,
             installation_id: "12345678-secret-rest".into(),
             platform: "linux".into(),
             version: Some("1.2.3".into()),
@@ -3457,7 +3512,10 @@ mod tests {
         for body in [&email.html, &email.text] {
             assert!(body.contains("https://client.example.com/"));
             assert!(!body.contains("Web password hint"));
-            assert!(body.contains("Open Router dashboard"));
+            assert!(body.contains("Open my Client"));
+            assert!(body.contains("https://router.example.com/client-activation/?id="));
+            assert!(body.contains("reject=1"));
+            assert!(body.contains("sign-in method"));
             assert!(!body.contains("paraview"));
         }
     }
@@ -3469,10 +3527,12 @@ mod tests {
             incident: false,
             clients: vec![
                 DigestEmailClient {
+                    login_methods: None,
                     installation_id: "client-a-long-id".into(),
                     client_url: Some("https://client-a.example.com/".into()),
                 },
                 DigestEmailClient {
+                    login_methods: None,
                     installation_id: "client-b-long-id".into(),
                     client_url: Some("https://client-b.example.com/".into()),
                 },

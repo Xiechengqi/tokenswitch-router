@@ -53,6 +53,9 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
                     .unwrap();
                 let context: crate::ingress_context::IngressContext =
                     serde_json::from_slice(&decoded).unwrap();
+                if uri.path()=="/" {
+                    return axum::response::Html("<html><head><meta name='cc-owner-launch-v1'><meta name='cc-workspace-launch-v1'></head></html>").into_response();
+                }
                 if uri.path() == "/web-api/events" {
                     let stream = async_stream::stream! {
                         yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"event: connected\ndata: {}\n\n"));
@@ -95,6 +98,87 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         .unwrap();
     });
     let client = reqwest::Client::new();
+    // A reserved hostname must not serve code from the installation until
+    // its owner has consented on the Router origin.
+    {
+        let c = state.store.conn.lock().await;
+        c.execute("UPDATE installations SET owner_email=NULL,owner_verified_at=NULL,client_activated_at=NULL WHERE id='installation'",[]).unwrap();
+        c.execute("INSERT INTO client_owner_claims VALUES('installation','owner@example.test','pending',datetime('now'))",[]).unwrap();
+    }
+    let landing = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/"))
+        .header("host", "client-alpha.router.test")
+        .send()
+        .await
+        .unwrap();
+    assert!(landing.status().is_redirection(), "{:?}", landing.status());
+    assert_eq!(
+        landing.headers()["location"],
+        "https://router.test/client-activation/?id=installation&client=client-alpha"
+    );
+    let login = client
+        .post(format!("http://{addr}/web-api/auth/password/login"))
+        .header("host", "client-alpha.router.test")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::FORBIDDEN);
+    let consent = |origin: &str, bearer: &str| {
+        client
+            .post(format!("http://{addr}/v1/auth/client-activation"))
+            .header("host", "router.test")
+            .header("origin", origin)
+            .bearer_auth(bearer)
+            .json(
+                &json!({"installationId":"installation","subdomain":"client-alpha","reject":false}),
+            )
+    };
+    assert_eq!(
+        consent("https://router.test", access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE user_sessions SET email_authenticated_at=?1",
+            crate::db::params![now],
+        )
+        .unwrap();
+    assert_eq!(
+        consent("https://client-alpha.router.test", access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        consent("https://router.test", "visitor-access-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let approved = consent("https://router.test", access).send().await.unwrap();
+    assert_eq!(
+        approved.status(),
+        StatusCode::OK,
+        "{}",
+        approved.text().await.unwrap()
+    );
+    assert_eq!(approved.json::<Value>().await.unwrap()["first"], true);
     let nonce = Uuid::new_v4().to_string();
     let input = json!({"installationId":"installation","kind":"console","nonce":nonce});
     assert_eq!(
@@ -136,6 +220,26 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         issue.text().await.unwrap()
     );
     let issued: Value = issue.json().await.unwrap();
+    let handoff = client
+        .post(format!("http://{addr}/web-api/auth/router-launch"))
+        .header("host", "client-alpha.router.test")
+        .header("origin", "https://router.test")
+        .form(&[
+            ("nonce", nonce.as_str()),
+            ("ticket", issued["ticket"].as_str().unwrap()),
+            ("prompt", "first"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(handoff.status(), StatusCode::OK);
+    assert_eq!(handoff.headers()["cache-control"], "private, no-store");
+    let page = handoff.text().await.unwrap();
+    assert!(
+        page.contains("cc-owner-ticket")
+            && page.contains("cc-owner-prompt")
+            && !page.contains("cc-lease-ticket")
+    );
     let exchange = |host: &str| {
         client
             .post(format!("http://{addr}/web-api/auth/router-exchange"))
@@ -169,6 +273,34 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+    let set_password = || {
+        client
+            .post(format!("http://{addr}/web-api/auth/password/set"))
+            .header("host", "client-alpha.router.test")
+            .header(
+                crate::store::client_web_sessions::WINDOW_HEADER,
+                credential["token"].as_str().unwrap(),
+            )
+            .json(&json!({"newPassword":"fixture-only"}))
+    };
+    assert_eq!(
+        set_password().send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE user_sessions SET email_authenticated_at=datetime('now','-11 minutes')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        set_password().send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
     );
     let context = || {
         client

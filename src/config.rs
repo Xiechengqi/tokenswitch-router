@@ -751,6 +751,8 @@ impl fmt::Debug for TelegramBotSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientNotificationSettings {
+    pub offline_enabled: bool,
+    pub registration_enabled: bool,
     pub enabled: bool,
     pub offline_alert_secs: i64,
     pub recovery_stable_secs: i64,
@@ -770,6 +772,8 @@ impl Default for ClientNotificationSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            registration_enabled: true,
+            offline_enabled: true,
             offline_alert_secs: 180,
             recovery_stable_secs: 120,
             cooldown_secs: 30 * 60,
@@ -1092,6 +1096,11 @@ impl Config {
                     .clamp(60, 86400),
             },
             client_notifications: ClientNotificationSettings {
+                offline_enabled: env_bool("TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED", true),
+                registration_enabled: env_bool(
+                    "TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED",
+                    true,
+                ),
                 enabled: env_bool(
                     "TOKENSWITCH_ROUTER_CLIENT_EMAIL_NOTIFICATIONS_ENABLED",
                     true,
@@ -1673,6 +1682,8 @@ TOKENSWITCH_ROUTER_SERVICE_NOTICE_EMAIL_DAILY_LIMIT=50
 TOKENSWITCH_ROUTER_SERVICE_NOTICE_MAX_AGE_SECS=3600
 # Client lifecycle email notifications default to enabled and go to each currently verified owner.
 TOKENSWITCH_ROUTER_CLIENT_EMAIL_NOTIFICATIONS_ENABLED=true
+TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED=true
+TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED=true
 TOKENSWITCH_ROUTER_CLIENT_OFFLINE_ALERT_SECS=180
 TOKENSWITCH_ROUTER_CLIENT_RECOVERY_STABLE_SECS=120
 TOKENSWITCH_ROUTER_CLIENT_ALERT_COOLDOWN_SECS=1800

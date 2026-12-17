@@ -300,3 +300,5 @@ separate and is not versioned here.
 | 0166 | `0166_share_error_history.sql` | Share error history ownership scopes and indexes for status filtering, pagination and expiry |
 | 0167 | `0167_buddy_agent_layers.sql` | CodeBuddy and WorkBuddy routing keys and audit labels, preserving candidates and signature users |
 | 0168 | `0168_codex_images.sql` | Image metering summary on Share request logs, indexed for the image request history filters |
+| 0169 | `0169_client_notification_lanes.sql` | Independent installation and offline notification switches |
+| 0170 | `0170_client_owner_activation.sql` | Separate installation requests from confirmed Client owners |

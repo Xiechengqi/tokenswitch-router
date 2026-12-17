@@ -553,6 +553,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (166, include_str!("../schema/0166_share_error_history.sql")),
     (167, include_str!("../schema/0167_buddy_agent_layers.sql")),
     (168, include_str!("../schema/0168_codex_images.sql")),
+    (
+        169,
+        include_str!("../schema/0169_client_notification_lanes.sql"),
+    ),
+    (
+        170,
+        include_str!("../schema/0170_client_owner_activation.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1458,7 +1466,7 @@ mod tests {
     // Migration 163 stores first-use milestones for Share rentals.
     // Migration 164 stores Client rental milestones.
     // Migration 165 adds Free Share policy, user blocks and events.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 350;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 351;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

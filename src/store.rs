@@ -111,6 +111,7 @@ mod browser_sessions;
 mod client_identities;
 pub use client_identities::ClientIdentityRecoveryRequest;
 pub(crate) mod catalog;
+pub(crate) mod client_activation;
 pub(crate) mod client_chat;
 pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
@@ -3908,7 +3909,11 @@ impl AppStore {
             )));
         }
 
-        let owner_email = verified_installation_owner_email(&installation)?;
+        let pending = client_activation::requested(&tx, &installation.id)?;
+        let owner_email = match &pending {
+            Some(email) => email.clone(),
+            None => verified_installation_owner_email(&installation)?,
+        };
         let tunnel = get_client_tunnel_by_installation(&tx, &input.installation_id)?
             .filter(|tunnel| tunnel.enabled)
             .ok_or_else(|| {
@@ -3922,37 +3927,9 @@ impl AppStore {
             ));
         }
 
-        tx.execute(
-            "UPDATE installations
-             SET client_activated_at = COALESCE(client_activated_at, ?2)
-             WHERE id = ?1",
-            params![installation.id, now.to_rfc3339()],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("activate completed Client failed: {error}"))
-        })?;
-        tx.execute(
-            "UPDATE installation_notification_state
-             SET monitoring_enabled = CASE WHEN last_heartbeat_at IS NOT NULL THEN 1 ELSE 0 END,
-                 updated_at = ?2
-             WHERE installation_id = ?1",
-            params![installation.id, now.to_rfc3339()],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!(
-                "enable activated Client monitoring failed: {error}"
-            ))
-        })?;
-        client_chat::ensure_room_for_verified_owner_tx(&tx, &installation.id, &owner_email, now)?;
-
-        crate::user_notifications::client_event_tx(
-            &tx,
-            &installation.id,
-            "client_registered",
-            0,
-            now,
-        )?;
-
+        if pending.is_none() {
+            client_activation::activate(&tx, &installation, &owner_email, now)?;
+        }
         let snapshot = serde_json::json!({
             "installationId": installation.id,
             "platform": installation.platform,
@@ -3962,11 +3939,13 @@ impl AppStore {
             "setupId": input.setup.setup_id,
             "setupCompletedAt": now,
             "triggerSource": "server_setup",
+            "loginMethods":if pending.is_some(){Some(crate::models::SetupLoginMethods{email:true,password:false})}else{input.setup.login_methods},
+            "serverIp":installation.last_seen_ip,
             "tunnelSubdomain": tunnel.subdomain,
         });
         let legacy_state =
             prepare_legacy_setup_notification_adoption_tx(&tx, &installation.id, now)?;
-        let notifications_enabled = client_notification_runtime_enabled(&tx)?;
+        let notifications_enabled = registration_notifications_enabled(&tx)?;
         let (event_id, notification_status, response_status) = match legacy_state {
             LegacySetupNotificationState::Sent { event_id }
             | LegacySetupNotificationState::InFlight { event_id } => (
@@ -4558,7 +4537,7 @@ impl AppStore {
                         });
                     let event_status = if state.intentional_stop {
                         "suppressed_intentional"
-                    } else if !policy.enabled {
+                    } else if !policy.enabled || !policy.offline_enabled {
                         "suppressed_disabled"
                     } else if !event_allowed_by_cooldown {
                         "suppressed_cooldown"
@@ -4772,7 +4751,12 @@ impl AppStore {
         lane: NotificationLane,
     ) -> Result<NotificationAggregateStats, AppError> {
         let sender = template.sender.as_deref().unwrap_or_default();
-        if !policy.enabled {
+        if !policy.enabled
+            || match lane {
+                NotificationLane::Registration => !policy.registration_enabled,
+                NotificationLane::Offline => !policy.offline_enabled,
+            }
+        {
             return Ok(NotificationAggregateStats::default());
         }
 
@@ -6927,10 +6911,36 @@ impl AppStore {
                 )?;
             }
             return Ok(BindInstallationOwnerEmailResponse {
+                activation_pending: false,
                 ok: true,
                 owner_email: email,
                 owner_verified: true,
                 already_bound: true,
+            });
+        }
+        let requested = client_activation::requested(&conn, &installation.id)?;
+        if requested.as_ref().is_some_and(|v| v != &email) {
+            return Err(AppError::Conflict(
+                "Client has a different pending email".into(),
+            ));
+        }
+        // Once reserved, only the explicit Router decision may promote a claim.
+        if requested.is_some()
+            || (payload.verification_token.is_none()
+                && access_token.is_none_or(|v| v.trim().is_empty()))
+        {
+            conn.execute(
+                "INSERT INTO client_owner_claims(installation_id,email,state,created_at)
+                 VALUES(?1,?2,'pending',datetime('now')) ON CONFLICT(installation_id) DO NOTHING",
+                params![installation.id, email],
+            )
+            .map_err(client_activation::db)?;
+            return Ok(BindInstallationOwnerEmailResponse {
+                ok: true,
+                owner_email: email,
+                owner_verified: false,
+                activation_pending: true,
+                already_bound: requested.is_some(),
             });
         }
         drop(conn);
@@ -6958,11 +6968,13 @@ impl AppStore {
             }
             Some(session.last_used_at)
         } else {
-            // Installation-signed bind: the operator already controls this server instance.
-            Some(now)
+            return Err(AppError::Forbidden("Email verification required".into()));
         };
 
         let conn = self.conn.lock().await;
+        if client_activation::requested(&conn, &installation.id)?.is_some() {
+            return Err(AppError::Conflict("Pending email changed".into()));
+        }
         let changed = conn
             .execute(
                 "UPDATE installations
@@ -7007,6 +7019,7 @@ impl AppStore {
         }
 
         Ok(BindInstallationOwnerEmailResponse {
+            activation_pending: false,
             ok: true,
             owner_email: email,
             owner_verified,
@@ -7018,6 +7031,7 @@ impl AppStore {
         &self,
         input: ChangeInstallationOwnerEmailRequest,
         access_token: Option<&str>,
+        proof: Option<(&Config, &str)>,
     ) -> Result<ChangeInstallationOwnerEmailResponse, AppError> {
         let old_email = normalize_email(&input.old_email)?;
         let new_email = normalize_email(&input.new_email)?;
@@ -7029,6 +7043,11 @@ impl AppStore {
         let access_token = access_token
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        if access_token.is_none() && proof.is_none() {
+            return Err(AppError::Forbidden(
+                "Verify the new owner email before transferring a Client".into(),
+            ));
+        }
         if let Some(access_token) = access_token {
             let session = self
                 .resolve_session_by_access_token(access_token)
@@ -7072,9 +7091,30 @@ impl AppStore {
             ));
         }
 
+        if installation.owner_verified_at.is_none() {
+            return Err(AppError::Forbidden("Client activation required".into()));
+        }
+        drop(conn);
+        if let Some((config, code)) = proof {
+            self.verify_connection_code(config, &new_email, code, &installation.id)
+                .await?;
+        }
+        let conn = self.conn.lock().await;
         let tx = conn
             .transaction()
             .map_err(|e| AppError::Internal(format!("begin owner email change failed: {e}")))?;
+        let current = get_installation(&tx, &input.installation_id)?
+            .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
+        if verified_installation_owner_email(&current)? != old_email
+            || current.public_key != installation.public_key
+        {
+            return Err(AppError::Conflict("Client owner changed".into()));
+        }
+        tx.execute(
+            "DELETE FROM client_owner_claims WHERE installation_id=?1",
+            params![installation.id],
+        )
+        .map_err(client_activation::db)?;
         let new_owner = upsert_user_by_email(&tx, &new_email, now)?;
         let mut market_provider_identity_conflict = None;
         let updated_shares = match rebind_installation_shares_to_owner(
@@ -7355,6 +7395,82 @@ impl AppStore {
         source_kind: &str,
         source_id: &str,
     ) -> Result<VerifyEmailCodeResponse, AppError> {
+        self.consume_email_challenge(
+            config,
+            raw_email,
+            raw_code,
+            source_kind,
+            source_id,
+            |tx, email, now| {
+                let user = upsert_user_by_email(tx, email, now)?;
+                record_verified_email_user(tx, &user.id, now)?;
+                let access_token = generate_secret(48);
+                let refresh_token = generate_secret(64);
+                let access_expires_at = now + Duration::seconds(config.auth_session_ttl_secs);
+                let refresh_expires_at = now + Duration::seconds(config.auth_refresh_ttl_secs);
+                let session = AuthSession {
+                    financial_proof_id: None,
+                    session_id: Uuid::new_v4().to_string(),
+                    user_id: user.id.clone(),
+                    email: user.email.clone(),
+                    auth_source_kind: source_kind.to_string(),
+                    auth_source_id: source_id.to_string(),
+                    access_token_hash: hash_token(&access_token),
+                    refresh_token_hash: hash_token(&refresh_token),
+                    access_expires_at,
+                    refresh_expires_at,
+                    created_at: now,
+                    last_used_at: now,
+                };
+                persist_session(tx, &session)?;
+                password_auth::record_email_login(tx, &session.session_id, now)?;
+                let password = Some(password_auth::session_state(tx, &session.session_id)?);
+                let (api_token, api_token_status) =
+                    ensure_default_user_api_token(tx, &user.id, now)?;
+                Ok(VerifyEmailCodeResponse {
+                    password,
+                    user,
+                    access_token,
+                    refresh_token,
+                    expires_at: access_expires_at,
+                    refresh_expires_at,
+                    api_token,
+                    api_token_prefix: Some(api_token_status.prefix),
+                })
+            },
+        )
+        .await
+    }
+
+    /// A Client password proves control of the host only. Spend one owner's
+    /// installation-bound challenge without creating a second login session.
+    pub(crate) async fn verify_connection_code(
+        &self,
+        config: &Config,
+        email: &str,
+        code: &str,
+        installation: &str,
+    ) -> Result<(), AppError> {
+        self.consume_email_challenge(
+            config,
+            email,
+            code,
+            AUTH_SOURCE_CLIENT_INSTALLATION,
+            installation,
+            |_, _, _| Ok(()),
+        )
+        .await
+    }
+
+    async fn consume_email_challenge<T>(
+        &self,
+        config: &Config,
+        raw_email: &str,
+        raw_code: &str,
+        source_kind: &str,
+        source_id: &str,
+        complete: impl FnOnce(&Connection, &str, DateTime<Utc>) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         let email = normalize_email(raw_email)?;
         let code = raw_code.trim();
         if code.len() != AUTH_CODE_DIGITS || !code.chars().all(|ch| ch.is_ascii_digit()) {
@@ -7443,43 +7559,11 @@ impl AppStore {
             ));
         }
 
-        let user = upsert_user_by_email(&tx, &email, now)?;
-        record_verified_email_user(&tx, &user.id, now)?;
-        let access_token = generate_secret(48);
-        let refresh_token = generate_secret(64);
-        let access_expires_at = now + Duration::seconds(config.auth_session_ttl_secs);
-        let refresh_expires_at = now + Duration::seconds(config.auth_refresh_ttl_secs);
-        let session = AuthSession {
-            financial_proof_id: None,
-            session_id: Uuid::new_v4().to_string(),
-            user_id: user.id.clone(),
-            email: user.email.clone(),
-            auth_source_kind: source_kind.to_string(),
-            auth_source_id: source_id.to_string(),
-            access_token_hash: hash_token(&access_token),
-            refresh_token_hash: hash_token(&refresh_token),
-            access_expires_at,
-            refresh_expires_at,
-            created_at: now,
-            last_used_at: now,
-        };
-        persist_session(&tx, &session)?;
-        password_auth::record_email_login(&tx, &session.session_id, now)?;
-        let password = Some(password_auth::session_state(&tx, &session.session_id)?);
-        let (api_token, api_token_status) = ensure_default_user_api_token(&tx, &user.id, now)?;
+        let result = complete(&tx, &email, now)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit email verification failed: {e}")))?;
 
-        Ok(VerifyEmailCodeResponse {
-            password,
-            user,
-            access_token,
-            refresh_token,
-            expires_at: access_expires_at,
-            refresh_expires_at,
-            api_token,
-            api_token_prefix: Some(api_token_status.prefix),
-        })
+        Ok(result)
     }
 
     pub async fn refresh_session(
@@ -7776,7 +7860,10 @@ impl AppStore {
                 &nonce,
                 &signature,
             )?;
-            let owner_email = verified_installation_owner_email(&installation)?;
+            let owner_email = match client_activation::requested(&conn, &installation.id)? {
+                Some(email) => email,
+                None => verified_installation_owner_email(&installation)?,
+            };
             if requested_owner != owner_email {
                 return Err(AppError::Conflict(
                     "client tunnel owner must match the installation owner".into(),
@@ -8771,6 +8858,29 @@ impl AppStore {
         models.sort();
         models.dedup();
         Ok(models)
+    }
+
+    pub(crate) async fn client_share_matches(
+        &self,
+        installation: &str,
+        id: &str,
+        subdomain: &str,
+        host: &str,
+        owner: &str,
+    ) -> Result<bool, AppError> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shares s
+                JOIN installations i ON i.id=s.installation_id
+                JOIN installation_client_tunnels t ON t.installation_id=i.id AND t.enabled=1
+                WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3
+                AND s.owner_email=?4 COLLATE NOCASE AND s.share_status='active'
+                AND i.owner_verified_at IS NOT NULL AND i.owner_email=?4 COLLATE NOCASE
+                AND t.subdomain=?5)",
+            params![id, installation, subdomain, owner, host],
+            |r| r.get(0),
+        )
+        .map_err(|e| AppError::Internal(format!("check Client Share binding: {e}")))
     }
 
     /// P18: テスト接続用 — Share owner、canonical grants、接続情報を一度に返す。
@@ -18356,6 +18466,12 @@ fn upsert_share_tx(
     model_filters::protect_descriptor(conn, &share)?;
     retire_antigravity_claude(&mut share);
     crate::online_client_market::bind_share(conn, installation_id, &share)?;
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM client_owner_claims WHERE installation_id=?1 AND
+        (state!='legacy' OR (datetime(created_at,'+30 days')<=datetime('now')
+        AND NOT EXISTS(SELECT 1 FROM shares WHERE installation_id=?1 AND share_id=?2)
+        AND NOT EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?1 AND released_at IS NULL))))",params![installation_id,share.share_id],|r|r.get::<_,bool>(0)).map_err(client_activation::db)?{
+        return Err(AppError::Forbidden("Verify Client ownership before publishing a Share".into()));
+    }
     let previous_version: Option<i64> = conn
         .query_row(
             "SELECT share_access_policy_version FROM shares WHERE share_id=?1",
@@ -19992,6 +20108,17 @@ fn client_notification_policy_is_current(
     }))
 }
 
+fn registration_notifications_enabled(conn: &Connection) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT enabled AND registration_enabled FROM client_notification_runtime WHERE id=1",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+    .map_err(|e| AppError::Internal(e.to_string()))
+}
+
 fn client_notification_runtime_enabled(conn: &Connection) -> Result<bool, AppError> {
     conn.query_row(
         "SELECT enabled FROM client_notification_runtime WHERE id = 1",
@@ -20036,7 +20163,7 @@ fn insert_legacy_setup_fallback_tx(
         return Ok(());
     }
 
-    let notifications_enabled = client_notification_runtime_enabled(conn)?;
+    let notifications_enabled = registration_notifications_enabled(conn)?;
     let status = if notifications_enabled {
         "awaiting_setup"
     } else {
@@ -20140,9 +20267,7 @@ fn activate_legacy_setup_fallback_events_tx(
                    AND EXISTS (
                        SELECT 1 FROM installations i
                        WHERE i.id = e.installation_id
-                         AND i.owner_verified_at IS NOT NULL
-                         AND i.owner_email IS NOT NULL
-                         AND TRIM(i.owner_email) != ''
+                         AND (SELECT email FROM client_registration_addresses WHERE id=i.id) IS NOT NULL
                    )
                    AND EXISTS (
                        SELECT 1 FROM installation_client_tunnels ict
@@ -20600,6 +20725,33 @@ fn sync_client_notification_runtime_tx(
         AppError::Internal(format!("update client notification activation failed: {error}"))
     })?;
 
+    conn.execute(
+        "UPDATE client_notification_runtime SET registration_enabled=?1, offline_enabled=?2 WHERE id=1",
+        params![policy.registration_enabled,policy.offline_enabled],
+    ).map_err(|e|AppError::Internal(format!("update notification switches: {e}")))?;
+    for (lane, enabled) in [
+        (NotificationLane::Offline, policy.offline_enabled),
+        (NotificationLane::Registration, policy.registration_enabled),
+    ] {
+        if enabled || !policy.enabled {
+            continue;
+        }
+        let events = format!(
+            "UPDATE client_notification_events AS e SET status='suppressed_disabled', suppression_reason='notifications disabled',updated_at=?1 WHERE status IN ('pending','batched','awaiting_owner','awaiting_setup') AND {}",
+            lane.event_sql_predicate()
+        );
+        stats.suppressed_disabled +=
+            conn.execute(&events, params![timestamp])
+                .map_err(|e| AppError::Internal(e.to_string()))? as u64;
+        conn.execute(
+            "UPDATE notification_deliveries
+             SET status='suppressed_disabled', error_message='notifications disabled',
+                 next_attempt_at=NULL, claim_owner=NULL, claim_expires_at=NULL, updated_at=?1
+             WHERE notification_lane=?2 AND status IN ('pending','retry','blocked_config','claimed')",
+            params![timestamp,lane.as_str()],
+        ).map_err(|e|AppError::Internal(format!("disable notification lane: {e}")))?;
+    }
+
     if let Some(bark) = template.map(|value| &value.bark) {
         crate::bark::sync_provider_configuration_tx(
             conn,
@@ -20948,6 +21100,7 @@ fn notification_batch_is_authorized_for_current_owner(
         .query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE
+                        WHEN e.kind='client_registered' AND (SELECT email FROM client_registration_addresses WHERE id=e.installation_id)=lower(?2) THEN 1
                         WHEN i.owner_verified_at IS NOT NULL
                          AND i.lifecycle = 'active'
                          AND i.owner_email IS NOT NULL
@@ -21226,7 +21379,8 @@ fn load_pending_notification_events(
     let mut statement = conn
         .prepare(&format!(
             "SELECT e.id, e.kind, e.installation_id, e.occurred_at, e.snapshot_json,
-                    CASE WHEN i.owner_verified_at IS NOT NULL
+                    CASE WHEN e.kind='client_registered' THEN (SELECT email FROM client_registration_addresses WHERE id=e.installation_id)
+                               WHEN i.owner_verified_at IS NOT NULL
                                AND i.owner_email IS NOT NULL
                                AND TRIM(i.owner_email) != ''
                          THEN LOWER(i.owner_email) ELSE NULL END,
@@ -21308,7 +21462,7 @@ fn load_incident_clients(
 ) -> Result<Vec<DigestEmailClient>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT e.installation_id, ict.subdomain
+            "SELECT e.installation_id, ict.subdomain, e.snapshot_json
              FROM client_notification_events e
              LEFT JOIN installations i ON i.id = e.installation_id
              LEFT JOIN installation_client_tunnels ict
@@ -21339,6 +21493,10 @@ fn load_incident_clients(
             let installation_id = row.get::<_, String>(0)?;
             let subdomain = row.get::<_, Option<String>>(1)?;
             Ok(DigestEmailClient {
+                login_methods: serde_json::from_str(&row.get::<_, String>(2)?)
+                    .ok()
+                    .as_ref()
+                    .and_then(setup_login_methods),
                 installation_id,
                 client_url: notification_client_url(dashboard_url, subdomain.as_deref()),
             })
@@ -21355,6 +21513,10 @@ fn notification_snapshot_string(snapshot: &serde_json::Value, key: &str) -> Opti
         .get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
+}
+
+fn setup_login_methods(snapshot: &serde_json::Value) -> Option<crate::models::SetupLoginMethods> {
+    serde_json::from_value(snapshot.get("loginMethods")?.clone()).ok()
 }
 
 fn notification_client_url(dashboard_url: &str, subdomain: Option<&str>) -> Option<String> {
@@ -21433,6 +21595,8 @@ fn render_client_notification_batch(
         let client_url = notification_client_url(dashboard_url, tunnel_subdomain);
         return match first.kind.as_str() {
             "client_registered" => Ok(render_registration_email(&RegistrationEmailData {
+                server_ip: notification_snapshot_string(&first.snapshot, "serverIp"),
+                login_methods: setup_login_methods(&first.snapshot),
                 installation_id: first.installation_id.clone(),
                 platform: notification_snapshot_string(&first.snapshot, "platform")
                     .unwrap_or_else(|| "unknown".into()),
@@ -21480,6 +21644,7 @@ fn render_client_notification_batch(
         clients: events
             .iter()
             .map(|event| DigestEmailClient {
+                login_methods: setup_login_methods(&event.snapshot),
                 installation_id: event.installation_id.clone(),
                 client_url: notification_client_url(
                     dashboard_url,
@@ -21861,7 +22026,7 @@ fn materialize_offline_events_before_cleanup_tx(
     };
     let notifications_enabled =
         conn.query_row(
-            "SELECT enabled FROM client_notification_runtime WHERE id = 1",
+            "SELECT enabled AND offline_enabled FROM client_notification_runtime WHERE id = 1",
             [],
             |row| row.get::<_, i64>(0),
         )
@@ -28832,7 +28997,7 @@ fn validate_request_nonce(nonce: &str) -> Result<(), AppError> {
 fn validate_installation_setup_completed_payload(
     payload: &InstallationSetupCompletedPayload,
 ) -> Result<(), AppError> {
-    if !matches!(payload.protocol_version, 1 | 2) {
+    if !matches!(payload.protocol_version, 1..=3) {
         return Err(AppError::BadRequest(
             "unsupported installation setup completion protocol version".into(),
         ));
@@ -28848,6 +29013,20 @@ fn validate_installation_setup_completed_payload(
         ));
     }
 
+    if payload.protocol_version == 3 {
+        return if payload.password_hint.is_none()
+            && payload.login_methods.is_some_and(|m| m.email || m.password)
+        {
+            Ok(())
+        } else {
+            Err(AppError::BadRequest(
+                "setup v3 requires loginMethods and no hint".into(),
+            ))
+        };
+    }
+    if payload.login_methods.is_some() {
+        return Err(AppError::BadRequest("unexpected loginMethods".into()));
+    }
     if payload.protocol_version == 2 {
         return if payload.password_hint.is_none() {
             Ok(())
@@ -33215,7 +33394,7 @@ pub(crate) mod tests {
         (store, config)
     }
 
-    async fn insert_test_login_challenge(
+    pub(crate) async fn insert_test_login_challenge(
         store: &AppStore,
         config: &Config,
         email: &str,
@@ -42996,7 +43175,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    async fn insert_signed_installation(store: &AppStore, installation_id: &str) -> SigningKey {
+    pub(crate) async fn insert_signed_installation(
+        store: &AppStore,
+        installation_id: &str,
+    ) -> SigningKey {
         let signing_key = SigningKey::generate(&mut OsRng);
         let public_key = base64::engine::general_purpose::STANDARD
             .encode(signing_key.verifying_key().to_bytes());
@@ -43888,7 +44070,11 @@ pub(crate) mod tests {
         }
     }
 
-    async fn insert_setup_client_tunnel(store: &AppStore, installation_id: &str, subdomain: &str) {
+    pub(crate) async fn insert_setup_client_tunnel(
+        store: &AppStore,
+        installation_id: &str,
+        subdomain: &str,
+    ) {
         let now = Utc::now().to_rfc3339();
         let conn = store.conn.lock().await;
         conn.execute(
@@ -43947,6 +44133,7 @@ pub(crate) mod tests {
     ) -> InstallationSetupCompletedPayload {
         InstallationSetupCompletedPayload {
             protocol_version: 1,
+            login_methods: None,
             setup_id: setup_id.into(),
             password_hint: Some(password_hint.into()),
         }
@@ -44385,6 +44572,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setup_completed_v3_signature_matches_client() {
+        let payload: InstallationSetupCompletedPayload =
+            serde_json::from_value(serde_json::json!({
+                "protocolVersion":3,"setupId":"123e4567-e89b-42d3-a456-426614174000",
+                "loginMethods":{"email":true,"password":false}
+            }))
+            .unwrap();
+        validate_installation_setup_completed_payload(&payload).unwrap();
+        assert_eq!(
+            sign_test_payload(
+                &SigningKey::from_bytes(&[7_u8; 32]),
+                "fixture-installation",
+                payload.signing_action(),
+                &payload,
+                1_700_000_000_789,
+                "fixture-setup-123"
+            ),
+            "ieeZdwNI675fZ6qYlOfCR/fKE395z0FTD5j3Yp1SVBAJZ8SD2mEV5OqThYn6JvpCBfmEvfu2g+OidEOo7KwMCw=="
+        );
+    }
+
+    #[test]
     fn setup_completed_response_statuses_are_stable() {
         for (status, expected) in [
             (InstallationSetupCompletedStatus::Queued, "queued"),
@@ -44409,8 +44618,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn client_becomes_visible_only_after_setup_completion() {
-        let (store, config) = setup_store("client-activation-boundary").await;
+    async fn client_becomes_visible_only_after_owner_activation() {
+        let config = enabled_notification_config("client-activation-boundary");
+        let store = AppStore::new(&config).unwrap();
         let signing_key = SigningKey::generate(&mut OsRng);
         let registered = register_with_key(&store, &signing_key, "1.0.0").await;
         let installation_id = registered.installation_id;
@@ -44457,7 +44667,7 @@ pub(crate) mod tests {
                 .await
                 .expect("bind pre-activation owner idempotently");
             assert_eq!(bound.already_bound, attempt != 0);
-            assert!(bound.owner_verified);
+            assert!(!bound.owner_verified && bound.activation_pending);
         }
 
         claim_setup_client_tunnel(
@@ -44488,6 +44698,7 @@ pub(crate) mod tests {
                 &installation_id,
                 InstallationSetupCompletedPayload {
                     protocol_version: 2,
+                    login_methods: None,
                     setup_id: Uuid::new_v4().to_string(),
                     password_hint: None,
                 },
@@ -44497,6 +44708,58 @@ pub(crate) mod tests {
             .await
             .expect("complete Client setup");
 
+        store
+            .aggregate_client_notification_batches(
+                &notification_policy(&config),
+                &notification_template(),
+                Utc::now() + Duration::minutes(2),
+            )
+            .await
+            .unwrap();
+        {
+            let conn = store.conn.lock().await;
+            let body: String = conn
+                .query_row(
+                    "SELECT text_body FROM notification_deliveries LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                body.contains("activationclient.router.example.com")
+                    && body.contains("verification code")
+            );
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE client_owner_claims SET state='rejected' WHERE installation_id=?1",
+                params![installation_id],
+            )
+            .unwrap();
+            assert!(client_activation::requested(&tx, &installation_id).is_err());
+        }
+        assert!(store.list_all_installation_ids().await.unwrap().is_empty());
+        assert!(
+            store
+                .client_tunnel_owner_email("activationclient")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        {
+            let conn = store.conn.lock().await;
+            assert!(
+                client_activation::decide(
+                    &conn,
+                    &installation_id,
+                    "activationclient",
+                    "other@example.com",
+                    false
+                )
+                .is_err()
+            );
+            client_activation::decide(&conn, &installation_id, "activationclient", email, false)
+                .unwrap();
+        }
         assert_eq!(
             store.list_all_installation_ids().await.unwrap(),
             vec![installation_id.clone()]
@@ -44579,6 +44842,7 @@ pub(crate) mod tests {
             installation_id,
             InstallationSetupCompletedPayload {
                 protocol_version: 2,
+                login_methods: None,
                 setup_id: setup_id.clone(),
                 password_hint: None,
             },
@@ -44628,7 +44892,7 @@ pub(crate) mod tests {
             assert!(body.contains("https://setupclient.router.example.com/"));
             assert!(!body.contains("Web password hint"));
             assert!(!body.contains("p******w"));
-            assert!(body.contains("Open Router dashboard"));
+            assert!(body.contains("Open my Client"));
             assert!(!body.contains("这不是完整密码"));
             assert!(!body.contains("Web 密码提示"));
         }
@@ -44692,6 +44956,61 @@ pub(crate) mod tests {
         assert!(!admin_json.contains("textBody"));
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn setup_completed_v3_delivers_login_instructions_with_offline_alerts_disabled() {
+        let mut config = enabled_notification_config("setup-v3");
+        config.client_notifications.offline_enabled = false;
+        let store = AppStore::new(&config).unwrap();
+        let installation = "setup-v3";
+        let signing = insert_signed_installation(&store, installation).await;
+        insert_setup_client_tunnel(&store, installation, "figode").await;
+        let setup = InstallationSetupCompletedPayload {
+            protocol_version: 3,
+            setup_id: Uuid::new_v4().to_string(),
+            password_hint: None,
+            login_methods: Some(crate::models::SetupLoginMethods {
+                email: true,
+                password: false,
+            }),
+        };
+        let request = signed_setup_completed_request(
+            &signing,
+            installation,
+            setup,
+            Utc::now().timestamp_millis(),
+            "setup-v3-notification",
+        );
+        assert_eq!(
+            store
+                .complete_installation_setup(request)
+                .await
+                .unwrap()
+                .status,
+            InstallationSetupCompletedStatus::Queued
+        );
+        store
+            .aggregate_client_notification_batches(
+                &notification_policy(&config),
+                &notification_template(),
+                Utc::now() + Duration::minutes(2),
+            )
+            .await
+            .unwrap();
+        let conn = store.conn.lock().await;
+        let body: String = conn
+            .query_row(
+                "SELECT text_body FROM notification_deliveries LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            body.contains("verification code")
+                && body.contains("https://figode.router.example.com/")
+        );
+        assert!(!body.contains("password"));
     }
 
     #[tokio::test]
@@ -54005,7 +54324,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_owner_binding_trusts_installation_signature() {
+    async fn bootstrap_signature_reserves_tunnel_but_not_account() {
         let config = enabled_notification_config("bootstrap-owner-installation-trust");
         let store = AppStore::new(&config).expect("create store");
         let installation_id = "inst-bootstrap-owner";
@@ -54051,7 +54370,7 @@ pub(crate) mod tests {
             .await
             .expect("bootstrap owner address");
         assert!(!bootstrap.already_bound);
-        assert!(bootstrap.owner_verified);
+        assert!(!bootstrap.owner_verified && bootstrap.activation_pending);
 
         let status_timestamp_ms = timestamp_ms + 1;
         let status_nonce = Uuid::new_v4().to_string();
@@ -54072,8 +54391,8 @@ pub(crate) mod tests {
             })
             .await
             .expect("read bootstrap owner status");
-        assert_eq!(status.owner_email.as_deref(), Some(email));
-        assert!(status.owner_verified);
+        assert!(status.owner_email.is_none());
+        assert!(!status.owner_verified);
 
         let tunnel = ClientTunnelConfig {
             owner_email: email.into(),
@@ -54108,6 +54427,18 @@ pub(crate) mod tests {
             .await
             .expect("verified bootstrap owner can claim client tunnel");
 
+        {
+            let c = store.conn.lock().await;
+            assert!(
+                client_activation::decide(&c, installation_id, "bootstrap-client", email, true)
+                    .unwrap()
+            );
+            assert!(
+                client_activation::decide(&c, installation_id, "bootstrap-client", email, false)
+                    .is_err()
+            );
+        }
+        assert!(store.activation_gate(installation_id, true).await.is_err());
         let _ = std::fs::remove_file(&config.database.path);
     }
 
@@ -54528,6 +54859,7 @@ pub(crate) mod tests {
                     signature,
                 },
                 Some(access_token),
+                None,
             )
             .await
             .expect("change owner email");
@@ -54592,7 +54924,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn change_installation_owner_email_accepts_installation_signature_only() {
+    async fn change_installation_owner_email_rejects_installation_signature_only() {
         let (store, config) = setup_store("change-owner-installation-only").await;
         let installation_id = "inst-change-owner-installation";
         let signing_key = insert_signed_installation(&store, installation_id).await;
@@ -54632,19 +54964,11 @@ pub(crate) mod tests {
                     signature,
                 },
                 None,
+                None,
             )
             .await
-            .expect("installation-signed owner change");
-
-        assert!(response.ok);
-        assert_eq!(response.old_email, old_email);
-        assert_eq!(response.new_email, new_email);
-        let conn = store.conn.lock().await;
-        assert_eq!(
-            get_installation_owner_email(&conn, installation_id).expect("owner email"),
-            Some(new_email.into())
-        );
-        drop(conn);
+            .unwrap_err();
+        assert!(matches!(response, AppError::Forbidden(_)));
         let _ = std::fs::remove_file(&config.database.path);
     }
 

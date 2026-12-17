@@ -29,7 +29,7 @@ const frontendOccurrences = [...frontendBlock[1].matchAll(/"(TOKENSWITCH_ROUTER_
 const frontendKeys = [...new Set(frontendOccurrences)].sort();
 
 const errors = [];
-if (schemaKeys.length !== 136) errors.push(`expected 136 Settings fields, found ${schemaKeys.length}`);
+if (schemaKeys.length !== 138) errors.push(`expected 138 Settings fields, found ${schemaKeys.length}`);
 for (const [label, occurrences, unique] of [
   ["Settings schema", schemaKeyOccurrences, schemaKeys],
   ["default env", defaultEnvOccurrences, defaultEnvKeys],

@@ -177,6 +177,16 @@ impl AppStore {
         )
         .map_err(|e| AppError::Internal(format!("read Client rental: {e}")))
     }
+    pub(super) async fn window_session_id(&self, token: &str, id: &str) -> Option<String> {
+        let mut windows = self.client_web_sessions.lock().await;
+        windows.prune();
+        windows
+            .sessions
+            .get(&hash_token(token))
+            .filter(|g| g.delegate && g.installation_id == id)
+            .map(|g| g.session_id.clone())
+    }
+
     async fn client_window_target(
         &self,
         installation_id: &str,
@@ -509,11 +519,18 @@ async fn lease_open(
 
 // The cross-origin form is accepted only from the Router's own origin. The
 // credential never reaches the Client backend. Its same-origin UI redeems it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchRequest {
+    ticket: String,
+    nonce: String,
+    prompt: Option<String>,
+}
 async fn launch(
     State(state): State<crate::ServerState>,
     peer: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
-    axum::Form(input): axum::Form<ExchangeRequest>,
+    axum::Form(input): axum::Form<LaunchRequest>,
 ) -> Result<Response, AppError> {
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&state.config.web_origin())
         || input.ticket.len() != 48
@@ -531,8 +548,13 @@ async fn launch(
         .get(&hash_token(&input.ticket))
         .cloned()
         .ok_or_else(|| AppError::Unauthorized("workspace ticket expired".into()))?;
-    if grant.terminal
-        || !grant.binding_epoch.starts_with("lease:")
+    let owner = input.prompt.is_some();
+    if owner != grant.terminal
+        || grant.binding_epoch.starts_with("lease:") == owner
+        || !matches!(
+            input.prompt.as_deref(),
+            None | Some("first" | "password" | "none")
+        )
         || grant.nonce != input.nonce
         || !host_matches(&state.config, &headers, &grant.subdomain)
     {
@@ -553,6 +575,9 @@ async fn launch(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let page = std::str::from_utf8(&bytes).map_err(|e| AppError::Internal(e.to_string()))?;
+    if owner && !page.contains("cc-owner-launch-v1") {
+        return Ok(axum::response::Redirect::to("/").into_response());
+    }
     if !page.contains("cc-workspace-launch-v1") {
         return Ok(axum::response::Redirect::to(&format!(
             "{}/client-market/?embeddedLease={}",
@@ -561,10 +586,17 @@ async fn launch(
         ))
         .into_response());
     }
-    let launch = format!(
-        r#"<head><base href="/"><meta name="cc-lease-ticket" content="{}"><meta name="cc-lease-nonce" content="{}">"#,
-        input.ticket, grant.nonce
-    );
+    let launch = if let Some(prompt) = input.prompt {
+        format!(
+            r#"<head><base href="/"><meta name="cc-owner-ticket" content="{}"><meta name="cc-owner-nonce" content="{}"><meta name="cc-owner-prompt" content="{}">"#,
+            input.ticket, grant.nonce, prompt
+        )
+    } else {
+        format!(
+            r#"<head><base href="/"><meta name="cc-lease-ticket" content="{}"><meta name="cc-lease-nonce" content="{}">"#,
+            input.ticket, grant.nonce
+        )
+    };
     Ok((
         [
             (header::CACHE_CONTROL, "private, no-store"),
@@ -579,7 +611,7 @@ async fn renew(
     State(state): State<crate::ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let (next, expires) = rotate_lease_window(&state.store, &state.config, &headers).await?;
+    let (next, expires) = rotate_client_window(&state.store, &state.config, &headers).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({"token":next,"expiresAt":expires})),
@@ -587,7 +619,7 @@ async fn renew(
         .into_response())
 }
 
-async fn rotate_lease_window(
+async fn rotate_client_window(
     store: &AppStore,
     config: &Config,
     headers: &HeaderMap,
@@ -606,8 +638,8 @@ async fn rotate_lease_window(
         .get(&key)
         .cloned()
         .ok_or_else(|| AppError::Unauthorized("workspace session expired".into()))?;
-    if grant.terminal
-        || !grant.binding_epoch.starts_with("lease:")
+    if !grant.delegate
+        || grant.terminal == grant.binding_epoch.starts_with("lease:")
         || !host_matches(config, headers, &grant.subdomain)
         || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
             != Some(origin_for(config, &grant.subdomain)?.as_str())
@@ -807,18 +839,57 @@ mod tests {
     #[tokio::test]
     async fn only_the_active_tenant_counts_as_tenant() {
         let (store, _, _) = fixture().await;
-        assert!(!store.is_installation_tenant("installation", "buyer").await.unwrap());
+        assert!(
+            !store
+                .is_installation_tenant("installation", "buyer")
+                .await
+                .unwrap()
+        );
         {
             let c = store.conn.lock().await;
             c.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,updated_at) VALUES('installation','owner','owner@example.test','listed',1,1,0,0)",[]).unwrap();
-            crate::test_support::online_lease(&c, "rental", "installation", "owner", "buyer", "2026-11-26T00:00:00Z");
-            c.execute("UPDATE online_client_leases SET released_at=NULL WHERE id='rental'", []).unwrap();
+            crate::test_support::online_lease(
+                &c,
+                "rental",
+                "installation",
+                "owner",
+                "buyer",
+                "2026-11-26T00:00:00Z",
+            );
+            c.execute(
+                "UPDATE online_client_leases SET released_at=NULL WHERE id='rental'",
+                [],
+            )
+            .unwrap();
         }
-        assert!(store.is_installation_tenant("installation", "buyer").await.unwrap());
-        assert!(!store.is_installation_tenant("installation", "owner").await.unwrap());
+        assert!(
+            store
+                .is_installation_tenant("installation", "buyer")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_installation_tenant("installation", "owner")
+                .await
+                .unwrap()
+        );
         // A lease still starting does not make the buyer the tenant yet.
-        store.conn.lock().await.execute("UPDATE online_client_leases SET state='starting' WHERE id='rental'", []).unwrap();
-        assert!(!store.is_installation_tenant("installation", "buyer").await.unwrap());
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE online_client_leases SET state='starting' WHERE id='rental'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .is_installation_tenant("installation", "buyer")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -880,17 +951,17 @@ mod tests {
             header::ORIGIN,
             "https://rent-test.router.test".parse().unwrap(),
         );
-        assert!(rotate_lease_window(&store, &config, &h).await.is_err());
+        assert!(rotate_client_window(&store, &config, &h).await.is_err());
         h.insert(header::HOST, "rent-test.router.test".parse().unwrap());
         h.insert(header::ORIGIN, "https://other.router.test".parse().unwrap());
-        assert!(rotate_lease_window(&store, &config, &h).await.is_err());
+        assert!(rotate_client_window(&store, &config, &h).await.is_err());
         h.insert(
             header::ORIGIN,
             "https://rent-test.router.test".parse().unwrap(),
         );
         let (a, b) = tokio::join!(
-            rotate_lease_window(&store, &config, &h),
-            rotate_lease_window(&store, &config, &h)
+            rotate_client_window(&store, &config, &h),
+            rotate_client_window(&store, &config, &h)
         );
         assert_ne!(a.is_ok(), b.is_ok());
         let (token, expires) = a.or(b).unwrap();
@@ -917,7 +988,7 @@ mod tests {
             .execute("UPDATE online_client_leases SET state='ending'", [])
             .unwrap();
         assert!(store.validate_window(&grant).await.is_err());
-        assert!(rotate_lease_window(&store, &config, &h).await.is_err());
+        assert!(rotate_client_window(&store, &config, &h).await.is_err());
         let conn = store.conn.lock().await;
         conn.execute("UPDATE online_client_leases SET state='active'", [])
             .unwrap();
@@ -927,7 +998,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        assert!(rotate_lease_window(&store, &config, &h).await.is_err());
+        assert!(rotate_client_window(&store, &config, &h).await.is_err());
     }
 
     #[tokio::test]

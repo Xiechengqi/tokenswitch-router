@@ -34,37 +34,50 @@ help_flags='--password-stdin --no-password'
 exercise --client-subdomain node123 --disable-web-terminal
 [[ $DISABLE_WEB_TERMINAL == 1 && ! -s "$temp/input" ]]
 diff -u <(printf '%s\n' init --router-url https://router.example --owner-email "${base[1]}" --client-subdomain node123 --no-password) "$temp/argv"
-exercise --password-stdin <<<"$secret" >"$temp/log"
-diff -u <(printf '%s\n' "$secret") "$temp/input"
-grep -qx -- --password-stdin "$temp/argv"
-! grep -Fq "$secret" "$temp/log" "$temp/argv" || exit 1
-exercise "$secret" node123 disableWebTerminal >"$temp/log"
-[[ $DISABLE_WEB_TERMINAL == 1 && $CLIENT_SUBDOMAIN == node123 ]]
-diff -u <(printf '%s\n' "$secret") "$temp/input"
-! grep -Fq "$secret" "$temp/log" "$temp/argv" || exit 1
-
-for invalid in '' 'web登录密码' ' web-login-password ' '[Web_Login_Password]' short --unknown-flag; do
-  reject "$invalid"
-  if [[ $invalid != --* ]]; then reject --password-stdin <<<"$invalid"; fi
-done
-reject --password-stdin </dev/null
-reject "$secret" --password-stdin <<<"$secret"
+reject --set-password
+reject --password-stdin <<<"$secret"
+reject "$secret" node123 disableWebTerminal
+reject --password "$secret"
+reject --unknown-flag
 reject --client-subdomain
 reject --client-subdomain foo --client-subdomain bar
 reject --client-subdomain 'bad domain'
-# The curl | bash form cannot also use stdin to read a password.
-if bash -s -- "${base[@]}" --password-stdin <install-client.sh >"$temp/log"; then exit 1; fi
-grep -q 'Download the script' "$temp/log"
-
 help_flags='--password-stdin'
-exercise >"$temp/log"
-grep -Eq '^[0-9a-f]{64}$' "$temp/input"
-grep -qx -- --password-stdin "$temp/argv"
-! grep -Fqf "$temp/input" "$temp/log" "$temp/argv" || exit 1
-cp "$temp/input" "$temp/previous"
-exercise >/dev/null
-! cmp -s "$temp/input" "$temp/previous" || exit 1
-help_flags='--password'
 reject
-reject "$secret"
+summary_client() {
+  if [[ "$*" == 'init --help' ]]; then echo '--install-summary --no-password --password-stdin'; return; fi
+  if [[ "$*" == 'config installation-status' ]]; then echo queued; return; fi
+  [[ "$*" == *--install-summary* ]]
+  cat >"$temp/input"
+  echo 'clientUrl=https://figode.router.example/'
+  echo "claimStatus=${test_claim:-claimed}"
+  echo 'notificationStatus=pending'
+  [[ "$*" == *--no-password* ]]
+}
+client_service_running() { return 0; }
+curl() {
+  [[ "${!#}" == 'https://figode.router.example/web-api/auth/methods' ]] || return 1
+  echo '{"methods":["email"],"activationPending":true}'
+}
+SERVICE_MANAGER=mock
+for mode in off; do
+  parse_install_args https://router.example OWNER@example.com
+
+  prepare_init summary_client
+  run_init summary_client >"$temp/log"
+  print_install_summary >>"$temp/log"
+  grep -q 'https://figode.router.example/' "$temp/log"
+  grep -q '已就绪' "$temp/log"
+  grep -q 'Router 已接收通知请求' "$temp/log"
+  grep -q '验证码' "$temp/log"
+  ! grep -Fq "$secret" "$temp/log" || exit 1
+  [[ ! -v INSTALL_PASSWORD && ! -v DISPLAY_PASSWORD ]]
+done
+test_claim=skipped
+parse_install_args https://router.example OWNER@example.com
+prepare_init summary_client
+run_init summary_client >"$temp/log"
+print_install_summary >>"$temp/log"
+grep -q '域名尚未绑定' "$temp/log"
+! grep -q 'figode.router.example' "$temp/log" || exit 1
 echo 'Client installer contracts passed'

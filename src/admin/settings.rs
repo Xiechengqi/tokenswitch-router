@@ -1496,6 +1496,32 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         tier: SettingsTier::Essential,
     },
     SettingsField {
+        key: "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED",
+        label: "Client offline alerts",
+        group: "Client notifications",
+        field_type: FieldType::Bool,
+        required: false,
+        restart_required: false,
+        default: Some("true"),
+        description: "Notify the verified owner when a Client goes offline.",
+        placeholder: None,
+        dynamic_group: Some(DynamicGroup::ClientNotifications),
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
+        key: "TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED",
+        label: "Client installation email",
+        group: "Client notifications",
+        field_type: FieldType::Bool,
+        required: false,
+        restart_required: false,
+        default: Some("true"),
+        description: "Send the Client URL and sign-in instructions to the verified owner after installation.",
+        placeholder: None,
+        dynamic_group: Some(DynamicGroup::ClientNotifications),
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
         key: "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_ALERT_SECS",
         label: "Offline confirmation (seconds)",
         group: "Client notifications",
@@ -2728,7 +2754,9 @@ fn dependencies_for_field(key: &str) -> Vec<FieldDependency> {
         | "TOKENSWITCH_ROUTER_DB_SYNC_INTERVAL_SECS" => {
             Some(("TOKENSWITCH_ROUTER_DB_MODE", "turso"))
         }
-        "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_ALERT_SECS"
+        "TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED"
+        | "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED"
+        | "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_ALERT_SECS"
         | "TOKENSWITCH_ROUTER_CLIENT_RECOVERY_STABLE_SECS"
         | "TOKENSWITCH_ROUTER_CLIENT_ALERT_COOLDOWN_SECS"
         | "TOKENSWITCH_ROUTER_CLIENT_ALERT_BATCH_WINDOW_SECS"
@@ -3027,6 +3055,15 @@ fn dynamic_effective_value(
             Some(dynamic.server_log_public_enabled.to_string())
         }
         "TOKENSWITCH_ROUTER_CLIENT_SERVER_RELEASE" => Some(dynamic.client_server_release.clone()),
+        "TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED" => Some(
+            dynamic
+                .client_notifications
+                .registration_enabled
+                .to_string(),
+        ),
+        "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED" => {
+            Some(dynamic.client_notifications.offline_enabled.to_string())
+        }
         "TOKENSWITCH_ROUTER_CLIENT_EMAIL_NOTIFICATIONS_ENABLED" => {
             Some(dynamic.client_notifications.enabled.to_string())
         }
@@ -4853,6 +4890,14 @@ pub fn apply_updates_to_dynamic(
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_else(|| "action".into());
             }
+            "TOKENSWITCH_ROUTER_CLIENT_REGISTRATION_EMAIL_ENABLED" => {
+                current.client_notifications.registration_enabled =
+                    value.map(parse_bool_truthy).unwrap_or(true)
+            }
+            "TOKENSWITCH_ROUTER_CLIENT_OFFLINE_EMAIL_ENABLED" => {
+                current.client_notifications.offline_enabled =
+                    value.map(parse_bool_truthy).unwrap_or(true)
+            }
             "TOKENSWITCH_ROUTER_CLIENT_EMAIL_NOTIFICATIONS_ENABLED" => {
                 current.client_notifications.enabled = value.map(parse_bool_truthy).unwrap_or(true);
             }
@@ -6127,8 +6172,8 @@ mod tests {
     #[test]
     fn settings_contract_places_every_field_in_one_section() {
         let schema = schema_response();
-        assert_eq!(SETTINGS_FIELDS.len(), 136);
-        assert_eq!(schema.fields.len(), 136);
+        assert_eq!(SETTINGS_FIELDS.len(), 138);
+        assert_eq!(schema.fields.len(), 138);
         assert_eq!(schema.categories.len(), SettingsCategory::ALL.len());
         assert!(
             SETTINGS_FIELDS

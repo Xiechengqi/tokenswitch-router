@@ -1,3 +1,4 @@
+mod client_connection;
 pub(crate) mod image_previews;
 mod web_capacity;
 use axum::body::Body;
@@ -4766,6 +4767,51 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 }
             }
         }
+        if !signed_health && alias.is_none() {
+            if let Some(id) = route.installation_id() {
+                let root = method == axum::http::Method::GET
+                    && path == "/"
+                    && !parts
+                        .uri
+                        .query()
+                        .is_some_and(|q| q.split('&').any(|v| v == "embed=1"));
+                let gate = state.store.activation_gate(id, root).await;
+                let activation = match gate {
+                    Ok(v) => v,
+                    Err(e) => return e.into_response(),
+                };
+                if activation || (root && parts.uri.query() == Some("verify-password=1")) {
+                    if root {
+                        let url = format!(
+                            "{}/client-activation/?id={}&client={}{}",
+                            state.config.web_origin(),
+                            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>(),
+                            route.subdomain,
+                            if parts.uri.query() == Some("verify-password=1") {
+                                "&password=1"
+                            } else {
+                                ""
+                            }
+                        );
+                        return (
+                            [(header::CACHE_CONTROL, "no-store")],
+                            axum::response::Redirect::to(&url),
+                        )
+                            .into_response();
+                    }
+                    if path == "/web-api/auth/methods" && method == axum::http::Method::GET {
+                        return (
+                            [(header::CACHE_CONTROL, "no-store")],
+                            axum::Json(
+                                serde_json::json!({"methods":["email"],"activationPending":true}),
+                            ),
+                        )
+                            .into_response();
+                    }
+                    return simple_response(StatusCode::FORBIDDEN, "client-activation-required");
+                }
+            }
+        }
         client_web_session = match state
             .store
             .client_window_principal(
@@ -4983,6 +5029,47 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 }
             }
         }
+    }
+    if route.is_client_web()
+        && matches!(
+            path.as_str(),
+            "/web-api/auth/password/set" | "/web-api/auth/password/change" | "/api/auth/password"
+        )
+    {
+        let (Some(id), Some((email, _)), None) = (
+            route.installation_id(),
+            client_web_session.as_ref(),
+            alias.as_ref(),
+        ) else {
+            return simple_response(StatusCode::FORBIDDEN, "owner-email-verification-required");
+        };
+        if let Err(e) = state
+            .store
+            .allow_password_write(&parts.headers, id, email)
+            .await
+        {
+            return e.into_response();
+        }
+    }
+    if route.is_client_web() && path == "/web-api/router/share-connection" {
+        let mut response = match Box::pin(client_connection::handle(
+            &state,
+            &route,
+            &parts,
+            body,
+            client_web_session,
+            alias.is_some(),
+        ))
+        .await
+        {
+            Ok(data) => data.into_response(),
+            Err(err) => err.into_response(),
+        };
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return response;
     }
     if is_health_check_request
         && !route.is_client_web()
@@ -9936,6 +10023,122 @@ mod tests {
             ),
             dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn client_connection_requires_owner_and_current_share_and_spends_otp_once() {
+        use crate::store::tests::{
+            insert_setup_client_tunnel, insert_signed_installation, insert_test_login_challenge,
+        };
+        let config = proxy_test_config("client-connection");
+        let proxy = Arc::new(ProxyRegistry::default());
+        proxy
+            .set_route_with_kind(
+                "figode".into(),
+                "127.0.0.1:9".into(),
+                RouteKind::ClientWeb,
+                Some("inst".into()),
+                None,
+                None,
+                None,
+                false,
+                -1,
+                None,
+            )
+            .await;
+        let state = proxy_test_state(&config, proxy);
+        let store = &state.store;
+        let owner = "owner@example.com";
+        insert_signed_installation(store, "inst").await;
+        insert_setup_client_tunnel(store, "inst", "figode").await;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute("INSERT INTO shares (share_id, capacity_pool_id, installation_id, share_name, owner_email,
+                    subdomain, app_type, enabled_claude, enabled_codex, enabled_gemini,
+                    token_limit, parallel_limit, tokens_used, requests_count, share_status, created_at, expires_at, updated_at)
+                    VALUES ('s1','pool','inst','Share','owner@example.com','dev--figode','proxy',0,1,0,-1,-1,0,0,'active',
+                    '2026-01-01T00:00:00Z','2099-12-31T23:59:59Z','2026-01-01T00:00:00Z')",[]).unwrap();
+            conn.execute("INSERT INTO share_bindings (share_id,app_type,provider_id) VALUES ('s1','codex','provider')",[]).unwrap();
+        }
+        let key = store
+            .get_default_api_token(owner)
+            .await
+            .unwrap()
+            .api_token
+            .unwrap();
+        let other = store
+            .get_default_api_token("other@example.com")
+            .await
+            .unwrap()
+            .api_token
+            .unwrap();
+        let call = |bearer: &str, origin: &str, subdomain: &str, code: Option<&str>| {
+            let body = serde_json::json!({"action":"key","app":"codex","shareId":"s1","subdomain":subdomain,"code":code});
+            let request = Request::builder()
+                .method("POST")
+                .uri("/web-api/router/share-connection")
+                .header("host", "figode.router.test")
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            proxy_handler(
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:3234".parse().unwrap()),
+                request,
+            )
+        };
+        let origin = "http://figode.router.test";
+        let host = "dev--figode";
+        assert_eq!(
+            call(&other, origin, host, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&key, "https://other.test", host, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&key, origin, "old--figode", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let read = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let password = "local-session";
+        let challenge = read(call(password, origin, host, None).await).await;
+        assert_eq!(challenge, serde_json::json!({"requiresVerification":true}));
+        insert_test_login_challenge(store, &config, owner, "inst", "123456", Utc::now()).await;
+        assert!(read(call(password, origin, host, Some("123456")).await).await["apiToken"] == key);
+        assert_eq!(
+            call(password, origin, host, Some("123456")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(read(call(&key, origin, host, None).await).await["apiToken"] == key);
+        insert_test_login_challenge(store, &config, owner, "inst", "234567", Utc::now()).await;
+        let session = store
+            .verify_client_web_email_code(
+                &config,
+                crate::models::ClientWebVerifyEmailCodeRequest {
+                    email: owner.into(),
+                    installation_id: "inst".into(),
+                    code: "234567".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            read(call(&session.access_token, origin, host, None).await).await["apiToken"] == key
+        );
+        let _ = std::fs::remove_file(&config.database.path);
     }
 
     #[tokio::test]

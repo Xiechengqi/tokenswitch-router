@@ -51,59 +51,29 @@ done
 
 USAGE() {
   YELLOW "Usage: bash install-client.sh ROUTER_URL OWNER_EMAIL [--client-subdomain NAME] [--disable-web-terminal]"
-  YELLOW "Optional: download the script first, then use --password-stdin with a separate input stream."
 }
 
 parse_install_args() {
   [ "$#" -ge 2 ] || { USAGE; exit 1; }
   ROUTER=${1%/}
-  OWNER=$2
+  OWNER=${2,,}
   shift 2
-  [[ "$ROUTER" =~ ^https?://[^[:space:]]+$ ]] || ERROR "Invalid Router URL"
+  [[ "$ROUTER" =~ ^https?://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || ERROR "Invalid Router URL"
   [[ "$OWNER" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || ERROR "Enter the email of the Router account that should own this Client"
   CLIENT_SUBDOMAIN=""
   DISABLE_WEB_TERMINAL=0
-  PASSWORD_MODE=off
-  unset INSTALL_PASSWORD
-  # Old scripts placed a password in the third position. Never forward it
-  # through argv, and never interpret an unknown option as a credential.
-  if [ "$#" -gt 0 ] && [[ $1 != -* && $1 != disableWebTerminal ]]; then
-    INSTALL_PASSWORD=$1
-    PASSWORD_MODE=explicit
-    shift
-    YELLOW "Legacy password argument detected. Use --password-stdin to avoid shell history and process arguments."
-  fi
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --password-stdin)
-        [ "$PASSWORD_MODE" = off ] || ERROR "Specify the password once"
-        [ -n "$INSTALLER_SOURCE" ] || ERROR "Download the script before using --password-stdin"
-        IFS= read -rs INSTALL_PASSWORD || [ -n "$INSTALL_PASSWORD" ] || ERROR "Unable to read password"
-        PASSWORD_MODE=explicit
-        ;;
       --client-subdomain)
         [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$CLIENT_SUBDOMAIN" ] || ERROR "Specify one Client subdomain"
         CLIENT_SUBDOMAIN=$2
         shift
         ;;
       --disable-web-terminal|disableWebTerminal) DISABLE_WEB_TERMINAL=1 ;;
-      -*) ERROR "Unknown installer option" ;;
-      *)
-        [ "$PASSWORD_MODE" = explicit ] && [ -n "$1" ] && [ -z "$CLIENT_SUBDOMAIN" ] || ERROR "Use --client-subdomain NAME"
-        CLIENT_SUBDOMAIN=$1
-        ;;
+      *) ERROR "Installation passwords are disabled. Verify your email at the Client URL first." ;;
     esac
     shift
   done
-  if [ "$PASSWORD_MODE" = explicit ]; then
-    local trimmed
-    trimmed="${INSTALL_PASSWORD#"${INSTALL_PASSWORD%%[![:space:]]*}"}"
-    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-    case "$trimmed" in
-      ""|web登录密码|web-login-password|'[Web_Login_Password]') ERROR "Omit the password or supply a private password through stdin" ;;
-    esac
-    [[ "$INSTALL_PASSWORD" != *$'\n'* && "$INSTALL_PASSWORD" != *$'\r'* && ${#trimmed} -ge 8 ]] || ERROR "Use at least eight characters on a single line"
-  fi
   if [ -n "$CLIENT_SUBDOMAIN" ]; then
     [[ "$CLIENT_SUBDOMAIN" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || ERROR "Invalid Client subdomain"
   fi
@@ -113,30 +83,91 @@ prepare_init() {
   local help
   help=$("$1" init --help) || ERROR "Cannot inspect Client init options"
   INIT_ARGS=(init --router-url "$ROUTER" --owner-email "$OWNER")
+  STATUS_BINARY=""
+  if [[ "$help" == *--install-summary* ]]; then
+    INIT_ARGS+=(--install-summary)
+    STATUS_BINARY=$1
+  fi
   [ -z "$CLIENT_SUBDOMAIN" ] || INIT_ARGS+=(--client-subdomain "$CLIENT_SUBDOMAIN")
-  if [ "$PASSWORD_MODE" = off ] && [[ "$help" == *--no-password* ]]; then
-    INIT_ARGS+=(--no-password)
-    return
-  fi
-  [[ "$help" == *--password-stdin* ]] || ERROR "This Client release is too old to install safely"
-  if [ "$PASSWORD_MODE" = off ]; then
-    # Older pinned Clients require a credential even for SSO. Generate one
-    # per installation and discard it immediately after init.
-    INSTALL_PASSWORD=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
-    [[ "$INSTALL_PASSWORD" =~ ^[a-f0-9]{64}$ ]] || ERROR "Cannot generate a random legacy credential"
-    PASSWORD_MODE=legacy
-    YELLOW "This older Client requires a password. A random one will be discarded. Use Router to set your own."
-  fi
-  INIT_ARGS+=(--password-stdin)
+  [[ "$help" == *--no-password* ]] || ERROR "This Client release does not support passwordless installation"
+  INIT_ARGS+=(--no-password)
 }
 
 run_init() {
-  if [ "$PASSWORD_MODE" = off ]; then
-    "$1" "${INIT_ARGS[@]}" </dev/null || ERROR "tokenswitch-client init failed"
-  else
-    printf '%s\n' "$INSTALL_PASSWORD" | "$1" "${INIT_ARGS[@]}" || ERROR "tokenswitch-client init failed"
+  local result line slug
+  if [[ -n "${STATUS_BINARY:-}" ]]; then STATUS_BINARY=$1; fi
+  CLIENT_URL=""
+  CLAIM_PENDING=false
+  MAIL_STATUS=unknown
+  result=$("$1" "${INIT_ARGS[@]}" </dev/null) || ERROR "tokenswitch-client init failed"
+  while IFS= read -r line; do
+    case "$line" in
+      clientUrl=*) CLIENT_URL=${line#*=} ;;
+      claimStatus=claimed) ;;
+      claimStatus=*) CLAIM_PENDING=true ;;
+      passwordConfigured=true) ERROR "Unexpected password configuration. Check your Client release." ;;
+      notificationStatus=*) MAIL_STATUS=${line#*=} ;;
+      *"client subdomain="*)
+        slug=${line##*client subdomain=}
+        if [[ "$slug" =~ ^[a-z0-9-]+$ ]]; then
+          CLIENT_URL="${ROUTER%%://*}://$slug.${ROUTER#*://}/"
+
+        fi ;;
+      "setup completion email status: "*) MAIL_STATUS=${line##*: } ;;
+      "warning:"*) YELLOW "$line" ;;
+    esac
+  done <<<"$result"
+  # An unclaimed hostname can still belong to a different installation.
+  if [[ $CLAIM_PENDING == true ]]; then CLIENT_URL=""; fi
+}
+
+client_service_running() {
+  case "$SERVICE_MANAGER" in
+    systemd) systemctl is-active --quiet tokenswitch-client.service ;;
+    openrc) rc-service tokenswitch-client status >/dev/null 2>&1 ;;
+    nohup) kill -0 "$CLIENT_PID" 2>/dev/null ;;
+  esac
+}
+
+print_install_summary() {
+  local response delay ready=false
+  if [[ -n "$CLIENT_URL" ]]; then
+    for delay in 0 1 2 3 4; do
+      sleep "$delay"
+      client_service_running || ERROR "Client 服务启动失败，请检查 $SERVICE_MANAGER 日志"
+      response=$(curl -qfsS --max-time 4 --max-filesize 16384 "${CLIENT_URL}web-api/auth/methods" 2>/dev/null) || continue
+      response=${response//[[:space:]]/}
+      if [[ "$response" == *'"methods"'* && "$response" == *'"email"'* && \
+        ( "$response" == *'"activationPending":true'* || "$response" == *'"ownerEmail":"'"$OWNER"'"'* ) ]]; then
+        ready=true
+        break
+      fi
+    done
   fi
-  unset INSTALL_PASSWORD
+  client_service_running || ERROR "Client 服务启动失败，请检查 $SERVICE_MANAGER 日志"
+  printf '\nTokenSwitch Client 已安装 · %s\n' "$SERVICE_MANAGER"
+  printf 'Client URL    %s\n登录邮箱      %s\n' "${CLIENT_URL:-请从 Router 控制台查看}" "$OWNER"
+  printf '登录方式      邮箱验证码。首次打开 Client URL 后，请在 Router 验证邮箱并确认认领。\n'
+  printf '独立密码      激活后可设置，也可跳过。\n'
+  if [[ "${CLAIM_PENDING:-false}" == true ]]; then
+    printf '公网访问      域名尚未绑定，请等待绑定完成后，从安装邮件或 Router 控制台确认地址。\n'
+  elif [[ "$ready" == true ]]; then
+    printf '公网访问      已就绪\n'
+  else
+    printf '公网访问      暂未确认，请稍后重试或检查 Router 连接和 DNS。\n'
+  fi
+  if [[ -n "${STATUS_BINARY:-}" ]]; then
+    local updated_status
+    updated_status=$("$STATUS_BINARY" config installation-status </dev/null 2>/dev/null) && MAIL_STATUS=$updated_status
+  fi
+  case "$MAIL_STATUS" in
+    queued|already_recorded|acknowledged) printf '安装邮件      Router 已接收通知请求\n' ;;
+    suppressed_disabled) printf '安装邮件      未启用，请保存访问地址\n' ;;
+    terminal_failed) printf '安装邮件      提交失败，请保存访问地址\n' ;;
+    pending|waiting_for_claim) printf '安装邮件      等待后台提交，请保存访问地址\n' ;;
+    *) printf '安装邮件      状态未知，请保存访问地址\n' ;;
+  esac
+  printf '登录后可添加供应商，开启分享并通过「连接」获取 API 和 Key。\n'
 }
 
 export GITHUB_PROXY="https://gh-proxy.org"
@@ -225,6 +256,7 @@ start_tokenswitch_client() {
   fi
   YELLOW "No supported service manager found; using nohup fallback"
   nohup "/usr/local/bin/$binary" </dev/null >/dev/null 2>&1 &
+  CLIENT_PID=$!
 }
 
 main() {
@@ -363,7 +395,7 @@ trap - EXIT
 
 # start
 INFO "Client Owner Email: ${OWNER}"
-[ "$PASSWORD_MODE" != off ] || INFO "Client sign-in: Router console. Local password login is disabled."
+
 INFO "Client Register To Router: ${ROUTER}"
 [ ".${CLIENT_SUBDOMAIN}" != "." ] && INFO "Client Subdomain: ${CLIENT_SUBDOMAIN}"
 [ "${DISABLE_WEB_TERMINAL}" -eq 1 ] && INFO "Web Terminal: disabled"
@@ -375,7 +407,7 @@ run_init "/usr/local/bin/$binary"
 [ "${DISABLE_WEB_TERMINAL}" -eq 1 ] && disable_web_terminal
 start_tokenswitch_client
 INFO "Client process manager: ${SERVICE_MANAGER} (manual restart policy)"
-YELLOW "Open $ROUTER and select this Client's console. You can set a separate password in Settings."
+print_install_summary
 }
 
 if [[ -z "$INSTALLER_SOURCE" || "$INSTALLER_SOURCE" = "$0" ]]; then

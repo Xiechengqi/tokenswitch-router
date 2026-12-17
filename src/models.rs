@@ -245,6 +245,12 @@ pub struct RegisterAuthDeviceResponse {
 pub struct InstallationSetupCompletedPayload {
     pub protocol_version: i64,
     pub setup_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_login_methods"
+    )]
+    pub login_methods: Option<SetupLoginMethods>,
     // Only v1 carried a masked hint. Reject explicit null as well as unknown fields.
     #[serde(
         default,
@@ -252,6 +258,19 @@ pub struct InstallationSetupCompletedPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub password_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupLoginMethods {
+    pub email: bool,
+    pub password: bool,
+}
+
+fn deserialize_login_methods<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SetupLoginMethods>, D::Error> {
+    SetupLoginMethods::deserialize(d).map(Some)
 }
 
 fn deserialize_setup_hint<'de, D: serde::Deserializer<'de>>(
@@ -262,7 +281,9 @@ fn deserialize_setup_hint<'de, D: serde::Deserializer<'de>>(
 
 impl InstallationSetupCompletedPayload {
     pub fn signing_action(&self) -> &'static str {
-        if self.protocol_version == 2 {
+        if self.protocol_version == 3 {
+            "installation_setup_completed_v3"
+        } else if self.protocol_version == 2 {
             "installation_setup_completed_v2"
         } else {
             "installation_setup_completed_v1"
@@ -821,6 +842,7 @@ pub struct BindInstallationOwnerEmailRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindInstallationOwnerEmailResponse {
+    pub activation_pending: bool,
     pub ok: bool,
     pub owner_email: String,
     pub owner_verified: bool,

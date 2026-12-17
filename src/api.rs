@@ -319,6 +319,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(public_api)
         .merge(crate::federation::router())
         .merge(crate::store::client_web_sessions::router())
+        .merge(crate::store::client_activation::router())
         .merge(crate::online_client_market::router())
         .merge(crate::online_client_seller_summary::router())
         .merge(crate::market_provider_contacts::router())
@@ -1924,7 +1925,14 @@ async fn change_installation_owner_email(
     Ok(Json(
         state
             .store
-            .change_installation_owner_email(input, extract_bearer_token(&headers))
+            .change_installation_owner_email(
+                input,
+                extract_bearer_token(&headers),
+                headers
+                    .get("x-tokenswitch-transfer-code")
+                    .and_then(|h| h.to_str().ok())
+                    .map(|code| (&state.config, code)),
+            )
             .await?,
     ))
 }
@@ -12058,6 +12066,46 @@ async fn test_share_connection(
     Json(input): Json<ShareConnectionTestRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let current_user_email = require_user_email(&state, &headers, "share:read").await?;
+    let result = run_share_test(state, current_user_email, share_id, input, None).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
+}
+
+pub(crate) async fn client_share_test(
+    state: ServerState,
+    email: String,
+    id: String,
+    app: String,
+    key: Option<String>,
+) -> Result<serde_json::Value, AppError> {
+    let result = run_share_test(
+        state,
+        email,
+        id,
+        ShareConnectionTestRequest {
+            app,
+            kind: None,
+            operation: None,
+            chat_model: None,
+            expected_provider_id: None,
+            image_preview: false,
+            timeout_ms: None,
+        },
+        key,
+    )
+    .await?;
+    Ok(
+        serde_json::json!({"success":result.success,"durationMs":result.duration_ms,
+        "status":result.response.map(|r|r.status_code),"failure":result.failure.map(|f|f.code)}),
+    )
+}
+
+async fn run_share_test(
+    state: ServerState,
+    current_user_email: String,
+    share_id: String,
+    input: ShareConnectionTestRequest,
+    supplied_key: Option<String>,
+) -> Result<ShareConnectionTestResponse, AppError> {
     let app = input.app.trim().to_ascii_lowercase();
     if !matches!(app.as_str(), "claude" | "codex" | "gemini") {
         return Err(AppError::BadRequest("unsupported Share App".into()));
@@ -12285,15 +12333,20 @@ async fn test_share_connection(
     let subdomain = share.subdomain.clone();
 
     // Fetch the caller's own api token (not the share owner's)
-    let api_token = state
-        .store
-        .get_default_api_token(&current_user_email)
-        .await
-        .map_err(|e| AppError::Internal(format!("fetch api token failed: {e}")))?
-        .api_token
-        .ok_or_else(|| {
-            AppError::Internal("api token plaintext not available; reset your token first".into())
-        })?;
+    let api_token = match supplied_key {
+        Some(key) => key,
+        None => state
+            .store
+            .get_default_api_token(&current_user_email)
+            .await
+            .map_err(|e| AppError::Internal(format!("fetch api token failed: {e}")))?
+            .api_token
+            .ok_or_else(|| {
+                AppError::Internal(
+                    "api token plaintext not available; reset your token first".into(),
+                )
+            })?,
+    };
 
     // Build URLs. `public_url` is what we display in the curl preview / echo
     // back to the user. `local_url` is what reqwest actually hits — the same
@@ -12511,7 +12564,7 @@ async fn test_share_connection(
             }
         }
     };
-    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
+    Ok(result)
 }
 
 #[derive(Debug, Deserialize)]
