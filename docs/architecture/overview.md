@@ -2,7 +2,7 @@
 
 本文档描述 `tokenswitch-router` 的**当前实现现状**。协议层面的接口契约见 [协议文档](protocol.md),部署与配置见 [README.md](../../README.md)。
 
-> 最后核对：2026-12-07，对应提交 `d59b56d`（迁移至 0155）。代码引用使用符号名而非行号，以免随代码漂移。
+> 最后核对：2026-12-07，对应提交 `d59b56d`（迁移至 0155）。2026-12-17 按 `91abf9c` 补核了迁移范围（至 0168）、§5 表分组和 §7 后台任务，其余章节未重新核对。代码引用使用符号名而非行号，以免随代码漂移。
 
 > 本文替换了 2026-04 的同名设计提案。那份文档写于项目立项期,描述的是「建议改成…」的目标形态,且以 `tokenswitch` Tauri 桌面版为客户端。实现已大幅偏离该提案,客户端也已换为 `tokenswitch-client`。
 
@@ -301,7 +301,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ## 5. 数据层
 
-业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（当前为 0001–0163，逐条说明见[迁移历史](migration-history.md)）。
+业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（当前为 0001–0168，逐条说明见[迁移历史](migration-history.md)）。
 
 **数据库模式**:
 
@@ -333,15 +333,19 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 平台钱包与 Provider 收入 | `market_finance_control`、`market_wallet_accounts`、`market_wallet_holds`、`market_journal_transactions`、`market_journal_postings`、`market_journal_seals`、`market_payment_channels`（含 revisions／settings）、`market_topup_*`、`market_platform_contracts`、`market_platform_periods`、`market_delivery_slices`、`market_provider_earning_lots`、`market_provider_earning_holds`、`market_payout_*`、`market_wallet_policy`、`market_wallet_transfers`、`market_earning_wallet_conversions`、`market_commission_*`、`market_service_disputes`、`market_notification_outbox`、`market_finance_reconciliation_cases`、`market_finance_audit_events` |
 | 旧 Provider 资金轨道（baseline 遗留，只读归档，运行代码不再写入） | `supplier_billing_profiles`、`market_credit_accounts`、`market_service_contracts`、`market_service_intervals`、`market_accrual_entries`、`market_invoices`、`market_invoice_lines`、`market_payment_declarations`、`market_payment_receipts`、`market_payment_intents`、`market_prepaid_*`、`market_funding_*`、`market_recurring_*`、`market_billing_*`、`market_credit_restrictions` |
 | 卡密市场与 Binance Pay | `market_voucher_*`（policy／batches／listings／orders／cards／events／receipts 等，迁移 140 起）、`market_binance_pay_accounts`／`_orders`／`_slots`／`_transfers`／`_payers`（迁移 151）；C2C 表由迁移 142 只读归档 |
-| 请求审核 | `request_moderation_*`（迁移 154：设置、规则、事件、申诉与公开违规计数） |
+| 请求审核 | `request_moderation_*`（迁移 154：设置、规则、事件、申诉与公开违规计数）；`moderation_hits_v2` 记录每次命中的规则及其正式或试运行修订（迁移 161） |
 | Client Market | `online_client_listings`、`online_client_leases`、`online_client_operations`、`online_client_probes` |
 | 联邦与市场 | `router_gateways`、`share_market_listings`、`share_market_seats`、`share_market_subscriptions`；旧 registry/live/archive 表均已由 migration 21 物理删除 |
+| 租用接入引导 | `share_rental_onboarding`、`client_rental_onboarding`（迁移 163、164：买家首次接入的里程碑事件） |
+| Share 保存围栏 | `share_free_access_intents`、`share_subdomain_intents`、`share_model_filter_intents`、`share_settings_edit_tombstones`（迁移 158、159：开启公开免费和改地址前的十分钟预留；模型名单发布或对账完成前暂停报价与下单；已放弃的设置编辑） |
+| Free Share 防护 | `share_protection`、`share_user_blocks`、`share_protection_events`（迁移 165：Router 本地记录，Client descriptor 同步不会覆盖；Share 换 Owner 时清空） |
 | 市场供应商身份与排名 | `market_provider_profiles`、`market_provider_aliases`、`market_provider_identity_events`、`market_provider_share_windows`、`market_provider_effective_selections`、`market_provider_rank_generations`、`market_provider_rank_entries` |
 | 通知 | `installation_notification_state`、`client_notification_events`、`client_notification_runtime`、`notification_deliveries`、`notification_delivery_items`、`notification_delivery_attempts`、`user_notification_channels`、`telegram_bot_runtime`、`telegram_bind_tokens`、`telegram_inbound_updates`、`telegram_poll_cursors`、`bark_binding_attempts`、`bark_provider_runtime` |
 | 运维告警信号 | `operator_alert_signal_outbox` |
 | 聊天 | `chat_rooms`、`chat_messages`、`chat_visits`、`share_presence_state`、`client_chat_system_outbox`、`chat_rate_limit`、`chat_email_events`、`chat_email_deliveries`、`chat_email_delivery_items` |
 | 认证 | `users`（含用量卡片公开开关与 auth version）、`user_sessions`、`user_api_tokens`、`email_login_challenges`、`user_password_credentials`、`auth_password_attempts`、`auth_password_events`、`auth_password_notifications` |
-| 用户模型路由 | `user_model_routing_profiles`、`user_model_routes`、`user_model_route_events` |
+| 用户模型路由 | `user_model_routing_profiles`、`user_model_routes`、`user_model_route_candidates`（按 priority 排序的备选 Share）、`user_model_routing_agents`（各 Agent 规则组的开关）、`user_model_route_events` |
+| Agent 识别审计 | `agent_capture_sessions`、`agent_capture_signatures`、`agent_capture_signature_users`（迁移 138、167） |
 
 ### 账户用量（Provider / Consumer）
 
@@ -396,6 +400,7 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `Share request watchdog` | 10s | 释放超时未结束的 Share 请求占用 |
 | `route health probe` | 30s | 隧道连通性探测（`/_share-router/health`） |
 | `Share runtime refresh` | 5min | share 运行时快照刷新 |
+| `Share catalog refresh` | 30s | 维护最近一小时内被读取过、且所属 Share 在线的 Claude／Codex／Gemini 模型目录缓存 |
 | `Share model health` | 30s 唤醒 | 按 UTC 半小时槽领取并执行模型健康探测 |
 | `Share listing usage rollup` | 1h | 重建 Share 挂牌用量汇总 |
 | `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
@@ -420,6 +425,8 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `local user administration` | — | `admin/user-password.sock` 本机用户管理通道 |
 | `Agent detection policy` | 10s | 刷新 Owner 的 Agent 识别策略 |
 | `request moderation` | 30s | 落盘请求审核规则计数并加载其他实例的配置变更 |
+| `request moderation writer` | — | 审核事件每批最多 32 条写入业务库。拦截事件优先，入队最多等 100 毫秒；观察事件在队列满时丢弃并计数 |
+| `Free Share protection` | 30s（有待处理项时连续处理） | 复核有新活动的公开免费 Share，同一 Share 至少间隔 5 分钟；按防护策略封禁或解除用户，并记录事件 |
 | `Agent capture writer` | — | 写入 Agent 识别审计样本 |
 | `Router upgrade recovery` | 启动后一次 | 自升级重启后确认新实例健康 |
 | `IP blacklist logger` | 600s | 黑名单统计落日志 |
