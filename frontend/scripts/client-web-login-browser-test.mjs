@@ -85,7 +85,7 @@ const client = createServer(async (request, response) => {
       if (path === "/web-api/context") return json(response, 200, {
         mode: "local-admin", appMode: "server", status: "authenticated", permissions: ["admin"],
         providerContract: { version: 2, minSupported: 2, maxSupported: 2 },
-        runtime: { enableWebTerminal: true }, auth: { authenticated: true },
+        runtime: { enableWebTerminal: true, language: "en" }, auth: { authenticated: true },
       });
       if (path === "/web-api/invoke/get_provider_bundle") return json(response, 200, bundle);
       if (path === "/web-api/invoke/get_provider_bundle_delete_preview") return json(response, 200, {
@@ -135,7 +135,7 @@ const parent = createServer(async (request, response) => {
     return response.end(await readFile(resolve(temporary, "app.js")));
   }
   response.writeHead(200, { "content-type": "text/html" });
-  response.end('<html><body><div id="root"></div><script src="/app.js"></script></body></html>');
+  response.end('<html><style>[data-console-window]>div:first-child{display:flex;padding:8px 12px}[data-console-window] iframe{width:100%;height:350px}</style><body><div id="root"></div><script src="/app.js"></script></body></html>');
 });
 
 try {
@@ -144,6 +144,17 @@ try {
   const parentOrigin = `http://router.test:${await listen(parent)}`;
   const entry = `import React from 'react'; import {createRoot} from 'react-dom/client';
     import {ClientConsoleIframe} from ${JSON.stringify(resolve(frontend, "components/dashboard/client-console/client-console-iframe.tsx"))};
+    import {ClientConsoleManagerProvider,useClientConsole} from "@/components/dashboard/client-console/client-console-manager";
+    import {ClientConsoleWindowLayer} from "@/components/dashboard/client-console/client-console-window";
+    function WindowTest(){
+      const manager=useClientConsole();
+      return <>
+        <button id="open" onClick={()=>manager.openConsole({clientId:"client",kind:"terminal",url,title:"Test terminal"})}>Open</button>
+        <button id="restore" onClick={()=>manager.restoreConsole(manager.windows[0].id)}>Restore</button>
+        <button id="navigate" onClick={()=>{history.pushState({}, "", "/gateway/");dispatchEvent(new Event("popstate"))}}>Navigate</button>
+        <ClientConsoleWindowLayer/>
+      </>;
+    }
     import {ShareEditDialog} from "@/components/dashboard/share-edit-dialog";
     function PolicyDialog() {
       const [open, setOpen] = React.useState(true);
@@ -156,16 +167,18 @@ try {
     localStorage.setItem('tokenswitch_router_auth_v2',JSON.stringify({accessToken:'router-long-lived-token',email:'owner@example.test',expiresAt:'2100-01-01',loginEpoch:'login'}));
     const terminal = location.pathname !== '/console';
     const url = new URL(terminal ? '/?view=terminal&embed=1' : '/oauth-link', ${JSON.stringify(clientOrigin)}).href;
-    createRoot(document.getElementById('root')).render(location.pathname === "/policy" ? <PolicyDialog/> : React.createElement(ClientConsoleIframe,{window:{id:'one',clientId:'client',kind:terminal?'terminal':'console',url,title:'Client',reloadKey:0}}));`;
+    createRoot(document.getElementById('root')).render(location.pathname === "/policy" ? <PolicyDialog/> : location.search==="?window" ? <ClientConsoleManagerProvider><WindowTest/></ClientConsoleManagerProvider> : React.createElement(ClientConsoleIframe,{window:{id:'one',clientId:'client',kind:terminal?'terminal':'console',url,title:'Client',reloadKey:0}}));`;
   await build({ stdin: { contents: entry, resolveDir: frontend, loader: "tsx" }, outfile: resolve(temporary, "app.js"), bundle: true,
     define: { "process.env.NODE_ENV": '"production"' }, jsx: "automatic", plugins: [{ name: "fixture-contexts", setup(builder) {
+      builder.onResolve({filter:/^next\/navigation$/},args=>({path:args.path,namespace:"fixture"}));
       builder.onResolve({ filter: /^@\// }, (args) => {
-        if (args.path === "@/components/i18n/locale-provider" || args.path.endsWith("/client-console-manager")) return { path: args.path, namespace: "fixture" };
+        if (args.path === "@/components/i18n/locale-provider" || args.path.endsWith("/auth-provider")) return { path: args.path, namespace: "fixture" };
         return builder.resolve(`./${args.path.slice(2)}`, { resolveDir: frontend, kind: args.kind });
       });
       builder.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({ contents: args.path.includes("locale-provider")
         ? "export function useLocaleText(){return {locale:'en',t:(key)=>key}}"
-        : "export function consoleWindowKindLabelKey(kind){return kind}" }));
+         : args.path==="next/navigation" ? "import React from 'react'; export function useRouter(){return {push(){}}} export function usePathname(){const [p,set]=React.useState(location.pathname);React.useEffect(()=>{const f=()=>set(location.pathname);addEventListener('popstate',f);return ()=>removeEventListener('popstate',f)},[]);return p}"
+        : "export function useAuth(){return {session:null,loading:false}}",resolveDir:frontend }));
     } }] });
   browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox", "--no-proxy-server",
     "--host-resolver-rules=MAP *.router.test 127.0.0.1, MAP router.test 127.0.0.1",
@@ -190,6 +203,35 @@ try {
   await page.evaluate(() => { localStorage.removeItem("tokenswitch_router_auth_v2"); window.dispatchEvent(new Event("router-auth-changed")); });
   await page.waitForTimeout(500);
   assert.ok(calls.some((call) => call.path === "/web-api/auth/router-logout"));
+
+  // Use the real window manager, iframe and Client. No terminal input is sent.
+  await page.goto(parentOrigin + "/?window");
+  await page.locator("#open").click();
+  const shell=page.locator("[data-console-window]");
+  const action=key=>shell.getByRole("button",{name:"dashboard.clientConsole."+key,exact:true});
+  await action("options").click({timeout:8000});
+  const inside=shell.frameLocator("iframe");
+  await inside.getByRole("button",{name:"60%"}).click();
+  assert.match(await inside.locator(".ts-terminal").evaluate(el=>el.style.backgroundColor),/0.6/);
+  await inside.getByRole("button",{name:"End session",exact:true}).click();
+  await inside.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.ok(!calls.some(c=>c.path==="/web-api/terminal/session/end"));
+  const streams=()=>calls.filter(c=>c.path==="/web-api/terminal/stream").length;
+  const count=streams();
+  assert.equal(await shell.locator("[data-resize]").count(),8);
+  await action("pin").click();
+  await page.locator("#navigate").click();
+  assert.equal(page.url(),parentOrigin+"/gateway/");
+  assert.ok(await shell.isVisible());
+  await action("minimize").click();
+  await shell.waitFor({state:"hidden"});
+  await page.locator("#restore").click();
+  await shell.waitFor({state:"visible"});
+  await action("reset").click();
+  assert.equal(await action("pin").getAttribute("aria-pressed"),"true");
+  assert.equal(streams(),count);
+  await action("close").click();
+  await shell.waitFor({state:"detached"});
 
   await page.goto(parentOrigin + "/console");
   const link = page.frameLocator("iframe").getByRole("link", { name: "Authorize" });

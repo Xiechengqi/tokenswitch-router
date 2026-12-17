@@ -1,5 +1,6 @@
 "use client";
 
+import {center,workArea} from "./useWindowBounds";
 import { readAuthState } from "@/lib/auth";
 import { loginContextKey } from "@/lib/password-auth";
 import { toast } from "@heroui/react";
@@ -58,6 +59,8 @@ export type ConsoleWindow = {
   state: ConsoleWindowState;
   zIndex: number;
   normalRect: NormalRect;
+  pinned?:boolean;
+  customRect?:boolean;
   /** false after session hydrate until user explicitly resumes loading the iframe */
   activated: boolean;
   reloadKey: number;
@@ -65,7 +68,7 @@ export type ConsoleWindow = {
 
 type PersistedConsoleWindow = Pick<
   ConsoleWindow,
-  "id" | "clientId" | "tenant" | "kind" | "url" | "title" | "state" | "normalRect" | "zIndex"
+  "id" | "clientId" | "tenant" | "kind" | "url" | "title" | "state" | "normalRect" | "zIndex" | "pinned" | "customRect"
 >;
 
 type ManagerState = {
@@ -95,7 +98,8 @@ type ClientConsoleContextValue = {
   toggleMaximizeConsole: (id: string) => void;
   focusConsole: (id: string) => void;
   refreshConsole: (id: string) => void;
-  updateConsoleRect: (id: string, rect: NormalRect) => void;
+  togglePin: (id:string)=>void;
+  updateConsoleRect: (id: string, rect?: NormalRect) => void;
   closeAllConsoles: () => void;
 };
 
@@ -123,7 +127,7 @@ function createWindow(payload: OpenPayload, index: number, zIndex: number): Cons
     title: payload.title,
     state: payload.tenant && window.innerWidth < 640 ? "maximized" : "normal",
     zIndex,
-    normalRect: defaultRect(index),
+    normalRect: (payload.kind??inferConsoleWindowKind(payload.url))==="terminal"?center(workArea(CONSOLE_DOCK_RESERVED_HEIGHT)):defaultRect(index),
     activated: true,
     reloadKey: 0,
   };
@@ -172,7 +176,7 @@ function writePersistedWindows(windows: ConsoleWindow[]) {
   if (typeof window === "undefined") return;
   try {
     const payload: PersistedConsoleWindow[] = windows.map(
-      ({ id, clientId, tenant, kind, url, title, state, normalRect, zIndex }) => ({
+      ({ id, clientId, tenant, kind, url, title, state, normalRect, zIndex,pinned,customRect }) => ({
         id,
         clientId,
         tenant,
@@ -181,6 +185,7 @@ function writePersistedWindows(windows: ConsoleWindow[]) {
         title,
         state,
         normalRect,
+        pinned, customRect,
         zIndex,
       }),
     );
@@ -202,8 +207,8 @@ function bumpFocus(state: ManagerState, id: string): ManagerState {
 
 function minimizeOtherVisibleWindows(windows: ConsoleWindow[], exceptId: string): ConsoleWindow[] {
   return windows.map((window) => {
-    if (window.id === exceptId) return window;
-    if (window.activated && window.state !== "minimized") {
+    if (window.id === exceptId || window.pinned) return window;
+    if (window.activated && !window.pinned && window.state !== "minimized") {
       return { ...window, state: "minimized" as const };
     }
     return window;
@@ -219,6 +224,8 @@ function reducer(state: ManagerState, action: { type: string; payload?: unknown 
       return {
         windows: persisted.map((window, index) => ({
           ...window,
+          pinned:window.kind==="terminal"&&!window.tenant&&window.pinned===true,
+          customRect:window.customRect!==false,
           state: "minimized" as const,
           zIndex: window.zIndex || CONSOLE_BASE_Z_INDEX + index,
           normalRect: window.normalRect || defaultRect(index),
@@ -316,7 +323,7 @@ function reducer(state: ManagerState, action: { type: string; payload?: unknown 
         ...bumped,
         windows: bumped.windows.map((window) => {
           if (window.id === id) return { ...window, state: nextState };
-          if (nextState === "maximized" && window.state === "maximized") return { ...window, state: "normal" as const };
+          if (!window.pinned && nextState === "maximized" && window.state === "maximized") return { ...window, state: "normal" as const };
           return window;
         }),
       };
@@ -333,34 +340,37 @@ function reducer(state: ManagerState, action: { type: string; payload?: unknown 
       };
     }
     case "MINIMIZE_ALL_VISIBLE": {
-      const hasVisible = state.windows.some((window) => window.activated && window.state !== "minimized");
+      const hasVisible = state.windows.some((window) => window.activated && !window.pinned && window.state !== "minimized");
       if (!hasVisible) return state;
       return {
         ...state,
         windows: state.windows.map((window) =>
-          window.activated && window.state !== "minimized" ? { ...window, state: "minimized" as const } : window,
+          window.activated && !window.pinned && window.state !== "minimized" ? { ...window, state: "minimized" as const } : window,
         ),
         focusedId: null,
       };
     }
-    case "SUSPEND_ALL": {
-      const hasActive = state.windows.some((window) => window.activated);
+    case "SUSPEND_UNPINNED": {
+      const hasActive = state.windows.some((window) => window.activated && !window.pinned);
       if (!hasActive) return state;
       return {
         ...state,
         windows: state.windows.map((window) =>
-          window.activated
+          window.activated && !window.pinned
             ? { ...window, activated: false, state: "minimized" as const }
             : window,
         ),
         focusedId: null,
       };
     }
+    case "PIN": {
+      return {...state,windows:state.windows.map(win=>win.id===action.payload&&win.kind==="terminal"&&!win.tenant?{...win,pinned:!win.pinned}:win)};
+    }
     case "UPDATE_RECT": {
-      const { id, rect } = action.payload as { id: string; rect: NormalRect };
+      const { id, rect } = action.payload as { id: string; rect?: NormalRect };
       return {
         ...state,
-        windows: state.windows.map((window) => (window.id === id ? { ...window, normalRect: rect } : window)),
+        windows: state.windows.map((window) => (window.id === id ? { ...window, customRect:!!rect,normalRect: rect??window.normalRect, state:rect?window.state:"normal" } : window)),
       };
     }
     default:
@@ -409,9 +419,9 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
       return;
     }
     if (previousPath === pathname || (!isClientsRoute(previousPath) && !isClientMarketRoute(previousPath))) return;
-    const hadActive = windowsRef.current.some((window) => window.activated);
+    const hadActive = windowsRef.current.some((window) => window.activated && !window.pinned);
     if (!hadActive) return;
-    dispatch({ type: "SUSPEND_ALL" });
+    dispatch({ type: "SUSPEND_UNPINNED" });
     if (!autoSuspendNotifiedRef.current) {
       autoSuspendNotifiedRef.current = true;
       toast.info(t("dashboard.clientConsole.autoSuspended"));
@@ -433,7 +443,7 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || !state.focusedId) return;
       const focused = state.windows.find((window) => window.id === state.focusedId);
-      if (!focused || isDocked(focused)) return;
+      if (!focused || isDocked(focused) || event.defaultPrevented || focused.kind==="terminal") return;
       event.preventDefault();
       if (focused.state === "maximized") {
         dispatch({ type: "TOGGLE_MAXIMIZE", payload: focused.id });
@@ -463,7 +473,8 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
 
   const restoreConsole = React.useCallback(
     (id: string) => {
-      ensureClientsRoute(windowsRef.current.find(win => win.id === id)?.tenant);
+      const target=windowsRef.current.find(win => win.id === id);
+      if(!target?.pinned)ensureClientsRoute(target?.tenant);
       dispatch({ type: "RESTORE", payload: id });
     },
     [ensureClientsRoute],
@@ -483,12 +494,18 @@ export function ClientConsoleManagerProvider({ children }: { children: React.Rea
       restoreConsole,
       toggleMaximizeConsole: (id) => {
         if (!isClientsRoute(pathname)) {
-          ensureClientsRoute(windowsRef.current.find(win => win.id === id)?.tenant);
+          const target=windowsRef.current.find(win => win.id === id);
+          if(!target?.pinned)ensureClientsRoute(target?.tenant);
         }
         dispatch({ type: "TOGGLE_MAXIMIZE", payload: id });
       },
       focusConsole: (id) => dispatch({ type: "FOCUS", payload: id }),
       refreshConsole: (id) => dispatch({ type: "REFRESH", payload: id }),
+      togglePin:id=>{
+        const target=windowsRef.current.find(win=>win.id===id);
+        dispatch({type:"PIN",payload:id});
+        if(target?.pinned&&!isClientsRoute(pathname))dispatch({type:"MINIMIZE",payload:id});
+      },
       updateConsoleRect: (id, rect) => dispatch({ type: "UPDATE_RECT", payload: { id, rect } }),
       closeAllConsoles: () => dispatch({ type: "CLOSE_ALL" }),
     };

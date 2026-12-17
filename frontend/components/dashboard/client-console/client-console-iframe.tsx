@@ -32,7 +32,7 @@ export function ClientConsoleIframe({ window, paused = false }: { window: Pick<C
       ref={frameRef}
       src={src}
       title={`${t(consoleWindowKindLabelKey(window.kind))} ${window.title}`}
-      className="min-h-0 w-full flex-1 rounded-xl border-0 bg-white"
+      className={"min-h-0 w-full flex-1 border-0 "+(window.kind==="terminal"?"bg-transparent":"rounded-xl bg-white")}
       allow="clipboard-read; clipboard-write"
       sandbox={sandbox}
       referrerPolicy="same-origin"

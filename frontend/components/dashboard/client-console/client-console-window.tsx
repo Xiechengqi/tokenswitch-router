@@ -1,7 +1,8 @@
 "use client";
 import { workspaceEntry } from "@/lib/client-workspace";
 
-import { ExternalLink, RotateCw } from "lucide-react";
+import { useWindowBounds } from "./useWindowBounds";
+import { ExternalLink, RotateCw, Contrast, Pin, RotateCcw } from "lucide-react";
 import { usePathname } from "next/navigation";
 import * as React from "react";
 import { ClientConsoleIframe } from "@/components/dashboard/client-console/client-console-iframe";
@@ -15,24 +16,6 @@ import {
 } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_CLIENTS_PATH, isClientMarketRoute, isClientsRoute } from "@/lib/dashboard-nav";
-
-const MIN_WIDTH = 420;
-const MIN_HEIGHT = 280;
-const RESIZE_HANDLE = 14;
-
-function clampRect(rect: NormalRect): NormalRect {
-  if (typeof globalThis.window === "undefined") return rect;
-  const maxW = globalThis.window.innerWidth - 24;
-  const maxH = globalThis.window.innerHeight - CONSOLE_DOCK_RESERVED_HEIGHT - 24;
-  const width = Math.min(Math.max(rect.width, MIN_WIDTH), maxW);
-  const height = Math.min(Math.max(rect.height, MIN_HEIGHT), maxH);
-  const x = Math.min(Math.max(rect.x, 8), Math.max(8, globalThis.window.innerWidth - width - 8));
-  const y = Math.min(
-    Math.max(rect.y, 8),
-    Math.max(8, globalThis.window.innerHeight - height - CONSOLE_DOCK_RESERVED_HEIGHT - 8),
-  );
-  return { x, y, width, height };
-}
 
 function useConsoleClickOutsideMinimize({
   enabled,
@@ -63,7 +46,9 @@ function useConsoleClickOutsideMinimize({
       if (!(target instanceof Element)) return;
       if (shouldIgnoreClickOutside(target)) return;
 
-      const visible = windows.filter((window) => window.activated && window.state !== "minimized");
+      const visible = windows.filter(
+        (window) => !window.pinned && window.activated && window.state !== "minimized",
+      );
       if (!visible.length) return;
 
       let id = focusedId;
@@ -95,6 +80,9 @@ export function ClientConsoleWindowLayer() {
   } = useClientConsole();
   const dockOffset = dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + 12 : 0;
   const mountedWindows = windows.filter((window) => window.activated);
+  const ordered = [...mountedWindows].sort(
+    (a, b) => Number(!!a.pinned) - Number(!!b.pinned) || a.zIndex - b.zIndex,
+  );
 
   useConsoleClickOutsideMinimize({
     enabled: onClientsPage || onMarket,
@@ -109,8 +97,12 @@ export function ClientConsoleWindowLayer() {
         <ClientConsoleWindowShell
           key={window.id}
           window={window}
-          minimized={window.state === "minimized" || !(onClientsPage || (onMarket && window.tenant))}
-          focused={(onClientsPage || onMarket) && window.id === focusedId}
+          layer={44 + ordered.indexOf(window)}
+          minimized={
+            window.state === "minimized" ||
+            (!window.pinned && !(onClientsPage || (onMarket && window.tenant)))
+          }
+          focused={(window.pinned || onClientsPage || onMarket) && window.id === focusedId}
           dockOffset={dockOffset}
           onClose={() => closeConsole(window.id)}
           onMinimize={() => minimizeConsole(window.id)}
@@ -126,6 +118,7 @@ export function ClientConsoleWindowLayer() {
 
 function ClientConsoleWindowShell({
   window,
+  layer,
   minimized,
   focused,
   dockOffset,
@@ -137,6 +130,7 @@ function ClientConsoleWindowShell({
   onRectChange,
 }: {
   window: ConsoleWindow;
+  layer: number;
   minimized: boolean;
   focused: boolean;
   dockOffset: number;
@@ -145,120 +139,116 @@ function ClientConsoleWindowShell({
   onToggleMaximize: () => void;
   onRefresh: () => void;
   onFocus: () => void;
-  onRectChange: (rect: NormalRect) => void;
+  onRectChange: (rect?: NormalRect) => void;
 }) {
   const { t } = useLocaleText();
   const maximized = window.state === "maximized";
-  const dragRef = React.useRef<{ startX: number; startY: number; origin: NormalRect } | null>(null);
-  const resizeRef = React.useRef<{ startX: number; startY: number; origin: NormalRect } | null>(null);
-
-  const onDragPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (minimized || maximized) return;
-    if ((event.target as HTMLElement).closest("[data-no-drag]")) return;
-    event.preventDefault();
-    onFocus();
-    dragRef.current = { startX: event.clientX, startY: event.clientY, origin: window.normalRect };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-
-  const onDragPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    const dx = event.clientX - dragRef.current.startX;
-    const dy = event.clientY - dragRef.current.startY;
-    onRectChange(
-      clampRect({
-        ...dragRef.current.origin,
-        x: dragRef.current.origin.x + dx,
-        y: dragRef.current.origin.y + dy,
-      }),
-    );
-  };
-
-  const onDragPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  };
-
-  const onResizePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (maximized) return;
-    event.preventDefault();
-    event.stopPropagation();
-    onFocus();
-    resizeRef.current = { startX: event.clientX, startY: event.clientY, origin: window.normalRect };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-
-  const onResizePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (!resizeRef.current) return;
-    const dx = event.clientX - resizeRef.current.startX;
-    const dy = event.clientY - resizeRef.current.startY;
-    onRectChange(
-      clampRect({
-        ...resizeRef.current.origin,
-        width: resizeRef.current.origin.width + dx,
-        height: resizeRef.current.origin.height + dy,
-      }),
-    );
-  };
-
-  const onResizePointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (!resizeRef.current) return;
-    resizeRef.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  };
-
+  const terminal = window.kind === "terminal";
+  const { togglePin } = useClientConsole();
+  const root = React.useRef<HTMLDivElement>(null);
+  const [ready, setReady] = React.useState(false);
+  const { area, rect, begin, handles } = useWindowBounds(
+    terminal && !window.customRect ? undefined : window.normalRect,
+    onRectChange,
+    maximized || minimized,
+    dockOffset,
+  );
+  const box = maximized ? area : rect;
+  const origin = React.useMemo(() => {
+    try {
+      return new URL(window.url).origin;
+    } catch {
+      return null;
+    }
+  }, [window.url]);
+  const send = React.useCallback(
+    (type: string) => {
+      if (origin && terminal)
+        root.current
+          ?.querySelector("iframe")
+          ?.contentWindow?.postMessage({ type, visible: !minimized }, origin);
+    },
+    [origin, terminal, minimized],
+  );
+  React.useEffect(() => {
+    if (!terminal || !origin) return;
+    const receive = (event: MessageEvent) => {
+      if (
+        event.origin !== origin ||
+        event.source !== root.current?.querySelector("iframe")?.contentWindow ||
+        event.data?.type !== "ts-terminal-ready"
+      )
+        return;
+      setReady(true);
+      send("ts-terminal-visible");
+    };
+    globalThis.window.addEventListener("message", receive);
+    if (ready) send("ts-terminal-visible");
+    return () => globalThis.window.removeEventListener("message", receive);
+  }, [origin, send, terminal, ready]);
+  React.useEffect(() => {
+    setReady(false);
+  }, [window.reloadKey, window.url]);
+  React.useEffect(() => {
+    const frame = root.current?.querySelector("iframe");
+    if (minimized && frame === document.activeElement) frame?.blur();
+  }, [minimized]);
   const shellClass =
-    "light flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white text-slate-900 shadow-[0_24px_60px_rgba(15,23,42,0.16)] [--foreground:rgb(15,23,42)] [--muted:rgb(100,116,139)]";
-
-  const style: React.CSSProperties = minimized
-    ? {
-        position: "fixed",
-        left: -window.normalRect.width - 100,
-        top: 0,
-        width: window.normalRect.width,
-        height: window.normalRect.height,
-        zIndex: -1,
-        opacity: 0,
-        pointerEvents: "none",
-      }
-    : maximized
-    ? {
-        position: "fixed",
-        top: "0.75rem",
-        left: "0.75rem",
-        right: "0.75rem",
-        bottom: `calc(0.75rem + ${dockOffset}px)`,
-        zIndex: window.zIndex,
-      }
-    : {
-        position: "fixed",
-        top: window.normalRect.y,
-        left: window.normalRect.x,
-        width: window.normalRect.width,
-        height: window.normalRect.height,
-        zIndex: window.zIndex,
-      };
-
+    "light flex flex-col overflow-hidden rounded-2xl border border-slate-300 text-slate-900 shadow-[0_24px_60px_rgba(15,23,42,0.16)] [--foreground:rgb(15,23,42)] [--muted:rgb(100,116,139)] " +
+    (terminal ? "bg-transparent" : "bg-white");
+  const style: React.CSSProperties = {
+    position: "fixed",
+    left: box.x,
+    top: box.y,
+    width: box.width,
+    height: box.height,
+    zIndex: layer,
+    visibility: minimized ? "hidden" : "visible",
+    pointerEvents: minimized ? "none" : undefined,
+  };
+  const tool =
+    "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-slate-700 hover:bg-slate-200 focus-visible:ring-2 focus-visible:ring-inset";
+  function action(key: "options" | "pin" | "reset", icon: React.ReactNode, run: () => void) {
+    const label = t(`dashboard.clientConsole.${key}` as const);
+    return (
+      <button
+        data-no-drag
+        type="button"
+        className={tool + (key === "pin" && window.pinned ? " bg-sky-100 text-sky-800" : "")}
+        title={label}
+        aria-label={label}
+        aria-pressed={key === "pin" ? !!window.pinned : undefined}
+        onClick={run}
+      >
+        {icon}
+      </button>
+    );
+  }
   return (
     <div
+      ref={root}
       data-console-window
       className={`${shellClass} ${focused && !minimized ? "ring-2 ring-primary/20" : ""}`}
       style={style}
-      onPointerDown={minimized ? undefined : onFocus}
+      onPointerDown={minimized || focused ? undefined : onFocus}
       role="dialog"
       aria-label={`${t(consoleWindowKindLabelKey(window.kind))} ${window.title}`}
-      aria-modal={maximized && !minimized ? "true" : "false"}
+      aria-modal="false"
       aria-hidden={minimized}
     >
       <div
-        className="flex cursor-default items-center gap-3 border-b border-slate-100 bg-slate-50/90 px-3 py-2.5"
-        onPointerDown={onDragPointerDown}
-        onPointerMove={onDragPointerMove}
-        onPointerUp={onDragPointerUp}
-        onPointerCancel={onDragPointerUp}
+        className="flex touch-none cursor-move select-none items-center gap-1 border-b border-slate-200 bg-slate-50 px-3 py-2"
+        onPointerDown={(e) => begin(e)}
+        onDoubleClick={(e) => {
+          if (!(e.target as Element).closest("[data-no-drag]")) onToggleMaximize();
+        }}
       >
-        <ClientConsoleTrafficLights maximized={maximized} onClose={onClose} onMinimize={onMinimize} onToggleMaximize={onToggleMaximize} />
+        <ClientConsoleTrafficLights
+          maximized={maximized}
+          onClose={onClose}
+          onMinimize={onMinimize}
+          onToggleMaximize={onToggleMaximize}
+        />
         <div className="min-w-0 flex-1 text-center">
           <div className="inline-flex max-w-full items-center justify-center gap-1">
             <p className="truncate text-[12px] font-medium text-slate-700">{window.title}</p>
@@ -276,6 +266,15 @@ function ClientConsoleWindowShell({
             </a>
           </div>
         </div>
+        {terminal && (
+          <>
+            {ready && action("options", <Contrast size={15} />, () => send("ts-terminal-options"))}
+            {action("pin", <Pin size={15} className={window.pinned ? "" : "rotate-45"} />, () =>
+              togglePin(window.id),
+            )}
+            {action("reset", <RotateCcw size={15} />, () => onRectChange())}
+          </>
+        )}
         <button
           type="button"
           data-no-drag
@@ -291,23 +290,16 @@ function ClientConsoleWindowShell({
         </button>
       </div>
 
-      <div className="relative min-h-0 flex-1 bg-slate-50 p-3">
-        <div className="h-full overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
+      <div className={terminal ? "min-h-0 flex-1" : "min-h-0 flex-1 bg-slate-50 p-3"}>
+        <div
+          className={
+            terminal ? "h-full" : "h-full overflow-hidden rounded-xl border border-slate-300 bg-white"
+          }
+        >
           <ClientConsoleIframe window={window} paused={minimized} />
         </div>
-        {!maximized ? (
-          <button
-            type="button"
-            aria-label={t("dashboard.clientConsole.resize")}
-            className="absolute bottom-1 right-1 z-10 cursor-se-resize rounded-sm bg-transparent"
-            style={{ width: RESIZE_HANDLE, height: RESIZE_HANDLE }}
-            onPointerDown={onResizePointerDown}
-            onPointerMove={onResizePointerMove}
-            onPointerUp={onResizePointerUp}
-            onPointerCancel={onResizePointerUp}
-          />
-        ) : null}
       </div>
+      {handles}
     </div>
   );
 }

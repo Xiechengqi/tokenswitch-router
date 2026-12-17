@@ -2700,6 +2700,9 @@ export const messages = {
     "dashboard.clientConsole.minimize": "Minimize to dock",
     "dashboard.clientConsole.maximize": "Maximize in page",
     "dashboard.clientConsole.restore": "Restore window",
+    "dashboard.clientConsole.pin": "Always on top",
+    "dashboard.clientConsole.options": "Terminal options",
+    "dashboard.clientConsole.reset": "Reset window",
     "dashboard.clientConsole.resize": "Resize window",
     "dashboard.clientConsole.dockLabel": "Client consoles",
     "dashboard.clientConsole.maxWindows":
@@ -6087,6 +6090,9 @@ export const messages = {
     "dashboard.clientConsole.minimize": "最小化到任务栏",
     "dashboard.clientConsole.maximize": "在页面内最大化",
     "dashboard.clientConsole.restore": "还原窗口",
+    "dashboard.clientConsole.pin": "固定前置",
+    "dashboard.clientConsole.options": "终端选项",
+    "dashboard.clientConsole.reset": "恢复默认位置和尺寸",
     "dashboard.clientConsole.resize": "调整窗口大小",
     "dashboard.clientConsole.dockLabel": "客户端控制台",
     "dashboard.clientConsole.maxWindows":
