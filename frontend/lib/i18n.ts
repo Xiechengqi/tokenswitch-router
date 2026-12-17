@@ -1471,8 +1471,8 @@ export const messages = {
     "settings.modelPrices.column.input": "Input",
     "settings.modelPrices.column.output": "Output",
     "settings.modelPrices.column.cacheRead": "Cache read",
-    "settings.modelPrices.column.cacheWrite5m": "Cache write 5m",
-    "settings.modelPrices.column.cacheWrite1h": "Cache write 1h",
+    "settings.modelPrices.column.cacheWrite5m": "Short cache write (5m / 30m)",
+    "settings.modelPrices.column.cacheWrite1h": "Long cache write (1h / 12h)",
     "settings.modelPrices.column.effective": "Effective from",
     "settings.modelPrices.effective.derived": "Baseline (retroactive)",
     "settings.modelPrices.effective.derivedHint": "The built-in baseline applies to historical requests unless an administrator price covered that time. Catalog updates recalculate displayed historical amounts.",
@@ -3329,8 +3329,8 @@ export const messages = {
     "dashboard.userLimit.price.input": "Input · USD / 1M tokens",
     "dashboard.userLimit.price.output": "Output · USD / 1M tokens",
     "dashboard.userLimit.price.cacheRead": "Cache read · USD / 1M tokens",
-    "dashboard.userLimit.price.cacheWrite5m": "Cache write 5m · USD / 1M tokens",
-    "dashboard.userLimit.price.cacheWrite1h": "Cache write 1h · USD / 1M tokens (optional)",
+    "dashboard.userLimit.price.cacheWrite5m": "Short cache write (5m / 30m) · USD / 1M tokens",
+    "dashboard.userLimit.price.cacheWrite1h": "Long cache write (1h / 12h) · USD / 1M tokens (optional)",
     "dashboard.userLimit.price.calculationDetails": "Calculation details",
     "dashboard.userLimit.byModel.expand": "Show model breakdown",
     "dashboard.userLimit.byModel.collapse": "Hide model breakdown",
@@ -3348,6 +3348,7 @@ export const messages = {
     "dashboard.userLimit.equivalent.lineFormula": "{tokens} × {rate} / 1M = {amount}",
     "dashboard.userLimit.note.priceKeyNotFound":
       "No price for this model in the catalog, so it is left out of the equivalent total.",
+    "dashboard.userLimit.note.cacheWriteUpperBound": "Cache writes with unknown duration use the higher of the short and long rates.",
     "dashboard.userLimit.note.cacheWriteAssumed5m":
       "Cache writes are priced at the 5-minute rate; the actual TTL is not recorded.",
     "dashboard.userLimit.note.longContextApplied":
@@ -4888,8 +4889,8 @@ export const messages = {
     "settings.modelPrices.column.input": "输入",
     "settings.modelPrices.column.output": "输出",
     "settings.modelPrices.column.cacheRead": "缓存读",
-    "settings.modelPrices.column.cacheWrite5m": "缓存写 5m",
-    "settings.modelPrices.column.cacheWrite1h": "缓存写 1h",
+    "settings.modelPrices.column.cacheWrite5m": "短时缓存写入（5m / 30m）",
+    "settings.modelPrices.column.cacheWrite1h": "长时缓存写入（1h / 12h）",
     "settings.modelPrices.column.effective": "生效时间",
     "settings.modelPrices.effective.derived": "基准价（追溯适用）",
     "settings.modelPrices.effective.derivedHint": "内置基准价适用于未被管理员价格覆盖的历史请求；更新价目目录会重算历史展示金额。",
@@ -6693,8 +6694,8 @@ export const messages = {
     "dashboard.userLimit.price.input": "输入 · USD / 百万 Token",
     "dashboard.userLimit.price.output": "输出 · USD / 百万 Token",
     "dashboard.userLimit.price.cacheRead": "缓存读 · USD / 百万 Token",
-    "dashboard.userLimit.price.cacheWrite5m": "缓存写 5m · USD / 百万 Token",
-    "dashboard.userLimit.price.cacheWrite1h": "缓存写 1h · USD / 百万 Token（可选）",
+    "dashboard.userLimit.price.cacheWrite5m": "短时缓存写入（5m / 30m） · USD / 百万 Token",
+    "dashboard.userLimit.price.cacheWrite1h": "长时缓存写入（1h / 12h） · USD / 百万 Token（可选）",
     "dashboard.userLimit.price.calculationDetails": "计算详情",
     "dashboard.userLimit.byModel.expand": "展开分模型明细",
     "dashboard.userLimit.byModel.collapse": "收起分模型明细",
@@ -6712,6 +6713,7 @@ export const messages = {
     "dashboard.userLimit.equivalent.lineFormula": "{tokens} × {rate} / 1M = {amount}",
     "dashboard.userLimit.note.priceKeyNotFound":
       "目录中没有该模型的价格，因此不计入等价总额。",
+    "dashboard.userLimit.note.cacheWriteUpperBound": "未注明时长的缓存写入按短时和长时中较高的价格估算。",
     "dashboard.userLimit.note.cacheWriteAssumed5m":
       "缓存写入按 5 分钟价格计算；实际 TTL 未被记录。",
     "dashboard.userLimit.note.longContextApplied":

@@ -10512,6 +10512,8 @@ impl AppStore {
                     output: group.output,
                     cache_read: group.cache_read,
                     cache_write: group.cache_write,
+                    write_short: group.write_short,
+                    write_long: group.write_long,
                 };
                 let group_total = split.total().saturating_add(group.unattributed);
                 request_count = request_count.saturating_add(group.request_count);
@@ -23979,6 +23981,8 @@ struct UsageBreakdownGroup {
     output: u64,
     cache_read: u64,
     cache_write: u64,
+    write_short: u64,
+    write_long: u64,
     unattributed: u64,
     request_count: u64,
     estimated_count: u64,
@@ -24016,7 +24020,7 @@ fn price_share_email_usage(
     let capacity_total = capacity_log_total_tokens_expr("ml");
     let sql = format!(
         "SELECT email, model_key, tier_raw, input_tokens, output_tokens,
-                cache_read_tokens, cache_write_tokens FROM (
+                cache_read_tokens, cache_write_tokens,write_short,write_long FROM (
            SELECT lower(trim(ml.user_email)) AS email,
                   lower(COALESCE(NULLIF(trim(sl.actual_model), ''), NULLIF(trim(sl.model), ''), '')) AS model_key,
                   lower(COALESCE(NULLIF(trim(sl.effective_service_tier), ''),
@@ -24028,7 +24032,9 @@ fn price_share_email_usage(
                   CASE WHEN ({capacity_total}) > 0 OR sl.request_id IS NULL
                        THEN COALESCE(ml.cache_read_tokens, 0) ELSE COALESCE(sl.cache_read_tokens, 0) END AS cache_read_tokens,
                   CASE WHEN ({capacity_total}) > 0 OR sl.request_id IS NULL
-                       THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END AS cache_write_tokens
+                       THEN COALESCE(ml.cache_creation_tokens, 0) ELSE COALESCE(sl.cache_creation_tokens, 0) END AS cache_write_tokens,
+                  CASE WHEN ({capacity_total})=0 OR ml.cache_creation_tokens=sl.cache_creation_tokens THEN COALESCE(sl.cache_creation_5m_tokens,0) ELSE 0 END AS write_short,
+                  CASE WHEN ({capacity_total})=0 OR ml.cache_creation_tokens=sl.cache_creation_tokens THEN COALESCE(sl.cache_creation_1h_tokens,0) ELSE 0 END AS write_long
              FROM capacity_request_observations ml
              LEFT JOIN share_request_logs sl
                ON sl.request_id = ml.request_id
@@ -24045,7 +24051,7 @@ fn price_share_email_usage(
                   COALESCE(sr.input_tokens, 0) AS input_tokens,
                   COALESCE(sr.output_tokens, 0) AS output_tokens,
                   COALESCE(sr.cache_read_tokens, 0) AS cache_read_tokens,
-                  COALESCE(sr.cache_creation_tokens, 0) AS cache_write_tokens
+                  COALESCE(sr.cache_creation_tokens, 0) AS cache_write_tokens,COALESCE(sr.cache_creation_5m_tokens,0),COALESCE(sr.cache_creation_1h_tokens,0)
              FROM share_request_logs sr
             WHERE sr.share_id = ?1 AND sr.created_at >= ?3
               AND sr.is_health_check = 0
@@ -24071,6 +24077,8 @@ fn price_share_email_usage(
                     output: row.get::<_, i64>(4)?.max(0) as u64,
                     cache_read: row.get::<_, i64>(5)?.max(0) as u64,
                     cache_write: row.get::<_, i64>(6)?.max(0) as u64,
+                    write_short: row.get::<_, i64>(7)?.max(0) as u64,
+                    write_long: row.get::<_, i64>(8)?.max(0) as u64,
                 },
             ))
         })
@@ -24101,6 +24109,8 @@ fn price_share_email_usage(
         group.output = group.output.saturating_add(split.output);
         group.cache_read = group.cache_read.saturating_add(split.cache_read);
         group.cache_write = group.cache_write.saturating_add(split.cache_write);
+        group.write_short = group.write_short.saturating_add(split.write_short);
+        group.write_long = group.write_long.saturating_add(split.write_long);
     }
     let mut summaries = HashMap::<String, ShareEmailPriceSummary>::new();
     for ((email, model_key, tier, context), split) in groups {
@@ -24165,6 +24175,8 @@ const USAGE_BREAKDOWN_ENTRIES_SQL: &str = "
               COALESCE(sr.output_tokens, 0) AS output_tokens,
               COALESCE(sr.cache_read_tokens, 0) AS cache_read_tokens,
               COALESCE(sr.cache_creation_tokens, 0) AS cache_write_tokens,
+              COALESCE(sr.cache_creation_5m_tokens,0) AS write_short,
+              COALESCE(sr.cache_creation_1h_tokens,0) AS write_long,
               CASE WHEN COALESCE(sr.input_tokens, 0) + COALESCE(sr.output_tokens, 0)
                         + COALESCE(sr.cache_read_tokens, 0) + COALESCE(sr.cache_creation_tokens, 0) = 0
                    THEN COALESCE(sr.quota_tokens, 0) ELSE 0 END AS unattributed_tokens,
@@ -24261,7 +24273,7 @@ fn query_share_user_model_usage(
          SELECT e.email, e.model_key, e.tier_raw, {long_ctx_expr} AS long_ctx, e.app_type,
                 SUM(e.input_tokens), SUM(e.output_tokens), SUM(e.cache_read_tokens),
                 SUM(e.cache_write_tokens), SUM(e.unattributed_tokens),
-                COUNT(*), SUM(e.estimated)
+                COUNT(*), SUM(e.estimated), SUM(e.write_short), SUM(e.write_long)
            FROM entries e{thresholds_join}
           GROUP BY e.email, e.model_key, e.tier_raw, long_ctx, e.app_type"
     );
@@ -24284,6 +24296,8 @@ fn query_share_user_model_usage(
                 unattributed: row.get::<_, i64>(9)?.max(0) as u64,
                 request_count: row.get::<_, i64>(10)?.max(0) as u64,
                 estimated_count: row.get::<_, i64>(11)?.max(0) as u64,
+                write_short: row.get::<_, i64>(12)?.max(0) as u64,
+                write_long: row.get::<_, i64>(13)?.max(0) as u64,
             })
         })
         .map_err(|e| AppError::Internal(format!("query usage breakdown failed: {e}")))?;
@@ -41824,6 +41838,7 @@ pub(crate) mod tests {
                     output,
                     cache_read: 0,
                     cache_write: 0,
+                    ..Default::default()
                 },
             )
             .expect("priced usage")
@@ -41842,6 +41857,7 @@ pub(crate) mod tests {
                 output: 1,
                 cache_read: 0,
                 cache_write: 0,
+                ..Default::default()
             },
         )
         .expect("long-context price")

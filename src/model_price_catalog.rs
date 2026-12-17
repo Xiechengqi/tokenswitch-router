@@ -527,11 +527,25 @@ fn write_derived_rows(
             let output = parse_micros("output", &rate.output)?;
             let cache_read = parse_micros("cacheRead", &rate.cache_read)?;
             let cache_write_5m = parse_micros("cacheWrite5m", &rate.cache_write5m)?;
-            let cache_write_1h = rate
+            let mut cache_write_1h = rate
                 .cache_write1h
                 .as_deref()
                 .map(|value| parse_micros("cacheWrite1h", value))
                 .transpose()?;
+            // Public OpenAI writes use 30m/12h. The v1 tariff carries short
+            // and long prices in its historical 5m/1h slots. Only supplement
+            // derived rows whose published short rate is exactly 1.25x.
+            if crate::model_pricing::openai_cache_ttl(&price_key)
+                && cache_write_1h.is_none()
+                && cache_write_5m > 0
+                && i128::from(cache_write_5m) * 4 == i128::from(input) * 5
+            {
+                cache_write_1h = Some(
+                    cache_write_5m
+                        .checked_mul(2)
+                        .ok_or_else(|| AppError::Internal("OpenAI cache rate overflow".into()))?,
+                );
+            }
             tx.execute(
                 "INSERT INTO model_price_rates (
                      price_key, effective_from, service_tier, context_tier,
@@ -1525,6 +1539,57 @@ mod tests {
     }
 
     #[test]
+    fn openai_public_ttl_matches_exported_tariffs() {
+        let conn = fixture_conn();
+        let at = 1_826_000_000;
+        let catalog = load(&conn, at).unwrap();
+        let key = "gpt-6.3-astra";
+        let display = catalog.price_at(key, at).unwrap();
+        let split = TokenSplit {
+            input: 1000,
+            cache_read: 4000,
+            cache_write: 7000,
+            write_short: 3000,
+            write_long: 4000,
+            ..Default::default()
+        };
+        let result = price_usage(display, ServiceTier::Standard, &split, 12000).unwrap();
+        assert_eq!(result.total_micros, 119600);
+        assert!(result.notes.is_empty());
+        let snapshot = catalog.execution_snapshot(at).unwrap();
+        let execution = snapshot.model(key).unwrap();
+        for (tier, multiplier) in [(ServiceTier::Standard, 1), (ServiceTier::Priority, 2)] {
+            let billed = execution
+                .price(
+                    tier.as_str(),
+                    &crate::share_value_pricing::ValueTokens {
+                        fresh_input: 1000,
+                        cache_read: 4000,
+                        cache_write5m: 3000,
+                        cache_write1h: 4000,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(billed.usage_picos, 119_600_000_000 * multiplier);
+            let long = price_usage(display, tier, &split, 272001).unwrap();
+            assert_eq!(long.total_micros, 239200 * multiplier);
+        }
+        let unknown = TokenSplit {
+            write_short: 0,
+            write_long: 0,
+            ..split
+        };
+        let result = price_usage(display, ServiceTier::Standard, &unknown, 12000).unwrap();
+        assert_eq!(result.total_micros, 149600);
+        assert!(
+            result
+                .notes
+                .contains(&crate::model_pricing::PricingNote::CacheWriteUpperBound)
+        );
+    }
+
+    #[test]
     fn resolves_a_known_model_and_prices_it() {
         let conn = fixture_conn();
         let catalog = load(&conn, 1_757_462_400).expect("load");
@@ -1569,6 +1634,7 @@ mod tests {
             output: 30_000,
             cache_read: 50_000,
             cache_write: 10_000,
+            ..Default::default()
         };
         for tier in ServiceTier::LEGACY {
             let shown = price_usage(

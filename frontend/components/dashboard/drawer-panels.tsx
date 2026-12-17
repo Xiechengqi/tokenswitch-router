@@ -883,6 +883,7 @@ const USAGE_NOTE_KIND: Record<ShareUsagePricingNote, UsageNoteChipKind> = {
   contextTierFellBack: "degraded",
   unknownServiceTier: "degraded",
   cacheWriteAssumed5m: "estimate",
+  cacheWriteUpperBound: "estimate",
   usageStateNotFullyObserved: "estimate",
 };
 
@@ -901,6 +902,7 @@ const USAGE_NOTE_MESSAGE_KEY: Record<
   ShareUsagePricingNote,
   | "dashboard.userLimit.note.priceKeyNotFound"
   | "dashboard.userLimit.note.cacheWriteAssumed5m"
+  | "dashboard.userLimit.note.cacheWriteUpperBound"
   | "dashboard.userLimit.note.longContextApplied"
   | "dashboard.userLimit.note.serviceTierFellBack"
   | "dashboard.userLimit.note.contextTierFellBack"
@@ -909,6 +911,7 @@ const USAGE_NOTE_MESSAGE_KEY: Record<
 > = {
   priceKeyNotFound: "dashboard.userLimit.note.priceKeyNotFound",
   cacheWriteAssumed5m: "dashboard.userLimit.note.cacheWriteAssumed5m",
+  cacheWriteUpperBound: "dashboard.userLimit.note.cacheWriteUpperBound",
   longContextApplied: "dashboard.userLimit.note.longContextApplied",
   serviceTierFellBack: "dashboard.userLimit.note.serviceTierFellBack",
   contextTierFellBack: "dashboard.userLimit.note.contextTierFellBack",
@@ -1221,8 +1224,8 @@ function ShareUserUsageBreakdownPanel({
                   <tr className="bg-muted/30">
                     <td colSpan={6} className="px-1.5 py-1.5">
                       <ul className="space-y-0.5 font-mono text-[10px] leading-4 text-muted-foreground">
-                        {model.lines.map((line) => (
-                          <li key={line.kind}>
+                        {model.lines.map((line, index) => (
+                          <li key={`${line.kind}-${index}`}>
                             {t(
                               line.kind === "cacheRead"
                                 ? "dashboard.userLimit.byModel.cacheRead"

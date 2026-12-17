@@ -1279,6 +1279,7 @@ export type ShareUserLimitStatusResponse = {
 export type ShareUsagePricingNote =
   | "priceKeyNotFound"
   | "cacheWriteAssumed5m"
+  | "cacheWriteUpperBound"
   | "longContextApplied"
   | "serviceTierFellBack"
   | "contextTierFellBack"

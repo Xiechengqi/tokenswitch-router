@@ -87,6 +87,7 @@ impl ContextTier {
 pub enum PricingNote {
     PriceKeyNotFound,
     CacheWriteAssumed5m,
+    CacheWriteUpperBound,
     LongContextApplied,
     ServiceTierFellBack,
     ContextTierFellBack,
@@ -98,6 +99,7 @@ impl PricingNote {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PriceKeyNotFound => "priceKeyNotFound",
+            Self::CacheWriteUpperBound => "cacheWriteUpperBound",
             Self::CacheWriteAssumed5m => "cacheWriteAssumed5m",
             Self::LongContextApplied => "longContextApplied",
             Self::ServiceTierFellBack => "serviceTierFellBack",
@@ -109,9 +111,10 @@ impl PricingNote {
 
     /// Every variant, so the audit script can assert i18n parity without
     /// re-deriving the list from prose.
-    pub const ALL: [PricingNote; 7] = [
+    pub const ALL: [PricingNote; 8] = [
         Self::PriceKeyNotFound,
         Self::CacheWriteAssumed5m,
+        Self::CacheWriteUpperBound,
         Self::LongContextApplied,
         Self::ServiceTierFellBack,
         Self::ContextTierFellBack,
@@ -167,9 +170,10 @@ pub struct TokenSplit {
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
-    /// Flat cache-creation total. Not splittable into 5m/1h from current data
-    /// (§11.1), so it is priced at the 5m rate and bounded at the 1h rate.
+    /// Inclusive total. The remainder has no reliable TTL evidence.
     pub cache_write: u64,
+    pub write_short: u64,
+    pub write_long: u64,
 }
 
 impl TokenSplit {
@@ -235,8 +239,34 @@ fn price_tokens(tokens: u64, rate_micros_per_1m: MicrosPer1M) -> Micros {
     i128::from(tokens) * i128::from(rate_micros_per_1m) / TOKENS_PER_MILLION
 }
 
-fn price_with(rates: &RateSet, split: &TokenSplit) -> (Vec<PriceLine>, Micros) {
-    let mut lines = Vec::with_capacity(4);
+pub(crate) fn openai_cache_ttl(key: &str) -> bool {
+    matches!(
+        key,
+        "gpt-5.6-luna"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+            | "gpt-6-luna"
+            | "gpt-6-sol"
+            | "gpt-6-astra"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.3-astra"
+    )
+}
+
+fn price_with(rates: &RateSet, split: &TokenSplit, public: bool) -> (Vec<PriceLine>, Micros) {
+    let short = split.write_short.min(split.cache_write);
+    let long = split.write_long.min(split.cache_write - short);
+    let unknown = split.cache_write - short - long;
+    let long_rate = rates
+        .cache_write_1h_micros_per_1m
+        .unwrap_or(rates.cache_write_5m_micros_per_1m);
+    // A custom tariff may reverse the ordinary short/long relationship.
+    // Match the USD ledger even when the long write is cheaper.
+    let unknown_long = public && long_rate > rates.cache_write_5m_micros_per_1m;
+    let mut lines = Vec::with_capacity(5);
     let mut total: Micros = 0;
     for (kind, tokens, rate) in [
         (PriceLineKind::Input, split.input, rates.input_micros_per_1m),
@@ -252,8 +282,13 @@ fn price_with(rates: &RateSet, split: &TokenSplit) -> (Vec<PriceLine>, Micros) {
         ),
         (
             PriceLineKind::CacheWrite,
-            split.cache_write,
+            if unknown_long { short } else { short + unknown },
             rates.cache_write_5m_micros_per_1m,
+        ),
+        (
+            PriceLineKind::CacheWrite,
+            if unknown_long { long + unknown } else { long },
+            long_rate,
         ),
     ] {
         // §7.2 rule 5: a zero-token category produces no line at all, so the
@@ -344,7 +379,8 @@ pub fn price_usage_in_tier(
     split: &TokenSplit,
 ) -> Option<PricedUsage> {
     let (rates, mut notes) = resolve_rates(price, tier, requested_ctx)?;
-    let (lines, total) = price_with(rates, split);
+    let public = openai_cache_ttl(&price.price_key);
+    let (lines, total) = price_with(rates, split, public);
 
     // §7.3: `longContextApplied` reports the RESULT, not the condition. A
     // cache-heavy request can cross the threshold and still cost the same or
@@ -353,15 +389,19 @@ pub fn price_usage_in_tier(
     // (`internal/service/billing_service.go:1463`).
     if requested_ctx == ContextTier::Long && !notes.contains(&PricingNote::ContextTierFellBack) {
         if let Some((base_rates, _)) = resolve_rates(price, tier, ContextTier::Base) {
-            let (_, base_total) = price_with(base_rates, split);
+            let (_, base_total) = price_with(base_rates, split, public);
             if total > base_total {
                 notes.push(PricingNote::LongContextApplied);
             }
         }
     }
 
-    if split.cache_write > 0 {
-        notes.push(PricingNote::CacheWriteAssumed5m);
+    if split.cache_write > split.write_short.saturating_add(split.write_long) {
+        notes.push(if public {
+            PricingNote::CacheWriteUpperBound
+        } else {
+            PricingNote::CacheWriteAssumed5m
+        });
     }
 
     notes.sort();
@@ -416,6 +456,7 @@ mod tests {
             output: 1_000_000,
             cache_read: 1_000_000,
             cache_write: 1_000_000,
+            ..Default::default()
         }
     }
 
@@ -440,6 +481,18 @@ mod tests {
             resolve_rates(&price, ServiceTier::Ultrafast, ContextTier::Long).unwrap();
         assert_eq!(rate.input_micros_per_1m, 123_000_000);
         assert_eq!(notes, [PricingNote::ContextTierFellBack]);
+    }
+
+    #[test]
+    fn public_unknown_writes_use_the_higher_even_for_reversed_custom_prices() {
+        let split = TokenSplit {
+            cache_write: 3_000_000,
+            write_short: 1_000_000,
+            write_long: 1_000_000,
+            ..Default::default()
+        };
+        let (_, total) = price_with(&rates(1, 1, 1, 7, Some(3)), &split, true);
+        assert_eq!(total, 17);
     }
 
     #[test]
@@ -708,6 +761,7 @@ mod tests {
             vec![
                 "priceKeyNotFound",
                 "cacheWriteAssumed5m",
+                "cacheWriteUpperBound",
                 "longContextApplied",
                 "serviceTierFellBack",
                 "contextTierFellBack",
