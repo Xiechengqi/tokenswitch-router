@@ -164,11 +164,11 @@ impl AppStore {
         id: &str,
         owner: &str,
     ) -> Result<(), AppError> {
-        let sid = if let Some(key) = headers
+        if let Some(key) = headers
             .get(client_web_sessions::WINDOW_HEADER)
             .and_then(|s| s.to_str().ok())
         {
-            self.window_session_id(key, id).await.ok_or_else(denied)?
+            self.window_session_id(key, id).await.ok_or_else(denied)?;
         } else {
             let token = headers
                 .get(header::AUTHORIZATION)
@@ -185,8 +185,15 @@ impl AppStore {
             {
                 return Err(denied());
             }
-            session.session_id
-        };
+        }
+        self.require_activated_owner(id, owner).await
+    }
+
+    pub(crate) async fn require_activated_owner(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> Result<(), AppError> {
         let c = self.conn.lock().await;
         let activated: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1 AND owner_email=?2 COLLATE NOCASE
@@ -195,9 +202,9 @@ impl AppStore {
             params![id,owner],
             |r| r.get(0),
         ).map_err(db)?;
-        if !activated || !recent(&c, &sid)? {
+        if !activated {
             return Err(AppError::Forbidden(
-                "Recent owner email verification required".into(),
+                "Activated Client owner required".into(),
             ));
         }
         Ok(())

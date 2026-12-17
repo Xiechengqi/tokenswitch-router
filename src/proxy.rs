@@ -5036,19 +5036,38 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             "/web-api/auth/password/set" | "/web-api/auth/password/change" | "/api/auth/password"
         )
     {
-        let (Some(id), Some((email, _)), None) = (
-            route.installation_id(),
-            client_web_session.as_ref(),
-            alias.as_ref(),
-        ) else {
-            return simple_response(StatusCode::FORBIDDEN, "owner-email-verification-required");
+        let (Some(id), None) = (route.installation_id(), alias.as_ref()) else {
+            return simple_response(StatusCode::FORBIDDEN, "client-owner-required");
         };
-        if let Err(e) = state
-            .store
-            .allow_password_write(&parts.headers, id, email)
+        if let Some((email, _)) = client_web_session.as_ref() {
+            if let Err(e) = state
+                .store
+                .allow_password_write(&parts.headers, id, email)
+                .await
+            {
+                return e.into_response();
+            }
+        } else {
+            // Keep the original bearer. The Client must validate its live password
+            // session again at write time; never turn it into a Router principal.
+            let owner = match state
+                .store
+                .resolve_client_tunnel_owner_email(&route.subdomain, Some(id))
+                .await
+            {
+                Ok(Some(owner)) => owner,
+                _ => return simple_response(StatusCode::FORBIDDEN, "client-owner-required"),
+            };
+            if let Err(e) = Box::pin(client_connection::password_owner(
+                &state,
+                &route,
+                &parts.headers,
+                &owner,
+            ))
             .await
-        {
-            return e.into_response();
+            {
+                return e.into_response();
+            }
         }
     }
     if route.is_client_web() && path == "/web-api/router/share-connection" {
@@ -5104,35 +5123,37 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 record_router_auth_failure(&state, &user_ip).await;
                 return simple_response(StatusCode::UNAUTHORIZED, "missing-router-api-token");
             };
-            let principal = match state
-                .store
-                .resolve_user_api_token(user_token, "share:invoke")
-                .await
-            {
-                Ok(Some(principal)) => principal,
-                Ok(None) => {
-                    record_router_auth_failure(&state, &user_ip).await;
-                    return simple_response(StatusCode::UNAUTHORIZED, "invalid-router-api-token");
-                }
-                Err(err) => {
-                    warn!(
-                        method = %method,
-                        host = %host,
-                        path = %path_and_query,
-                        share_id = %share_id,
-                        client_ip = %user_ip,
-                        client_country = %user_country,
-                        client_asn = %user_asn,
-                        user_agent = %user_agent,
-                        error = %err,
-                        "proxy request rejected: router api token authentication failed"
-                    );
-                    return simple_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "router-api-token-lookup-failed",
-                    );
-                }
-            };
+            let principal =
+                match client_connection::invocation_principal(&state, &route, share_id, user_token)
+                    .await
+                {
+                    Ok(Some(principal)) => principal,
+                    Ok(None) => {
+                        record_router_auth_failure(&state, &user_ip).await;
+                        return simple_response(
+                            StatusCode::UNAUTHORIZED,
+                            "invalid-router-api-token",
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            method = %method,
+                            host = %host,
+                            path = %path_and_query,
+                            share_id = %share_id,
+                            client_ip = %user_ip,
+                            client_country = %user_country,
+                            client_asn = %user_asn,
+                            user_agent = %user_agent,
+                            error = %err,
+                            "proxy request rejected: router api token authentication failed"
+                        );
+                        return simple_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "router-api-token-lookup-failed",
+                        );
+                    }
+                };
             let access = state
                 .store
                 .share_invocation_access(
@@ -8888,6 +8909,11 @@ async fn resolve_client_web_bearer(
         return Ok(None);
     }
     if let Some(session) = state.store.resolve_session_by_access_token(token).await? {
+        if session.auth_source_kind == "client_installation"
+            && Some(session.auth_source_id.as_str()) != installation_id
+        {
+            return Err(AppError::Forbidden("Client session target changed".into()));
+        }
         let email = session.email;
         let is_admin = state.dynamic.read().await.is_admin(&email);
         return Ok(Some((email, is_admin)));
@@ -10026,16 +10052,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_connection_requires_owner_and_current_share_and_spends_otp_once() {
+    async fn client_connection_checks_live_owner_and_limits_password_keys_to_the_share() {
         use crate::store::tests::{
             insert_setup_client_tunnel, insert_signed_installation, insert_test_login_challenge,
         };
         let config = proxy_test_config("client-connection");
         let proxy = Arc::new(ProxyRegistry::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/web-api/context",
+                    axum::routing::get(|headers: HeaderMap| async move {
+                        assert!(
+                            headers.contains_key(crate::ingress_context::INGRESS_SIGNATURE_HEADER)
+                        );
+                        let valid = bearer_token(&headers) == Some("a".repeat(96).as_str());
+                        axum::Json(serde_json::json!({
+                            "mode":"local-admin", "status":"authenticated", "localOwner":true,
+                            "auth":{"authenticated":valid,"ownerEmail":"owner@example.com"},
+                            "router":{"clientSubdomain":"figode"}
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    axum::routing::post(|headers: HeaderMap| async move {
+                        assert!(!headers.contains_key(header::AUTHORIZATION));
+                        "Share reached"
+                    }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
         proxy
             .set_route_with_kind(
                 "figode".into(),
-                "127.0.0.1:9".into(),
+                addr.to_string(),
                 RouteKind::ClientWeb,
                 Some("inst".into()),
                 None,
@@ -10053,6 +10106,7 @@ mod tests {
         insert_setup_client_tunnel(store, "inst", "figode").await;
         {
             let conn = store.conn.lock().await;
+            conn.execute("UPDATE installations SET control_secret_b64='test-control-secret-at-least-thirty-two-bytes' WHERE id='inst'",[]).unwrap();
             conn.execute("INSERT INTO shares (share_id, capacity_pool_id, installation_id, share_name, owner_email,
                     subdomain, app_type, enabled_claude, enabled_codex, enabled_gemini,
                     token_limit, parallel_limit, tokens_used, requests_count, share_status, created_at, expires_at, updated_at)
@@ -10072,8 +10126,8 @@ mod tests {
             .unwrap()
             .api_token
             .unwrap();
-        let call = |bearer: &str, origin: &str, subdomain: &str, code: Option<&str>| {
-            let body = serde_json::json!({"action":"key","app":"codex","shareId":"s1","subdomain":subdomain,"code":code});
+        let call = |bearer: &str, origin: &str, subdomain: &str| {
+            let body = serde_json::json!({"action":"key","app":"codex","shareId":"s1","subdomain":subdomain});
             let request = Request::builder()
                 .method("POST")
                 .uri("/web-api/router/share-connection")
@@ -10092,15 +10146,15 @@ mod tests {
         let origin = "http://figode.router.test";
         let host = "dev--figode";
         assert_eq!(
-            call(&other, origin, host, None).await.status(),
+            call(&other, origin, host).await.status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            call(&key, "https://other.test", host, None).await.status(),
+            call(&key, "https://other.test", host).await.status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            call(&key, origin, "old--figode", None).await.status(),
+            call(&key, origin, "old--figode").await.status(),
             StatusCode::FORBIDDEN
         );
         let read = |response: Response| async move {
@@ -10113,16 +10167,67 @@ mod tests {
             )
             .unwrap()
         };
-        let password = "local-session";
-        let challenge = read(call(password, origin, host, None).await).await;
-        assert_eq!(challenge, serde_json::json!({"requiresVerification":true}));
-        insert_test_login_challenge(store, &config, owner, "inst", "123456", Utc::now()).await;
-        assert!(read(call(password, origin, host, Some("123456")).await).await["apiToken"] == key);
         assert_eq!(
-            call(password, origin, host, Some("123456")).await.status(),
-            StatusCode::BAD_REQUEST
+            call(&"b".repeat(96), origin, host).await.status(),
+            StatusCode::UNAUTHORIZED
         );
-        assert!(read(call(&key, origin, host, None).await).await["apiToken"] == key);
+        let result = read(call(&"a".repeat(96), origin, host).await).await;
+        assert_eq!(result["shareScoped"], true);
+        let scoped = result["apiToken"].as_str().unwrap();
+        assert!(scoped != key);
+        assert!(
+            store
+                .resolve_user_api_token(scoped, "share:invoke")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for (label, id) in [(host, "s1"), ("other--figode", "s2")] {
+            state
+                .proxy
+                .set_route_with_kind(
+                    label.into(),
+                    addr.to_string(),
+                    RouteKind::Share,
+                    Some("inst".into()),
+                    None,
+                    Some(id.into()),
+                    None,
+                    false,
+                    -1,
+                    None,
+                )
+                .await;
+        }
+        let invoke = |label: &str, token: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("host", format!("{label}.router.test"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(r#"{"model":"test","input":"hello"}"#))
+                .unwrap();
+            proxy_handler(
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:3234".parse().unwrap()),
+                request,
+            )
+        };
+        let response = invoke(host, scoped).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            "Share reached"
+        );
+        assert_eq!(
+            invoke("other--figode", scoped).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        backend.abort();
+        assert!(read(call(&key, origin, host).await).await["apiToken"] == key);
         insert_test_login_challenge(store, &config, owner, "inst", "234567", Utc::now()).await;
         let session = store
             .verify_client_web_email_code(
@@ -10135,8 +10240,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            read(call(&session.access_token, origin, host, None).await).await["apiToken"] == key
+        assert!(read(call(&session.access_token, origin, host).await).await["apiToken"] == key);
+        store.reset_default_api_token(owner).await.unwrap();
+        assert_eq!(
+            invoke(host, scoped).await.status(),
+            StatusCode::UNAUTHORIZED
         );
         let _ = std::fs::remove_file(&config.database.path);
     }

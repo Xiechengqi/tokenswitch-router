@@ -316,9 +316,10 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
             [],
         )
         .unwrap();
+    // An active, bound owner window does not need a second mailbox login.
     assert_eq!(
         set_password().send().await.unwrap().status(),
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     let context = || {
         client

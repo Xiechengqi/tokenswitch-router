@@ -136,7 +136,7 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 打开 Client 根地址会跳转到 Router 主站 `/client-activation/`。用户核对设备和域名，验证邮箱后明确认领或拒绝。主站 `POST /v1/auth/client-activation` 检查同源请求、设备会话、最近 10 分钟的邮箱验证、安装 ID、当前子域名、归属邮箱和租约。拒绝会关闭隧道并锁定本次安装身份。确认后，主站通过表单 POST 将一次性票据交给对应子域名的 `/web-api/auth/router-launch`。Client 在内存中兑换窗口凭据，首次提示设密，可跳过。重新管理密码可从根地址 `/?verify-password=1` 返回主站验证。
 
-安装、CLI 和匿名接口不能设密。启用、修改或关闭密码使用 `/web-api/auth/password/set`，需要当前已激活 Owner 的近期邮箱验证。租户不能管理宿主密码。换绑需要原归属匹配、安装签名和新邮箱的验证码或有效会话。安装邮件不包含密码或 API Key。
+安装、CLI 和匿名接口不能设密。启用、修改或关闭密码使用 `/web-api/auth/password/set`，首次设密要求已激活的 Owner 登录会话。后续可使用已绑定的 Owner 会话或当前有效的 Client Web 密码会话改密或关闭密码，无需再次验证邮箱。改密后旧密码会话失效。租户不能管理宿主密码。换绑需要原归属匹配、安装签名和新邮箱的验证码或有效会话。安装邮件不包含密码或 API Key。
 
 先升级 Router 并应用 0169、0170，再升级 Client。旧 Client 可能无法识别待认领响应。迁移保留已有密码、Share 和租约。无法从历史会话确认邮箱的旧节点标记为 legacy，直接访问时引导补验，迁移 30 天后限制未补验节点的公网管理和新增 Share。
 
@@ -152,12 +152,12 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 #### Client 内连接 Share
 
-公网 Client 同源调用 `POST /web-api/router/share-connection`，由 Router 直接处理。要求匹配的 Origin 和 `application/json`。请求携带 `shareId`、`subdomain`、`app`、`action` 及可选的 `code`。Router 检查安装归属、当前域名、Share 状态和应用调用权限，拒绝出租中的主机和租户入口。响应禁止缓存。
+公网 Client 同源调用 `POST /web-api/router/share-connection`，由 Router 直接处理。要求匹配的 Origin 和 `application/json`。请求携带 `shareId`、`subdomain`、`app` 和 `action`。Router 检查安装归属、当前域名、Share 状态和应用调用权限，拒绝出租中的主机和租户入口。响应禁止缓存。
 
-- `key` 返回当前 Owner 的个人默认 API Key，API Token 登录只返回本次调用使用的有效 Token。
-- `models` 读取模型缓存，缺少 Router 身份时遵循公开目录权限。`refresh` 申请刷新。
+- `key` 仅在查看或复制时请求。Router Owner 会话返回个人默认 API Key，API Token 登录只返回本次调用使用的有效 Token。Client 密码会话返回 `shareScoped: true` 和 `ccsk_` 开头的 Share 专用 Key。该 Key 由 Router 以个人默认 Key 为密钥，对安装 ID、Share ID 和子域名计算 HMAC-SHA256，仅适用于该 Share 的直连入口，不能用于其他 Share、统一路由或账户管理。重置个人 Key 会使旧的专用 Key 失效。
+- `models` 读取当前 Owner 可见的模型缓存。`refresh` 申请刷新。
 - `test` 使用对应应用的默认模型进行真实调用，可能产生费用。只返回测试摘要。
-- 本机密码不能证明邮箱归属。敏感操作返回 `requiresVerification` 时，通过 `/web-api/auth/email/request-code` 获取验证码并随原请求提交。验证码一次有效，验证不会创建 Router 登录会话。租户通过 Router 的 Share 定位链接使用自己的身份连接。
+- 密码登录时，Router 在当前安装的隧道内签名请求 `GET /web-api/context`，使用原密码会话令牌，不注入委托身份。校验登录状态、已激活 Owner、当前 Client 子域名及租约。此检查不创建 Router 登录会话，也不向 Client 发放个人默认 Key。租户通过 Router 的 Share 定位链接使用自己的身份连接。
 
 #### 窗口凭据
 

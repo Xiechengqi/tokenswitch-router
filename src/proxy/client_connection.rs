@@ -1,4 +1,4 @@
-//! Same-origin Client Web actions. Never forward a user's key or proof to a Client.
+//! Same-origin Client Web actions. Never forward a user's key to a Client.
 use super::*;
 use axum::Json;
 use serde::Deserialize;
@@ -11,7 +11,6 @@ struct Input {
     subdomain: String,
     app: String,
     action: Action,
-    code: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -32,13 +31,185 @@ fn validate(input: &Input) -> Result<(), AppError> {
         || input.share_id.is_empty()
         || input.share_id.len() > 256
         || input.subdomain.is_empty()
-        || input.code.is_some() && input.action == Action::Models
     {
         return Err(AppError::BadRequest(
             "Invalid Share connection request".into(),
         ));
     }
     Ok(())
+}
+
+// A password session is issued and revoked by the Client. Ask the current
+// installation directly, with no delegated email and no browser-supplied URL.
+// Only newer Clients can attest that this is an interactive owner session
+// authorized to stop or erase the installation.
+pub(super) async fn password_owner(
+    state: &ServerState,
+    route: &RouteEntry,
+    headers: &HeaderMap,
+    owner: &str,
+) -> Result<bool, AppError> {
+    use crate::ingress_context as ingress;
+    let unauthenticated = || AppError::Unauthorized("Client login required".into());
+    let raw = bearer_token(headers)
+        .filter(|s| s.len() == 96 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(unauthenticated)?;
+    let id = route.installation_id().ok_or_else(denied)?;
+    state.store.require_activated_owner(id, owner).await?;
+    let secret = state
+        .store
+        .installation_control_secret(id)
+        .await?
+        .ok_or_else(denied)?;
+    let path = "/web-api/context";
+    let signed = ingress::sign(
+        ingress::IngressContext {
+            signature_version: ingress::SIGNATURE_VERSION,
+            protocol_epoch: crate::namespace::PROTOCOL_EPOCH.into(),
+            router_id: state.config.router_id(),
+            route_id: format!("client:{id}"),
+            installation_id: id.into(),
+            target_lane_id: id.into(),
+            public_host: format!("{}.{}", route.subdomain, state.config.router_id()),
+            share_id: None,
+            request_id: Uuid::new_v4().to_string(),
+            user_email: None,
+            user_role: None,
+            user_country: None,
+            is_health_check: false,
+            method: "GET".into(),
+            path_and_query: path.into(),
+            body_sha256: ingress::body_sha256_hex(&[]),
+            issued_at_ms: Utc::now().timestamp_millis(),
+        },
+        &secret,
+    )
+    .map_err(|_| denied())?;
+    let unavailable = || AppError::ServiceUnavailable("Client session check unavailable".into());
+    if !state.proxy.current_web_target(route).await {
+        return Err(unavailable());
+    }
+    let mut response = crate::client_web_probe::http()?
+        .get(format!("http://{}{path}", route.backend))
+        .header(header::CONNECTION, "close")
+        .header(ingress::INGRESS_CONTEXT_HEADER, signed.encoded_context)
+        .header(ingress::INGRESS_SIGNATURE_HEADER, signed.signature)
+        .bearer_auth(raw)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(unauthenticated());
+    }
+    if response.status() != StatusCode::OK {
+        return Err(unavailable());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if bytes.len() + chunk.len() > 1024 * 1024 {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let ctx: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if ctx["status"] != "authenticated" || ctx["auth"]["authenticated"] != true {
+        return Err(unauthenticated());
+    }
+    if ctx["mode"] != "local-admin"
+        || ctx["localOwner"] != true
+        || !ctx["workspaceRole"].is_null()
+        || !ctx["leaseId"].is_null()
+        || ctx["router"]["clientSubdomain"] != route.subdomain
+        || !ctx["auth"]["ownerEmail"]
+            .as_str()
+            .is_some_and(|e| e.eq_ignore_ascii_case(owner))
+        || !state.proxy.current_web_target(route).await
+    {
+        return Err(denied());
+    }
+    Ok(ctx["canManageProcess"] == true)
+}
+
+// The Client can attest to its own sessions, not to ownership of the user's
+// entire Router account. Never release the account key on that authority.
+const SHARE_KEY_PREFIX: &str = "ccsk_";
+fn share_mac(key: &str, installation: &str, id: &str, host: &str) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(b"tokenswitch/client-share-key/v1");
+    for field in [installation, id, host] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac
+}
+
+fn share_key(key: &str, installation: &str, id: &str, host: &str) -> String {
+    use hmac::Mac;
+    let tag = share_mac(key, installation, id, host)
+        .finalize()
+        .into_bytes();
+    format!(
+        "{SHARE_KEY_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag)
+    )
+}
+
+pub(super) async fn invocation_principal(
+    state: &ServerState,
+    route: &RouteEntry,
+    id: &str,
+    token: &str,
+) -> Result<Option<crate::store::UserApiTokenPrincipal>, AppError> {
+    use crate::db::{OptionalExtension, params};
+    use hmac::Mac;
+    let Some(encoded) = token.strip_prefix(SHARE_KEY_PREFIX) else {
+        return state
+            .store
+            .resolve_user_api_token(token, "share:invoke")
+            .await;
+    };
+    let Some(installation) = route.installation_id() else {
+        return Ok(None);
+    };
+    if encoded.len() != 43 || route.share_id() != Some(id) {
+        return Ok(None);
+    }
+    let Ok(tag) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+        return Ok(None);
+    };
+    // Read only an existing active key. An invalid token must never provision one.
+    let raw: Option<String> = {
+        let conn = state.store.conn.lock().await;
+        conn.query_row("SELECT t.token_plaintext FROM shares s
+            JOIN installations i ON i.id=s.installation_id AND i.owner_email=s.owner_email COLLATE NOCASE
+            JOIN users u ON u.email_normalized=s.owner_email COLLATE NOCASE AND u.status='active'
+            JOIN user_api_tokens t ON t.user_id=u.id AND t.name='default' AND t.revoked_at IS NULL
+            WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3 AND s.share_status='active'
+            AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL AND t.token_plaintext IS NOT NULL",
+            params![id,installation,route.subdomain], |r|r.get(0)).optional()
+            .map_err(|_|AppError::Internal("Share key lookup failed".into()))?
+    };
+    let Some(raw) = raw else { return Ok(None) };
+    if share_mac(&raw, installation, id, &route.subdomain)
+        .verify_slice(&tag)
+        .is_err()
+        || state
+            .store
+            .installation_lease(installation)
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let mut actor = state
+        .store
+        .resolve_user_api_token(&raw, "share:invoke")
+        .await?;
+    if let Some(principal) = &mut actor {
+        principal.scopes.retain(|s| s == "share:invoke");
+    }
+    Ok(actor)
 }
 
 pub(super) async fn handle(
@@ -114,25 +285,10 @@ pub(super) async fn handle(
                 supplied_key = Some(raw.to_owned());
             }
         }
-    } else if let Some(code) = input.code {
-        state
-            .store
-            .verify_connection_code(&state.config, &owner, &code, installation)
-            .await
-            .map_err(|err| match err {
-                AppError::Unauthorized(_) => {
-                    AppError::BadRequest("Invalid verification code".into())
-                }
-                other => other,
-            })?;
-    } else if input.action != Action::Models {
-        return Ok(Json(json!({"requiresVerification":true})));
-    }
-    let actor = if principal.is_some() || input.action != Action::Models {
-        Some(owner.as_str())
     } else {
-        None
-    };
+        password_owner(state, route, &parts.headers, &owner).await?;
+    }
+    let actor = Some(owner.as_str());
     if !state
         .store
         .client_share_matches(installation, id, &input.subdomain, &route.subdomain, &owner)
@@ -155,7 +311,14 @@ pub(super) async fn handle(
                 Some(key) => Some(key),
                 None => state.store.get_default_api_token(&owner).await?.api_token,
             };
-            Ok(Json(json!({"apiToken":key})))
+            let key = if principal.is_none() {
+                key.map(|raw| share_key(&raw, installation, id, &input.subdomain))
+            } else {
+                key
+            };
+            Ok(Json(
+                json!({"apiToken":key,"shareScoped":principal.is_none()}),
+            ))
         }
         Action::Models | Action::Refresh => {
             let active = state.proxy.active_subdomains().await;
