@@ -9328,8 +9328,9 @@ impl AppStore {
         let active_edits = list_active_share_edits(&conn)?;
         let mut shares = Vec::new();
         let denied = share_protection::denied_shares(&conn, Some(&email))?;
+        let hidden = hidden_personal_shares(&conn, Some(&email), None)?;
         for (_, share) in list_shares(&conn)? {
-            if denied.contains(&share.share_id) {
+            if denied.contains(&share.share_id) || hidden.contains(&share.share_id) {
                 continue;
             }
             let owner = share
@@ -9396,6 +9397,9 @@ impl AppStore {
         viewer_email: Option<&str>,
     ) -> Result<ShareView, AppError> {
         let conn = self.conn.lock().await;
+        if !hidden_personal_shares(&conn, viewer_email, Some(share_id))?.is_empty() {
+            return Err(AppError::NotFound("share not found".into()));
+        }
         let (_, share) = list_shares(&conn)?
             .into_iter()
             .find(|(_, share)| share.share_id == share_id)
@@ -13588,7 +13592,11 @@ impl AppStore {
             lease_bound_shares,
         ) = {
             let conn = self.conn.lock().await;
-            let shares = list_shares(&conn)?;
+            let mut shares = list_shares(&conn)?;
+            if !viewer_is_admin {
+                let hidden = hidden_personal_shares(&conn, viewer_email, None)?;
+                shares.retain(|(_, share)| !hidden.contains(&share.share_id));
+            }
             let statuses = shares
                 .iter()
                 .map(|(_, share)| {
@@ -16539,6 +16547,18 @@ impl AppStore {
         share_availability::timeline(&conn, id, now)
     }
 
+    pub async fn require_share_discovery(
+        &self,
+        id: &str,
+        viewer: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self.conn.lock().await;
+        if !hidden_personal_shares(&conn, viewer, Some(id))?.is_empty() {
+            return Err(AppError::NotFound("share not found".into()));
+        }
+        Ok(())
+    }
+
     pub async fn can_view_share_model_health_calendar(
         &self,
         share_id: &str,
@@ -18714,7 +18734,7 @@ fn upsert_share_tx(
         )
         .map_err(|e| AppError::Internal(format!("save Share termination capability: {e}")))?;
         conn.execute(
-            "UPDATE shares SET configured_support_json = ?2 WHERE share_id = ?1",
+            "UPDATE shares SET configured_support_json = ?2, personal_only=COALESCE(?3,personal_only) WHERE share_id = ?1",
             params![
                 chat_share_id,
                 share
@@ -18722,7 +18742,7 @@ fn upsert_share_tx(
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()
-                    .map_err(|e| AppError::Internal(e.to_string()))?
+                    .map_err(|e| AppError::Internal(e.to_string()))?, share.personal_only
             ],
         )
         .map_err(|e| AppError::Internal(format!("save Share configured support: {e}")))?;
@@ -24394,6 +24414,48 @@ fn authoritative_share_usage_by_app(
     )
 }
 
+// Apply the same discovery rule to dashboard rows and direct detail URLs.
+// A market listing overrides discovery only while actually publicly listed.
+fn hidden_personal_shares(
+    conn: &Connection,
+    viewer: Option<&str>,
+    id: Option<&str>,
+) -> Result<HashSet<String>, AppError> {
+    let sql = format!("SELECT s.share_id, s.owner_email, COALESCE(s.user_grants_json,'{{}}')
+        FROM shares s WHERE s.personal_only=1 AND COALESCE(s.free_access,0)=0
+        AND (?1 IS NULL OR s.share_id=?1)
+        AND NOT EXISTS (SELECT 1 FROM share_market_listings listing WHERE listing.share_id=s.share_id AND {})",
+        crate::share_market::publicly_listed_sql("s"));
+    let now = Utc::now().timestamp_millis();
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![id], |row| {
+            let owner: Option<String> = row.get(1)?;
+            let grants = parse_share_user_grants(row.get(2)?)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::share_account_identity::viewer_has_share_access(
+                    owner.as_deref(),
+                    false,
+                    &grants,
+                    viewer,
+                    now,
+                ),
+            ))
+        })
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let mut hidden = HashSet::new();
+    for row in rows {
+        let (id, allowed) = row.map_err(|e| AppError::Internal(e.to_string()))?;
+        if !allowed {
+            hidden.insert(id);
+        }
+    }
+    Ok(hidden)
+}
+
 fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
     let mut stmt = conn
         .prepare(
@@ -24414,7 +24476,7 @@ fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppE
                     COALESCE(s.grok_image_edit_enabled, 0),
                     COALESCE(s.grok_video_generation_enabled, 0), s.market_entitlements_json,
                     s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version,
-                    s.configured_support_json
+                    s.configured_support_json, s.personal_only
              FROM shares s
              INNER JOIN installations i ON i.id = s.installation_id
              WHERE i.lifecycle = 'active'
@@ -24427,6 +24489,7 @@ fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppE
             Ok((
                 row.get(0)?,
                 ShareDescriptor {
+                    personal_only: row.get(42)?,
                     termination_archive_since_ms: row.get(38)?,
                     capability_policy: row
                         .get::<_, Option<String>>(39)?
@@ -39368,6 +39431,7 @@ pub(crate) mod tests {
             test_share_host(subdomain)
         };
         ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -54075,6 +54139,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -54985,6 +55050,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -55088,6 +55154,7 @@ pub(crate) mod tests {
         let signing_key = insert_signed_installation(&store, "inst-mismatch").await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -55187,6 +55254,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -55323,6 +55391,7 @@ pub(crate) mod tests {
         }
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -55602,6 +55671,7 @@ pub(crate) mod tests {
         insert_share(&store, "inst-same", "share-old", &reused_host, "paused").await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,
@@ -55720,6 +55790,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
             contract_version: 12,

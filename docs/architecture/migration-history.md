@@ -302,3 +302,4 @@ separate and is not versioned here.
 | 0168 | `0168_codex_images.sql` | Image metering summary on Share request logs, indexed for the image request history filters |
 | 0169 | `0169_client_notification_lanes.sql` | Independent installation and offline notification switches |
 | 0170 | `0170_client_owner_activation.sql` | Separate installation requests from confirmed Client owners |
+| 0171 | `0171_share_visibility.sql` | Personal Share discovery preference |

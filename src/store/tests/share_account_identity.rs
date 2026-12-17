@@ -416,3 +416,97 @@ async fn share_account_identity_shared_users_do_not_inherit_unrelated_standalone
         Some("u***r@example.test")
     );
 }
+
+#[tokio::test]
+async fn personal_discovery_filters_cards_details_and_ticker_without_changing_call_access() {
+    let (store, config) = fixture().await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET personal_only=1 WHERE share_id='identity-share'",
+            [],
+        )
+        .unwrap();
+    for (viewer, visible) in [
+        (None, false),
+        (Some("stranger@example.com"), false),
+        (Some("shared@example.com"), true),
+        (Some("owner@example.com"), true),
+    ] {
+        let dashboard = store
+            .dashboard_snapshot(
+                &config,
+                &ServerGeo {
+                    lat: None,
+                    lon: None,
+                },
+                &ProxyRegistry::default(),
+                viewer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(!dashboard.shares.is_empty(), visible);
+        assert_eq!(!dashboard.ticker_shares.is_empty(), visible);
+        assert_eq!(
+            store
+                .require_share_discovery("identity-share", viewer)
+                .await
+                .is_ok(),
+            visible
+        );
+        assert_eq!(
+            store
+                .share_view_for_share_url(
+                    "identity-share",
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    viewer
+                )
+                .await
+                .is_ok(),
+            visible
+        );
+    }
+    insert_public_listing(
+        &store,
+        "fixture-listing",
+        "identity-share",
+        "identity-installation",
+        "active",
+    )
+    .await;
+    store
+        .require_share_discovery("identity-share", None)
+        .await
+        .unwrap();
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE share_market_listings SET status='closed' WHERE id='fixture-listing'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        store
+            .require_share_discovery("identity-share", None)
+            .await
+            .is_err()
+    );
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET free_access=1 WHERE share_id='identity-share'",
+            [],
+        )
+        .unwrap();
+    store
+        .require_share_discovery("identity-share", None)
+        .await
+        .unwrap();
+}

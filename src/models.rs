@@ -3956,6 +3956,8 @@ pub struct ShareManualModelHealthObservation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_only: Option<bool>,
     /// Specific capability; absent on legacy/non-authoritative Servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_archive_since_ms: Option<i64>,

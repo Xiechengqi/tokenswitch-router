@@ -2248,15 +2248,11 @@ async fn dashboard(
         )
         .await?;
     let snapshot = state.recent_traffic.snapshot().await;
-    enrich_share_ticker_logs_with_live_country(&mut response.ticker_shares, &snapshot);
     let global_ticker_logs = state
         .store
         .list_dashboard_ticker_request_logs(DASHBOARD_REQUEST_TICKER_LIMIT)
         .await?;
-    let (confirmed_events, confirmed_country_counts) =
-        confirmed_request_events(&snapshot, &response, &global_ticker_logs);
-    response.user_country_counts = confirmed_country_counts;
-    response.recent_request_events = confirmed_events;
+    populate_visible_ticker(&mut response, snapshot, global_ticker_logs);
     apply_dashboard_request_log_visibility(&mut response, viewer_is_admin, viewer_email.as_deref());
     let (body, etag) = dashboard_body_and_etag(&response)?;
     state
@@ -2774,6 +2770,30 @@ async fn share_api_auth_response(
         }),
         can_manage,
     })
+}
+
+// Filter both sources before merging by request ID. A global fallback must
+// never reintroduce a hidden Share, even if the caller knows its request ID.
+fn populate_visible_ticker(
+    response: &mut DashboardResponse,
+    mut snapshot: RecentTrafficSnapshot,
+    mut logs: Vec<ShareRequestLogEntry>,
+) {
+    let visible: std::collections::HashSet<_> = response
+        .ticker_shares
+        .iter()
+        .map(|s| s.share_id.as_str())
+        .collect();
+    logs.retain(|log| visible.contains(log.share_id.as_str()));
+    snapshot
+        .events
+        .retain(|event| visible.contains(event.share_id.as_str()));
+    snapshot
+        .recent_events
+        .retain(|event| visible.contains(event.share_id.as_str()));
+    enrich_share_ticker_logs_with_live_country(&mut response.ticker_shares, &snapshot);
+    (response.recent_request_events, response.user_country_counts) =
+        confirmed_request_events(&snapshot, response, &logs);
 }
 
 fn confirmed_request_events(
@@ -6513,6 +6533,23 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn personal_discovery_drops_hidden_live_and_persisted_events() {
+        let mut response = dashboard_response(vec![ticker_share(vec![])]);
+        let mut hidden = share_log("private-log", 1);
+        hidden.share_id = "private".into();
+        let mut live = live_event("private-live", None, None, None);
+        live.share_id = "private".into();
+        let snapshot = RecentTrafficSnapshot {
+            events: vec![live.clone()],
+            recent_events: vec![live, live_event("visible", None, None, None)],
+            country_counts: HashMap::new(),
+        };
+        populate_visible_ticker(&mut response, snapshot, vec![hidden]);
+        assert_eq!(response.recent_request_events.len(), 1);
+        assert_eq!(response.recent_request_events[0].request_id, "visible");
+    }
+
     fn ticker_share(
         recent_requests: Vec<crate::models::ShareRequestLogEntry>,
     ) -> crate::models::DashboardTickerShare {
@@ -7722,10 +7759,29 @@ fn protection_response(value: serde_json::Value) -> Response {
     )
         .into_response()
 }
+async fn require_share_discovery(
+    state: &ServerState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(), AppError> {
+    let viewer = extract_session_email(state, headers).await?;
+    if let Some(email) = viewer.as_deref()
+        && state.dynamic.read().await.is_admin(email)
+    {
+        return Ok(());
+    }
+    state
+        .store
+        .require_share_discovery(id, viewer.as_deref())
+        .await
+}
+
 async fn share_protection(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Path(s): Path<String>,
 ) -> Result<Response, AppError> {
+    require_share_discovery(&state, &headers, &s).await?;
     let c = state.store.conn.lock().await;
     Ok(protection_response(crate::store::share_protection::read(
         &c, &s, None, 1,
@@ -7890,6 +7946,7 @@ async fn share_email_visibility(
     headers: &HeaderMap,
     share_id: &str,
 ) -> Result<ShareEmailVisibility, AppError> {
+    require_share_discovery(state, headers, share_id).await?;
     let Some(viewer_email) = extract_session_email(state, headers).await? else {
         return Ok(ShareEmailVisibility {
             reveal_all: false,
@@ -7981,6 +8038,7 @@ async fn share_user_usage_breakdown(
     ),
     AppError,
 > {
+    require_share_discovery(&state, &headers, &share_id).await?;
     let session = resolve_router_session(&state, &headers)
         .await?
         .ok_or_else(|| AppError::Unauthorized("login required".into()))?;
@@ -11810,6 +11868,7 @@ async fn share_catalog(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
+    require_share_discovery(&state, &headers, &id).await?;
     let manual = method == Method::POST;
     let email = if manual {
         Some(require_share_owner(&state, &headers, &id).await?)
@@ -11836,6 +11895,7 @@ async fn list_share_recent_errors(
     Path(share_id): Path<String>,
     Query(query): Query<crate::store::share_error_history::Query>,
 ) -> Result<impl IntoResponse, AppError> {
+    require_share_discovery(&state, &headers, &share_id).await?;
     let session = resolve_router_session(&state, &headers).await?;
     let viewer = if let Some(actor) = session.as_ref() {
         Some(crate::store::share_error_history::Viewer {
@@ -11924,6 +11984,7 @@ async fn image_request_log_view_context(
     headers: &HeaderMap,
     share_id: &str,
 ) -> Result<ImageRequestLogViewContext, AppError> {
+    require_share_discovery(state, headers, share_id).await?;
     let current_user_email = extract_session_email(state, headers).await?;
     let share = state
         .store
@@ -12006,8 +12067,10 @@ async fn get_image_generation_result(
 
 async fn get_share_availability(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Path(share_id): Path<String>,
 ) -> Result<Json<crate::store::share_availability::Timeline>, AppError> {
+    require_share_discovery(&state, &headers, &share_id).await?;
     if !state
         .store
         .can_view_share_model_health_calendar(&share_id)
@@ -12025,9 +12088,11 @@ async fn get_share_availability(
 
 async fn get_share_model_health_calendar(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Path(share_id): Path<String>,
     Query(query): Query<ShareModelHealthCalendarQuery>,
 ) -> Result<Json<ShareModelHealthCalendarResponse>, AppError> {
+    require_share_discovery(&state, &headers, &share_id).await?;
     if !state
         .store
         .can_view_share_model_health_calendar(&share_id)
