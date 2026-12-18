@@ -147,13 +147,21 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         json!({"proxy":{"mode":"custom","customUrl":null}}),
         json!({"idle":{"minutes":0}}),
         json!({"idle":{"minutes":1441}}),
-        json!({"idle":{"minutes":5,"unit":"h"}}),
     ] {
         assert_eq!(
             patch("operator", invalid).send().await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
     }
+    // Unknown fields fail body parsing, which axum reports as 422.
+    assert_eq!(
+        patch("operator", json!({"idle":{"minutes":5,"unit":"h"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(
         get("operator2")
             .send()
