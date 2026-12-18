@@ -5,7 +5,7 @@ import { Button } from "@heroui/react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { SINA_GITHUB_PROXY, upgradeDownloadOptions } from "@/lib/router-upgrade";
+import { MAX_UPGRADE_IDLE_MINUTES, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes } from "@/lib/router-upgrade";
 import type { RouterUpgradeOptions, RouterUpgradeSettings } from "@/lib/types";
 import { useRouterUpgradeSettings } from "./use-router-upgrade-settings";
 
@@ -19,15 +19,20 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
   const { t } = useLocaleText();
   const id = React.useId();
   const settings = useRouterUpgradeSettings();
-  const { rate, source, custom } = settings.form;
+  const { rate, source, custom, idle } = settings.form;
   const loaded = settings.load === "ready" || settings.load === "legacy";
   const starting = React.useRef(false);
   const [submitting, setSubmitting] = React.useState(false);
   React.useEffect(() => () => { starting.current = false; }, []);
   const proxy = source === "direct" ? null : source === "custom" ? custom : SINA_GITHUB_PROXY;
-  const { options, invalidRate, invalidProxy } = upgradeDownloadOptions(rate, proxy);
-  const invalid = invalidRate || invalidProxy;
+  const { options: download, invalidRate, invalidProxy } = upgradeDownloadOptions(rate, proxy);
+  // Routers from before the idle wait reject both the setting and the option.
+  const idleSupported = settings.load === "ready" && settings.idleSupported;
+  const { minutes: idleMinutes, invalid: invalidIdle } = idleSupported ? upgradeIdleMinutes(idle) : { minutes: null, invalid: false };
+  const options: RouterUpgradeOptions = idleMinutes ? { ...download, idleMinutes } : download;
+  const invalid = invalidRate || invalidProxy || invalidIdle;
   const summary = [
+    idleMinutes && t("version.upgradeIdleSummary", { minutes: idleMinutes }),
     options.maxDownloadBytesPerSecond && `${rate.trim()} MB/s`,
     options.githubProxyBaseUrl && new URL(options.githubProxyBaseUrl).host,
   ].filter(Boolean).join(" · ");
@@ -52,6 +57,23 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
         ) : null}
       </summary>
       <div className="grid gap-3 px-3 pb-3">
+        {idleSupported ? (
+          <div className="grid gap-1">
+            <label htmlFor={id + "-idle"}>{t("version.upgradeIdle")}</label>
+            <input id={id + "-idle"} inputMode="numeric" className={fieldClass}
+              placeholder={t("version.upgradeIdleNow")} value={idle} disabled={submitting}
+              onChange={(e) => settings.edit({ idle: e.target.value })} onBlur={() => void settings.flush()}
+              aria-invalid={invalidIdle} aria-describedby={id + (invalidIdle ? "-idle-error" : "-idle-hint")}
+            />
+            {invalidIdle ? (
+              <p id={id + "-idle-error"} className="text-xs text-destructive">
+                {t("version.upgradeInvalidIdle", { max: MAX_UPGRADE_IDLE_MINUTES })}
+              </p>
+            ) : (
+              <p id={id + "-idle-hint"} className="text-xs text-muted-foreground">{t("version.upgradeIdleHint")}</p>
+            )}
+          </div>
+        ) : null}
         <div className="grid gap-1">
           <label htmlFor={id + "-rate"}>{t("version.upgradeRate")}</label>
           <input id={id + "-rate"} inputMode="decimal" className={fieldClass}

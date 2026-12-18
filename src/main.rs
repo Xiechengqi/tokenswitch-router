@@ -86,6 +86,7 @@ mod secret_ring;
 mod secure_file;
 mod server_logs;
 mod server_state;
+mod service_activity;
 mod share_account_identity;
 mod share_capabilities;
 mod share_market;

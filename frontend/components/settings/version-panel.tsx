@@ -208,10 +208,12 @@ export function VersionPanel({ isAdmin }: { isAdmin: boolean }) {
         task={upgradeState.creating ? null : upgradeState.task}
         creating={upgradeState.creating}
         cancelling={upgradeState.cancelling}
+        skippingIdle={upgradeState.skippingIdle}
         reconnecting={upgradeState.reconnecting}
         unavailable={upgradeState.unavailable}
         actionError={upgradeState.actionError}
         onCancel={upgradeState.cancel}
+        onSkipIdle={upgradeState.skipIdle}
         onClose={upgradeState.dismiss}
         onRetry={upgradeState.retry}
       /> : null}

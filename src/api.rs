@@ -773,6 +773,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/upgrade/cancel", post(admin_upgrade_cancel))
         .route("/v1/admin/logs/router/tail", get(admin_router_log_tail))
         .route(
+            "/v1/admin/upgrade/skip-idle-wait",
+            post(admin_upgrade_skip_idle_wait),
+        )
+        .route(
             "/v1/admin/logs/router/download",
             get(admin_router_log_download),
         )
@@ -9918,10 +9922,10 @@ async fn start_router_upgrade(
     let proxy_host = download.proxy_host.clone();
     let handle = state
         .upgrade_registry
-        .start(download, Some(session.email.clone()))
+        .start(download, Some(session.email.clone()), idle)
         .await?;
     let metadata = extract_client_metadata(headers, addr);
-    let payload = serde_json::json!({ "taskId": handle.task_id, "maxDownloadBytesPerSecond": limit, "proxyHost": proxy_host });
+    let payload = serde_json::json!({ "taskId": handle.task_id, "maxDownloadBytesPerSecond": limit, "proxyHost": proxy_host, "idleMinutes": idle_minutes });
     let _ = state
         .store
         .record_admin_audit(
@@ -9990,10 +9994,15 @@ async fn admin_upgrade_cancel(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpgradeStreamQuery {
+    let idle_minutes = options.idle_minutes()?;
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
     after_seq: Option<u64>,
+    let idle = idle_minutes.map(|minutes| crate::admin::upgrade::IdleGate {
+        minutes,
+        activity: state.recent_traffic.activity(),
+    });
     /// EventSource cannot set an Authorization header. Status/cancel use the
     /// normal refreshable bearer transport; no credentials enter the journal.
     #[serde(default)]
@@ -10043,6 +10052,31 @@ async fn admin_upgrade_stream(
                 revision = Some(snapshot.revision);
                 snapshot.logs.clear();
                 yield Ok(Event::default().event("state")
+async fn admin_upgrade_skip_idle_wait(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(request): Json<UpgradeCancelRequest>,
+) -> Result<Json<UpgradeTaskSnapshot>, AppError> {
+    let session = require_admin_session(&state, &headers).await?;
+    let task = state
+        .upgrade_registry
+        .skip_idle_wait(&request.task_id, &session.email)
+        .await?;
+    let metadata = extract_client_metadata(&headers, addr);
+    let payload = serde_json::json!({ "taskId": task.task_id });
+    let _ = state
+        .store
+        .record_admin_audit(
+            Some(&session.email),
+            "service.upgrade.skip_idle_wait",
+            Some(&payload),
+            metadata.ip.as_deref(),
+        )
+        .await;
+    Ok(Json(task))
+}
+
                     .data(serde_json::to_string(&snapshot).unwrap_or_default()));
             }
             // An upgrade stream waiting for the next process would itself

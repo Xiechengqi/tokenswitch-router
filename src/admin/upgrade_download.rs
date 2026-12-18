@@ -28,6 +28,8 @@ const PACE_INTERVAL: Duration = Duration::from_millis(100);
 pub struct UpgradeDownloadOptions {
     max_download_bytes_per_second: Option<u64>,
     github_proxy_base_url: Option<String>,
+    /// Install only after no AI request has run for this many minutes.
+    idle_minutes: Option<u32>,
 }
 
 pub struct ReleaseDownload {
@@ -87,6 +89,19 @@ fn allowed_redirect(start: &Url, next: &Url) -> bool {
 }
 
 impl UpgradeDownloadOptions {
+    /// The quiet window this upgrade waits for before installing.
+    pub fn idle_minutes(&self) -> Result<Option<u32>, AppError> {
+        match self.idle_minutes {
+            Some(minutes) if !(1..=settings::MAX_IDLE_MINUTES).contains(&minutes) => {
+                Err(AppError::BadRequest(format!(
+                    "upgrade idle wait must be 1 to {} minutes",
+                    settings::MAX_IDLE_MINUTES
+                )))
+            }
+            minutes => Ok(minutes),
+        }
+    }
+
     pub fn prepare(self) -> Result<ReleaseDownload, AppError> {
         let rate = self
             .max_download_bytes_per_second

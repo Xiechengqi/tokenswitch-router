@@ -2147,12 +2147,27 @@ export type RouterUpgradeStatus = "running" | "cancelling" | "restarting" | "suc
 export type RouterUpgradeOptions = {
   maxDownloadBytesPerSecond?: number;
   githubProxyBaseUrl?: string;
+  /** Install only after no AI request has run for this many minutes. */
+  idleMinutes?: number;
 };
 export type RouterUpgradeSettings = {
   rate: { value: number | null; unit: "B/s" | "KiB/s" | "MiB/s" };
   proxy: { mode: "direct" | "sina" | "custom"; customUrl: string | null };
+  /** `null` upgrades right away. */
+  idle: { minutes: number | null };
 };
-export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "hashing" | "installing" | "restarting" | "verifying" | "complete";
+export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "hashing" | "waiting_idle" | "installing" | "restarting" | "verifying" | "complete";
+export type RouterUpgradeIdleWait = {
+  minutes: number;
+  since: string | null;
+  inFlight: number;
+  lastActivityAt: string | null;
+  /** Earliest install time if no request arrives; null while one runs. */
+  readyAt: string | null;
+  skipped: boolean;
+  /** The quiet window passed or was skipped; installation follows. */
+  finished?: boolean;
+};
 
 export type RouterUpgradeLog = {
   seq: number;
@@ -2189,6 +2204,7 @@ export type RouterUpgradeTask = {
   lastSeq: number;
   logsTruncated: boolean;
   logs: RouterUpgradeLog[];
+  idleWait?: RouterUpgradeIdleWait | null;
 };
 
 export type VersionResponse = {

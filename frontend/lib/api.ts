@@ -1172,7 +1172,8 @@ export async function getRouterUpgradeSettings(signal: AbortSignal, context: Aut
   if (unsupportedUpgradeEndpoint(response)) return null;
   const settings = await parseJson<RouterUpgradeSettings & { revision: number }>(response);
   if (!settings.rate || !settings.proxy || !Number.isSafeInteger(settings.revision)) throw new Error("Invalid Router upgrade settings");
-  return settings;
+  // A Router from before the idle wait rejects the `idle` group and option.
+  return { ...settings, idle: settings.idle ?? { minutes: null }, idleSupported: !!settings.idle };
 }
 
 export async function saveRouterUpgradeSettings(patch: Partial<RouterUpgradeSettings>, context: AuthState, expectedRevision?: number) {
@@ -1183,7 +1184,8 @@ export async function saveRouterUpgradeSettings(patch: Partial<RouterUpgradeSett
 }
 
 export async function startUpgrade(options: RouterUpgradeOptions, signal?: AbortSignal, context?: AuthState) {
-  const configured = options.maxDownloadBytesPerSecond !== undefined || options.githubProxyBaseUrl !== undefined;
+  const configured = options.maxDownloadBytesPerSecond !== undefined || options.githubProxyBaseUrl !== undefined
+    || options.idleMinutes !== undefined;
   const response = configured
     ? await authFetch("/v1/admin/upgrade/start", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options), signal,
@@ -1219,6 +1221,13 @@ export async function downloadRouterLog() {
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = "tokenswitch-router.log";
+export async function skipRouterUpgradeIdleWait(taskId: string, signal?: AbortSignal, context?: AuthState) {
+  return parseJson<RouterUpgradeTask>(await authFetch("/v1/admin/upgrade/skip-idle-wait", {
+    method: "POST", signal, headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ taskId }),
+  }, context));
+}
+
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();

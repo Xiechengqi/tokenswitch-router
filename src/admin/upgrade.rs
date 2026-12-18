@@ -18,17 +18,29 @@ use crate::admin::release_attestation::{self, MAX_BUNDLE_BYTES, VerifiedRelease}
 use crate::admin::restart::{RestartStrategy, schedule_restart};
 use crate::admin::upgrade_download::ReleaseDownload;
 use crate::admin::upgrade_task::{
-    UPGRADE_PROTOCOL_VERSION, UpgradeBuild, UpgradePhase, cancelled_error, load_snapshot,
+    UPGRADE_PROTOCOL_VERSION, UpgradeBuild, UpgradeIdleWait, UpgradePhase, cancelled_error,
+    load_snapshot,
 };
 pub use crate::admin::upgrade_task::{
     UpgradeHandle, UpgradeLogEntry, UpgradeLogLevel, UpgradeStatus, UpgradeTaskSnapshot,
 };
 use crate::admin::version::{BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, detect_service_status};
 use crate::error::AppError;
+use crate::service_activity::{ActivitySnapshot, ServiceActivity};
 
 const SANITY_TIMEOUT: Duration = Duration::from_secs(5);
 const DATABASE_SANITY_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often the idle wait re-reads request activity.
+const IDLE_POLL: Duration = Duration::from_secs(5);
+/// Minimum spacing of idle-wait snapshot writes while requests keep coming.
+const IDLE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Hold installation until no AI request has run for `minutes`.
+pub struct IdleGate {
+    pub minutes: u32,
+    pub activity: Arc<ServiceActivity>,
+}
 
 /// Probe a wildcard listen address through loopback.
 fn loopback(mut address: std::net::SocketAddr) -> std::net::SocketAddr {
@@ -364,11 +376,16 @@ impl UpgradeRegistry {
         &self,
         download: ReleaseDownload,
         actor: Option<String>,
+        idle: Option<IdleGate>,
     ) -> Result<UpgradeHandle, AppError> {
         let operation = self.reserve_service_action().await?;
         let mut current = self.inner.lock().await;
         let handle = UpgradeHandle::new(
-            UpgradeTaskSnapshot::new(&self.instance_id, actor),
+            UpgradeTaskSnapshot::with_idle_wait(
+                &self.instance_id,
+                actor,
+                idle.as_ref().map(|gate| gate.minutes),
+            ),
             self.journal.clone(),
             self.storage_fault.clone(),
         );
@@ -386,7 +403,7 @@ impl UpgradeRegistry {
         let worker = handle.clone();
         tokio::spawn(async move {
             let _operation = operation;
-            let outcome = run_upgrade(download, &worker).await;
+            let outcome = run_upgrade(download, idle, &worker).await;
             let cleanup = remove_task_staging(&worker.task_id).await;
             let outcome = cleanup.and(outcome);
             if let Err(error) = outcome {
@@ -422,6 +439,25 @@ impl UpgradeRegistry {
 
     pub async fn current(&self) -> Option<UpgradeHandle> {
         self.inner.lock().await.clone()
+    }
+
+    pub async fn skip_idle_wait(
+        &self,
+        task_id: &str,
+        actor: &str,
+    ) -> Result<UpgradeTaskSnapshot, AppError> {
+        let current = self.inner.lock().await;
+        let handle = current
+            .as_ref()
+            .ok_or_else(|| AppError::NotFound("no upgrade task exists".into()))?;
+        if handle.task_id != task_id {
+            return Err(AppError::coded_conflict(
+                "UPGRADE_TASK_CHANGED",
+                "the upgrade task has changed",
+                serde_json::json!({"taskId": handle.task_id}),
+            ));
+        }
+        handle.skip_idle_wait(actor).await
     }
 
     pub async fn cancel(&self, task_id: &str) -> Result<UpgradeTaskSnapshot, AppError> {
@@ -495,7 +531,11 @@ impl Drop for StagingFile {
     }
 }
 
-async fn run_upgrade(download: ReleaseDownload, handle: &UpgradeHandle) -> Result<(), AppError> {
+async fn run_upgrade(
+    download: ReleaseDownload,
+    idle: Option<IdleGate>,
+    handle: &UpgradeHandle,
+) -> Result<(), AppError> {
     let target = Path::new(BINARY_INSTALL_PATH);
     let parent = target
         .parent()
@@ -540,6 +580,9 @@ async fn run_upgrade(download: ReleaseDownload, handle: &UpgradeHandle) -> Resul
             Ok(())
         })
         .await?;
+    if let Some(gate) = idle {
+        wait_for_idle(handle, &gate).await?;
+    }
 
     // This durable transition and cancellation acceptance share one mutex.
     // Once it succeeds, no later cancel request can stop installation/restart.
@@ -596,6 +639,118 @@ async fn run_upgrade(download: ReleaseDownload, handle: &UpgradeHandle) -> Resul
         .await?;
     schedule_restart(strategy)?;
     Ok(())
+}
+
+fn rfc3339_after(snapshot: &ActivitySnapshot, wait: Duration) -> String {
+    (snapshot.last_activity_at() + chrono::Duration::from_std(wait).unwrap_or_default())
+        .to_rfc3339()
+}
+
+/// Publish the activity a browser shows while waiting. `busy` and `ready_at`
+/// are what the UI needs; the in-flight count alone is not worth a write.
+async fn publish_idle_wait(
+    handle: &UpgradeHandle,
+    activity: ActivitySnapshot,
+    window: Duration,
+) -> Result<(), AppError> {
+    handle
+        .update(|next| {
+            if let Some(wait) = next.idle_wait.as_mut() {
+                wait.in_flight = activity.in_flight;
+                wait.last_activity_at = Some(activity.last_activity_at().to_rfc3339());
+                wait.ready_at = (activity.in_flight == 0).then(|| rfc3339_after(&activity, window));
+            }
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Wait with the verified binary staged until no AI request has started or
+/// ended for the window and none is running. Stays cancellable; an
+/// administrator may also skip the wait. There is deliberately no deadline.
+async fn wait_for_idle(handle: &UpgradeHandle, gate: &IdleGate) -> Result<(), AppError> {
+    let window = Duration::from_secs(u64::from(gate.minutes) * 60);
+    handle
+        .update(|next| {
+            if next.status == UpgradeStatus::Cancelling || handle.cancel.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            next.phase = UpgradePhase::WaitingIdle;
+            next.progress = None;
+            let wait = next.idle_wait.get_or_insert(UpgradeIdleWait {
+                minutes: gate.minutes,
+                since: None,
+                in_flight: 0,
+                last_activity_at: None,
+                ready_at: None,
+                skipped: false,
+                finished: false,
+            });
+            wait.since = Some(chrono::Utc::now().to_rfc3339());
+            next.append_log(
+                UpgradeLogLevel::Info,
+                format!(
+                    "new binary is ready; installing after no AI request for {} minute(s)",
+                    gate.minutes
+                ),
+            );
+            Ok(())
+        })
+        .await?;
+    // (busy, last activity mark) last written, and when.
+    let mut published: Option<(bool, u64)> = None;
+    let mut published_at = tokio::time::Instant::now();
+    loop {
+        handle.check_cancelled()?;
+        if handle.skip_idle.is_cancelled() {
+            return Ok(());
+        }
+        let activity = gate.activity.snapshot();
+        let remaining = activity.remaining(window);
+        if remaining == Some(Duration::ZERO) {
+            handle
+                .update(|next| {
+                    if let Some(wait) = next.idle_wait.as_mut() {
+                        wait.finished = true;
+                    }
+                    next.append_log(
+                        UpgradeLogLevel::Info,
+                        format!(
+                            "no AI request for {} minute(s); installing now",
+                            gate.minutes
+                        ),
+                    );
+                    Ok(())
+                })
+                .await?;
+            return Ok(());
+        }
+        let busy = remaining.is_none();
+        let key = (busy, activity.last_activity_mark);
+        let changed = published != Some(key);
+        let busy_flipped = published.is_some_and(|(was_busy, _)| was_busy != busy);
+        // While quiet, a change means a short request moved the ready time:
+        // publish it so the panel never shows a time that already passed.
+        // While busy, the mark moves constantly, so writes are spaced out.
+        if changed
+            && (published.is_none()
+                || !busy
+                || busy_flipped
+                || published_at.elapsed() >= IDLE_PUBLISH_INTERVAL)
+        {
+            publish_idle_wait(handle, activity, window).await?;
+            published = Some(key);
+            published_at = tokio::time::Instant::now();
+        }
+        let pause = remaining.unwrap_or(IDLE_POLL).min(IDLE_POLL);
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => return Err(cancelled_error()),
+            _ = handle.skip_idle.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
 }
 
 /// Release CI runs the installed updater's offline verifier on the exact pair it publishes.
@@ -790,6 +945,97 @@ pub type SharedUpgradeRegistry = Arc<UpgradeRegistry>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_task(minutes: u32) -> (UpgradeHandle, IdleGate) {
+        let handle = UpgradeHandle::new(
+            UpgradeTaskSnapshot::with_idle_wait("boot", Some("operator".into()), Some(minutes)),
+            None,
+            Arc::default(),
+        );
+        let gate = IdleGate {
+            minutes,
+            activity: Arc::new(ServiceActivity::default()),
+        };
+        (handle, gate)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_holds_while_requests_run_and_restarts_the_window() {
+        let (handle, gate) = idle_task(1);
+        gate.activity.begin();
+        let activity = gate.activity.clone();
+        let worker = handle.clone();
+        let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!wait.is_finished());
+        let snapshot = handle.snapshot().await;
+        assert_eq!(snapshot.phase, UpgradePhase::WaitingIdle);
+        assert!(snapshot.can_cancel);
+        let idle = snapshot.idle_wait.unwrap();
+        assert_eq!(idle.in_flight, 1);
+        assert!(idle.ready_at.is_none());
+
+        activity.end();
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(!wait.is_finished());
+        // A short request restarts the quiet window.
+        activity.begin();
+        activity.end();
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(!wait.is_finished());
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        wait.await.unwrap().unwrap();
+        assert!(
+            handle
+                .snapshot()
+                .await
+                .logs
+                .iter()
+                .any(|line| line.message.contains("installing now"))
+        );
+        // The phase is still waiting until installation takes the task lock;
+        // a late "upgrade now" must not claim this install for an admin.
+        assert_eq!(
+            handle.skip_idle_wait("operator").await.unwrap_err().code(),
+            Some("UPGRADE_NOT_WAITING")
+        );
+        assert!(!handle.snapshot().await.idle_wait.unwrap().skipped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_can_be_skipped_or_cancelled() {
+        let (handle, gate) = idle_task(30);
+        gate.activity.begin();
+        let worker = handle.clone();
+        let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let skipped = handle.skip_idle_wait("operator").await.unwrap();
+        assert!(skipped.idle_wait.unwrap().skipped);
+        wait.await.unwrap().unwrap();
+
+        let (handle, gate) = idle_task(30);
+        gate.activity.begin();
+        let worker = handle.clone();
+        let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        handle.cancel().await.unwrap();
+        assert!(wait.await.unwrap().is_err());
+        handle
+            .finish(UpgradeStatus::Cancelled, None, "cancelled")
+            .await;
+        // Older binaries cannot parse the waiting phase in a finished journal.
+        let finished = handle.snapshot().await;
+        assert_eq!(finished.phase, UpgradePhase::Validating);
+        assert!(
+            !serde_json::to_string(&finished)
+                .unwrap()
+                .contains("waiting_idle")
+        );
+        assert_eq!(
+            handle.skip_idle_wait("operator").await.unwrap_err().code(),
+            Some("UPGRADE_NOT_WAITING")
+        );
+    }
 
     #[tokio::test]
     async fn signed_candidate_size_and_digest_are_checked_while_the_file_is_still_nonexecutable() {

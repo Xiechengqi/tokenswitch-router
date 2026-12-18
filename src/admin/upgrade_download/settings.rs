@@ -9,6 +9,11 @@ use super::{MAX_BYTES_PER_SECOND, proxy_prefix};
 use crate::{error::AppError, secure_file::atomic_replace_file_mode};
 
 const FILE_NAME: &str = "upgrade-download-settings.json";
+// Kept apart from the download file: that format denies unknown fields, so a
+// rolled-back Router could no longer read it (and its upgrade dialog would
+// refuse to open) if this group lived there.
+const IDLE_FILE_NAME: &str = "upgrade-idle-settings.json";
+pub const MAX_IDLE_MINUTES: u32 = 24 * 60;
 // The Router already holds a process lock on its data directory. Keep each
 // browser's read/modify/write together even if its HTTP request disconnects.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -56,12 +61,43 @@ pub struct DownloadSettings {
     proxy: Proxy,
 }
 
+/// Wait until no AI request has run for `minutes` before installing and
+/// restarting. `None` upgrades right away.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleSettings {
+    minutes: Option<u32>,
+}
+
+impl IdleSettings {
+    fn validate(&self) -> Result<(), AppError> {
+        if self
+            .minutes
+            .is_some_and(|minutes| !(1..=MAX_IDLE_MINUTES).contains(&minutes))
+        {
+            return Err(AppError::BadRequest(format!(
+                "upgrade idle wait must be 1 to {MAX_IDLE_MINUTES} minutes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What the admin API returns: both files under the download file's revision.
+#[derive(Serialize)]
+pub struct UpgradeSettings {
+    #[serde(flatten)]
+    download: DownloadSettings,
+    idle: IdleSettings,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
     expected_revision: Option<u64>,
     rate: Option<Rate>,
     proxy: Option<Proxy>,
+    idle: Option<IdleSettings>,
 }
 
 impl DownloadSettings {
@@ -115,17 +151,53 @@ fn read(path: &Path) -> Result<DownloadSettings, AppError> {
     Ok(settings)
 }
 
-pub async fn load(data_dir: PathBuf) -> Result<DownloadSettings, AppError> {
-    tokio::task::spawn_blocking(move || read(&data_dir.join(FILE_NAME)))
+fn read_idle(path: &Path) -> Result<IdleSettings, AppError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(IdleSettings::default()),
+        Err(error) => return Err(storage_error(error)),
+    };
+    let mut bytes = Vec::new();
+    file.take(1025)
+        .read_to_end(&mut bytes)
+        .map_err(storage_error)?;
+    if bytes.len() > 1024 {
+        return Err(storage_error("idle settings file is too large"));
+    }
+    let settings: IdleSettings = serde_json::from_slice(&bytes).map_err(storage_error)?;
+    settings.validate().map_err(storage_error)?;
+    Ok(settings)
+}
+
+fn read_all(data_dir: &Path) -> Result<UpgradeSettings, AppError> {
+    Ok(UpgradeSettings {
+        download: read(&data_dir.join(FILE_NAME))?,
+        idle: read_idle(&data_dir.join(IDLE_FILE_NAME))?,
+    })
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), AppError> {
+    atomic_replace_file_mode(
+        path,
+        &serde_json::to_vec(value).map_err(storage_error)?,
+        0o600,
+    )
+    .map_err(storage_error)
+}
+
+pub async fn load(data_dir: PathBuf) -> Result<UpgradeSettings, AppError> {
+    tokio::task::spawn_blocking(move || read_all(&data_dir))
         .await
         .map_err(storage_error)?
 }
 
-pub async fn update(data_dir: PathBuf, patch: SettingsPatch) -> Result<DownloadSettings, AppError> {
+pub async fn update(data_dir: PathBuf, patch: SettingsPatch) -> Result<UpgradeSettings, AppError> {
     tokio::task::spawn_blocking(move || {
         let _lock = WRITE_LOCK.lock().map_err(storage_error)?;
-        let path = data_dir.join(FILE_NAME);
-        let mut settings = read(&path)?;
+        let UpgradeSettings {
+            download: mut settings,
+            mut idle,
+        } = read_all(&data_dir)?;
         if patch
             .expected_revision
             .is_some_and(|revision| revision != settings.revision)
@@ -136,9 +208,9 @@ pub async fn update(data_dir: PathBuf, patch: SettingsPatch) -> Result<DownloadS
                 serde_json::json!({ "revision": settings.revision }),
             ));
         }
-        if patch.rate.is_none() && patch.proxy.is_none() {
+        if patch.rate.is_none() && patch.proxy.is_none() && patch.idle.is_none() {
             return Err(AppError::BadRequest(
-                "expected a rate or proxy setting".into(),
+                "expected a rate, proxy or idle setting".into(),
             ));
         }
         if let Some(rate) = patch.rate {
@@ -148,17 +220,26 @@ pub async fn update(data_dir: PathBuf, patch: SettingsPatch) -> Result<DownloadS
             settings.proxy = proxy;
         }
         settings.validate()?;
+        let idle_changed = patch.idle.is_some();
+        if let Some(next) = patch.idle {
+            next.validate()?;
+            idle = next;
+        }
         settings.revision = settings
             .revision
             .checked_add(1)
             .ok_or_else(|| storage_error("revision overflow"))?;
-        atomic_replace_file_mode(
-            &path,
-            &serde_json::to_vec(&settings).map_err(storage_error)?,
-            0o600,
-        )
-        .map_err(storage_error)?;
-        Ok(settings)
+        // Write the idle group first: the download file carries the shared
+        // revision, so a failure between the two writes is retried rather
+        // than silently acknowledged.
+        if idle_changed {
+            write_json(&data_dir.join(IDLE_FILE_NAME), &idle)?;
+        }
+        write_json(&data_dir.join(FILE_NAME), &settings)?;
+        Ok(UpgradeSettings {
+            download: settings,
+            idle,
+        })
     })
     .await
     .map_err(storage_error)?

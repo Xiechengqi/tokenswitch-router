@@ -90,6 +90,7 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         json!({"rate":{"value":null,"unit":"B/s"},"proxy":{"mode":"direct","customUrl":null}});
     let mut expected_defaults = defaults.clone();
     expected_defaults["revision"] = json!(0);
+    expected_defaults["idle"] = json!({"minutes":null});
     let response = get("operator").send().await.unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(
@@ -99,7 +100,10 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
     let path = config.data_dir.join("upgrade-download-settings.json");
     let mut legacy = expected_defaults.clone();
     legacy["rate"] = json!({"value":2,"unit":"MiB/s"});
-    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    // The download file never holds the idle group: an older Router rejects it.
+    let mut legacy_file = legacy.clone();
+    legacy_file.as_object_mut().unwrap().remove("idle");
+    std::fs::write(&path, serde_json::to_vec(&legacy_file).unwrap()).unwrap();
     assert_eq!(
         get("operator")
             .send()
@@ -120,7 +124,9 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
     );
     assert_eq!(rate.unwrap().status(), StatusCode::OK);
     assert_eq!(proxy.unwrap().status(), StatusCode::OK);
-    let configured = json!({"revision":2,"rate":{"value":500_000,"unit":"B/s"},"proxy":{"mode":"custom","customUrl":"https://mirror.example:8443/cache"}});
+    let configured_file = json!({"revision":2,"rate":{"value":500_000,"unit":"B/s"},"proxy":{"mode":"custom","customUrl":"https://mirror.example:8443/cache"}});
+    let mut configured = configured_file.clone();
+    configured["idle"] = json!({"minutes":null});
     let outdated = patch(
         "operator",
         json!({"expectedRevision":0, "rate":{"value":1_000_000,"unit":"B/s"}}),
@@ -139,6 +145,9 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         json!({"rate":{"value":9007199254740991_u64,"unit":"MiB/s"}}),
         json!({"rate":{"value":null,"unit":"KiB/s"},"proxy":{"mode":"custom","customUrl":"http://invalid.test"}}),
         json!({"proxy":{"mode":"custom","customUrl":null}}),
+        json!({"idle":{"minutes":0}}),
+        json!({"idle":{"minutes":1441}}),
+        json!({"idle":{"minutes":5,"unit":"h"}}),
     ] {
         assert_eq!(
             patch("operator", invalid).send().await.unwrap().status(),
@@ -157,14 +166,44 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
-        configured
+        configured_file
     );
     assert_eq!(
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions())
             & 0o777,
         0o600
     );
-    expected_defaults["revision"] = json!(3);
+    let idle_path = config.data_dir.join("upgrade-idle-settings.json");
+    assert!(!idle_path.exists());
+    let mut idle_configured = configured.clone();
+    idle_configured["revision"] = json!(3);
+    idle_configured["idle"] = json!({"minutes":15});
+    assert_eq!(
+        patch(
+            "operator",
+            json!({"expectedRevision":2, "idle":{"minutes":15}})
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap(),
+        idle_configured
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&idle_path).unwrap()).unwrap(),
+        json!({"minutes":15})
+    );
+    let mut configured_file = configured_file;
+    configured_file["revision"] = json!(3);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        configured_file
+    );
+    // Rate and proxy changes leave the saved idle wait alone.
+    expected_defaults["revision"] = json!(4);
+    expected_defaults["idle"] = json!({"minutes":15});
     assert_eq!(
         patch("operator", defaults.clone())
             .send()
@@ -188,6 +227,8 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
     for options in [
         json!({"maxDownloadBytesPerSecond": 0}),
         json!({"githubProxyBaseUrl": "http://example.test"}),
+        json!({"idleMinutes": 0}),
+        json!({"idleMinutes": 1441}),
     ] {
         assert_eq!(
             post("/start", "operator")
@@ -205,6 +246,7 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         post("/start", "operator").json(
             &json!({"maxDownloadBytesPerSecond": 262144, "githubProxyBaseUrl": "https://sina.dev"}),
         ),
+        post("/start", "operator").json(&json!({"idleMinutes": 30})),
     ] {
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -214,6 +256,21 @@ async fn router_upgrade_http_checks_actor_options_and_the_shared_maintenance_loc
         );
     }
     assert!(state.upgrade_registry.current().await.is_none());
+    let skip = post("/skip-idle-wait", "operator")
+        .json(&json!({"taskId": "00000000-0000-0000-0000-000000000000"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(skip.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        post("/skip-idle-wait", "visitor")
+            .json(&json!({"taskId": "00000000-0000-0000-0000-000000000000"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     server.abort();
     drop(state);
     let _ = std::fs::remove_file(config.database.path);

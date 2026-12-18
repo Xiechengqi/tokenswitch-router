@@ -1,8 +1,9 @@
 "use client";
 
 import { Button } from "@heroui/react";
-import { ArrowDown, CheckCircle2, CircleStop, Loader2, WifiOff, XCircle } from "lucide-react";
+import { ArrowDown, CheckCircle2, CircleStop, Hourglass, Loader2, Rocket, WifiOff, XCircle } from "lucide-react";
 import * as React from "react";
+import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
 import { isRouterUpgradeTerminal } from "@/lib/router-upgrade";
@@ -10,7 +11,7 @@ import type { RouterUpgradePhase, RouterUpgradeTask } from "@/lib/types";
 
 const PHASE_KEYS: Record<RouterUpgradePhase, MessageKey> = {
   preparing: "version.upgradePreparing", downloading: "version.upgradeDownloading",
-  validating: "version.upgradeValidating", hashing: "version.upgradeHashing",
+  validating: "version.upgradeValidating", hashing: "version.upgradeHashing", waiting_idle: "version.upgradeWaitingIdle",
   installing: "version.upgradeInstalling", restarting: "version.upgradeRestarting",
   verifying: "version.upgradeVerifying", complete: "version.upgradeSucceeded",
 };
@@ -25,14 +26,18 @@ function downloadSize(bytes: number) {
   return `${(bytes / 1048576).toFixed(1)} MiB`;
 }
 
-export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting, unavailable, actionError, onCancel, onClose, onRetry }: {
+export function UpgradeProgressPanel({
+  task, creating, cancelling, skippingIdle, reconnecting, unavailable, actionError, onCancel, onSkipIdle, onClose, onRetry,
+}: {
   task: RouterUpgradeTask | null;
   creating: boolean;
   cancelling: boolean;
+  skippingIdle: boolean;
   reconnecting: boolean;
   unavailable: boolean;
   actionError: string;
   onCancel: () => void;
+  onSkipIdle: () => void;
   onClose: () => void;
   onRetry: () => void;
 }) {
@@ -49,6 +54,12 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
   const disconnected = !terminal && (reconnecting || unavailable);
   const overdue = !!task && !terminal && ["restarting", "verifying"].includes(task.phase)
     && Date.now() - Date.parse(task.updatedAt) > 300_000;
+  const idleWait = task?.idleWait;
+  const waitingIdle = !!task && !terminal && !stopping && task.phase === "waiting_idle"
+    && !idleWait?.skipped && !idleWait?.finished;
+  const [confirmSkip, setConfirmSkip] = React.useState(false);
+  React.useEffect(() => { if (!waitingIdle) setConfirmSkip(false); }, [waitingIdle]);
+  const clock = (at: string | null | undefined) => at ? new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "--";
 
   React.useEffect(() => {
     following.current = true;
@@ -72,17 +83,18 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
     : task?.status === "cancelled" ? t("version.upgradeCancelledDesc")
     : overdue ? t("version.upgradeRecoveryUnconfirmed")
     : disconnected ? t("version.upgradeReconnectDesc")
+    : waitingIdle ? t("version.upgradeWaitingIdleHint")
     : !terminal && task && !task.canCancel && !stopping ? t("version.upgradeCannotCancel")
     : t("version.upgradePersists");
   const Icon = task?.status === "success" ? CheckCircle2 : failed ? XCircle
-    : task?.status === "cancelled" ? CircleStop : disconnected ? WifiOff : Loader2;
+    : task?.status === "cancelled" ? CircleStop : disconnected ? WifiOff : waitingIdle ? Hourglass : Loader2;
 
   return (
     <section aria-labelledby={titleId} aria-describedby={descriptionId}
       className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card text-card-foreground">
       <div className="min-w-0 border-b border-border px-4 py-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Icon aria-hidden="true" className={`h-4 w-4 shrink-0 ${!terminal && !disconnected ? "animate-spin motion-reduce:animate-none" : ""} ${failed ? "text-destructive" : task?.status === "success" ? "text-[var(--color-upgrade-positive)]" : "text-muted-foreground"}`} />
+          <Icon aria-hidden="true" className={`h-4 w-4 shrink-0 ${!terminal && !disconnected && !waitingIdle ? "animate-spin motion-reduce:animate-none" : ""} ${failed ? "text-destructive" : task?.status === "success" ? "text-[var(--color-upgrade-positive)]" : "text-muted-foreground"}`} />
           <h3 id={titleId} className="shrink-0 text-sm font-semibold">{t("version.upgradeProgress")}</h3>
           <span className="min-w-0 truncate text-sm text-muted-foreground" role="status" aria-live="polite">{status}</span>
         </div>
@@ -94,6 +106,13 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
               {downloadSize(task.downloadedBytes)}{task.totalBytes ? ` / ${downloadSize(task.totalBytes)}` : ""}{task.progress != null ? ` · ${task.progress}%` : ""}
             </span>
           </div>
+        ) : null}
+        {waitingIdle && idleWait && !disconnected ? (
+          <p className="mt-2 text-xs text-foreground" aria-live="polite">
+            {idleWait.readyAt
+              ? t("version.upgradeWaitingIdleReady", { last: clock(idleWait.lastActivityAt), ready: clock(idleWait.readyAt) })
+              : t("version.upgradeWaitingIdleBusy", { count: idleWait.inFlight, minutes: idleWait.minutes })}
+          </p>
         ) : null}
       </div>
       <div ref={scroller} role="log" aria-live="off" aria-label={t("version.upgradeLog")} tabIndex={0}
@@ -122,14 +141,34 @@ export function UpgradeProgressPanel({ task, creating, cancelling, reconnecting,
           if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
         }}><ArrowDown aria-hidden="true" className="h-4 w-4" />{t("version.upgradeLatestLogs")}</Button> : null}
         {unavailable && !terminal ? <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" onClick={onRetry}>{t("version.upgradeReconnect")}</Button> : null}
+        {waitingIdle ? (
+          <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" onClick={() => setConfirmSkip(true)}
+            isDisabled={skippingIdle || unavailable}>
+            {skippingIdle ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Rocket aria-hidden="true" className="h-4 w-4" />}
+            {t("version.upgradeSkipIdle")}
+          </Button>
+        ) : null}
         {terminal ? <Button size="sm" variant="outline" className="h-9 whitespace-nowrap" onClick={onClose}>{t("common.close")}</Button> : (
           <Button size="sm" variant="outline" className="h-9 whitespace-nowrap text-destructive" onClick={onCancel}
-            isDisabled={creating || stopping || unavailable || !task?.canCancel}>
+            isDisabled={creating || stopping || skippingIdle || unavailable || !task?.canCancel}>
             {stopping ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <CircleStop aria-hidden="true" className="h-4 w-4" />}
             {t(stopping ? "version.upgradeCancelling" : "version.upgradeCancel")}
           </Button>
         )}
       </div>
+      {confirmSkip ? (
+        <ConfirmAlertDialog
+          open
+          title={t("version.upgradeSkipIdleTitle")}
+          description={t("version.upgradeSkipIdleDesc")}
+          confirmLabel={t("version.upgradeSkipIdle")}
+          cancelLabel={t("common.cancel")}
+          tone="warning"
+          busy={skippingIdle}
+          onConfirm={() => { setConfirmSkip(false); onSkipIdle(); }}
+          onOpenChange={(open) => { if (!open) setConfirmSkip(false); }}
+        />
+      ) : null}
     </section>
   );
 }

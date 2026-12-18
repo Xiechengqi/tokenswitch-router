@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ApiError, cancelRouterUpgrade, getRouterUpgradeStatus, startUpgrade } from "@/lib/api";
+import { ApiError, cancelRouterUpgrade, getRouterUpgradeStatus, skipRouterUpgradeIdleWait, startUpgrade } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import {
@@ -17,17 +17,20 @@ type UpgradeView = {
   unavailable: boolean;
   creating: boolean;
   cancelling: boolean;
+  skippingIdle: boolean;
   reconnecting: boolean;
   actionError: string;
   statusError: string;
   dismissedId: string;
 };
 
-type UpgradeCommands = { start: (options: RouterUpgradeOptions) => void; cancel: () => void; retry: () => void; dismiss: () => void };
+type UpgradeCommands = {
+  start: (options: RouterUpgradeOptions) => void; cancel: () => void; skipIdle: () => void; retry: () => void; dismiss: () => void;
+};
 
 function initialView(scope: string): UpgradeView {
   return { scope, task: null, discovering: true, unavailable: false, creating: false,
-    cancelling: false, reconnecting: false, actionError: "", statusError: "", dismissedId: "" };
+    cancelling: false, skippingIdle: false, reconnecting: false, actionError: "", statusError: "", dismissedId: "" };
 }
 
 /** The server owns the operation. Unmounting aborts only HTTP/subscriptions,
@@ -237,6 +240,24 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
       }
     }
 
+    async function skipIdle() {
+      if (!current() || actionPending || latest?.phase !== "waiting_idle" || latest.status !== "running") return;
+      actionPending = true;
+      const taskId = latest.taskId;
+      patch({ skippingIdle: true, actionError: "" });
+      try {
+        const task = await request((signal) => skipRouterUpgradeIdleWait(taskId, signal, context));
+        if (current()) adopt(task);
+      } catch (error) {
+        patch({ actionError: error instanceof ApiError && error.code === "UPGRADE_NOT_WAITING" ? error.code
+          : error instanceof Error ? error.message : String(error) });
+      } finally {
+        actionPending = false;
+        patch({ skippingIdle: false });
+        schedule(0);
+      }
+    }
+
     function dismiss() {
       if (!current() || !latest || !isRouterUpgradeTerminal(latest.status)) return;
       try { localStorage.setItem(storageKey, latest.taskId); } catch { /* Retain in-memory dismissal. */ }
@@ -246,7 +267,10 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
       if (event.key === storageKey) patch({ dismissedId: event.newValue || "" });
     };
     const onVisible = () => { if (document.visibilityState === "visible") schedule(0); };
-    const controller: UpgradeCommands = { start: (options) => void start(options), cancel: () => void cancel(), retry: () => schedule(0), dismiss };
+    const controller: UpgradeCommands = {
+      start: (options) => void start(options), cancel: () => void cancel(), skipIdle: () => void skipIdle(),
+      retry: () => schedule(0), dismiss,
+    };
     commands.current = controller;
     window.addEventListener("storage", onStorage);
     document.addEventListener("visibilitychange", onVisible);
@@ -266,12 +290,15 @@ export function useRouterUpgrade(enabled: boolean, accountId: string, accountEma
   const active = !!state.task && !isRouterUpgradeTerminal(state.task.status);
   return {
     ...state,
-    actionError: state.actionError === "UPGRADE_DOWNLOAD_OPTIONS_UNSUPPORTED" ? t("version.upgradeOptionsUnsupported") : state.actionError,
+    actionError: state.actionError === "UPGRADE_DOWNLOAD_OPTIONS_UNSUPPORTED" ? t("version.upgradeOptionsUnsupported")
+      : state.actionError === "UPGRADE_NOT_WAITING" ? t("version.upgradeNotWaiting") : state.actionError,
     active,
-    locked: enabled && (!authorized || state.discovering || state.unavailable || state.creating || state.cancelling || active || !!state.task?.persistenceError),
+    locked: enabled && (!authorized || state.discovering || state.unavailable || state.creating || state.cancelling
+      || state.skippingIdle || active || !!state.task?.persistenceError),
     visible: authorized && (state.creating || (!!state.task && (active || state.dismissedId !== state.task.taskId))),
     start: (options: RouterUpgradeOptions) => commands.current?.start(options),
     cancel: () => commands.current?.cancel(),
+    skipIdle: () => commands.current?.skipIdle(),
     retry: () => commands.current?.retry(),
     dismiss: () => commands.current?.dismiss(),
   };

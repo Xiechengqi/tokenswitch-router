@@ -35,6 +35,17 @@ export function upgradeDownloadOptions(rate: string, proxy: string | null) {
   return { options, invalidRate, invalidProxy };
 }
 
+export const MAX_UPGRADE_IDLE_MINUTES = 24 * 60;
+
+/** Whole minutes from 1 to 1440; blank means upgrade right away. */
+export function upgradeIdleMinutes(input: string) {
+  const value = input.trim();
+  if (!value) return { minutes: null, invalid: false };
+  const minutes = /^\d{1,4}$/.test(value) ? Number(value) : NaN;
+  const invalid = !(minutes >= 1 && minutes <= MAX_UPGRADE_IDLE_MINUTES);
+  return { minutes: invalid ? null : minutes, invalid };
+}
+
 export const ROUTER_UPGRADE_DISMISSED_PREFIX = "tokenswitch_router_upgrade_dismissed_v1:";
 export const ROUTER_UPGRADE_LOG_LIMIT = 1000;
 

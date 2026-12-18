@@ -72,6 +72,10 @@ pub enum UpgradePhase {
     Downloading,
     Validating,
     Hashing,
+    /// The verified binary is staged; installation waits until no AI request
+    /// has run for the configured quiet window. Older binaries do not know
+    /// this phase, so a finished task never keeps it (see `finish`).
+    WaitingIdle,
     Installing,
     Restarting,
     Verifying,
@@ -82,7 +86,11 @@ impl UpgradePhase {
     pub fn cancellable(self) -> bool {
         matches!(
             self,
-            Self::Preparing | Self::Downloading | Self::Validating | Self::Hashing
+            Self::Preparing
+                | Self::Downloading
+                | Self::Validating
+                | Self::Hashing
+                | Self::WaitingIdle
         )
     }
 
@@ -91,7 +99,9 @@ impl UpgradePhase {
             Self::Preparing => 1,
             Self::Downloading => 2,
             Self::Hashing => 3,
-            Self::Validating => 4,
+            // A sub-step of the last check: the step count stays stable for
+            // journals and logs written by older binaries.
+            Self::Validating | Self::WaitingIdle => 4,
             Self::Installing => 5,
             Self::Restarting => 6,
             Self::Verifying | Self::Complete => 7,
@@ -107,6 +117,32 @@ pub struct UpgradeBuild {
     pub build_time: String,
     #[serde(default)]
     pub upgrade_protocol_version: u32,
+}
+
+/// Quiet-window gate chosen when the task started. Older binaries ignore this
+/// field when they read the journal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeIdleWait {
+    pub minutes: u32,
+    /// When the staged binary started waiting.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// AI requests running at the last published check.
+    #[serde(default)]
+    pub in_flight: usize,
+    /// When an AI request last started or ended (or the process started).
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    /// Earliest install time if no request arrives; `None` while one runs.
+    #[serde(default)]
+    pub ready_at: Option<String>,
+    /// An administrator chose to install without waiting.
+    #[serde(default)]
+    pub skipped: bool,
+    /// The quiet window passed (or was skipped); installation follows.
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,10 +171,20 @@ pub struct UpgradeTaskSnapshot {
     pub last_seq: u64,
     pub logs_truncated: bool,
     pub logs: Vec<UpgradeLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_wait: Option<UpgradeIdleWait>,
 }
 
 impl UpgradeTaskSnapshot {
     pub fn new(instance_id: &str, actor: Option<String>) -> Self {
+        Self::with_idle_wait(instance_id, actor, None)
+    }
+
+    pub fn with_idle_wait(
+        instance_id: &str,
+        actor: Option<String>,
+        idle_minutes: Option<u32>,
+    ) -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
             schema_version: UPGRADE_PROTOCOL_VERSION,
@@ -164,6 +210,15 @@ impl UpgradeTaskSnapshot {
             last_seq: 0,
             logs_truncated: false,
             logs: Vec::new(),
+            idle_wait: idle_minutes.map(|minutes| UpgradeIdleWait {
+                minutes,
+                since: None,
+                in_flight: 0,
+                last_activity_at: None,
+                ready_at: None,
+                skipped: false,
+                finished: false,
+            }),
         }
     }
 
@@ -199,6 +254,8 @@ impl UpgradeTaskSnapshot {
             || (self.binary_replaced
                 && (self.can_cancel || self.status == UpgradeStatus::Cancelled))
             || (self.status == UpgradeStatus::Cancelling && !self.phase.cancellable())
+            || (self.phase == UpgradePhase::WaitingIdle
+                && (self.idle_wait.is_none() || self.status.is_terminal()))
             || self.target_sha256.as_deref().is_some_and(|sha| {
                 sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
@@ -220,6 +277,8 @@ pub struct UpgradeHandle {
     pub task_id: String,
     pub sender: broadcast::Sender<()>,
     pub cancel: CancellationToken,
+    /// Fired when an administrator skips the quiet-window wait.
+    pub skip_idle: CancellationToken,
     state: Arc<Mutex<UpgradeTaskSnapshot>>,
     journal: Option<PathBuf>,
     pub storage_fault: Arc<AtomicBool>,
@@ -235,6 +294,7 @@ impl UpgradeHandle {
             task_id: snapshot.task_id.clone(),
             sender: broadcast::channel(32).0,
             cancel: CancellationToken::new(),
+            skip_idle: CancellationToken::new(),
             state: Arc::new(Mutex::new(snapshot)),
             journal,
             storage_fault,
@@ -329,6 +389,11 @@ impl UpgradeHandle {
             next.status = status;
             next.error = error;
             next.finished_at = Some(Utc::now().to_rfc3339());
+            if next.phase == UpgradePhase::WaitingIdle {
+                // Stopped before installation. Record it as the last check so a
+                // rolled-back binary can still read this journal.
+                next.phase = UpgradePhase::Validating;
+            }
             if status == UpgradeStatus::Success {
                 next.phase = UpgradePhase::Complete;
                 next.restart_confirmed = true;
@@ -357,6 +422,9 @@ impl UpgradeHandle {
             let mut guard = self.state.lock().await;
             guard.status = UpgradeStatus::Failed;
             guard.can_cancel = false;
+            if guard.phase == UpgradePhase::WaitingIdle {
+                guard.phase = UpgradePhase::Validating;
+            }
             guard.persistence_error = true;
             guard.finished_at = Some(Utc::now().to_rfc3339());
             guard.error = Some("upgrade state could not be persisted; inspect the Router service log before another operation".into());
@@ -364,6 +432,44 @@ impl UpgradeHandle {
             guard.revision += 1;
             let _ = self.sender.send(());
         }
+    }
+
+    /// Install now instead of waiting for the quiet window. Shares the task
+    /// mutex with phase changes, so it is refused once the wait has ended.
+    pub async fn skip_idle_wait(&self, actor: &str) -> Result<UpgradeTaskSnapshot, AppError> {
+        let next = self
+            .update(|next| {
+                if next.status != UpgradeStatus::Running || next.phase != UpgradePhase::WaitingIdle {
+                    return Err(AppError::coded_conflict(
+                        "UPGRADE_NOT_WAITING",
+                        "the upgrade is not waiting for an idle window",
+                        serde_json::json!({"taskId": next.task_id, "status": next.status, "phase": next.phase}),
+                    ));
+                }
+                if let Some(wait) = next.idle_wait.as_mut() {
+                    if wait.finished {
+                        // The window passed on its own; nobody chose to skip it.
+                        return Err(AppError::coded_conflict(
+                            "UPGRADE_NOT_WAITING",
+                            "the upgrade is not waiting for an idle window",
+                            serde_json::json!({"taskId": next.task_id, "status": next.status, "phase": next.phase}),
+                        ));
+                    }
+                    if wait.skipped {
+                        return Ok(());
+                    }
+                    wait.skipped = true;
+                    wait.finished = true;
+                }
+                next.append_log(
+                    UpgradeLogLevel::Warn,
+                    format!("{actor} chose to install now without waiting for the idle window"),
+                );
+                Ok(())
+            })
+            .await?;
+        self.skip_idle.cancel();
+        Ok(next)
     }
 
     pub fn check_cancelled(&self) -> Result<(), AppError> {
@@ -412,6 +518,19 @@ pub async fn persist_snapshot(
 
 fn write_snapshot(path: &Path, snapshot: &UpgradeTaskSnapshot) -> Result<(), AppError> {
     snapshot.validate()?;
+    // Older binaries cannot parse `waiting_idle`. On disk it reads as the last
+    // check: either way a process that finds the task unfinished marks it
+    // interrupted and keeps the current binary, so nothing is lost.
+    let normalized;
+    let snapshot = if snapshot.phase == UpgradePhase::WaitingIdle {
+        normalized = UpgradeTaskSnapshot {
+            phase: UpgradePhase::Validating,
+            ..snapshot.clone()
+        };
+        &normalized
+    } else {
+        snapshot
+    };
     let parent = path
         .parent()
         .ok_or_else(|| AppError::Internal("upgrade journal has no parent".into()))?;
@@ -513,6 +632,33 @@ mod tests {
         assert!(recovered.logs_truncated);
         assert_eq!(recovered.logs.len(), MAX_LOG_LINES);
         assert_eq!(recovered.last_seq, (MAX_LOG_LINES + 5) as u64);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_waiting_journal_stays_readable_by_older_binaries() {
+        let directory =
+            std::env::temp_dir().join(format!("router-upgrade-idle-journal-{}", Uuid::new_v4()));
+        let path = directory.join("current.json");
+        let handle = UpgradeHandle::new(
+            UpgradeTaskSnapshot::with_idle_wait("boot", None, Some(10)),
+            Some(path.clone()),
+            Arc::default(),
+        );
+        handle
+            .update(|next| {
+                next.phase = UpgradePhase::WaitingIdle;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle.snapshot().await.phase, UpgradePhase::WaitingIdle);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("waiting_idle"));
+        let recovered = load_snapshot(path).await.unwrap().unwrap();
+        assert_eq!(recovered.phase, UpgradePhase::Validating);
+        assert!(recovered.phase.cancellable());
+        assert_eq!(recovered.idle_wait.unwrap().minutes, 10);
         fs::remove_dir_all(directory).unwrap();
     }
 

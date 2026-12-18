@@ -4,24 +4,26 @@ import * as React from "react";
 import { ApiError, getRouterUpgradeSettings, saveRouterUpgradeSettings } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
-import { upgradeDownloadOptions, upgradeRateInput } from "@/lib/router-upgrade";
+import { upgradeDownloadOptions, upgradeIdleMinutes, upgradeRateInput } from "@/lib/router-upgrade";
 import type { RouterUpgradeSettings } from "@/lib/types";
 
 type Settings = RouterUpgradeSettings;
-type Form = { rate: string; source: Settings["proxy"]["mode"]; custom: string };
+type Form = { rate: string; source: Settings["proxy"]["mode"]; custom: string; idle: string };
 type Controls = {
   edit: (change: Partial<Form>, immediately: boolean) => void;
   flush: () => Promise<boolean>;
 };
-const defaults: Settings = { rate: { value: null, unit: "B/s" }, proxy: { mode: "direct", customUrl: null } };
-function toForm({ rate, proxy }: Settings): Form {
-  return { rate: upgradeRateInput(rate), source: proxy.mode, custom: proxy.customUrl ?? "" };
+const defaults: Settings = { rate: { value: null, unit: "B/s" }, proxy: { mode: "direct", customUrl: null }, idle: { minutes: null } };
+function toForm({ rate, proxy, idle }: Settings): Form {
+  return { rate: upgradeRateInput(rate), source: proxy.mode, custom: proxy.customUrl ?? "", idle: idle.minutes ? String(idle.minutes) : "" };
 }
+const pending = (patch: Partial<Settings>) => !!(patch.rate || patch.proxy || patch.idle);
 
 function changes(saved: Settings, desired: Settings): Partial<Settings> {
   const patch: Partial<Settings> = {};
   if (saved.rate.value !== desired.rate.value || saved.rate.unit !== desired.rate.unit) patch.rate = desired.rate;
   if (saved.proxy.mode !== desired.proxy.mode || saved.proxy.customUrl !== desired.proxy.customUrl) patch.proxy = desired.proxy;
+  if (saved.idle.minutes !== desired.idle.minutes) patch.idle = desired.idle;
   return patch;
 }
 
@@ -29,6 +31,7 @@ export function useRouterUpgradeSettings() {
   const [form, setForm] = React.useState(() => toForm(defaults));
   const [load, setLoad] = React.useState<"loading" | "ready" | "legacy" | "error">("loading");
   const [saving, setSaving] = React.useState(false);
+  const [idleSupported, setIdleSupported] = React.useState(false);
   const [error, setError] = React.useState("");
   const [attempt, retryLoad] = React.useReducer(n => n + 1, 0);
   const controls = React.useRef<Controls | null>(null);
@@ -58,7 +61,7 @@ export function useRouterUpgradeSettings() {
         while (!leaving && sameLoginContext(context, readAuthState())) {
           const target = desired;
           const patch = changes(saved, target);
-          if (!patch.rate && !patch.proxy) return true;
+          if (!pending(patch)) return true;
           sending = target;
           if (current()) setSaving(true);
           try {
@@ -111,6 +114,9 @@ export function useRouterUpgradeSettings() {
         desired = { ...desired, rate: invalidRate ? baseline.rate : {
           value: options.maxDownloadBytesPerSecond ?? null, unit: "B/s",
         } };
+      } else if ("idle" in change) {
+        const { minutes, invalid } = upgradeIdleMinutes(draft.idle);
+        desired = { ...desired, idle: invalid ? baseline.idle : { minutes } };
       } else {
         const url = upgradeDownloadOptions("", draft.custom).options.githubProxyBaseUrl;
         desired = { ...desired, proxy: draft.source === "custom" && !url ? baseline.proxy : {
@@ -118,7 +124,7 @@ export function useRouterUpgradeSettings() {
         } };
       }
       const patch = changes(saved, desired);
-      setSaving(!!writing || !!patch.rate || !!patch.proxy);
+      setSaving(!!writing || pending(patch));
       setError("");
       clearTimeout(timer);
       if (immediately) void flush();
@@ -134,7 +140,8 @@ export function useRouterUpgradeSettings() {
         if (!current()) return;
         legacy = settings === null;
         revision = settings?.revision ?? 0;
-        saved = settings ?? defaults;
+        setIdleSupported(!!settings?.idleSupported);
+        saved = settings ? { rate: settings.rate, proxy: settings.proxy, idle: settings.idle } : defaults;
         desired = saved;
         draft = toForm(saved);
         setForm(draft);
@@ -154,7 +161,7 @@ export function useRouterUpgradeSettings() {
       // conditional PATCH cannot overwrite this write if it arrives later.
       const active = sending ?? saved;
       const patch = { ...changes(saved, active), ...changes(active, desired) };
-      if (patch.rate || patch.proxy) void saveRouterUpgradeSettings(patch, context).catch(() => {});
+      if (pending(patch)) void saveRouterUpgradeSettings(patch, context).catch(() => {});
     }
     const onHidden = () => { if (document.visibilityState === "hidden") void flush(); };
     const onPageShow = (event: PageTransitionEvent) => { if (event.persisted) retryLoad(); };
@@ -173,7 +180,7 @@ export function useRouterUpgradeSettings() {
   }, [attempt, scope, legacyAccess, legacyRefresh]);
 
   const flush = () => controls.current?.flush() ?? Promise.resolve(false);
-  return { form, load, saving, error, flush,
+  return { form, load, saving, error, flush, idleSupported,
     edit: (change: Partial<Form>, immediately = false) => controls.current?.edit(change, immediately),
     retry: () => { if (load === "error") retryLoad(); else void flush(); },
   };

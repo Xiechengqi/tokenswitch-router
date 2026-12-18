@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeRateInput } from "./router-upgrade";
+import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes, upgradeRateInput } from "./router-upgrade";
 import type { RouterUpgradeLog, RouterUpgradeTask } from "./types";
 
 function task(id: string, revision = 1, startedAt = "2026-11-27T00:00:00Z"): RouterUpgradeTask {
@@ -52,6 +52,17 @@ test("upgrade settings use decimal MB/s and normalized proxy prefixes", () => {
     "https://me:pw@mirror.test", "https://mirror.test/gh?", "https://mirror.test/#", "https://mirror.test:0",
     "https://mirror.test/" + "镜".repeat(230)]) {
     assert.equal(upgradeDownloadOptions("", proxy).invalidProxy, true, proxy);
+  }
+});
+
+test("the idle wait takes whole minutes from 1 to 1440 and blank upgrades right away", () => {
+  assert.deepEqual(upgradeIdleMinutes(""), { minutes: null, invalid: false });
+  assert.deepEqual(upgradeIdleMinutes("  "), { minutes: null, invalid: false });
+  assert.deepEqual(upgradeIdleMinutes(" 15 "), { minutes: 15, invalid: false });
+  assert.deepEqual(upgradeIdleMinutes("1440"), { minutes: 1440, invalid: false });
+  for (const input of ["0", "1441", "1.5", "-3", "1e2", "ten", "00000"]) {
+    assert.equal(upgradeIdleMinutes(input).invalid, true, input);
+    assert.equal(upgradeIdleMinutes(input).minutes, null, input);
   }
 });
 

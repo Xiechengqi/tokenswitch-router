@@ -959,6 +959,7 @@ struct RecentTrafficGuard {
 
 impl RecentTrafficGuard {
     fn new(traffic: RecentTraffic, request_id: String) -> Self {
+        traffic.activity().begin();
         Self {
             traffic,
             request_id,
@@ -974,6 +975,7 @@ impl RecentTrafficGuard {
 
 impl Drop for RecentTrafficGuard {
     fn drop(&mut self) {
+        self.traffic.activity().end();
         let traffic = self.traffic.clone();
         let request_id = std::mem::take(&mut self.request_id);
         if request_id.is_empty() {

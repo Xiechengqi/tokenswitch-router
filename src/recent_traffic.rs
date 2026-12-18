@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::geo::iso2_to_iso3;
+use crate::service_activity::ServiceActivity;
 
 /// Sliding window for country count aggregation.
 const COUNTRY_WINDOW_SECS: i64 = 5 * 60;
@@ -149,6 +150,9 @@ struct State {
 #[derive(Debug, Default, Clone)]
 pub struct RecentTraffic {
     inner: Arc<RwLock<State>>,
+    /// Exact in-flight count for the upgrade idle gate. The `inflight_request_ids`
+    /// set above is trimmed under load, so it cannot answer "is anyone busy?".
+    activity: Arc<ServiceActivity>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +165,10 @@ pub struct RecentTrafficSnapshot {
 impl RecentTraffic {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn activity(&self) -> Arc<ServiceActivity> {
+        self.activity.clone()
     }
 
     pub(crate) async fn remove_shares(&self, ids: &[String]) {

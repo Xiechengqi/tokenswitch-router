@@ -10,7 +10,11 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 
 每次打开弹窗都会从当前 Router 读取设置。有效改动自动保存，取消本次升级也会保留已保存的设置。所有管理员在不同浏览器看到相同的限速、代理选项和已保存的自定义地址。已有 KiB/s 和 MiB/s 限速按原字节数换算显示，例如 256 KiB/s 显示为 0.262144 MB/s。确认升级会先等待设置保存，再使用弹窗中显示的选项创建任务。读取或写入失败时，弹窗显示错误并提供重试。连接到尚无设置接口的旧 Router 时，弹窗会提示选项仅用于本次升级。
 
-服务端将设置原子写入 `data_dir/upgrade-download-settings.json`（权限 `0600`）。第一次使用沿用不限速、直连。速率和代理分组更新，两位管理员同时调整不同组时都会保留，同一组以最后一次成功写入为准。正在进行的任务继续使用启动时的配置。版本卡片的直连 HEAD 探测独立于升级任务。
+「空闲后升级（分钟）」留空表示直接升级（默认）。填写 1 到 1440 的整数分钟后，任务仍先下载并完成全部校验，然后进入「等待空闲」：只有在最近 N 分钟内没有 AI API 请求开始或结束、且没有进行中的 AI 请求时才安装并重启。计入的只有经 Router 代理的 AI 请求（Share、gateway、模型路由、图片生成），不包括 Dashboard 轮询、Router 自己的健康探测、Client 控制台和聊一聊。长流式请求从它结束时开始计时。Router 进程刚启动时按「刚有活动」处理，因为它不知道重启前的流量。
+
+等待没有超时。等待期间任务可以中断（清理暂存文件、保留当前程序），面板显示进行中的请求数、最近一次请求时间和预计安装时间（空闲时最多约 5 秒、有请求进行时最多约 30 秒更新一次），并提供「立即升级」：确认后跳过等待马上安装重启，写入审计 `service.upgrade.skip_idle_wait`。等待期间升级任务未结束，重启和回滚仍被服务操作锁拦住，需要先中断或立即升级。判定空闲到重启之间约 1–2 秒，此间到达的请求由既有的 30 秒优雅退出接住。
+
+服务端将设置原子写入 `data_dir/upgrade-download-settings.json`（权限 `0600`）。空闲等待单独写入 `data_dir/upgrade-idle-settings.json`（`{"minutes":N|null}`，同样 `0600`），共用前者的 `revision`：下载设置文件拒绝未知字段，若把新分组放进去，回滚后的旧版本将无法读取设置、升级弹窗打不开。第一次使用沿用不限速、直连。速率和代理分组更新，两位管理员同时调整不同组时都会保留，同一组以最后一次成功写入为准。正在进行的任务继续使用启动时的配置。版本卡片的直连 HEAD 探测独立于升级任务。
 
 成功下载只写开始、完成两条下载日志。开始行显示配置的限速，完成行记录大小、耗时和平均速率，两处速率均使用 MB/s。下载中的字节数及已知百分比仍随快照更新。中断或失败记录原因和已下载字节。历史日志保留原始条目。
 
@@ -32,7 +36,7 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 | `cancelled` | 中断结束且暂存文件已清理 | 是 |
 | `interrupted` | 原进程意外停止，未完成升级 | 是 |
 
-阶段独立为 `preparing/downloading/hashing/validating/installing/restarting/verifying/complete`；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
+阶段独立为 `preparing/downloading/hashing/validating/waiting_idle/installing/restarting/verifying/complete`；`waiting_idle` 只在设置了空闲等待时出现，可中断，步骤号与 `validating` 相同。journal 落盘时该阶段一律记为 `validating`（接口和页面仍显示 `waiting_idle`），任务在该阶段结束时也改记为 `validating`：即使等待中进程停止、手动换回不认识 `waiting_idle` 的旧版本，旧版本也能读取 journal，并和新版本一样把未完成任务记为中断、保留当前程序。任务快照另含可选的 `idleWait: {minutes,since,inFlight,lastActivityAt,readyAt,skipped,finished}`，旧版本读取时忽略。空闲窗口自然满足后 `finished=true`，此后「立即升级」返回 `409 UPGRADE_NOT_WAITING`，不会把自动安装记成管理员跳过；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
 
 最近任务写入 `data_dir/upgrade/current.json`，目录为 `0700`、新文件为 `0600`。临时文件写入、文件 fsync、同目录 rename、目录 fsync 后才发布新快照。任务和日志同一快照提交，避免状态与日志序号不一致。日志保留最近 1000 条，每条消息最多 1024 字符；journal 读取和写入均限制为 8 MiB。传输中至多每秒发布一次字节状态，只递增 revision。下载结束、阶段切换和结果立即落盘。日志使用 `seq`，快照使用 `revision`。落盘失败时内存快照的 `revision` 仍会递增并被浏览器看到，因此新进程加载 journal 时把 `revision` 抬到不低于当前毫秒时间戳，保证恢复后发布的状态不会被已打开页面当作旧状态丢弃。
 
@@ -40,7 +44,7 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 
 ## 中断边界
 
-准备、下载、程序自检、`build-info`、`check-db` 和哈希计算可中断；数据库检查继续使用既有兼容检查，不执行业务 schema migration。下载的请求等待、流读取和文件写入监听取消信号；检查子进程取消或超时时显式 kill 并 wait，`kill_on_drop` 作为兜底；哈希分块读取并监听取消信号。
+准备、下载、程序自检、`build-info`、`check-db`、哈希计算和等待空闲可中断；数据库检查继续使用既有兼容检查，不执行业务 schema migration。下载的请求等待、流读取和文件写入监听取消信号；检查子进程取消或超时时显式 kill 并 wait，`kill_on_drop` 作为兜底；哈希分块读取并监听取消信号。
 
 接受取消和进入 `installing` 使用同一任务锁，均先持久化再发布。取消先成功则禁止进入安装；安装先成功则返回 `409 UPGRADE_NOT_CANCELLABLE`。整个备份、替换和重启交接阶段不可中断。只有停止完成并清理暂存文件后才写 `cancelled`，清理失败写 `failed` 并保留具体诊断。
 
@@ -68,12 +72,13 @@ Router 使用内置的 Sigstore 公共信任根离线验证 GitHub Actions OIDC 
 
 | 接口 | 请求／响应 |
 | --- | --- |
-| `GET /v1/admin/upgrade/settings` | 读取本机共享设置，返回 `revision`、`rate: {value,unit}`、`proxy: {mode,customUrl}` |
-| `PATCH /v1/admin/upgrade/settings` | 管理员提交一个或两个完整分组。弹窗以整数 B/s 保存限速，`null` 表示不限速。代理模式为 `direct/sina/custom`。可附带 `expectedRevision`，版本过期时返回 `409 UPGRADE_SETTINGS_CHANGED` 和当前版本。成功后返回新的设置和版本 |
+| `GET /v1/admin/upgrade/settings` | 读取本机共享设置，返回 `revision`、`rate: {value,unit}`、`proxy: {mode,customUrl}`、`idle: {minutes}` |
+| `PATCH /v1/admin/upgrade/settings` | 管理员提交一个或多个完整分组。`idle.minutes` 为 1–1440 的整数或 `null`（直接升级）。弹窗以整数 B/s 保存限速，`null` 表示不限速。代理模式为 `direct/sina/custom`。可附带 `expectedRevision`，版本过期时返回 `409 UPGRADE_SETTINGS_CHANGED` 和当前版本。成功后返回新的设置和版本 |
 | `POST /v1/admin/upgrade` | 默认直连、不限速，兼容无请求体调用，返回 `{taskId,task}` |
-| `POST /v1/admin/upgrade/start` | JSON 可选字段 `maxDownloadBytesPerSecond`（1 到 9007199254740991 的整数）和 `githubProxyBaseUrl`（HTTPS 前缀），返回同一任务结构 |
+| `POST /v1/admin/upgrade/start` | JSON 可选字段 `maxDownloadBytesPerSecond`（1 到 9007199254740991 的整数）、`githubProxyBaseUrl`（HTTPS 前缀）和 `idleMinutes`（1–1440），返回同一任务结构 |
 | `GET /v1/admin/upgrade/status?taskId=...` | 返回 `{task}`；不传 ID 发现最近任务，无任务为 `null`，旧 ID 为 404 |
 | `POST /v1/admin/upgrade/cancel` | 请求 `{taskId}`；返回已接受的任务状态，或明确冲突 |
+| `POST /v1/admin/upgrade/skip-idle-wait` | 请求 `{taskId}`；仅 `waiting_idle` 阶段有效，返回任务；否则 `409 UPGRADE_NOT_WAITING`，旧 ID 为 `409 UPGRADE_TASK_CHANGED` |
 | `GET /v1/admin/upgrade/stream?taskId=...&afterSeq=...` | SSE `log/state/done`；日志 ID 为 `<taskId>:<seq>`，支持同任务的 `Last-Event-ID` |
 
 SSE 在读取快照前订阅唤醒信号，每次从 journal 内存快照按序补发。broadcast 只作唤醒，不作为日志权威，因此订阅时序或接收 lag 不丢失保留范围内的日志。`state` 不重复携带日志正文。前端合并轮询与 SSE 时按任务、revision 和 seq 去重，不让迟到的旧查询回退结果或覆盖下一轮任务。凭据轮换后重新读取会话 token 建立订阅；登录上下文变化时取消旧请求并丢弃旧回调。
