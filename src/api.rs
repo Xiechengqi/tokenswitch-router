@@ -352,6 +352,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(retired_token_market_routes())
         .route("/", any(root_handler))
         .route("/install-client.sh", get(install_client_script))
+        .route("/uninstall-client.sh", get(uninstall_client_script))
         .route("/favicon.ico", get(favicon))
         .route("/v1/dashboard", get(dashboard))
         .route(
@@ -1025,10 +1026,19 @@ const INSTALL_CLIENT_RELEASE_LINE: &str =
 
 async fn install_client_script(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let release = state.dynamic.read().await.client_server_release.clone();
-    let script = match render_install_client_script(&release) {
-        Ok(script) => script,
-        Err(error) => return error.into_response(),
-    };
+    match render_install_client_script(&release) {
+        Ok(script) => shell_script_response(&headers, script),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// The uninstaller is release-independent: it removes whatever Client the
+/// installer, self-update or the Alpine installer left on the host.
+async fn uninstall_client_script(headers: HeaderMap) -> Response {
+    shell_script_response(&headers, include_str!("../uninstall-client.sh").to_owned())
+}
+
+fn shell_script_response(headers: &HeaderMap, script: String) -> Response {
     let etag = install_client_script_etag(&script);
     let not_modified = headers
         .get(header::IF_NONE_MATCH)
@@ -4849,6 +4859,7 @@ fn is_router_share_ui_path(path: &str) -> bool {
     path == "/"
         || path == "/favicon.ico"
         || path == "/install-client.sh"
+        || path == "/uninstall-client.sh"
         || path == "/router-logo.svg"
         || path == "/world-map.svg"
         || path.starts_with("/flags/")
@@ -5570,6 +5581,21 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_client_script_is_served_as_text() {
+        let script = include_str!("../uninstall-client.sh");
+        assert!(script.starts_with("#!/usr/bin/env bash"));
+        let response = shell_script_response(&HeaderMap::new(), script.to_owned());
+        assert_eq!(response.status(), StatusCode::OK);
+        let etag = response.headers()[header::ETAG].clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag);
+        assert_eq!(
+            shell_script_response(&headers, script.to_owned()).status(),
+            StatusCode::NOT_MODIFIED
+        );
+    }
+
+    #[test]
     fn database_health_response_reports_remote_outage_without_error_details() {
         let (status, response) = database_health_response(crate::db::DatabaseHealthSnapshot {
             mode: crate::db::ConnectionMode::TursoReplica,
@@ -5959,6 +5985,7 @@ mod tests {
             "/",
             "/favicon.ico",
             "/install-client.sh",
+            "/uninstall-client.sh",
             "/router-logo.svg",
             "/world-map.svg",
             "/flags/1f1f9-1f1fc.png",

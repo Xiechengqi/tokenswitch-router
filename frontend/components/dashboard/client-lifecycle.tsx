@@ -1,12 +1,14 @@
 "use client";
 
 import { Alert, Button, Input, Modal, TextArea, toast } from "@heroui/react";
+import { Check, Copy } from "lucide-react";
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { buildClientUninstallCommand } from "@/lib/client-install";
 import {
   ApiError, clearDashboardGetCache, clientLifecycleStatus, previewClientLifecycle, reservedClients,
   runClientLifecycle, type ClientLifecycleAction, type ClientLifecyclePlan, type ClientLifecycleResult,
@@ -101,6 +103,7 @@ export function ClientLifecycleDialog({ id, label, action, close, removed }: {
     onOpenChange={open => { if (!open && !busy) close(); }} onConfirm={() => void submit()}
     extra={plan && <div className="grid gap-3 leading-6">
       <Alert status="warning">{t(plan.forced ? "lifecycle.forced" : plan.cleanupLocal ? "lifecycle.deleteLocal" : "lifecycle.offline")}</Alert>
+      {!plan.forced && !delist && <LocalUninstallCommand t={t} />}
       {plan.listed && <p>{t("lifecycle.listed")}</p>}
       {!delist && <label className="flex items-center gap-2 font-medium">
         <input type="checkbox" checked={release} disabled={busy} onChange={e => setRelease(e.target.checked)} />
@@ -119,6 +122,32 @@ export function ClientLifecycleDialog({ id, label, action, close, removed }: {
       {error && <Alert status="danger">{error}</Alert>}
     </div>}
   />;
+}
+
+/** The remote uninstall leaves the service and binary; this command removes everything on the host. */
+function LocalUninstallCommand({ t }: { t: Translate }) {
+  const command = buildClientUninstallCommand();
+  const [copied, setCopied] = React.useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+  return <div className="grid gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm">
+    <p className="text-slate-600">{t("lifecycle.localCommand")}</p>
+    <div className="flex min-w-0 items-center gap-2">
+      <code className="min-w-0 flex-1 break-all font-mono text-xs text-slate-900">{command}</code>
+      <Button size="sm" variant="outline" className="h-9 shrink-0 text-xs focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onPress={() => void copy()}>
+        {copied ? <Check className="h-4 w-4" aria-hidden /> : <Copy className="h-4 w-4" aria-hidden />}
+        {t(copied ? "lifecycle.copied" : "lifecycle.copyCommand")}
+      </Button>
+    </div>
+  </div>;
 }
 
 export function ReservedClientAddresses() {

@@ -26,6 +26,10 @@ const nextConfig = {
               source: "/install-client.sh",
               destination: `${devApiTarget}/install-client.sh`,
             },
+            {
+              source: "/uninstall-client.sh",
+              destination: `${devApiTarget}/uninstall-client.sh`,
+            },
           ];
         },
       }

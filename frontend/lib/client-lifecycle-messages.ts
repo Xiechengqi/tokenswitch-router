@@ -23,6 +23,9 @@ export const clientLifecycleEn = {
   "lifecycle.reservedHelp": "These installations are no longer on the board. Remove one to release its address.",
   "lifecycle.reservedEmpty": "No inactive installations have reserved addresses.",
   "lifecycle.upgrade": "Update this Client to support remote cleanup.",
+  "lifecycle.localCommand": "To also remove the service, program and all local data, run this as root on the host:",
+  "lifecycle.copyCommand": "Copy command",
+  "lifecycle.copied": "Copied",
 } as const;
 
 export const clientLifecycleZh: Record<keyof typeof clientLifecycleEn, string> = {
@@ -50,4 +53,7 @@ export const clientLifecycleZh: Record<keyof typeof clientLifecycleEn, string> =
   "lifecycle.reservedHelp": "以下安装已从首页回收，子域名仍被保留。下架即可释放。",
   "lifecycle.reservedEmpty": "没有额外保留的子域名。",
   "lifecycle.upgrade": "请先升级 Client 以支持远程清理。",
+  "lifecycle.localCommand": "如需同时删除服务、程序和全部本地数据，请在主机上以 root 运行：",
+  "lifecycle.copyCommand": "复制命令",
+  "lifecycle.copied": "已复制",
 };
