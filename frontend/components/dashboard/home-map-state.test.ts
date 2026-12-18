@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { HOME_MAP_COLLAPSED_KEY, homeMapCollapsed } from "@/components/dashboard/home-map-state";
+import { HOME_MAP_COLLAPSED_KEY, homeMapCollapsed, MAP_MINE_ONLY_PREFIX, mapMineOnlyKey } from "@/components/dashboard/home-map-state";
 
 test("a stored map choice wins and phones start collapsed without one", () => {
   assert.equal(homeMapCollapsed(true, false), true);
@@ -24,4 +24,11 @@ test("the home map reads the choice synchronously and drops the map when collaps
   const branches = homeMap.slice(homeMap.indexOf("if (!collapsed)"));
   assert.equal(branches.match(/<LiveMap/g)?.length, 1);
   assert.match(branches, /<StatsStrip data=\{data\}/);
+});
+
+test("the map's mine-only choice is stored per account", () => {
+  assert.equal(mapMineOnlyKey("user-1"), `${MAP_MINE_ONLY_PREFIX}user-1`);
+  assert.notEqual(mapMineOnlyKey("user-1"), mapMineOnlyKey("user-2"));
+  // Account ids never break out of the key namespace.
+  assert.equal(mapMineOnlyKey("a:b/c"), `${MAP_MINE_ONLY_PREFIX}a%3Ab%2Fc`);
 });

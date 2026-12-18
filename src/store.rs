@@ -14308,6 +14308,15 @@ impl AppStore {
         list_global_recent_share_request_logs(&conn, limit)
     }
 
+    pub(crate) async fn list_user_ticker_request_logs(
+        &self,
+        user_email: &str,
+        limit: usize,
+    ) -> Result<Vec<ShareRequestLogEntry>, AppError> {
+        let conn = self.conn.lock().await;
+        list_user_recent_share_request_logs(&conn, user_email, limit)
+    }
+
     pub async fn map_display_settings(&self) -> Result<MapDisplaySettings, AppError> {
         let conn = self.conn.lock().await;
         read_map_display_settings(&conn)
@@ -27292,6 +27301,49 @@ fn list_global_recent_share_request_logs(
         .query_map(params![limit as i64], map_share_request_log_row)
         .map_err(|e| AppError::Internal(format!("query global share request logs failed: {e}")))?;
     collect_rows(rows)
+}
+
+/// The requester's own latest requests, newest first. Logs keep the email as
+/// recorded, so look up the account email as stored and its lower-case form.
+/// Each lookup is `user_email = ?` ordered by `created_at` alone: a pure walk
+/// of the partial index `idx_share_request_logs_user_email_created` that stops
+/// at `limit` (an `IN` list or a second sort key makes SQLite sort every row
+/// of the user under the shared connection lock). Ties are ordered here.
+fn list_user_recent_share_request_logs(
+    conn: &Connection,
+    user_email: &str,
+    limit: usize,
+) -> Result<Vec<ShareRequestLogEntry>, AppError> {
+    let user_email = user_email.trim();
+    let lower = user_email.to_ascii_lowercase();
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SHARE_LOG_SELECT}
+             FROM share_request_logs
+             WHERE user_email IS NOT NULL AND is_health_check = 0 AND user_email = ?1
+             ORDER BY created_at DESC
+             LIMIT ?2"
+        ))
+        .map_err(|e| AppError::Internal(format!("prepare user share request logs failed: {e}")))?;
+    let mut logs = Vec::new();
+    for email in std::iter::once(user_email).chain((lower != user_email).then_some(lower.as_str()))
+    {
+        let rows = stmt
+            .query_map(params![email, limit as i64], map_share_request_log_row)
+            .map_err(|e| {
+                AppError::Internal(format!("query user share request logs failed: {e}"))
+            })?;
+        logs.extend(collect_rows(rows)?);
+    }
+    logs.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.request_id.cmp(&left.request_id))
+    });
+    logs.dedup_by(|left, right| left.request_id == right.request_id);
+    logs.truncate(limit);
+    Ok(logs)
 }
 
 fn list_recent_share_request_logs(
@@ -40750,6 +40802,36 @@ pub(crate) mod tests {
             created_at,
             is_health_check: false,
         }
+    }
+
+    #[test]
+    fn user_ticker_logs_list_only_the_requesters_own_requests() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let now = Utc::now().timestamp();
+        for (id, email, health, at) in [
+            ("mine-old", Some("me@example.com"), false, now - 20),
+            ("mine-new", Some("me@example.com"), false, now - 10),
+            ("mine-probe", Some("me@example.com"), true, now - 5),
+            ("theirs", Some("other@example.com"), false, now - 1),
+            ("anonymous", None, false, now),
+        ] {
+            let mut log = test_share_request_log_entry(id, "share-a", at);
+            log.user_email = email.map(str::to_string);
+            log.is_health_check = health;
+            upsert_share_request_log_tx(&conn, "installation-a", log).unwrap();
+        }
+        let ids = |email: &str, limit: usize| {
+            list_user_recent_share_request_logs(&conn, email, limit)
+                .unwrap()
+                .into_iter()
+                .map(|log| log.request_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("me@example.com", 10), ["mine-new", "mine-old"]);
+        assert_eq!(ids(" Me@Example.com ", 10), ["mine-new", "mine-old"]);
+        assert_eq!(ids("me@example.com", 1), ["mine-new"]);
+        assert!(ids("nobody@example.com", 10).is_empty());
     }
 
     #[test]

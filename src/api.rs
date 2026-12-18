@@ -368,6 +368,7 @@ pub fn router(state: ServerState) -> Router {
             post(batch_sync_gateway_request_logs),
         )
         .route("/v1/dashboard/presence", post(dashboard_presence))
+        .route("/v1/dashboard/my-requests", get(dashboard_my_requests))
         .route(
             "/v1/installations/register",
             installation_control_body_limited(post(register_installation)),
@@ -771,11 +772,11 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/upgrade/stream", get(admin_upgrade_stream))
         .route("/v1/admin/upgrade/status", get(admin_upgrade_status))
         .route("/v1/admin/upgrade/cancel", post(admin_upgrade_cancel))
-        .route("/v1/admin/logs/router/tail", get(admin_router_log_tail))
         .route(
             "/v1/admin/upgrade/skip-idle-wait",
             post(admin_upgrade_skip_idle_wait),
         )
+        .route("/v1/admin/logs/router/tail", get(admin_router_log_tail))
         .route(
             "/v1/admin/logs/router/download",
             get(admin_router_log_download),
@@ -2277,6 +2278,51 @@ async fn dashboard(
     Ok(dashboard_cached_response(&headers, body, etag))
 }
 
+/// The signed-in account's own latest AI requests for the map's "mine only"
+/// view. A separate call so the shared dashboard (and its cache) never
+/// depends on the toggle, and a busy Router cannot push the viewer's requests
+/// out of the global 100-row ticker.
+async fn dashboard_my_requests(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    let session = resolve_router_session(&state, &headers)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("session not found".into()))?;
+    let email = session.email.trim().to_string();
+    let logs = state
+        .store
+        .list_user_ticker_request_logs(&email, DASHBOARD_REQUEST_TICKER_LIMIT)
+        .await?;
+    let snapshot = state.recent_traffic.snapshot().await;
+    let events = own_request_events(snapshot, &logs, &email);
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "recentRequestEvents": events })),
+    ))
+}
+
+/// Keep live events the viewer sent: tagged with their email, or matching one
+/// of their persisted logs (some paths learn the requester only at the end).
+fn own_request_events(
+    mut snapshot: RecentTrafficSnapshot,
+    logs: &[ShareRequestLogEntry],
+    email: &str,
+) -> Vec<RecentRequestEvent> {
+    let logged: std::collections::HashSet<&str> =
+        logs.iter().map(|log| log.request_id.as_str()).collect();
+    let own = |event: &RecentRequestEvent| {
+        logged.contains(event.request_id.as_str())
+            || event
+                .user_email
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case(email))
+    };
+    snapshot.events.retain(|event| own(event));
+    snapshot.recent_events.retain(|event| own(event));
+    confirmed_ticker_events(&snapshot, &[], logs).0
+}
+
 fn dashboard_viewer_cache_key(email: Option<&str>) -> String {
     match email.map(str::trim).filter(|value| !value.is_empty()) {
         Some(email) => email.to_ascii_lowercase(),
@@ -2817,8 +2863,17 @@ fn confirmed_request_events(
     response: &DashboardResponse,
     global_share_logs: &[ShareRequestLogEntry],
 ) -> (Vec<RecentRequestEvent>, HashMap<String, usize>) {
+    confirmed_ticker_events(snapshot, &response.ticker_shares, global_share_logs)
+}
+
+/// Merge persisted logs with live events by request id (live state wins).
+fn confirmed_ticker_events(
+    snapshot: &RecentTrafficSnapshot,
+    ticker_shares: &[DashboardTickerShare],
+    global_share_logs: &[ShareRequestLogEntry],
+) -> (Vec<RecentRequestEvent>, HashMap<String, usize>) {
     let mut events_by_id = HashMap::new();
-    for event in persisted_ticker_request_events(response, global_share_logs) {
+    for event in persisted_ticker_request_events(ticker_shares, global_share_logs) {
         if let Some(existing) = events_by_id.get_mut(&event.request_id) {
             merge_persisted_ticker_event(existing, event);
         } else {
@@ -3200,11 +3255,10 @@ fn copy_ticker_usage(target: &mut RecentRequestEvent, source: &RecentRequestEven
 }
 
 fn persisted_ticker_request_events(
-    response: &DashboardResponse,
+    ticker_shares: &[DashboardTickerShare],
     global_share_logs: &[ShareRequestLogEntry],
 ) -> Vec<RecentRequestEvent> {
-    let share_lookup = response
-        .ticker_shares
+    let share_lookup = ticker_shares
         .iter()
         .map(|share| (share.share_id.as_str(), share))
         .collect::<HashMap<_, _>>();
@@ -6074,6 +6128,30 @@ mod tests {
         assert_eq!(json["totalTokens"], 37);
         assert_eq!(json["actualModel"], "gpt-5");
         assert_eq!(json["latencyMs"], 1);
+    }
+
+    #[test]
+    fn own_request_events_keep_only_the_viewers_requests() {
+        let mut mine_logged = share_log("mine-logged", 2);
+        mine_logged.user_email = Some("me@example.com".into());
+        // Live: tagged with the viewer (any case), someone else, untagged but
+        // already logged as the viewer's, and untagged unknown.
+        let snapshot = RecentTrafficSnapshot {
+            recent_events: vec![
+                live_event("mine-live", Some("Me@Example.com"), None, None),
+                live_event("theirs-live", Some("other@example.com"), None, None),
+                live_event("mine-logged", None, None, None),
+                live_event("unknown-live", None, None, None),
+            ],
+            country_counts: HashMap::new(),
+            events: Vec::new(),
+        };
+        let mut ids = own_request_events(snapshot, &[mine_logged], "me@example.com")
+            .into_iter()
+            .map(|event| event.request_id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["mine-live", "mine-logged"]);
     }
 
     #[test]
@@ -9916,10 +9994,15 @@ async fn start_router_upgrade(
     options: UpgradeDownloadOptions,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let session = require_admin_session(state, headers).await?;
+    let idle_minutes = options.idle_minutes()?;
     let download = options.prepare()?;
     ensure_binary_writable()?;
     let limit = download.rate;
     let proxy_host = download.proxy_host.clone();
+    let idle = idle_minutes.map(|minutes| crate::admin::upgrade::IdleGate {
+        minutes,
+        activity: state.recent_traffic.activity(),
+    });
     let handle = state
         .upgrade_registry
         .start(download, Some(session.email.clone()), idle)
@@ -9969,6 +10052,31 @@ struct UpgradeCancelRequest {
     task_id: String,
 }
 
+async fn admin_upgrade_skip_idle_wait(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(request): Json<UpgradeCancelRequest>,
+) -> Result<Json<UpgradeTaskSnapshot>, AppError> {
+    let session = require_admin_session(&state, &headers).await?;
+    let task = state
+        .upgrade_registry
+        .skip_idle_wait(&request.task_id, &session.email)
+        .await?;
+    let metadata = extract_client_metadata(&headers, addr);
+    let payload = serde_json::json!({ "taskId": task.task_id });
+    let _ = state
+        .store
+        .record_admin_audit(
+            Some(&session.email),
+            "service.upgrade.skip_idle_wait",
+            Some(&payload),
+            metadata.ip.as_deref(),
+        )
+        .await;
+    Ok(Json(task))
+}
+
 async fn admin_upgrade_cancel(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -9994,15 +10102,10 @@ async fn admin_upgrade_cancel(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpgradeStreamQuery {
-    let idle_minutes = options.idle_minutes()?;
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
     after_seq: Option<u64>,
-    let idle = idle_minutes.map(|minutes| crate::admin::upgrade::IdleGate {
-        minutes,
-        activity: state.recent_traffic.activity(),
-    });
     /// EventSource cannot set an Authorization header. Status/cancel use the
     /// normal refreshable bearer transport; no credentials enter the journal.
     #[serde(default)]
@@ -10052,31 +10155,6 @@ async fn admin_upgrade_stream(
                 revision = Some(snapshot.revision);
                 snapshot.logs.clear();
                 yield Ok(Event::default().event("state")
-async fn admin_upgrade_skip_idle_wait(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(request): Json<UpgradeCancelRequest>,
-) -> Result<Json<UpgradeTaskSnapshot>, AppError> {
-    let session = require_admin_session(&state, &headers).await?;
-    let task = state
-        .upgrade_registry
-        .skip_idle_wait(&request.task_id, &session.email)
-        .await?;
-    let metadata = extract_client_metadata(&headers, addr);
-    let payload = serde_json::json!({ "taskId": task.task_id });
-    let _ = state
-        .store
-        .record_admin_audit(
-            Some(&session.email),
-            "service.upgrade.skip_idle_wait",
-            Some(&payload),
-            metadata.ip.as_deref(),
-        )
-        .await;
-    Ok(Json(task))
-}
-
                     .data(serde_json::to_string(&snapshot).unwrap_or_default()));
             }
             // An upgrade stream waiting for the next process would itself

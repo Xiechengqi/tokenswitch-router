@@ -13,3 +13,10 @@ export const HOME_MAP_REGION_ID = "home-live-map";
 export function homeMapCollapsed(stored: unknown, smallScreen: boolean) {
   return typeof stored === "boolean" ? stored : smallScreen;
 }
+
+export const MAP_MINE_ONLY_PREFIX = "tokenswitch_map_mine_only_v1:";
+
+/** Per-account key: another account on this browser starts from "all requests". */
+export function mapMineOnlyKey(accountId: string) {
+  return `${MAP_MINE_ONLY_PREFIX}${encodeURIComponent(accountId)}`;
+}

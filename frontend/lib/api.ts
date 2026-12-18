@@ -6,6 +6,7 @@ import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { fixtureFilename } from "@/lib/agent-detection";
 import type {
   DashboardResponse,
+  RecentRequestEvent,
   ClearMetricsResponse,
   SettingsSnapshot,
   SettingsValidationResponse,
@@ -280,6 +281,16 @@ export async function getDashboard(signal?: AbortSignal) {
     dashboardGetCache = { actor, entry: { etag: response.headers.get("etag") || undefined, body } };
   }
   return body;
+}
+
+/** The signed-in account's own latest AI requests, for the map's "mine only" view. */
+export async function getMyDashboardRequests(signal?: AbortSignal) {
+  const started = readAuthState();
+  const response = await authFetch("/v1/dashboard/my-requests", { cache: "no-store", signal }, started);
+  assertCurrentLoginContext(started);
+  const body = await parseJson<{ recentRequestEvents?: RecentRequestEvent[] }>(response);
+  assertCurrentLoginContext(started);
+  return body.recentRequestEvents ?? [];
 }
 
 export async function getClientLogs(installationId: string, signal?: AbortSignal) {
@@ -1210,6 +1221,13 @@ export async function cancelRouterUpgrade(taskId: string, signal?: AbortSignal, 
   }, context));
 }
 
+export async function skipRouterUpgradeIdleWait(taskId: string, signal?: AbortSignal, context?: AuthState) {
+  return parseJson<RouterUpgradeTask>(await authFetch("/v1/admin/upgrade/skip-idle-wait", {
+    method: "POST", signal, headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ taskId }),
+  }, context));
+}
+
 export async function downloadRouterLog() {
   const response = await authFetch("/v1/admin/logs/router/download", { cache: "no-store" });
   if (!response.ok) {
@@ -1221,13 +1239,6 @@ export async function downloadRouterLog() {
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = "tokenswitch-router.log";
-export async function skipRouterUpgradeIdleWait(taskId: string, signal?: AbortSignal, context?: AuthState) {
-  return parseJson<RouterUpgradeTask>(await authFetch("/v1/admin/upgrade/skip-idle-wait", {
-    method: "POST", signal, headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ taskId }),
-  }, context));
-}
-
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();

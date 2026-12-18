@@ -2,8 +2,10 @@
 
 import * as React from "react";
 import { Button } from "@heroui/react";
-import { ChevronUp } from "lucide-react";
+import { ChevronUp, CircleDot } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { useMapMineOnly, useMyMapRequests } from "@/components/dashboard/map-mine-only";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import { useDashboardViewState } from "@/components/dashboard/dashboard-view-state";
 import { MapCountryTooltip } from "@/components/dashboard/map-country-tooltip";
@@ -394,7 +396,11 @@ function resolveIso3FromElement(element: Element | null) {
   return Array.from(countryElement.classList).find((name) => /^[A-Z]{3}$/.test(name)) || null;
 }
 
-export function RequestTickerPanel({ data }: { data: DashboardResponse | null }) {
+export function RequestTickerPanel({ data, emptyText }: {
+  data: DashboardResponse | null;
+  /** Shown instead of hiding the panel when there is nothing to list. */
+  emptyText?: string;
+}) {
   const { locale, t } = useLocaleText();
   const [expanded, setExpanded] = usePersistentState(MAP_REQUEST_TICKER_EXPANDED_KEY, true);
   const [isHovering, setIsHovering] = React.useState(false);
@@ -435,7 +441,14 @@ export function RequestTickerPanel({ data }: { data: DashboardResponse | null })
     scrollTickerToLatest();
   }, [expanded, newestRequestId, isHovering, scrollTickerToLatest]);
 
-  if (!events.length) return null;
+  if (!events.length) {
+    if (!emptyText) return null;
+    return (
+      <p role="status" className="pointer-events-none absolute bottom-3 left-3 z-30 px-1 text-[11px] text-slate-500">
+        {emptyText}
+      </p>
+    );
+  }
 
   return (
     <div className="pointer-events-none absolute bottom-3 left-3 z-30 flex max-w-[min(72%,720px)] flex-col items-start gap-1">
@@ -538,7 +551,7 @@ function regionCodeFromMapCountry(country?: CountryMapPoint) {
 }
 
 export function LiveMap({
-  data,
+  data: dashboard,
   id,
   className,
   collapseButtonRef,
@@ -552,6 +565,16 @@ export function LiveMap({
   onCollapse?: () => void;
 }) {
   const { t } = useLocaleText();
+  const { session } = useAuth();
+  const accountId = session?.authenticated ? session.user?.id || null : null;
+  const [mineOnly, setMineOnly] = useMapMineOnly(accountId);
+  const { events: myRequests, failed: myRequestsFailed } = useMyMapRequests(accountId, mineOnly, dashboard?.generatedAt);
+  // "Mine only" swaps just the request events: the ticker and the flow lines
+  // follow it, while stats, heat and country boards stay Router-wide.
+  const data = React.useMemo(
+    () => (mineOnly && dashboard ? { ...dashboard, recentRequestEvents: myRequests ?? [] } : dashboard),
+    [dashboard, mineOnly, myRequests],
+  );
   const focus = useDashboardFocus();
   const { setRegionFilters } = useDashboardViewState();
   const shellRef = React.useRef<HTMLDivElement | null>(null);
@@ -787,19 +810,45 @@ export function LiveMap({
         data={data}
         className="pointer-events-auto absolute left-3 top-3 z-30 max-w-[min(72%,560px)] select-text"
       />
-      <RequestTickerPanel data={data} />
-      {onCollapse ? (
-        <Button
-          ref={collapseButtonRef}
-          data-map-control
-          variant="ghost"
-          size="sm"
-          className="absolute right-2 top-2 z-30 h-9 gap-1.5 px-2.5 text-xs text-slate-600 hover:text-slate-900"
-          onClick={onCollapse}
-        >
-          <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="sr-only sm:not-sr-only">{t("map.hide")}</span>
-        </Button>
+      <RequestTickerPanel
+        data={data}
+        emptyText={!mineOnly ? undefined : myRequestsFailed && !myRequests?.length ? t("map.mineOnlyError")
+          : myRequests ? t("map.mineOnlyEmpty") : undefined}
+      />
+      {accountId || onCollapse ? (
+        <div className="absolute right-2 top-2 z-30 flex items-center gap-1.5">
+          {accountId ? (
+            <button
+              type="button"
+              data-map-control
+              aria-pressed={mineOnly}
+              title={t("map.mineOnlyHint")}
+              className={cn(
+                "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
+                mineOnly
+                  ? "bg-sky-100 font-semibold text-sky-800"
+                  : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900",
+              )}
+              onClick={() => setMineOnly(!mineOnly)}
+            >
+              <CircleDot className="size-3.5" aria-hidden="true" />
+              <span className="sr-only sm:not-sr-only">{t("map.mineOnly")}</span>
+            </button>
+          ) : null}
+          {onCollapse ? (
+            <Button
+              ref={collapseButtonRef}
+              data-map-control
+              variant="ghost"
+              size="sm"
+              className="h-9 gap-1.5 px-2.5 text-xs text-slate-600 hover:text-slate-900"
+              onClick={onCollapse}
+            >
+              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="sr-only sm:not-sr-only">{t("map.hide")}</span>
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       <div
         ref={mapLayerRef}
