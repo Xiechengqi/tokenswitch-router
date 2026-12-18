@@ -13,11 +13,11 @@ function client(overrides: Partial<DashboardClient> = {}): DashboardClient {
   } as DashboardClient;
 }
 
-const none = { console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false };
+const none = { console: false, logs: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false };
 
 test("the owner of an unrented Client gets every operation", () => {
   const owner = client({ canOpenClientConsole: true, canOpenClientTerminal: true, canUpgrade: true, canRestart: true, canShutdown: true, canUninstall: true, canDelist: true });
-  assert.deepEqual(clientOpsAccess(owner, true), { console: true, terminal: true, upgrade: true, restart: true, changeSubdomain: true, shutdown: true, uninstall: true, delist: true });
+  assert.deepEqual(clientOpsAccess(owner, true), { console: true, logs: false, terminal: true, upgrade: true, restart: true, changeSubdomain: true, shutdown: true, uninstall: true, delist: true });
 });
 
 test("visitors get no operations, so the card shows no Ops button", () => {
@@ -37,7 +37,7 @@ test("the tenant gets the console and upgrade but never the terminal", () => {
     // Nobody shuts down a rented Client, whatever the flag says.
     canShutdown: true, canUninstall: true, canDelist: true,
   });
-  assert.deepEqual(clientOpsAccess(tenant, true), { console: true, terminal: false, upgrade: true, restart: true, changeSubdomain: false, shutdown: false, uninstall: false, delist: false });
+  assert.deepEqual(clientOpsAccess(tenant, true), { console: true, logs: false, terminal: false, upgrade: true, restart: true, changeSubdomain: false, shutdown: false, uninstall: false, delist: false });
 });
 
 test("the owner sees no operations while the Client is rented out", () => {
@@ -62,6 +62,23 @@ test("the Router owner of somebody else's Client gets only delisting", () => {
   assert.deepEqual(clientOpsAccess(client({ canShutdown: true, canDelist: true }), false), { ...none, delist: true });
 });
 
+test("logs follow the Router flag and survive a rental for the owner", () => {
+  const collecting = { logCollectionEnabled: true, canViewLogs: true };
+  assert.equal(clientOpsAccess(client(collecting), false).logs, true);
+  // Visitors and Clients that do not collect logs get none.
+  assert.equal(clientOpsAccess(client({ logCollectionEnabled: true }), false).logs, false);
+  assert.equal(clientOpsAccess(client({ canViewLogs: true }), false).logs, false);
+  // The owner of a rented-out Client keeps logs and nothing else.
+  const rentedOut = client({
+    ...collecting,
+    rental: { state: "active", selfRental: false, exclusiveManagement: true, tenantEmail: "tenant@example.com" },
+    canOpenClientConsole: true,
+  });
+  assert.deepEqual(clientOpsAccess(rentedOut, true), { ...none, logs: true });
+  // Router staff with no other rights: logs only.
+  assert.deepEqual(clientOpsAccess(client(collecting), false), { ...none, logs: true });
+});
+
 test("console and terminal need a tunnel address", () => {
   const offline = client({ clientTunnel: undefined, canOpenClientConsole: true, canOpenClientTerminal: true });
   assert.equal(clientOpsAccess(offline, false).console, false);
@@ -78,11 +95,14 @@ test("the Client card has a dedicated Share disclosure and an explicit details b
   assert.doesNotMatch(card, /\bonDoubleClick(?:Capture)?\s*=/);
 });
 
-test("the card groups operations behind Ops and keeps logs and chat public", () => {
-  assert.match(board, /<ClientOpsMenu key=\{client\.rental\?\.controlId \|\| client\.installation\.id\} client=\{client\} onOpenSubdomainChange=\{onOpenSubdomainChange\} \/>/);
-  assert.doesNotMatch(board, /ClientConsoleButton|ClientTerminalButton|ClientTakeoverButton|ClientUpgradeButton/);
-  assert.match(board, /<ClientLogsButton onOpen=\{onOpenLogs\} \/>/);
-  assert.match(board, /<ClientChatButton client=\{client\} \/>/);
+test("the card shows Ops, then the console, then chat; logs live inside Ops", () => {
+  assert.match(board, /<ClientOpsMenu key=\{client\.rental\?\.controlId \|\| client\.installation\.id\} client=\{client\} onOpenSubdomainChange=\{onOpenSubdomainChange\} onOpenLogs=\{onOpenLogs\} \/>\s*<ClientConsoleButton client=\{client\} \/>\s*<ClientChatButton client=\{client\} \/>/);
+  assert.doesNotMatch(board, /ClientLogsButton|ClientTerminalButton|ClientTakeoverButton|ClientUpgradeButton/);
+  // The console left the menu; logs joined it.
+  assert.doesNotMatch(menu, /id="console"/);
+  assert.match(menu, /<Dropdown\.Item\s+id="logs"/);
+  // The board offers logs only on the Router's per-viewer flag.
+  assert.match(board, /client\.logCollectionEnabled === true && client\.canViewLogs === true/);
 });
 
 test("the name row shows only who manages the Client: the tenant while rented, else the owner", () => {
@@ -93,7 +113,7 @@ test("the name row shows only who manages the Client: the tenant while rented, e
 });
 
 test("the Ops button renders only when an operation is allowed", () => {
-  assert.match(menu, /const showMain = access\.console \|\| access\.terminal \|\| showUpgrade \|\| showRestart \|\| access\.changeSubdomain;/);
+  assert.match(menu, /const showMain = showLogs \|\| access\.terminal \|\| showUpgrade \|\| showRestart \|\| access\.changeSubdomain;/);
   assert.match(menu, /if \(!showMain && !access\.shutdown && !access\.uninstall && !access\.delist\) return dialogs;/);
   // Shutdown sits in its own section after everything else.
   assert.match(menu, /<Dropdown\.Section>\s*<Dropdown\.Item\s+id="shutdown"/);

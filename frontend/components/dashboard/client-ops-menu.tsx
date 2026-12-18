@@ -1,16 +1,17 @@
 "use client";
 /*
- * The card's "Ops" (运维) button: console, terminal, upgrade, restart, subdomain
+ * The card's "Ops" (运维) button: logs, terminal, upgrade, restart, subdomain
  * switch and, set apart at the end, shutdown, behind one entry. It renders only
- * when the viewer may use at least one of them (`clientOpsAccess`), so visitors
- * see the card's public actions (logs, chat) and nothing else.
+ * when the viewer may use at least one of them (`clientOpsAccess`). The console
+ * has its own button (`ClientConsoleButton`) between Ops and chat, so visitors
+ * see only the public chat.
  *
  * The menu opens on hover with a mouse and on click or tap everywhere. The
  * popover is non-modal: a modal one lays an underlay over the trigger, which
  * ends the hover the moment the menu opens.
  */
 import { Dropdown } from "@heroui/react";
-import { ChevronDown, Loader2, PencilLine, Power, RotateCw, Terminal, Wrench, Trash2, Unplug } from "lucide-react";
+import { ChevronDown, Loader2, PencilLine, Power, RotateCw, ScrollText, Terminal, Wrench, Trash2, Unplug } from "lucide-react";
 import * as React from "react";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { ClientLifecycleDialog } from "./client-lifecycle";
@@ -128,10 +129,48 @@ function useHoverMenu() {
   };
 }
 
-export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: DashboardClient; onOpenSubdomainChange?: () => void }) {
+/** Same look as the card's other pill actions (运维, 聊一聊). */
+const CONSOLE_PILL_CLASS =
+  "inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30";
+
+/** The card's "Console" (控制台) button, for whoever may open the console. */
+export function ClientConsoleButton({ client }: { client: DashboardClient }) {
+  const { t } = useLocaleText();
+  const { openConsole } = useClientConsole();
+  if (!clientOpsAccess(client, false).console) return null;
+  const tunnelUrl = clientTunnelDisplayUrl(client.clientTunnel?.tunnelUrl);
+  const label = t("dashboard.clientConsole");
+  return (
+    <button
+      type="button"
+      data-no-row-drawer
+      aria-label={label}
+      className={CONSOLE_PILL_CLASS}
+      onClick={(event) => {
+        event.stopPropagation();
+        openConsole({
+          tenant: !!client.rental?.controlId, clientId: client.rental?.controlId || client.installation.id,
+          kind: "console",
+          url: tunnelUrl,
+          title: client.clientTunnel?.subdomain || tunnelUrl,
+        });
+      }}
+    >
+      <ClientConsoleIcon className="h-3 w-3 shrink-0 text-sky-600" />
+      <span>{label}</span>
+    </button>
+  );
+}
+
+export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
+  client: DashboardClient;
+  onOpenSubdomainChange?: () => void;
+  onOpenLogs?: () => void;
+}) {
   const { t } = useLocaleText();
   const { openConsole } = useClientConsole();
   const access = clientOpsAccess(client, !!onOpenSubdomainChange);
+  const showLogs = access.logs && !!onOpenLogs;
   // Mounted with the card, not the menu, so a running upgrade keeps being
   // tracked and its confirm dialog survives the menu closing.
   const upgrade = useClientUpgrade(clientUpgradeInput(client));
@@ -153,7 +192,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
       {action && <ClientLifecycleDialog id={client.installation.id} label={client.clientTunnel?.subdomain} action={action} close={() => setAction(undefined)} />}
     </>
   );
-  const showMain = access.console || access.terminal || showUpgrade || showRestart || access.changeSubdomain;
+  const showMain = showLogs || access.terminal || showUpgrade || showRestart || access.changeSubdomain;
   if (!showMain && !access.shutdown && !access.uninstall && !access.delist) return dialogs;
 
   const title = client.clientTunnel?.subdomain || tunnelUrl;
@@ -194,20 +233,15 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange }: { client: Dashb
               >
                 {showMain ? (
                   <Dropdown.Section>
-                    {access.console ? (
+                    {showLogs ? (
                       <Dropdown.Item
-                        id="console"
-                        textValue={t("dashboard.clientConsole")}
+                        id="logs"
+                        textValue={t("clientLogs.button")}
                         className="gap-2 text-sm font-medium"
-                        onAction={() => openConsole({
-                          tenant: !!client.rental?.controlId, clientId: client.rental?.controlId || client.installation.id,
-                          kind: "console",
-                          url: tunnelUrl,
-                          title,
-                        })}
+                        onAction={onOpenLogs}
                       >
-                        <ClientConsoleIcon className="h-3.5 w-3.5 shrink-0 text-sky-600" />
-                        {t("dashboard.clientConsole")}
+                        <ScrollText className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden />
+                        {t("clientLogs.button")}
                       </Dropdown.Item>
                     ) : null}
                     {access.terminal ? (

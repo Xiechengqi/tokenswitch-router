@@ -14159,6 +14159,14 @@ impl AppStore {
                                 .is_some_and(|o| o.eq_ignore_ascii_case(e))
                         }));
                 let sees_process_operation = owner || viewer_sees_full_client_ip || can_upgrade;
+                let log_collection_enabled = log_collection_by_installation
+                    .get(&installation.id)
+                    .copied()
+                    .unwrap_or(false);
+                // The tenant is the only viewer holding the lease's control id.
+                let tenant = rental.as_ref().is_some_and(|r| r.control_id.is_some());
+                let can_view_logs = log_collection_enabled
+                    && (owner || tenant || viewer_sees_full_client_ip || viewer_is_admin);
                 let mut view = DashboardClientView {
                     can_upgrade,
                     can_restart: can_upgrade,
@@ -14167,11 +14175,8 @@ impl AppStore {
                     can_delist,
                     process_operation: process_operation.filter(|_| sees_process_operation),
                     chat_available: installation.owner_email.is_some(),
-                    // Logs stay public while the Client is rented.
-                    log_collection_enabled: log_collection_by_installation
-                        .get(&installation.id)
-                        .copied()
-                        .unwrap_or(false),
+                    log_collection_enabled,
+                    can_view_logs,
                     // Client operations (console, terminal, upgrade, subdomain
                     // switch) are for the owner and the tenant only; the board
                     // shows nobody else an "Ops" entry.
@@ -58564,6 +58569,69 @@ pub(crate) mod tests {
         // The Router owner is not this Client's owner: no Client operations.
         assert!(!owner_client.can_open_client_terminal);
         assert!(!owner_client.can_open_client_console);
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn dashboard_snapshot_offers_client_logs_only_to_managers_and_router_staff() {
+        let (store, mut config) = setup_store("dashboard-client-logs").await;
+        config.router_owner_email = Some("router-owner@example.com".into());
+        insert_installation(&store, "inst-logs").await;
+        insert_client_tunnel(&store, "inst-logs", "owner@example.com", "logs-client").await;
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE installations
+                 SET owner_email='owner@example.com',owner_verified_at=created_at,
+                     log_collection_enabled=1
+                 WHERE id = 'inst-logs'",
+                [],
+            )
+            .expect("enable log collection");
+        let server_geo = ServerGeo {
+            lat: None,
+            lon: None,
+        };
+        let proxy = ProxyRegistry::default();
+        let can_view = |email: Option<&'static str>, admin: bool| {
+            let (store, config, server_geo, proxy) = (&store, &config, &server_geo, &proxy);
+            async move {
+                let snapshot = store
+                    .dashboard_snapshot_for_viewer(config, server_geo, proxy, email, None, admin)
+                    .await
+                    .expect("snapshot");
+                let client = snapshot
+                    .clients
+                    .iter()
+                    .find(|client| client.installation.id == "inst-logs")
+                    .expect("client");
+                assert!(client.log_collection_enabled);
+                client.can_view_logs
+            }
+        };
+        assert!(!can_view(None, false).await);
+        assert!(!can_view(Some("visitor@example.com"), false).await);
+        assert!(can_view(Some("owner@example.com"), false).await);
+        assert!(can_view(Some("router-owner@example.com"), false).await);
+        assert!(can_view(Some("admin@example.com"), true).await);
+
+        // Nobody is offered logs the Client does not collect.
+        store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE installations SET log_collection_enabled=0 WHERE id = 'inst-logs'",
+                [],
+            )
+            .expect("disable log collection");
+        let snapshot = store
+            .dashboard_snapshot(&config, &server_geo, &proxy, Some("owner@example.com"))
+            .await
+            .expect("snapshot");
+        assert!(!snapshot.clients[0].can_view_logs);
         let _ = std::fs::remove_file(&config.database.path);
     }
 

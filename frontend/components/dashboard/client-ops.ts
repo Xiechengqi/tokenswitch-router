@@ -3,20 +3,23 @@ import type { DashboardClient } from "@/lib/types";
 
 /**
  * Which Client operations the viewer may use, decided from the Router's
- * per-viewer flags. The board shows them only behind the card's "Ops" button,
- * and shows that button only when at least one is allowed:
+ * per-viewer flags. The console has its own button on the card; everything
+ * else sits behind the card's "Ops" button, shown only when one is allowed:
  *
- * - owner, not rented: console, terminal, upgrade, restart, subdomain change, shutdown
- * - tenant: console, upgrade and restart (never the terminal on the seller's machine)
- * - the Router owner, not rented: remove the registration only
- * - owner while the Client is rented out, and everyone else: nothing
+ * - owner, not rented: console, terminal, logs, upgrade, restart, subdomain change, shutdown
+ * - tenant: console, logs, upgrade and restart (never the terminal on the seller's machine)
+ * - the Router owner or an admin: logs; the Router owner of an unrented Client may also remove the registration
+ * - owner while the Client is rented out: logs only
+ * - everyone else: nothing
  *
- * Nobody shuts down a rented Client.
- *
- * Logs and chat are not operations; they stay public on the card.
+ * Nobody shuts down a rented Client. Logs need the Client to collect them
+ * and the Router's `canViewLogs`; the log API checks the same roles.
+ * Chat is not an operation and stays public on the card.
  */
 export type ClientOpsAccess = {
   console: boolean;
+  /** Read the Client's process logs (日志). */
+  logs: boolean;
   terminal: boolean;
   /** May inspect and start upgrades; the upgrade item may still hide while nothing is to do. */
   upgrade: boolean;
@@ -31,7 +34,7 @@ export type ClientOpsAccess = {
 };
 
 const NO_OPS: ClientOpsAccess = {
-  console: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false,
+  console: false, logs: false, terminal: false, upgrade: false, restart: false, changeSubdomain: false, shutdown: false, uninstall: false, delist: false,
 };
 
 export function clientOpsAccess(client: DashboardClient, canChangeSubdomain: boolean): ClientOpsAccess {
@@ -40,9 +43,12 @@ export function clientOpsAccess(client: DashboardClient, canChangeSubdomain: boo
   // The owner of a rented-out Client hands operations to the tenant, who is
   // the only viewer with the lease's control id.
   const tenant = rented && !!client.rental?.controlId;
-  if (rented && !tenant) return NO_OPS;
+  // Logs follow their own Router flag: the owner keeps them while rented out.
+  const logs = client.logCollectionEnabled === true && client.canViewLogs === true;
+  if (rented && !tenant) return { ...NO_OPS, logs };
   return {
     console: tunnel && client.canOpenClientConsole === true,
+    logs,
     terminal: tunnel && !rented && client.canOpenClientTerminal === true,
     upgrade: client.canUpgrade === true,
     restart: client.canRestart === true,

@@ -15,7 +15,6 @@ use crate::ctl_client::{ClientLogTailReply, CtlError};
 use crate::error::AppError;
 
 const OWNER_LOG_LINE_LIMIT: usize = 100;
-const PUBLIC_LOG_LINE_LIMIT: usize = 10;
 const LOG_LINE_MAX_BYTES: usize = 16 * 1024;
 const GLOBAL_CONCURRENCY_LIMIT: usize = 16;
 const PER_CLIENT_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -138,28 +137,27 @@ async fn client_logs_inner(
             "invalid Client installation id".into(),
         ));
     }
-    let session = crate::api::resolve_router_session(state, headers).await?;
-    let is_client_owner = match session.as_ref() {
-        Some(session) => {
-            state
-                .store
-                .is_verified_installation_owner(installation_id, &session.email)
-                .await?
-        }
-        None => false,
+    // Logs are not public: only the Client's owner, its tenant while rented,
+    // and the Router owner or an admin read them.
+    let Some(session) = crate::api::resolve_router_session(state, headers).await? else {
+        return Err(AppError::Unauthorized("sign in to read Client logs".into()));
     };
-    // Logs are public, rented or not. Whoever manages the Client (its owner,
-    // or its tenant while rented) reads the full tail.
-    let is_client_tenant = match session.as_ref() {
-        Some(session) => {
-            state
-                .store
-                .is_installation_tenant(installation_id, &session.user_id)
-                .await?
-        }
-        None => false,
-    };
-    let line_limit = client_log_line_limit(is_client_owner || is_client_tenant);
+    let is_router_staff = is_router_owner_or_admin(state, &session.email).await;
+    let allowed = is_router_staff
+        || state
+            .store
+            .is_verified_installation_owner(installation_id, &session.email)
+            .await?
+        || state
+            .store
+            .is_installation_tenant(installation_id, &session.user_id)
+            .await?;
+    if !allowed {
+        return Err(AppError::Forbidden(
+            "only the Client owner or tenant and Router administrators can read Client logs".into(),
+        ));
+    }
+    let line_limit = OWNER_LOG_LINE_LIMIT;
     if !state
         .store
         .client_log_installation_exists(installation_id)
@@ -190,13 +188,14 @@ async fn client_logs_inner(
     client_logs_response(installation_id, line_limit, reply)
 }
 
-/// The full tail for whoever manages the Client, a short one for everyone else.
-fn client_log_line_limit(is_client_manager: bool) -> usize {
-    if is_client_manager {
-        OWNER_LOG_LINE_LIMIT
-    } else {
-        PUBLIC_LOG_LINE_LIMIT
-    }
+/// The Router owner (the official provider account) or a configured admin.
+async fn is_router_owner_or_admin(state: &ServerState, email: &str) -> bool {
+    let email = email.trim();
+    state
+        .config
+        .official_provider_email()
+        .is_some_and(|owner| owner.eq_ignore_ascii_case(email))
+        || state.dynamic.read().await.is_admin(email)
 }
 
 fn map_control_error(error: CtlError) -> AppError {
@@ -268,16 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn process_log_limit_is_full_for_owner_and_ten_for_everyone_else() {
-        assert_eq!(client_log_line_limit(true), OWNER_LOG_LINE_LIMIT);
-        assert_eq!(client_log_line_limit(false), PUBLIC_LOG_LINE_LIMIT);
-    }
-
-    #[test]
     fn response_rejects_inconsistent_line_metadata_without_reformatting() {
         let result = client_logs_response(
             "installation-a",
-            PUBLIC_LOG_LINE_LIMIT,
+            OWNER_LOG_LINE_LIMIT,
             ClientLogTailReply {
                 ok: true,
                 lines: 1,

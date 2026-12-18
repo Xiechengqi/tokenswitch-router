@@ -4612,6 +4612,11 @@ pub struct DashboardClientView {
     pub chat_available: bool,
     #[serde(default)]
     pub log_collection_enabled: bool,
+    /// The viewer may read the Client's process logs: its owner, its tenant
+    /// while rented, the Router owner or an admin, and only while the Client
+    /// collects logs. `GET /v1/clients/{id}/logs` enforces the same rule.
+    #[serde(default)]
+    pub can_view_logs: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rental: Option<DashboardClientRental>,
     pub can_upgrade: bool,

@@ -240,6 +240,8 @@ export type DashboardClient = {
   processOperation?: DashboardClientProcessOperation;
   chatAvailable?: boolean;
   logCollectionEnabled?: boolean;
+  /** The viewer may read the process logs: the Client owner, its tenant, the Router owner or an admin. */
+  canViewLogs?: boolean;
   /** The owner while not rented, the tenant while rented. */
   canOpenClientConsole?: boolean;
   /** The owner only, and only while not rented. */

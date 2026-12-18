@@ -4,7 +4,7 @@ import { RentedWorkspaces } from "./client-market/my-rentals";
 import { useRentedWorkspaces } from "./client-market/use-rented-workspaces";
 
 import { Button, Card, Drawer, toast } from "@heroui/react";
-import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, ScrollText, Search, Server, X } from "lucide-react";
+import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, Search, Server, X } from "lucide-react";
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -30,7 +30,7 @@ import {
   type BoardView,
 } from "@/components/dashboard/board-share-view";
 import { ReservedClientAddresses } from "./client-lifecycle";
-import { ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
+import { ClientConsoleButton, ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
 import { ClientRemovalSchedule, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
@@ -202,23 +202,9 @@ function ClientDetailsButton({ onOpen }: { onOpen: () => void }) {
   );
 }
 
-/** The card's small pill actions: logs and the rental button. */
+/** The card's small pill actions, such as the rental button. */
 const CLIENT_PILL_BUTTON_CLASS =
   "inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 disabled:cursor-wait";
-
-function ClientLogsButton({ onOpen }: { onOpen: () => void }) {
-  const { t } = useLocaleText();
-  return (
-    <ClientHeaderInlineButton
-      aria-label={t("clientLogs.button")}
-      onClick={onOpen}
-      className={CLIENT_PILL_BUTTON_CLASS}
-    >
-      <ScrollText className="h-3 w-3" aria-hidden />
-      <span>{t("clientLogs.button")}</span>
-    </ClientHeaderInlineButton>
-  );
-}
 
 function ClientChatButton({ client }: { client: DashboardClient }) {
   const { t } = useLocaleText();
@@ -465,10 +451,11 @@ function ClientCard({
               ) : null}
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2 pl-4">
-              {/* Console, terminal, upgrade and subdomain switch: only for the
-                  owner (not while rented out) and the tenant. Logs and chat stay public. */}
-              <ClientOpsMenu key={client.rental?.controlId || client.installation.id} client={client} onOpenSubdomainChange={onOpenSubdomainChange} />
-              {client.logCollectionEnabled && onOpenLogs ? <ClientLogsButton onOpen={onOpenLogs} /> : null}
+              {/* Ops (logs, terminal, upgrade, subdomain switch…) and the console
+                  are for the owner and the tenant; logs also for Router staff.
+                  Chat stays public. */}
+              <ClientOpsMenu key={client.rental?.controlId || client.installation.id} client={client} onOpenSubdomainChange={onOpenSubdomainChange} onOpenLogs={onOpenLogs} />
+              <ClientConsoleButton client={client} />
               <ClientChatButton client={client} />
               {/* Listing starts from "Add" in the Client market; the card manages,
                   rents or shows the rental of an already listed Client in place. */}
@@ -738,8 +725,9 @@ export function ClientBoard({
   const mineShares = React.useMemo(() => hasViewerIdentity
     ? sortShares(listViewerShares(shares, sessionEmail)) : [], [hasViewerIdentity, sessionEmail, shares]);
   const clientById = React.useMemo(() => new Map(clients.map((client) => [client.installation.id, client])), [clients]);
+  // The Router's per-viewer flag; the log API enforces the same roles.
   const canViewClientLogs = React.useCallback(
-    (client: DashboardClient) => Boolean(client.logCollectionEnabled),
+    (client: DashboardClient) => client.logCollectionEnabled === true && client.canViewLogs === true,
     [],
   );
   // The board offers "change subdomain" on the user's own online Clients; the

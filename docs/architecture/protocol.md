@@ -66,6 +66,8 @@ Client 公钥与 installationId 的映射持久化在 `client_identities`，普�
 
 注册成功只建立 installation 控制身份,不会立即形成可见 Client。Server 还必须完成 owner 验证、启用同 owner 的 Client tunnel,并签名上报 setup 完成;Router 随后写入 `client_activated_at`。Dashboard、Metrics、Client 日志入口、Client chat、公开地图和 Share 清单只读取已经激活的 Client。在线状态只由 `/v1/installations/heartbeat` 更新,其他签名控制请求只更新一般活动时间。
 
+Client 运行日志不公开。`GET /v1/clients/:installation_id/logs` 未登录返回 401，只有 Client owner、出租期间的租客、Router owner 和管理员可读（其他人 403），每次最多 100 行。Dashboard 的 `canViewLogs` 按同一规则计算，日志入口位于 Client 卡片的「运维」菜单。
+
 ### 2.2 Auth device
 
 `POST /v1/auth/devices/register`
@@ -946,9 +948,9 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 2. 声明头 `x-tokenswitch-agent: <agentKey>`：未知值返回 `400 user_model_route_agent_unknown`。前缀与声明头不一致时以前缀为准并标记冲突。该头在转发给 Share 前移除。
 3. 请求内置特征（指纹）：只读取白名单请求头，Owner 模式为 `off` 时跳过。两条规则同时命中视为冲突，结果为未识别。
 
-前缀与声明头总是参与选层；指纹只有在 Owner 模式为 `route` 时才参与选层，`observe` 模式只记录到实时路径（`observed: true`），不改变选路。
-
 已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。后三个的指纹与接入方式见 `docs/architecture/agent-routing.md`；其中 FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
+
+前缀与声明头总是参与选层；指纹只有在 Owner 模式为 `route` 时才参与选层，`observe` 模式只记录到实时路径（`observed: true`），不改变选路。
 
 Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested model)` 在单次查询内取唯一目标。先按协议选层，层规则是固定的，没有开关：
 
