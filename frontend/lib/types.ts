@@ -424,7 +424,15 @@ export type AccountResetCapability = {
   reason?: string | null; minimumContractVersion: number;
 };
 export type AccountResetPreview = {
-  diagnostics?: { coverageFromMs?: number | null; lastObservedAtMs?: number | null; pendingRequests?: number | null; ledgerError: boolean; boundaryNeedsReconcile: boolean; capacityLimited: boolean; readAtMs: number };
+  diagnostics?: {
+    coverageFromMs?: number | null; lastObservedAtMs?: number | null; pendingRequests?: number | null;
+    ledgerError: boolean; boundaryNeedsReconcile: boolean; capacityLimited: boolean; readAtMs: number;
+    cycleSyncStatus?: AccountResetCapability["syncStatus"]; cycleReason?: string | null;
+    recovery?: {
+      status: "healthy" | "recovering" | "needsReview"; count: number; cause?: string | null;
+      firstAtMs?: number | null; lastAtMs?: number | null; nextRetryAtMs?: number | null; attempts?: number;
+    };
+  };
   ledgerHealth?: { revisionCount: number; capacityWarning: boolean; admissionLimit: number; retentionPolicy: string };
   shareId: string; configRevision: number; accountQuotaCycle?: AccountQuotaCycle;
   accountResetCapability: AccountResetCapability; complete: boolean; usageWatermark: number;

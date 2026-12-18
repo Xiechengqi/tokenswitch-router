@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { Button } from "@heroui/react";
 import { Globe2, Lock } from "lucide-react";
 import { ChoiceCard } from "@/components/common/choice-card";
 import { InfoHint } from "@/components/common/info-hint";
@@ -119,6 +120,8 @@ export function AccountResetStatus({
   readFailed,
   legacy,
   onRetry,
+  onRecheck,
+  checking,
 }: {
   t: TFn;
   capability?: AccountResetCapability;
@@ -128,6 +131,8 @@ export function AccountResetStatus({
   readFailed?: boolean;
   legacy?: boolean;
   onRetry?: () => void;
+  onRecheck?: () => void;
+  checking?: boolean;
 }) {
   const { locale } = useLocaleText();
   const [nowMs, setNowMs] = React.useState(() => Date.now());
@@ -142,15 +147,35 @@ export function AccountResetStatus({
   const ended = accountCycleEnded(cycle, nowMs);
   // An ended cycle is no longer ready, whatever an older Server still says;
   // a worse reported state (error, needs reconcile) is kept as reported.
-  const status = ended && capability?.syncStatus === "ready" ? "stale" : capability?.syncStatus;
-  const reason = capability?.reason ?? (ended ? "cycle_expired" : null);
+  const recovery = diagnostics?.recovery;
+  const cycleStatus = diagnostics?.cycleSyncStatus ?? capability?.syncStatus;
+  const status = ended && cycleStatus === "ready" ? "stale" : cycleStatus;
+  const reason = (diagnostics?.cycleSyncStatus ? diagnostics.cycleReason : capability?.reason) ?? (ended ? "cycle_expired" : null);
+  const legacyLedger = reason === "QUOTA_LEDGER_UNAVAILABLE";
+  const cycleLabel = () => {
+    if (legacyLedger) return t(cycle ? "dashboard.userLimit.accountReset.lastKnown" : "dashboard.userLimit.accountReset.cycleUnknown");
+    if (diagnostics?.cycleSyncStatus && status === "ready") return t("dashboard.userLimit.accountReset.cycleConfirmed");
+    if (diagnostics?.cycleSyncStatus && status === "initializing") return t("dashboard.userLimit.accountReset.cycleWaiting");
+    return t(accountResetStatusKey(status));
+  };
+  const causes = ["store", "write", "conflict", "provenance", "counters", "projection", "conversion", "integrity"] as const;
+  const cause = causes.find(key => key === recovery?.cause);
+  const causeLabel = cause && t(`dashboard.userLimit.accountReset.cause.${cause}`);
+  const manualOnly = recovery?.count === 1 && (cause === "store" || cause === "integrity" || cause === "provenance");
+  const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
+    && !diagnostics?.pendingRequests && diagnostics?.coverageFromMs == null;
   const ready = status === "ready";
   const basisKey = accountResetBasisKey(cycle?.basis);
   const observed = diagnostics ? diagnostics.lastObservedAtMs : cycle?.observedAtMs;
   const details = [
     cycle ? t("dashboard.userLimit.accountReset.basis", { basis: basisKey ? t(basisKey) : cycle.basis }) : null,
     observed != null ? `${t("dashboard.userLimit.accountReset.observed")} ${formatDateTime(observed, locale)}` : null,
-    capability?.reason ? `(${capability.reason})` : null,
+    reason && !legacyLedger ? `(${reason})` : null,
+    !manualOnly && causeLabel,
+    recovery?.firstAtMs != null ? t("dashboard.userLimit.accountReset.checkDetails", {
+      time: formatDateTime(recovery.firstAtMs, locale), attempts: recovery.attempts ?? 0,
+    }) : null,
+    recovery?.nextRetryAtMs != null ? t("dashboard.userLimit.accountReset.nextCheck", { time: formatDateTime(recovery.nextRetryAtMs, locale) }) : null,
     t("dashboard.userLimit.accountReset.caveat"),
   ].filter(Boolean).join(" · ");
 
@@ -159,11 +184,11 @@ export function AccountResetStatus({
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-medium text-foreground">{t("dashboard.userLimit.accountReset.label")}</span>
         <span role="status" className={ready ? "text-success" : "text-warning"}>
-          {t(accountResetStatusKey(status))}
+          {cycleLabel()}
         </span>
         <InfoHint label={t("dashboard.userLimit.accountReset.details")}>{details}</InfoHint>
       </div>
-      {!ready && reason ? <p className="text-muted-foreground">{t(accountResetReasonKey(reason))}</p> : null}
+      {!ready && reason && !legacyLedger ? <p className="text-muted-foreground">{t(accountResetReasonKey(reason))}</p> : null}
       {legacy && <p>{t("dashboard.userLimit.accountReset.legacyDetails")}</p>}
       {readFailed && <div className="flex flex-wrap items-baseline gap-x-2">
         <p>{t("dashboard.userLimit.accountReset.readFailed")}
@@ -173,9 +198,9 @@ export function AccountResetStatus({
       </div>}
       {cycle && diagnostics?.coverageFromMs != null && diagnostics.coverageFromMs > cycle.startsAtMs
         ? <p>{t("dashboard.userLimit.accountReset.coverageGap", {start:new Date(cycle.startsAtMs).toISOString(), coverage:new Date(diagnostics.coverageFromMs).toISOString()})}</p> : null}
+      {historyGap && reason !== capability?.reason && <p>{t(accountResetReasonKey(capability?.reason))}</p>}
       {diagnostics?.pendingRequests ? <p>{t("dashboard.userLimit.accountReset.pendingRequests", {count:diagnostics.pendingRequests})}</p> : null}
       {diagnostics?.boundaryNeedsReconcile ? <p>{t("dashboard.userLimit.accountReset.boundaryPending")}</p> : null}
-      {diagnostics?.ledgerError ? <p>{t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_UNAVAILABLE")}</p> : null}
       {cycle ? (
         <p className="tabular-nums text-muted-foreground">
           {t("dashboard.userLimit.accountReset.range", {
@@ -189,6 +214,21 @@ export function AccountResetStatus({
           })}
         </p>
       ) : null}
+      {(diagnostics?.ledgerError || legacyLedger) && (
+        <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-50 px-2 py-1 text-amber-900">
+          <span>{manualOnly ? causeLabel : recovery?.status === "recovering" ? t("dashboard.userLimit.accountReset.recovering")
+            : recovery?.status === "needsReview" ? t("dashboard.userLimit.accountReset.needsReview", { issues: recovery.count })
+              : t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_UNAVAILABLE")}</span>
+          {recovery && !manualOnly && onRecheck && !readFailed && <Button type="button" size="sm" variant="outline" className="h-9" isPending={checking} onPress={onRecheck}>
+            {t("dashboard.userLimit.accountReset.recheck")}
+          </Button>}
+        </div>
+      )}
+      {!diagnostics?.ledgerError && !readFailed && status === "stale" && onRecheck && (
+        <Button type="button" size="sm" variant="outline" className="h-9 justify-self-start" isPending={checking} onPress={onRecheck}>
+          {t("dashboard.userLimit.accountReset.resync")}
+        </Button>
+      )}
       {capacityWarning ? (
         <p className="text-warning">
           {t("dashboard.userLimit.accountReset.capacityWarning", capacityWarning)}

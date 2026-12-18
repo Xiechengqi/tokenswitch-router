@@ -357,6 +357,9 @@ export function ShareUserGrantsEditor({
   const [details, setDetails] = React.useState<AccountResetPreview>();
   const [detailsState, setDetailsState] = React.useState<"loading" | "available" | "legacy" | "failed">("loading");
   const [detailsAttempt, setDetailsAttempt] = React.useState(0);
+  const [checkingLedger, setCheckingLedger] = React.useState(false);
+  const detailsSequence = React.useRef(0);
+  const policySequence = React.useRef(0);
   const detailsFailed = detailsState === "failed";
   const { items: valueStatuses, stale: valueStatusesStale } = useShareValueQuotaSnapshot(shareId, true);
   const setValueStatuses = (items: ValueQuotaStatus[]) => publishValueQuotaStatuses(shareId, items);
@@ -372,10 +375,14 @@ export function ShareUserGrantsEditor({
   const confirmAccountPreview = async (policies: Record<string, ShareUserPolicy>, intent: string) => {
     if (!shareId || configRevision == null) throw new Error(t("dashboard.userLimit.accountReset.saveFirst"));
     if (detailsFailed) throw new Error(t("dashboard.userLimit.accountReset.readFailed"));
+    if (checkingLedger || previewBusy) return false;
     if (previewIntent === intent && accountPreview?.accountResetCapability.syncStatus === "ready" && !accountCycleEnded(accountPreview.accountQuotaCycle, Date.now())) return true;
+    const seq = ++policySequence.current;
     setPreviewBusy(true);
     try {
       const preview = await accountPreviewRequest(shareId, configRevision, policies);
+      if (seq !== policySequence.current) return false;
+      setPreviewIntent("");
       setAccountPreview(preview);
       // A cycle that already ended cannot be applied, even if an older Server
       // still reports it ready.
@@ -388,7 +395,7 @@ export function ShareUserGrantsEditor({
       }
       setPreviewIntent(intent);
       return false;
-    } finally { setPreviewBusy(false); }
+    } finally { if (seq === policySequence.current) setPreviewBusy(false); }
   };
   const [editingEmail, setEditingEmail] = React.useState<string | null>(null);
   const [grantDraft, setGrantDraft] = React.useState<GrantDraft | null>(null);
@@ -573,20 +580,51 @@ export function ShareUserGrantsEditor({
   })();
   const dialogOpen = !!grantDraft || !!batchDraft;
   React.useEffect(() => {
-    let active = true;
+    setPreviewBusy(false);
+    setPreviewIntent("");
+    return () => { ++policySequence.current; };
+  }, [shareId, configRevision, dialogOpen]);
+  React.useEffect(() => {
+    const seq = ++detailsSequence.current;
+    setCheckingLedger(false);
     if (shareId && configRevision != null) {
       setDetailsState("loading");
       accountDetailsRequest(shareId, configRevision).then(result => {
-        if (active) { setDetails(result); setDetailsState("available"); }
+        if (seq === detailsSequence.current) { setDetails(result); setDetailsState("available"); }
       }).catch(error => {
-        if (active) {
+        if (seq === detailsSequence.current) {
           setDetails(undefined);
           setDetailsState(accountResetErrorCode(error) === "ACCOUNT_RESET_DETAILS_UNAVAILABLE" ? "legacy" : "failed");
         }
       });
     }
-    return () => { active = false; };
+    return () => { ++detailsSequence.current; };
   }, [accountDetailsRequest, shareId, configRevision, dialogOpen, detailsAttempt]);
+  React.useEffect(() => {
+    const diagnostics = accountPreview?.diagnostics;
+    const recovery = diagnostics?.recovery;
+    if (!diagnostics || detailsState !== "available" || previewIntent || previewBusy || checkingLedger
+      || recovery?.status !== "recovering" || !recovery.nextRetryAtMs) return;
+    const delay = Math.max(5000, recovery.nextRetryAtMs - diagnostics.readAtMs + 5500);
+    const timer = window.setTimeout(() => setDetailsAttempt(n => n + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [detailsState, accountPreview, previewIntent, previewBusy, checkingLedger]);
+  const recheckLedger = async () => {
+    if (!shareId || configRevision == null || previewBusy || checkingLedger) return;
+    const seq = ++detailsSequence.current;
+    setCheckingLedger(true);
+    setPreviewIntent("");
+    try {
+      const result = await accountPreviewRequest(shareId, configRevision, {});
+      if (seq !== detailsSequence.current) return;
+      setDetails(result);
+      setDetailsState("available");
+    } catch {
+      if (seq === detailsSequence.current) setDetailsState("failed");
+    } finally {
+      if (seq === detailsSequence.current) setCheckingLedger(false);
+    }
+  };
   const hasUsdGrant = grants.some((grant) => grant.policy.valueQuota || grant.pendingValueQuota);
   // Every grant with a USD limit in force, including one whose next USD limit is scheduled.
   const usdGrants = grants.flatMap((grant) => {
@@ -701,6 +739,7 @@ export function ShareUserGrantsEditor({
     : undefined;
   const accountStatus = <AccountResetStatus t={t} capability={accountCapability} cycle={accountCycle}
     capacityWarning={capacityWarning} diagnostics={accountPreview?.diagnostics} readFailed={detailsFailed}
+    checking={checkingLedger || previewBusy} onRecheck={recheckLedger}
     legacy={detailsState === "legacy"} onRetry={() => {
       setPreviewIntent("");
       setDetailsAttempt(attempt => attempt + 1);
@@ -1146,7 +1185,7 @@ export function ShareUserGrantsEditor({
         </div>
       </div>
       {freeAccess ? <p className="text-xs leading-relaxed text-muted-foreground">{t("dashboard.access.publicUsersNote")}</p> : null}
-      {accountInUse ? accountStatus : null}
+      {accountInUse || accountPreview?.diagnostics?.ledgerError ? accountStatus : null}
 
       {grants.length ? (
         <ShareUserLimitsTable
