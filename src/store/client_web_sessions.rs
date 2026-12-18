@@ -463,10 +463,12 @@ async fn issue_ticket(
         return Err(AppError::TooManyRequests("too many Client windows".into()));
     }
     let ticket = generate_secret(48);
+    // A lease ticket must launch without an owner prompt; tell the page which.
+    let lease = !grant.terminal;
     windows.tickets.insert(hash_token(&ticket), grant);
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"ticket":ticket,"origin":origin})),
+        Json(serde_json::json!({"ticket":ticket,"origin":origin,"lease":lease})),
     )
         .into_response())
 }

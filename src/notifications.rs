@@ -2254,10 +2254,10 @@ fn sign_in_help(methods: Option<crate::models::SetupLoginMethods>) -> &'static s
             "Use your Client password or select Email and request a verification code."
         }
         Some(m) if m.email => {
-            "Enter your owner email and request a verification code on the Router. Confirm ownership to sign in."
+            "Open the Client URL and sign in on the Router with your email code or password."
         }
         Some(m) if m.password => "Use the Client password you set during installation.",
-        _ => "Open the Client URL and choose an available sign-in method.",
+        _ => "Open the Client URL and sign in on the Router with your TokenSwitch account.",
     }
 }
 
@@ -2286,7 +2286,7 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
     ];
     if data.client_url.is_some()
         && let Ok(mut url) =
-            url::Url::parse(&data.dashboard_url).and_then(|base| base.join("/client-activation/"))
+            url::Url::parse(&data.dashboard_url).and_then(|base| base.join("/client-login/"))
     {
         url.query_pairs_mut()
             .append_pair("id", &data.installation_id)
@@ -2298,7 +2298,7 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
         severity: NotificationSeverity::Success,
         title: "Your Client is installed",
         preheader: "Save your Client URL and sign-in instructions.",
-        introduction: "Only claim a server you trust. Its administrator may read saved provider credentials. Open the Client URL to verify your email on the Router or decline an installation you do not recognize.",
+        introduction: "Only sign in to a server you trust. Its administrator may read saved provider credentials. Open the Client URL to sign in on the Router, or decline an installation you do not recognize.",
         rows: &rows,
         action_label: if data.client_url.is_some() {
             "Open my Client"
@@ -3513,9 +3513,9 @@ mod tests {
             assert!(body.contains("https://client.example.com/"));
             assert!(!body.contains("Web password hint"));
             assert!(body.contains("Open my Client"));
-            assert!(body.contains("https://router.example.com/client-activation/?id="));
+            assert!(body.contains("https://router.example.com/client-login/?id="));
             assert!(body.contains("reject=1"));
-            assert!(body.contains("sign-in method"));
+            assert!(body.contains("sign in on the Router"));
             assert!(!body.contains("paraview"));
         }
     }

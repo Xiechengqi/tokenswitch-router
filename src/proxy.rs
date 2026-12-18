@@ -4867,18 +4867,20 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     Ok(v) => v,
                     Err(e) => return e.into_response(),
                 };
-                if activation || (root && parts.uri.query() == Some("verify-password=1")) {
+                // Every Client sign-in happens on the Router origin. `login=1` is
+                // the Client's own sign-in hand-off; `verify-password=1` is the
+                // older Clients' password-management hand-off.
+                let query = parts.uri.query();
+                let password = query == Some("verify-password=1");
+                if activation || (root && (password || query == Some("login=1"))) {
                     if root {
                         let url = format!(
-                            "{}/client-activation/?id={}&client={}{}",
+                            "{}/client-login/?id={}&client={}{}{}",
                             state.config.web_origin(),
                             url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>(),
                             route.subdomain,
-                            if parts.uri.query() == Some("verify-password=1") {
-                                "&password=1"
-                            } else {
-                                ""
-                            }
+                            if activation { "&claim=1" } else { "" },
+                            if password { "&password=1" } else { "" },
                         );
                         return (
                             [(header::CACHE_CONTROL, "no-store")],

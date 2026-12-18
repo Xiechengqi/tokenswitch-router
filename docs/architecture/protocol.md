@@ -132,13 +132,19 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 ### 3.3 Client Web 窗口登录
 
-#### 安装、激活与本机密码
+#### 安装与 Client 登录
 
 安装签名只证明安装身份。以邮箱和 Router 地址初始化时，Router 返回 `ownerVerified: false` 和 `activationPending: true`。待认领节点可以建立受限隧道、接受签名探测和提交安装回执。注册通知可使用待验证邮箱。此时账号没有获得该节点，节点也无权以邮箱所有者身份管理或创建 Share。
 
-打开 Client 根地址会跳转到 Router 主站 `/client-activation/`。用户核对设备和域名，验证邮箱后明确认领或拒绝。主站 `POST /v1/auth/client-activation` 检查同源请求、设备会话、最近 10 分钟的邮箱验证、安装 ID、当前子域名、归属邮箱和租约。拒绝会关闭隧道并锁定本次安装身份。确认后，主站通过表单 POST 将一次性票据交给对应子域名的 `/web-api/auth/router-launch`。Client 在内存中兑换窗口凭据，首次提示设密，可跳过。重新管理密码可从根地址 `/?verify-password=1` 返回主站验证。
+Client 的所有网页登录都在 Router 主站 `/client-login/` 完成，Router 凭证（密码、验证码、会话）不进入 Client 页面。旧路径 `/client-activation/` 保留参数跳转到新页面。代理把以下根地址请求跳转到该页：
 
-安装、CLI 和匿名接口不能设密。启用、修改或关闭密码使用 `/web-api/auth/password/set`，首次设密要求已激活的 Owner 登录会话。后续可使用已绑定的 Owner 会话或当前有效的 Client Web 密码会话改密或关闭密码，无需再次验证邮箱。改密后旧密码会话失效。租户不能管理宿主密码。换绑需要原归属匹配、安装签名和新邮箱的验证码或有效会话。安装邮件不包含密码或 API Key。
+- 待认领节点的根地址，附 `claim=1`；
+- 已认领节点的 `/?login=1`（新 Client 的登录入口）；
+- `/?verify-password=1`（旧 Client 的改密入口），附 `password=1`。
+
+登录页对用户只呈现"登录 Client"。首次登录即认领：主站 `POST /v1/auth/client-activation` 检查同源请求、设备会话、10 分钟内在本站完成的交互登录（邮箱验证码或 Router 密码，`auth_method ∈ {email,password}` 且 `authenticated_at` 新鲜）、安装 ID、当前子域名、归属邮箱和租约。仅凭旧会话不能认领，所以待认领节点总要重新登录。已认领节点在主站已登录时直接签发票据进入。页面底部的"不是我安装的？"与注册邮件中的 `reject=1` 链接进入拒绝模式，登录后关闭隧道并锁定本次安装身份。登录完成后，主站通过表单 POST 将一次性票据交给对应子域名的 `/web-api/auth/router-launch`，Client 在内存中兑换窗口凭据；刷新页面或 Router 重启后经由登录页重新进入。
+
+新 Client 没有本机密码，也不在自身页面提供邮箱验证码或 API Token 登录。旧 Client 的本机密码仍按原规则工作：`/web-api/auth/password/set` 需要已激活的 Owner 会话或当前有效的 Client Web 密码会话，租户不能管理宿主密码。换绑需要原归属匹配、安装签名和新邮箱的验证码或有效会话。安装邮件不包含密码或 API Key。
 
 先升级 Router 并应用 0169、0170，再升级 Client。旧 Client 可能无法识别待认领响应。迁移保留已有密码、Share 和租约。无法从历史会话确认邮箱的旧节点标记为 legacy，直接访问时引导补验，迁移 30 天后限制未补验节点的公网管理和新增 Share。
 

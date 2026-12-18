@@ -1,5 +1,6 @@
-//! Installation signatures reserve a tunnel. Only a recent mailbox login on
-//! the Router origin can turn a reservation into an account association.
+//! Installation signatures reserve a tunnel. Only a fresh sign-in on the
+//! Router origin (email code or password) can turn a reservation into an
+//! account association. Users see this as their first Client sign-in.
 use super::*;
 use axum::{
     Json, Router,
@@ -128,10 +129,13 @@ pub(super) fn decide(
     Ok(first)
 }
 
+/// A claim needs a sign-in the person just completed on this Router, by
+/// email code or password. A long-lived session alone never claims a Client.
 pub(super) fn recent(c: &Connection, sid: &str) -> Result<bool, AppError> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE id=?1
-         AND julianday(email_authenticated_at) BETWEEN julianday('now','-10 minutes')
+         AND auth_method IN ('email','password')
+         AND julianday(authenticated_at) BETWEEN julianday('now','-10 minutes')
          AND julianday('now','+5 seconds'))",
         params![sid],
         |r| r.get(0),

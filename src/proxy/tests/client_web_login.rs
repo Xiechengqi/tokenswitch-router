@@ -117,7 +117,7 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
     assert!(landing.status().is_redirection(), "{:?}", landing.status());
     assert_eq!(
         landing.headers()["location"],
-        "https://router.test/client-activation/?id=installation&client=client-alpha"
+        "https://router.test/client-login/?id=installation&client=client-alpha&claim=1"
     );
     // Debug builds may omit frontend assets. With an export, follow the
     // redirect through the Router document handler, including password reset.
@@ -134,7 +134,7 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
             assert_eq!(page.status(), StatusCode::OK);
             let html = page.text().await.unwrap();
             assert!(html.contains("name=\"robots\" content=\"noindex\""));
-            assert!(html.contains(r#"\"client-activation\""#));
+            assert!(html.contains(r#"\"client-login\""#));
         }
     }
     let login = client
@@ -169,7 +169,7 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         .lock()
         .await
         .execute(
-            "UPDATE user_sessions SET email_authenticated_at=?1",
+            "UPDATE user_sessions SET auth_method='email',authenticated_at=?1",
             crate::db::params![now],
         )
         .unwrap();
@@ -189,6 +189,35 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
             .status(),
         StatusCode::FORBIDDEN
     );
+    // A long-lived session alone never claims; only a fresh sign-in does.
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE user_sessions SET auth_method='password',authenticated_at=datetime('now','-11 minutes')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        consent("https://router.test", access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE user_sessions SET auth_method='password',authenticated_at=?1",
+            crate::db::params![now],
+        )
+        .unwrap();
     let approved = consent("https://router.test", access).send().await.unwrap();
     assert_eq!(
         approved.status(),
@@ -197,6 +226,31 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         approved.text().await.unwrap()
     );
     assert_eq!(approved.json::<Value>().await.unwrap()["first"], true);
+    // After the first sign-in claimed it, the Client hands every later sign-in
+    // back to the Router login page without the claim marker.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for (query, expected) in [
+        (
+            "login=1",
+            "https://router.test/client-login/?id=installation&client=client-alpha",
+        ),
+        (
+            "verify-password=1",
+            "https://router.test/client-login/?id=installation&client=client-alpha&password=1",
+        ),
+    ] {
+        let handoff = no_redirect
+            .get(format!("http://{addr}/?{query}"))
+            .header("host", "client-alpha.router.test")
+            .send()
+            .await
+            .unwrap();
+        assert!(handoff.status().is_redirection(), "{query}");
+        assert_eq!(handoff.headers()["location"], expected);
+    }
     let nonce = Uuid::new_v4().to_string();
     let input = json!({"installationId":"installation","kind":"console","nonce":nonce});
     assert_eq!(
@@ -312,7 +366,7 @@ async fn client_window_http_exchange_is_single_use_target_bound_and_revocable() 
         .lock()
         .await
         .execute(
-            "UPDATE user_sessions SET email_authenticated_at=datetime('now','-11 minutes')",
+            "UPDATE user_sessions SET authenticated_at=datetime('now','-11 minutes')",
             [],
         )
         .unwrap();

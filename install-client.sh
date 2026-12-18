@@ -70,7 +70,7 @@ parse_install_args() {
         shift
         ;;
       --disable-web-terminal|disableWebTerminal) DISABLE_WEB_TERMINAL=1 ;;
-      *) ERROR "Installation passwords are disabled. Verify your email at the Client URL first." ;;
+      *) ERROR "Unknown option. Installation passwords are not supported; sign in at the Client URL with your TokenSwitch account." ;;
     esac
     shift
   done
@@ -147,8 +147,7 @@ print_install_summary() {
   client_service_running || ERROR "Client 服务启动失败，请检查 $SERVICE_MANAGER 日志"
   printf '\nTokenSwitch Client 已安装 · %s\n' "$SERVICE_MANAGER"
   printf 'Client URL    %s\n登录邮箱      %s\n' "${CLIENT_URL:-请从 Router 控制台查看}" "$OWNER"
-  printf '登录方式      邮箱验证码。首次打开 Client URL 后，请在 Router 验证邮箱并确认认领。\n'
-  printf '独立密码      激活后可设置，也可跳过。\n'
+  printf '登录方式      打开 Client URL，在 Router 用 TokenSwitch 账号登录（邮箱验证码或密码）。\n'
   if [[ "${CLAIM_PENDING:-false}" == true ]]; then
     printf '公网访问      域名尚未绑定，请等待绑定完成后，从安装邮件或 Router 控制台确认地址。\n'
   elif [[ "$ready" == true ]]; then

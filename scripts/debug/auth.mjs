@@ -89,104 +89,167 @@ export async function config(path = "/root/TEST/TokenSwitch测试环境.md") {
     client: origin("client"),
     email: field("router owner").toLowerCase(),
     routerPassword: field("router owner 密码"),
-    clientPassword: field("client owner 密码"),
   };
 }
 
-export async function connect(cfg, side) {
-  const origin = cfg[side];
+const WINDOW_HEADER = "x-tokenswitch-client-web-session";
+
+async function request(origin, path, { body, method, headers, side }) {
+  const res = await fetch(origin + path, {
+    method: method ?? (body === undefined ? "GET" : "POST"),
+    redirect: "error",
+    signal: AbortSignal.timeout(65000),
+    headers: { origin, "content-type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (
+    !res.ok ||
+    !res.headers.get("content-type")?.includes("application/json")
+  ) {
+    throw Object.assign(
+      Error(side + " " + path.split("?")[0] + " HTTP " + res.status),
+      { status: res.status },
+    );
+  }
+  return res.json();
+}
+
+// Signs in to the Router as a browser would: a reused device key and the
+// owner password. Never persists the password or the access token.
+async function routerLogin(cfg) {
+  const origin = cfg.router;
   let token;
-  async function api(path, body, method = body === undefined ? "GET" : "POST") {
-    const res = await fetch(origin + path, {
+  const api = (path, body, method) =>
+    request(origin, path, {
+      body,
       method,
-      redirect: "error",
-      signal: AbortSignal.timeout(65000),
-      headers: {
-        origin,
-        "content-type": "application/json",
-        ...(token && { authorization: "Bearer " + token }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      side: "router",
+      headers: token ? { authorization: "Bearer " + token } : {},
     });
-    if (
-      !res.ok ||
-      !res.headers.get("content-type")?.includes("application/json")
-    ) {
-      throw Object.assign(
-        Error(side + " " + path.split("?")[0] + " HTTP " + res.status),
-        { status: res.status },
-      );
-    }
-    return res.json();
-  }
-  const router = side === "router";
-  async function logout() {
-    if (token)
-      await api(
-        router ? "/v1/auth/session/logout" : "/web-api/auth/password/logout",
-        {},
-      );
-    token = undefined;
-  }
-  if (router) {
-    const keys = await deviceKeys(origin, cfg.email);
-    const publicKey = keys.publicKey.export({ format: "jwk" }).x;
-    const key = Buffer.from(publicKey, "base64url").toString("base64");
-    const epoch = "namespace-flat-1";
-    const signature = (...lines) =>
-      sign(
-        null,
-        Buffer.from([epoch, ...lines].join("\n")),
-        keys.privateKey,
-      ).toString("base64");
-    const reg = {
-      protocolEpoch: epoch,
-      publicKey: key,
-      kind: "browser",
-      platform: "web",
-      appVersion: "router-dashboard-next",
-      instanceNonce: randomUUID(),
-      timestampMs: Date.now(),
-    };
-    const { authDeviceId } = await api("/v1/auth/devices/register", {
-      ...reg,
+  const keys = await deviceKeys(origin, cfg.email);
+  const publicKey = keys.publicKey.export({ format: "jwk" }).x;
+  const key = Buffer.from(publicKey, "base64url").toString("base64");
+  const epoch = "namespace-flat-1";
+  const signature = (...lines) =>
+    sign(
+      null,
+      Buffer.from([epoch, ...lines].join("\n")),
+      keys.privateKey,
+    ).toString("base64");
+  const reg = {
+    protocolEpoch: epoch,
+    publicKey: key,
+    kind: "browser",
+    platform: "web",
+    appVersion: "router-dashboard-next",
+    instanceNonce: randomUUID(),
+    timestampMs: Date.now(),
+  };
+  const { authDeviceId } = await api("/v1/auth/devices/register", {
+    ...reg,
+    signature: signature(
+      "register_auth_device",
+      key,
+      reg.kind,
+      reg.platform,
+      reg.appVersion,
+      reg.instanceNonce,
+      reg.timestampMs,
+    ),
+  });
+  const payload = { email: cfg.email, password: cfg.routerPassword },
+    timestampMs = Date.now(),
+    nonce = randomUUID();
+  token = (
+    await api("/v1/auth/password/login", {
+      ...payload,
+      authDeviceId,
+      timestampMs,
+      nonce,
       signature: signature(
-        "register_auth_device",
-        key,
-        reg.kind,
-        reg.platform,
-        reg.appVersion,
-        reg.instanceNonce,
-        reg.timestampMs,
-      ),
-    });
-    const payload = { email: cfg.email, password: cfg.routerPassword },
-      timestampMs = Date.now(),
-      nonce = randomUUID();
-    token = (
-      await api("/v1/auth/password/login", {
-        ...payload,
         authDeviceId,
+        "auth_password_login",
+        JSON.stringify(payload),
         timestampMs,
         nonce,
-        signature: signature(
-          authDeviceId,
-          "auth_password_login",
-          JSON.stringify(payload),
-          timestampMs,
-          nonce,
-        ),
-      })
-    ).accessToken;
-  } else {
-    token = (
-      await api("/web-api/auth/password/login", {
-        password: cfg.clientPassword,
-      })
-    ).accessToken;
-  }
+      ),
+    })
+  ).accessToken;
+  const logout = async () => {
+    if (token) await api("/v1/auth/session/logout", {});
+    token = undefined;
+  };
+  return { api, logout, token: () => token };
+}
+
+// Clients have no local password. Like the Router dashboard, the owner's
+// Router session issues a single-use ticket that the Client origin redeems
+// for a ten-minute window credential, renewed before it expires.
+async function clientLogin(cfg) {
+  const origin = cfg.client;
+  const router = await routerLogin(cfg);
+  let windowToken;
+  let expiresAt = 0;
   try {
-    if (!token) throw Error("Missing session");
+    if (!router.token()) throw Error("Missing Router session");
+    const dashboard = await router.api("/v1/dashboard");
+    const installationId = dashboard.clients?.find((c) => {
+      const url = c.clientTunnel?.tunnelUrl;
+      return url && new URL(url).origin === origin;
+    })?.installation?.id;
+    if (!installationId) throw Error("Client is not owned by the caller");
+    const nonce = randomUUID();
+    const { ticket } = await router.api("/v1/auth/client-web-tickets", {
+      installationId,
+      kind: "console",
+      nonce,
+    });
+    const redeemed = await request(origin, "/web-api/auth/router-exchange", {
+      body: { ticket, nonce },
+      side: "client",
+    });
+    windowToken = redeemed.token;
+    expiresAt = Date.parse(redeemed.expiresAt);
+  } catch (error) {
+    await router.logout().catch(() => {});
+    throw error;
+  }
+  async function api(path, body, method) {
+    if (windowToken && expiresAt - Date.now() < 60_000) {
+      const renewed = await request(origin, "/web-api/auth/router-renew", {
+        body: {},
+        side: "client",
+        headers: { [WINDOW_HEADER]: windowToken },
+      });
+      windowToken = renewed.token;
+      expiresAt = Date.parse(renewed.expiresAt);
+    }
+    return request(origin, path, {
+      body,
+      method,
+      side: "client",
+      headers: windowToken ? { [WINDOW_HEADER]: windowToken } : {},
+    });
+  }
+  async function logout() {
+    if (windowToken)
+      await fetch(origin + "/web-api/auth/router-logout", {
+        method: "POST",
+        headers: { origin, [WINDOW_HEADER]: windowToken },
+        signal: AbortSignal.timeout(65000),
+      }).catch(() => {});
+    windowToken = undefined;
+    await router.logout();
+  }
+  return { api, logout, token: () => windowToken };
+}
+
+export async function connect(cfg, side) {
+  const router = side === "router";
+  const session = router ? await routerLogin(cfg) : await clientLogin(cfg);
+  const { api, logout } = session;
+  try {
+    if (!session.token()) throw Error("Missing session");
     const me = await api(router ? "/v1/auth/session/me" : "/web-api/context");
     if (
       router
