@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button } from "@heroui/react";
 import { ChevronUp, CircleDot } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import type { MessageKey } from "@/lib/i18n";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useMapMineOnly, useMyMapRequests } from "@/components/dashboard/map-mine-only";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
@@ -150,24 +151,40 @@ function formatTickerLatency(value?: number) {
   return `${text.replace(/\.0+$/, "").replace(/(\.\d*[1-9])0+$/, "$1")}s`;
 }
 
-function TickerDetail({ meta }: { meta: TickerMeta }) {
+function requestLineDetails(meta: TickerMeta | null | undefined, t: (key: MessageKey) => string) {
+  if (!meta) return "-";
+  const model = tickerModelText(meta);
+  const usageState = String(meta.usageState || "").trim().toLowerCase();
+  const incomplete = !hasObservedTickerUsage(meta) && usageState !== "pending" && !meta.isInflight;
+  const suffix = incomplete ? ` · ${t("map.requestTicker.truncated")}` : "";
+  return `${model} · ${formatTickerLatency(meta.latencyMs)} · ${tickerTokensText(meta)}${suffix}`;
+}
+
+function tickerModelText(meta?: TickerMeta | null) {
+  if (!meta) return "-";
   const requested = meta.requestedModel || meta.requestModel || "";
   const actual = meta.actualModel || meta.model || "";
-  const modelName = requested && actual && requested !== actual ? `${requested} -> ${actual}` : actual || requested || "-";
-  const latency = formatTickerLatency(meta.latencyMs);
-  const usageObserved = hasObservedTickerUsage(meta);
-  const tokenTotal = usageObserved
+  return requested && actual && requested !== actual ? `${requested} -> ${actual}` : actual || requested || "-";
+}
+
+function tickerTokensText(meta?: TickerMeta | null) {
+  const tokenTotal = meta && hasObservedTickerUsage(meta)
     ? meta.totalTokens ?? usageBucketTotalTokens(meta)
     : undefined;
-  const tokens = tokenTotal == null
-    ? String(meta.usageState || "").toLowerCase() === "pending" || meta.isInflight
-      ? "tokens …"
-      : "tokens -"
-    : meta.isInflight
-      ? tokenTotal > 0
-        ? `${compactTickerTokens(tokenTotal)}+ tokens`
-        : "tokens …"
+  if (tokenTotal != null) {
+    return meta?.isInflight
+      ? (tokenTotal > 0 ? `${compactTickerTokens(tokenTotal)}+ tokens` : "tokens …")
       : `${compactTickerTokens(tokenTotal)} token${tokenTotal === 1 ? "" : "s"}`;
+  }
+  return String(meta?.usageState || "").toLowerCase() === "pending" || (meta?.isInflight ?? false)
+    ? "tokens …"
+    : "tokens -";
+}
+
+function TickerDetail({ meta }: { meta: TickerMeta }) {
+  const modelName = tickerModelText(meta);
+  const latency = formatTickerLatency(meta.latencyMs);
+  const tokens = tickerTokensText(meta);
   const label = hasClientLogo(meta.clientFamily)
     ? reportedClientLabel(meta.clientFamily, meta.clientVersion)
     : null;
@@ -506,6 +523,7 @@ export function RequestTickerPanel({ data, emptyText }: {
               const rawStatus = String(mergedItem?.status || "").toLowerCase();
               const failed = statusCode >= 400 || ["failed", "error", "offline"].includes(rawStatus);
               const badge = statusCode ? String(statusCode) : rawStatus ? rawStatus.slice(0, 3).toUpperCase() : "—";
+              const lineText = `${subdomain}${countryCode ? ` · ${countryCode}` : ""} · ${mergedItem?.userEmail ? `${mergedItem.userEmail} · ` : ""}${requestLineDetails(mergedItem, t)}`;
               return (
                 <div
                   data-map-control
@@ -514,7 +532,7 @@ export function RequestTickerPanel({ data, emptyText }: {
                 >
                   <span className="inline-flex h-4 shrink-0 select-text items-center font-mono text-slate-500">{formatTickerTime(event.startedAt || event.createdAt, item?.createdAt, locale)}</span>
                   <span className={`inline-flex h-4 shrink-0 select-none items-center rounded px-1.5 font-mono text-[10px] font-semibold ${failed ? "bg-rose-100 text-rose-700" : "bg-emerald-100 text-emerald-700"}`}>{badge}</span>
-                  <span className="min-w-0 flex-1 select-text whitespace-normal break-words text-[11px] leading-4 text-slate-700">
+                  <span className="min-w-0 flex-1 select-text truncate text-[11px] leading-4 text-slate-700" title={lineText}>
                     {providerIdentity && (
                       <span className="mr-1 inline-flex align-[-3px]">
                         <ShareProviderLogo provider={{ providerIdentity }} size={14} />
