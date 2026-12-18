@@ -91,6 +91,7 @@ impl Check {
             ("success", _) if self.degraded || self.reason.as_deref() == Some("probe_degraded") => {
                 "probe_degraded"
             }
+            ("success", Some("request_verified")) => "request_verified",
             ("success", _) => "probe_succeeded",
             ("failure", Some("provider_auth" | "provider_missing_credential")) => "provider_auth",
             (

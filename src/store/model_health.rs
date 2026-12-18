@@ -275,7 +275,9 @@ pub(crate) fn live_status(
     canonical: &ShareModelHealthStatus,
 ) -> Result<ShareModelHealthStatus, AppError> {
     let mut status = canonical.clone();
-    status.source = Some("periodic".into());
+    if status.source.as_deref() != Some("request") {
+        status.source = Some("periodic".into());
+    }
     let Some((app, _, runtime, probe)) = automatic_share_probe(support, runtimes, bindings) else {
         return Ok(status);
     };
@@ -369,7 +371,75 @@ pub(crate) fn live_status(
     Ok(status)
 }
 
+/// Canonical card status: the probe/request slot rules below, replaced by
+/// the request warm-up rule while the epoch has no probe evidence and has not
+/// reached three fresh successes (`store::request_health`).
 pub(crate) fn current_status(
+    conn: &Connection,
+    share_id: &str,
+    support: &ShareSupport,
+    runtimes: &ShareAppRuntimes,
+    bindings: &BTreeMap<String, String>,
+    now: DateTime<Utc>,
+) -> Result<ShareModelHealthStatus, AppError> {
+    let status = slot_status(conn, share_id, support, runtimes, bindings, now)?;
+    apply_request_warmup(conn, share_id, status, now.timestamp())
+}
+
+fn apply_request_warmup(
+    conn: &Connection,
+    share_id: &str,
+    status: ShareModelHealthStatus,
+    now: i64,
+) -> Result<ShareModelHealthStatus, AppError> {
+    use super::request_health::{
+        REQUEST_EVIDENCE_FRESH_SECS, REQUEST_VERIFIED_REASON, REQUEST_WARMING_REASON,
+        WARM_SUCCESS_COUNT, epoch_is_warm, evidence_scope_key, read_evidence,
+    };
+    let Some(scope) = evidence_scope_key(conn, share_id)? else {
+        return Ok(status);
+    };
+    let is_epoch = !scope.starts_with("rev:");
+    // A warm epoch keeps the slot rules while they have current evidence.
+    // Without it (no slot written, stale, awaiting), recent requests still
+    // decide the card instead of falling back to gray.
+    if is_epoch && status.state != "unknown" && epoch_is_warm(conn, share_id, &scope)? {
+        return Ok(status);
+    }
+    let Some(evidence) = read_evidence(conn, share_id, &scope, now)? else {
+        return Ok(status);
+    };
+    if evidence.fresh_count == 0 {
+        return Ok(status);
+    }
+    let healthy = evidence.fresh_count >= WARM_SUCCESS_COUNT;
+    Ok(ShareModelHealthStatus {
+        state: if healthy { "healthy" } else { "degraded" }.into(),
+        // Keep the probe App/model: the card matches them against the
+        // current probe fingerprint. Only probe-less Shares show the request's.
+        app_type: status.app_type.or(evidence.last_app_type),
+        model: status.model.or(evidence.last_model),
+        health_fingerprint: status.health_fingerprint,
+        checked_at: Some(evidence.last_success_at),
+        stale_at: Some(
+            evidence
+                .last_success_at
+                .saturating_add(REQUEST_EVIDENCE_FRESH_SECS),
+        ),
+        status_code: None,
+        reason_code: if healthy {
+            REQUEST_VERIFIED_REASON
+        } else {
+            REQUEST_WARMING_REASON
+        }
+        .into(),
+        recent_results: vec!["success".into(); evidence.fresh_count.min(WARM_SUCCESS_COUNT)],
+        source: Some("request".into()),
+        latency_ms: None,
+    })
+}
+
+fn slot_status(
     conn: &Connection,
     share_id: &str,
     support: &ShareSupport,
@@ -459,7 +529,10 @@ pub(crate) fn current_status(
     status.checked_at = Some(latest.3);
     status.stale_at = Some(latest.3.saturating_add(FRESH_FOR_SECS));
     status.status_code = latest.2;
-    status.latency_ms = Some(latest.5);
+    // A request-verified slot has no probe latency to report.
+    status.latency_ms = (latest.4.as_deref()
+        != Some(super::request_health::REQUEST_VERIFIED_REASON))
+    .then_some(latest.5);
     status.recent_results = observations
         .iter()
         .map(|row| {

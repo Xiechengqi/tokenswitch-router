@@ -9,6 +9,8 @@ function reasonLabel(code?: string | null) {
     case "probe_succeeded":
     case "legacy_probe_succeeded":
       return "availability.ok";
+    case "request_verified":
+      return "availability.request";
     case "probe_degraded":
       return "availability.slow";
     case "provider_auth":

@@ -49,21 +49,31 @@ export function modelHealthPresentation(
   const slow = state === "degraded" && (status?.reasonCode === "probe_slow" || status?.reasonCode === "probe_degraded");
   const recovering = state === "degraded" && status?.reasonCode === "probe_recovering";
   const manualFailed = manual && (status?.reasonCode === "manual_probe_failed" || status?.reasonCode === "upstream_rate_limited");
+  // Successful requests stand in for the scheduled check: 1–2 recent
+  // successes are "verifying" (yellow), 3 are verified (green).
+  const warming = state === "degraded" && status?.reasonCode === "request_warming";
+  const requestVerified = state === "healthy" && status?.reasonCode === "request_verified";
+  const warmCount = warming ? `${Math.min(status?.recentResults?.length ?? 0, 3)}/3` : "";
+  const shownLabel = warming ? copy["dashboard.modelHealth.requestWarming"] : label;
   const detailLabel = state === "unknown"
     ? status?.reasonCode === "awaiting_probe" && !stale ? copy["dashboard.modelHealth.awaiting"] : label
     : [manual ? copy[manualFailed ? "dashboard.modelHealth.manualFailed" : "dashboard.modelHealth.manual"] : "", slow ? copy["dashboard.modelHealth.slow"] : "",
-        recovering ? copy["dashboard.modelHealth.recoveringShort"] : ""].filter(Boolean).join(" · ");
+        recovering ? copy["dashboard.modelHealth.recoveringShort"] : "",
+        warming ? `${copy["dashboard.modelHealth.requestWarmingShort"]} ${warmCount}` : "",
+        requestVerified ? copy["dashboard.modelHealth.requestVerified"] : ""].filter(Boolean).join(" · ");
   const title = [
-    label,
+    shownLabel,
     [status?.appType, status?.model].filter(Boolean).join(" · "),
     status?.statusCode ? `HTTP ${status.statusCode}` : "",
     status?.checkedAt ? formatDateTime(status.checkedAt * 1000, locale) : "",
     status?.reasonCode === "upstream_rate_limited" ? copy["dashboard.modelHealth.rateLimited"] : "",
     status?.reasonCode === "probe_recovering" ? copy["dashboard.modelHealth.recovering"] : "",
     manual ? copy[`dashboard.modelHealth.source.${status!.source as "server_manual" | "router_connection_test"}`] : "",
+    warming || requestVerified ? copy["dashboard.modelHealth.source.request"] : "",
+    warmCount,
     slow ? copy["dashboard.modelHealth.slow"] : "",
     Number.isSafeInteger(status?.latencyMs) && Number(status?.latencyMs) >= 0
       ? `${(Number(status?.latencyMs) / 1000).toFixed(2)}s` : "",
   ].filter(Boolean).join(" · ");
-  return { className: tones[state], state: state as keyof typeof tones, label, title, detailLabel };
+  return { className: tones[state], state: state as keyof typeof tones, label: shownLabel, title, detailLabel };
 }

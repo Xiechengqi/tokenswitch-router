@@ -303,3 +303,5 @@ separate and is not versioned here.
 | 0169 | `0169_client_notification_lanes.sql` | Independent installation and offline notification switches |
 | 0170 | `0170_client_owner_activation.sql` | Separate installation requests from confirmed Client owners |
 | 0171 | `0171_share_visibility.sql` | Personal Share discovery preference |
+| 0172 | `0172_client_lifecycle.sql` | Client lifecycle operations and pending file cleanup |
+| 0173 | `0173_share_request_health_evidence.sql` | Request-verified model health slots (`evidence_*` observation columns, superseded probe failures) and the cold-start request evidence table |

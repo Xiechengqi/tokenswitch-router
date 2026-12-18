@@ -1154,3 +1154,347 @@ async fn live_health_replacing_empty_epochs_preserves_replay_guards_without_rest
         .await;
     assert_eq!(f.live_at(Utc::now()).await.state, "healthy");
 }
+
+// ---- Request health evidence (`store::request_health`) ----
+
+fn request_evidence(at: i64, id: &str) -> request_health::RequestHealthEvidence {
+    request_health::RequestHealthEvidence {
+        share_id: "health-share".into(),
+        at,
+        request_id: id.into(),
+        app_type: Some("claude".into()),
+        model: Some("claude-sonnet".into()),
+        source: request_health::RequestHealthSource::RouterProxy,
+    }
+}
+
+impl Fixture {
+    async fn record_request(&self, at: i64, id: &str, now: i64) -> request_health::RecordOutcome {
+        let conn = self.store.conn.lock().await;
+        request_health::record_request_health_tx(&conn, &request_evidence(at, id), now, true)
+            .unwrap()
+    }
+
+    async fn status_at(&self, now: i64) -> ShareModelHealthStatus {
+        let conn = self.store.conn.lock().await;
+        model_health::current_status(
+            &conn,
+            "health-share",
+            &self.support,
+            &self.runtimes,
+            &self.bindings,
+            Utc.timestamp_opt(now, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn slot_row(
+        &self,
+        offset: i64,
+    ) -> (String, Option<String>, Option<String>, Option<String>) {
+        let slot = self.start + offset * 1800;
+        let conn = self.store.conn.lock().await;
+        conn.query_row(
+            "SELECT s.outcome, s.reason_code, o.evidence_kind, s.superseded_observation_id
+             FROM share_model_health_slots s
+             LEFT JOIN share_model_probe_observations o ON o.observation_id = s.observation_id
+             WHERE s.share_id='health-share' AND s.slot_start=?1",
+            params![slot],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn first_request_success_closes_the_slot_and_cold_epoch_warms_after_three() {
+    let f = Fixture::new().await;
+    let slot = f.start;
+    let outcome = f.record_request(slot + 60, "r1", slot + 61).await;
+    assert!(outcome.slot_written);
+    assert_eq!(outcome.settled_slot, Some(slot));
+    let (slot_outcome, reason, kind, superseded) = f.slot_row(0).await;
+    assert_eq!(slot_outcome, "success");
+    assert_eq!(reason.as_deref(), Some("request_verified"));
+    assert_eq!(kind.as_deref(), Some("request"));
+    assert_eq!(superseded, None);
+    // The scheduled probe cannot claim a closed slot.
+    let claim = f
+        .store
+        .claim_share_model_health_slot(
+            "health-share",
+            slot,
+            &f.epoch,
+            "codex",
+            "openai",
+            "server-test-model@low",
+            &format!("tokenswitch-router-cycle:utc-{slot}"),
+            slot + 1200,
+        )
+        .await
+        .unwrap();
+    assert!(claim.is_none());
+
+    // Cold epoch: one success is yellow, three are green.
+    let one = f.status_at(slot + 70).await;
+    assert_eq!(one.state, "degraded");
+    assert_eq!(one.reason_code, "request_warming");
+    assert_eq!(one.source.as_deref(), Some("request"));
+    // The probe App/model stay, so the card's fingerprint check still matches.
+    assert_eq!(one.app_type.as_deref(), Some("codex"));
+    assert_eq!(one.model.as_deref(), Some("server-test-model"));
+    // Duplicate request ids do not count twice.
+    f.record_request(slot + 80, "r1", slot + 81).await;
+    assert_eq!(f.status_at(slot + 90).await.recent_results.len(), 1);
+    f.record_request(slot + 100, "r2", slot + 101).await;
+    assert_eq!(f.status_at(slot + 110).await.state, "degraded");
+    f.record_request(slot + 120, "r3", slot + 121).await;
+    let three = f.status_at(slot + 130).await;
+    assert_eq!(three.state, "healthy");
+    assert_eq!(three.reason_code, "request_verified");
+    // Warmed: the slot rules take over, the request slot counts as success.
+    let conn = f.store.conn.lock().await;
+    assert!(request_health::epoch_is_warm(&conn, "health-share", &f.epoch).unwrap());
+}
+
+#[tokio::test]
+async fn cold_request_evidence_expires_after_sixty_five_minutes() {
+    let f = Fixture::new().await;
+    let slot = f.start;
+    f.record_request(slot + 60, "r1", slot + 61).await;
+    let expired = f.status_at(slot + 60 + 65 * 60).await;
+    assert_ne!(expired.source.as_deref(), Some("request"));
+}
+
+#[tokio::test]
+async fn request_success_overrides_a_failed_probe_and_keeps_the_failure_as_history() {
+    let f = Fixture::new().await;
+    f.push(0, "failed").await;
+    let failed_observation = {
+        let conn = f.store.conn.lock().await;
+        conn.query_row(
+            "SELECT observation_id FROM share_model_health_slots
+             WHERE share_id='health-share' AND slot_start=?1",
+            params![f.start],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(f.status(0).await.state, "degraded");
+    let outcome = f.record_request(f.start + 600, "r1", f.start + 601).await;
+    assert!(outcome.slot_written);
+    let (slot_outcome, _, kind, superseded) = f.slot_row(0).await;
+    assert_eq!(slot_outcome, "success");
+    assert_eq!(kind.as_deref(), Some("request"));
+    assert_eq!(superseded.as_deref(), Some(failed_observation.as_str()));
+    // The probe ran, so the epoch is warm and normal slot rules apply.
+    let status = f.status_at(f.start + 610).await;
+    assert_eq!(status.state, "healthy");
+    assert_eq!(status.reason_code, "request_verified");
+    // Retention keeps the superseded probe observation.
+    f.store
+        .prune_share_model_health_slots(f.start)
+        .await
+        .unwrap();
+    let conn = f.store.conn.lock().await;
+    let kept: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_model_probe_observations WHERE observation_id=?1)",
+            params![failed_observation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn a_late_probe_result_is_kept_as_history_without_reopening_the_slot() {
+    let f = Fixture::new().await;
+    f.push(0, "success").await;
+    let claim = f.claim(1).await;
+    let slot = f.start + 1800;
+    f.record_request(slot + 30, "r1", slot + 31).await;
+    let mut late = health_result("failed", slot + 40);
+    late.source = format!("tokenswitch-router-cycle:utc-{slot}");
+    let applied = f
+        .store
+        .finish_share_model_health_slot("health-share", slot, &claim, late)
+        .await
+        .unwrap();
+    assert!(!applied);
+    let (slot_outcome, _, kind, displaced) = f.slot_row(1).await;
+    assert_eq!(slot_outcome, "success");
+    assert_eq!(kind.as_deref(), Some("request"));
+    // The probe that was in flight is kept and marks the epoch as probed.
+    assert_eq!(displaced, Some(format!("{:064x}", slot + 40)));
+    {
+        let conn = f.store.conn.lock().await;
+        let kept: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM share_model_probe_observations
+                 WHERE observation_id=?1 AND evidence_kind='probe')",
+                params![format!("{:064x}", slot + 40)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(kept);
+    }
+    // A second success in the settled slot changes nothing.
+    let again = f.record_request(slot + 50, "r2", slot + 51).await;
+    assert!(!again.slot_written);
+    assert_eq!(again.settled_slot, Some(slot));
+}
+
+#[tokio::test]
+async fn request_evidence_only_settles_current_or_recent_slots() {
+    let f = Fixture::new().await;
+    let slot = f.start;
+    // Previous slot, still inside the late-log grace.
+    let late = f.record_request(slot + 1700, "r1", slot + 1800 + 600).await;
+    assert!(late.slot_written);
+    // Fresh (under 65 minutes) but past the 15-minute late-log grace of its
+    // slot: counted for the display only, slot untouched.
+    let too_late = f.record_request(slot + 1800 + 100, "r2", slot + 5000).await;
+    assert!(!too_late.slot_written);
+    assert_eq!(too_late.settled_slot, None);
+    let conn = f.store.conn.lock().await;
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM share_model_health_slots
+             WHERE share_id='health-share' AND slot_start=?1",
+            params![slot + 1800],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn disabled_slot_evidence_still_feeds_the_cold_display() {
+    let f = Fixture::new().await;
+    let slot = f.start;
+    {
+        let conn = f.store.conn.lock().await;
+        let outcome = request_health::record_request_health_tx(
+            &conn,
+            &request_evidence(slot + 60, "r1"),
+            slot + 61,
+            false,
+        )
+        .unwrap();
+        assert!(!outcome.slot_written);
+        let slots: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM share_model_health_slots WHERE share_id='health-share'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(slots, 0);
+    }
+    assert_eq!(f.status_at(slot + 70).await.reason_code, "request_warming");
+    // Reaching three warms the epoch, but with no slot rows the card stays
+    // green from the requests instead of falling back to gray.
+    for (at, id) in [(slot + 80, "r2"), (slot + 90, "r3")] {
+        let conn = f.store.conn.lock().await;
+        request_health::record_request_health_tx(&conn, &request_evidence(at, id), at + 1, false)
+            .unwrap();
+    }
+    let green = f.status_at(slot + 100).await;
+    assert_eq!(green.state, "healthy");
+    assert_eq!(green.reason_code, "request_verified");
+}
+
+#[tokio::test]
+async fn share_without_a_probe_uses_request_evidence_for_its_card() {
+    let f = Fixture::new().await;
+    insert_share(
+        &f.store,
+        "health-installation",
+        "plain-share",
+        "plain-sub",
+        "active",
+    )
+    .await;
+    let now = Utc::now().timestamp();
+    for (offset, id) in [(30, "a"), (20, "b"), (10, "c")] {
+        let mut evidence = request_evidence(now - offset, id);
+        evidence.share_id = "plain-share".into();
+        let conn = f.store.conn.lock().await;
+        let outcome =
+            request_health::record_request_health_tx(&conn, &evidence, now, true).unwrap();
+        // No probe epoch: nothing to close.
+        assert!(!outcome.slot_written);
+    }
+    let conn = f.store.conn.lock().await;
+    let status = model_health::current_status(
+        &conn,
+        "plain-share",
+        &ShareSupport::default(),
+        &ShareAppRuntimes::default(),
+        &BTreeMap::new(),
+        Utc.timestamp_opt(now, 0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status.state, "healthy");
+    assert_eq!(status.reason_code, "request_verified");
+    assert_eq!(status.recent_results.len(), 3);
+}
+
+#[tokio::test]
+async fn inactive_share_records_no_request_evidence() {
+    let f = Fixture::new().await;
+    {
+        let conn = f.store.conn.lock().await;
+        conn.execute(
+            "UPDATE shares SET share_status='paused' WHERE share_id='health-share'",
+            [],
+        )
+        .unwrap();
+    }
+    let outcome = f.record_request(f.start + 60, "r1", f.start + 61).await;
+    assert_eq!(outcome, request_health::RecordOutcome::default());
+}
+
+#[test]
+fn server_logs_count_only_completed_successes() {
+    let base = test_share_request_log_entry("req", "health-share", 1_000);
+    assert!(request_health::server_log_evidence(&base).is_some());
+    let mut health_check = base.clone();
+    health_check.is_health_check = true;
+    assert!(request_health::server_log_evidence(&health_check).is_some());
+    let mut failed = base.clone();
+    failed.status_code = 429;
+    assert!(request_health::server_log_evidence(&failed).is_none());
+    let mut pending = base.clone();
+    pending.usage_state = "pending".into();
+    assert!(request_health::server_log_evidence(&pending).is_none());
+    let mut open_stream = base.clone();
+    open_stream.is_streaming = true;
+    assert!(request_health::server_log_evidence(&open_stream).is_none());
+    let mut completed_stream = open_stream.clone();
+    completed_stream.stream_status = Some("completed".into());
+    assert!(request_health::server_log_evidence(&completed_stream).is_some());
+    let mut cancelled = completed_stream.clone();
+    cancelled.stream_status = Some("client_cancelled".into());
+    assert!(request_health::server_log_evidence(&cancelled).is_none());
+    let mut terminal_failed = base.clone();
+    terminal_failed.service_terminal = Some(crate::models::ShareServiceTerminal {
+        outcome: "upstream_error".into(),
+        failure_kind: None,
+        completed_at_ms: 1_001_000,
+    });
+    assert!(request_health::server_log_evidence(&terminal_failed).is_none());
+    let mut terminal_ok = base;
+    terminal_ok.service_terminal = Some(crate::models::ShareServiceTerminal {
+        outcome: "success".into(),
+        failure_kind: None,
+        completed_at_ms: 1_005_000,
+    });
+    assert_eq!(
+        request_health::server_log_evidence(&terminal_ok)
+            .unwrap()
+            .at,
+        1_005
+    );
+}

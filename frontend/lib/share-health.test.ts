@@ -105,3 +105,17 @@ test("market identity richness cannot mask authoritative health or an enabled Ap
   listing.supportedApps = ["claude"];
   assert.match(marketProviderStatusView(listing, "en", labels).toneClassName, /bg-emerald-50/);
 });
+
+test("successful requests warm a cold Share: 1–2 verifying (amber), 3 verified (green)", () => {
+  const warming = modelHealthPresentation(status({ state: "degraded", reasonCode: "request_warming", source: "request",
+    statusCode: undefined, recentResults: ["success"] }), "zh-CN", now);
+  assert.match(warming.className, /bg-amber-50/);
+  assert.equal(warming.label, "已有成功请求，验证中");
+  assert.match(warming.detailLabel, /验证中 1\/3/);
+  assert.match(warming.title, /由成功请求验证/);
+  const verified = modelHealthPresentation(status({ state: "healthy", reasonCode: "request_verified", source: "request",
+    statusCode: undefined, recentResults: ["success", "success", "success"] }), "en", now);
+  assert.match(verified.className, /bg-emerald-50/);
+  assert.match(verified.detailLabel, /Verified by requests/);
+  assert.doesNotMatch(verified.detailLabel, /3\/3/);
+});

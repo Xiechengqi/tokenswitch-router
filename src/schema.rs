@@ -563,6 +563,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (171, include_str!("../schema/0171_share_visibility.sql")),
     (172, include_str!("../schema/0172_client_lifecycle.sql")),
+    (
+        173,
+        include_str!("../schema/0173_share_request_health_evidence.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1469,7 +1473,8 @@ mod tests {
     // Migration 164 stores Client rental milestones.
     // Migration 165 adds Free Share policy, user blocks and events.
     // Migration 172 adds Client lifecycle operations and pending file cleanup.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 353;
+    // Migration 173 adds the Share request health evidence table.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 354;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

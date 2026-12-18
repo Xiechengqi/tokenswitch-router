@@ -989,11 +989,22 @@ impl Drop for RecentTrafficGuard {
     }
 }
 
+#[derive(Clone)]
+struct HealthEvidenceStore(AppStore);
+
+impl std::fmt::Debug for HealthEvidenceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HealthEvidenceStore")
+    }
+}
+
 /// Records a lightweight LLM metric row when a share API proxy request ends.
 /// Server-side log sync may later enrich the same `request_id` with token usage.
 #[derive(Debug)]
 struct ShareLlmProxyMetricsGuard {
     metrics: Arc<MetricsRegistry>,
+    /// A completed 2xx request is Share health evidence (`store::request_health`).
+    health_store: HealthEvidenceStore,
     request_id: String,
     share_id: String,
     subdomain: String,
@@ -1117,6 +1128,22 @@ impl Drop for ShareLlmProxyMetricsGuard {
             self.terminal
         };
         let success = self.status < 400 && matches!(terminal, None | Some("completed" | "success"));
+        if success && (200..300).contains(&self.status) {
+            let store = self.health_store.0.clone();
+            let evidence = crate::store::request_health::RequestHealthEvidence {
+                share_id: self.share_id.clone(),
+                at: ended_at,
+                request_id: self.request_id.clone(),
+                app_type: self.app_type.clone(),
+                model: None,
+                source: crate::store::request_health::RequestHealthSource::RouterProxy,
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    store.record_share_request_health(evidence).await;
+                });
+            }
+        }
         self.metrics.record_llm_request(LlmRequestMetric {
             evidence: crate::metrics::models::ServiceEvidence {
                 ended_at: Some(ended_at),
@@ -1195,6 +1222,7 @@ fn share_llm_proxy_metrics_guard(
     state.metrics.llm_started();
     Some(ShareLlmProxyMetricsGuard {
         metrics: state.metrics.clone(),
+        health_store: HealthEvidenceStore(state.store.clone()),
         request_id,
         share_id,
         subdomain: route.subdomain.clone(),

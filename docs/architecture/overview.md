@@ -403,7 +403,7 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `route health probe` | 30s | 隧道连通性探测（`/_share-router/health`） |
 | `Share runtime refresh` | 5min | share 运行时快照刷新 |
 | `Share catalog refresh` | 30s | 维护最近一小时内被读取过、且所属 Share 在线的 Claude／Codex／Gemini 模型目录缓存 |
-| `Share model health` | 30s 唤醒 | 按 UTC 半小时槽领取并执行模型健康探测 |
+| `Share model health` | 30s 唤醒 | 按 UTC 半小时槽领取并执行模型健康探测；槽内已有成功请求的 Share 不探测，已预热的 epoch 延后到槽开始 20 分钟后才领取（[请求验证](protocol.md#81-连通性与模型健康是两套信号)） |
 | `Share listing usage rollup` | 1h | 重建 Share 挂牌用量汇总 |
 | `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
 | `Share request log recovery` | 15s | 从在线 Client 补拉缺失的 Share 请求日志 |

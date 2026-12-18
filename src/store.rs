@@ -120,6 +120,7 @@ pub(crate) mod model_filters;
 pub(crate) mod model_health;
 pub(crate) mod password_auth;
 pub(crate) mod process_operations;
+pub(crate) mod request_health;
 pub(crate) mod share_availability;
 pub(crate) mod share_error_history;
 pub(crate) mod share_protection;
@@ -1065,6 +1066,8 @@ pub struct AppStore {
     /// process-global so it always matches this store's database.
     pricing_catalog: Arc<StdRwLock<Arc<crate::model_price_catalog::PricingCatalog>>>,
     requested_model_blocks: Arc<StdRwLock<Arc<RequestedModelBlockSnapshot>>>,
+    /// Throttles request health evidence writes (see `store::request_health`).
+    request_health: Arc<request_health::RequestHealthCache>,
 }
 
 type RequestedModelBlockSnapshot = HashMap<String, HashMap<String, HashSet<String>>>;
@@ -1914,6 +1917,7 @@ impl AppStore {
             market_fx_rate: Arc::new(StdRwLock::new(market_fx_rate)),
             pricing_catalog: Arc::new(StdRwLock::new(pricing_catalog)),
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(requested_model_blocks))),
+            request_health: Arc::default(),
         })
     }
 
@@ -2195,6 +2199,7 @@ impl AppStore {
                 crate::model_price_catalog::PricingCatalog::default(),
             ))),
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(HashMap::new()))),
+            request_health: Arc::default(),
         })
     }
 
@@ -13416,6 +13421,7 @@ impl AppStore {
             ));
         }
         let mut acks = Vec::with_capacity(input.logs.len());
+        let mut health_evidence = Vec::new();
         #[cfg(test)]
         let mut accepted_logs = Vec::with_capacity(input.logs.len());
         for mut log in input.logs {
@@ -13468,6 +13474,9 @@ impl AppStore {
                 request_id: log.request_id.clone(),
                 usage_revision: log.usage_revision,
             });
+            if let Some(evidence) = request_health::server_log_evidence(&log) {
+                health_evidence.push(evidence);
+            }
             if upsert_share_request_log_tx(&tx, &input.installation_id, log.clone())? {
                 if self.metrics_enabled
                     && let Some(metric) = crate::metrics::share_metric(&log)
@@ -13481,6 +13490,10 @@ impl AppStore {
         tx.commit().map_err(|e| {
             AppError::Internal(format!("commit request log batch sync failed: {e}"))
         })?;
+        drop(conn);
+        // Any completed upstream request, health checks included, is evidence.
+        self.record_share_request_health_batch(health_evidence)
+            .await;
         Ok(ShareRequestLogBatchSyncResult {
             acks,
             #[cfg(test)]
@@ -16470,6 +16483,36 @@ impl AppStore {
                 AppError::Internal(format!("finish Share model health slot failed: {error}"))
             })?;
         if changed == 0 {
+            // A successful request may have closed this slot while the probe
+            // ran (`store::request_health` keeps the claim token). The slot
+            // stays request-verified; the probe result is kept as history and
+            // still marks the epoch as probed.
+            if result.observation_id.is_some() {
+                let displaced = tx
+                    .execute(
+                        "UPDATE share_model_health_slots
+                         SET superseded_observation_id = ?4, updated_at = ?5
+                         WHERE share_id = ?1 AND slot_start = ?2 AND claim_token = ?3
+                           AND status = 'success' AND outcome = 'success'
+                           AND reason_code = ?6 AND superseded_observation_id IS NULL",
+                        params![
+                            share_id,
+                            slot_start,
+                            claim_token,
+                            result.observation_id,
+                            Utc::now().timestamp(),
+                            request_health::REQUEST_VERIFIED_REASON,
+                        ],
+                    )
+                    .map_err(|error| {
+                        AppError::Internal(format!(
+                            "keep displaced model probe result failed: {error}"
+                        ))
+                    })?;
+                if displaced > 0 {
+                    record_share_model_probe_observation_tx(&tx, slot_start, &result)?;
+                }
+            }
             tx.commit().map_err(|error| {
                 AppError::Internal(format!("commit stale model health result failed: {error}"))
             })?;
@@ -16540,6 +16583,8 @@ impl AppStore {
                 OR NOT EXISTS(
                     SELECT 1 FROM share_model_health_slots slots
                     WHERE slots.observation_id = share_model_probe_observations.observation_id
+                       OR slots.superseded_observation_id
+                          = share_model_probe_observations.observation_id
                 )",
             params![before],
         )

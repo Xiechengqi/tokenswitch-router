@@ -722,6 +722,14 @@ Server 与 Router 内置相同固定顺序,不能人工选择。选择仅限 Sha
 
 `cycleId` 是确定性的 `utc-{slot_start}`。Server 按 Provider 运行时去重执行,一次实际探测可以投影到多个 Share；相同 cycle 的 HTTP 重试复用 health fingerprint 完全相同且内容稳定的 Provider 结果。Router 主调度,Server 自己的半小时 Provider scheduler 兜底,最近 45 分钟已有相同 health fingerprint 的 Router cycle 时跳过对应 Provider。本地先执行时,Router batch 在同一 Provider 锁内复用同 UTC 槽、同 fingerprint 的原始 scheduled 结果,保留测试时间、状态和重试次数；手动测试和确认结果不替换已固定的 cycle 结果。本地日志来源仍为本地,Router cycle 投影记录不会把原始来源伪造成 Router 实测。Server 有活跃 Share 的 Bundle 不再额外检查 Share 未使用的代表接口,无活跃 Share 时按同一优先级检查 Bundle 的一个代表 App。旧 `testApp` 仅供兼容,不控制自动调度。既有同接口重试与瞬态失败确认可能额外发起请求；该策略不承诺消除上游全局限流。历史其他 App 的健康记录不删除。
 
+**请求验证代替探测**（迁移 173，`src/store/request_health.rs`）。经过 Share 并真正到达上游的任一成功请求都是该 Share 的健康证据：不限 App、模型、绑定账号和调用方，用户请求、Router 连接测试和 Server 手动测试都算；模型目录、健康端点、`count_tokens` 等本地应答不算。成功指 2xx 且流正常结束（Router 代理观测为 `completed`/`success`，或非流式响应完整发出；Server 同步日志须非 pending/interrupted、流状态为完成且 `serviceTerminal` 若存在为 `success`）。证据有两个来源：Router 代理在请求结束时直接记录（`router_proxy`），以及 Server 签名同步的 Share 请求日志（`server_log`，覆盖 Router 看不到逐轮结果的 Responses WebSocket 等）。
+
+- 本槽内第一次成功即把该槽写成 `outcome=success`、`reason_code=request_verified` 的槽位，对应 observation 的 `evidence_kind=request`，并记录 `evidence_source/evidence_request_id/evidence_app_type/evidence_model`。observation 的 App、Provider、模型和 fingerprint 字段沿用该槽 epoch 的探测目标，以便现有 epoch 匹配；真实请求的 App 与模型只在 `evidence_*` 列中，展示时必须注明「请求验证」。
+- 已判成功的槽不再被 claim，之后的上游失败也不重开该槽。请求在探测进行中关闭该槽时保留原 claim token：探测结果回来后不改槽位结论，但其 observation 记入 `superseded_observation_id` 作为历史，并使 epoch 视为已探测。本槽探测已失败、之后又出现成功时同样改判为成功，原失败 observation 记入该列并随保留期保存。Server 日志晚到时，上一槽在结束后 15 分钟内仍可被改判。请求 observation 按容量池与槽共享（与探测 observation 同口径），供应商排名不会因同一账号下的多个 Share 重复计数。
+- 调度：epoch「已预热」（有任一探测 observation，含被改判的失败，或请求证据曾达到 3 次）时，Router 等到 `slot_start + TOKENSWITCH_ROUTER_SHARE_HEALTH_PROBE_DEFER_SECS`（默认 1200，上限 1380）仍无成功才 claim 探测；未预热的 epoch 立即探测。`TOKENSWITCH_ROUTER_SHARE_HEALTH_REQUEST_EVIDENCE=false` 关闭请求槽位并恢复槽开头探测，冷启动展示计数仍保留。
+- 冷启动展示：epoch 未预热、已预热但没有当前槽位证据（未写槽、过期或等待中），或 Share 没有可执行探针时，`modelHealthStatus` 改由最近 65 分钟内的成功请求决定：1–2 次为 `degraded`/`request_warming`（黄），3 次及以上为 `healthy`/`request_verified`（绿），`source=request`，`recentResults` 为计数，`checkedAt` 为最近一次成功；`appType/model` 仍为代表探测目标（以便卡片按当前 fingerprint 匹配），只有无探针的 Share 显示请求的 App 与模型。计数按 epoch（无探针时按 Share `config_revision`）隔离，配置切换即清零。用户请求失败不会把卡片变红。
+- 请求验证槽位计入 24 小时时间线（公开原因 `request_verified`）、SLA 日历和供应商排名，与成功探测同口径。
+
 v2 每条结果必须携带 `observationId`、`outcome`、`failureDomain`、`reasonCode`、`evidenceScope=provider_runtime` 与 `evidenceVersion=2`。`observationId` 是 installation、cycle、App、Provider 和 health fingerprint 的稳定 SHA-256；Router 会重新计算,并严格匹配 App、Provider、`requestedModel`、`actualModel`、模型策略和 health fingerprint。`actualModel` 在固定上游策略下是固定上游模型,在透传策略下是 probe 的 wire model。一次 Provider observation 只写入 `share_model_probe_observations` 一次,各 Share 槽只保存其投影。相同 ID 的状态、时间、模型、延迟或故障分类发生漂移时整笔投影回滚。
 
 故障域固定为:上游/网络/限流属于 `upstream`,账户额度阻断属于 `quota`,鉴权、模型名和 Provider 协议配置属于 `provider_config`,隧道与控制请求属于 `control_transport`,Router 编解码/校验/持久化属于 `router_monitor`,无法稳定分类才使用 `unknown`。前三类是已实际观察到的上游侧失败；后两类没有观察到 Provider,必须写成 `outcome=unobserved` 并计入 monitoring gap,不得伪装成上游失败。v1 回退结果标为 `share_legacy`/`evidenceVersion=1`,继续展示但不得用于供应商信誉、SLA、退款或结算。
@@ -730,7 +738,7 @@ v2 每条结果必须携带 `observationId`、`outcome`、`failureDomain`、`rea
 
 点击卡片后按需请求 `GET /v1/shares/:share_id/availability`。返回 `slotMinutes=30`、与列表同口径的 `summary` 和按时间升序排列的 48 个 `slots`。每个时段包括 Unix 秒 `startAt` 和 `state`。正常与慢响应成功分别为 `success`、`degraded`，模型失败与确认离线分别为 `failure`、`offline`，监测缺口为 `gap`，监测范围外为 `inactive`。仅最后两类不进入可用率分母。按记录提供代表模型 `model`、Unix 秒 `checkedAt`、公开原因分类 `reasonCode`、HTTP `statusCode` 和正值 `latencyMs`，不返回原始错误或供应商账号。界面按浏览器本地时间展示时段。
 
-Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `availability24h`。它描述代表接口的历史抽样可用性，不能推断所有接口、模型或某次请求一定可用。只复用已有周期探测，手动测试不进入历史统计。窗口按 UTC 半小时对齐，当前槽取得最终模型成功或失败时纳入，否则取此前 48 个已结束槽。窗口内仅纳入落在资格 epoch 的时段，且仅采信同一 Share、同一 epoch 的结果。配置切换保留旧时段并标记 `mixedEpoch`，`probeApp/probeModel` 显示最近的探测配置。
+Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `availability24h`。它描述代表接口的历史抽样可用性，不能推断所有接口、模型或某次请求一定可用。只复用已有周期探测与请求验证槽位，手动测试不进入历史统计。窗口按 UTC 半小时对齐，当前槽取得最终模型成功或失败时纳入，否则取此前 48 个已结束槽。窗口内仅纳入落在资格 epoch 的时段，且仅采信同一 Share、同一 epoch 的结果。配置切换保留旧时段并标记 `mixedEpoch`，`probeApp/probeModel` 显示最近的探测配置。
 
 - `expectedChecks` 为应测时段 E。模型探测成功 S 含慢响应成功，失败 F 包含鉴权、配置、额度等已确认失败。
 - 缺少模型结果的已结束时段，至少有 24 个有效隧道观测分钟且其中至少 90% 明确为 `route_offline`，才记为确认离线 R。其他缺失记为监测缺口，不把控制面故障归为模型失败。

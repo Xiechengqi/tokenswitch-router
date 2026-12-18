@@ -202,6 +202,17 @@ pub async fn run_cycle(
         let Some(selected) = selected else {
             continue;
         };
+        if probe_waits_for_request_evidence(
+            store,
+            &target.share_id,
+            &probe_epoch_id,
+            slot_start,
+            now.timestamp(),
+        )
+        .await
+        {
+            continue;
+        }
         let prepared = PreparedTarget {
             target,
             selected,
@@ -1071,6 +1082,43 @@ fn select_app(target: &ShareRouteTarget) -> Option<SelectedApp> {
     })
 }
 
+/// A warm epoch probes only when no request proved the slot healthy by
+/// `slot_start + probe_defer_secs`; a request success closes the slot itself
+/// (`store::request_health`), after which the claim is a no-op. A cold epoch
+/// (no probe evidence yet) is probed at once.
+async fn probe_waits_for_request_evidence(
+    store: &AppStore,
+    share_id: &str,
+    probe_epoch_id: &str,
+    slot_start: i64,
+    now: i64,
+) -> bool {
+    let settings = crate::store::request_health::settings();
+    if !request_evidence_defers(settings, slot_start, now) {
+        return false;
+    }
+    match store
+        .share_model_probe_epoch_is_warm(share_id, probe_epoch_id)
+        .await
+    {
+        Ok(warm) => warm,
+        Err(error) => {
+            tracing::warn!(share_id, %error, "read Share probe epoch warmth failed");
+            false
+        }
+    }
+}
+
+fn request_evidence_defers(
+    settings: crate::store::request_health::RequestHealthSettings,
+    slot_start: i64,
+    now: i64,
+) -> bool {
+    settings.slots_enabled
+        && settings.probe_defer_secs > 0
+        && now < slot_start.saturating_add(settings.probe_defer_secs)
+}
+
 fn floor_slot(timestamp: i64) -> i64 {
     timestamp.div_euclid(SLOT_SECONDS) * SLOT_SECONDS
 }
@@ -1139,6 +1187,29 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn warm_epochs_wait_for_request_evidence_until_the_defer_offset() {
+        use crate::store::request_health::RequestHealthSettings;
+        let on = RequestHealthSettings {
+            slots_enabled: true,
+            probe_defer_secs: 1200,
+        };
+        let slot = 1_800 * 100;
+        assert!(request_evidence_defers(on, slot, slot));
+        assert!(request_evidence_defers(on, slot, slot + 1199));
+        assert!(!request_evidence_defers(on, slot, slot + 1200));
+        let off = RequestHealthSettings {
+            slots_enabled: false,
+            ..on
+        };
+        assert!(!request_evidence_defers(off, slot, slot));
+        let immediate = RequestHealthSettings {
+            probe_defer_secs: 0,
+            ..on
+        };
+        assert!(!request_evidence_defers(immediate, slot, slot));
     }
 
     fn claimed_probed_target() -> ClaimedTarget {

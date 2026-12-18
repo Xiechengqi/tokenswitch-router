@@ -1601,7 +1601,7 @@ export type ShareModelHealthStatus = {
   statusCode?: number;
   reasonCode: string;
   recentResults: string[];
-  source?: "periodic" | "server_manual" | "router_connection_test";
+  source?: "periodic" | "server_manual" | "router_connection_test" | "request";
   latencyMs?: number;
 };
 
