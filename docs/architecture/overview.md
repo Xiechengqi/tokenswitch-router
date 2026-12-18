@@ -297,7 +297,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ### Agent 识别
 
-统一模型入口按请求行与请求头识别 Agent CLI（`src/agent_detect/`）：显式头 `x-tokenswitch-agent`（转发前移除）、保留路径前缀 `/agent/<key>/` 或规则指纹。识别结果只是路由偏好，用于选择同一用户的规则组，不是授权边界；每次请求照常重新鉴权。Owner 模式决定指纹结果是否参与路由，由后台任务每 10 秒刷新。
+统一模型入口按请求行与请求头识别 Agent CLI（`src/agent_detect/`，已知 Agent 与指纹见 [agent-routing.md](agent-routing.md)）：显式头 `x-tokenswitch-agent`（转发前移除）、保留路径前缀 `/agent/<key>/` 或规则指纹。识别结果只是路由偏好，用于选择同一用户的规则组，不是授权边界；每次请求照常重新鉴权。Owner 模式决定指纹结果是否参与路由，由后台任务每 10 秒刷新。
 
 ---
 

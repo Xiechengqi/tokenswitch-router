@@ -40,6 +40,7 @@ pub(super) fn fingerprint(
         agy(user_agent, app_type, path_template, headers),
         opencode(user_agent, headers),
         pi(user_agent, headers),
+        freehand(user_agent, app_type, path_template, headers),
     ]
     .into_iter()
     .flatten()
@@ -342,6 +343,56 @@ fn pi(user_agent: &str, headers: &impl HeaderView) -> Option<RuleMatch> {
             "x-stainless-lang".into(),
             "x-stainless-runtime".into(),
         ],
+    })
+}
+
+/// FreeHand, OpenAI-compatible calls only. Its own urllib requests send exactly
+/// `freehand/<ver>` (`clients/freehand@f0e2395f46d0:src/freehand/runtime/agent.py:75,715`,
+/// `src/freehand/runtime/providers.py:694-697`) with no SDK headers: Responses
+/// (`providers.py:328-339`, `session_id` at `:336-338` unless `prompt_cache_key`
+/// is off), Chat Completions for `gemini-` models (`providers.py:1038-1047`,
+/// `src/freehand/session.py:205-218`). The model list (`session.py:441-442`)
+/// uses `runtime/auth.py:36-40,122-123`, whose UA is a bare `freehand` when the
+/// package metadata is missing, plus `Accept: application/json`. Claude models go
+/// through the Anthropic Python SDK, whose headers do not name FreeHand, so the
+/// `claude` protocol is never matched here.
+fn freehand(
+    user_agent: &str,
+    app_type: Option<&str>,
+    path_template: &str,
+    headers: &impl HeaderView,
+) -> Option<RuleMatch> {
+    if app_type != Some("codex") || headers.has_header_prefix("x-stainless-") {
+        return None;
+    }
+    let versioned = user_agent.strip_prefix("freehand/").is_some_and(|version| {
+        semver_prefix(version)
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    });
+    let variant = match path_template {
+        "/v1/responses" if versioned => "responses",
+        "/v1/chat/completions" if versioned => "chat",
+        "/v1/models"
+            if (versioned || user_agent == "freehand")
+                && value(headers, "accept") == Some("application/json") =>
+        {
+            "models"
+        }
+        _ => return None,
+    };
+    let mut signals = vec!["user-agent:freehand".to_string(), "protocol-path".into()];
+    if variant == "models" {
+        signals.push("accept".into());
+    }
+    if headers.has_header("session_id") {
+        signals.push("session_id".into());
+    }
+    Some(RuleMatch {
+        agent: AgentKey::FreeHand,
+        variant: Some(variant.into()),
+        signals,
     })
 }
 

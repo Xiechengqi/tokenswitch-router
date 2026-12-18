@@ -107,3 +107,14 @@ test("Buddy clients use distinct OpenAI Chat gateway bases", () => {
   assert.equal(work.code, entry + "/agent/workbuddy/v1");
   assert.deepEqual([code.protocol, work.protocol], ["codex", "codex"]);
 });
+
+test("FreeHand uses its gateway config with a /v1 base under its prefix", () => {
+  const [freehand] = agentAccessSnippets("freehand", entry);
+  assert.equal(freehand.baseUrl, entry + "/agent/freehand/v1");
+  assert.equal(freehand.protocol, "codex");
+  assert.deepEqual(freehand.notes, ["freehandGateway"]);
+  assert.deepEqual(JSON.parse(freehand.code), {
+    gateway: { api_base: entry + "/agent/freehand/v1", api_key_env: "TOKENSWITCH_API_KEY" },
+    model: "<MODEL>",
+  });
+});

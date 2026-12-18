@@ -305,3 +305,4 @@ separate and is not versioned here.
 | 0171 | `0171_share_visibility.sql` | Personal Share discovery preference |
 | 0172 | `0172_client_lifecycle.sql` | Client lifecycle operations and pending file cleanup |
 | 0173 | `0173_share_request_health_evidence.sql` | Request-verified model health slots (`evidence_*` observation columns, superseded probe failures) and the cold-start request evidence table |
+| 0174 | `0174_freehand_agent_layer.sql` | Adds the `freehand` Agent key to the routing layer, routing Agent settings and capture signature CHECK constraints (same rebuild as 0167) |

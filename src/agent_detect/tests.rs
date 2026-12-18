@@ -487,3 +487,34 @@ fn display_agent_detects_direct_requests_and_ignores_bad_declarations() {
         None
     );
 }
+
+#[test]
+fn freehand_records_session_affinity_only_as_a_signal() {
+    let ua = ("user-agent", "freehand/0.1.5");
+    let with_session = detect(
+        None,
+        "codex",
+        "/v1/responses",
+        &[ua, ("session_id", "3f2a8c1e-5b7d-4e9a-8c21-6d4f0b9a7e13")],
+    )
+    .unwrap();
+    assert_eq!(with_session.agent, Some(AgentKey::FreeHand));
+    assert_eq!(with_session.variant.as_deref(), Some("responses"));
+    assert!(with_session.signals.contains(&"session_id".to_string()));
+    // The value is never copied into the signals.
+    assert!(
+        !with_session
+            .signals
+            .iter()
+            .any(|signal| signal.contains("3f2a8c1e"))
+    );
+
+    let without = detect(None, "codex", "/v1/responses", &[ua]).unwrap();
+    assert_eq!(without.agent, Some(AgentKey::FreeHand));
+    assert!(!without.signals.contains(&"session_id".to_string()));
+
+    // Claude models go through the Anthropic SDK and stay unidentified.
+    let claude = detect(None, "claude", "/v1/messages", &[ua]).unwrap();
+    assert_eq!(claude.agent, None);
+    assert!(!claude.conflict);
+}

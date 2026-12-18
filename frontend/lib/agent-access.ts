@@ -27,7 +27,7 @@ export type AgentAccessForm = "path" | "header";
 export type AgentAccessVersionSegment = "none" | "v1" | "v1beta";
 export type AgentAccessLanguage = "shell" | "toml" | "json" | "text";
 /** Notes the UI translates (`modelHub.agent.access.note.*`). */
-export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "agyGeminiSettings" | "buddyChat";
+export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "agyGeminiSettings" | "buddyChat" | "freehandGateway";
 
 export type AgentAccessSnippet = {
   /** Stable across renders, e.g. `pi:path:anthropic-messages`. */
@@ -246,6 +246,16 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
   workbuddy: () => [{
     form: "path", protocol: "codex", variant: "WorkBuddy", file: "Base URL",
     language: "text", versionSegment: "v1", notes: ["buddyChat"], render: base => base,
+  }],
+  // FreeHand's gateway mode (docs/gateway.md upstream): one OpenAI base with
+  // `/v1`; it calls `/responses`, `/chat/completions` and `/models` under it.
+  freehand: () => [{
+    form: "path", protocol: "codex", variant: "FreeHand gateway", file: "~/.freehand/config.json",
+    language: "json", versionSegment: "v1", notes: ["freehandGateway"],
+    render: base => json({
+      gateway: { api_base: base, api_key_env: AGENT_ACCESS_API_KEY_ENV },
+      model: AGENT_ACCESS_MODEL_PLACEHOLDER,
+    }),
   }],
 };
 

@@ -1,6 +1,8 @@
 // Logos for the recognised Agent CLIs. Pure data, no React: runs under
 // `tsx --test`. Six marks reuse the audited provider catalog; Antigravity and
-// pi are not providers, so their marks are frozen here. Every inline mark draws in
+// pi are not providers, so their marks are frozen here. FreeHand's multicolour
+// mark is a static file drawn with <img>: its gradient ids would collide if the
+// SVG were inlined more than once on a page. Every inline mark draws in
 // `currentColor`, so it sits quietly in dense rows; an Agent whose brand is
 // a colour (Claude's orange) also carries that colour from the catalog.
 import catalog from "./generated/provider-presentation.json";
@@ -39,6 +41,12 @@ const FROZEN_SVG_BY_AGENT: Partial<Record<AgentKey, string>> = {
   pi: PI_SVG,
 };
 
+// Unmodified microsoft/FreeHand `src/freehand/web/favicon.svg` (MIT), see
+// docs/legal/third-party-notices.md.
+const STATIC_IMAGE_BY_AGENT: Partial<Record<AgentKey, string>> = {
+  freehand: "/agent-icons/freehand.svg",
+};
+
 /** Forces the catalog mark onto `currentColor` so every Agent logo reads alike. */
 function monochrome(svg: string) {
   return svg
@@ -52,6 +60,8 @@ function monochrome(svg: string) {
 /** The logo for an Agent key, or null when the key is unknown or missing. */
 export function agentLogo(key: unknown): AgentLogo | null {
   if (!isAgentKey(key)) return null;
+  const staticImage = STATIC_IMAGE_BY_AGENT[key];
+  if (staticImage) return { key, label: AGENT_DISPLAY_NAMES[key], image: staticImage };
   const catalogKey = CATALOG_ICON_BY_AGENT[key];
   const icons = catalog.icons as Record<string, { mode: string; content: string; defaultColor?: string }>;
   const asset = catalogKey && Object.hasOwn(icons, catalogKey) ? icons[catalogKey] : undefined;

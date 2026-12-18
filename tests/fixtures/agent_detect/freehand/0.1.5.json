@@ -1,0 +1,352 @@
+[
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/runtime/providers.py:328-339,694-697",
+    "note": "Responses with session affinity (default)",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ],
+      [
+        "session_id",
+        "3f2a8c1e-5b7d-4e9a-8c21-6d4f0b9a7e13"
+      ],
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "source": "fingerprint",
+      "variant": "responses",
+      "conflict": false
+    }
+  },
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/runtime/providers.py:328-339,694-697",
+    "note": "Responses with prompt_cache_key off",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ],
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "variant": "responses"
+    }
+  },
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/cli.py:60-68",
+    "note": "reasoning round-trip check",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ],
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "variant": "responses"
+    }
+  },
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/runtime/providers.py:1038-1047; session.py:205-218",
+    "note": "Chat Completions for a gemini- model through a gateway",
+    "appType": "codex",
+    "path": "/v1/chat/completions",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ],
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "source": "fingerprint",
+      "variant": "chat",
+      "conflict": false
+    }
+  },
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/session.py:441-442; runtime/auth.py:36-40,122-123",
+    "note": "model list",
+    "appType": "codex",
+    "path": "/v1/models",
+    "headers": [
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "variant": "models"
+    }
+  },
+  {
+    "source": "clients/freehand@f0e2395f46d0:src/freehand/runtime/auth.py:36-40",
+    "note": "model list with the bare UA used when package metadata is missing",
+    "appType": "codex",
+    "path": "/v1/models",
+    "headers": [
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "user-agent",
+        "freehand"
+      ],
+      [
+        "authorization",
+        "[redacted]"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "variant": "models"
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "explicit path prefix still wins",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "pathAgentKey": "freehand",
+    "headers": [
+      [
+        "user-agent",
+        "curl/8.5.0"
+      ]
+    ],
+    "expected": {
+      "agent": "freehand",
+      "source": "path"
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "Claude models use the Anthropic Python SDK, not a FreeHand UA",
+    "appType": "claude",
+    "path": "/v1/messages",
+    "headers": [
+      [
+        "user-agent",
+        "Anthropic/Python 1.13.0"
+      ],
+      [
+        "x-stainless-lang",
+        "python"
+      ],
+      [
+        "x-stainless-package-version",
+        "1.13.0"
+      ],
+      [
+        "anthropic-version",
+        "2023-06-01"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "FreeHand UA on the claude protocol",
+    "appType": "claude",
+    "path": "/v1/messages",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "SDK headers rule FreeHand out",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ],
+      [
+        "x-stainless-lang",
+        "python"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "bare UA is accepted only for the model list",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "model list without Accept: application/json",
+    "appType": "codex",
+    "path": "/v1/models",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "product name case differs",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "Freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "extra product after the UA",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5 python-requests/2.32"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "path segment after the version",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5/extra"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "version is not numeric",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/dev"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "embeddings are not a FreeHand call",
+    "appType": "codex",
+    "path": "/v1/embeddings",
+    "headers": [
+      [
+        "user-agent",
+        "freehand/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  },
+  {
+    "source": "Derived guard case from FreeHand 0.1.5",
+    "note": "look-alike product",
+    "appType": "codex",
+    "path": "/v1/responses",
+    "headers": [
+      [
+        "user-agent",
+        "freehand-ai/0.1.5"
+      ]
+    ],
+    "expected": {
+      "agent": null
+    }
+  }
+]

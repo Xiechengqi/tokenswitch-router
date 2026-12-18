@@ -2388,7 +2388,7 @@ export function ShareRequestLogs({
                   ) : log.userEmail ? <span>{log.userEmail}</span> : null}
                   <span>{log.providerName || log.providerId || "-"}</span>
                   <span>{log.requestedModel || log.requestModel || "-"}</span>
-                  <ReportedClient family={log.clientFamily} version={log.clientVersion} />
+                  <ReportedClient family={log.clientFamily} version={log.clientVersion} agentKey={log.agentKey} />
                   {log.requestedReasoningEffort ||
                   log.effectiveReasoningEffort ? (
                     <span>

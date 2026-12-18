@@ -1973,7 +1973,7 @@ export type AdminAuditResponse = {
 // the user-side Model Hub types.
 // ---------------------------------------------------------------------------
 
-export type AgentKey = "claude-code" | "codex" | "grok" | "agy" | "opencode" | "pi" | "codebuddy" | "workbuddy";
+export type AgentKey = "claude-code" | "codex" | "grok" | "agy" | "opencode" | "pi" | "codebuddy" | "workbuddy" | "freehand";
 export type AgentDetectionSource = "path" | "header" | "fingerprint" | "none";
 /** off = fingerprints not run; observe = run but never route; route = fingerprints pick the layer. */
 export type DetectionMode = "off" | "observe" | "route";

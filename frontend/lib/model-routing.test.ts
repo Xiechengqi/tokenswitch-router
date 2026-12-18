@@ -8,6 +8,7 @@ import {
   inheritedRoutes,
   layerProtocols,
   routingTestLayers,
+  supportedRoutingLayers,
   modelRoutingErrorMessageKey,
   modelRoutingLayerLabel,
   totalModelRouteCount,
@@ -770,8 +771,9 @@ test("layer protocols follow plan §8", () => {
   assert.deepEqual(layerProtocols("grok"), ["codex", "claude"]);
   assert.deepEqual(layerProtocols("codebuddy"), ["codex"]);
   assert.deepEqual(layerProtocols("workbuddy"), ["codex"]);
+  assert.deepEqual(layerProtocols("freehand"), ["codex"]);
   assert.deepEqual(layerProtocols("agy"), ["gemini", "codex"]);
-  assert.deepEqual(Object.keys(AGENT_PROTOCOLS), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"]);
+  assert.deepEqual(Object.keys(AGENT_PROTOCOLS), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy", "freehand"]);
 });
 
 test("draftAgentLayers is null without layer support", () => {
@@ -842,4 +844,14 @@ test("the test drawer lists Buddy for Chat and preserves explicit protocol excep
   assert.equal(routingTestLayers(layers, "claude").includes("codebuddy"), false);
   assert.equal(routingTestLayers(layers, "gemini").includes("workbuddy"), false);
   assert.ok(routingTestLayers([{ agentKey: "workbuddy", routes: [{ appType: "gemini" }] }], "gemini").includes("workbuddy"));
+});
+
+test("the FreeHand layer appears only when the Router returns it and tests over Responses", () => {
+  assert.equal(supportedRoutingLayers([]).includes("freehand"), false);
+  assert.deepEqual(supportedRoutingLayers([{ agentKey: "freehand" }]).slice(-1), ["freehand"]);
+  const layers = [{ agentKey: "freehand", routes: [] }] as const;
+  assert.ok(routingTestLayers(layers, "codex").includes("freehand"));
+  assert.equal(routingTestLayers(layers, "claude").includes("freehand"), false);
+  const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType: "codex", requestedModel: "demo" }, "freehand");
+  assert.ok(curl.includes("/agent/freehand/v1/responses"));
 });

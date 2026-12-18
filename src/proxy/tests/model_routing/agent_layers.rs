@@ -245,3 +245,82 @@ async fn buddy_agent_layers_route_catalog_and_chat_to_the_same_share() {
         ]
     );
 }
+
+/// FreeHand 0.1.5 OpenAI-compatible calls
+/// (`clients/freehand@f0e2395f46d0:src/freehand/runtime/providers.py:328-339,1038-1047`,
+/// `src/freehand/runtime/auth.py:122-123`) pick the FreeHand layer; a bare or
+/// foreign UA stays on the default layer.
+#[tokio::test]
+async fn freehand_agent_layer_routes_openai_compatible_calls() {
+    use crate::agent_detect::AgentKey;
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let wildcard = |target: &str| UserModelRouteInput {
+        app_type: "codex".into(),
+        requested_model: "*".into(),
+        target_share_id: target.into(),
+        candidates: Vec::new(),
+    };
+    f.state
+        .store
+        .replace_user_model_routing_layers(
+            &f.config,
+            "owner@example.com",
+            1,
+            vec![wildcard("queue-1")],
+            Some(vec![UserModelRoutingAgentLayerInput {
+                agent_key: "freehand".into(),
+                routes: vec![wildcard("queue-3")],
+            }]),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+    let ua = ("user-agent", "freehand/0.1.5");
+    let session = ("session_id", "3f2a8c1e-5b7d-4e9a-8c21-6d4f0b9a7e13");
+    for (path, extra) in [
+        ("/v1/responses", vec![ua, session]),
+        ("/v1/chat/completions", vec![ua]),
+        (
+            "/agent/freehand/v1/responses",
+            vec![("user-agent", "curl/8.5.0")],
+        ),
+        ("/v1/responses", vec![("user-agent", "freehand")]),
+    ] {
+        let response = f.send_with_headers(path, &extra).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let request = Request::builder()
+        .uri("/v1/models")
+        .header("host", format!("api.{}", f.config.tunnel_domain))
+        .header("authorization", format!("Bearer {}", f.token))
+        .header("accept", "application/json")
+        .header("user-agent", "freehand")
+        .body(Body::empty())
+        .unwrap();
+    let response = user_model_proxy_handler(
+        State(f.state.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        f.take_seen(),
+        vec![
+            (3, "/v1/responses".into(), false),
+            (3, "/v1/chat/completions".into(), false),
+            (3, "/v1/responses".into(), false),
+            (1, "/v1/responses".into(), false),
+            (3, "/v1/models".into(), false),
+        ]
+    );
+    // FreeHand speaks Responses by default, so the route test keeps that probe.
+    let probe = build_user_model_route_test_probe("codex", "fixture-model")
+        .unwrap()
+        .for_agent(Some(AgentKey::FreeHand));
+    assert_eq!(probe.path, "/v1/responses");
+    assert!(
+        unified_model_test_curl("https://example.test/", &probe)
+            .contains("/agent/freehand/v1/responses")
+    );
+}

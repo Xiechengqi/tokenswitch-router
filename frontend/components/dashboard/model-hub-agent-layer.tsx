@@ -178,6 +178,7 @@ export function ModelHubInheritedRoutes({ agentKey, routes, shares, onOpen, t }:
 
 const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   buddyChat: "modelHub.agent.access.note.buddyChat",
+  freehandGateway: "modelHub.agent.access.note.freehandGateway",
   noVersion: "modelHub.agent.access.note.noVersion",
   noVersionPi: "modelHub.agent.access.note.noVersionPi",
   v1beta: "modelHub.agent.access.note.v1beta",

@@ -1,4 +1,6 @@
 import { AgentClientLogo } from "@/components/common/agent-client-logo";
+import { AgentLogo } from "@/components/common/agent-logo";
+import { AGENT_DISPLAY_NAMES, isAgentKey } from "@/lib/agent-detection";
 import { AgentClientSummary, AgentClientSupport } from "@/components/dashboard/agent-client-support";
 import { marketCompatibilityApp, reportedClientLabel } from "@/lib/agent-client-compatibility";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -22,12 +24,26 @@ export function VerifiedClientsDetail({ app, capabilities }: { app: ShareMarketR
 
 /**
  * The Agent client the seller's Server recognised for one request log, from
- * the caller's own headers. Renders nothing when none was reported.
+ * the caller's own headers. When the Server reported none (or "other"), the
+ * Agent the Router recognised on its own side stands in. Renders nothing when
+ * neither is known.
  */
-export function ReportedClient({ family, version }: { family?: string | null; version?: string | null }) {
+export function ReportedClient({ family, version, agentKey }: {
+  family?: string | null;
+  version?: string | null;
+  agentKey?: string | null;
+}) {
   const { t } = useLocaleText();
   const label = reportedClientLabel(family, version);
-  if (!label) return null;
+  if (!label) {
+    if (!isAgentKey(agentKey)) return null;
+    return (
+      <span className="inline-flex items-center gap-1" title={t("dashboard.requestClientRouter")}>
+        <AgentLogo agentKey={agentKey} className="size-4" decorative />
+        {AGENT_DISPLAY_NAMES[agentKey]}
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1" title={t("dashboard.requestClient")}>
       <AgentClientLogo client={family} />

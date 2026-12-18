@@ -948,6 +948,8 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 
 前缀与声明头总是参与选层；指纹只有在 Owner 模式为 `route` 时才参与选层，`observe` 模式只记录到实时路径（`observed: true`），不改变选路。
 
+已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。后三个的指纹与接入方式见 `docs/architecture/agent-routing.md`；其中 FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
+
 Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested model)` 在单次查询内取唯一目标。先按协议选层，层规则是固定的，没有开关：
 
 - 该 Agent 层在此 App 下有任意规则：只用本层规则，不回退默认层；

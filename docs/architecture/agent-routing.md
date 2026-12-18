@@ -1,6 +1,6 @@
 # 网关 Agent 专门路由
 
-当前规则集为 `2026-12-16.1`。原六款客户端的规则来源见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。本页记录后续版本与指纹变更。
+当前规则集为 `2026-12-18.1`。原六款客户端的规则来源见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。本页记录后续版本与指纹变更。
 
 ## 接入和选路
 
@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | CodeBuddy | `/agent/codebuddy/v1` | `codebuddy` |
 | WorkBuddy | `/agent/workbuddy/v1` | `workbuddy` |
+| FreeHand | `/agent/freehand/v1` | `freehand`（FreeHand 不能自定义请求头，只能用路径） |
 
 1. 专用路径优先于声明头。两者均未提供时，`route` 模式使用指纹，`observe` 仅记录指纹，`off` 跳过指纹。多种产品指纹冲突时走默认层。显式声明在三种模式下都有效。
 2. 空层继承默认规则。已有专门规则时优先精确模型，再匹配该层的 `*`。未匹配时不会跨层回退。可用网关的测试按钮验证命中结果。
@@ -36,14 +37,28 @@
 | opencode | `bd7edc7f0b6d` | v2.5.1 |
 | pi | `ad224e730343` | v1.10.0 |
 
+## FreeHand
+
+FreeHand（`microsoft/FreeHand`，MIT）层只开放内部协议 `codex`。接入时在 `~/.freehand/config.json` 的 `gateway.api_base` 填 `/agent/freehand/v1`，`api_key_env` 指向保存网关密钥的环境变量。不加前缀时，以下 OpenAI 兼容请求也会被自动识别。
+
+| FreeHand 调用 | 路径 | 请求头特征 | 来源（`clients/freehand@f0e2395f46d0`） |
+| --- | --- | --- | --- |
+| Responses（默认） | `POST /v1/responses` | 整个 UA 为 `freehand/<版本>`；默认带 `session_id`，配置 `prompt_cache_key: false` 时不带 | `src/freehand/runtime/providers.py:328-339,694-697`、`runtime/agent.py:75,715` |
+| Chat Completions（模型名含 `gemini-`） | `POST /v1/chat/completions` | 同上，不带会话头 | `runtime/providers.py:1038-1047`、`session.py:205-218` |
+| 模型列表 | `GET /v1/models` | UA 为 `freehand/<版本>` 或不带版本的 `freehand`，`Accept: application/json` | `session.py:441-442`、`runtime/auth.py:36-40,122-123` |
+
+规则要求协议为 `codex` 且没有任何 `x-stainless-*` 头。`session_id` 只作附加信号，不是必要条件。名称含 `claude-` 的模型走 Messages 接口，经 Anthropic Python SDK 发出，请求头与普通 SDK 调用方相同，因此不自动识别：未加前缀时按默认层选路；加前缀时识别为 FreeHand，但该层没有 `claude` 规则，同样沿用默认层。回归样本见 `tests/fixtures/agent_detect/freehand/0.1.5.json`。
+
+请求记录优先显示 Client 上报的客户端；Client 未上报或上报为 `other` 时，显示 Router 识别的 Agent。Client 侧同样按 `freehand/<版本>` 记录客户端 `freehand`。
+
 ## 升级与配置保存
 
-迁移 0167 扩展 Agent 键的约束，保留原路由、候选 Share、审计签名及关联用户。页面根据服务端返回的层决定是否显示和提交两个新键。保存时顶层规则仍替换默认层。
+迁移 0167 扩展 Agent 键的约束，加入 CodeBuddy 和 WorkBuddy；迁移 0174 用同样方式加入 FreeHand。两次迁移都保留原路由、候选 Share、审计签名及关联用户。页面根据服务端返回的层决定是否显示和提交这些新键。保存时顶层规则仍替换默认层。
 
 | 请求中的 `agentLayers` | 专门层的处理 |
 | --- | --- |
 | 省略 | 保留所有专门层 |
-| 空数组或只含原六个键的子集 | 按旧约定替换原六层，保留两个新层 |
+| 空数组或只含原六个键的子集 | 按旧约定替换原六层，保留后加的层 |
 | 包含任一新键 | 仅替换列出的层，传入 `routes: []` 可清空指定层 |
 
 规则总数限制包含本次未替换的层。

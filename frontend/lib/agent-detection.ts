@@ -14,7 +14,7 @@ import type {
   StartCaptureRequest,
 } from "./types";
 
-export const AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"] as const satisfies readonly AgentKey[];
+export const AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy", "freehand"] as const satisfies readonly AgentKey[];
 
 export const AGENT_DISPLAY_NAMES: Record<AgentKey, string> = {
   "claude-code": "Claude Code",
@@ -25,6 +25,7 @@ export const AGENT_DISPLAY_NAMES: Record<AgentKey, string> = {
   pi: "pi",
   codebuddy: "CodeBuddy",
   workbuddy: "WorkBuddy",
+  freehand: "FreeHand",
 };
 
 export const DETECTION_MODES = ["off", "observe", "route"] as const satisfies readonly DetectionMode[];

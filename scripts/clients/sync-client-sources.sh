@@ -33,6 +33,7 @@ readonly MANIFEST=(
   "agy|https://github.com/google-antigravity/antigravity-cli.git||Antigravity CLI release repository; no source code"
   "opencode|https://github.com/anomalyco/opencode.git|packages/core packages/ai packages/cli|OpenCode source (core, ai and cli packages only)"
   "pi|https://github.com/earendil-works/pi.git|packages/ai packages/coding-agent|pi source (ai and coding-agent packages only)"
+  "freehand|https://github.com/microsoft/FreeHand.git|src/freehand docs|FreeHand source (Python package and docs only, MIT)"
 )
 
 export GIT_TERMINAL_PROMPT=0

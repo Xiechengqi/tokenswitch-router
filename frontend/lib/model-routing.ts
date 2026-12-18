@@ -862,8 +862,10 @@ export const DEFAULT_MODEL_ROUTING_LAYER = "default" as const;
 export type ModelRoutingLayer = typeof DEFAULT_MODEL_ROUTING_LAYER | AgentKey;
 // Older Routers reject unknown keys on PUT. Use the returned layer keys as
 // capabilities for additions to the original registry, including empty layers.
+const ADDED_AGENT_KEYS: ReadonlySet<AgentKey> = new Set<AgentKey>(["codebuddy", "workbuddy", "freehand"]);
+
 function supportedAgentKeys(layers: readonly { agentKey: AgentKey }[]) {
-  return AGENT_KEYS.filter(key => (key !== "codebuddy" && key !== "workbuddy")
+  return AGENT_KEYS.filter(key => !ADDED_AGENT_KEYS.has(key)
     || layers.some(layer => layer.agentKey === key));
 }
 
@@ -886,6 +888,7 @@ export const AGENT_PROTOCOLS: Record<AgentKey, readonly ModelRoutingProtocol[]> 
   pi: ["claude", "codex", "gemini"],
   codebuddy: ["codex"],
   workbuddy: ["codex"],
+  freehand: ["codex"],
 };
 
 export function layerProtocols(layer: ModelRoutingLayer): readonly ModelRoutingProtocol[] {
