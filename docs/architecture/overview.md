@@ -63,7 +63,7 @@ tokenswitch-router 是 TokenSwitch 的**公共汇聚层**。它为 `tokenswitch-
 
 核心依赖:`axum`、`russh`、`libsql`、`tokio`、`reqwest`。
 
-**客户端**:`tokenswitch-client` 是唯一客户端。`install-client.sh` 负责在远程主机上部署它；Router 按动态 Settings 把 `latest` 或已验证的 7 位 Commit Release 写入每次返回的脚本，脚本在安装前校验对应架构的 checksum，Commit 模式还核对 staged binary 的构建 Commit。`uninstall-client.sh` 与版本无关，以 root 运行后停止并删除服务（systemd／OpenRC）、`/usr/local/bin` 下的程序及自升级残留、数据目录（`/root/.tokenswitch-client`、`/var/lib/tokenswitch-client` 及 `TOKENSWITCH_CLIENT_CONFIG_DIR`，仅删除含 Client 标记的目录）和 Alpine 安装创建的 `tokenswitch` 用户。默认在终端要求输入 `uninstall` 确认，`--yes` 跳过。它不联系 Router：注册和子域名需在「Client → 我的」中卸载释放；Router 发起的远程卸载只清数据、保留服务和程序，弹窗会给出这条本机命令。
+**客户端**:`tokenswitch-client` 是唯一客户端。`install-client.sh` 负责在远程主机上部署它；Router 按动态 Settings 把 `latest` 或已验证的 7 位 Commit Release 写入每次返回的脚本，脚本在安装前校验对应架构的 checksum，Commit 模式还核对 staged binary 的构建 Commit。`uninstall-client.sh` 与版本无关，以 root 运行后停止并删除服务（systemd／OpenRC）、`/usr/local/bin` 下的程序及自升级残留、数据目录（`/root/.tokenswitch-client`、`/var/lib/tokenswitch-client` 及 `TOKENSWITCH_CLIENT_CONFIG_DIR`，仅删除含 Client 标记的目录）和 Alpine 安装创建的 `tokenswitch` 用户。默认在终端要求输入 `uninstall` 确认，`--yes` 跳过。它不联系 Router：注册和子域名需在「Client → 我的」中卸载释放；Router 发起的远程卸载由新版 Client 自行删除服务、程序和数据目录；主机离线或 Client 较旧时，卸载弹窗会给出这条本机命令。
 
 在「加入」对话框中核对有权管理主机的 Owner 邮箱，再执行命令。默认参数只有 Router 地址和邮箱。安装后直接打开终端打印的 Client URL，使用 Owner 邮箱验证码登录。终端分别报告公网探测结果与邮件回执，Router 接收通知后仍需完成投递。指定子域名可用 `--client-subdomain NAME`，禁用 Web 终端可用 `--disable-web-terminal`。安装时不能指定密码。首次访问会跳转到 Router 主站，验证邮箱并确认归属后，可设置密码或跳过。陌生安装请在主站验证邮箱后拒绝认领。
 

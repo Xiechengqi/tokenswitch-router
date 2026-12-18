@@ -68,7 +68,7 @@ import { CompactSelect } from "@/components/common/compact-select";
 import { CompactRegionMultiSelect } from "@/components/common/compact-region-multi-select";
 import { useClientChat } from "@/components/chat/client-chat";
 import { useAuth } from "@/components/auth/auth-provider";
-import { buildClientInstallCommand } from "@/lib/client-install";
+import { buildClientInstallCommand, buildClientUninstallCommand } from "@/lib/client-install";
 import { InstallGuideDialog } from "@/components/dashboard/install-guide-dialog";
 
 import { ClientRentalButton } from "@/components/dashboard/client-rental-button";
@@ -1656,10 +1656,15 @@ export function ClientBoard({
         onOpenChange={setInstallOpen}
         titleKey="dashboard.joinClient"
         descriptionKey="dashboard.installClientHint"
-        commandLabelKey="dashboard.installCommand"
-        command={buildClientInstallCommand({
-          ownerEmail: session?.user?.email || t("dashboard.installClientCommandOwnerPlaceholder"),
-        })}
+        commands={[
+          {
+            labelKey: "dashboard.installCommand",
+            command: buildClientInstallCommand({
+              ownerEmail: session?.user?.email || t("dashboard.installClientCommandOwnerPlaceholder"),
+            }),
+          },
+          { labelKey: "dashboard.uninstallCommand", command: buildClientUninstallCommand() },
+        ]}
       />
     </section>
   );
