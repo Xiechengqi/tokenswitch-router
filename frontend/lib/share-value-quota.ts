@@ -595,7 +595,9 @@ export function quotaConversionInput(row: ValuePreviewRow, calibration?: {amount
   if (!row.conversionRequired) return undefined;
   if (!row.conversionCredential || row.ready === false || (row.credentialExpiresAtMs ?? 0) <= Date.now()) throw new Error("quota_conversion_preview_stale");
   const input: import("./types").ShareUserQuotaConversion = {credential: row.conversionCredential};
-  if (row.calibrationRequired) {
+  // Required for adjustments without a Token counterpart; otherwise optional:
+  // a blank amount keeps the recorded usage, a total sets it.
+  if (row.calibrationRequired || calibration?.amount.trim()) {
     if (!calibration?.amount.trim() || !calibration.reason.trim() || new TextEncoder().encode(calibration.reason.trim()).length > 1000) throw new Error("quota_conversion_calibration_required");
     if (row.targetUnit === "usdEquivalent") {
       const amount = usdUsageToPicos(calibration.amount);
@@ -616,7 +618,7 @@ export function quotaConversionInput(row: ValuePreviewRow, calibration?: {amount
 
 /** Preview a valid local calibration; pending usage remains independently reserved. */
 export function calibratedConversionRow(row: ValuePreviewRow, calibration?: {amount: string; reason: string}): ValuePreviewRow {
-  if (!row.calibrationRequired || !calibration) return row;
+  if (!calibration || (!row.calibrationRequired && !calibration.amount.trim())) return row;
   try {
     const input = quotaConversionInput(row, calibration);
     if (input?.targetUsedPicos != null) {

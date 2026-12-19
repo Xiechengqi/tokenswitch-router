@@ -865,7 +865,7 @@ export function ShareUserGrantsEditor({
         next.quotaUnitConversion = row && quotaConversionInput(row, {amount: grantDraft.quotaUnit === "usdEquivalent" ? grantDraft.consumedValue : grantDraft.consumedTokens, reason: grantDraft.valueReason});
         next.quotaUnitConversionPolicy = next.quotaUnitConversion ? sharePolicyFingerprint(target) : undefined;
       } catch { setError(t("dashboard.userLimit.value.conversionCalibrationRequired")); return; }
-      const parsed = parseInitialValueUsage(preview, email, row?.calibrationRequired ? "" : grantDraft.consumedValue, grantDraft.valueReason, !!savedGrants[email]);
+      const parsed = parseInitialValueUsage(preview, email, row?.conversionRequired ? "" : grantDraft.consumedValue, grantDraft.valueReason, !!savedGrants[email]);
       if (!parsed.ok || (parsed.initialization && !onValueUsageInitializationsChange)) {
         setError(t("dashboard.userLimit.value.initialInvalid")); return;
       }
@@ -1415,16 +1415,22 @@ export function ShareUserGrantsEditor({
                     <p className="text-xs text-muted-foreground">{t("dashboard.userLimit.newConsumedHint")}</p>
                   )}
                 </div>
-                {initialPreviewRow?.calibrationRequired && grantDraft ? <div className="grid gap-2 sm:col-span-2">
-                  <label className="text-xs">{t("dashboard.userLimit.value.conversionCalibrationRequired")}
-                    <Input inputMode="decimal" aria-label={t("dashboard.userLimit.value.conversionCalibrationRequired")}
-                      value={grantDraft.quotaUnit === "usdEquivalent" ? grantDraft.consumedValue : grantDraft.consumedTokens}
-                      onChange={event => setGrantDraft({...grantDraft, ...(grantDraft.quotaUnit === "usdEquivalent" ? {consumedValue: event.target.value} : {consumedTokens: event.target.value})})} />
-                  </label>
-                  <Input maxLength={1000} aria-label={t("dashboard.userLimit.value.reason")} placeholder={t("dashboard.userLimit.value.reason")}
-                    value={grantDraft.valueReason} onChange={event => setGrantDraft({...grantDraft, valueReason: event.target.value})} />
-                </div> : null}
-                {grantDraft?.quotaUnit === "usdEquivalent" && !initialPreviewRow?.calibrationRequired ? <div className="grid gap-2 sm:col-span-2">
+                {initialPreviewRow?.conversionRequired && grantDraft && (initialPreviewRow.calibrationRequired || grantDraft.quotaUnit === "usdEquivalent") ? (() => {
+                  const required = !!initialPreviewRow.calibrationRequired;
+                  const label = t(required ? "dashboard.userLimit.value.conversionCalibrationRequired" : "dashboard.userLimit.value.consumed");
+                  const amount = grantDraft.quotaUnit === "usdEquivalent" ? grantDraft.consumedValue : grantDraft.consumedTokens;
+                  return <div className="grid gap-2 sm:col-span-2">
+                    <label className="grid gap-1.5 text-xs">{required ? label : <span className={FIELD_LABEL_CLASS}>{label}</span>}
+                      <Input inputMode="decimal" autoComplete="off" aria-label={label} placeholder={required ? undefined : formatQuotaPicos(initialPreviewRow.usedPicos)}
+                        value={amount}
+                        onChange={event => setGrantDraft({...grantDraft, ...(grantDraft.quotaUnit === "usdEquivalent" ? {consumedValue: event.target.value} : {consumedTokens: event.target.value})})} />
+                    </label>
+                    {!required ? <p className="text-xs text-muted-foreground">{t("dashboard.userLimit.value.conversionUsedOptional", {used: formatQuotaPicos(initialPreviewRow.usedPicos)})}</p> : null}
+                    {required || amount.trim() ? <Input maxLength={1000} aria-label={t("dashboard.userLimit.value.reason")} placeholder={t("dashboard.userLimit.value.reason")}
+                      value={grantDraft.valueReason} onChange={event => setGrantDraft({...grantDraft, valueReason: event.target.value})} /> : null}
+                  </div>;
+                })() : null}
+                {grantDraft?.quotaUnit === "usdEquivalent" && !initialPreviewRow?.conversionRequired ? <div className="grid gap-2 sm:col-span-2">
                   <span id={`${fieldId}-value-label`} className={FIELD_LABEL_CLASS}>{t("dashboard.userLimit.value.consumed")}</span>
                   {!savedGrant ? <>
                     <Input id={`${fieldId}-initial-value`} inputMode="decimal" autoComplete="off" placeholder="0"

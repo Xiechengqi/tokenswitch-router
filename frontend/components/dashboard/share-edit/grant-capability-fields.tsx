@@ -5,7 +5,62 @@ import { Switch } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { OPERATION_LABELS, type ShareOperation } from "@/lib/share-capabilities";
-import type { GrantCapabilityRequest, GrantCapabilityPreview } from "@/lib/share-grant-capabilities";
+import type { CodexBilling, GrantCapabilityRequest, GrantCapabilityPreview } from "@/lib/share-grant-capabilities";
+
+type BillingStatus = CodexBilling["status"];
+
+/** Each billing status once, with the apps and entry points it affects. */
+function billingIssues(billing: readonly CodexBilling[]) {
+  const issues = new Map<BillingStatus, { apps: Set<string>; count: number }>();
+  const add = (status: BillingStatus, app: string) => {
+    const issue = issues.get(status) ?? { apps: new Set<string>(), count: 0 };
+    issue.apps.add(app);
+    issue.count += 1;
+    issues.set(status, issue);
+  };
+  for (const entry of billing) {
+    const failing = entry.imagePrices?.filter(check => check.status !== "ready") ?? [];
+    if (failing.length) failing.forEach(check => add(check.status, entry.app));
+    else if (entry.status !== "ready") add(entry.status, entry.app);
+  }
+  return issues;
+}
+
+/**
+ * One line per billing status instead of one per app, entry point, model and
+ * size. The per-entry list and binding IDs stay behind "Details".
+ */
+function CodexBillingSummary({ billing, zh }: { billing: readonly CodexBilling[]; zh: boolean }) {
+  const { t } = useLocaleText();
+  const issues = billingIssues(billing);
+  const separator = zh ? "、" : ", ";
+  const surface = (value: string) => value === "images" ? t("dashboard.images.direct")
+    : value === "images-bridge" ? t("dashboard.images.bridge") : `${t("dashboard.images.chat")} ${value.toUpperCase()}`;
+  return (
+    <div className="grid gap-0.5 break-words text-xs text-muted-foreground">
+      {issues.size ? [...issues].map(([status, issue]) => <p key={status}>
+        {t(`dashboard.grantMedia.billing.${status}`)} · {t("dashboard.grantMedia.billing.affected", { apps: [...issue.apps].join(separator), count: issue.count })}
+      </p>) : <p>{t("dashboard.grantMedia.billing.ready")}</p>}
+      <details>
+        <summary className="cursor-pointer">{t("dashboard.grantMedia.billing.details")}</summary>
+        <div className="mt-1 grid gap-1.5 border-l border-slate-300 pl-2">
+          {billing.map(entry => {
+            const groups = new Map<string, string[]>();
+            for (const check of entry.imagePrices ?? []) {
+              const key = `${surface(check.surface)} · ${check.model} · ${t(`dashboard.grantMedia.billing.${check.status}`)}`;
+              groups.set(key, [...(groups.get(key) ?? []), check.variant]);
+            }
+            return <div key={entry.binding + entry.app} className="grid gap-0.5 break-all">
+              <p className="font-medium text-foreground">{entry.app} · {t(`dashboard.grantMedia.billing.${entry.status}`)}{entry.routes.length ? ` · ${entry.routes.join(", ")}` : ""}</p>
+              {[...groups].map(([key, variants]) => <p key={key}>{key} · {variants.join(", ")}</p>)}
+              {entry.status !== "container" ? <p>{t("dashboard.grantMedia.billing.binding")} <code>{entry.binding}</code></p> : null}
+            </div>;
+          })}
+        </div>
+      </details>
+    </div>
+  );
+}
 
 export function GrantCapabilityFields({
   shareId, revision, email, request, selected, reconfirm, quota, zh, disabled, onChange, onReconfirm,
@@ -57,13 +112,7 @@ export function GrantCapabilityFields({
               <Switch.Content><span className="text-sm">{label}</span></Switch.Content>
               <Switch.Control><Switch.Thumb /></Switch.Control>
             </Switch>
-            {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
-              <p>{entry.app} · {t(`dashboard.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
-              {entry.imagePrices?.map(check => <p key={check.surface + check.variant}>
-                {check.surface === "images" ? t("dashboard.images.direct") : check.surface === "images-bridge" ? t("dashboard.images.bridge") : t("dashboard.images.chat") + " " + check.surface.toUpperCase()} · {check.model} · {check.variant} · {t(`dashboard.grantMedia.billing.${check.status}`)}
-              </p>)}
-              {entry.status !== "container" && <details><summary className="cursor-pointer">{t("dashboard.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
-            </div>)}
+            {quota === "usd" && row.codexBilling?.length ? <CodexBillingSummary billing={row.codexBilling} zh={zh} /> : null}
             {enabled && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && <button type="button"
               disabled={disabled} className="justify-self-start text-xs underline" onClick={() => onReconfirm(row.operation)}>
               {t("dashboard.grantMedia.reconfirm")}

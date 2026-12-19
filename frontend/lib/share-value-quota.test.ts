@@ -406,6 +406,12 @@ test("unit conversion keeps a current credential and previews calibrated batch b
   assert.equal(quotaConversionInput(token,{amount:"40.000001",reason:"Reviewed"})?.targetUsedTokens,40_000_001);
   assert.equal(calibratedConversionRow(token,{amount:"40.000001",reason:"Reviewed"}).remainingTokens,54_999_999);
   assert.throws(()=>quotaConversionInput(token,{amount:"29",reason:"Reviewed"}));
+  // Without a required calibration the used amount is optional.
+  const optional={...usd,calibrationRequired:false};
+  assert.deepEqual(quotaConversionInput(optional,{amount:"",reason:""}),{credential:"signed"});
+  assert.equal(calibratedConversionRow(optional,{amount:"",reason:""}),optional);
+  assert.deepEqual(quotaConversionInput(optional,calibration),{credential:"signed",targetUsedPicos:"50000000000001",reason:"Reviewed"});
+  assert.throws(()=>quotaConversionInput(optional,{amount:"50",reason:""}));
   assert.equal(quotaConversionNeeded({policy:{tokenPeriod:"day",valueQuota:{limitUsdMicros:"100000000",tariffPolicyId:"api-equivalent-v1"}}},{tokenPeriod:"day",tokenLimit:100_000_000}),true);
   assert.equal(quotaConversionNeeded({policy:{tokenPeriod:"day",tokenLimit:100}},{tokenPeriod:"day",tokenLimit:200}),false);
 });
