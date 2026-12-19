@@ -2304,8 +2304,9 @@ async fn dashboard_my_requests(
         .store
         .list_user_ticker_request_logs(&email, DASHBOARD_REQUEST_TICKER_LIMIT)
         .await?;
+    let ticker_shares = state.store.ticker_shares_for_logs(&logs).await?;
     let snapshot = state.recent_traffic.snapshot().await;
-    let events = own_request_events(snapshot, &logs, &email);
+    let events = own_request_events(snapshot, &ticker_shares, &logs, &email);
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "recentRequestEvents": events })),
@@ -2316,6 +2317,7 @@ async fn dashboard_my_requests(
 /// of their persisted logs (some paths learn the requester only at the end).
 fn own_request_events(
     mut snapshot: RecentTrafficSnapshot,
+    ticker_shares: &[DashboardTickerShare],
     logs: &[ShareRequestLogEntry],
     email: &str,
 ) -> Vec<RecentRequestEvent> {
@@ -2330,7 +2332,7 @@ fn own_request_events(
     };
     snapshot.events.retain(|event| own(event));
     snapshot.recent_events.retain(|event| own(event));
-    confirmed_ticker_events(&snapshot, &[], logs).0
+    confirmed_ticker_events(&snapshot, ticker_shares, logs).0
 }
 
 fn dashboard_viewer_cache_key(email: Option<&str>) -> String {
@@ -6173,12 +6175,24 @@ mod tests {
             country_counts: HashMap::new(),
             events: Vec::new(),
         };
-        let mut ids = own_request_events(snapshot, &[mine_logged], "me@example.com")
-            .into_iter()
-            .map(|event| event.request_id)
+        let events = own_request_events(
+            snapshot,
+            &[ticker_share(Vec::new())],
+            &[mine_logged],
+            "me@example.com",
+        );
+        let mut ids = events
+            .iter()
+            .map(|event| event.request_id.as_str())
             .collect::<Vec<_>>();
         ids.sort();
         assert_eq!(ids, ["mine-live", "mine-logged"]);
+        // Logged rows keep the Share subdomain, as in the shared ticker.
+        let logged = events
+            .iter()
+            .find(|event| event.request_id == "mine-logged")
+            .expect("logged event");
+        assert_eq!(logged.share_subdomain.as_deref(), Some("share-sub"));
     }
 
     #[test]

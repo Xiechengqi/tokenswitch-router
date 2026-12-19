@@ -14382,6 +14382,45 @@ impl AppStore {
         list_user_recent_share_request_logs(&conn, user_email, limit)
     }
 
+    /// Name and subdomain of each Share these logs went through, so the
+    /// viewer's own ticker rows read the same as in the shared ticker.
+    pub(crate) async fn ticker_shares_for_logs(
+        &self,
+        logs: &[ShareRequestLogEntry],
+    ) -> Result<Vec<DashboardTickerShare>, AppError> {
+        let share_ids = logs
+            .iter()
+            .map(|log| log.share_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let conn = self.conn.lock().await;
+        let mut shares = Vec::with_capacity(share_ids.len());
+        for share_id in share_ids {
+            let row = conn
+                .query_row(
+                    "SELECT share_name, subdomain FROM shares WHERE share_id = ?1",
+                    params![share_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("read ticker share failed: {e}")))?;
+            if let Some((share_name, subdomain)) = row {
+                shares.push(DashboardTickerShare {
+                    provider_identity: None,
+                    share_id: share_id.to_string(),
+                    share_name,
+                    subdomain,
+                    recent_requests: Vec::new(),
+                });
+            }
+        }
+        Ok(shares)
+    }
+
     pub async fn map_display_settings(&self) -> Result<MapDisplaySettings, AppError> {
         let conn = self.conn.lock().await;
         read_map_display_settings(&conn)
