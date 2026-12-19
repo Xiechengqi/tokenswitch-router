@@ -714,6 +714,8 @@ pub struct UserModelRouteResolution {
     /// The request routed for an Agent layer, but the rule came from the
     /// default layer (plan §5.2 item 2).
     pub inherited: bool,
+    /// How a new client session picks its first target.
+    pub strategy: crate::models::ModelRouteStrategy,
 }
 
 impl UserModelRouteResolution {
@@ -1049,6 +1051,8 @@ pub struct AppStore {
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
     /// Shared by all Store clones: configuration commits fence late outcomes.
     pub route_breakers: Arc<crate::route_breaker::RouteBreakerRegistry>,
+    /// Shared by all Store clones: which target each client session last used.
+    pub route_affinity: Arc<crate::route_affinity::RouteAffinity>,
     pub model_route_runtime: Arc<crate::model_route_runtime::ModelRouteRuntime>,
     /// Plan P5-1: bounded per-user record of unified-API route executions.
     pub model_route_traffic: Arc<crate::model_route_traffic::ModelRouteTraffic>,
@@ -1904,6 +1908,7 @@ impl AppStore {
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
+            route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
@@ -2177,6 +2182,7 @@ impl AppStore {
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
+            route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
@@ -8173,6 +8179,7 @@ impl AppStore {
             &email,
             active_subdomains,
             &self.model_route_runtime,
+            &self.route_breakers,
             self.model_routing_agent_context(&user.id),
         )
     }
@@ -8276,6 +8283,7 @@ impl AppStore {
             );
         }
         let route_input = |route: &UserModelRouteView| UserModelRouteInput {
+            strategy: route.strategy,
             app_type: route.app_type.clone(),
             requested_model: route.requested_model.clone(),
             target_share_id: route.target_share_id.clone(),
@@ -8312,6 +8320,7 @@ impl AppStore {
                 &email,
                 active_subdomains,
                 &self.model_route_runtime,
+                &self.route_breakers,
                 self.model_routing_agent_context(&user.id),
             );
         }
@@ -8416,8 +8425,8 @@ impl AppStore {
             tx.execute(
                 "INSERT INTO user_model_routes (
                     id, user_id, agent_key, app_type, requested_model, target_share_id,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    created_at, updated_at, strategy
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     route_id,
                     user.id,
@@ -8429,6 +8438,7 @@ impl AppStore {
                         .map(|record| record.created_at.to_rfc3339())
                         .unwrap_or_else(|| now_text.clone()),
                     now_text,
+                    route.strategy.as_str(),
                 ],
             )
             .map_err(|e| AppError::Internal(format!("insert model route failed: {e}")))?;
@@ -8477,7 +8487,13 @@ impl AppStore {
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit model routing update failed: {e}")))?;
 
-        self.route_breakers
+        self.route_breakers.publish_configuration(
+            &user.id,
+            next_revision.max(0) as u64,
+            &old_route_ids,
+            &current_breaker_keys,
+        );
+        self.route_affinity
             .retain_configuration(&old_route_ids, &current_breaker_keys);
         self.model_route_runtime.remove_routes(&old_route_ids);
 
@@ -8488,11 +8504,16 @@ impl AppStore {
             &email,
             active_subdomains,
             &self.model_route_runtime,
+            &self.route_breakers,
             self.model_routing_agent_context(&user.id),
         )
     }
 
     /// Lock order is Store -> registry. No registry lock is held across await.
+    /// Route-scope result. Checked against the saved configuration in memory
+    /// (see `RouteBreakerRegistry::observe_route`) under the same registry
+    /// lock as the write, so a failure never takes the Store connection on the
+    /// request path and a concurrent save cannot be undone by it.
     pub async fn record_user_model_route_outcome(
         &self,
         resolution: &UserModelRouteResolution,
@@ -8500,33 +8521,64 @@ impl AppStore {
         guard: Option<crate::route_breaker::ProbePermitGuard>,
         outcome: crate::route_breaker::BreakerOutcome,
     ) {
-        if !self
+        if self
             .route_breakers
             .needs_record(&resolution.route_id, target, outcome)
         {
-            return;
+            // An old configuration is ignored; guard Drop releases only its
+            // own probe.
+            self.route_breakers.record_fenced(
+                &resolution.route_id,
+                target,
+                guard,
+                outcome,
+                crate::route_breaker::RecordFence::Route {
+                    user_id: &resolution.user_id,
+                    revision: resolution.revision,
+                },
+            );
         }
-        let conn = self.conn.lock().await;
-        let current = conn.query_row(
-            "SELECT p.revision FROM user_model_routing_profiles p
-             JOIN user_model_routes r ON r.user_id = p.user_id
-             WHERE r.id = ?1 AND r.user_id = ?2
-               AND (r.target_share_id = ?3 OR EXISTS (
-                 SELECT 1 FROM user_model_route_candidates c WHERE c.route_id = r.id AND c.target_share_id = ?3))",
-            params![resolution.route_id, resolution.user_id, target], |row| row.get::<_, i64>(0),
-        ).optional();
-        match current {
-            Ok(Some(revision)) if u64::try_from(revision).ok() == Some(resolution.revision) => {
-                self.route_breakers
-                    .record(&resolution.route_id, target, guard, outcome);
-            }
-            Ok(_) => {} // Old configuration: guard Drop releases only its own probe.
-            Err(error) => {
-                if self.model_route_runtime.should_warn_error() {
-                    tracing::warn!(%error, "model route outcome version check failed; further warnings suppressed for 60s");
-                }
-            }
+    }
+
+    /// Records one attempt in both breaker scopes. Account-level failures go
+    /// to the target scope shared by all of this user's routes for the app;
+    /// everything else to the route scope. The probe guard is settled in the
+    /// scope it came from.
+    pub async fn record_user_model_route_outcomes(
+        &self,
+        resolution: &UserModelRouteResolution,
+        app_type: &str,
+        target: &str,
+        guard: Option<(
+            crate::route_breaker::BreakerScope,
+            crate::route_breaker::ProbePermitGuard,
+        )>,
+        target_outcome: crate::route_breaker::BreakerOutcome,
+        route_outcome: crate::route_breaker::BreakerOutcome,
+    ) {
+        use crate::route_breaker::BreakerScope;
+        let (target_guard, route_guard) = match guard {
+            Some((BreakerScope::Target, guard)) => (Some(guard), None),
+            Some((BreakerScope::Route, guard)) => (None, Some(guard)),
+            None => (None, None),
+        };
+        let scope = crate::route_breaker::target_scope(&resolution.user_id, app_type);
+        if self
+            .route_breakers
+            .needs_record(&scope, target, target_outcome)
+        {
+            self.route_breakers.record_fenced(
+                &scope,
+                target,
+                target_guard,
+                target_outcome,
+                crate::route_breaker::RecordFence::Account {
+                    user_id: &resolution.user_id,
+                },
+            );
         }
+        self.record_user_model_route_outcome(resolution, target, route_guard, route_outcome)
+            .await;
     }
 
     pub fn begin_user_model_route_observation(
@@ -8638,6 +8690,17 @@ impl AppStore {
         resolution.observation_generation =
             self.model_route_runtime
                 .register(user_id, &resolution.route_id, resolution.revision);
+        self.route_breakers.observe_route(
+            &resolution.route_id,
+            user_id,
+            resolution.revision,
+            std::iter::once(resolution.target_share_id.as_str()).chain(
+                resolution
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.target_share_id.as_str()),
+            ),
+        );
         Ok(Some(resolution))
     }
 
@@ -8775,6 +8838,8 @@ impl AppStore {
                     candidates,
                     inherited: agent.is_some() && agent_key.is_none(),
                     agent_key,
+                    // Catalog passthrough only uses the primary.
+                    strategy: Default::default(),
                 }))
             }
             _ => Ok(None),
@@ -31572,6 +31637,7 @@ fn normalize_user_model_routes(
             candidates.push(candidate);
         }
         normalized.push(UserModelRouteInput {
+            strategy: route.strategy,
             app_type,
             requested_model,
             target_share_id,
@@ -31595,7 +31661,7 @@ fn list_user_model_routes(
     let mut statement = conn
         .prepare(
             "SELECT id, app_type, requested_model, target_share_id, created_at, updated_at,
-                    agent_key
+                    agent_key, strategy
              FROM user_model_routes
              WHERE user_id = ?1
              ORDER BY agent_key ASC, app_type ASC, requested_model ASC",
@@ -31610,6 +31676,7 @@ fn list_user_model_routes(
                 requested_model: row.get(2)?,
                 target_share_id: row.get(3)?,
                 candidates: Vec::new(),
+                strategy: read_model_route_strategy(row, 7)?,
                 created_at: parse_dt_sql(&row.get::<_, String>(4)?)?,
                 updated_at: parse_dt_sql(&row.get::<_, String>(5)?)?,
             })
@@ -31826,6 +31893,38 @@ struct ModelRoutingAgentContext {
     capture_until: Option<DateTime<Utc>>,
 }
 
+/// Every target of the user's rules that a breaker scope is holding back.
+/// The account scope wins when both hold the same target.
+fn model_route_cooldowns(
+    breakers: &crate::route_breaker::RouteBreakerRegistry,
+    user_id: &str,
+    routes: &[UserModelRouteView],
+) -> Vec<crate::models::ModelRouteCooldown> {
+    let mut cooldowns = Vec::new();
+    for route in routes {
+        let account = crate::route_breaker::target_scope(user_id, &route.app_type);
+        for target in std::iter::once(&route.target_share_id).chain(&route.candidates) {
+            let (remaining, scope) = match (
+                breakers.cooldown_remaining(&account, target),
+                breakers.cooldown_remaining(&route.id, target),
+            ) {
+                (Some(account), Some(route)) if route > account => (route, "route"),
+                (Some(account), _) => (account, "account"),
+                (None, Some(route)) => (route, "route"),
+                (None, None) => continue,
+            };
+            cooldowns.push(crate::models::ModelRouteCooldown {
+                route_id: route.id.clone(),
+                target_share_id: target.clone(),
+                remaining_secs: remaining.as_secs_f64().ceil() as u64,
+                scope,
+            });
+        }
+    }
+    cooldowns
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_user_model_routing_response(
     conn: &Connection,
     config: &Config,
@@ -31833,6 +31932,7 @@ fn load_user_model_routing_response(
     email: &str,
     active_subdomains: &HashSet<String>,
     runtime: &crate::model_route_runtime::ModelRouteRuntime,
+    breakers: &crate::route_breaker::RouteBreakerRegistry,
     agent_context: ModelRoutingAgentContext,
 ) -> Result<UserModelRoutingResponse, AppError> {
     let profile = conn
@@ -31852,6 +31952,7 @@ fn load_user_model_routing_response(
     let enabled = !all_routes.is_empty();
     // Recent results cover every layer: each rule has its own route_id.
     let route_ids: HashSet<String> = all_routes.iter().map(|route| route.id.clone()).collect();
+    let route_cooldowns = model_route_cooldowns(breakers, user_id, &all_routes);
     let (routes, agent_layers) = split_model_routing_layers(all_routes);
     let now_ms = Utc::now().timestamp_millis();
     let mut eligible_shares = Vec::new();
@@ -31970,6 +32071,7 @@ fn load_user_model_routing_response(
         updated_at: profile.map(|(_, updated_at)| updated_at),
         test_capabilities: crate::models::ModelRouteTestCapabilities::default(),
         route_recent_results,
+        route_cooldowns,
         agent_layers,
         agent_detection: crate::models::UserModelRoutingAgentDetection {
             mode: agent_context.mode,
@@ -32203,7 +32305,8 @@ fn select_layered_model_route(
                             AND b.user_id=r.user_id AND b.released_ms IS NULL),
                     r.id,
                     COALESCE((SELECT revision FROM user_model_routing_profiles p WHERE p.user_id = r.user_id), 0),
-                    r.agent_key
+                    r.agent_key,
+                    r.strategy
              FROM user_model_routes r
              LEFT JOIN shares s ON s.share_id = r.target_share_id
              WHERE r.user_id = ?1 AND r.app_type = ?2
@@ -32227,12 +32330,14 @@ fn select_layered_model_route(
                     row.get::<_, String>(12)?,
                     row.get::<_, u64>(13)?,
                     row.get::<_, String>(14)?,
+                    read_model_route_strategy(row, 15)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| AppError::Internal(format!("resolve user model route failed: {e}")))?;
-    let Some((matched_model, target_share_id, target, route_id, revision, rule_layer)) = matched
+    let Some((matched_model, target_share_id, target, route_id, revision, rule_layer, strategy)) =
+        matched
     else {
         return Ok(None);
     };
@@ -32279,7 +32384,22 @@ fn select_layered_model_route(
         candidates,
         inherited: agent.is_some() && rule_agent.is_none(),
         agent_key: rule_agent,
+        strategy,
     }))
+}
+
+fn read_model_route_strategy(
+    row: &crate::db::Row<'_>,
+    index: usize,
+) -> crate::db::Result<crate::models::ModelRouteStrategy> {
+    let value = row.get::<_, String>(index)?;
+    crate::models::ModelRouteStrategy::parse(&value).ok_or_else(|| {
+        crate::db::Error::FromSqlConversionFailure(
+            index,
+            crate::db::types::Type::Text,
+            format!("unknown model route strategy {value:?}").into(),
+        )
+    })
 }
 
 /// The effective rule set for one Agent and app (plan §5.4 item 5).
@@ -35131,6 +35251,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "GPT-5.6".into(),
                     target_share_id: "share-routing-a".into(),
@@ -35152,6 +35273,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 1,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: " GPT-5.6 ".into(),
                     target_share_id: "share-routing-a".into(),
@@ -35171,6 +35293,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 1,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "GPT-5.6".into(),
                     target_share_id: "share-routing-b".into(),
@@ -35209,12 +35332,14 @@ pub(crate) mod tests {
                 2,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "same".into(),
                         target_share_id: "share-routing-a".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: " same ".into(),
                         target_share_id: "share-routing-b".into(),
@@ -35234,12 +35359,14 @@ pub(crate) mod tests {
                 2,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "GPT-5.6".into(),
                         target_share_id: "share-routing-a".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.6".into(),
                         target_share_id: "share-routing-b".into(),
@@ -35332,18 +35459,21 @@ pub(crate) mod tests {
                 0,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.6-sol".into(),
                         target_share_id: "share-wild-a".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.5".into(),
                         target_share_id: "share-wild-b".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "*".into(),
                         target_share_id: "share-wild-c".into(),
@@ -35420,24 +35550,28 @@ pub(crate) mod tests {
                 1,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.6-sol".into(),
                         target_share_id: "share-wild-a".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.5".into(),
                         target_share_id: "share-wild-b".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "*".into(),
                         target_share_id: "share-wild-c".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "claude".into(),
                         requested_model: "*".into(),
                         target_share_id: "share-wild-d".into(),
@@ -35514,6 +35648,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-cand-a".into(),
@@ -35560,6 +35695,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 1,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-cand-a".into(),
@@ -35578,6 +35714,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 1,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-cand-a".into(),
@@ -35596,6 +35733,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 1,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-cand-a".into(),
@@ -35633,6 +35771,7 @@ pub(crate) mod tests {
             .unwrap();
         }
         let route = UserModelRouteInput {
+            strategy: Default::default(),
             app_type: "codex".into(),
             requested_model: "*".into(),
             target_share_id: "primary".into(),
@@ -35650,6 +35789,7 @@ pub(crate) mod tests {
             .unwrap();
         for target in ["unauthorized", "wrong-app", "missing"] {
             let changed = UserModelRouteInput {
+                strategy: Default::default(),
                 candidates: vec![target.into()],
                 ..route.clone()
             };
@@ -35674,6 +35814,7 @@ pub(crate) mod tests {
             assert!(current.routes[0].candidates.is_empty());
         }
         let route = UserModelRouteInput {
+            strategy: Default::default(),
             candidates: vec!["backup".into()],
             ..route
         };
@@ -35696,6 +35837,7 @@ pub(crate) mod tests {
             .unwrap();
         }
         let other = UserModelRouteInput {
+            strategy: Default::default(),
             requested_model: "another-model".into(),
             candidates: vec![],
             ..route.clone()
@@ -35737,6 +35879,7 @@ pub(crate) mod tests {
             "retained unavailable backups are explicit skips"
         );
         let promoted = UserModelRouteInput {
+            strategy: Default::default(),
             target_share_id: "backup".into(),
             candidates: vec![],
             ..route
@@ -35767,6 +35910,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 3,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "healthy".into(),
@@ -35808,6 +35952,7 @@ pub(crate) mod tests {
                     "owner@example.com",
                     0,
                     vec![UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: pattern.into(),
                         target_share_id: "share-guard".into(),
@@ -35833,6 +35978,7 @@ pub(crate) mod tests {
                 "stranger@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-guard".into(),
@@ -35856,6 +36002,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-guard".into(),
@@ -35948,12 +36095,14 @@ pub(crate) mod tests {
                 0,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.6-sol".into(),
                         target_share_id: "share-catalog-exact".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "*".into(),
                         target_share_id: "share-catalog-wild".into(),
@@ -36106,6 +36255,7 @@ pub(crate) mod tests {
         .await;
         let active_subdomains = HashSet::from(["pt-wild".to_string(), "pt-exact".to_string()]);
         let wildcard_only = vec![UserModelRouteInput {
+            strategy: Default::default(),
             app_type: "codex".into(),
             requested_model: "*".into(),
             target_share_id: "share-pt-wild".into(),
@@ -36163,12 +36313,14 @@ pub(crate) mod tests {
         save(
             vec![
                 UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-pt-wild".into(),
                     candidates: Vec::new(),
                 },
                 UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "gpt-5.6-sol".into(),
                     target_share_id: "share-pt-exact".into(),
@@ -36189,6 +36341,7 @@ pub(crate) mod tests {
         // Exact routes only: also not passthrough.
         save(
             vec![UserModelRouteInput {
+                strategy: Default::default(),
                 app_type: "codex".into(),
                 requested_model: "gpt-5.6-sol".into(),
                 target_share_id: "share-pt-exact".into(),
@@ -36210,12 +36363,14 @@ pub(crate) mod tests {
         save(
             vec![
                 UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-pt-wild".into(),
                     candidates: Vec::new(),
                 },
                 UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "claude".into(),
                     requested_model: "claude-opus-5".into(),
                     target_share_id: "share-pt-exact".into(),
@@ -36324,6 +36479,7 @@ pub(crate) mod tests {
 
     fn codex_route(model: &str, target: &str) -> UserModelRouteInput {
         UserModelRouteInput {
+            strategy: Default::default(),
             app_type: "codex".into(),
             requested_model: model.into(),
             target_share_id: target.into(),
@@ -36731,6 +36887,7 @@ pub(crate) mod tests {
         for update in 0..(MAX_USER_MODEL_ROUTE_EVENTS_PER_USER + 2) {
             let routes = if update % 2 == 0 {
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "gpt-audit".into(),
                     target_share_id: "share-routing-audit".into(),
@@ -36833,6 +36990,7 @@ pub(crate) mod tests {
                 "shared@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "shared-model".into(),
                     target_share_id: "share-shared".into(),
@@ -36896,6 +37054,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "gemini".into(),
                     requested_model: "gemini-exact".into(),
                     target_share_id: "share-private".into(),
@@ -36936,6 +37095,7 @@ pub(crate) mod tests {
                 "free-user@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "claude".into(),
                     requested_model: "free-model".into(),
                     target_share_id: "share-free".into(),
@@ -36988,12 +37148,14 @@ pub(crate) mod tests {
                 1,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "claude".into(),
                         requested_model: "free-model".into(),
                         target_share_id: "removed-share".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "new-free-model".into(),
                         target_share_id: "share-free".into(),
@@ -37014,12 +37176,14 @@ pub(crate) mod tests {
                 2,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "claude".into(),
                         requested_model: "free-model".into(),
                         target_share_id: "share-private".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "new-free-model".into(),
                         target_share_id: "share-free".into(),
@@ -39782,6 +39946,7 @@ pub(crate) mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "gemini".into(),
                     requested_model: "model".into(),
                     target_share_id: share.share_id.clone(),
@@ -65310,6 +65475,7 @@ pub(crate) mod tests {
             insert_share(&store, "runtime-inst", id, id, "active").await;
         }
         let mut route = UserModelRouteInput {
+            strategy: Default::default(),
             app_type: "codex".into(),
             requested_model: "*".into(),
             target_share_id: "a".into(),

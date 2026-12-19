@@ -904,12 +904,13 @@ Router 在完成调用方认证、授权和封禁检查后，允许直连和单�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
+| `routeCooldowns[]` | 仅在有目标被熔断跳过时出现：`{routeId, targetShareId, remainingSecs, scope}`。`scope` 为 `account`（账号级，覆盖该用户同协议全部规则）或 `route`（仅此规则）；两者都在时取账号级，除非规则级剩余更久。`remainingSecs` 为 0 表示等待下一次半开探测。来自本 Router 进程内存，重启后为空 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
 Clients「我的－路由」的默认出口采用穿梭框（Transfer）：左侧可选 Share，右侧完整有序队列（1 个首选 + 最多 5 个备选），勾选后通过中间按钮批量移入/移出。两侧独立搜索，全选仅作用于当前搜索结果；批量移入按列表顺序追加，超过剩余容量时整批阻止，不静默截断。右侧支持拖拽及上下按钮排序，搜索期间禁用排序，避免隐藏项造成优先级歧义。账号面板基准宽度 18rem，窄容器内收缩并上下排列穿梭框，保留 Share 标识、当前协议、在线文字及健康文字/背景。移动首项即改变首选，移出首项由下一项递补，清空队列删除该协议的 `*`；指定模型路由继续独立编辑。所有变更留在草稿中，显式保存后生效；可配置有权限但离线的 Share，不按健康颜色自动重排。后台只在页面可见时每 15 秒刷新授权元数据，焦点恢复和路由测试完成也触发刷新；它不重新取 API Key、不覆盖未保存草稿。远端 revision 变动时阻止旧草稿保存并要求显式重新加载；切换账号或权限失效立即清空该会话缓存。
 
-`PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
+`PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。每条 route 可选 `strategy: "priority" | "balanced"`，缺省为 `priority`（迁移 0175，回包同样省略缺省值）。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
 
 **Agent 层**——`PUT` body 可选携带 `agentLayers: [{agentKey, routes}]`。携带时整体替换全部 Agent 层（每个 `agentKey` 至多出现一次，未出现的 Agent 视为无规则；层对象带其他字段（如旧版的 `enabled`、`strict`）返回 400），与默认层在同一事务内保存；不携带时只替换默认层，Agent 层的规则、route ID 与熔断状态原样保留。每层规则沿用默认层的键、校验和 `*` 语义，每层最多 100 条，所有层合计最多 500 条。未知或重复的 `agentKey` 返回 `400 model_routing_agent_invalid` `{agentKey}`，超过上限返回 `400 model_routing_layer_limit` `{agentKey, limit}`（合计超限时 `agentKey` 为 null）。审计快照在存在 Agent 层时记录 `{routes, agentLayers}`，否则仍是旧的 routes 数组。
 
@@ -970,13 +971,17 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 无论命中哪一级，转发给 Share 的模型名**恒等于**客户端请求的模型名——Router 不改写请求体中的 `model`，由目标 Share 自行决定固定上游或继续透传。除用户显式写入的 `*` 记录外，绝不做模型改写、系统推断的默认 Share、按在线状态选 Share、前缀/后缀/正则/大小写不敏感匹配。`*` 命中的请求与精确命中走完全相同的 Share 存在性、App 开启状态、用户 ACL 与活动路由校验，同样 fail closed。找到映射后仍在当前数据库快照中对队列里每个目标重新检查 Share 存在性、App 开启状态和用户 ACL，转发前再确认该目标 Share ID 的活动内存路由，最后把请求交给既有 `proxy_handler`（队列语义见下文“候选切换”）。后者会再次执行 Share edge ACL、并发、请求体限制、IngressContext、流式生命周期和响应清洗。
 
-**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按保存顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/429/500/502/503/504 可继续搜索后续候选，不包含 501/505。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
+**候选切换（failover）**——每条路由可携带用户显式配置的有序目标队列（首选位置 0，备选位置 1..=5）。按队列顺序检查资格、模型禁用、熔断和隧道在线状态。首选与备选被删除、撤权或 App 关闭时均跳过，不授权列表外目标。真实响应 401/403/408/429/500/502/503/504/520–524/529 可继续搜索后续候选，不包含 501/505。
+
+**队列顺序与会话粘性**——Router 从请求头 `x-claude-code-session-id`、`session_id`、`x-session-id`、`x-codex-session-id`、`x-conversation-id` 等，或正文 `prompt_cache_key`、`conversation_id`、`metadata.session_id`，以及含 `_session_` 的 `metadata.user_id`（Claude Code 格式）取客户端会话标识，与用户 ID 一起做 SHA-256 后作为键，不保存原值。某目标成功服务过该会话后，同一规则下该会话优先去它，即使首选已恢复，保持上游提示词缓存命中；它失败时仍按队列切换，成功的新目标成为新的粘性目标。粘性表在进程内存中，空闲 1 小时过期，最多 16384 个会话、每用户最多 2048 个，满额先淘汰该用户、再淘汰全局最久未用者，重启清空，保存时随删除的规则或目标一起移除。`strategy: balanced` 时，没有粘性目标的新会话从未被熔断的可用目标中选活跃会话最少者开始（并列时轮转），无会话标识的请求在这些目标间轮转；之后仍按保存顺序切换。`priority` 时新会话从首选开始。
+
+**切换时限**——第一次实际转发的回应触发切换时开始计时，之后的切换最长为一个响应头等待时间（`proxy_stream.response_header_timeout_secs`，默认 120 秒），因此首选卡死时备选仍有完整的一轮等待，最坏耗时约为两个等待时间。后续每次转发的响应头等待为剩余时间；剩余不足 10 秒时不再转发，剩余目标记 `budget_exhausted`。流式请求的半开探测响应头等待最长 30 秒。等待被缩短后发生的 Router 自身 504 两级熔断都记中性，不归咎于该目标。收到不可继续切换的响应头（包括 2xx）即锁定目标，不等待首个正文 byte；流式正文中断不切换、不拼接、不重放。上游可能已经部分执行失败尝试，用量按实际 Share 链路计量。
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
-熔断键是路由 ID 与 Share ID，实例内连续 3 次失败开启，冷却默认 60 秒，Retry-After 最长 600 秒，之后仅允许一个半开探测，探测失败立即重新开启。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。离线跳过记失败；除 401/403/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
+熔断分两级。账号级键是（用户、协议、Share ID），同一用户同协议的所有规则共享，记录离线、401 和 429：401 和带 `Retry-After` 的 429 立即开启，离线和无 `Retry-After` 的 429 连续 3 次开启。规则级键是路由 ID 与 Share ID，记录 403、408 和 5xx，连续 3 次开启；这些响应在账号级记为成功。成功响应两级都记成功。未实际转发到 Share 的 Router 本地响应（隧道重连、请求取消等）两级都记中性。请求先过账号级再过规则级，任一级开启即跳过；账号级探测许可在规则级仍拒绝时放弃，不越过规则级。冷却默认 60 秒，`Retry-After`（秒数或 HTTP 日期）最长 1800 秒；之后仅允许一个半开探测，探测失败立即重新开启，冷却按连续失败探测次数翻倍，最长 30 分钟，成功后清零。会话已有健康粘性目标的请求不领取其他目标的探测；粘性目标冷却中时，会话按新会话重新分配。结果写入时在同一把锁内核对：规则级要求规则 revision 与目标仍是当前配置，账号级要求该用户仍有规则列出该目标，因此保存后迟到的结果不会复活已移除的键。账号级状态不随保存清除。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。离线跳过记账号级失败；除 401/403/408/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
 
-内存熔断状态最多 16384 个键；纯成功请求不建记录。Closed 空闲一小时清除；Open/HalfOpen 必须空闲及冷却结束均满一小时，且无在途许可才可清除。每 10 分钟清理，满额先清过期键，不驱逐有效状态；仍满时新键暂不跟踪并限频告警。保存成功后只移除删除规则/移除目标的键，单纯调序保留；旧 revision 回包不能复活配置已移除的键。重启清空，跨实例不共享。
+内存熔断状态最多 16384 个键；纯成功请求不建记录。Closed 空闲一小时清除；Open/HalfOpen 必须空闲及冷却结束均满一小时，且无在途许可才可清除。每 10 分钟清理，满额先清过期键，不驱逐有效状态；仍满时新键暂不跟踪并限频告警。保存成功后只移除删除规则/移除目标的键，单纯调序保留；旧 revision 回包不能复活配置已移除的键：Router 在内存中记录每条规则当前 revision 与目标，结果按内存判定，不再查库。重启清空，跨实例不共享。
 
 队列最多 6 个目标，每个目标每次请求最多实际转发一次，不另设次数上限，普通转发与图像流式提交均在上游发送点记账。被延后的探测目标仅在其后所有目标都未能锁定响应时才按原顺序依次尝试，attempts 按实际执行顺序记录，每个目标一项：延后时先记 `breaker_open`，回头尝试时该项移到末尾。`testCapabilities.maxAttempts` 为 6。队列走完后优先返回最后一次真实尝试的响应；无真实响应但有未禁用目标离线/熔断时为 503；只有模型禁用及资格失效时为模型禁用 403；全部资格失效保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
 

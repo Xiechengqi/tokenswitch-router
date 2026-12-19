@@ -87,6 +87,7 @@ async fn released_codex_cli_selects_models_through_wildcard_and_mixed_routes() {
         if slug == "exact-model" {
             let rules =
                 [("*", "queue-0"), (slug, share)].map(|(model, target)| UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: model.into(),
                     target_share_id: target.into(),

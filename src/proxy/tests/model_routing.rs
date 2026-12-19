@@ -187,6 +187,7 @@ impl QueueFixture {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "queue-0".into(),
@@ -218,6 +219,16 @@ impl QueueFixture {
         }
     }
 
+    async fn target_scope(&self) -> String {
+        let user = self
+            .state
+            .store
+            .ensure_user_by_email("owner@example.com")
+            .await
+            .unwrap();
+        crate::route_breaker::target_scope(&user.id, "codex")
+    }
+
     fn end_cooldown(&self, index: usize) {
         self.state
             .store
@@ -233,19 +244,51 @@ impl QueueFixture {
     }
 
     async fn request(&self) -> Response {
+        self.request_in_session(None).await
+    }
+
+    /// A request carrying a client session id, as Codex and Claude Code send.
+    async fn request_in_session(&self, session: Option<&str>) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("host", format!("api.{}", self.config.tunnel_domain))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/json");
+        if let Some(session) = session {
+            request = request.header("session_id", session);
+        }
         user_model_proxy_handler(
             State(self.state.clone()),
             ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345)),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("host", format!("api.{}", self.config.tunnel_domain))
-                .header("authorization", format!("Bearer {}", self.token))
-                .header("content-type", "application/json")
+            request
                 .body(Body::from(r#"{"model":"fixture-model","input":"fixture"}"#))
                 .unwrap(),
         )
         .await
+    }
+
+    /// Saves the fixture route again with another strategy.
+    async fn set_strategy(&mut self, strategy: crate::models::ModelRouteStrategy) {
+        let profile = self
+            .state
+            .store
+            .replace_user_model_routing(
+                &self.config,
+                "owner@example.com",
+                1,
+                vec![UserModelRouteInput {
+                    strategy,
+                    app_type: "codex".into(),
+                    requested_model: "*".into(),
+                    target_share_id: "queue-0".into(),
+                    candidates: (1..6).map(|index| format!("queue-{index}")).collect(),
+                }],
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+        self.route_id = profile.routes[0].id.clone();
     }
 }
 
@@ -576,11 +619,22 @@ async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() 
         for _ in 0..3 {
             assert_eq!(f.request().await.status(), StatusCode::OK);
         }
-        assert!(
-            f.state.store.route_breakers.is_open(&f.route_id, "queue-0"),
-            "{code}"
-        );
-        assert_eq!(f.counts(), vec![3, 3, 0, 0, 0, 0]);
+        if status == StatusCode::UNAUTHORIZED {
+            // A revoked credential is an account fact: the first 401 opens the
+            // account for every route of the user.
+            let scope = f.target_scope().await;
+            assert!(
+                f.state.store.route_breakers.is_open(&scope, "queue-0"),
+                "{code}"
+            );
+            assert_eq!(f.counts(), vec![1, 3, 0, 0, 0, 0]);
+        } else {
+            assert!(
+                f.state.store.route_breakers.is_open(&f.route_id, "queue-0"),
+                "{code}"
+            );
+            assert_eq!(f.counts(), vec![3, 3, 0, 0, 0, 0]);
+        }
     }
 }
 
@@ -877,6 +931,7 @@ async fn model_route_api_preserves_legacy_timeout_wrapper_and_get_disables_cachi
         axum::Json(crate::models::ReplaceUserModelRoutingRequest {
             expected_revision: 1,
             routes: vec![UserModelRouteInput {
+                strategy: Default::default(),
                 app_type: "codex".into(),
                 requested_model: "*".into(),
                 target_share_id: "queue-0".into(),
@@ -1300,4 +1355,179 @@ async fn model_route_api_deadline_includes_waiting_for_session_store_lock() {
         assert_eq!(response.status(), expected);
     }
     assert_eq!(f.counts(), vec![0; 6]);
+}
+
+#[tokio::test]
+async fn model_route_session_stays_on_the_target_that_served_it() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::BAD_GATEWAY;
+    let f = QueueFixture::new([true; 6], statuses).await;
+    assert_eq!(
+        f.request_in_session(Some("session-a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), vec![1, 1, 0, 0, 0, 0]);
+    // The primary recovers. The session keeps its warm prompt cache on
+    // queue-1, while a request without a session follows the saved order.
+    f.primary_status
+        .store(StatusCode::OK.as_u16(), AtomicOrdering::SeqCst);
+    assert_eq!(
+        f.request_in_session(Some("session-a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), vec![1, 2, 0, 0, 0, 0]);
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    assert_eq!(f.counts(), vec![2, 2, 0, 0, 0, 0]);
+    assert_eq!(
+        f.request_in_session(Some("session-b")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), vec![3, 2, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn model_route_sticky_session_does_not_probe_other_targets() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::BAD_GATEWAY;
+    let f = QueueFixture::new([true; 6], statuses).await;
+    for _ in 0..3 {
+        assert_eq!(
+            f.request_in_session(Some("session-a")).await.status(),
+            StatusCode::OK
+        );
+    }
+    // The pinned session went straight to queue-1 after the first failover.
+    assert_eq!(f.counts(), vec![1, 3, 0, 0, 0, 0]);
+    f.open(0);
+    f.end_cooldown(0);
+    assert_eq!(
+        f.request_in_session(Some("session-a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), vec![1, 4, 0, 0, 0, 0]);
+    // The probe is left to a request that has no working target yet.
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    assert_eq!(f.counts(), vec![2, 5, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn model_route_balanced_strategy_spreads_new_sessions() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.set_strategy(crate::models::ModelRouteStrategy::Balanced)
+        .await;
+    for session in ["a", "b", "c"] {
+        assert_eq!(
+            f.request_in_session(Some(session)).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(f.counts(), vec![1, 1, 1, 0, 0, 0]);
+    assert_eq!(
+        f.request_in_session(Some("a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.counts(), vec![2, 1, 1, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn model_route_rate_limit_with_retry_after_opens_the_account_at_once() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::TOO_MANY_REQUESTS;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("600"));
+    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+    for _ in 0..3 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert_eq!(f.counts(), vec![1, 3, 0, 0, 0, 0]);
+    let scope = f.target_scope().await;
+    let remaining = f
+        .state
+        .store
+        .route_breakers
+        .cooldown_remaining(&scope, "queue-0")
+        .unwrap();
+    assert!(remaining > Duration::from_secs(500), "{remaining:?}");
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[test]
+fn model_route_breaker_outcomes_split_account_and_route_failures() {
+    use crate::route_breaker::BreakerOutcome::*;
+    let wait = Some(Duration::from_secs(30));
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::OK, true, false, None),
+        (Success, Success)
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::UNAUTHORIZED, true, false, None),
+        (DefinitiveFailure { retry_after: None }, Neutral)
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::TOO_MANY_REQUESTS, true, false, wait),
+        (DefinitiveFailure { retry_after: wait }, Neutral)
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::TOO_MANY_REQUESTS, true, false, None),
+        (Failure { retry_after: None }, Neutral)
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::FORBIDDEN, true, false, None),
+        (Success, Failure { retry_after: None })
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::BAD_GATEWAY, true, false, None),
+        (Success, Failure { retry_after: None })
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::BAD_REQUEST, true, false, None),
+        (Neutral, Neutral)
+    );
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::BAD_GATEWAY, true, true, None),
+        (Neutral, Neutral)
+    );
+    // The Router's own answer before dispatch never clears an account.
+    assert_eq!(
+        model_route_breaker_outcomes(StatusCode::SERVICE_UNAVAILABLE, false, false, None),
+        (Neutral, Neutral)
+    );
+    for status in [408, 520, 524, 529] {
+        assert!(model_route_status_is_failoverable(
+            StatusCode::from_u16(status).unwrap()
+        ));
+    }
+    assert!(!model_route_status_is_failoverable(StatusCode::BAD_REQUEST));
+}
+
+#[test]
+fn model_route_retry_after_reads_seconds_and_dates() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("42"));
+    assert_eq!(
+        retry_after_duration(&headers),
+        Some(Duration::from_secs(42))
+    );
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_str(&later).unwrap());
+    let parsed = retry_after_duration(&headers).unwrap();
+    assert!(parsed > Duration::from_secs(100) && parsed <= Duration::from_secs(120));
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("soon"));
+    assert_eq!(retry_after_duration(&headers), None);
+}
+
+#[test]
+fn model_route_detects_streaming_requests() {
+    assert!(model_route_request_streams(
+        "/v1/responses",
+        br#"{"model":"m","stream":true}"#
+    ));
+    assert!(!model_route_request_streams(
+        "/v1/responses",
+        br#"{"model":"m"}"#
+    ));
+    assert!(model_route_request_streams(
+        "/v1beta/models/m:streamGenerateContent",
+        b""
+    ));
 }

@@ -1,6 +1,7 @@
 import type {
   AgentKey,
   DashboardClient,
+  ModelRouteStrategy,
   ModelRoutingApp,
   ShareUpstreamProvider,
   ShareView,
@@ -47,6 +48,10 @@ export const CLIENT_LIST_TABS = [
 ] as const;
 
 export type ClientListTab = (typeof CLIENT_LIST_TABS)[number];
+/** The effective strategy; a missing value is the saved order. */
+export function modelRouteStrategy(route?: Pick<UserModelRouteInput, "strategy"> | null): ModelRouteStrategy {
+  return route?.strategy === "balanced" ? "balanced" : "priority";
+}
 export type DraftModelRoute = UserModelRouteInput & { clientId: string };
 
 /** One ordered queue, including the primary. Never sort candidate IDs. */
@@ -428,6 +433,7 @@ export function canonicalModelRoutes(
       requestedModel: route.requestedModel.trim(),
       targetShareId: route.targetShareId.trim(),
       candidates: (route.candidates || []).map((candidate) => candidate.trim()).filter(Boolean),
+      ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
     }))
     .sort((left, right) => {
       if (left.appType !== right.appType) {
@@ -496,6 +502,7 @@ export type ModelRouteCommand =
   | { kind: "set_default_targets"; appType: ModelRoutingApp; clientId: string; shareIds: string[] }
   | { kind: "append_targets" | "remove_targets"; clientId: string; shareIds: string[] }
   | { kind: "move_target"; clientId: string; from: number; to: number }
+  | { kind: "set_strategy"; clientId: string; strategy: ModelRouteStrategy }
   | { kind: "restore_change"; changeId: string; baseRevision: number; draftFingerprint: string };
 export type ModelRouteCommandError = "route_missing" | "unsupported_protocol" | "invalid_index"
   | "too_many_routes" | "too_many_targets" | "duplicate_target" | "target_unavailable"
@@ -507,11 +514,11 @@ export type ModelRouteCommandResult = {
   focus?: { clientId: string; shareId?: string; control: "model" | "target" | "add" };
 };
 export type ModelRouteChange = {
-  changeId: string; clientId: string; kind: "added" | "removed" | "model" | "targets";
+  changeId: string; clientId: string; kind: "added" | "removed" | "model" | "targets" | "strategy";
   before?: DraftModelRoute; after?: DraftModelRoute;
 };
 export function modelRoutesDraftFingerprint(routes: DraftModelRoute[]): string {
-  return JSON.stringify(routes.map(route => [route.clientId, route.appType, route.requestedModel, modelRouteTargets(route)]));
+  return JSON.stringify(routes.map(route => [route.clientId, route.appType, route.requestedModel, modelRouteTargets(route), modelRouteStrategy(route)]));
 }
 export function diffModelRoutes(saved: DraftModelRoute[], draft: DraftModelRoute[]): ModelRouteChange[] {
   const changes: ModelRouteChange[] = [];
@@ -526,6 +533,7 @@ export function diffModelRoutes(saved: DraftModelRoute[], draft: DraftModelRoute
     else {
       if (before.requestedModel.trim() !== after.requestedModel.trim() || before.appType !== after.appType) add("model", before, after);
       if (JSON.stringify(modelRouteTargets(before)) !== JSON.stringify(modelRouteTargets(after))) add("targets", before, after);
+      if (modelRouteStrategy(before) !== modelRouteStrategy(after)) add("strategy", before, after);
     }
   }
   const ids = new Set(saved.map(route => route.clientId));
@@ -545,7 +553,9 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
   let focusControl: "model" | "target" = command.kind === "add_exact" || command.kind === "set_model" ? "model" : "target";
   const previous = routes.find(route => route.clientId === affectedId);
   const setTargets = (route: DraftModelRoute, ids: string[]) => {
-    const updated = { ...route, targetShareId: ids[0] || "", candidates: ids.slice(1) };
+    const updated: DraftModelRoute = { ...route, targetShareId: ids[0] || "", candidates: ids.slice(1) };
+    // A single target has nothing to balance; drop the hidden setting.
+    if (ids.length < 2) delete updated.strategy;
     return !ids.length && isWildcardModel(route.requestedModel)
       ? routes.filter(item => item.clientId !== route.clientId)
       : routes.map(item => item.clientId === route.clientId ? updated : item);
@@ -565,9 +575,18 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
       const index = following ? routes.findIndex(route => route.clientId === following.clientId)
         : preceding ? routes.findIndex(route => route.clientId === preceding.clientId) + 1 : routes.length;
       next = [...routes.slice(0, index), { ...change.before!, candidates: [...(change.before!.candidates || [])] }, ...routes.slice(index)];
-    } else next = routes.map(route => route.clientId !== change.clientId ? route : change.kind === "model"
-      ? { ...route, appType: change.before!.appType, requestedModel: change.before!.requestedModel }
-      : { ...route, targetShareId: change.before!.targetShareId, candidates: [...(change.before!.candidates || [])] });
+    } else if (change.kind === "strategy") {
+      const current = routes.find(route => route.clientId === change.clientId);
+      if (modelRouteStrategy(change.before) === "balanced" && modelRouteTargets(current).length < 2) return unchanged("restore_conflict");
+      next = routes.map(route => route.clientId !== change.clientId ? route
+        : { ...route, strategy: modelRouteStrategy(change.before) === "balanced" ? "balanced" : undefined });
+    } else next = routes.map(route => {
+      if (route.clientId !== change.clientId) return route;
+      if (change.kind === "model") return { ...route, appType: change.before!.appType, requestedModel: change.before!.requestedModel };
+      const restored: DraftModelRoute = { ...route, targetShareId: change.before!.targetShareId, candidates: [...(change.before!.candidates || [])] };
+      if (modelRouteTargets(restored).length < 2) delete restored.strategy;
+      return restored;
+    });
   } else if (command.kind === "add_exact") {
     if (previous) return unchanged("duplicate_model");
     next = [...routes, { clientId: command.clientId, appType: command.appType, requestedModel: "",
@@ -589,6 +608,10 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
       case "remove_rule": next = routes.filter(route => route !== previous); break;
       case "set_model": next = routes.map(route => route === previous ? { ...route, requestedModel: command.value } : route); break;
       case "set_targets": next = setTargets(previous, command.shareIds); break;
+      case "set_strategy": {
+        if (ids.length < 2 && command.strategy === "balanced") return unchanged();
+        next = routes.map(route => route === previous ? { ...route, strategy: command.strategy } : route); break;
+      }
       case "append_targets": {
         if (command.shareIds.some(id => ids.includes(id)) || new Set(command.shareIds).size !== command.shareIds.length) return unchanged("duplicate_target");
         next = setTargets(previous, [...ids, ...modelRouteTransferSelection(command.shareIds, command.shareIds)]); break;
@@ -932,6 +955,7 @@ export function draftAgentLayers(profile: Pick<UserModelRoutingResponse, "agentL
       routes: (saved.routes || []).map(route => ({
         clientId: route.id, appType: route.appType, requestedModel: route.requestedModel,
         targetShareId: route.targetShareId, candidates: route.candidates || [],
+        ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
       })),
     };
   });

@@ -1141,6 +1141,7 @@ pub async fn run_collector(
         // Breaker retention is independent of metrics persistence/alerting.
         if last_breaker_sweep.elapsed() >= crate::route_breaker::SWEEP_INTERVAL {
             app_store.route_breakers.sweep();
+            app_store.route_affinity.sweep();
             app_store.model_route_runtime.sweep();
             last_breaker_sweep = Instant::now();
         }

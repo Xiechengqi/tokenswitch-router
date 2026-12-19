@@ -406,6 +406,40 @@ pub struct UserApiTokenResetResponse {
     pub token: UserApiTokenStatus,
 }
 
+/// How a route queue picks the target for a new client session. Either way a
+/// session stays on the target that last answered it, and the rest of the
+/// queue is the failover order.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRouteStrategy {
+    /// Start from the saved order.
+    #[default]
+    Priority,
+    /// Start from the healthy target with the fewest live sessions.
+    Balanced,
+}
+
+impl ModelRouteStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Priority => "priority",
+            Self::Balanced => "balanced",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "priority" => Some(Self::Priority),
+            "balanced" => Some(Self::Balanced),
+            _ => None,
+        }
+    }
+
+    pub fn is_priority(&self) -> bool {
+        *self == Self::Priority
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserModelRouteInput {
@@ -417,6 +451,9 @@ pub struct UserModelRouteInput {
     /// priority 1..=n. Empty = single-target legacy behaviour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
+    /// Omitted means `priority`.
+    #[serde(default, skip_serializing_if = "ModelRouteStrategy::is_priority")]
+    pub strategy: ModelRouteStrategy,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -433,6 +470,8 @@ pub struct UserModelRouteView {
     /// Ordered failover candidates after the primary target (Share ids).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "ModelRouteStrategy::is_priority")]
+    pub strategy: ModelRouteStrategy,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -512,6 +551,22 @@ pub struct UserModelRoutingResponse {
     /// Present only while an Owner capture covers this user (plan §10.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_capture: Option<UserModelRoutingAgentCapture>,
+    /// Targets the failover breaker is holding back right now. In-memory
+    /// state of this Router process; empty after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_cooldowns: Vec<ModelRouteCooldown>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouteCooldown {
+    pub route_id: String,
+    pub target_share_id: String,
+    /// Seconds until the target is tried again; 0 while it waits for a probe.
+    pub remaining_secs: u64,
+    /// `account` when the Share account itself is limited or signed out (it
+    /// covers every rule of the user), `route` when only this rule failed.
+    pub scope: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]

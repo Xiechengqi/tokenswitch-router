@@ -1,14 +1,26 @@
 //! Process-local, bounded circuit breakers for explicit model-route candidates.
 //! Only routed attempts drive it: a real response, or a tunnel found offline at
-//! dispatch time. Share health probes never do. Store serializes configuration
-//! changes and result writes (Store connection -> registry, never the reverse).
+//! dispatch time. Share health probes never do. Saves publish the new
+//! configuration under the Store connection (Store connection -> registry,
+//! never the reverse); results are checked against it and written under one
+//! registry lock (`record_fenced`), without the Store connection.
+//!
+//! Two scopes share one registry. A route scope (the route ID) holds failures
+//! that may depend on the model the route asks for. A target scope
+//! (`target_scope(user, app)`) holds account-level failures — offline tunnel,
+//! revoked credentials, rate limits — that every route of the same user and
+//! app should learn from at once. A failed half-open probe doubles the next
+//! cooldown, so a rate-limited target is not re-probed every minute.
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const FAILURE_THRESHOLD: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(60);
-const MAX_COOLDOWN: Duration = Duration::from_secs(600);
+/// Upper bound for an upstream `Retry-After`.
+const MAX_COOLDOWN: Duration = Duration::from_secs(1800);
+/// Upper bound for the doubled cooldown after repeated failed probes.
+const MAX_BACKOFF: Duration = Duration::from_secs(1800);
 const IDLE_TTL: Duration = Duration::from_secs(3600);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 const MAX_BREAKER_STATES: usize = 16_384;
@@ -27,6 +39,8 @@ struct BreakerState {
     open_until: Option<Instant>,
     probe: Option<u64>,
     last_touched_at: Instant,
+    /// Failed half-open probes since the target last answered successfully.
+    open_streak: u32,
 }
 impl BreakerState {
     fn new(now: Instant) -> Self {
@@ -36,8 +50,39 @@ impl BreakerState {
             open_until: None,
             probe: None,
             last_touched_at: now,
+            open_streak: 0,
         }
     }
+}
+
+/// The breaker scope for account-level failures of one user's target for one
+/// app. Route IDs are UUIDs, so this can never collide with a route scope.
+pub fn target_scope(user_id: &str, app_type: &str) -> String {
+    format!("target\u{0}{user_id}\u{0}{app_type}")
+}
+
+/// Which scope a permit's probe guard belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakerScope {
+    Target,
+    Route,
+}
+
+/// A permit across both scopes. At most one probe guard is held.
+#[derive(Debug)]
+pub enum ScopedPermit {
+    Allowed {
+        guard: Option<(BreakerScope, ProbePermitGuard)>,
+    },
+    Rejected,
+    ProbeDeferred,
+}
+
+#[derive(Debug)]
+struct RouteConfiguration {
+    user_id: String,
+    revision: u64,
+    targets: HashSet<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BreakerKey {
@@ -55,6 +100,9 @@ impl BreakerKey {
 #[derive(Debug, Default)]
 struct RegistryInner {
     states: HashMap<BreakerKey, BreakerState>,
+    /// The saved revision and targets of each route seen since start, so a
+    /// result can be checked against the current configuration in memory.
+    routes: HashMap<String, RouteConfiguration>,
     next_probe: u64,
     capacity_dropped: u64,
     last_capacity_warning: Option<Instant>,
@@ -92,11 +140,47 @@ pub enum BreakerPermit {
     /// probe now. The probe stays free for a later acquire to take.
     ProbeDeferred,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerOutcome {
     Success,
-    Failure { retry_after: Option<Duration> },
+    Failure {
+        retry_after: Option<Duration>,
+    },
+    /// A failure that proves the target is unusable right now (revoked
+    /// credentials, a rate limit with an explicit wait): open on the first one.
+    DefinitiveFailure {
+        retry_after: Option<Duration>,
+    },
     Neutral,
+}
+/// What a result must still match when it is written.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordFence<'a> {
+    /// Tests and callers that already hold the configuration.
+    None,
+    /// Route scope: the rule still has this revision and the target.
+    Route { user_id: &'a str, revision: u64 },
+    /// Account scope: some current rule of the user still lists the target,
+    /// so a late result for a removed Share does not come back.
+    Account { user_id: &'a str },
+}
+impl RecordFence<'_> {
+    fn holds(self, inner: &RegistryInner, route: &str, target: &str) -> bool {
+        match self {
+            RecordFence::None => true,
+            RecordFence::Route { user_id, revision } => {
+                inner.routes.get(route).is_some_and(|current| {
+                    current.user_id == user_id
+                        && current.revision == revision
+                        && current.targets.contains(target)
+                })
+            }
+            RecordFence::Account { user_id } => inner
+                .routes
+                .values()
+                .any(|current| current.user_id == user_id && current.targets.contains(target)),
+        }
+    }
 }
 #[derive(Debug)]
 pub struct RouteBreakerRegistry {
@@ -182,7 +266,7 @@ impl RouteBreakerRegistry {
     pub fn needs_record(&self, route: &str, target: &str, outcome: BreakerOutcome) -> bool {
         match outcome {
             BreakerOutcome::Neutral => false,
-            BreakerOutcome::Failure { .. } => true,
+            BreakerOutcome::Failure { .. } | BreakerOutcome::DefinitiveFailure { .. } => true,
             BreakerOutcome::Success => self
                 .inner
                 .read()
@@ -199,14 +283,46 @@ impl RouteBreakerRegistry {
         guard: Option<ProbePermitGuard>,
         outcome: BreakerOutcome,
     ) {
-        self.record_at(route, target, guard, outcome, Instant::now());
+        self.record_fenced_at(
+            route,
+            target,
+            guard,
+            outcome,
+            RecordFence::None,
+            Instant::now(),
+        );
     }
+    /// `record`, applied only when `fence` still holds. The check and the
+    /// write share one lock, so a save that lands in between cannot be undone
+    /// by a result from the configuration it replaced.
+    pub fn record_fenced(
+        &self,
+        route: &str,
+        target: &str,
+        guard: Option<ProbePermitGuard>,
+        outcome: BreakerOutcome,
+        fence: RecordFence<'_>,
+    ) {
+        self.record_fenced_at(route, target, guard, outcome, fence, Instant::now());
+    }
+    #[cfg(test)]
     fn record_at(
+        &self,
+        route: &str,
+        target: &str,
+        guard: Option<ProbePermitGuard>,
+        outcome: BreakerOutcome,
+        now: Instant,
+    ) {
+        self.record_fenced_at(route, target, guard, outcome, RecordFence::None, now);
+    }
+    fn record_fenced_at(
         &self,
         route: &str,
         target: &str,
         mut guard: Option<ProbePermitGuard>,
         outcome: BreakerOutcome,
+        fence: RecordFence<'_>,
         now: Instant,
     ) {
         if matches!(outcome, BreakerOutcome::Neutral) {
@@ -214,6 +330,10 @@ impl RouteBreakerRegistry {
         } // guard Drop
         let key = BreakerKey::new(route, target);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        // Returning here drops `inner` before the guard, whose Drop locks again.
+        if !fence.holds(&inner, route, target) {
+            return;
+        }
         if let Some(permit) = &guard {
             // Removal/recreation, or a stale result, must not consume a new probe.
             if permit.key != key
@@ -261,15 +381,117 @@ impl RouteBreakerRegistry {
         state.last_touched_at = now;
         state.probe = None;
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        if state.phase == BreakerPhase::HalfOpen || state.consecutive_failures >= FAILURE_THRESHOLD
-        {
-            let BreakerOutcome::Failure { retry_after } = outcome else {
-                unreachable!()
-            };
+        let (retry_after, definitive) = match outcome {
+            BreakerOutcome::Failure { retry_after } => (retry_after, false),
+            BreakerOutcome::DefinitiveFailure { retry_after } => (retry_after, true),
+            BreakerOutcome::Success | BreakerOutcome::Neutral => unreachable!(),
+        };
+        let probe_failed = state.phase == BreakerPhase::HalfOpen;
+        if probe_failed || definitive || state.consecutive_failures >= FAILURE_THRESHOLD {
+            if probe_failed {
+                state.open_streak = state.open_streak.saturating_add(1);
+            }
             state.phase = BreakerPhase::Open;
-            state.open_until = Some(now + retry_after.unwrap_or(COOLDOWN).min(MAX_COOLDOWN));
+            state.open_until = Some(now + cooldown(retry_after, state.open_streak));
         }
     }
+    /// Acquire across the target scope, then the route scope. A target-scope
+    /// rejection wins. A target-scope probe is only taken when the route scope
+    /// would let the request through, so a probe never bypasses a route that is
+    /// still cooling down.
+    pub fn acquire_scoped(
+        &self,
+        route: &str,
+        target_scope: &str,
+        target: &str,
+        allow_probe: bool,
+    ) -> ScopedPermit {
+        match self.acquire(target_scope, target, allow_probe) {
+            BreakerPermit::Rejected => ScopedPermit::Rejected,
+            BreakerPermit::ProbeDeferred => ScopedPermit::ProbeDeferred,
+            BreakerPermit::Allowed { guard: Some(guard) } => {
+                if self.rejects(route, target) {
+                    // Dropping the unused permit leaves the probe free.
+                    drop(guard);
+                    ScopedPermit::Rejected
+                } else {
+                    ScopedPermit::Allowed {
+                        guard: Some((BreakerScope::Target, guard)),
+                    }
+                }
+            }
+            BreakerPermit::Allowed { guard: None } => {
+                match self.acquire(route, target, allow_probe) {
+                    BreakerPermit::Rejected => ScopedPermit::Rejected,
+                    BreakerPermit::ProbeDeferred => ScopedPermit::ProbeDeferred,
+                    BreakerPermit::Allowed { guard } => ScopedPermit::Allowed {
+                        guard: guard.map(|guard| (BreakerScope::Route, guard)),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Remember a route's saved revision and targets, as read under the Store
+    /// connection. An older revision never replaces a newer one.
+    pub fn observe_route<'a>(
+        &self,
+        route: &str,
+        user_id: &str,
+        revision: u64,
+        targets: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .routes
+            .get(route)
+            .is_some_and(|current| current.revision > revision)
+        {
+            return;
+        }
+        inner.routes.insert(
+            route.into(),
+            RouteConfiguration {
+                user_id: user_id.into(),
+                revision,
+                targets: targets.into_iter().map(str::to_string).collect(),
+            },
+        );
+    }
+
+    /// Whether a result for this route, revision and target still belongs to
+    /// the saved configuration.
+    #[cfg(test)]
+    pub fn route_is_current(
+        &self,
+        route: &str,
+        user_id: &str,
+        revision: u64,
+        target: &str,
+    ) -> bool {
+        RecordFence::Route { user_id, revision }.holds(
+            &self.inner.read().unwrap_or_else(|e| e.into_inner()),
+            route,
+            target,
+        )
+    }
+
+    /// Seconds left before this scope lets the target through again, or
+    /// `None` when it is closed. Read-only.
+    pub fn cooldown_remaining(&self, route: &str, target: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let state = inner.states.get(&BreakerKey::new(route, target))?;
+        match state.phase {
+            BreakerPhase::Closed => None,
+            _ => Some(
+                state
+                    .open_until
+                    .map_or(Duration::ZERO, |until| until.saturating_duration_since(now)),
+            ),
+        }
+    }
+
     pub fn sweep(&self) {
         Self::sweep_inner(
             &mut self.inner.write().unwrap_or_else(|e| e.into_inner()),
@@ -286,20 +508,60 @@ impl RouteBreakerRegistry {
                         .is_none_or(|until| now.saturating_duration_since(until) < IDLE_TTL))
         });
     }
+    /// Called only after a successful commit while the Store connection is
+    /// held: drop removed routes and targets, and record the new revision.
+    pub fn publish_configuration(
+        &self,
+        user_id: &str,
+        revision: u64,
+        old_routes: &HashSet<String>,
+        current: &HashSet<(String, String)>,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Self::retain_locked(&mut inner, old_routes, current);
+        inner.routes.retain(|route, _| !old_routes.contains(route));
+        // The user's other layers are unchanged but now belong to this
+        // revision; a result resolved before the save no longer matches.
+        for configuration in inner.routes.values_mut() {
+            if configuration.user_id == user_id {
+                configuration.revision = configuration.revision.max(revision);
+            }
+        }
+        for (route, target) in current {
+            inner
+                .routes
+                .entry(route.clone())
+                .or_insert_with(|| RouteConfiguration {
+                    user_id: user_id.into(),
+                    revision,
+                    targets: HashSet::new(),
+                })
+                .targets
+                .insert(target.clone());
+        }
+    }
+
     /// Called only after a successful commit while the Store connection is held.
     pub fn retain_configuration(
         &self,
         old_routes: &HashSet<String>,
         current: &HashSet<(String, String)>,
     ) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .states
-            .retain(|key, _| {
-                !old_routes.contains(&key.route_id)
-                    || current.contains(&(key.route_id.clone(), key.target_share_id.clone()))
-            });
+        Self::retain_locked(
+            &mut self.inner.write().unwrap_or_else(|e| e.into_inner()),
+            old_routes,
+            current,
+        );
+    }
+    fn retain_locked(
+        inner: &mut RegistryInner,
+        old_routes: &HashSet<String>,
+        current: &HashSet<(String, String)>,
+    ) {
+        inner.states.retain(|key, _| {
+            !old_routes.contains(&key.route_id)
+                || current.contains(&(key.route_id.clone(), key.target_share_id.clone()))
+        });
     }
     #[cfg(test)]
     pub fn is_open(&self, route: &str, target: &str) -> bool {
@@ -327,6 +589,18 @@ impl RouteBreakerRegistry {
     pub fn record_failure(&self, route: &str, target: &str, retry_after: Option<Duration>) {
         self.record(route, target, None, BreakerOutcome::Failure { retry_after });
     }
+}
+
+/// The cooldown after opening: an upstream `Retry-After` (bounded) or the
+/// default, doubled for each failed probe since the last success.
+fn cooldown(retry_after: Option<Duration>, open_streak: u32) -> Duration {
+    // A zero wait (`Retry-After: 0` or a past date) would never back off.
+    let base = retry_after
+        .filter(|wait| !wait.is_zero())
+        .unwrap_or(COOLDOWN)
+        .min(MAX_COOLDOWN);
+    base.saturating_mul(1u32 << open_streak.min(10))
+        .min(MAX_BACKOFF.max(base))
 }
 
 #[cfg(test)]
@@ -501,5 +775,163 @@ mod tests {
             BreakerPermit::Allowed { guard: None }
         ));
         drop(probe(&r, now + MAX_COOLDOWN));
+    }
+    #[test]
+    fn route_breaker_failed_probes_double_the_cooldown_until_success() {
+        let r = RouteBreakerRegistry::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            failure(&r, now);
+        }
+        let mut at = now + COOLDOWN;
+        for streak in 1..=3u32 {
+            let guard = probe(&r, at);
+            r.record_at(
+                "r",
+                "s",
+                Some(guard),
+                BreakerOutcome::Failure { retry_after: None },
+                at,
+            );
+            let wait = COOLDOWN * 2u32.pow(streak);
+            assert!(matches!(
+                r.acquire_at("r", "s", true, at + wait - Duration::from_secs(1)),
+                BreakerPermit::Rejected
+            ));
+            at += wait;
+        }
+        let guard = probe(&r, at);
+        r.record_at("r", "s", Some(guard), BreakerOutcome::Success, at);
+        for _ in 0..3 {
+            failure(&r, at);
+        }
+        // The streak reset with the success: back to one cooldown.
+        drop(probe(&r, at + COOLDOWN));
+        assert_eq!(cooldown(None, 20), MAX_BACKOFF);
+        assert_eq!(
+            cooldown(Some(Duration::from_secs(5)), 0),
+            Duration::from_secs(5)
+        );
+    }
+    #[test]
+    fn route_breaker_definitive_failure_opens_at_once() {
+        let r = RouteBreakerRegistry::new();
+        let now = Instant::now();
+        r.record_at(
+            "r",
+            "s",
+            None,
+            BreakerOutcome::DefinitiveFailure {
+                retry_after: Some(Duration::from_secs(120)),
+            },
+            now,
+        );
+        assert!(matches!(
+            r.acquire_at("r", "s", true, now + Duration::from_secs(119)),
+            BreakerPermit::Rejected
+        ));
+        drop(probe(&r, now + Duration::from_secs(120)));
+    }
+    #[test]
+    fn route_breaker_target_scope_is_shared_and_never_bypasses_the_route() {
+        let r = RouteBreakerRegistry::new();
+        let scope = target_scope("u", "codex");
+        r.record(
+            &scope,
+            "s",
+            None,
+            BreakerOutcome::DefinitiveFailure { retry_after: None },
+        );
+        for route in ["r1", "r2"] {
+            assert!(matches!(
+                r.acquire_scoped(route, &scope, "s", true),
+                ScopedPermit::Rejected
+            ));
+        }
+        assert!(matches!(
+            r.acquire_scoped("r1", &scope, "other", true),
+            ScopedPermit::Allowed { guard: None }
+        ));
+        // A cooled target-scope probe is not spent while the route still cools.
+        r.end_cooldown(&scope, "s");
+        r.record_failure("r1", "s", None);
+        r.record_failure("r1", "s", None);
+        r.record_failure("r1", "s", None);
+        assert!(matches!(
+            r.acquire_scoped("r1", &scope, "s", true),
+            ScopedPermit::Rejected
+        ));
+        match r.acquire_scoped("r2", &scope, "s", true) {
+            ScopedPermit::Allowed {
+                guard: Some((BreakerScope::Target, guard)),
+            } => drop(guard),
+            other => panic!("expected a target probe, got {other:?}"),
+        }
+        assert!(r.cooldown_remaining("r1", "s").is_some());
+        assert!(r.cooldown_remaining("r2", "s").is_none());
+    }
+    #[test]
+    fn route_breaker_tracks_the_current_revision_in_memory() {
+        let r = RouteBreakerRegistry::new();
+        r.observe_route("r", "u", 3, ["a", "b"]);
+        assert!(r.route_is_current("r", "u", 3, "a"));
+        assert!(!r.route_is_current("r", "u", 2, "a"));
+        assert!(!r.route_is_current("r", "other", 3, "a"));
+        r.observe_route("r", "u", 2, ["c"]);
+        assert!(r.route_is_current("r", "u", 3, "b"));
+        r.publish_configuration(
+            "u",
+            4,
+            &HashSet::from(["r".to_string()]),
+            &HashSet::from([("r".to_string(), "b".to_string())]),
+        );
+        assert!(!r.route_is_current("r", "u", 3, "b"));
+        assert!(r.route_is_current("r", "u", 4, "b"));
+        assert!(!r.route_is_current("r", "u", 4, "a"));
+    }
+
+    #[test]
+    fn route_breaker_fenced_results_never_outlive_a_save() {
+        let r = RouteBreakerRegistry::new();
+        r.observe_route("route", "u", 1, ["a", "b"]);
+        let route = RecordFence::Route {
+            user_id: "u",
+            revision: 1,
+        };
+        let failure = BreakerOutcome::DefinitiveFailure { retry_after: None };
+        r.record_fenced("route", "a", None, failure, route);
+        assert!(r.is_open("route", "a"));
+        // The save drops target `a` and moves the route to revision 2.
+        r.publish_configuration(
+            "u",
+            2,
+            &HashSet::from(["route".to_string()]),
+            &HashSet::from([("route".to_string(), "b".to_string())]),
+        );
+        assert!(!r.is_open("route", "a"));
+        r.record_fenced("route", "a", None, failure, route);
+        r.record_fenced("route", "b", None, failure, route);
+        assert!(!r.is_open("route", "a"));
+        assert!(!r.is_open("route", "b"));
+        // Account scope: only targets some current rule of the user lists.
+        let account = target_scope("u", "codex");
+        let fence = RecordFence::Account { user_id: "u" };
+        r.record_fenced(&account, "a", None, failure, fence);
+        r.record_fenced(&account, "b", None, failure, fence);
+        assert!(!r.is_open(&account, "a"));
+        assert!(r.is_open(&account, "b"));
+        r.record_fenced(
+            &account,
+            "b",
+            None,
+            failure,
+            RecordFence::Account { user_id: "other" },
+        );
+    }
+
+    #[test]
+    fn route_breaker_zero_retry_after_uses_the_default_cooldown() {
+        assert_eq!(cooldown(Some(Duration::ZERO), 0), COOLDOWN);
+        assert_eq!(cooldown(Some(Duration::ZERO), 1), COOLDOWN * 2);
     }
 }

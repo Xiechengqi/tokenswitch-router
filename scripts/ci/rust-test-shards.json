@@ -19,6 +19,7 @@
     "agent_audit::": [],
     "failover_candidates": [],
     "route_breaker": [],
+    "route_affinity": [],
     "metrics::tests": [],
     "ssh::": [],
     "notification_kinds::tests": [],

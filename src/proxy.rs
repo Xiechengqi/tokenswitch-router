@@ -3314,6 +3314,9 @@ struct ModelRouteDispatch {
     number: u32,
     retry: bool,
     started: Arc<AtomicBool>,
+    /// Response-header wait for this attempt when shorter than the default:
+    /// a half-open probe, or what is left of the failover deadline.
+    header_timeout: Option<Duration>,
 }
 impl ModelRouteDispatch {
     fn start(&self, metrics: &MetricsRegistry, cancellation: &CancellationToken) {
@@ -3361,15 +3364,181 @@ impl ResolvedModelRouteExecution {
     }
 }
 
+/// The response-header wait of one forward: the configured default, or the
+/// shorter wait the Model Hub failover loop set for this attempt.
+fn model_route_header_timeout(
+    state: &ServerState,
+    dispatch: Option<&ModelRouteDispatch>,
+) -> Duration {
+    let default = Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
+    dispatch
+        .and_then(|dispatch| dispatch.header_timeout)
+        .map_or(default, |timeout| timeout.min(default))
+}
+
+/// Marks the 504 the Router itself returns when a Share sent no response
+/// headers in time, as opposed to a 504 the upstream sent.
+#[derive(Clone, Copy, Debug)]
+struct RouterHeaderTimeout;
+
+/// A failover forward is not started with less header wait than this left;
+/// a healthy target would only be cut off and blamed for it.
+const MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT: Duration = Duration::from_secs(10);
+
+/// A half-open probe of a streaming request waits this long for response
+/// headers. Streams answer with headers at once, so a target that takes longer
+/// is treated as still down instead of holding the request for the full wait.
+const MODEL_ROUTE_PROBE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Statuses that move a request on to the next target.
+fn model_route_status_is_failoverable(status: StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        401 | 403 | 408 | 429 | 500 | 502 | 503 | 504 | 520..=524 | 529
+    )
+}
+
+/// The breaker outcomes of one answered attempt, as (target scope, route scope).
+/// Revoked credentials and rate limits are account-level facts every route of
+/// the user shares; a rate limit with an explicit wait, or a 401, opens at once.
+/// Other failures may depend on the model, so they stay with the route.
+fn model_route_breaker_outcomes(
+    status: StatusCode,
+    did_forward: bool,
+    request_rejected: bool,
+    retry_after: Option<Duration>,
+) -> (
+    crate::route_breaker::BreakerOutcome,
+    crate::route_breaker::BreakerOutcome,
+) {
+    use crate::route_breaker::BreakerOutcome::*;
+    // A response the Router made up before anything reached the Share (a
+    // reconnecting tunnel, a cancelled request) says nothing about the account.
+    if !did_forward {
+        return (Neutral, Neutral);
+    }
+    if status.is_success() || status.is_redirection() {
+        return (Success, Success);
+    }
+    if request_rejected {
+        return (Neutral, Neutral);
+    }
+    match status {
+        StatusCode::UNAUTHORIZED => (DefinitiveFailure { retry_after }, Neutral),
+        StatusCode::TOO_MANY_REQUESTS if retry_after.is_some() => {
+            (DefinitiveFailure { retry_after }, Neutral)
+        }
+        StatusCode::TOO_MANY_REQUESTS => (Failure { retry_after }, Neutral),
+        // Any other answer proves the account is reachable and not limited.
+        StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT => (Success, Failure { retry_after }),
+        _ if status.is_client_error() => (Neutral, Neutral),
+        _ => (Success, Failure { retry_after }),
+    }
+}
+
+/// `Retry-After` as delta seconds or an HTTP date.
+fn retry_after_duration(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let seconds = at.timestamp() - chrono::Utc::now().timestamp();
+    Some(Duration::from_secs(seconds.max(0) as u64))
+}
+
+/// Whether the client asked for a streamed answer.
+fn model_route_request_streams(path: &str, body: &[u8]) -> bool {
+    if path.contains(":streamGenerateContent") {
+        return true;
+    }
+    #[derive(serde::Deserialize)]
+    struct Stream {
+        #[serde(default)]
+        stream: bool,
+    }
+    serde_json::from_slice::<Stream>(body).is_ok_and(|request| request.stream)
+}
+
+/// The order a request walks the queue in. A client session that already
+/// has a target goes there first. A new session on a `balanced` route starts
+/// at the usable target with the fewest live sessions. Everything else keeps
+/// the saved order, which stays the failover order behind the first pick.
+fn model_route_queue_order(
+    state: &ServerState,
+    resolution: &UserModelRouteResolution,
+    target_scope: &str,
+    session: Option<crate::route_affinity::SessionKey>,
+    candidates: &[(
+        String,
+        String,
+        usize,
+        Option<crate::store::ModelRoutePrimaryUnavailable>,
+    )],
+) -> (VecDeque<usize>, Option<usize>) {
+    let mut order: VecDeque<usize> = (0..candidates.len()).collect();
+    let usable = |index: usize| {
+        let (target, ..) = &candidates[index];
+        candidates[index].3.is_none()
+            && !state.store.route_breakers.rejects(target_scope, target)
+            && !state
+                .store
+                .route_breakers
+                .rejects(&resolution.route_id, target)
+    };
+    let affinity = &state.store.route_affinity;
+    // A pin to a target that is cooling down is ignored: the session is
+    // placed again as if new, and may then probe like any other request.
+    let sticky = session
+        .and_then(|session| affinity.sticky_target(&resolution.route_id, session))
+        .and_then(|target| candidates.iter().position(|(id, ..)| *id == target))
+        .filter(|index| usable(*index));
+    let first = sticky.or_else(|| {
+        if resolution.strategy != crate::models::ModelRouteStrategy::Balanced {
+            return None;
+        }
+        let usable: Vec<usize> = (0..candidates.len()).filter(|i| usable(*i)).collect();
+        if usable.is_empty() {
+            return None;
+        }
+        let turn = affinity.next_round_robin(&resolution.route_id) as usize;
+        if session.is_none() {
+            return Some(usable[turn % usable.len()]);
+        }
+        // Fewest live sessions first; the turn counter breaks ties, so a
+        // burst of new sessions does not all land on the same target.
+        let counts = affinity.session_counts(&resolution.route_id);
+        let n = usable.len();
+        usable
+            .iter()
+            .enumerate()
+            .min_by_key(|(position, index)| {
+                (
+                    counts.get(&candidates[**index].0).copied().unwrap_or(0),
+                    (position + n - turn % n) % n,
+                )
+            })
+            .map(|(_, index)| *index)
+    });
+    if let Some(first) = first {
+        order.retain(|index| *index != first);
+        order.push_front(first);
+    }
+    (order, sticky)
+}
+
 /// Production and saved-rule diagnostics share this exact candidate loop.
 /// Header commitment, probe pacing and ACL/usage attribution are identical.
 ///
-/// Targets run in the saved order, each forwarded at most once. Only one target
-/// whose cooldown ended is probed per request; the others are deferred to the
-/// end of the queue. A probe therefore never keeps a request from a working
-/// target, and a request with nothing else left still tries them all. The
-/// trace stays in execution order with one entry per target: a retried
-/// deferral replaces its earlier `breaker_open` entry at the end.
+/// Targets run in queue order (`model_route_queue_order`), each forwarded at
+/// most once. Only one target whose cooldown ended is probed per request; the
+/// others are deferred to the end of the queue. A request pinned to a working
+/// target never probes another one. A probe therefore never keeps a request
+/// from a working target, and a request with nothing else left still tries
+/// them all. Once failover has outlasted one response-header wait, no further
+/// forward starts. The trace stays in execution order with one entry per
+/// target: a retried deferral replaces its earlier `breaker_open` entry at the
+/// end.
 async fn execute_resolved_model_route(
     state: &ServerState,
     peer: SocketAddr,
@@ -3379,7 +3548,7 @@ async fn execute_resolved_model_route(
     app_type: &str,
     requested_model: &str,
 ) -> ResolvedModelRouteExecution {
-    use crate::route_breaker::{BreakerOutcome, BreakerPermit};
+    use crate::route_breaker::{BreakerOutcome, ScopedPermit};
     use crate::store::ModelRoutePrimaryUnavailable;
     let candidates: Vec<_> = std::iter::once((
         resolution.target_share_id.clone(),
@@ -3396,8 +3565,21 @@ async fn execute_resolved_model_route(
         )
     }))
     .collect();
+    let target_scope = crate::route_breaker::target_scope(&resolution.user_id, app_type);
+    let session = crate::route_affinity::SessionKey::from_request(
+        &resolution.user_id,
+        &parts.headers,
+        &body_bytes,
+    );
+    let (mut queue, sticky) =
+        model_route_queue_order(state, resolution, &target_scope, session, &candidates);
+    let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
+    let default_header_timeout =
+        Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
+    // Set when the first forwarded answer sends the request on to the next
+    // target. A hung primary still leaves the backups one full header wait.
+    let mut failover_started: Option<Instant> = None;
     let mut trace = Vec::with_capacity(candidates.len());
-    let mut queue: VecDeque<usize> = (0..candidates.len()).collect();
     let mut deferred = vec![false; candidates.len()];
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
@@ -3433,6 +3615,13 @@ async fn execute_resolved_model_route(
             trace.push(attempt);
             continue;
         }
+        let remaining = failover_started
+            .map(|started| default_header_timeout.saturating_sub(started.elapsed()));
+        if remaining.is_some_and(|remaining| remaining < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT) {
+            attempt.outcome = "budget_exhausted";
+            trace.push(attempt);
+            continue;
+        }
         if state
             .store
             .is_requested_model_blocked(target_share_id, app_type, requested_model)
@@ -3463,18 +3652,22 @@ async fn execute_resolved_model_route(
                 }
             }
         }
-        let guard = match state.store.route_breakers.acquire(
+        // A session pinned to a working target does not spend its request on
+        // probing another one; it only probes after everything else failed.
+        let may_probe = retry || (!probed && sticky.is_none_or(|pinned| pinned == index));
+        let guard = match state.store.route_breakers.acquire_scoped(
             &resolution.route_id,
+            &target_scope,
             target_share_id,
-            !probed || retry,
+            may_probe,
         ) {
-            BreakerPermit::Rejected => {
+            ScopedPermit::Rejected => {
                 runtime_unavailable = true;
                 attempt.outcome = "breaker_open";
                 trace.push(attempt);
                 continue;
             }
-            BreakerPermit::ProbeDeferred => {
+            ScopedPermit::ProbeDeferred => {
                 runtime_unavailable = true;
                 attempt.outcome = "breaker_open";
                 deferred[index] = true;
@@ -3482,7 +3675,7 @@ async fn execute_resolved_model_route(
                 queue.push_back(index);
                 continue;
             }
-            BreakerPermit::Allowed { guard } => guard,
+            ScopedPermit::Allowed { guard } => guard,
         };
         let probing = guard.is_some();
         let active = state
@@ -3496,11 +3689,13 @@ async fn execute_resolved_model_route(
             trace.push(attempt);
             state
                 .store
-                .record_user_model_route_outcome(
+                .record_user_model_route_outcomes(
                     resolution,
+                    app_type,
                     target_share_id,
                     guard,
                     BreakerOutcome::Failure { retry_after: None },
+                    BreakerOutcome::Neutral,
                 )
                 .await;
             continue;
@@ -3512,6 +3707,10 @@ async fn execute_resolved_model_route(
             candidates: Vec::new(),
             ..resolution.clone()
         };
+        let mut header_timeout = remaining.unwrap_or(default_header_timeout);
+        if probing && streaming {
+            header_timeout = header_timeout.min(MODEL_ROUTE_PROBE_HEADER_TIMEOUT);
+        }
         let mut attempt_parts = parts.clone();
         let dispatched = Arc::new(AtomicBool::new(false));
         attempt_parts.extensions.insert(ModelRouteDispatch {
@@ -3519,6 +3718,7 @@ async fn execute_resolved_model_route(
             number: forwarded + 1,
             retry: previous_forward,
             started: dispatched.clone(),
+            header_timeout: (header_timeout < default_header_timeout).then_some(header_timeout),
         });
         let response = forward_to_selected_share(
             state.clone(),
@@ -3574,43 +3774,43 @@ async fn execute_resolved_model_route(
             && share_error_code(status, response.headers())
                 .is_some_and(crate::models::is_devin_request_rejection);
         trace.push(attempt);
-        let retry_after = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_secs);
-        let failoverable = !request_rejected
-            && matches!(
-                status,
-                StatusCode::INTERNAL_SERVER_ERROR
-                    | StatusCode::UNAUTHORIZED
-                    | StatusCode::FORBIDDEN
-                    | StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            );
-        let outcome = if status.is_success() || status.is_redirection() {
-            BreakerOutcome::Success
-        } else if request_rejected
-            || (status.is_client_error()
-                && !matches!(
-                    status,
-                    StatusCode::UNAUTHORIZED
-                        | StatusCode::FORBIDDEN
-                        | StatusCode::TOO_MANY_REQUESTS
-                ))
-        {
-            BreakerOutcome::Neutral
+        let retry_after = retry_after_duration(response.headers());
+        let failoverable = !request_rejected && model_route_status_is_failoverable(status);
+        // A wait this loop shortened ran out: the target was not given its
+        // usual time, so the timeout is not held against it.
+        let cut_short = header_timeout < default_header_timeout
+            && response.extensions().get::<RouterHeaderTimeout>().is_some();
+        let (target_outcome, route_outcome) = if cut_short {
+            (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
-            BreakerOutcome::Failure { retry_after }
+            model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
         };
         state
             .store
-            .record_user_model_route_outcome(resolution, target_share_id, guard, outcome)
+            .record_user_model_route_outcomes(
+                resolution,
+                app_type,
+                target_share_id,
+                guard,
+                target_outcome,
+                route_outcome,
+            )
             .await;
+        if let Some(session) = session
+            && did_forward
+            && (status.is_success() || status.is_redirection())
+        {
+            state.store.route_affinity.assign(
+                &resolution.route_id,
+                &resolution.user_id,
+                session,
+                target_share_id,
+            );
+        }
         if failoverable && !queue.is_empty() {
+            if did_forward {
+                failover_started.get_or_insert_with(Instant::now);
+            }
             continued_search = true;
             last_response = Some((response, target_share_id.clone(), *priority));
             continue;
@@ -6018,6 +6218,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         _ => Default::default(),
     };
+    let header_timeout = model_route_header_timeout(&state, model_route_dispatch.as_ref());
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
         if dispatch.started.load(Ordering::Relaxed)
@@ -6028,7 +6229,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let upstream = match send_proxy_upstream_request(
         builder.body(body),
-        Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs),
+        header_timeout,
         share_permit
             .as_ref()
             .map(ShareConcurrencyPermit::cancellation_token),
@@ -6055,10 +6256,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 guard.error_kind = Some("timeout".into());
                 guard.terminal = Some("timeout");
             }
-            return simple_response(
+            let mut response = simple_response(
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream-response-header-timeout",
             );
+            response.extensions_mut().insert(RouterHeaderTimeout);
+            return response;
         }
         Err(ProxyUpstreamRequestError::Cancelled) => {
             if let Some(guard) = &mut share_llm_metrics_guard {
@@ -6830,12 +7033,13 @@ async fn handle_image_generation_stream_submit(
     ));
 
     let request_started = Instant::now();
+    let header_timeout = model_route_header_timeout(state, model_route_dispatch.as_ref());
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
     }
     let upstream = match send_proxy_upstream_request(
         builder.body(upstream_body),
-        Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs),
+        header_timeout,
         Some(share_permit.cancellation_token()),
     )
     .await
@@ -6869,7 +7073,9 @@ async fn handle_image_generation_stream_submit(
             {
                 warn!(request_id = %log_meta.request_id, error = %log_err, "record image stream header timeout log failed");
             }
-            return json_error_response(StatusCode::GATEWAY_TIMEOUT, message);
+            let mut response = json_error_response(StatusCode::GATEWAY_TIMEOUT, message);
+            response.extensions_mut().insert(RouterHeaderTimeout);
+            return response;
         }
         Err(ProxyUpstreamRequestError::Cancelled) => {
             if let Some(guard) = recent_traffic_guard.as_mut() {
@@ -10924,6 +11130,7 @@ mod tests {
                 "owner@example.com",
                 0,
                 vec![UserModelRouteInput {
+                    strategy: Default::default(),
                     app_type: "codex".into(),
                     requested_model: "*".into(),
                     target_share_id: "share-pt".into(),
@@ -10958,12 +11165,14 @@ mod tests {
                 1,
                 vec![
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "*".into(),
                         target_share_id: "share-pt".into(),
                         candidates: Vec::new(),
                     },
                     UserModelRouteInput {
+                        strategy: Default::default(),
                         app_type: "codex".into(),
                         requested_model: "gpt-5.6-sol".into(),
                         target_share_id: "share-pt".into(),

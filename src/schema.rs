@@ -568,6 +568,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0173_share_request_health_evidence.sql"),
     ),
     (174, include_str!("../schema/0174_freehand_agent_layer.sql")),
+    (175, include_str!("../schema/0175_model_route_strategy.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

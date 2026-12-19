@@ -53,6 +53,7 @@ export function routingDrafts(profile: UserModelRoutingResponse): DraftModelRout
   return profile.routes.map(route => ({
     clientId: route.id, appType: route.appType, requestedModel: route.requestedModel,
     targetShareId: route.targetShareId, candidates: route.candidates || [],
+    ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
   }));
 }
 

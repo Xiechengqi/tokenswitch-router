@@ -436,6 +436,8 @@ export function ModelHubPanel({
   const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
   const trafficFor = (routeId?: string) => trafficStatus === "ready" && routeId && !routeId.startsWith("new:")
     ? routeShareTraffic(traffic.events, routeId, Date.now()) : undefined;
+  const cooldownsFor = (routeId?: string) => routeId
+    ? profile?.routeCooldowns?.filter(item => item.routeId === routeId) : undefined;
   const recentByAgent = React.useMemo(
     () => layered && trafficStatus === "ready" ? agentTrafficCounts(traffic.events) : {},
     [layered, trafficStatus, traffic.events],
@@ -613,6 +615,8 @@ export function ModelHubPanel({
           <RouteBlockHeading id="model-hub-default-heading" label={t("modelHub.passthrough")} hint={t("modelHub.passthroughHint.none")} live={!!activeSlot?.passthrough} />
           <ModelHubRuleEditor kind="default" route={activeSlot?.passthrough} app={activeProtocol} appLabel={t(PROTOCOL_TITLE_KEYS[activeProtocol])} shares={shares}
             disabled={busy || !profile} traffic={trafficFor(activeSlot?.passthrough?.clientId)}
+            cooldowns={cooldownsFor(activeSlot?.passthrough?.clientId)}
+            onStrategy={strategy => { if (activeSlot?.passthrough) controller.command({ kind: "set_strategy", clientId: activeSlot.passthrough.clientId, strategy }, inLayer({ focus: false })); }}
             addBlockedReason={!activeSlot?.passthrough && addBlocked ? addBlockedMessage : undefined}
             onAction={action => {
               if (activeSlot?.passthrough) return !!controller.command({ ...action, clientId: activeSlot.passthrough.clientId }, inLayer({ focus: false }))?.changed;
@@ -633,7 +637,8 @@ export function ModelHubPanel({
           {activeSlot?.exact.length ? <div className="grid min-w-0 gap-3">{activeSlot.exact.map((route, index) => (
             <div key={route.clientId} className="grid min-w-0 gap-2 rounded-xl border border-border bg-secondary/30 p-3 sm:p-4">
               <ModelHubRuleEditor kind="exact" position={index + 1} route={route} app={activeProtocol} appLabel={t(PROTOCOL_TITLE_KEYS[activeProtocol])} shares={shares}
-                disabled={busy} traffic={trafficFor(route.clientId)}
+                disabled={busy} traffic={trafficFor(route.clientId)} cooldowns={cooldownsFor(route.clientId)}
+                onStrategy={strategy => controller.command({ kind: "set_strategy", clientId: route.clientId, strategy }, inLayer({ focus: false }))}
                 duplicate={!!route.requestedModel.trim() && layerRoutes.some(other => other.clientId !== route.clientId && other.appType === route.appType && other.requestedModel.trim() === route.requestedModel.trim())}
                 onAction={action => !!controller.command({ ...action, clientId: route.clientId }, inLayer({ focus: false }))?.changed}
                 onTargets={shareIds => controller.command({ kind: "set_targets", clientId: route.clientId, shareIds }, inLayer())}

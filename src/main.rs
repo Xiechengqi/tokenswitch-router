@@ -79,6 +79,7 @@ mod recent_traffic;
 mod registration_admission;
 mod request_model_filter;
 mod request_moderation;
+mod route_affinity;
 mod route_breaker;
 mod scheduling_signals;
 mod schema;

@@ -143,3 +143,18 @@ test("production transfer events use edit commands and focus targets have DOM an
   assert.match(panel, /node\.dataset\.modelRouteTarget === focus\.shareId/);
   assert.match(panel, /lastFocusRequestRef\.current\.request !== focusRequest/);
 });
+
+test("strategy is its own restorable change and is dropped with a single target", () => {
+  const balanced = applyModelRouteCommand(saved, { kind: "set_strategy", clientId: "r", strategy: "balanced" }, context);
+  assert.equal(balanced.changed, true);
+  assert.equal(balanced.routes[0].strategy, "balanced");
+  const change = diffModelRoutes(saved, balanced.routes);
+  assert.deepEqual(change.map(item => item.kind), ["strategy"]);
+  const restored = applyModelRouteCommand(balanced.routes, { kind: "restore_change", changeId: change[0].changeId, baseRevision: 1,
+    draftFingerprint: modelRoutesDraftFingerprint(balanced.routes) }, context);
+  assert.equal(restored.routes[0].strategy, undefined);
+  const single = applyModelRouteCommand(balanced.routes, { kind: "set_targets", clientId: "r", shareIds: ["a"] }, context);
+  assert.equal(single.routes[0].strategy, undefined);
+  const refused = applyModelRouteCommand(single.routes, { kind: "set_strategy", clientId: "r", strategy: "balanced" }, context);
+  assert.equal(refused.changed, false);
+});

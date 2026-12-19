@@ -10,6 +10,7 @@ impl QueueFixture {
     async fn with_agent_layers() -> Self {
         let f = Self::new([true; 6], [StatusCode::OK; 6]).await;
         let wildcard = |target: &str| UserModelRouteInput {
+            strategy: Default::default(),
             app_type: "codex".into(),
             requested_model: "*".into(),
             target_share_id: target.into(),
@@ -34,6 +35,7 @@ impl QueueFixture {
                     layer(
                         "grok",
                         vec![UserModelRouteInput {
+                            strategy: Default::default(),
                             requested_model: "grok-only".into(),
                             ..wildcard("queue-3")
                         }],
@@ -255,6 +257,7 @@ async fn freehand_agent_layer_routes_openai_compatible_calls() {
     use crate::agent_detect::AgentKey;
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let wildcard = |target: &str| UserModelRouteInput {
+        strategy: Default::default(),
         app_type: "codex".into(),
         requested_model: "*".into(),
         target_share_id: target.into(),

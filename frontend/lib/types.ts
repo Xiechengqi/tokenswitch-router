@@ -761,6 +761,23 @@ export type UserModelRouteInput = {
   targetShareId: string;
   /** Ordered failover Share ids after the primary target. */
   candidates?: string[];
+  /** How new client sessions pick a target. Omitted means `priority`: the
+   * saved order. `balanced` spreads new sessions over the healthy targets.
+   * Either way a session stays on the target that served it. */
+  strategy?: ModelRouteStrategy;
+};
+
+export type ModelRouteStrategy = "priority" | "balanced";
+
+/** A target the failover breaker is holding back on this Router process. */
+export type ModelRouteCooldown = {
+  routeId: string;
+  targetShareId: string;
+  /** Seconds until it is tried again; 0 while it waits for a probe. */
+  remainingSecs: number;
+  /** `account`: the Share account is limited or signed out, for every rule.
+   * `route`: only this rule failed on it. */
+  scope: "account" | "route";
 };
 
 export type UserModelRoute = UserModelRouteInput & {
@@ -813,6 +830,7 @@ export type UserModelRoutingResponse = {
   updatedAt?: string;
   testCapabilities?: { savedRoute: boolean; revisionCheck: boolean; totalTimeoutMs: number; maxAttempts: number; responsePreviewBytes: number };
   routeRecentResults?: ModelRouteRecentResult[];
+  routeCooldowns?: ModelRouteCooldown[];
   /** Agent-aware routing (plan §6.2). Present only on Routers that support
    * layers: registered keys in fixed order. `routes` stays the default layer. */
   agentLayers?: UserModelRoutingAgentLayer[];
@@ -891,7 +909,7 @@ export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "tim
 export type ModelRouteAttempt = {
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "response" | "ingress_rejected"
-    /** Only from Routers that still capped forwards at four. */
+    /** The failover time limit ran out before this target was tried. */
     | "budget_exhausted";
   statusCode?: number; durationMs: number;
 };
