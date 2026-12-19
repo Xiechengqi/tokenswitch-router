@@ -7092,7 +7092,7 @@ mod tests {
         assert_eq!(kept, 1);
         conn.execute_batch(
             "
-          INSERT INTO user_model_routes VALUES ('f','u','freehand','codex','gpt-5.6','s','t','t');
+          INSERT INTO user_model_routes (id,user_id,agent_key,app_type,requested_model,target_share_id,created_at,updated_at) VALUES ('f','u','freehand','codex','gpt-5.6','s','t','t');
           INSERT INTO user_model_routing_agents VALUES ('u','freehand',1,0,'t','t');
           UPDATE agent_capture_signatures SET detected_agent='freehand', label='freehand';
         ",
