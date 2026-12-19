@@ -11402,7 +11402,7 @@ impl AppStore {
         ensure_tunnel_protocol_epoch(&input.activation.protocol_epoch)?;
         ensure_tunnel_router_id(config, &input.activation.router_id)?;
         let route_id = validate_tunnel_route_id(&input.activation.route_id)?;
-        let (lease_state, subdomain, persisted_generation) = {
+        let (lease_state, subdomain, persisted_generation, previous_route) = {
             let conn = self.conn.lock().await;
             let installation = get_installation(&conn, &input.installation_id)?
                 .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
@@ -11443,17 +11443,32 @@ impl AppStore {
                     "tunnel lease is not ready: {lease_state}"
                 )));
             }
-            let persisted_generation = conn
+            // The head is keyed by route, like lease issuance and the upsert
+            // below: a subdomain change moves the route, it does not restart
+            // its generations at 0.
+            let head = conn
                 .query_row(
-                    "SELECT active_generation FROM tunnel_route_heads
-                     WHERE router_id = ?1 AND route_id = ?2 AND subdomain = ?3",
-                    params![input.activation.router_id, route_id, subdomain],
-                    |row| row.get::<_, i64>(0),
+                    "SELECT active_generation, subdomain, active_connection_id
+                     FROM tunnel_route_heads WHERE router_id = ?1 AND route_id = ?2",
+                    params![input.activation.router_id, route_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)? as u64,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )
                 .optional()
-                .map_err(|e| AppError::Internal(format!("read activation route head failed: {e}")))?
-                .unwrap_or(0) as u64;
-            (lease_state, subdomain, persisted_generation)
+                .map_err(|e| {
+                    AppError::Internal(format!("read activation route head failed: {e}"))
+                })?;
+            let persisted_generation = head.as_ref().map_or(0, |head| head.0);
+            // The route served under its old subdomain until this activation.
+            let previous_route = head
+                .filter(|(_, previous, _)| *previous != subdomain)
+                .map(|(_, previous, connection)| (previous, connection));
+            (lease_state, subdomain, persisted_generation, previous_route)
         };
 
         if lease_state == "active" && persisted_generation == input.activation.generation {
@@ -11660,6 +11675,11 @@ impl AppStore {
                 )
                 .await;
             return Err(error);
+        }
+        if let Some((previous_subdomain, previous_connection)) = previous_route {
+            proxy
+                .remove_route_if_connection(&previous_subdomain, &previous_connection)
+                .await;
         }
 
         Ok(TunnelStateResponse {
