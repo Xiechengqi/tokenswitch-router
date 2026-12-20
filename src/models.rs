@@ -501,6 +501,9 @@ pub struct UserModelRoutingShareView {
 #[serde(rename_all = "camelCase")]
 pub struct UserModelRoutingShareCapability {
     pub app: String,
+    /// Per-App Zen binding used to pin an authenticated CLI catalog lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     /// Current execution identity for protocol-specific evidence. The account
     /// panel uses the parent Share's status, without relabelling this evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -31859,6 +31859,9 @@ fn user_model_routing_share_capability(
     }
     Some(UserModelRoutingShareCapability {
         app: app.to_string(),
+        provider_id: bound_id
+            .filter(|_| provider_type.as_deref() == Some("opencode_zen"))
+            .map(str::to_owned),
         health_fingerprint,
         model_health_status: None,
         live_model_health_status: None,
@@ -31990,6 +31993,7 @@ fn load_user_model_routing_response(
                 &share.app_providers,
             );
             for capability in &mut app_capabilities {
+                capability.provider_id = None;
                 crate::share_account_identity::project_routing_capability(capability, &aliases);
             }
             provider_identity.display_name = aliases.display_text(&provider_identity.display_name);
@@ -35215,6 +35219,7 @@ pub(crate) mod tests {
             .find(|capability| capability.app == "codex")
             .expect("codex capability");
         assert_eq!(codex.provider_type.as_deref(), Some("codex_oauth"));
+        assert!(codex.provider_id.is_none());
         assert_eq!(codex.provider_name.as_deref(), Some("OpenAI Official"));
         assert_eq!(
             codex.quota.as_ref().and_then(|quota| quota.plan.as_deref()),
@@ -35427,6 +35432,32 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn zen_cli_catalog_uses_the_current_binding_for_each_authorized_app() {
+        let (store, config) = setup_store("zen-routing-bindings").await;
+        insert_installation(&store, "inst-zen").await;
+        insert_share(&store, "inst-zen", "share-zen", "zen", "active").await;
+        store.conn.lock().await.execute(
+            "UPDATE shares SET bindings_json=?1,app_runtimes_json=?2 WHERE share_id='share-zen'",
+            params![
+                r#"{"claude":"zen-a","codex":"zen-b"}"#,
+                r#"{"claude":{"kind":"opencode_zen","app":"claude","providerType":"opencode_zen"},"codex":{"kind":"opencode_zen","app":"codex","providerType":"opencode_zen"}}"#,
+            ],
+        ).unwrap();
+        let routing = store
+            .get_user_model_routing(&config, "owner@example.com", &HashSet::new())
+            .await
+            .unwrap();
+        let caps = &routing.eligible_shares[0].app_capabilities;
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].provider_id.as_deref(), Some("zen-a"));
+        assert_eq!(caps[1].provider_id.as_deref(), Some("zen-b"));
+        assert_eq!(
+            serde_json::to_value(&caps[1]).unwrap()["providerId"],
+            "zen-b"
+        );
     }
 
     #[tokio::test]
