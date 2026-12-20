@@ -59,6 +59,9 @@ test("Zen Codex settings select the actual Share model and an HTTP Responses pro
   assert.ok(command.includes('model_catalog_url="https://zen.router.example.test/v1/models"'));
   assert.match(command, /wire_api="responses"/);
   assert.match(command, /supports_websockets=false/);
+  assert.ok(command.includes("model_providers.tokenswitch_zen.stream_max_retries=0"));
+  const interactive = zenCodexCliCommand("https://zen.router.example.test", catalog.models[0], false);
+  assert.doesNotMatch(interactive, /stream_max_retries|request_max_retries/);
   assert.match(command, /model_reasoning_effort="high"/);
   assert.match(command, /model_reasoning_summary="auto"/);
   assert.match(command, /model_verbosity="medium"/);

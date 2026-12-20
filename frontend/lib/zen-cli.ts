@@ -101,6 +101,9 @@ export function zenCodexCliCommand(baseUrl: string, model: ZenCliModel, verify: 
     'model_providers.tokenswitch_zen.env_key="TOKENSWITCH_API_KEY"',
     "model_providers.tokenswitch_zen.requires_openai_auth=false",
     "model_providers.tokenswitch_zen.supports_websockets=false",
+    // A one-shot check should report the first refusal, even with a long
+    // Retry-After. Interactive sessions keep Codex's usual recovery policy.
+    ...(verify ? ["model_providers.tokenswitch_zen.stream_max_retries=0"] : []),
     "model_reasoning_effort=" + JSON.stringify(model.effort),
     'model_reasoning_summary="auto"',
     'model_verbosity="medium"',
