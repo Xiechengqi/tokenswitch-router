@@ -9406,9 +9406,8 @@ impl AppStore {
         let active_edits = list_active_share_edits(&conn)?;
         let mut shares = Vec::new();
         let denied = share_protection::denied_shares(&conn, Some(&email))?;
-        let hidden = hidden_personal_shares(&conn, Some(&email), None)?;
         for (_, share) in list_shares(&conn)? {
-            if denied.contains(&share.share_id) || hidden.contains(&share.share_id) {
+            if denied.contains(&share.share_id) {
                 continue;
             }
             let owner = share
@@ -9475,9 +9474,6 @@ impl AppStore {
         viewer_email: Option<&str>,
     ) -> Result<ShareView, AppError> {
         let conn = self.conn.lock().await;
-        if !hidden_personal_shares(&conn, viewer_email, Some(share_id))?.is_empty() {
-            return Err(AppError::NotFound("share not found".into()));
-        }
         let (_, share) = list_shares(&conn)?
             .into_iter()
             .find(|(_, share)| share.share_id == share_id)
@@ -13702,11 +13698,7 @@ impl AppStore {
             cleanup_busy,
         ) = {
             let conn = self.conn.lock().await;
-            let mut shares = list_shares(&conn)?;
-            if !viewer_is_admin {
-                let hidden = hidden_personal_shares(&conn, viewer_email, None)?;
-                shares.retain(|(_, share)| !hidden.contains(&share.share_id));
-            }
+            let shares = list_shares(&conn)?;
             let statuses = shares
                 .iter()
                 .map(|(_, share)| {
@@ -16754,18 +16746,6 @@ impl AppStore {
     ) -> Result<share_availability::Timeline, AppError> {
         let conn = self.conn.lock().await;
         share_availability::timeline(&conn, id, now)
-    }
-
-    pub async fn require_share_discovery(
-        &self,
-        id: &str,
-        viewer: Option<&str>,
-    ) -> Result<(), AppError> {
-        let conn = self.conn.lock().await;
-        if !hidden_personal_shares(&conn, viewer, Some(id))?.is_empty() {
-            return Err(AppError::NotFound("share not found".into()));
-        }
-        Ok(())
     }
 
     pub async fn can_view_share_model_health_calendar(
@@ -24633,48 +24613,6 @@ fn authoritative_share_usage_by_app(
         BTreeMap::from([(app.clone(), share.tokens_used)]),
         BTreeMap::from([(app, share.requests_count)]),
     )
-}
-
-// Apply the same discovery rule to dashboard rows and direct detail URLs.
-// A market listing overrides discovery only while actually publicly listed.
-fn hidden_personal_shares(
-    conn: &Connection,
-    viewer: Option<&str>,
-    id: Option<&str>,
-) -> Result<HashSet<String>, AppError> {
-    let sql = format!("SELECT s.share_id, s.owner_email, COALESCE(s.user_grants_json,'{{}}')
-        FROM shares s WHERE s.personal_only=1 AND COALESCE(s.free_access,0)=0
-        AND (?1 IS NULL OR s.share_id=?1)
-        AND NOT EXISTS (SELECT 1 FROM share_market_listings listing WHERE listing.share_id=s.share_id AND {})",
-        crate::share_market::publicly_listed_sql("s"));
-    let now = Utc::now().timestamp_millis();
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let rows = stmt
-        .query_map(params![id], |row| {
-            let owner: Option<String> = row.get(1)?;
-            let grants = parse_share_user_grants(row.get(2)?)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                crate::share_account_identity::viewer_has_share_access(
-                    owner.as_deref(),
-                    false,
-                    &grants,
-                    viewer,
-                    now,
-                ),
-            ))
-        })
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let mut hidden = HashSet::new();
-    for row in rows {
-        let (id, allowed) = row.map_err(|e| AppError::Internal(e.to_string()))?;
-        if !allowed {
-            hidden.insert(id);
-        }
-    }
-    Ok(hidden)
 }
 
 fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppError> {

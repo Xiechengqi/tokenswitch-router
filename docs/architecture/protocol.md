@@ -297,7 +297,7 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 
 `ShareDescriptor` 面向全新部署时必须满足以下约束:
 
-- `personalOnly` 是可选的展示偏好。新建供应商接入默认发送 `true`，仅所有者、有效授权用户及 Router 管理员可以看到卡片和请求动态。管理员仍须满足调用授权才能调用。公开展示用 `false`，不授予调用权限。旧描述未带字段时保留数据库偏好，旧记录默认继续展示。免费开放或有效公开挂售期间可见，下架并关闭免费开放后恢复原偏好。
+- `personalOnly` 是已废弃的兼容字段。Router 仍接受并保存它，但不再据此隐藏 Share：所有 Share 对任何访问者（含匿名）都展示卡片、详情和请求动态。展示不授予调用权限，调用仍须满足授权。Client 新建或编辑时固定发送 `false`。
 - 先升级 Router 再升级 Client。旧版 Router 的严格描述解析会拒绝未知字段。Client 应展示同步异常，不能丢弃隐私偏好后重发。
 
 - Router 当前 reader 支持 **Share Contract v2..v14**。未迁移且未启用新版能力的基础 Share 仍可使用 **Share Contract v7**。已迁移的 Share 始终发布 v14，个人权限写入要求 `shareGrantCapabilitiesV1`。v4 引入本节 `modelProbe`（Router 仅对 v4 以上执行探针），v5 引入 Grok 媒体权限，v6 增加 scoped quota metadata，v7 增加只展示的 `unobservedTiers` 及 Codex `bankedReset`。展示字段不参与调度、限流和容量评分。连接测试与模型健康检查保留 v7 兼容。
