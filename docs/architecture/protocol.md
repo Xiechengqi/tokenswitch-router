@@ -771,6 +771,8 @@ Client 页和 Share Market 页的 Share 侧边栏使用同一个日历组件:日
 
 “连接”弹窗把手动操作明确标为**端到端连接测试**,对每个已启用 App 只显示一条 Server-authoritative 模型请求。Curl 的 method、path、body、流式 header 和测试模型全部由对应 `appRuntimes.<app>.modelProbe` 生成；Router 的手动 `test-connection` 经公开 Share 路由执行这份 probe 并按 `responseMode` 校验 JSON 或 SSE 完成事件。半小时定时探针则由 Server 在内部对绑定 Provider 执行同一测试模型。两者共用模型/策略来源,但证据范围不同,前端和 Router 后端不得保留硬编码的 GPT、Claude 或 Gemini 测试模型表。
 
+DeepSeek Web 连接测试遇到 `deepseek_credential_invalid` 时，供应商管理员应在 Client 账号中心更新对应 Web Token。旧版 Client 可能将创建会话时的 40003 包装为 `tokenswitch_forward_failed`。Router 对这两种错误只展示固定的认证诊断和已识别的阶段，保留 HTTP 状态，不回显上游认证错误正文。连接测试和周期性模型检查分别记录，更新凭据后的模型检查仍沿用现有健康状态恢复规则。
+
 OpenCode Zen 的 Claude 连接配置从绑定 Share 的 `GET /v1/models?app=claude&expectedShareId=…&expectedProviderId=…` 读取。Server 返回的可选 `claudeCode` 包含 `{fixed, models:[{id,displayName,maxOutputTokens,effort}]}`，值来自同一目录快照和该 Provider 的实际模型策略。Router 使用当前用户的 Share API Key 请求，绑定和来源校验通过后才生成命令，命令从 `TOKENSWITCH_API_KEY` 读取凭据。缺少扩展、目录过期或无推荐模型时只提示配置不可用。Share descriptor 和 `modelProbe` 继续用原有版本，Claude Code 验证由用户在终端运行。
 
 Codex CLI 同样从绑定 Share 的 `GET /v1/models?app=codex&expectedShareId=…&expectedProviderId=…` 读取可选的 `codexCli`，格式为 `{fixed, models:[{id,displayName,effort}]}`。命令选用目录里的实际模型 ID、HTTP Responses 和声明的推理档位，设置中性 verbosity 并关闭托管 Web 搜索。运行时从 `TOKENSWITCH_API_KEY` 取凭据。终端验证走实际 Codex CLI。

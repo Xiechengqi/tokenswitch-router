@@ -7275,6 +7275,26 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_probe_reports_provider_auth_without_echoing_details() {
+        for (code, message) in [
+            (
+                "tokenswitch_forward_failed",
+                "proxy upstream request failed: DeepSeek create_session protocol error: code=40003 biz_code=0 msg=secret",
+            ),
+            (
+                "deepseek_credential_invalid",
+                "DeepSeek create_session (40003) secret",
+            ),
+        ] {
+            let preview = serde_json::json!({"error":{"code":code,"message":message}});
+            let detail = probe_error_detail(preview.to_string().as_bytes()).unwrap();
+            assert!(detail.contains("deepseek_credential_invalid"));
+            assert!(detail.contains("create_session (40003)"));
+            assert!(!detail.contains("secret"));
+        }
+    }
+
+    #[test]
     fn probe_error_detail_keeps_the_code_beside_the_message() {
         let detail = probe_error_detail(
             br#"{"error":{"message":"account is cooling down","type":"tokenswitch_rate_limited"}}"#,
@@ -11684,6 +11704,32 @@ fn probe_error_detail(preview: &[u8]) -> Option<String> {
                 .filter_map(|key| error.get(key)),
         )
     });
+    // Older Clients reported Web authentication as a generic gateway error.
+    // Never repeat an upstream credential error body in the probe summary.
+    if code == Some("deepseek_credential_invalid")
+        || message.starts_with("deepseek_credential_invalid: ")
+        || (code == Some("tokenswitch_forward_failed")
+            && message.contains("DeepSeek create_session protocol error: code=40003 "))
+    {
+        let stage = [
+            "create_session",
+            "create_pow",
+            "completion",
+            "upload_file",
+            "fetch_files",
+        ]
+        .into_iter()
+        .find(|stage| message.contains(&format!("DeepSeek {stage} ")))
+        .unwrap_or("authentication");
+        let reason = if message.contains("40003") {
+            "40003"
+        } else {
+            "credential rejected"
+        };
+        return Some(format!(
+            "deepseek_credential_invalid: DeepSeek {stage} ({reason}). Ask the provider administrator to update the DeepSeek Web access token."
+        ));
+    }
     let detail = match code {
         Some(code) if message.starts_with(&format!("{code}:")) => message,
         Some(code) => format!("{code}: {message}"),
