@@ -36,6 +36,16 @@ node scripts/debug/tokenswitch-debug.mjs delete --session "$SID"
 5. 在重启、删除或到期之前重放。客户端采用最后一次上游尝试，通过生产 Connect、Protobuf 和 Devin 解码逻辑及 Chat 转换器重算工具数量和结束语义，期间不建立供应商连接。仅比较协议语义，随机 ID、签名与时间戳可变化。
 6. `artifacts --stage request-original --output FILE` 读取指定阶段。导出文件包含解密后的敏感信息，创建权限为 0600，拒绝覆盖。不要发到聊天、Git、公共日志或外部服务。清理源记录后另行删除导出文件。
 
+## 验收 DeepSeek Account
+
+先运行 `doctor` 核对目标 Share，再指定该 Share 绑定的 Provider ID。仅用于获授权的测试环境，启用的 Claude 和 Codex 必须绑定同一供应商和账号。
+
+```bash
+node scripts/debug/tokenswitch-debug.mjs test-deepseek --share <Share子域名或ID> --provider <ProviderID>
+```
+
+脚本先在线验证已保存的账号。若返回 `invalid`，请在 Client 账号中心原位更新 DeepSeek Web 凭据并验证，切勿将凭据传入命令行。验证通过且无需规范化后，每个启用的应用会执行一次 Client 测试模型，成功后再执行 Router 连接测试。这些操作会发起真实请求、消耗额度并更新健康状态。脚本不开启抓包。只有所有应用均通过且 Router 收到对应的流式结束事件时才返回 `ready: true`。失败时退出码为 1。
+
 ## 排查 CodeBuddy 在进度消息后结束
 
 ```sh

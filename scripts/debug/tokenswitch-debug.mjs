@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { config, connect } from "./auth.mjs";
 
@@ -64,7 +64,7 @@ export async function start(peers, settings, agent) {
   }
 }
 
-async function binding(router, client, cfg, label) {
+async function boundShare(router, client, cfg, label) {
   const dashboard = await router.api("/v1/dashboard");
   const share = dashboard.shares.find(
     (s) => s.subdomain === label || s.shareId === label,
@@ -81,11 +81,120 @@ async function binding(router, client, cfg, label) {
   const methods = await client.api("/web-api/auth/methods");
   if (methods.ownerEmail?.toLowerCase() !== cfg.email)
     throw Error("Client and caller owners differ");
+  return share;
+}
+
+async function binding(...args) {
+  const share = await boundShare(...args);
   return {
     shareId: share.shareId,
     subdomain: share.subdomain,
     provider: share.providerIdentity?.familyId,
   };
+}
+
+// Only emit allowlisted diagnostics. Connection tests echo request and response bodies.
+async function testDeepSeek(router, client, lookup, providerId) {
+  const invoke = (name, args) => client.api("/web-api/invoke/" + name, args);
+  const terminals = { codex: "response.completed", claude: "message_stop" };
+  async function target() {
+    const share = await lookup();
+    const support = share.configuredSupport ?? share.support;
+    const apps = Object.keys(terminals).filter(
+      (app) => support?.[app] === true,
+    );
+    const family = "family.deepseek_account";
+    if (
+      !share.canManage ||
+      share.providerIdentity?.familyId !== family ||
+      !apps.length
+    )
+      throw Error("Expected a managed DeepSeek Account Share");
+    let accountId, generation;
+    for (const appType of apps) {
+      if (share.bindings?.[appType] !== providerId)
+        throw Error("Share provider mismatch");
+      const providers = await invoke("get_providers", { appType });
+      const p = providers[providerId];
+      const binding = p?.meta?.authBinding;
+      const id = binding?.accountId;
+      if (
+        p?.id !== providerId ||
+        p.familyId !== family ||
+        !p.surfaceEnabled ||
+        typeof id !== "string" ||
+        !id.trim() ||
+        (accountId &&
+          (id !== accountId || generation !== binding.authIdentityGeneration))
+      )
+        throw Error("Expected one explicitly bound DeepSeek account");
+      accountId = id;
+      generation = binding.authIdentityGeneration;
+    }
+    return { shareId: checkId(share.shareId), apps, accountId, generation };
+  }
+  const initial = await target();
+  const { shareId, apps, accountId } = initial;
+  const auth = await invoke("deepseek_account_verify", { accountId });
+  const credential = ["valid", "invalid", "blocked", "network_error"].includes(
+    auth.status,
+  )
+    ? auth.status
+    : "unknown";
+  const report = {
+    ready: false,
+    credential,
+    needsNormalization:
+      typeof auth.needsNormalization === "boolean"
+        ? auth.needsNormalization
+        : null,
+    checks: [],
+  };
+  if (credential !== "valid" || auth.needsNormalization !== false)
+    return report;
+
+  function record(side, app, success, status, terminal) {
+    const http = Number.isInteger(status) ? status : null;
+    const passed =
+      success === true &&
+      http >= 200 &&
+      http < 300 &&
+      (side === "client" || terminal === terminals[app]);
+    const check = { side, app, http, passed };
+    if (side === "router") check.terminalMatched = terminal === terminals[app];
+    report.checks.push(check);
+    return passed;
+  }
+  // Text tests do not accept expectedProviderId. Check the binding around them.
+  async function ensureUnchanged() {
+    if (!isDeepStrictEqual(await target(), initial))
+      throw Error("DeepSeek binding changed during tests");
+  }
+  for (const app of apps) {
+    const probe = await invoke("model_test_provider", {
+      appType: app,
+      providerId,
+    });
+    if (!record("client", app, probe.success, probe.httpStatus)) continue;
+    await ensureUnchanged();
+    const result = await router.api(
+      "/v1/shares/" + shareId + "/test-connection",
+      {
+        app,
+        timeoutMs: 30000,
+      },
+    );
+    record(
+      "router",
+      app,
+      result.success,
+      result.response?.statusCode,
+      result.terminalEvent,
+    );
+  }
+  await ensureUnchanged();
+  report.ready = report.checks.every((c) => c.passed);
+  return report;
 }
 
 export async function run(args, loadConfig = config, login = connect) {
@@ -124,6 +233,7 @@ export async function run(args, loadConfig = config, login = connect) {
   if (
     ![
       "doctor",
+      "test-deepseek",
       "status",
       "start",
       "stop",
@@ -141,10 +251,16 @@ export async function run(args, loadConfig = config, login = connect) {
     ].includes(cmd)
   )
     throw Error(
-      "Use doctor, status, start, sessions, requests, wait, inspect, timeline, artifacts, export, replay, extend, stop, stop-all or delete",
+      "Use doctor, test-deepseek, status, start, sessions, requests, wait, inspect, timeline, artifacts, export, replay, extend, stop, stop-all or delete",
     );
   if (v["progress-only"] && cmd !== "wait")
     throw Error("--progress-only is a wait filter");
+  if (cmd === "test-deepseek") {
+    checkId(v.share);
+    checkId(v.provider);
+    if (Object.keys(v).some((k) => !["env", "share", "provider"].includes(k)))
+      throw Error("Use test-deepseek --share LABEL --provider PROVIDER_ID");
+  }
   const cfg = await loadConfig(v.env);
   const peers = [];
   try {
@@ -167,6 +283,10 @@ export async function run(args, loadConfig = config, login = connect) {
     const router = await login(cfg, "router");
     peers.push(router);
     const both = (...a) => paired(peers, (p) => p.debug(...a));
+    if (cmd === "test-deepseek") {
+      const lookup = () => boundShare(router, client, cfg, v.share);
+      return await testDeepSeek(router, client, lookup, v.provider);
+    }
     if (cmd === "doctor") {
       const share = v.share
         ? await binding(router, client, cfg, v.share)
