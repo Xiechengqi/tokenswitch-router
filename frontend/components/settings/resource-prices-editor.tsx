@@ -4,12 +4,40 @@ import { Button } from "@heroui/react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getAdminResourcePrices, updateAdminResourcePrices } from "@/lib/api";
-import { codexImageTemplate, imageSurfaces, imageVariants, RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
+import { publicImageModels, publicImageTemplate, codexImageTemplate, imageSurfaces, imageVariants, RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
 import type { MessageKey } from "@/lib/i18n";
 
 type RateRow = { id: number; model: string; dimension: ResourceDimension; qualifier: string; usd: string; bindings: string };
 type AliasRow = { id: number; alias: string; target: string };
 const inputClass = "min-w-0 rounded-md border border-input focus-visible:ring-inset bg-background px-2 py-1.5 text-sm";
+function PublicImageTemplate({ rates, busy, add }: { rates: RateRow[]; busy: boolean; add: (rows: Omit<RateRow, "id">[]) => void }) {
+  const { t } = useLocaleText();
+  const [prices, setPrices] = React.useState(() => publicImageModels.map(() => ""));
+  const preview = publicImageTemplate(prices, rates);
+  return <details className="rounded-md border border-input p-3 text-sm">
+    <summary className="cursor-pointer font-medium">{t("settings.resources.publicImages")}</summary>
+    <fieldset disabled={busy} className="mt-3 grid gap-3">
+      <p className="text-xs text-muted-foreground">{t("settings.resources.publicImageHint")}</p>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {publicImageModels.map((model, i) => <label key={model} className="grid min-w-0 gap-1 text-xs">
+          {model} · USD
+          <input className={inputClass} inputMode="decimal" value={prices[i]}
+            onChange={e => setPrices(prices.map((price, index) => i === index ? e.target.value : price))} />
+        </label>)}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" isDisabled={busy || !preview?.rows.length}
+          onClick={() => { if (preview) { add(preview.rows); setPrices(publicImageModels.map(() => "")); } }}>
+          {t("settings.resources.imageAdd")}
+        </Button>
+        <span className="text-xs text-muted-foreground" aria-live="polite">{preview
+          ? t("settings.resources.imagePreview", { n: preview.rows.length, skipped: preview.duplicates })
+          : t("settings.resources.invalid")}</span>
+      </div>
+    </fieldset>
+  </details>;
+}
+
 function ImageTemplate({ rates, busy, add }: { rates: RateRow[]; busy: boolean; add: (rows: Omit<RateRow,"id">[]) => void }) {
   const { t } = useLocaleText();
   const [surfaces, setSurfaces] = React.useState<readonly (typeof imageSurfaces)[number][]>(imageSurfaces);
@@ -72,6 +100,11 @@ export function ResourcePricesEditor() {
     finally { setBusy(false); }
   }, [apply]);
   React.useEffect(() => { void reload(); }, [reload]);
+  const addPrices = (rows: Omit<RateRow, "id">[]) => {
+    const additions = rows.map(row => ({ ...row, id: nextId.current++ }));
+    setRates(current => [...current, ...additions]);
+    setDirty(true);
+  };
   const editRate = (id: number, patch: Partial<RateRow>) => { setDirty(true); setRates(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row)); };
   const editAlias = (id: number, patch: Partial<AliasRow>) => { setDirty(true); setAliases(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row)); };
   const save = async () => {
@@ -104,10 +137,8 @@ export function ResourcePricesEditor() {
   };
   return <div className="grid gap-3 border-t pt-5">
     <div className="flex min-w-0 items-center gap-1"><h3 className="font-medium">{t("settings.resources.title")}</h3><InfoHint>{t("settings.resources.hint")} {t("settings.resources.verificationHint")}</InfoHint></div>
-    <ImageTemplate rates={rates} busy={busy || !state} add={rows => {
-      const additions = rows.map(r => ({...r,id:nextId.current++}));
-      setRates(current => [...current,...additions]); setDirty(true);
-    }} />
+    <ImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
+    <PublicImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
     {(["image.output", "tool.web_search"] as const).map(dimension => <datalist key={dimension} id={`codex-price-${dimension}`}>
       {(dimension === "image.output" ? ["http", "ws", "images", "images-bridge"] : ["http", "ws"]).flatMap(surface =>
         (dimension === "image.output" ? ["gpt-image-2/1024x1024/medium", ...["low","high"].flatMap(f => ["plain","mask"].map(m => `gpt-image-2/reference/${f}/${m}`))]

@@ -182,7 +182,9 @@ impl AppStore {
                     .map_err(err)?;
                 let rows = st
                     .query_map(params![cursors[i], limit as i64], |r| {
-                        Ok((map(r)?, r.get::<_, i64>(if i == 0 { 56 } else { 16 })?))
+                        // Both projections append rowid after their own columns.
+                        // A new Share log field must never become the cursor.
+                        Ok((map(r)?, r.get::<_, i64>(r.column_count() - 1)?))
                     })
                     .map_err(err)?;
                 let mut n = 0;

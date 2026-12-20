@@ -6163,6 +6163,8 @@ mod tests {
     fn own_request_events_keep_only_the_viewers_requests() {
         let mut mine_logged = share_log("mine-logged", 2);
         mine_logged.user_email = Some("me@example.com".into());
+        let mut persisted_only = share_log("mine-persisted", 3);
+        persisted_only.user_email = Some("me@example.com".into());
         // Live: tagged with the viewer (any case), someone else, untagged but
         // already logged as the viewer's, and untagged unknown.
         let snapshot = RecentTrafficSnapshot {
@@ -6178,7 +6180,7 @@ mod tests {
         let events = own_request_events(
             snapshot,
             &[ticker_share(Vec::new())],
-            &[mine_logged],
+            &[mine_logged, persisted_only],
             "me@example.com",
         );
         let mut ids = events
@@ -6186,11 +6188,17 @@ mod tests {
             .map(|event| event.request_id.as_str())
             .collect::<Vec<_>>();
         ids.sort();
-        assert_eq!(ids, ["mine-live", "mine-logged"]);
-        // Logged rows keep the Share subdomain, as in the shared ticker.
-        let logged = events
+        assert_eq!(ids, ["mine-live", "mine-logged", "mine-persisted"]);
+        // A live update takes precedence, even for a request with a log.
+        let merged = events
             .iter()
             .find(|event| event.request_id == "mine-logged")
+            .expect("merged event");
+        assert_eq!(merged.share_subdomain.as_deref(), Some("live-share-sub"));
+        // A persisted-only request gets its subdomain from the Share.
+        let logged = events
+            .iter()
+            .find(|event| event.request_id == "mine-persisted")
             .expect("logged event");
         assert_eq!(logged.share_subdomain.as_deref(), Some("share-sub"));
     }

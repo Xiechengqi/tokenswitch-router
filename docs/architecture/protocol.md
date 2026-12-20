@@ -821,6 +821,12 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - `GET /v1/shares/:id/request-logs` 可组合 `requestId` 精确匹配与 `from`、`until` 两个 Unix 秒时间边界，按 `created_at` 取左闭右开区间。时间不能为负，提供两端时须满足 `from < until`。先按当前安装实例、Share、时间和既有条件筛选，再按创建时间及请求 ID 倒序分页。下一页沿用原筛选和返回的游标。接口只查 Router 本地保留的日志，继续隐藏会话 ID 并按访问者身份遮罩邮箱。无结果不能证明 Client 没有历史用量。
 - Router 仍通过签名接口补拉。每页日志和游标在同一事务内提交，再次核对 Share 归属。导出序号只在同一安装实例内单调前进。跨安装实例或跨 Share 的请求 ID 冲突会拒绝整批。Router 的 `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` 默认 30 天，确认收到某个修订不授权清除 Client 账本或原始证据。
 
+#### OpenAI Responses 的持续推理和后台续流
+
+签名 Share 的原生 `POST /v1/responses` 若精确指向 `gpt-6.3-astra`，声明 `reasoning.experimental.persistent.deadline="24h"` 与 `clock`，且没有冲突的根推理档位、截断或多智能体设置，Router 将响应头等待时间提高到至少 600 秒。仅当 Server 完成模型和权限校验并返回成功响应与内部头 `x-tokenswitch-openai-persistent: 1` 时，首事件和流式空闲下限才分别提高至 600、900 秒。Router 删除外部传入和返回给调用方的同名头。总时限和 Model Hub 的独立超时保持不变。
+
+固定 OpenAI API Key 的流式后台任务支持 `GET /v1/responses/resp_…?stream=true&starting_after=8`。Router 将有效响应 ID 对应的 SSE 识别为 Responses 流，按协议识别进展与终态。`/cancel` 不参与此识别。Server 复核原调用者、Share、凭据和后台权限。恢复只读取原任务，原用量记录的终态修订最多生效一次。
+
 #### OpenAI OAuth 图片记录与连接测试
 
 心跳能力 `codexImagesV1` 允许 Client 向 `appProviders` 附加 `codexImagePolicy`。`api` 可为 `disabled`、`images` 或 `images-bridge`，`chat` 可为 `disabled`、`explicit` 或 `auto`，`driver` 表示兼容生图的文本驱动。旧 Client 未发送策略时不提供这些新测试。
@@ -1463,6 +1469,10 @@ v14 由 `shareGrantCapabilitiesV1` 协商。Server 对具名授权保存批准�
 **从旧静态清单升级。** 旧版官网从 Router 的公开分支读取 `regions` 文件。先发布改读两个种子目录的官网，再将删除该文件的改动合入 Router 的公开分支。两个种子都运行旧版时，新官网只列出通过旧版健康检查的种子。优先升级种子，其他公开参与的 Router 被种子发现并验证后即可出现在官网。
 
 Router 首次载入旧缓存时，仅由原清单引入的非种子地址退出探测队列。已固定的身份和签名退出序号归档，待复核的密钥冲突留在管理页。对端再次公告、被邻居推荐或被 Owner 指定后，本站重新回访并校验身份。
+
+### 公开 OpenAI Images 的按张价格
+
+固定 API Key 使用公开 Images 接口时，`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst` 分型号配置。资源价格编辑器可为任一型号添加 `image.output/1024x1024/medium`，每单位是一张输出。留空会跳过该型号。已有记录保留原价。美元限额要求对应精确型号的正价，两个型号及订阅图片模型互不代用。管理员应按自己的输入、编辑和输出成本定价。这一设置不授予 OAuth 能力。
 
 ### OpenAI OAuth 托管工具的软限额
 

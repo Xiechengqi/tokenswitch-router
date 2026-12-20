@@ -721,6 +721,10 @@ pub struct Row<'row> {
 }
 
 impl Row<'_> {
+    pub(crate) fn column_count(&self) -> usize {
+        self.values.len()
+    }
+
     pub fn get<I, T>(&self, index: I) -> Result<T>
     where
         I: RowIndex,

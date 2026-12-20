@@ -484,6 +484,17 @@ impl Drop for ShareConcurrencyPermit {
 }
 
 impl ShareConcurrencyPermit {
+    fn persistent_reasoning(&self, enabled: bool) {
+        let mut requests = self
+            .registry
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = requests.get_mut(&self.lease_id) {
+            entry.persistent_reasoning = enabled;
+        }
+    }
+
     fn release_registry_lease(&self) -> bool {
         self.registry.release_lease(&self.lease_id).is_some()
     }
@@ -540,6 +551,7 @@ struct ShareRequestEntry {
     last_progress_at: Instant,
     cancellation: CancellationToken,
     watchdog_timeout: Arc<AtomicBool>,
+    persistent_reasoning: bool,
     keyed_releases: Vec<KeyedConcurrencyRelease>,
 }
 
@@ -617,6 +629,7 @@ impl ShareRequestRegistry {
                 last_progress_at: now,
                 cancellation: cancellation.clone(),
                 watchdog_timeout: watchdog_timeout.clone(),
+                persistent_reasoning: false,
                 keyed_releases: Vec::new(),
             },
         );
@@ -842,6 +855,80 @@ impl ShareRequestRegistry {
     }
 }
 
+const OPENAI_PERSISTENT_HEADER: &str = "x-tokenswitch-openai-persistent";
+const PERSISTENT_START: Duration = Duration::from_secs(600);
+const PERSISTENT_IDLE: Duration = Duration::from_secs(900);
+
+// Only provisional until the server confirms the validated wire request.
+// Deserialize control fields only, skipping even very large input arrays.
+fn persistent_request(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Control {
+        model: String,
+        reasoning: Reasoning,
+        reasoning_effort: Option<serde::de::IgnoredAny>,
+        multi_agent: Option<serde::de::IgnoredAny>,
+        truncation: Option<serde::de::IgnoredAny>,
+        tools: Vec<Tool>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reasoning {
+        experimental: Experimental,
+        effort: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Experimental {
+        persistent: Persistent,
+    }
+    #[derive(serde::Deserialize)]
+    struct Persistent {
+        deadline: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tool {
+        r#type: String,
+    }
+    if !body.windows(10).any(|v| v == b"persistent") {
+        return false;
+    }
+    let Ok(c) = serde_json::from_slice::<Control>(body) else {
+        return false;
+    };
+    c.model == "gpt-6.3-astra"
+        && c.reasoning.experimental.persistent.deadline == "24h"
+        && c.reasoning.effort.is_none()
+        && c.reasoning_effort.is_none()
+        && c.truncation.is_none()
+        && c.multi_agent.is_none()
+        && c.tools.iter().any(|t| t.r#type == "clock")
+        && !c.tools.iter().any(|t| t.r#type == "multi_agent")
+}
+
+// Codex may send compressed JSON. Use only the bounded inspection copy.
+// A failed inspection never extends a timeout or changes the signed bytes.
+async fn persistent_candidate_body(
+    body: &Bytes,
+    headers: &HeaderMap,
+    context: &BodyContext,
+    config: &ProxyStreamConfig,
+    budget: &Arc<BodyBudget>,
+) -> bool {
+    let Ok(decoded) = context
+        .decoded(
+            body,
+            headers,
+            proxy_request_body_limit("/v1/responses", config),
+            config,
+            budget,
+            "responses",
+        )
+        .await
+    else {
+        return false;
+    };
+    persistent_request(&decoded)
+}
+
 fn stale_share_request_reason(
     entry: &ShareRequestEntry,
     config: &crate::config::ProxyStreamConfig,
@@ -851,21 +938,28 @@ fn stale_share_request_reason(
     {
         return Some("hard_lifetime_timeout");
     }
+    let budget = |n, floor| {
+        if entry.persistent_reasoning {
+            Duration::from_secs(n).max(floor)
+        } else {
+            Duration::from_secs(n)
+        }
+    };
     let phase_age = now.duration_since(entry.phase_started_at);
     match entry.phase {
         ShareRequestPhase::AwaitingResponseHeaders
-            if phase_age >= Duration::from_secs(config.response_header_timeout_secs) =>
+            if phase_age >= budget(config.response_header_timeout_secs, PERSISTENT_START) =>
         {
             Some("response_header_timeout")
         }
         ShareRequestPhase::AwaitingFirstEvent
-            if phase_age >= Duration::from_secs(config.first_event_timeout_secs) =>
+            if phase_age >= budget(config.first_event_timeout_secs, PERSISTENT_START) =>
         {
             Some("first_event_timeout")
         }
         ShareRequestPhase::Streaming
             if now.duration_since(entry.last_progress_at)
-                >= Duration::from_secs(config.idle_timeout_secs) =>
+                >= budget(config.idle_timeout_secs, PERSISTENT_IDLE) =>
         {
             Some("business_idle_timeout")
         }
@@ -6218,7 +6312,27 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         _ => Default::default(),
     };
-    let header_timeout = model_route_header_timeout(&state, model_route_dispatch.as_ref());
+    let persistent_candidate = share_permit.is_some()
+        && model_route_dispatch.is_none()
+        && method == axum::http::Method::POST
+        && path == "/v1/responses"
+        && persistent_candidate_body(
+            &body,
+            &parts.headers,
+            &body_context,
+            &state.config.proxy_stream,
+            &state.proxy.request_body_budget,
+        )
+        .await;
+    let mut header_timeout = model_route_header_timeout(&state, model_route_dispatch.as_ref());
+    if persistent_candidate && let Some(permit) = &share_permit {
+        permit.persistent_reasoning(true);
+        header_timeout = header_timeout
+            .max(PERSISTENT_START)
+            .min(Duration::from_secs(
+                state.config.proxy_stream.max_request_lifetime_secs,
+            ));
+    }
     if let Some(dispatch) = model_route_dispatch {
         dispatch.start(&state.metrics, &share_cancellation);
         if dispatch.started.load(Ordering::Relaxed)
@@ -6333,7 +6447,20 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         permit.mark_response_headers_received();
     }
     let upstream_status = upstream.status();
-    let response_headers = upstream.headers().clone();
+    let mut response_headers = upstream.headers().clone();
+    let confirmed = response_headers
+        .remove(OPENAI_PERSISTENT_HEADER)
+        .is_some_and(|v| v == "1")
+        && upstream_status.is_success()
+        && persistent_candidate;
+    if persistent_candidate && let Some(permit) = &share_permit {
+        permit.persistent_reasoning(confirmed);
+    }
+    let mut response_timeouts = ProxyResponseTimeouts::from(&state.config.proxy_stream);
+    if confirmed {
+        response_timeouts.first_event = response_timeouts.first_event.max(PERSISTENT_START);
+        response_timeouts.idle = response_timeouts.idle.max(PERSISTENT_IDLE);
+    }
     let ingress_rejection = ingress_rejection_response(
         &state,
         upstream_status,
@@ -6446,7 +6573,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .then(|| ProxyStreamProtocol::from_path(&path))
             .flatten(),
         is_event_stream,
-        ProxyResponseTimeouts::from(&state.config.proxy_stream),
+        response_timeouts,
         state.metrics.clone(),
         ProxyResponseLifecycle {
             _web: web_permit,
@@ -8671,7 +8798,7 @@ fn internal_i64_header(headers: &HeaderMap, name: &'static str) -> Option<i64> {
 }
 
 fn is_internal_upstream_response_header(name: &str) -> bool {
-    name.starts_with("x-tokenswitch-internal-")
+    name.starts_with("x-tokenswitch-internal-") || name == OPENAI_PERSISTENT_HEADER
 }
 
 fn copy_upstream_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
@@ -8889,6 +9016,7 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | "x-user-country-iso3"
                 | "x-share-router-health-check"
                 | "x-share-router-probe"
+                | OPENAI_PERSISTENT_HEADER
                 | "x-tokenswitch-image-test"
                 | "x-tokenswitch-dashboard-test"
                 | crate::ingress_context::INGRESS_CONTEXT_HEADER
@@ -10987,6 +11115,7 @@ mod tests {
         assert!(!is_internal_upstream_response_header(
             "x-application-header"
         ));
+        headers.insert(OPENAI_PERSISTENT_HEADER, HeaderValue::from_static("1"));
         headers.insert("x-application-header", HeaderValue::from_static("kept"));
         headers.insert(
             header::CONNECTION,
@@ -11005,6 +11134,7 @@ mod tests {
                 .get(crate::ingress_context::INTERNAL_INGRESS_ERROR_HEADER)
                 .is_none()
         );
+        assert!(copied.get(OPENAI_PERSISTENT_HEADER).is_none());
         assert!(copied.get("x-private-hop").is_none());
         assert!(copied.get("x-second-hop").is_none());
         assert_eq!(
@@ -13188,6 +13318,7 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             "x-user-country-iso3",
             "x-share-router-health-check",
             "x-share-router-probe",
+            OPENAI_PERSISTENT_HEADER,
             "x-tokenswitch-dashboard-test",
             crate::ingress_context::INGRESS_CONTEXT_HEADER,
             crate::ingress_context::INGRESS_SIGNATURE_HEADER,
@@ -14063,6 +14194,76 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].reason, "first_event_timeout");
         drop(permit);
+    }
+
+    #[tokio::test]
+    async fn openai_persistent_watchdog_preserves_hard_deadline_and_normal_requests() {
+        let mut body = serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]});
+        assert!(persistent_request(body.to_string().as_bytes()));
+        let bytes = Bytes::from(zstd::stream::encode_all(body.to_string().as_bytes(), 1).unwrap());
+        let mut request = Request::builder()
+            .header(header::CONTENT_ENCODING, "zstd")
+            .body(Body::empty())
+            .unwrap();
+        let context = BodyContext::attach(&mut request, "127.0.0.1:1999".parse().unwrap());
+        assert!(
+            persistent_candidate_body(
+                &bytes,
+                request.headers(),
+                &context,
+                &ProxyStreamConfig::default(),
+                &Arc::new(BodyBudget::default())
+            )
+            .await
+        );
+        body["reasoning"]["effort"] = serde_json::json!("persistent");
+        assert!(!persistent_request(body.to_string().as_bytes()));
+        assert!(!persistent_request(
+            serde_json::json!({"input":body}).to_string().as_bytes()
+        ));
+        let proxy = ProxyRegistry::default();
+        let permit = proxy
+            .try_acquire_share_permit("req-persistent", "share-1", Some("codex"), -1, None)
+            .await
+            .unwrap();
+        let config = crate::config::ProxyStreamConfig {
+            response_header_timeout_secs: 10,
+            first_event_timeout_secs: 10,
+            idle_timeout_secs: 15,
+            max_request_lifetime_secs: 1000,
+            ..Default::default()
+        };
+        permit.persistent_reasoning(true);
+        let mut entry = proxy
+            .share_requests
+            .requests
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let at = entry.started_at;
+        for phase in [
+            ShareRequestPhase::AwaitingResponseHeaders,
+            ShareRequestPhase::AwaitingFirstEvent,
+            ShareRequestPhase::Streaming,
+        ] {
+            entry.phase = phase;
+            assert_eq!(
+                stale_share_request_reason(&entry, &config, at + Duration::from_secs(599)),
+                None
+            );
+            assert_eq!(
+                stale_share_request_reason(&entry, &config, at + Duration::from_secs(1000)),
+                Some("hard_lifetime_timeout")
+            );
+            entry.persistent_reasoning = false;
+            assert!(
+                stale_share_request_reason(&entry, &config, at + Duration::from_secs(16)).is_some()
+            );
+            entry.persistent_reasoning = true;
+        }
     }
 
     #[tokio::test]

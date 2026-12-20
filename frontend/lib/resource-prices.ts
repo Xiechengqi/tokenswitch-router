@@ -37,6 +37,31 @@ export const imageVariants = ["1024x1024/medium", "reference/high/plain", "refer
 export const imageSurfaces = ["images","images-bridge","http","ws"] as const;
 type ImageRate = { model: string; dimension: "image.output"; qualifier: string; usd: string; bindings: string };
 
+export const publicImageModels = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"] as const;
+
+// The public Images API uses per-output prices on the exact image model.
+// Its tariff has neither a text driver nor an OAuth binding verification.
+export function publicImageTemplate(
+  prices: readonly string[],
+  existing: ReadonlyArray<Pick<ImageRate, "model" | "qualifier"> & { dimension: string }>,
+): { rows: ImageRate[]; duplicates: number } | undefined {
+  const qualifier = "1024x1024/medium";
+  const rows: ImageRate[] = [];
+  let duplicates = 0;
+  for (const [i, model] of publicImageModels.entries()) {
+    const usd = prices[i]?.trim();
+    if (!usd) continue;
+    const amount = parseResourceRate(usd, 1n);
+    if (!amount || amount === "0") return;
+    if (existing.some(r => r.model.trim() === model && r.dimension === "image.output" && r.qualifier.trim() === qualifier)) {
+      duplicates++;
+      continue;
+    }
+    rows.push({ model, dimension: "image.output", qualifier, usd, bindings: "" });
+  }
+  return { rows, duplicates };
+}
+
 export function codexImageTemplate(
   surfaces: readonly (typeof imageSurfaces)[number][], textModels: string, prices: string[], binding: string,
   existing: ReadonlyArray<Pick<ImageRate, "model" | "qualifier"> & { dimension: string }>,

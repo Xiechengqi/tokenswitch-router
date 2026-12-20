@@ -36,7 +36,12 @@ impl ProxyStreamProtocol {
                 | "/openai/v1/responses/compact"
                 | "/backend-api/codex/responses"
                 | "/backend-api/codex/responses/compact"
-        ) {
+        ) || path.strip_prefix("/v1/responses/resp_").is_some_and(|id| {
+            (1..=195).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) {
             return Some(Self::OpenAiResponses);
         }
         if matches!(
@@ -585,10 +590,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_cancel_and_invalid_ids_are_not_event_streams() {
+        for path in [
+            "/v1/responses/resp_X/cancel",
+            "/v1/responses/resp_",
+            "/v1/responses/resp_%2f",
+            "/v1/responses/unknown",
+        ] {
+            assert_eq!(ProxyStreamProtocol::from_path(path), None);
+        }
+    }
+
+    #[test]
     fn protocol_paths_cover_all_public_inference_aliases() {
         for path in [
             "/v1/responses",
             "/v1/v1/responses/compact",
+            "/v1/responses/resp_X-2?stream=true&starting_after=17",
             "/responses?stream=true",
             "/codex/v1/responses",
             "/openai/v1/responses/compact",

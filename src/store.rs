@@ -41213,6 +41213,20 @@ pub(crate) mod tests {
                 upsert_share_request_log_tx(&conn, "inst-img", log).unwrap();
             }
         }
+        // Rebuilding the metrics database must also work when the last
+        // Share log column contains a non-null image summary.
+        let live = store.metric_page([0, 0]).await.unwrap();
+        store.ack_metric_page(&live.sequences).await.unwrap();
+        let history = store.metric_page([i64::MAX, 0]).await.unwrap();
+        assert_eq!(history.depth, 0);
+        assert_eq!(history.cursors, [0, 0]);
+        assert_eq!(history.metrics.len(), 3);
+        assert!(
+            history
+                .metrics
+                .iter()
+                .any(|m| m.request_id.as_deref() == Some("a"))
+        );
         for kind in [
             None,
             Some("image"),
@@ -45187,7 +45201,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(
                 body.contains("activationclient.router.example.com")
-                    && body.contains("verification code")
+                    && body.contains("sign in on the Router with your email code or password")
             );
             let tx = conn.transaction().unwrap();
             tx.execute(
@@ -45467,10 +45481,12 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(
-            body.contains("verification code")
+            body.contains("sign in on the Router with your email code or password")
                 && body.contains("https://figode.router.example.com/")
         );
-        assert!(!body.contains("password"));
+        // Router sign-in can use a password. This Client has no local password.
+        assert!(!body.contains("Client password"));
+        assert!(!body.contains("password hint"));
     }
 
     #[tokio::test]
@@ -54434,7 +54450,11 @@ pub(crate) mod tests {
                 .expect("claim unaffected registration batch"),
             "unaffected registration batch",
         );
-        assert!(registration_batch.subject.contains("registered"));
+        assert!(
+            registration_batch
+                .subject
+                .starts_with("TokenSwitch Client installed: ")
+        );
         assert!(registration_batch.text.contains("TokenSwitch Router"));
         let _ = std::fs::remove_file(&config.database.path);
     }
