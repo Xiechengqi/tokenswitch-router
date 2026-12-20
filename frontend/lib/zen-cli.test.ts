@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
+import { zenHistory, type ZenObservation, type ZenSnapshot } from "./zen-observations";
 import { loadZenCliCatalog, zenClaudeCodeCommand, zenCodexCliCommand, ZenCliCatalogError } from "./zen-cli";
 
 test("Zen Claude Code settings use the authenticated Share binding and server model limits", async (context) => {
@@ -70,4 +71,50 @@ test("Zen Codex settings select the actual Share model and an HTTP Responses pro
   assert.doesNotMatch(command, /synthetic-test-token/);
   await assert.rejects(load(), (e: unknown) => e instanceof ZenCliCatalogError && e.reason === "bindingChanged");
   await assert.rejects(load(), (e: unknown) => e instanceof ZenCliCatalogError && e.reason === "stale");
+});
+
+test("Zen diagnostics retain separate failures and completions only for this model and time window", () => {
+  const now = 1_800_000_000_000;
+  const entry: ZenObservation = {
+    atMs: now - 500, client: "opencode", version: "1.19.5", surface: "chat",
+    operation: "request", outcome: "free_lane_gate", cause: null, modelCheck: "unknown",
+    attempts: 1, upstreamStatus: 429, retryable: false, firstTokenMs: null, waitUntilMs: now + 3823000,
+  };
+  const snapshot: ZenSnapshot = {
+    version: 1, model: "fixed-free", app: "codex", windowMs: 600_000,
+    observations: [
+      entry, { ...entry, atMs: now - 600_000 }, { ...entry, atMs: now + 60_001 },
+      { ...entry, atMs: now - 1500, outcome: "completed", modelCheck: "matched", operation: "text",
+        upstreamStatus: 200, firstTokenMs: 50, retryable: null, waitUntilMs: null },
+      { ...entry, atMs: now, outcome: "local_cooldown", attempts: 0, upstreamStatus: null, cause: "free_lane_gate" },
+    ],
+  };
+  const read = (value: ZenSnapshot) => zenHistory(value, "codex", "fixed-free", now);
+  assert.deepEqual(read(snapshot)?.map(r => r.outcome), ["local_cooldown", "free_lane_gate", "completed"]);
+  assert.equal(read({ ...snapshot, app: "claude" }), null);
+  assert.equal(read({ ...snapshot, model: "another-free" }), null);
+  assert.equal(read({ ...snapshot, windowMs: 601000 }), null);
+  assert.deepEqual(read({ ...snapshot, observations: [] }), []);
+  assert.deepEqual(zenHistory({ ...snapshot, observations: [entry] }, "codex", "fixed-free", now + 600_000), []);
+});
+
+test("Zen history reads only the authenticated dashboard endpoint and propagates cancellation", async (context) => {
+  const { getZenObservations } = await import("./api");
+  const controller = new AbortController();
+  const fetch = context.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
+    const url = new URL(input, "https://dashboard.example.test");
+    assert.equal(url.pathname, "/v1/shares/alpha%2Fbeta/zen-observations");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      app: "codex", expectedProviderId: "zen+a", model: "a/free",
+    });
+    assert.equal(options.method ?? "GET", "GET");
+    assert.equal(options.body, undefined);
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.signal, controller.signal);
+    return Response.json({ version: 1, model: "a/free", app: "codex", windowMs: 600000, observations: [] });
+  });
+  const result = await getZenObservations("alpha/beta", "codex", "zen+a", "a/free", controller.signal);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(result.observations, []);
 });

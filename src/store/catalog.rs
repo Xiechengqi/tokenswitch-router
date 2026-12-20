@@ -1,5 +1,6 @@
 //! Share discovery uses the signed Client control plane. Only a Client that
 //! advertises a catalog generation can opt into shared, user-independent data.
+mod zen;
 use super::*;
 use axum::{
     body::Bytes,
@@ -8,6 +9,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+pub(crate) use zen::ZenQuery;
 
 pub(crate) const SCOPE: &str = "x-tokenswitch-catalog-scope";
 const TTL: u64 = 900;
@@ -21,6 +23,7 @@ const APPS: [&str; 3] = ["codex", "claude", "gemini"];
 pub(crate) struct Catalogs {
     scopes: Mutex<HashMap<String, (String, String, Instant)>>,
     slots: Mutex<HashMap<Key, Arc<Mutex<Slot>>>>,
+    zen_reads: zen::ReadLimit,
 }
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
@@ -34,6 +37,7 @@ struct Key {
     version: Option<String>,
     blocks: u64,
     policy: String,
+    zen: bool,
 }
 #[derive(Default)]
 struct Slot {
@@ -208,6 +212,7 @@ impl AppStore {
             version: version.map(str::to_owned),
             blocks,
             policy,
+            zen: runtime.provider_type.as_deref() == Some("opencode_zen"),
         })
     }
 

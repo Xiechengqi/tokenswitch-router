@@ -643,6 +643,10 @@ pub fn router(state: ServerState) -> Router {
             get(admin_model_price_history),
         )
         .route(
+            "/v1/shares/:share_id/zen-observations",
+            get(zen_observations),
+        )
+        .route(
             "/v1/shares/:share_id/test-connection",
             post(test_share_connection),
         )
@@ -12323,6 +12327,20 @@ async fn get_client_online_calendar(
 }
 
 mod codex_image_test;
+async fn zen_observations(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+    Query(query): Query<crate::store::catalog::ZenQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let actor = require_user_email(&state, &headers, "share:read").await?;
+    let data = state
+        .store
+        .zen_observations(&state.config, &share_id, &actor, query)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
+}
+
 async fn test_share_connection(
     State(state): State<ServerState>,
     headers: HeaderMap,

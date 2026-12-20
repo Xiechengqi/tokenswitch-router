@@ -6,6 +6,7 @@ import { Button, Checkbox } from "@heroui/react";
 import { Check, ChevronDown, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ZenObservations } from "./zen-observations";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -104,7 +105,9 @@ function ZenCliSetup({ app, baseUrl, apiToken, shareId, providerId, isCurrentAct
                 options={catalog.models.map(model => ({ value: model.id, label: model.displayName }))}
               />
             )}
-            <p>{t(`${text}.hint`)}</p>
+            {!catalog.fixed && <ZenObservations key={selected.id} app={app} model={selected.id}
+              shareId={shareId} providerId={providerId} isCurrentActor={isCurrentActor} />}
+            <p>{t("dashboard.connectDialog.zenCli.hint")}</p>
             <div className="flex items-center justify-between gap-2">
               <span>{t(`${text}.start`)}</span>
               <InlineCopyButton t={t} value={command(baseUrl, selected, false)} />
@@ -493,6 +496,21 @@ export function ShareConnectionTestRow({
         )}
       </div>
 
+      {runtime?.providerType === "opencode_zen" && (
+        <p role="note" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+          {t("dashboard.connectDialog.zenCli.freeAccess")}{" "}
+          <a href="https://opencode.ai/docs/console/harnesses/" target="_blank" rel="noopener noreferrer"
+            className="font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+            {t("dashboard.connectDialog.zenCli.accessDocs")}
+          </a>
+        </p>
+      )}
+      {operation === "text" && (app === "codex" || app === "claude") && authenticated && canExecute && isBound &&
+        runtime?.providerType === "opencode_zen" && runtime.modelPolicy?.mode === "single" && share.bindings?.[app] && (
+          <ZenObservations key={JSON.stringify([accountId, share.shareId, share.configRevision, app, share.bindings[app], runtime.modelPolicy, probe?.healthFingerprint])}
+            app={app} model={runtime.modelPolicy.upstreamModel.replace(/\([^()]+\)$/, "").trim()}
+            shareId={share.shareId} providerId={share.bindings[app]} isCurrentActor={isCurrentActor} />
+        )}
       {isImageTest && images && <p className="text-xs leading-5 text-slate-600">
         {imageTestModel && <><span className="break-all font-mono text-slate-900">{imageTestModel}</span>{" · "}</>}
         {t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}
@@ -577,7 +595,7 @@ export function ShareConnectionTestRow({
       ) : null}
       {(app === "claude" || app === "codex") && runtime?.providerType === "opencode_zen" && canExecute && apiToken && baseUrl && share.bindings?.[app] ? (
         <ZenCliSetup
-          key={JSON.stringify([app, baseUrl, share.shareId, share.bindings[app], accountId, runtime.modelPolicy])}
+          key={JSON.stringify([app, baseUrl, share.shareId, share.configRevision, share.bindings[app], accountId, runtime.modelPolicy, probe?.healthFingerprint])}
           app={app}
           baseUrl={baseUrl}
           apiToken={apiToken}
