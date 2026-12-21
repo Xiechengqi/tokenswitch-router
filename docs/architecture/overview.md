@@ -347,6 +347,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 聊天 | `chat_rooms`、`chat_messages`、`chat_visits`、`share_presence_state`、`client_chat_system_outbox`、`chat_rate_limit`、`chat_email_events`、`chat_email_deliveries`、`chat_email_delivery_items` |
 | 认证 | `users`（含用量卡片公开开关与 auth version）、`user_sessions`、`user_api_tokens`、`email_login_challenges`、`user_password_credentials`、`auth_password_attempts`、`auth_password_events`、`auth_password_notifications` |
 | 用户模型路由 | `user_model_routing_profiles`、`user_model_routes`、`user_model_route_candidates`（按 priority 排序的备选 Share）、`user_model_routing_agents`（各 Agent 规则组的开关）、`user_model_route_events` |
+| Share 收藏 | `user_share_favorites`（迁移 176：按会话邮箱保存的 Share 星标，不级联删除，读取时与 `shares` 连接） |
 | Agent 识别审计 | `agent_capture_sessions`、`agent_capture_signatures`、`agent_capture_signature_users`（迁移 138、167） |
 
 ### 账户用量（Provider / Consumer）
@@ -356,6 +357,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 - **Provider**：`owner_email` 下多 installation / share 的被消耗量 → `GET /v1/me/usage/provider`
 - **Consumer**：`user_email` 跨 share 的调用量 → `GET /v1/me/usage/consumer`
 - **用量卡片设置**：`GET/PATCH /v1/me/usage-card`；公开统计默认开启，卡片身份直接使用账号邮箱，公开 URL 使用稳定的用户 UUID
+- **Share 收藏**：`GET /v1/me/share-favorites`、`PUT/DELETE /v1/me/share-favorites/:share_id`；按会话邮箱存在 `user_share_favorites`（迁移 176），每个账户最多 500 个，已删除的 Share 读取时跳过。首页 Share 卡片星标和「收藏」范围页签使用它
 - **公开 SVG**：`GET /v1/public/embed/global.svg`（全站）、`GET /v1/public/embed/usage/:user_id`（可关闭的个人卡片）；默认 `24h`、浅色主题
 - **公开 JSON**：`GET /v1/public/usage/global`（全站，与上面那张 SVG 同一份 `usage_global` 数据）；默认 `24h`，默认返回全部模型行，`?models=N` 才截断。没有对应的个人 JSON —— 逐用户数据只经 SVG 出口，受用量卡片开关约束
 - 数据来自现有 `share_request_logs` / Gateway-only `capacity_request_observations` 短窗口聚合（24h / 7d / 30d）；migration 21 只把能关联已知 Share 且具备用户身份的旧 observation 最小化迁入 `share_request_logs`，原 `market_request_logs` 与 archive 已物理删除

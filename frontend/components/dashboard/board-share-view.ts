@@ -57,6 +57,17 @@ export function matchesProvider(share: ShareView, provider: string) {
   return provider === ALL_PROVIDERS || shareProviderKey(share) === provider;
 }
 
+/** Multi-select provider filter: an empty selection keeps every provider. */
+export function matchesProviders(share: ShareView, providers: readonly string[]) {
+  return !providers.length || providers.includes(shareProviderKey(share));
+}
+
+/** Older boards stored one provider key, or "all"; newer ones store a list. */
+export function providerSelectionFrom(value: unknown): string[] {
+  if (Array.isArray(value)) return [...new Set(value.filter((key): key is string => typeof key === "string" && key !== ALL_PROVIDERS))];
+  return typeof value === "string" && value && value !== ALL_PROVIDERS ? [value] : [];
+}
+
 /** Shares with a free seat to rent first; the order is otherwise kept. */
 export function rentableFirst(shares: ShareView[], rentableIds: ReadonlySet<string>) {
   if (!rentableIds.size) return shares;

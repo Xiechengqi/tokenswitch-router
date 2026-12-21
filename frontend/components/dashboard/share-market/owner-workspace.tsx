@@ -1629,12 +1629,12 @@ export function ShareMarketOwnerWorkspace({
   const { t } = useLocaleText();
   const actor = useQuotaActor();
   const [addOpen, setAddOpen] = React.useState(false);
-  const [family, setFamily] = React.useState<ShareProviderCategory | "all">("all");
+  const [families, setFamilies] = React.useState<ShareProviderCategory[]>([]);
   const [query, setQuery] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [managementActive, setManagementActive] = React.useState(false);
   const focusedRef = React.useRef("");
-  const filteredListings = React.useMemo(() => filterMarketListings(listings, family, query), [family, listings, query]);
+  const filteredListings = React.useMemo(() => filterMarketListings(listings, families, query), [families, listings, query]);
   const { attention, attentionIds: attentionShareIds, active, closed } = React.useMemo(() => ownedListingSections(filteredListings), [filteredListings]);
   const hasListings = listings.length > 0;
   const selected = listings.find(listing => listing.id === selectedId) || null;
@@ -1710,9 +1710,9 @@ export function ShareMarketOwnerWorkspace({
             <>
               <MarketListingFilters
                 listings={listings}
-                family={family}
+                families={families}
                 query={query}
-                onFamilyChange={setFamily}
+                onFamiliesChange={setFamilies}
                 onQueryChange={setQuery}
                 leading={(
                   <h3 id="share-listings-active" className="shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-slate-500">

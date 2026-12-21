@@ -4,7 +4,7 @@ import { RentedWorkspaces } from "./client-market/my-rentals";
 import { useRentedWorkspaces } from "./client-market/use-rented-workspaces";
 
 import { Button, Card, Drawer, toast } from "@heroui/react";
-import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, Search, Server, X } from "lucide-react";
+import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, Search, Server, Star, X } from "lucide-react";
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -17,12 +17,12 @@ import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-heal
 import { ShareCard } from "@/components/dashboard/share-card";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import {
-  ALL_PROVIDERS,
   BOARD_VIEWS,
   boardProviderTabs,
   boardViewFrom,
   groupSharesByClient,
-  matchesProvider,
+  matchesProviders,
+  providerSelectionFrom,
   personalClients,
   rentableFirst,
   shareBoardState,
@@ -77,6 +77,7 @@ import { gatewayAddRouteHref } from "@/lib/dashboard-nav";
 import { getShareMarketCatalog } from "@/lib/api";
 import { listingIdleCount } from "@/components/dashboard/share-market/market-utils";
 import { ClientLinkButton } from "@/components/dashboard/client-link-button";
+import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 import { ClientSubdomainChangeDialog } from "@/components/dashboard/client-subdomain-change-dialog";
 import { ClientLogsDialog } from "@/components/dashboard/client-logs-dialog";
 import { useModelRoutingController } from "@/components/dashboard/model-hub-panel";
@@ -624,7 +625,11 @@ export function ClientBoard({
   const linkedId = focus.target?.source === "share-link" ? focus.target.id : "";
   const boardView = linkedId ? "share" : boardViewFrom(boardViewRaw);
   const leaveLink = () => { if (linkedId) focus.clearFocus(); };
-  const [providerFilterRaw, setProviderFilter] = usePersistentState("tokenswitch_router_board_provider_v1", ALL_PROVIDERS);
+  // Several providers can be selected at once; an empty list shows them all.
+  const [providerFilterRaw, setProviderFilterRaw] = usePersistentState<string[] | string>("tokenswitch_router_board_provider_v1", []);
+  const setProviderFilter = React.useCallback((next: string[]) => setProviderFilterRaw(next), [setProviderFilterRaw]);
+  const favorites = useShareFavorites();
+  const [favoritesScopeRaw, setFavoritesScope] = React.useState(false);
   // Shares with a free seat to rent; both views list them first.
   const [rentableShareIds, setRentableShareIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const filtersRef = React.useRef<HTMLDivElement>(null);
@@ -645,7 +650,9 @@ export function ClientBoard({
   );
   const lastLocatedFocusRef = React.useRef("");
 
-  const selectScope = (mine: boolean) => {
+  const favoritesScope = favorites.enabled && favoritesScopeRaw && !personal && !linkedId;
+  const selectScope = (mine: boolean, favoritesOnly = false) => {
+    setFavoritesScope(!mine && favoritesOnly);
     setUrlMine(mine);
     replaceClientListTabQuery(mine ? "mine" : "all");
   };
@@ -657,7 +664,8 @@ export function ClientBoard({
   React.useEffect(() => {
     const openMine = (view: BoardView) => {
       setBoardView(view);
-      setProviderFilter(ALL_PROVIDERS);
+      setProviderFilter([]);
+      setFavoritesScope(false);
       setUrlMine(true);
       setStatusFilter("all");
       setIssuesOnly(false);
@@ -955,16 +963,23 @@ export function ClientBoard({
   const workspaceShareIds = new Set(workspaceRowsBase.flatMap(lease => lease.shareIds ?? []));
   const workspaceShares = personal && boardView === "client"
     ? mineShares.filter(share => workspaceShareIds.has(share.shareId)) : [];
-  const providerTabs = boardProviderTabs(shares, boardView === "share" ? scopedBoardShares
-    : [...scopedClientRows.flatMap(row => row.shares), ...(personal ? workspaceShares : orphanSharesBase)]);
-  const providerFilter = providerTabs.some(tab => tab.key === providerFilterRaw) ? providerFilterRaw : ALL_PROVIDERS;
+  const inFavorites = (share: ShareView) => !favoritesScope || favorites.ids.has(share.shareId);
+  const providerTabs = boardProviderTabs(shares, (boardView === "share" ? scopedBoardShares
+    : [...scopedClientRows.flatMap(row => row.shares), ...(personal ? workspaceShares : orphanSharesBase)]).filter(inFavorites));
+  const providerKeys = new Set(providerTabs.map(tab => tab.key));
+  const providerFilter = providerSelectionFrom(providerFilterRaw).filter(key => providerKeys.has(key));
+  const providerFilterKey = providerFilter.join("\n");
+  const favoriteCount = shares.filter(share => favorites.ids.has(share.shareId)).length;
   const allScopeCount = boardView === "client"
     ? clientRowsBase.length + orphanSharesBase.length
     : boardSharesBase.length;
-  const providerFilterActive = providerFilter !== ALL_PROVIDERS;
+  const providerFilterActive = providerFilter.length > 0 || favoritesScope;
+  const favoriteIds = favorites.ids;
   const pickShares = React.useCallback(
-    (list: ShareView[]) => rentableFirst(list.filter((share) => matchesProvider(share, providerFilter)), rentableShareIds),
-    [providerFilter, rentableShareIds],
+    (list: ShareView[]) => rentableFirst(list.filter((share) =>
+      matchesProviders(share, providerFilterKey ? providerFilterKey.split("\n") : [])
+      && (!favoritesScope || favoriteIds.has(share.shareId))), rentableShareIds),
+    [providerFilterKey, favoritesScope, favoriteIds, rentableShareIds],
   );
 
   const openConnectShare = React.useCallback((share: ShareView, image?: { provider: string; model: string }) =>
@@ -1135,7 +1150,7 @@ export function ClientBoard({
     setQuery("");
     setStatusFilter("all");
     selectScope(false);
-    setProviderFilter(ALL_PROVIDERS);
+    setProviderFilter([]);
     clearRegionFilters();
     setIssuesOnly(false);
   };
@@ -1299,31 +1314,36 @@ export function ClientBoard({
         <div className="-mt-1 flex min-w-0 items-center gap-3">
           {hasViewerIdentity && (
             <div role="group" aria-label={t("dashboard.boardScope")} className={switchGroupClass}>
-              {[true, false].map(mine => (
-                <button
-                  key={mine ? "mine" : "all"}
-                  type="button"
-                  aria-pressed={personal === mine}
-                  className={switchButtonClass(personal === mine)}
-                  onClick={() => {
-                    leaveLink();
-                    if (personal === mine) return;
-                    rental.cancel();
-                    workspaces.cancel();
-                    selectScope(mine);
-                  }}
-                >
-                  {t(mine ? "dashboard.mine" : "dashboard.all")}
-                  <span className="tabular-nums">{mine ? mineCount : allScopeCount}</span>
-                </button>
-              ))}
+              {(["mine", ...(favorites.enabled ? ["favorites"] as const : []), "all"] as const).map(scope => {
+                const current = personal ? "mine" : favoritesScope ? "favorites" : "all";
+                const on = current === scope;
+                return (
+                  <button
+                    key={scope}
+                    type="button"
+                    aria-pressed={on}
+                    className={switchButtonClass(on)}
+                    onClick={() => {
+                      leaveLink();
+                      if (on) return;
+                      rental.cancel();
+                      workspaces.cancel();
+                      selectScope(scope === "mine", scope === "favorites");
+                    }}
+                  >
+                    {scope === "favorites" ? <Star className="size-3" aria-hidden /> : null}
+                    {t(scope === "mine" ? "dashboard.mine" : scope === "favorites" ? "dashboard.favorites" : "dashboard.all")}
+                    <span className="tabular-nums">{scope === "mine" ? mineCount : scope === "favorites" ? favoriteCount : allScopeCount}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
           {personal && !listsShares && <ReservedClientAddresses key={sessionEmail} />}
           <div role="group" aria-label={t("dashboard.providerFilter")}
             className="flex min-w-0 items-center gap-1 overflow-x-auto">
             {providerTabs.map((tab) => {
-              const on = providerFilter === tab.key;
+              const on = providerFilter.includes(tab.key);
               const label = t("dashboard.providerTab", { provider: tab.label, count: tab.count });
               return (
                 <button
@@ -1334,13 +1354,29 @@ export function ClientBoard({
                   title={label}
                   disabled={!on && tab.count === 0}
                   className={providerTabClass(on)}
-                  onClick={() => { leaveLink(); rental.cancel(); workspaces.cancel(); setProviderFilter(on ? ALL_PROVIDERS : tab.key); }}
+                  onClick={() => {
+                    leaveLink();
+                    rental.cancel();
+                    workspaces.cancel();
+                    setProviderFilter(on ? providerFilter.filter(key => key !== tab.key) : [...providerFilter, tab.key]);
+                  }}
                 >
                   <ShareProviderLogo provider={{ providerIdentity: tab.identity, providerName: tab.label }} size={16} />
                   <span className={cn("tabular-nums", on ? "text-sky-600" : "text-slate-400")}>{tab.count}</span>
                 </button>
               );
             })}
+            {providerFilter.length > 1 ? (
+              <button
+                type="button"
+                aria-label={t("dashboard.providerClear")}
+                title={t("dashboard.providerClear")}
+                className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+                onClick={() => { leaveLink(); setProviderFilter([]); }}
+              >
+                <X className="size-3.5" aria-hidden />
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -1400,7 +1436,7 @@ export function ClientBoard({
                     setStatusFilter("all");
                     clearRegionFilters();
                     setIssuesOnly(false);
-                    setProviderFilter(ALL_PROVIDERS);
+                    setProviderFilter([]);
                   }}
                 >
                   {mineIsEmpty ? t("dashboard.showAll") : t("dashboard.clearFilters")}
@@ -1420,8 +1456,8 @@ export function ClientBoard({
           ) : (
             <EmptyBlock>
               <div className="grid justify-items-center gap-2">
-                <span>{shares.length ? t("dashboard.noFilterResults") : t("dashboard.noShares")}</span>
-                {shares.length ? (
+                <span>{favoritesScope && !favoriteCount ? t("dashboard.noFavorites") : shares.length ? t("dashboard.noFilterResults") : t("dashboard.noShares")}</span>
+                {shares.length && !(favoritesScope && !favoriteCount) ? (
                   <button type="button" className="text-xs font-medium text-primary hover:underline" onClick={resetBoardFilters}>
                     {t("dashboard.clearFilters")}
                   </button>

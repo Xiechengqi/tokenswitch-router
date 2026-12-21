@@ -9887,6 +9887,7 @@ mod tests {
     mod request_moderation;
     mod router_upgrade;
     mod share_error_history;
+    mod share_favorites_http;
 
     #[tokio::test]
     async fn financial_http_signatures_fence_tampering_replay_and_share_control_hosts() {

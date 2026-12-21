@@ -89,6 +89,9 @@ test("family and search filters match catalog listing fields", () => {
   assert.deepEqual(listingFamilyTabs(listings).map((item) => item.count), [1, 1]);
   assert.deepEqual(listingFamilyTabs(listings, listings.slice(0, 1)).map((item) => item.count), [0, 1]);
   assert.deepEqual(filterMarketListings(listings, "openai", "").map((item) => item.id), ["openai"]);
+  assert.deepEqual(filterMarketListings(listings, ["openai"], "").map((item) => item.id), ["openai"]);
+  assert.deepEqual(filterMarketListings(listings, [], "").length, listings.length);
+  assert.deepEqual(filterMarketListings(listings, ["openai", "anthropic"], "").map((item) => item.id), ["openai", "anthropic"]);
   assert.deepEqual(filterMarketListings(listings, "all", "opus").map((item) => item.id), ["anthropic"]);
   assert.deepEqual(filterMarketListings(listings, "all", "", ["other@example.com"]).map((item) => item.id), ["anthropic"]);
 });

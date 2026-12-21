@@ -10,7 +10,7 @@ import {ShareCapabilitySummary} from "./share-capability-summary";
 import { ClientShareMarketEntryButton } from "./client-share-market";
 
 import { Card } from "@heroui/react";
-import { Eye, Link2, Pencil } from "lucide-react";
+import { Eye, Link2, Pencil, Star } from "lucide-react";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
@@ -36,6 +36,7 @@ import {
 } from "@/components/dashboard/data-tables";
 import type { ShareRequestLog, ShareView } from "@/lib/types";
 import {
+  cn,
   compactTokens,
   formatDateTime,
   preferredScrollBehavior,
@@ -52,6 +53,7 @@ import {
 import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 
 function requestBelongsToApp(request: ShareRequestLog, app: CoreShareApp) {
   const appType = (request.appType || "").trim().toLowerCase();
@@ -213,8 +215,15 @@ export const ShareCard = React.memo(function ShareCard({
       : share.canManage
         ? t("common.edit")
         : t("common.view");
-  const secondaryActionClass =
-    "inline-flex h-6 max-w-[160px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
+  // Pending or rejected edits keep their status text; otherwise the action is an icon.
+  const editShowsText = editPending || editRejected;
+  const secondaryActionClass = cn(
+    "inline-flex h-6 max-w-[160px] shrink-0 items-center justify-center gap-1 rounded-md border border-slate-300 bg-white text-[10px] font-semibold text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+  );
+  const iconActionClass = cn(secondaryActionClass, "w-6");
+  const favorites = useShareFavorites();
+  const favorite = favorites.ids.has(share.shareId);
+  const favoriteLabel = t(favorite ? "dashboard.favoriteRemove" : "dashboard.favoriteAdd");
 
   const openShareDrawer = React.useCallback(() => {
     if (!standalone && !(focused && focus.target?.source === "share-link")) focus.setFocus({
@@ -283,40 +292,58 @@ export const ShareCard = React.memo(function ShareCard({
                   data-no-row-drawer
                   data-connect-share
                   disabled={connectDisabled}
-                  title={connectDisabled ? issue || t("common.disabled") : undefined}
-                  className={secondaryActionClass}
+                  aria-label={t("dashboard.connectAction")}
+                  title={connectDisabled ? issue || t("common.disabled") : t("dashboard.connectAction")}
+                  className={iconActionClass}
                   onClick={(event) => {
                     event.stopPropagation();
                     if (!connectDisabled) onConnect(share);
                   }}
                 >
-                  <Link2 className="h-3 w-3" />
-                  <span className="truncate">{t("dashboard.connectAction")}</span>
+                  <Link2 className="h-3 w-3" aria-hidden />
                 </button>
               )}
               <button
                 type="button"
                 data-no-row-drawer
                 disabled={editPending}
+                aria-label={editLabel}
                 title={
                   editRejected
                     ? share.activeEdit?.errorMessage ||
                       t("dashboard.applyFailedFallback")
-                    : undefined
+                    : editLabel
                 }
-                className={secondaryActionClass}
+                className={editShowsText ? cn(secondaryActionClass, "px-2") : iconActionClass}
                 onClick={(event) => {
                   event.stopPropagation();
                   if (!editPending) onEdit(share);
                 }}
               >
                 {share.canManage ? (
-                  <Pencil className="h-3 w-3" />
+                  <Pencil className="h-3 w-3" aria-hidden />
                 ) : (
-                  <Eye className="h-3 w-3" />
+                  <Eye className="h-3 w-3" aria-hidden />
                 )}
-                <span className="truncate">{editLabel}</span>
+                {editShowsText ? <span className="truncate">{editLabel}</span> : null}
               </button>
+              {favorites.enabled ? (
+                <button
+                  type="button"
+                  data-no-row-drawer
+                  data-favorite-share
+                  aria-pressed={favorite}
+                  aria-label={favoriteLabel}
+                  title={favoriteLabel}
+                  className={iconActionClass}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void favorites.toggle(share.shareId);
+                  }}
+                >
+                  <Star className={cn("h-3 w-3", favorite ? "fill-amber-400 text-amber-500" : "")} aria-hidden />
+                </button>
+              ) : null}
             </div>
           </div>
           {share.userBlocked && <p className="text-xs text-amber-800">{locale.startsWith("zh") ? "当前账号已被禁止使用此 Share" : "Your account is blocked from this Share"}</p>}

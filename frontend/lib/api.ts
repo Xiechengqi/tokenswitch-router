@@ -821,6 +821,22 @@ export async function getMyUsageCardSettings() {
   );
 }
 
+export type ShareFavoritesResponse = { shareIds: string[] };
+
+export async function getMyShareFavorites(signal?: AbortSignal) {
+  return parseJson<ShareFavoritesResponse>(
+    await authFetch("/v1/me/share-favorites", { cache: "no-store", signal }),
+  );
+}
+
+export async function setMyShareFavorite(shareId: string, favorite: boolean) {
+  return parseJson<ShareFavoritesResponse>(
+    await authFetch(`/v1/me/share-favorites/${encodeURIComponent(shareId)}`, {
+      method: favorite ? "PUT" : "DELETE",
+    }),
+  );
+}
+
 export async function updateMyUsageCardSettings(patch: UpdateUsageCardSettingsRequest) {
   return parseJson<UsageCardSettingsResponse>(
     await authFetch("/v1/me/usage-card", {

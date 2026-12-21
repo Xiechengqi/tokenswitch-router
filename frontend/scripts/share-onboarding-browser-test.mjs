@@ -432,7 +432,8 @@ try {
   await page.goto("https://router.test/share-market/?view=catalog");
   await button("Manage rental").waitFor();
   assert.equal(await page.getByText("Rented", { exact: true }).count(), 0);
-  assert.equal(await button("Connect").evaluate(el => el.nextElementSibling?.textContent), "View");
+  assert.equal(await button("Connect").evaluate(el => el.nextElementSibling?.getAttribute("aria-label")), "View");
+  assert.equal(await button("Connect").textContent(), "");
   assert.equal(await button("Connect").getAttribute("class"), await button("View").getAttribute("class"));
   await button("View").click();
   await page.locator('tr [role="progressbar"][aria-valuenow="25"]').waitFor();

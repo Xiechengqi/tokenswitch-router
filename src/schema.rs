@@ -569,6 +569,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (174, include_str!("../schema/0174_freehand_agent_layer.sql")),
     (175, include_str!("../schema/0175_model_route_strategy.sql")),
+    (176, include_str!("../schema/0176_share_favorites.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1476,7 +1477,7 @@ mod tests {
     // Migration 165 adds Free Share policy, user blocks and events.
     // Migration 172 adds Client lifecycle operations and pending file cleanup.
     // Migration 173 adds the Share request health evidence table.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 354;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 355;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

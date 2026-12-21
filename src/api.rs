@@ -524,6 +524,11 @@ pub fn router(state: ServerState) -> Router {
             "/v1/me/usage-card",
             get(get_my_usage_card_settings).patch(update_my_usage_card_settings),
         )
+        .route("/v1/me/share-favorites", get(get_my_share_favorites))
+        .route(
+            "/v1/me/share-favorites/:share_id",
+            put(add_my_share_favorite).delete(remove_my_share_favorite),
+        )
         .route(
             "/v1/me/notifications",
             get(get_my_notification_settings).patch(update_my_notification_settings),
@@ -3509,6 +3514,36 @@ async fn update_my_usage_card_settings(
             .store
             .update_usage_card_settings(&email, patch)
             .await?,
+    ))
+}
+
+async fn get_my_share_favorites(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::share_favorites::ShareFavoritesResponse>, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    Ok(Json(state.store.share_favorites(&email).await?))
+}
+
+async fn add_my_share_favorite(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<Json<crate::share_favorites::ShareFavoritesResponse>, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    Ok(Json(
+        state.store.add_share_favorite(&email, &share_id).await?,
+    ))
+}
+
+async fn remove_my_share_favorite(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<Json<crate::share_favorites::ShareFavoritesResponse>, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    Ok(Json(
+        state.store.remove_share_favorite(&email, &share_id).await?,
     ))
 }
 

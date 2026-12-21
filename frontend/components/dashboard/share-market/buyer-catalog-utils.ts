@@ -61,10 +61,16 @@ export function marketShareCardSeatPreview<T extends SelectableSeat>(
   };
 }
 
+/** One family, "all", or a multi-select list where an empty list keeps every family. */
+export type ListingFamilyFilter = ShareProviderCategory | "all" | readonly ShareProviderCategory[];
+
 export function listingMatchesFamily(
   listing: Pick<ShareMarketListing, "providerIdentity">,
-  family: ShareProviderCategory | "all",
+  family: ListingFamilyFilter,
 ) {
+  if (Array.isArray(family)) {
+    return family.length === 0 || family.includes(providerCategory(listing.providerIdentity));
+  }
   return family === "all"
     || providerCategory(listing.providerIdentity) === family;
 }
@@ -136,7 +142,7 @@ export function listingFamilyTabs(listings: ShareMarketListing[], matchingListin
 
 export function filterMarketListings(
   listings: ShareMarketListing[],
-  family: ShareProviderCategory | "all",
+  family: ListingFamilyFilter,
   query: string,
   owner: string | string[] = [],
 ) {

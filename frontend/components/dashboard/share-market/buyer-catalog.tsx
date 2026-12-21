@@ -215,7 +215,7 @@ export function ShareMarketBuyerCatalog({
   const chat = useClientChat();
   const [query, setQuery] = React.useState("");
   const [owners, setOwners] = React.useState<string[]>([]);
-  const [family, setFamily] = React.useState<ShareProviderCategory | "all">("all");
+  const [families, setFamilies] = React.useState<ShareProviderCategory[]>([]);
   const [rentableOnly, setRentableOnly] = React.useState(false);
   const [sort, setSort] = React.useState<MarketCatalogSort>("recommended");
   const [page, setPage] = React.useState(1);
@@ -299,8 +299,8 @@ export function ShareMarketBuyerCatalog({
   const matching = React.useMemo(() => filterMarketListings(providerListings, "all", query, owners).filter((listing) =>
     !rentableOnly || rentableSeats(listing).length > 0), [owners, providerListings, query, rentableOnly, rentableSeats]);
   const filtered = React.useMemo(() => sortCatalogListings(
-    matching.filter((listing) => listingMatchesFamily(listing, family)), rentableSeats, sort, catalog.recommendationMode,
-  ), [catalog.recommendationMode, family, matching, rentableSeats, sort]);
+    matching.filter((listing) => listingMatchesFamily(listing, families)), rentableSeats, sort, catalog.recommendationMode,
+  ), [catalog.recommendationMode, families, matching, rentableSeats, sort]);
   const paged = paginateListings(filtered, page, MARKET_CATALOG_PAGE_SIZE);
   const focusedCatalogListing = catalog.listings.find((listing) => listing.shareId === focusedShareId);
   const rentalListing = focusedRental?.shareId === focusedShareId ? focusedRental?.listing : undefined;
@@ -389,11 +389,11 @@ export function ShareMarketBuyerCatalog({
           mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); } } : undefined}
           listings={providerListings}
           matchingListings={matching}
-          family={family}
+          families={families}
           query={query}
           owners={owners}
           ownerOptions={catalogOwnerOptions(providerListings)}
-          onFamilyChange={(next) => { setMine(false); setRecent(""); setFamily(next); setPage(1); }}
+          onFamiliesChange={(next) => { setMine(false); setRecent(""); setFamilies(next); setPage(1); }}
           onQueryChange={(next) => { setQuery(next); setPage(1); }}
           onOwnersChange={(next) => { setOwners(next); setPage(1); }}
           rentableOnly={rentableOnly}

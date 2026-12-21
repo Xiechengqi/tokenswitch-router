@@ -90,6 +90,7 @@ mod server_state;
 mod service_activity;
 mod share_account_identity;
 mod share_capabilities;
+mod share_favorites;
 mod share_market;
 mod share_market_audit;
 mod share_market_termination;

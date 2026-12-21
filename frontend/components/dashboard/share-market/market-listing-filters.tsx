@@ -25,11 +25,11 @@ function filterButton(selected: boolean) {
 export function MarketListingFilters({
   listings,
   matchingListings = listings,
-  family,
+  families,
   query,
   owners = [],
   ownerOptions = [],
-  onFamilyChange,
+  onFamiliesChange,
   onQueryChange,
   onOwnersChange,
   mine,
@@ -44,11 +44,12 @@ export function MarketListingFilters({
 }: {
   listings: ShareMarketListing[];
   matchingListings?: ShareMarketListing[];
-  family: ShareProviderCategory | "all";
+  /** Selected provider families; empty shows every family. */
+  families: ShareProviderCategory[];
   query: string;
   owners?: string[];
   ownerOptions?: Array<{ value: string; label: string; rented?: boolean }>;
-  onFamilyChange: (family: ShareProviderCategory | "all") => void;
+  onFamiliesChange: (families: ShareProviderCategory[]) => void;
   onQueryChange: (query: string) => void;
   onOwnersChange?: (owners: string[]) => void;
   mine?: { selected: boolean; count: number; select: () => void };
@@ -66,20 +67,22 @@ export function MarketListingFilters({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       {leading}
-      {refreshButton || mine || familyTabs.length || family !== "all" ? (
+      {refreshButton || mine || familyTabs.length || families.length ? (
         <div className={cn("flex min-w-0 flex-1 items-center gap-1 overflow-x-auto", refreshButton ? "order-first basis-[calc(100%-2.75rem)] lg:basis-auto" : "basis-full sm:basis-auto")} role="group" aria-label={t("shareMarket.catalog.familyFilter")}>
           {mine && <button type="button" aria-pressed={mine.selected} className={filterButton(mine.selected)} onClick={mine.select}>
             {t("dashboard.mine")} <span className="tabular-nums">{mine.count}</span>
           </button>}
-          <button type="button" aria-pressed={!mine?.selected && family === "all"} className={filterButton(!mine?.selected && family === "all")} onClick={() => onFamilyChange("all")}>
+          <button type="button" aria-pressed={!mine?.selected && !families.length} className={filterButton(!mine?.selected && !families.length)} onClick={() => onFamiliesChange([])}>
             {t("shareMarket.catalog.all")} <span className="tabular-nums">{matchingListings.length}</span>
           </button>
           {familyTabs.map(({ value, count }) => {
-            const selected = !mine?.selected && family === value;
+            const selected = !mine?.selected && families.includes(value);
             const label = t(rentableOnly ? "shareMarket.catalog.familyRentableHint" : "shareMarket.catalog.familyCountHint", { family: providerCategoryLabel(value, locale), count });
             return (
               <button type="button" key={value} aria-pressed={selected} aria-label={label} title={label}
-                className={filterButton(selected)} onClick={() => onFamilyChange(selected ? "all" : value)}>
+                className={filterButton(selected)}
+                onClick={() => onFamiliesChange(selected ? families.filter((item) => item !== value)
+                  : [...(mine?.selected ? [] : families), value])}>
                 <ShareProviderLogo provider={{ providerIdentity: providerCategoryIdentity(value, locale) }} size={16} />
                 <span className="tabular-nums">{count}</span>
               </button>

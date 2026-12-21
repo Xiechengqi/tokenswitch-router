@@ -10,6 +10,8 @@ import {
   boardViewFrom,
   groupSharesByClient,
   matchesProvider,
+  matchesProviders,
+  providerSelectionFrom,
   rentableFirst,
   shareInStatusTab,
 } from "@/components/dashboard/board-share-view";
@@ -64,6 +66,16 @@ test("provider tabs list every provider and count only what the other filters le
   assert.ok(!matchesProvider(all[2], "openai"));
 });
 
+test("provider tabs select several providers, and old single-provider preferences carry over", () => {
+  const all = [share("a", "openai"), share("b", "anthropic"), share("c", "zen")];
+  assert.deepEqual(all.filter(item => matchesProviders(item, [])).map(item => item.shareId), ["a", "b", "c"]);
+  assert.deepEqual(all.filter(item => matchesProviders(item, ["openai", "zen"])).map(item => item.shareId), ["a", "c"]);
+  assert.deepEqual(providerSelectionFrom(ALL_PROVIDERS), []);
+  assert.deepEqual(providerSelectionFrom("openai"), ["openai"]);
+  assert.deepEqual(providerSelectionFrom(["openai", "openai", 3, "all", "zen"]), ["openai", "zen"]);
+  assert.deepEqual(providerSelectionFrom(null), []);
+});
+
 test("Shares with a free seat come first and the order is otherwise kept", () => {
   const list = [share("a"), share("b"), share("c"), share("d")];
   assert.deepEqual(rentableFirst(list, new Set(["c", "a"])).map((item) => item.shareId), ["a", "c", "b", "d"]);
@@ -85,7 +97,7 @@ test("the board has a Client/Share view switch, provider tabs and no rentable-on
   assert.match(board, /usePersistentState<BoardView>\("tokenswitch_router_board_view_v2", "share"\)/);
   assert.match(board, /aria-label=\{t\("dashboard\.providerFilter"\)\}/);
   assert.doesNotMatch(board, /rentableSharesOnly|filterRentableShares/);
-  assert.match(board, /rentableFirst\(list\.filter\(\(share\) => matchesProvider\(share, providerFilter\)\), rentableShareIds\)/);
+  assert.match(board, /matchesProviders\(share, providerFilterKey \? providerFilterKey\.split\("\\n"\) : \[\]\)/);
 });
 
 test("Mine groups only the supplied Shares and retains unlinked cards and display order", () => {
@@ -122,14 +134,15 @@ test("Mine includes empty owned clients and unique rented installations, never a
   assert.equal(personalClients([tenant], "other@example.org", [{installationId: "old", releasedAt: 1}]).count, 0);
 });
 
-test("Mine and All select the resource scope independently of the provider buttons", () => {
+test("Mine, Favorites and All select the resource scope independently of the provider buttons", () => {
   const board = readFileSync(new URL("./client-board.tsx", import.meta.url), "utf8");
   const scope = board.slice(board.indexOf('t("dashboard.boardScope")'), board.indexOf('t("dashboard.providerFilter")'));
   const providers = board.slice(board.indexOf("{providerTabs.map"), board.indexOf("{showWorkspaces &&"));
-  assert.match(scope, /aria-pressed=\{personal === mine\}/);
-  assert.match(scope, /selectScope\(mine\)/);
+  assert.match(scope, /\["mine", \.\.\.\(favorites\.enabled \? \["favorites"\] as const : \[\]\), "all"\]/);
+  assert.match(scope, /aria-pressed=\{on\}/);
+  assert.match(scope, /selectScope\(scope === "mine", scope === "favorites"\)/);
   assert.doesNotMatch(scope, /setProviderFilter/);
-  assert.match(providers, /setProviderFilter\(on \? ALL_PROVIDERS : tab.key\)/);
+  assert.match(providers, /setProviderFilter\(on \? providerFilter\.filter\(key => key !== tab\.key\) : \[\.\.\.providerFilter, tab\.key\]\)/);
   assert.doesNotMatch(providers, /selectScope|setUrlMine/);
   const all = [share("a", "alpha"), share("b", "beta"), share("c", "beta")];
   const mine = all.slice(0, 2);
