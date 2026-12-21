@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
-import { Check, Copy, ExternalLink, LogIn, Mail } from "lucide-react";
+import { ArrowRight, Check, Copy, ExternalLink, LogIn, Mail, Plug } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
@@ -93,74 +93,152 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     : shareApps;
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
+  const [tab, setTab] = React.useState<ConnectTab>(autoImage ? "test" : "setup");
+  // An image hand-off lands on the test it preselected; every other open starts at setup.
+  React.useEffect(() => {
+    if (open) setTab(autoImage ? "test" : "setup");
+  }, [open, share?.shareId, autoImage]);
+
   useOnboarding(open && canConnect ? share?.shareId : undefined, credentials.actor, credentials.error);
   if (!share) return null;
+
+  const displayName = share.shareName || share.subdomain || share.shareId;
+  const tabs: { id: ConnectTab; label: string }[] = [
+    { id: "setup", label: t("dashboard.connectDialog.tabSetup") },
+    { id: "test", label: t("dashboard.connectDialog.tabTest") },
+  ];
 
   return (
     <Modal.Backdrop isOpen={open} onOpenChange={onOpenChange}>
         <Modal.Container placement="center">
-          <Modal.Dialog className="light flex max-h-[min(90vh,calc(100vh-1.5rem))] w-[min(640px,calc(100vw-2rem))] max-w-none flex-col overflow-hidden !bg-white !text-slate-900 [--foreground:rgb(15,23,42)] [--muted:rgb(100,116,139)] [--overlay:#fff] [--overlay-foreground:rgb(15,23,42)] [--surface:#fff] [--surface-foreground:rgb(15,23,42)]">
+          <Modal.Dialog className="light flex max-h-[min(90vh,calc(100vh-1.5rem))] w-[min(640px,calc(100vw-2rem))] max-w-none flex-col overflow-hidden !bg-white !p-0 !text-slate-900 [--foreground:rgb(15,23,42)] [--muted:rgb(100,116,139)] [--overlay:#fff] [--overlay-foreground:rgb(15,23,42)] [--surface:#fff] [--surface-foreground:rgb(15,23,42)]">
             <Modal.CloseTrigger />
-            <Modal.Header className="border-0 shadow-none">
-              <div className="pr-8">
-                <Modal.Heading>
-                  {t("dashboard.connectDialog.title")}
-                </Modal.Heading>
-                <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-slate-600">
-                  <span className="break-all font-medium text-slate-900">
-                    {share.subdomain || share.shareName || share.shareId}
-                  </span>
-                  {shareApps.map((app) => (
-                    <ShareAppLogo key={app} app={app} size={14} />
-                  ))}
+            <Modal.Header className="shrink-0 border-0 !px-6 !pb-0 !pt-5 shadow-none">
+              <div className="flex min-w-0 items-start gap-3 pr-10">
+                <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-xl border border-slate-300 bg-slate-50 text-slate-700">
+                  <Plug className="size-5" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <Modal.Heading className="truncate text-base font-semibold leading-6 text-slate-900">
+                    {displayName}
+                  </Modal.Heading>
+                  <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span aria-hidden="true" className={`size-1.5 rounded-full ${share.isOnline ? "bg-emerald-500" : "bg-slate-400"}`} />
+                      {t(share.isOnline ? "shareMarket.online" : "shareMarket.offline")}
+                    </span>
+                    {share.subdomain && share.subdomain !== displayName ? (
+                      <span className="min-w-0 break-all font-mono text-slate-600">{share.subdomain}</span>
+                    ) : null}
+                    {shareApps.length ? (
+                      <span className="inline-flex items-center gap-1" aria-label={shareAppLabel}>
+                        {shareApps.map((app) => (
+                          <ShareAppLogo key={app} app={app} size={14} />
+                        ))}
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  {shareAppLabel
-                    ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
-                    : t("dashboard.connectDialog.appShared")}
-                </p>
               </div>
             </Modal.Header>
-            <Modal.Body className="grid min-h-0 flex-1 gap-5 overflow-y-auto !px-6 !py-5 !text-slate-900">
-              <ConnectSection title={t("dashboard.connectDialog.credentials")}>
-                {!share.isOnline && <p className="text-sm text-amber-800">{t("onboard.offline")}</p>}
-                <BaseUrlRow t={t} baseUrl={baseUrl} shareId={share.shareId} />
-                <ApiKeyRow key={credentials.actor} shareId={share.shareId}
-                  t={t}
-                  state={
-                    loading || (authenticated && tokenBusy)
-                      ? "loading"
-                      : !authenticated
-                        ? "unauth"
-                        : tokenError
-                          ? "error"
-                          : "revealable"
-                  }
-                  apiKeyDisplay={apiKeyDisplay}
-                  apiKeyIsPlaintext={apiKeyIsPlaintext}
-                  tokenError={tokenError}
-                  requestLogin={requestLogin}
-                />
-                {credentials.error ? (
-                  <Button variant="ghost" size="sm" className="justify-self-start" onPress={credentials.retry}>
-                    {t("common.retry")}
-                  </Button>
-                ) : null}
-              </ConnectSection>
-              {share.freeAccess && <p className="text-xs leading-5 text-slate-600">{locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}</p>}
-              {canConnect && !autoImage && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
-              <ConnectSection title={t("dashboard.connectDialog.test.section")}>
-                {canConnect && <p className="text-xs text-slate-600">{t("onboard.cost")}</p>}
-                {canConnect && autoImage && !target && <p role="status" className="text-sm text-amber-800">{t("dashboard.images.stale")}</p>}
+            <div role="tablist" aria-label={t("dashboard.connectDialog.title")} className="flex shrink-0 gap-5 border-b border-slate-200 px-6 pt-3">
+              {tabs.map((item) => (
+                <button
+                  key={item.id}
+                  id={`share-connect-tab-${item.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.id}
+                  aria-controls={`share-connect-panel-${item.id}`}
+                  tabIndex={tab === item.id ? 0 : -1}
+                  onClick={() => setTab(item.id)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                    event.preventDefault();
+                    const next = tabs[(tabs.findIndex((row) => row.id === item.id) + 1) % tabs.length].id;
+                    setTab(next);
+                    document.getElementById(`share-connect-tab-${next}`)?.focus();
+                  }}
+                  className={`relative inline-flex h-10 items-center px-0.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                    tab === item.id
+                      ? "font-semibold text-slate-900"
+                      : "font-medium text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {item.label}
+                  <span aria-hidden="true" className={`absolute inset-x-0 -bottom-px h-0.5 rounded-full ${tab === item.id ? "bg-slate-900" : "bg-transparent"}`} />
+                </button>
+              ))}
+            </div>
+            <Modal.Body className="min-h-0 flex-1 overflow-y-auto !px-6 !py-5 !text-slate-900">
+              <div
+                id="share-connect-panel-setup"
+                role="tabpanel"
+                aria-labelledby="share-connect-tab-setup"
+                hidden={tab !== "setup"}
+                className="grid gap-5"
+              >
+                {!share.isOnline && (
+                  <p role="note" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+                    {t("onboard.offline")}
+                  </p>
+                )}
+                <div className="grid gap-4">
+                  <BaseUrlRow t={t} baseUrl={baseUrl} shareId={share.shareId}
+                    hint={shareAppLabel
+                      ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
+                      : t("dashboard.connectDialog.appShared")} />
+                  <ApiKeyRow key={credentials.actor} shareId={share.shareId}
+                    t={t}
+                    state={
+                      loading || (authenticated && tokenBusy)
+                        ? "loading"
+                        : !authenticated
+                          ? "unauth"
+                          : tokenError
+                            ? "error"
+                            : "revealable"
+                    }
+                    apiKeyDisplay={apiKeyDisplay}
+                    apiKeyIsPlaintext={apiKeyIsPlaintext}
+                    tokenError={tokenError}
+                    requestLogin={requestLogin}
+                  />
+                  {credentials.error ? (
+                    <Button variant="ghost" size="sm" className="justify-self-start" onPress={credentials.retry}>
+                      {t("common.retry")}
+                    </Button>
+                  ) : null}
+                </div>
+                {share.freeAccess && (
+                  <p role="note" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+                    {locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}
+                  </p>
+                )}
+                {canConnect && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
+              </div>
+              <div
+                id="share-connect-panel-test"
+                role="tabpanel"
+                aria-labelledby="share-connect-tab-test"
+                hidden={tab !== "test"}
+                className="grid gap-3"
+              >
+                {canConnect && <p className="text-xs leading-5 text-slate-500">{t("onboard.cost")}</p>}
+                {canConnect && autoImage && !target && (
+                  <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
+                    {t("dashboard.images.stale")}
+                  </p>
+                )}
                 {authenticated && !canConnect ? (
-                  <p className="text-xs leading-5 text-slate-500">
+                  <p className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">
                     {t("dashboard.connectDialog.test.needPermission")}
                     {requestAccessHref ? (
                       <>
                         {" · "}
                         <a
                           href={requestAccessHref}
-                          className="inline-flex items-center gap-1 font-medium text-slate-700 underline-offset-4 hover:underline"
+                          className="inline-flex items-center gap-1 font-medium text-slate-800 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
                         >
                           <Mail className="h-3 w-3" />
                           {t("dashboard.connectDialog.requestAccess")}
@@ -169,34 +247,38 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                     ) : null}
                   </p>
                 ) : null}
-                <div className="divide-y divide-slate-100">
+                <div className="grid gap-2">
                   {testApps.map((app) => (
-                    <ShareConnectionTestRow
-                      key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
-                      share={share}
-                      autoImageModel={app === "codex" ? target : undefined}
-                      app={app}
-                      apiToken={apiTokenPlain}
-                      baseUrl={baseUrl}
-                      authenticated={authenticated}
-                      canExecute={canConnect && credentials.matchesActor}
-                      tokenLoading={tokenBusy}
-                      tokenError={credentials.error}
-                      isCurrentActor={credentials.isCurrent}
-                      accountId={session?.user?.id || ""}
-                    />
+                    <div key={app} className="min-w-0 rounded-lg border border-slate-300 bg-white px-3">
+                      <ShareConnectionTestRow
+                        key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+                        share={share}
+                        autoImageModel={app === "codex" ? target : undefined}
+                        app={app}
+                        apiToken={apiTokenPlain}
+                        baseUrl={baseUrl}
+                        authenticated={authenticated}
+                        canExecute={canConnect && credentials.matchesActor}
+                        tokenLoading={tokenBusy}
+                        tokenError={credentials.error}
+                        isCurrentActor={credentials.isCurrent}
+                        accountId={session?.user?.id || ""}
+                      />
+                    </div>
                   ))}
                 </div>
-              </ConnectSection>
-              {canConnect && autoImage && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
+              </div>
             </Modal.Body>
-            <Modal.Footer className="sticky bottom-0 shrink-0 border-0 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/80">
-              <Button
-                variant="outline"
-                onClick={() => onOpenChange(false)}
-              >
+            <Modal.Footer className="shrink-0 gap-2 border-t border-slate-200 bg-white !px-6 !py-3">
+              <Button variant="outline" onClick={() => onOpenChange(false)}>
                 {t("dashboard.connectDialog.close")}
               </Button>
+              {tab === "setup" && canConnect ? (
+                <Button variant="primary" onPress={() => setTab("test")}>
+                  {t("dashboard.connectDialog.goTest")}
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              ) : null}
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>
@@ -204,20 +286,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   );
 });
 
-function ConnectSection({
-  title,
-  children,
-}: {
-  title: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="grid gap-3">
-      <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">{title}</h3>
-      {children}
-    </section>
-  );
-}
+type ConnectTab = "setup" | "test";
 
 function useOnboarding(shareId: string | undefined, actor: string, error?: boolean) {
   React.useEffect(() => {
@@ -228,26 +297,30 @@ function useOnboarding(shareId: string | undefined, actor: string, error?: boole
   }, [shareId, actor, error]);
 }
 
+const FIELD_LABEL = "text-xs font-medium text-slate-600";
+const FIELD_BOX = "flex min-h-10 items-center gap-1 rounded-lg border border-input bg-slate-50 py-1 pl-3 pr-1 text-slate-900";
+
 function BaseUrlRow({
   shareId,
   t,
   baseUrl,
+  hint,
 }: {
   t: ReturnType<typeof useLocaleText>["t"];
   baseUrl: string;
   shareId: string;
+  hint?: string;
 }) {
   return (
-    <div className="grid gap-1">
-      <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
-        {t("dashboard.connectDialog.baseUrl")}
-      </span>
-      <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900">
+    <div className="grid gap-1.5">
+      <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>
+      <div className={FIELD_BOX}>
         <div className="min-w-0 flex-1 break-all font-mono text-xs leading-5">
           {baseUrl || "-"}
         </div>
         <CopyButton value={baseUrl} t={t} onCopied={() => recordShareOnboarding(shareId, "address_copied")} />
       </div>
+      {hint ? <p className="text-xs leading-5 text-slate-500">{hint}</p> : null}
     </div>
   );
 }
@@ -277,19 +350,17 @@ function ApiKeyRow({
 }) {
   const [shown, setShown] = React.useState(false);
   return (
-    <div className="grid gap-1">
-      <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
-        {t("dashboard.connectDialog.apiKey")}
-      </span>
+    <div className="grid gap-1.5">
+      <span className={FIELD_LABEL}>{t("dashboard.connectDialog.apiKey")}</span>
       {state === "loading" ? (
-        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-500">
+        <div className="flex min-h-10 items-center rounded-lg border border-input bg-slate-50 px-3 text-sm text-slate-500">
           ···
         </div>
       ) : state === "unauth" ? (
-        <div className="grid gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 py-2 pl-3 pr-2 text-sm text-amber-900">
           <span>{t("dashboard.connectDialog.loginRequired")}</span>
           <div>
-            <Button variant="primary" onClick={requestLogin}>
+            <Button variant="primary" size="sm" onClick={requestLogin}>
               <LogIn className="h-4 w-4" />
               {t("dashboard.connectDialog.loginAction")}
             </Button>
@@ -302,14 +373,14 @@ function ApiKeyRow({
       ) : (
         // revealable
         <div className="grid gap-2">
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900">
-            <div className="min-w-0 flex-1 basis-24 break-all font-mono text-xs">
+          <div className={`${FIELD_BOX} flex-wrap`}>
+            <div className="min-w-0 flex-1 basis-24 break-all font-mono text-xs leading-5">
               {apiKeyIsPlaintext && !shown ? "••••••••••••••••" : apiKeyDisplay || "-"}
             </div>
             {apiKeyIsPlaintext && <Button variant="ghost" size="sm" aria-pressed={shown} onPress={() => setShown(!shown)}>{t(shown ? "onboard.hide" : "onboard.reveal")}</Button>}
             <CopyButton value={apiKeyIsPlaintext ? apiKeyDisplay : ""} t={t} onCopied={() => recordShareOnboarding(shareId, "key_copied")} />
           </div>
-          <p className="text-xs text-slate-600">{t("onboard.key")}</p>
+          <p className="text-xs leading-5 text-slate-500">{t("onboard.key")}</p>
           {apiKeyIsPlaintext ? null : (
             <a href={DASHBOARD_ACCOUNT_SECURITY_PATH} className="inline-flex items-center gap-1 text-xs text-primary underline">
               <ExternalLink className="h-3 w-3" />
@@ -362,7 +433,7 @@ function CopyButton({
         disabled={!value}
         title={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
         aria-label={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
-        className="inline-flex size-9 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-40"
+        className="inline-flex size-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
       >
         <Copy className="h-4 w-4" />
       </button>

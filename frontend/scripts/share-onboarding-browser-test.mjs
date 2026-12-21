@@ -354,11 +354,15 @@ try {
   await button("Connect").click();
   await button("Show").waitFor();
   await page.getByText("Configure your AI tool").click();
-  await page.getByText("Codex · ~/.codex/config.toml").waitFor();
+  await page.getByText("Codex · ~/.codex/config.toml").click();
+  await page.getByRole("tabpanel", { name: "Connect" }).getByText("[model_providers.tokenswitch]", { exact: false }).waitFor();
+  await page.getByRole("tab", { name: "Test" }).click();
   await page.getByText("Copy includes your API Key").waitFor();
   assert(!(await page.locator("pre").allTextContents()).join("").includes("sk-fixture-secret"));
   await page.goto("https://router.test/?freeShare");
   await page.locator('[data-share-id="free"] [data-connect-share]').click();
+  await button("Test connection").click();
+  await page.getByRole("tab", { name: "Test", selected: true }).waitFor();
   await button("Test").waitFor();
   assert.equal(await page.getByText("Request access").count(), 0);
   const probe = page.waitForRequest("**/v1/shares/free/test-connection");

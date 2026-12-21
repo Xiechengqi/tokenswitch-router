@@ -1,6 +1,9 @@
 "use client";
 
+import * as React from "react";
+import { Check, Copy, TerminalSquare } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { codexAccessConfig } from "@/lib/agent-access";
 import { CORE_SHARE_APPS, SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
 
@@ -40,31 +43,76 @@ function examples(app: CoreShareApp, url: string) {
   }
 }
 
+const CHIP =
+  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+const CHIP_ON = "bg-sky-100 font-semibold text-sky-800";
+const CHIP_OFF = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
+
+/**
+ * Copyable client setup for one Share. Commands carry placeholders only: the
+ * live key never enters the DOM here, the buyer pastes it in their own shell.
+ */
 export function ShareSetupGuide({ apps, baseUrl }: { apps: readonly string[]; baseUrl: string }) {
   const { t } = useLocaleText();
   const supported = CORE_SHARE_APPS.filter((app) => apps.includes(app));
-  if (!supported.length || !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(baseUrl)) return null;
+  const [picked, setPicked] = React.useState<CoreShareApp>();
+  const [format, setFormat] = React.useState(0);
+  const [copied, setCopied] = React.useState(false);
+  const app = picked && supported.includes(picked) ? picked : supported[0];
+  if (!app || !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(baseUrl)) return null;
+  const rows = examples(app, baseUrl);
+  const [name, content] = rows[Math.min(format, rows.length - 1)];
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // The block stays selectable for a manual copy.
+    }
+  };
+  const copyLabel = `${t(copied ? "dashboard.connectDialog.copyOk" : "dashboard.connectDialog.copy")} · ${name}`;
   return (
-    <details className="min-w-0 rounded-lg border border-slate-300 text-sm">
-      <summary className="cursor-pointer p-3 font-medium focus-visible:ring-2 focus-visible:ring-inset">
-        {t("onboard.guide")}
-      </summary>
-      <div className="grid min-w-0 gap-3 px-3 pb-3">
-        <p className="text-xs text-slate-600">{t("onboard.example")}</p>
-        {supported.map((app) => (
-          <details key={app} open={supported.length === 1}>
-            <summary className="cursor-pointer py-1 font-medium">{SHARE_APP_LABELS[app]}</summary>
-            {examples(app, baseUrl).map(([name, content]) => (
-              <div key={name} className="mt-2 grid min-w-0 gap-1">
-                <span className="text-xs text-slate-600">{name}</span>
-                <pre className="select-all whitespace-pre-wrap break-all rounded-lg bg-slate-50 p-2 text-xs">
-                  {content}
-                </pre>
-              </div>
-            ))}
-          </details>
-        ))}
+    <section className="grid min-w-0 gap-2" aria-labelledby="share-setup-guide-title">
+      <div className="flex items-center gap-2">
+        <TerminalSquare className="size-4 shrink-0 text-slate-500" aria-hidden="true" />
+        <h3 id="share-setup-guide-title" className="text-sm font-semibold text-slate-900">{t("onboard.guide")}</h3>
       </div>
-    </details>
+      <div className="min-w-0 overflow-hidden rounded-lg border border-slate-300">
+        <div className="grid gap-2 border-b border-slate-200 bg-slate-50 p-2">
+          {supported.length > 1 ? (
+            <div role="group" aria-label={t("dashboard.connectDialog.configApp")} className="flex min-w-0 flex-wrap gap-1">
+              {supported.map((item) => (
+                <button key={item} type="button" aria-pressed={item === app}
+                  className={`${CHIP} ${item === app ? CHIP_ON : CHIP_OFF}`}
+                  onClick={() => { setPicked(item); setFormat(0); }}>
+                  <ShareAppLogo app={item} size={14} />
+                  {SHARE_APP_LABELS[item]}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className="flex min-w-0 items-start gap-1">
+            <div role="group" aria-label={t("dashboard.connectDialog.configFormat")} className="flex min-w-0 flex-1 flex-wrap gap-1">
+              {rows.map(([label], index) => (
+                <button key={label} type="button" aria-pressed={label === name}
+                  className={`${CHIP} ${label === name ? CHIP_ON : CHIP_OFF}`}
+                  onClick={() => setFormat(index)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button type="button" onClick={copy} title={copyLabel} aria-label={copyLabel}
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              {copied ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4" />}
+            </button>
+          </div>
+        </div>
+        <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all bg-white p-3 font-mono text-xs leading-5 text-slate-800">
+          {content}
+        </pre>
+      </div>
+      <p className="text-xs leading-5 text-slate-500">{t("onboard.example")}</p>
+    </section>
   );
 }
