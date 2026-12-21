@@ -76,7 +76,7 @@ import { clientRentalMode } from "@/lib/client-rental-mode";
 import { gatewayAddRouteHref } from "@/lib/dashboard-nav";
 import { getShareMarketCatalog } from "@/lib/api";
 import { listingIdleCount } from "@/components/dashboard/share-market/market-utils";
-import { SubdomainCopyButton } from "@/components/dashboard/subdomain-copy-button";
+import { ClientLinkButton } from "@/components/dashboard/client-link-button";
 import { ClientSubdomainChangeDialog } from "@/components/dashboard/client-subdomain-change-dialog";
 import { ClientLogsDialog } from "@/components/dashboard/client-logs-dialog";
 import { useModelRoutingController } from "@/components/dashboard/model-hub-panel";
@@ -375,6 +375,7 @@ function ClientCard({
   const hasSubdomain = Boolean(subdomain.trim());
   const clientIp = client.installation.publicIp?.trim();
   const identity = hasSubdomain ? subdomain : client.installation.id;
+  const clientUrl = clientTunnelDisplayUrl(client.clientTunnel?.tunnelUrl);
   const sharesPanelId = `dashboard-client-${client.installation.id}-shares`;
   const versionLabel = clientPlatformLabel(client);
   const rental = client.rental;
@@ -427,7 +428,7 @@ function ClientCard({
               <strong className="min-w-0 select-text truncate text-sm font-semibold text-foreground" title={identity}>
                 {identity}
               </strong>
-              {hasSubdomain ? <SubdomainCopyButton subdomain={subdomain} /> : null}
+              {clientUrl ? <ClientLinkButton url={clientUrl} /> : null}
               <ClientDetailsButton onOpen={() => onOpenClient(client)} />
               {summary.primaryReason ? (
                 <span
