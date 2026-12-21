@@ -642,6 +642,7 @@ pub fn router(state: ServerState) -> Router {
             "/v1/admin/model-prices/:model_key/history",
             get(admin_model_price_history),
         )
+        .route("/v1/shares/:share_id/zen-test-probes", get(zen_test_probes))
         .route(
             "/v1/shares/:share_id/zen-observations",
             get(zen_observations),
@@ -10997,6 +10998,8 @@ async fn record_notification_admin_audit(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareConnectionTestRequest {
+    /// Opaque selection from a signed, generation-bound Client catalog.
+    zen_probe_id: Option<String>,
     /// "claude" | "codex" | "gemini"
     app: String,
     /// Legacy callers may still send "text"; all other old probe kinds are retired.
@@ -11309,13 +11312,19 @@ fn share_model_probe_for_app<'a>(
     share: &'a ShareForTest,
     app: &str,
 ) -> Option<&'a crate::models::ProviderModelProbe> {
+    share_runtime_for_test(share, app).and_then(|runtime| runtime.model_probe.as_ref())
+}
+
+fn share_runtime_for_test<'a>(
+    share: &'a ShareForTest,
+    app: &str,
+) -> Option<&'a crate::models::ShareUpstreamProvider> {
     match app {
         "claude" => share.app_runtimes.claude.as_ref(),
         "codex" => share.app_runtimes.codex.as_ref(),
         "gemini" => share.app_runtimes.gemini.as_ref(),
         _ => None,
     }
-    .and_then(|runtime| runtime.model_probe.as_ref())
 }
 
 fn share_model_probe_app_enabled(share: &ShareForTest, app: &str) -> bool {
@@ -12327,6 +12336,27 @@ async fn get_client_online_calendar(
 }
 
 mod codex_image_test;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZenTestQuery {
+    app: String,
+}
+
+async fn zen_test_probes(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+    Query(query): Query<ZenTestQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let actor = require_user_email(&state, &headers, "share:read").await?;
+    let probes = state
+        .store
+        .zen_test_probes(&state.config, &share_id, &actor, &query.app)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(probes)))
+}
+
 async fn zen_observations(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -12358,6 +12388,7 @@ pub(crate) async fn client_share_test(
     id: String,
     app: String,
     key: Option<String>,
+    zen_probe_id: Option<String>,
 ) -> Result<serde_json::Value, AppError> {
     let result = run_share_test(
         state,
@@ -12366,7 +12397,8 @@ pub(crate) async fn client_share_test(
         ShareConnectionTestRequest {
             app,
             kind: None,
-            operation: None,
+            operation: zen_probe_id.as_ref().map(|_| "zen_text".into()),
+            zen_probe_id,
             chat_model: None,
             expected_provider_id: None,
             image_preview: false,
@@ -12400,9 +12432,21 @@ async fn run_share_test(
         .filter(|value| !value.is_empty())
         .unwrap_or("text")
         .to_ascii_lowercase();
+    let manual_zen = operation == "zen_text";
+    if manual_zen != input.zen_probe_id.is_some()
+        || input
+            .zen_probe_id
+            .as_ref()
+            .is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid Zen test model selection".into(),
+        ));
+    }
     if !matches!(
         operation.as_str(),
         "text"
+            | "zen_text"
             | "image_generation"
             | "image_edit"
             | "video_generation"
@@ -12482,15 +12526,36 @@ async fn run_share_test(
             input.chat_model.as_deref(),
             input.expected_provider_id.as_deref(),
         )?
-    } else if operation == "text" {
-        let probe = share_model_probe_for_app(&share, &app)
-            .cloned()
-            .ok_or_else(|| {
+    } else if operation == "text" || manual_zen {
+        let configured = share_model_probe_for_app(&share, &app);
+        let probe = if let Some(id) = input.zen_probe_id.as_deref() {
+            if configured.is_some() {
+                return Err(AppError::Conflict("Share test model changed".into()));
+            }
+            let choices = state
+                .store
+                .zen_test_probes(&state.config, &share_id, &current_user_email, &app)
+                .await?;
+            choices.select(&share.bindings[&app], id)?
+        } else {
+            configured.cloned().ok_or_else(|| {
+                if share_runtime_for_test(&share, &app).is_some_and(|runtime| {
+                    runtime.provider_type.as_deref() == Some("opencode_zen")
+                        && matches!(
+                            runtime.model_policy,
+                            Some(crate::models::ShareProviderModelPolicy::Passthrough { .. })
+                        )
+                }) {
+                    return AppError::Conflict(
+                        "Select a Zen test model for this call or configure one on the Client.".into(),
+                    );
+                }
                 AppError::Conflict(format!(
                     "Share Contract modelProbe is unavailable (contract version {}); upgrade or resync tokenswitch-client",
                     share.contract_version
                 ))
-            })?;
+            })?
+        };
         let expected_api_type = match app.as_str() {
             "claude" => "anthropic",
             "codex" => "openai",

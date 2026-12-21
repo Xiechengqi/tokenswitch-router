@@ -1,6 +1,7 @@
 //! Share discovery uses the signed Client control plane. Only a Client that
 //! advertises a catalog generation can opt into shared, user-independent data.
 mod zen;
+mod zen_probes;
 use super::*;
 use axum::{
     body::Bytes,
@@ -24,8 +25,9 @@ pub(crate) struct Catalogs {
     scopes: Mutex<HashMap<String, (String, String, Instant)>>,
     slots: Mutex<HashMap<Key, Arc<Mutex<Slot>>>>,
     zen_reads: zen::ReadLimit,
+    zen_probe_reads: zen::ReadLimit,
 }
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq, Serialize)]
 struct Key {
     id: String,
     installation: String,
@@ -274,7 +276,12 @@ impl AppStore {
         .then_some(value)
     }
 
-    async fn fetch_catalog(&self, config: &Config, key: &Key) -> Result<Catalog, bool> {
+    async fn signed_catalog_bytes(
+        &self,
+        config: &Config,
+        key: &Key,
+        zen_probes: bool,
+    ) -> Result<Vec<u8>, bool> {
         let secret = self
             .installation_control_secret(&key.installation)
             .await
@@ -287,6 +294,9 @@ impl AppStore {
                 .append_pair("app", &key.app)
                 .append_pair("providerId", &key.provider)
                 .append_pair("scope", &key.scope);
+            if zen_probes {
+                q.append_pair("zenTestProbes", "true");
+            }
             if let Some(version) = &key.version {
                 q.append_pair("version", version);
             }
@@ -321,6 +331,11 @@ impl AppStore {
             }
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn fetch_catalog(&self, config: &Config, key: &Key) -> Result<Catalog, bool> {
+        let mut bytes = self.signed_catalog_bytes(config, key, false).await?;
         let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| false)?;
         let policy: Option<crate::models::ShareProviderModelPolicy> =
             serde_json::from_str(&key.policy).map_err(|_| false)?;

@@ -14,7 +14,7 @@ pub(super) struct ReadLimit {
 }
 
 impl ReadLimit {
-    async fn admit(&self, actor: &str, now: Instant) -> Result<(), AppError> {
+    pub(super) async fn admit(&self, actor: &str, now: Instant) -> Result<(), AppError> {
         use std::hash::BuildHasher;
         const WINDOW: Duration = Duration::from_secs(10);
         let key = self.seed.hash_one(actor);

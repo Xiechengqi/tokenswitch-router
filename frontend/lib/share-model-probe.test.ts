@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildShareProbeCurl, codexImageTestModelLabel, shellQuote } from "@/lib/share-model-probe";
+import { buildShareProbeCurl, codexImageTestModelLabel, shellQuote, zenTestChoices } from "@/lib/share-model-probe";
 import { addImageTest, imageTestResult } from "@/lib/share-image-test";
 import type { ProviderModelProbe, ShareConnectionTestResponse } from "@/lib/types";
 
@@ -104,4 +104,23 @@ test("image test history expires after ten minutes, isolates Shares and retains 
   assert.deepEqual(addImageTest([first], other, first.expiresAt), [other]);
   const full = Array.from({ length: 10 }, (_, i) => ({ ...first, requestId: String(i) }));
   assert.deepEqual(addImageTest(full, other, 2), [other, ...full.slice(0, 9)]);
+});
+
+test("one-shot Zen choices bind the provider, app and exact Client curl payload", () => {
+  const model = "selected-free";
+  const p = probe({ requestedModel: model, wireModel: model, path: "/v1/responses",
+    body: { model, stream: true, max_output_tokens: 256, input: [{ role: "user", content: "ping" }] } });
+  const row = { id: "d".repeat(64), probe: p };
+  const list = { providerId: "zen", choices: [row] };
+  const [choice] = zenTestChoices(list, "zen", "codex");
+  assert.equal(choice.probe, p);
+  assert.ok(buildShareProbeCurl("https://example.org", choice.probe, "").includes(JSON.stringify(p.body)));
+  assert.deepEqual(zenTestChoices(list, "different", "codex"), []);
+  assert.deepEqual(zenTestChoices(list, "zen", "claude"), []);
+  assert.deepEqual(zenTestChoices({ ...list, choices: [row, row] }, "zen", "codex"), []);
+  assert.deepEqual(zenTestChoices({ ...list, choices: [{ ...row, id: "model" }] }, "zen", "codex"), []);
+  const messages = { ...p, path: "/v1/messages", responseMode: "anthropic_sse" as const, apiType: "anthropic",
+    body: { model, stream: true, max_tokens: 256, messages: [{ role: "user", content: "ping" }] } };
+  assert.deepEqual(zenTestChoices({ ...list, choices: [{ ...row, probe: { ...messages, body: p.body } }] }, "zen", "claude"), []);
+  assert.equal(zenTestChoices({ ...list, choices: [{ ...row, probe: messages }] }, "zen", "claude").length, 1);
 });

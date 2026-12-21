@@ -11,15 +11,16 @@ import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { codexAccessConfig } from "@/lib/agent-access";
-import { recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
+import { ApiError, getZenTestProbes, recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
-import { buildShareProbeCurl, codexImageTestModelLabel } from "@/lib/share-model-probe";
+import { buildShareProbeCurl, codexImageTestModelLabel, zenTestChoices } from "@/lib/share-model-probe";
 import { imageTestResult } from "@/lib/share-image-test";
 import { loadZenCliCatalog, zenClaudeCodeCommand, zenCodexCliCommand, ZenCliCatalogError, type ZenCliApp, type ZenCliCatalog } from "@/lib/zen-cli";
 import { openShareLocalTest, SHARE_LOCAL_TEST_ORIGIN, shareLocalTestUnavailable } from "@/lib/share-local-test";
 import { forgetShareLocalTestConsent, hasShareLocalTestConsent, rememberShareLocalTestConsent } from "@/lib/share-local-test-consent";
 import type {
   ShareConnectionTestResponse,
+  ZenTestChoice,
   ShareUpstreamProvider,
   ShareView,
 } from "@/lib/types";
@@ -229,7 +230,53 @@ export function ShareConnectionTestRow({
 
   const isBound = !!(share.bindings?.[app]);
   const runtime = runtimeForApp(share, app);
-  const probe = runtime?.modelProbe;
+  const zenProvider = share.bindings?.[app];
+  const manualZen = operation === "text" && runtime?.providerType === "opencode_zen"
+    && runtime.modelPolicy?.mode === "passthrough" && !runtime.modelProbe
+    && (app === "codex" || app === "claude") && authenticated && canExecute && !!zenProvider;
+  const [choices, setChoices] = React.useState<ZenTestChoice[]>();
+  const [choiceStatus, setChoiceStatus] = React.useState<number>();
+  const [choiceId, setChoiceId] = React.useState("");
+  const [loadingChoices, setLoadingChoices] = React.useState(false);
+  const choiceRequest = React.useRef<AbortController | null>(null);
+  React.useEffect(() => {
+    if (!manualZen) {
+      setChoices(undefined);
+      setChoiceId("");
+      setLoadingChoices(false);
+    }
+    return () => choiceRequest.current?.abort();
+  }, [manualZen]);
+  const choice = manualZen ? choices?.find(row => row.id === choiceId) : undefined;
+  const probe = runtime?.modelProbe ?? choice?.probe;
+  const chooseModel = (id: string) => {
+    setChoiceId(id);
+    setLocalConfirmation(null);
+    setResult(null);
+    setErrorMsg("");
+    setTestState("idle");
+  };
+  const readChoices = async () => {
+    if (!manualZen || !isCurrentActor() || loadingChoices || testState === "running") return;
+    choiceRequest.current?.abort();
+    const controller = new AbortController();
+    choiceRequest.current = controller;
+    setLoadingChoices(true);
+    setChoiceStatus(undefined);
+    chooseModel("");
+    setChoices(undefined);
+    try {
+      const data = await getZenTestProbes(share.shareId, app, controller.signal);
+      if (!controller.signal.aborted && isCurrentActor()) setChoices(zenTestChoices(data, zenProvider, app));
+    } catch (error) {
+      if (!controller.signal.aborted && isCurrentActor()) {
+        if (error instanceof ApiError) setChoiceStatus(error.status);
+        setChoices([]);
+      }
+    } finally {
+      if (!controller.signal.aborted) setLoadingChoices(false);
+    }
+  };
   const images = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled)?.codexImagePolicy : undefined;
   const isImageTest = operation.startsWith("codex_");
   const expectedProviderId = isImageTest ? share.bindings?.codex : undefined;
@@ -242,7 +289,8 @@ export function ShareConnectionTestRow({
   const codexConfig = app === "codex" && runtime?.providerType !== "opencode_zen" && isBound && canExecute && baseUrl
     ? codexAccessConfig(`${baseUrl}/v1`) : undefined;
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
-  const localUnavailable = shareLocalTestUnavailable(localInput);
+  const localUnavailable = manualZen && app === "codex" && !choice
+    ? "dashboard.connectDialog.zenTest.choose" : shareLocalTestUnavailable(localInput);
   const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint, share.bindings?.[app], images, chatModel]);
   const localDialogOpen = localConfirmation === localIdentity && !localUnavailable && isCurrentActor();
   const launchLocalTest = (remember: boolean) => {
@@ -295,7 +343,8 @@ export function ShareConnectionTestRow({
     try {
       const response = await testShareConnection(share.shareId, {
         app,
-        operation,
+        operation: choice ? "zen_text" : operation,
+        zenProbeId: choice?.id,
         chatModel,
         expectedProviderId,
         imagePreview: isImageTest || undefined,
@@ -310,10 +359,16 @@ export function ShareConnectionTestRow({
       void refreshDashboard();
     } catch (err) {
       if (!isCurrentActor()) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (choice && err instanceof ApiError && [403, 409].includes(err.status)) {
+        setChoiceId("");
+        setChoiceStatus(err.status);
+        setChoices([]);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
       setTestState("error");
     }
-  }, [canExecute, isBound, probe, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
+  }, [canExecute, isBound, probe, choice, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
 
   const runUsageRefresh = React.useCallback(async () => {
     if (!canExecute || !isBound || refreshState === "running") return;
@@ -352,7 +407,7 @@ export function ShareConnectionTestRow({
       if (recovery.outcome === "recovered" || recovery.outcome === "not_blocked") {
         setRecoveryState("done");
         setRecoveryMsg(t("dashboard.connectDialog.test.recoveryDone"));
-        if (operation.startsWith("codex_")) { void refreshDashboard(); return; }
+        if (operation.startsWith("codex_") || manualZen) { void refreshDashboard(); return; }
         const response = await testShareConnection(share.shareId, { app, operation, timeoutMs: 30000 });
         if (!isCurrentActor()) return;
         setResult(response);
@@ -369,7 +424,7 @@ export function ShareConnectionTestRow({
       setRecoveryState("error");
       setRecoveryMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [app, operation, recoveryState, share.canManage, share.shareId, t, isCurrentActor, refreshDashboard]);
+  }, [app, operation, manualZen, recoveryState, share.canManage, share.shareId, t, isCurrentActor, refreshDashboard]);
 
   const imageTrigger = result?.response?.headers.find(([k]) => k === "x-tokenswitch-image-trigger")?.[1];
   const imageRequestId = result?.response?.headers.find(([k]) => k === "x-tokenswitch-request-id")?.[1];
@@ -380,7 +435,7 @@ export function ShareConnectionTestRow({
 
   let disabledReason: string | null = null;
   if (!isBound) disabledReason = t("dashboard.connectDialog.test.notBound");
-  else if (operation === "text" && !probe && (!images || images.api === "disabled")) disabledReason = t("dashboard.connectDialog.test.probeUnavailable");
+  else if (!manualZen && operation === "text" && !probe && (!images || images.api === "disabled")) disabledReason = t("dashboard.connectDialog.test.probeUnavailable");
   else if (!authenticated) disabledReason = t("dashboard.connectDialog.test.needAuth");
   else if (!canExecute) disabledReason = t("dashboard.connectDialog.test.needPermission");
 
@@ -496,6 +551,36 @@ export function ShareConnectionTestRow({
         )}
       </div>
 
+      {manualZen && (
+        <div className="grid min-w-0 gap-2 text-xs leading-5 text-slate-700">
+          <p>{t("dashboard.connectDialog.zenTest.hint")}</p>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {!!choices?.length && (
+              <CompactSelect
+                value={choiceId}
+                onChange={chooseModel}
+                ariaLabel={t("dashboard.connectDialog.test.testModel")}
+                disabled={running || loadingChoices}
+                className="min-w-0 max-w-full"
+                options={[
+                  { value: "", label: t("dashboard.connectDialog.zenTest.choose") },
+                  ...choices.map(row => ({ value: row.id, label: row.probe.requestedModel })),
+                ]}
+              />
+            )}
+            <Button size="sm" variant="outline" isDisabled={running || loadingChoices} onPress={() => void readChoices()}>
+              {loadingChoices ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="size-3.5" />}
+              {t(choices ? "dashboard.connectDialog.zenHistory.refresh" : "dashboard.connectDialog.zenTest.load")}
+            </Button>
+          </div>
+          {choices?.length === 0 && (
+            <p role="status">
+              {t(choiceStatus === 403 ? "dashboard.connectDialog.test.needPermission" : "dashboard.connectDialog.zenTest.unavailable")}
+              {choiceStatus && " · HTTP " + choiceStatus}
+            </p>
+          )}
+        </div>
+      )}
       {runtime?.providerType === "opencode_zen" && (
         <p role="note" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
           {t("dashboard.connectDialog.zenCli.freeAccess")}{" "}
@@ -595,7 +680,7 @@ export function ShareConnectionTestRow({
       ) : null}
       {(app === "claude" || app === "codex") && runtime?.providerType === "opencode_zen" && canExecute && apiToken && baseUrl && share.bindings?.[app] ? (
         <ZenCliSetup
-          key={JSON.stringify([app, baseUrl, share.shareId, share.configRevision, share.bindings[app], accountId, runtime.modelPolicy, probe?.healthFingerprint])}
+          key={JSON.stringify([app, baseUrl, share.shareId, share.configRevision, share.bindings[app], accountId, runtime.modelPolicy, runtime.modelProbe?.healthFingerprint])}
           app={app}
           baseUrl={baseUrl}
           apiToken={apiToken}

@@ -769,7 +769,11 @@ Client 页和 Share Market 页的 Share 侧边栏使用同一个日历组件:日
 
 ### 8.2 连接示例与手动测试
 
-“连接”弹窗把手动操作明确标为**端到端连接测试**,对每个已启用 App 只显示一条 Server-authoritative 模型请求。Curl 的 method、path、body、流式 header 和测试模型全部由对应 `appRuntimes.<app>.modelProbe` 生成；Router 的手动 `test-connection` 经公开 Share 路由执行这份 probe 并按 `responseMode` 校验 JSON 或 SSE 完成事件。半小时定时探针则由 Server 在内部对绑定 Provider 执行同一测试模型。两者共用模型/策略来源,但证据范围不同,前端和 Router 后端不得保留硬编码的 GPT、Claude 或 Gemini 测试模型表。
+“连接”弹窗把手动操作明确标为**端到端连接测试**,对每个已启用 App 只显示一条 Server-authoritative 模型请求。配置了测试模型时，Curl 的 method、path、body、流式 header 和测试模型由对应 `appRuntimes.<app>.modelProbe` 生成。Router 的手动 `test-connection` 经公开 Share 路由执行这份 probe 并按 `responseMode` 校验 JSON 或 SSE 完成事件。半小时定时探针则由 Server 在内部对绑定 Provider 执行同一测试模型。两者共用模型/策略来源,但证据范围不同,前端和 Router 后端不得保留硬编码的 GPT、Claude 或 Gemini 测试模型表。
+
+OpenCode Zen 在透传模式下允许省略 `modelProbe`。此时 Claude 和 Codex 可通过 `GET /v1/shares/:share_id/zen-test-probes?app=…` 读取仅供手动测试的模型。Client 控制台通过同源 `POST /web-api/router/share-connection` 的 `action=zenTestProbes` 读取。读取不发推理。Router 检查调用权、当前绑定、禁用规则与目录代次，使用签名的 `/_share-router/model-catalog` 和 `zenTestProbes=true` 获取 Client 生成的模板。响应为 `{providerId, choices:[{id, probe}]}`，禁止缓存。旧 Client、过期目录和空列表均不得触发自动测试。
+
+用户选定后，Router 界面向原 `test-connection` 提交 `app`、`operation=zen_text` 和 `zenProbeId`。Client 控制台提交 `action=test` 和相同的选择标识。Router 重新读取并核验模板、应用、绑定和选择标识。无权限返回 403，选项失效或缺少测试模型返回 409。成功匹配后按原路由执行一次文本测试，沿用 SSE 终态判定和上游错误处理。可选模板仅接受 256 输出预算的单条用户文本。选择不会改动路由策略、周期性测试模型或共享健康状态。固定模型和显式测试模型继续使用原合约。回滚时可先在 Client 健康检查中为每个应用配置测试模型，再恢复旧版本。
 
 DeepSeek Web 连接测试遇到 `deepseek_credential_invalid` 时，供应商管理员应在 Client 账号中心更新对应 Web Token。旧版 Client 可能将创建会话时的 40003 包装为 `tokenswitch_forward_failed`。Router 对这两种错误只展示固定的认证诊断和已识别的阶段，保留 HTTP 状态，不回显上游认证错误正文。连接测试和周期性模型检查分别记录，更新凭据后的模型检查仍沿用现有健康状态恢复规则。
 
@@ -789,7 +793,7 @@ Codex CLI 同样从绑定 Share 的 `GET /v1/models?app=codex&expectedShareId=�
 
 Responses 文字流测试仅在完整终态 JSON 证明 `status=incomplete`、`reason=max_output_tokens`、整数 `usage.output_tokens` 达到本次实际请求的正整数输出预算时，接受 `response.incomplete` 为连接成功；保留真实 `terminalEvent`。必须读完整条流，HTTP 错误、协议错误、读取失败、取消或后续失败均优先于成功。`[DONE]` 本身不能证明成功，也不要求 Responses 流包含它。该规则只用于手动连接测试，不修改生产代理的终态。
 
-模型策略提示同样读取 Provider 投影:`passthrough` 明确说明模型名会透传到具体供应商,调用方应使用该供应商支持的模型名；`single` 明确说明任意请求模型都会映射到固定上游模型。弹窗展示的“测试模型”、Curl 以及半小时周期使用同一个 Server 配置来源。
+模型策略提示同样读取 Provider 投影:`passthrough` 明确说明模型名会透传到具体供应商,调用方应使用该供应商支持的模型名；`single` 明确说明任意请求模型都会映射到固定上游模型。已配置探测模型时，弹窗展示的“测试模型”、Curl 和半小时周期检查使用同一个 Server 配置来源。
 
 Grok Share 的手动测试另支持 `image_generation`、`image_edit`、`video_generation`。媒体操作只允许 Codex binding，只在 `grokMediaPolicy` 对应权限开启时展示和执行；Router 使用固定安全 prompt、内置合法 1×1 PNG 和固定 6s/720p/16:9 视频参数。Router 发出的 dashboard 测试只有在 loopback peer、精确内部 User-Agent 和内部 marker 三项同时满足时才把签名 `IngressContext.isHealthCheck` 设为 `true`；公网同名 header 会被剥离，不能伪造 HealthProbe。
 

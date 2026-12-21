@@ -2802,12 +2802,14 @@ export type ClientChatVisit = {
 };
 
 // P18: test-connection types
+export type ZenTestChoice = { id: string; probe: ProviderModelProbe };
 export type ShareConnectionTestRequest = {
+  zenProbeId?: string;
   chatModel?: string;
   expectedProviderId?: string;
   imagePreview?: boolean;
   app: "claude" | "codex" | "gemini";
-  operation?: "text" | "image_generation" | "image_edit" | "video_generation" | "codex_image_generation" | "codex_image_edit" | "codex_chat_image" | "codex_chat_auto";
+  operation?: "text" | "zen_text" | "image_generation" | "image_edit" | "video_generation" | "codex_image_generation" | "codex_image_edit" | "codex_chat_image" | "codex_chat_auto";
   timeoutMs?: number;
 };
 

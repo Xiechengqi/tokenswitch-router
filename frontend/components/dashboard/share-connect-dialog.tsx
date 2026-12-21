@@ -172,7 +172,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 <div className="divide-y divide-slate-100">
                   {testApps.map((app) => (
                     <ShareConnectionTestRow
-                      key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${app}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+                      key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                       share={share}
                       autoImageModel={app === "codex" ? target : undefined}
                       app={app}

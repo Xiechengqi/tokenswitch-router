@@ -1477,6 +1477,17 @@ export async function deleteClientChatMessage(messageId: string) {
 }
 
 // P18: test-connection
+export async function getZenTestProbes(shareId: string, app: "codex" | "claude", signal: AbortSignal) {
+  const started = readAuthState();
+  const result = await parseJson<{ providerId: string; choices: import("./types").ZenTestChoice[] }>(
+    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/zen-test-probes?app=${app}`, {
+      cache: "no-store", signal, redirect: "error",
+    }, started),
+  );
+  assertCurrentLoginContext(started);
+  return result;
+}
+
 export async function getZenObservations(shareId: string, app: "codex" | "claude",
   expectedProviderId: string, model: string, signal: AbortSignal) {
   const params = new URLSearchParams({ app, expectedProviderId, model });

@@ -11,6 +11,7 @@ struct Input {
     subdomain: String,
     app: String,
     action: Action,
+    zen_probe_id: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -19,6 +20,7 @@ enum Action {
     Key,
     Models,
     Refresh,
+    ZenTestProbes,
     Test,
 }
 
@@ -31,6 +33,7 @@ fn validate(input: &Input) -> Result<(), AppError> {
         || input.share_id.is_empty()
         || input.share_id.len() > 256
         || input.subdomain.is_empty()
+        || (input.zen_probe_id.is_some() && input.action != Action::Test)
     {
         return Err(AppError::BadRequest(
             "Invalid Share connection request".into(),
@@ -339,12 +342,20 @@ pub(super) async fn handle(
                     .await?,
             ))
         }
+        Action::ZenTestProbes => {
+            let probes = state
+                .store
+                .zen_test_probes(&state.config, id, &owner, &input.app)
+                .await?;
+            Ok(Json(serde_json::json!(probes)))
+        }
         Action::Test => crate::api::client_share_test(
             state.clone(),
             owner,
             input.share_id,
             input.app,
             supplied_key,
+            input.zen_probe_id,
         )
         .await
         .map(Json),

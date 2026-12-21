@@ -1,4 +1,4 @@
-import type { ProviderModelProbe, ShareAppProvider, ShareConnectionTestRequest } from "@/lib/types";
+import type { ZenTestChoice, ProviderModelProbe, ShareAppProvider, ShareConnectionTestRequest } from "@/lib/types";
 
 export function codexImageTestModelLabel(
   operation: ShareConnectionTestRequest["operation"],
@@ -35,4 +35,30 @@ export function buildShareProbeCurl(
     `  -H ${shellQuote("Content-Type: application/json")} \\`,
     `  -d ${shellQuote(JSON.stringify(probe.body))}`,
   ].join("\n");
+}
+
+// Keep the exact Client payload for curl previews. Test submissions only need
+// the opaque selection ID, which the Router resolves again before dispatch.
+export function zenTestChoices(
+  payload: { providerId: string; choices: ZenTestChoice[] },
+  providerId: string,
+  app: "codex" | "claude",
+): ZenTestChoice[] {
+  if (!providerId || payload?.providerId !== providerId || !Array.isArray(payload.choices)
+    || payload.choices.length > 512) return [];
+  const seen = new Set<string>();
+  for (const row of payload.choices) {
+    const probe = row?.probe;
+    if (!probe || !/^[a-f0-9]{64}$/.test(row.id) || seen.has(row.id)
+      || typeof probe.requestedModel !== "string"
+      || probe.apiType !== (app === "codex" ? "openai" : "anthropic")
+      || probe.responseMode !== (app === "codex" ? "responses_sse" : "anthropic_sse")
+      || probe.body?.[app === "codex" ? "max_output_tokens" : "max_tokens"] !== 256
+      || !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(probe.requestedModel)
+      || probe.requestedModel !== probe.wireModel || probe.body?.model !== probe.wireModel
+      || probe.method !== "POST" || !probe.stream || probe.body?.stream !== true
+      || probe.path !== (app === "codex" ? "/v1/responses" : "/v1/messages")) return [];
+    seen.add(row.id);
+  }
+  return payload.choices;
 }
