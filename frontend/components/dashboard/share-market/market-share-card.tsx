@@ -1,5 +1,6 @@
 "use client";
 
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { MarketCatalogButton } from "../share-catalog-panel";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import * as React from "react";
@@ -301,6 +302,7 @@ export function MarketShareCard({
   const performance = listingPerformanceValue(listing);
   const { state } = modelHealthState(listing.liveModelHealthStatus ?? listing.modelHealthStatus);
   const unavailable = state === "unavailable";
+  useBuddyCreditClock(listing.appCapabilities.map(app => app.quota));
   const providerView = marketProviderStatusView(listing, locale, {
     unknown: t("shareMarket.catalog.providerUnknown"),
     passthrough: t("shareMarket.modelPassthrough"),

@@ -1,5 +1,6 @@
 "use client";
 
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { useCatalogMinePreference } from "@/lib/use-market-tab-preference";
@@ -305,6 +306,7 @@ export function ShareMarketBuyerCatalog({
   const rentalListing = focusedRental?.shareId === focusedShareId ? focusedRental?.listing : undefined;
   const detail = catalog.listings.find((listing) => listing.id === selected?.listingId)
     ?? (rentalListing?.id === selected?.listingId ? rentalListing : undefined);
+  useBuddyCreditClock(detail?.appCapabilities.map(app => app.quota) ?? []);
   const detailOffers = detail ? offersByListing.get(detail.id) ?? detail.seats.map((seat) => ({ seat, action: shareSeatBuyerAction(detail, seat, authed) })) : [];
   const chosen = detailOffers.find(({ seat }) => seat.id === selected?.seatId);
 

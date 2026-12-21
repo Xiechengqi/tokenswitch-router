@@ -197,6 +197,8 @@ pub struct ShareMarketProviderQuotaTier {
     pub relative_weekly_capacity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_credit_boundary: Option<crate::models::BuddyCreditBoundary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3089,6 +3091,11 @@ fn public_provider_quota(
                     model_family: tier.model_family.clone(),
                     relative_weekly_capacity: tier.relative_weekly_capacity,
                     expires_at: tier.expires_at.clone(),
+                    buddy_credit_boundary: tier
+                        .buddy_credit_boundary
+                        .as_ref()
+                        .filter(|boundary| boundary.matches(tier, value.queried_at))
+                        .cloned(),
                 })
                 .collect::<Vec<_>>()
         })
@@ -14242,6 +14249,22 @@ mod tests {
             (set.early_termination, set.termination_rate_bps),
             (Some("forbidden"), Some(Some(2500)))
         );
+    }
+
+    #[test]
+    fn buddy_market_preserves_the_display_boundary_without_private_metadata() {
+        let quota: crate::models::ShareUpstreamQuota = serde_json::from_str(include_str!(
+            "../tests/fixtures/buddy-credit-boundary-v1.json"
+        ))
+        .unwrap();
+        let public =
+            serde_json::to_value(public_provider_quota(Some(&quota), None).unwrap()).unwrap();
+        assert_eq!(
+            public["tiers"][0]["buddyCreditBoundary"],
+            serde_json::json!({"kind":"reset","at":"2026-12-31T16:00:00Z"})
+        );
+        assert!(public.get("queriedAt").is_none());
+        assert!(!public.to_string().contains("TCACA"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 "use client";
 
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { AppLocale } from "@/lib/i18n";
@@ -134,7 +135,8 @@ function shareProviderStatusView({
   const primary = entries[0];
   if (!primary) return null;
   const { runtime } = primary;
-  const quotaStatusLine = providerQuotaStatusLine(runtime, locale);
+  const now = Date.now();
+  const quotaStatusLine = providerQuotaStatusLine(runtime, locale, now);
   const source = sources?.[primary.app] || share;
   const accountLine = providerStatusIdentity(runtime, source?.canViewAccountIdentity ?? source?.canManage === true);
   const modelsLine =
@@ -159,7 +161,7 @@ function shareProviderStatusView({
     modelsLine,
     primaryTitle: isApiProvider
       ? `${t("dashboard.apiRequestUrl")}: ${apiEndpoint}`
-      : providerQuotaDetails(runtime, locale),
+      : providerQuotaDetails(runtime, locale, now),
     identityTitle: isApiProvider ? "-" : accountLine,
     modelsTitle: modelsLine,
     panelTitle: share ? modelHealthTitle(share, undefined, locale) : undefined,
@@ -169,9 +171,17 @@ function shareProviderStatusView({
   };
 }
 
+function shareQuotas(share: ShareView) {
+  return PROVIDER_APPS.flatMap(({ key }) => [
+    share.appRuntimes?.[key]?.quota,
+    ...(share.appProviders?.[key] ?? []).map(provider => provider.quota),
+  ]);
+}
+
 export function ShareProvidersPanel({ share }: { share?: ShareView }) {
   const { locale, t } = useLocaleText();
   const runtimes = share?.appRuntimes;
+  useBuddyCreditClock(share ? shareQuotas(share) : []);
   const currentProviders = React.useMemo(() => {
     if (!share) return [];
     const entries = shareEnabledApps(share).flatMap((app) => {
@@ -218,6 +228,7 @@ export function ShareProvidersPanel({ share }: { share?: ShareView }) {
 export function ClientProvidersPanel({ shares }: { shares: ShareView[] }) {
   const { locale, t } = useLocaleText();
 
+  useBuddyCreditClock(shares.flatMap(shareQuotas));
   const merged = React.useMemo(() => {
     const entries: Array<{ app: CoreShareApp; provider: ShareAppProvider; source: ShareView }> =
       [];

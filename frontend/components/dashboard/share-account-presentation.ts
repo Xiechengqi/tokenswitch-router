@@ -9,14 +9,15 @@ export function shareAccountPresentation(runtime: ShareUpstreamProvider | undefi
   publicApiLabel?: string;
 } = {}) {
   const api = options.api ?? (runtime ? isApiProviderRuntime(runtime) : false);
+  const now = Date.now();
   const primaryLine = api
     ? options.publicApiLabel ?? providerApiEndpoint(runtime)
-    : providerQuotaStatusLine(runtime, locale);
+    : providerQuotaStatusLine(runtime, locale, now);
   const identityLine = api ? "-" : providerStatusIdentity(runtime, options.allowIdentityFallback);
   return {
     primaryLine,
     identityLine,
-    primaryTitle: api ? primaryLine : providerQuotaDetails(runtime, locale),
+    primaryTitle: api ? primaryLine : providerQuotaDetails(runtime, locale, now),
     identityTitle: identityLine,
     primaryMonospace: api && !options.publicApiLabel,
   };

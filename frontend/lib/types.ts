@@ -1656,6 +1656,11 @@ export type ShareUpstreamQuotaTierHint = {
   reason: string;
 };
 
+export type BuddyCreditBoundary = {
+  kind: "reset" | "cycle_end" | "estimated_reset";
+  at: string;
+};
+
 export type ShareUpstreamProvider = {
   providerName?: string;
   kind?: string;
@@ -1691,6 +1696,7 @@ export type ShareUpstreamProvider = {
       modelFamily?: string;
       relativeWeeklyCapacity?: number;
       source?: string;
+      buddyCreditBoundary?: BuddyCreditBoundary;
       expiresAt?: string;
     }>;
     unobservedTiers?: ShareUpstreamQuotaTierHint[];
@@ -3591,6 +3597,7 @@ export type ShareMarketProviderQuota = {
     modelFamily?: string;
     relativeWeeklyCapacity?: number;
     source?: string;
+    buddyCreditBoundary?: BuddyCreditBoundary;
     expiresAt?: string;
   }>;
   unobservedTiers?: ShareUpstreamQuotaTierHint[];

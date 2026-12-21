@@ -1,5 +1,6 @@
 "use client";
 
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import {
   ShareProviderLogo,
 } from "@/components/dashboard/share-provider-logo";
@@ -27,18 +28,16 @@ type ShareIdentitySource = {
   appCapabilities?: ShareIdentityProvider[];
 };
 
-function providerStatusPrimaryLine(source: ShareIdentitySource, locale: AppLocale, details = false) {
+function providerStatus(source: ShareIdentitySource, locale: AppLocale) {
   const enabledApps = source.supportedApps || source.apps || [];
   const capability = primaryMarketCapability((source.appCapabilities || []).filter(
     item => !enabledApps.length || enabledApps.includes(item.app),
   ), source.appType);
-  if (!capability) return "";
+  if (!capability) return null;
   const runtime = marketCapabilityRuntime(capability);
-  const view = shareAccountPresentation(runtime, locale, {
+  return shareAccountPresentation(runtime, locale, {
     publicApiLabel: capability.providerName || capability.providerType,
   });
-  const line = details ? view.primaryTitle : view.primaryLine;
-  return line && line !== "-" ? line : "";
 }
 
 export function MarketProviderLogos({
@@ -164,7 +163,9 @@ export function MarketShareIdentity({
   const { locale } = useLocaleText();
   const subdomain = source.subdomain?.trim() || source.shareName || "";
   const apps = source.supportedApps || source.apps;
-  const statusLine = showStatusLine ? providerStatusPrimaryLine(source, locale) : "";
+  useBuddyCreditClock(showStatusLine ? source.appCapabilities?.map(app => app.quota) ?? [] : []);
+  const view = showStatusLine ? providerStatus(source, locale) : null;
+  const statusLine = view?.primaryLine === "-" ? "" : view?.primaryLine;
   return (
     <span className="grid min-w-0 gap-0.5">
       <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -177,7 +178,7 @@ export function MarketShareIdentity({
         <MarketShareApps apps={apps} size={Math.max(12, size - 2)} />
       </span>
       {statusLine ? (
-        <span className="min-w-0 truncate text-[11px] font-normal text-slate-400" title={providerStatusPrimaryLine(source, locale, true)}>
+        <span className="min-w-0 truncate text-[11px] font-normal text-slate-400" title={view?.primaryTitle}>
           {statusLine}
         </span>
       ) : null}

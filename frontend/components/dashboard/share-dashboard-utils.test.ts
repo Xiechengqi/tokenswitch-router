@@ -560,3 +560,93 @@ test("Buddy aliases require reviewed evidence; unknown plans stay separate", () 
   assert.equal(text.split("New Plan").length - 1, 2);
   assert.equal(text.split(checkinLabel).length - 1, 2);
 });
+
+const intlQuota = JSON.parse(readFileSync(new URL("../../../tests/fixtures/buddy-credit-boundary-v1.json", import.meta.url), "utf8")) as NonNullable<ShareUpstreamProvider["quota"]>;
+
+test("CodeBuddy Intl shows the observed Beijing reset and keeps the long grant in details", (t) => {
+  let now = Date.parse("2026-12-21T02:32:43Z");
+  t.mock.method(Date, "now", () => now);
+  for (const app of ["claude", "codex"]) {
+    const runtime = { providerType: "codebuddy_oauth", app, quota: structuredClone(intlQuota) };
+    const tier = runtime.quota.tiers![0];
+    assert.equal(providerQuotaStatusLine(runtime, "zh-CN"), "Free Plan Subscription 1.44/100 credits · 下次重置 10d13h");
+    assert.match(providerQuotaDetails(runtime, "zh-CN"), /本期截至.*2026-12-31 23:59:59.*下次重置.*2027-01-01 00:00:00.*权益到期.*2035-02-04 17:36:55.*北京时间/);
+    assert.equal(providerQuotaExpiry(runtime), "10d13h");
+    tier.resetsAt = undefined;
+    tier.buddyCreditBoundary!.kind = "estimated_reset";
+    assert.match(quotaSummary(runtime, "en"), /Estimated reset 10d13h/);
+    assert.match(providerQuotaDetails(runtime, "zh-CN"), /预计重置.*北京时间/);
+    delete tier.buddyCreditBoundary;
+    assert.match(quotaSummary(runtime, "zh-CN"), /最近到期 2967d7h/);
+  }
+  const runtime = { providerType: "codebuddy_oauth", quota: structuredClone(intlQuota) };
+  now = Date.parse("2026-12-31T15:59:59Z");
+  assert.match(quotaSummary(runtime, "zh-CN"), /下次重置 1m/);
+  now += 1000;
+  assert.match(quotaSummary(runtime, "zh-CN"), /上次采集.*本期已结束，等待额度刷新/);
+  assert.doesNotMatch(quotaSummary(runtime, "zh-CN"), /最近到期|下次重置/);
+  assert.equal(providerQuotaExpiry(runtime), "-");
+  assert.deepEqual(runtime.quota, intlQuota);
+  assert.match(providerQuotaDetails(runtime, "zh-CN"), /上次采集.*原定重置 2027-01-01 00:00:00/);
+  assert.doesNotMatch(providerQuotaDetails(runtime, "zh-CN"), /下次重置/);
+  const tier = runtime.quota.tiers![0];
+  tier.resetsAt = undefined;
+  tier.buddyCreditBoundary!.kind = "estimated_reset";
+  assert.match(providerQuotaDetails(runtime, "zh-CN"), /原预计重置 2027-01-01 00:00:00/);
+  assert.equal(providerQuotaExpiry(runtime), "-");
+
+  runtime.quota.queriedAt = now;
+  tier.used = 8.5;
+  tier.resetsAt = "2027-01-31T15:59:59Z";
+  tier.buddyCreditBoundary = { kind: "reset", at: "2027-01-31T16:00:00Z" };
+  assert.equal(quotaSummary(runtime, "zh-CN"), "Free Plan Subscription 8.5/100 credits · 下次重置 31d0h");
+  assert.equal(providerQuotaExpiry(runtime), "31d0h");
+  assert.doesNotMatch(providerQuotaDetails(runtime, "zh-CN"), /上次采集|等待额度刷新/);
+});
+
+test("CodeBuddy compares each grant with its own cycle and excludes spent or expired batches", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-21T02:32:43Z"));
+  const runtime = { providerType: "codebuddy_oauth", quota: structuredClone(intlQuota) };
+  const tier = runtime.quota.tiers![0];
+  const bonus = buddyTier("Bonus Pack", 0, 250, 24);
+  runtime.quota.tiers!.push(bonus);
+  assert.match(quotaSummary(runtime, "zh-CN"), /最近到期 1d0h/);
+  assert.equal(providerQuotaExpiry(runtime), "1d0h");
+  bonus.expiresAt = tier.buddyCreditBoundary!.at;
+  assert.match(quotaSummary(runtime, "en"), /Next expiry 10d13h/);
+  bonus.used = 250;
+  assert.match(quotaSummary(runtime, "en"), /Next reset 10d13h/);
+  tier.expiresAt = undefined;
+  assert.match(quotaSummary(runtime, "zh-CN"), /下次重置 10d13h/);
+  bonus.used = 1;
+  bonus.expiresAt = "invalid";
+  assert.match(quotaSummary(runtime, "zh-CN"), /下次重置 10d13h.*部分数据/);
+  tier.buddyCreditBoundary = { kind: "cycle_end", at: "2026-12-22T14:32:43Z" };
+  tier.resetsAt = tier.buddyCreditBoundary.at;
+  assert.match(quotaSummary(runtime, "zh-CN"), /本期结束 1d12h/);
+  tier.used = tier.limit;
+  assert.doesNotMatch(quotaSummary(runtime), /Cycle ends|Next reset/);
+});
+
+test("CodeBuddy Intl selects actual evidence before estimates and keeps other grants across a cycle", (t) => {
+  let now = Date.parse("2026-12-21T02:32:43Z");
+  t.mock.method(Date, "now", () => now);
+  const runtime = { providerType: "codebuddy_oauth", quota: structuredClone(intlQuota) };
+  const tiers = runtime.quota.tiers!;
+  const monthly = tiers[0];
+  const estimate = structuredClone(monthly);
+  estimate.resetsAt = undefined;
+  estimate.buddyCreditBoundary!.kind = "estimated_reset";
+  tiers.unshift(estimate);
+  assert.match(quotaSummary(runtime, "en"), /Next reset 10d13h/);
+  monthly.expiresAt = monthly.buddyCreditBoundary!.at;
+  assert.match(quotaSummary(runtime, "en"), /Next expiry 10d13h/);
+  monthly.expiresAt = "2026-12-22T02:32:43Z";
+  assert.match(quotaSummary(runtime, "en"), /Next expiry 1d0h/);
+  now = Date.parse(monthly.expiresAt);
+  assert.match(quotaSummary(runtime, "en"), /Estimated reset .*Expiry status awaiting refresh/);
+  tiers.push(buddyTier("Bonus", 1, 250, 24 * 13));
+  now = Date.parse(estimate.buddyCreditBoundary!.at);
+  assert.match(quotaSummary(runtime, "zh-CN"), /上次采集.*Bonus 1\/250 credits.*最近到期.*等待额度刷新/);
+  assert.equal(providerQuotaExpiry(runtime), "3d10h");
+});

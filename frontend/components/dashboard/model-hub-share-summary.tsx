@@ -1,3 +1,4 @@
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import { modelRoutingShareAccountView, modelRoutingShareCompactLine } from "@/lib/model-routing";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
@@ -23,6 +24,7 @@ const DOT_TONES = {
  * second line names provider and models; quota, account identity and the
  * health detail stay in the native tooltip instead of a third panel. */
 export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingShareSummaryProps) {
+  useBuddyCreditClock(share?.appCapabilities?.filter(item => item.app === app).map(item => item.quota) ?? []);
   const label = share?.subdomain || share?.shareName || shareId;
   if (!share) {
     return (

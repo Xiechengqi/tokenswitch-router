@@ -3472,6 +3472,73 @@ pub struct ShareSupport {
     pub gemini: bool,
 }
 
+/// Optional per-grant display data. Never contributes to expiry or scheduling.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BuddyCreditBoundaryKind {
+    Reset,
+    CycleEnd,
+    EstimatedReset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuddyCreditBoundary {
+    pub kind: BuddyCreditBoundaryKind,
+    pub at: String,
+}
+
+impl BuddyCreditBoundary {
+    pub fn matches(&self, tier: &ShareUpstreamQuotaTier, queried_at: Option<i64>) -> bool {
+        use chrono::{Datelike, FixedOffset, Months, NaiveTime};
+        let Some(beijing) = FixedOffset::east_opt(8 * 3600) else {
+            return false;
+        };
+        let Ok(at) = DateTime::parse_from_rfc3339(&self.at) else {
+            return false;
+        };
+        let at = at.with_timezone(&beijing);
+        if at.timestamp() <= 0
+            || tier.scope.as_deref() != Some("account")
+            || tier.unit.as_deref() != Some("credits")
+            || tier.source.as_deref() != Some("codebuddy_billing_resource_v2")
+            || !matches!((tier.used,tier.limit), (Some(used),Some(limit)) if (0.0..=limit).contains(&used))
+        {
+            return false;
+        }
+        let month_start = at.day() == 1 && at.time() == NaiveTime::MIN;
+        match self.kind {
+            BuddyCreditBoundaryKind::EstimatedReset => {
+                let observed = queried_at
+                    .filter(|ms| *ms > 0)
+                    .and_then(DateTime::from_timestamp_millis);
+                tier.resets_at.is_none()
+                    && month_start
+                    && observed
+                        .and_then(|v| v.with_timezone(&beijing).date_naive().with_day(1))
+                        .and_then(|d| d.checked_add_months(Months::new(1)))
+                        == Some(at.date_naive())
+            }
+            kind => {
+                let Some(end) = tier
+                    .resets_at
+                    .as_deref()
+                    .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                else {
+                    return false;
+                };
+                if kind == BuddyCreditBoundaryKind::CycleEnd {
+                    at == end
+                } else {
+                    month_start
+                        && (at == end
+                            || at.signed_duration_since(end) == chrono::Duration::seconds(1))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareUpstreamQuotaTier {
@@ -3498,6 +3565,8 @@ pub struct ShareUpstreamQuotaTier {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_credit_boundary: Option<BuddyCreditBoundary>,
 }
 
 /// A quota pool which the Server can prove exists, but for which the upstream

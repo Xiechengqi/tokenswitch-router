@@ -3825,6 +3825,7 @@ impl AppStore {
                 "shareFreeAccessIntentV1".into(),
                 "shareSubdomainIntentV1".into(),
                 "buddyQuotaPresentationV1".into(),
+                "buddyCreditBoundaryV1".into(),
                 "devinPlanPeriodV1".into(),
                 // Unpriced owner-managed usage is metered at $0 and reported
                 // through the optional `unpriced*` value quota status fields.
@@ -17604,6 +17605,18 @@ fn validate_share_quota_projections(
                 || DateTime::parse_from_rfc3339(end).is_err()
         }) {
             return Err(AppError::BadRequest("invalid Devin plan period end".into()));
+        }
+        if quota.tiers.iter().any(|tier| {
+            tier.buddy_credit_boundary.as_ref().is_some_and(|boundary| {
+                contract_version < 7
+                    || provider_type != Some("codebuddy_oauth")
+                    || quota.status != "ok"
+                    || !boundary.matches(tier, quota.queried_at)
+            })
+        }) {
+            return Err(AppError::BadRequest(
+                "invalid CodeBuddy credit boundary".into(),
+            ));
         }
         let extended = quota.provider_usage.is_some()
             || quota.tiers.iter().any(|tier| tier.expires_at.is_some());
@@ -46668,6 +46681,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn buddy_credit_boundary_is_consistent_strict_and_display_only() {
+        use crate::models::ShareUpstreamQuota;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/buddy-credit-boundary-v1.json"
+        ))
+        .unwrap();
+        let read = |value: &serde_json::Value, product: &str, version| {
+            let mut d = test_share_descriptor("buddy-share", "buddy-sub");
+            d.contract_version = version;
+            d.upstream_provider = Some(ShareUpstreamProvider {
+                provider_type: Some(product.into()),
+                app: "codex".into(),
+                kind: "official_oauth".into(),
+                quota: Some(serde_json::from_value(value.clone()).unwrap()),
+                ..Default::default()
+            });
+            normalize_share_descriptor_fields(&mut d).is_ok()
+        };
+        let valid = |v: &serde_json::Value| read(v, "codebuddy_oauth", 7);
+        assert!(valid(&fixture));
+        assert!(!read(&fixture, "workbuddy_oauth", 7));
+        assert!(!read(&fixture, "codebuddy_oauth", 6));
+        let mut quota: ShareUpstreamQuota = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&quota).unwrap(), fixture);
+        let now = DateTime::from_timestamp_millis(quota.queried_at.unwrap()).unwrap();
+        let health = crate::scheduling_signals::compute_quota_health(Some(&quota), now);
+        quota.tiers[0].buddy_credit_boundary = None;
+        assert_eq!(
+            crate::scheduling_signals::compute_quota_health(Some(&quota), now),
+            health
+        );
+        let mut bad = fixture.clone();
+        bad["tiers"][0]["buddyCreditBoundary"]["accountId"] = serde_json::json!("private");
+        assert!(serde_json::from_value::<ShareUpstreamQuota>(bad).is_err());
+        for (field, v) in [
+            ("resetsAt", "2027-01-01T00:00:00Z"),
+            ("scope", "model_family"),
+            ("source", "other"),
+            ("unit", "USD"),
+        ] {
+            let mut bad = fixture.clone();
+            bad["tiers"][0][field] = serde_json::json!(v);
+            assert!(!valid(&bad));
+        }
+        let mut v = fixture.clone();
+        v["tiers"][0]["buddyCreditBoundary"]["kind"] = serde_json::json!("estimated_reset");
+        assert!(!valid(&v));
+        v["tiers"][0].as_object_mut().unwrap().remove("resetsAt");
+        assert!(valid(&v));
+        for at in ["2027-01-01T00:00:00Z", "2027-01-31T16:00:00Z", "invalid"] {
+            v["tiers"][0]["buddyCreditBoundary"]["at"] = serde_json::json!(at);
+            assert!(!valid(&v));
+        }
+    }
+
+    #[test]
     fn buddy_quota_golden_contract_is_strict_display_only_and_round_trips() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/buddy-quota-presentation-v1.json"
@@ -46777,6 +46846,22 @@ pub(crate) mod tests {
                 ShareBatchSyncRequest::from_ops(installation_id, at, &nonce, &signature, ops)
             };
             for amount in [0.45, 0.75] {
+                let add_boundary = product == "codebuddy_oauth" && amount == 0.75;
+                if add_boundary {
+                    let intl: crate::models::ShareUpstreamQuota = serde_json::from_str(
+                        include_str!("../tests/fixtures/buddy-credit-boundary-v1.json"),
+                    )
+                    .unwrap();
+                    descriptor
+                        .upstream_provider
+                        .as_mut()
+                        .unwrap()
+                        .quota
+                        .as_mut()
+                        .unwrap()
+                        .tiers
+                        .extend(intl.tiers);
+                }
                 descriptor
                     .upstream_provider
                     .as_mut()
@@ -46806,6 +46891,13 @@ pub(crate) mod tests {
                 let runtime: ShareUpstreamProvider = serde_json::from_str(&persisted.0).unwrap();
                 let quota = runtime.quota.unwrap();
                 assert_eq!(quota.provider_usage.unwrap().usage_today, Some(amount));
+                assert_eq!(
+                    quota
+                        .tiers
+                        .iter()
+                        .any(|t| t.buddy_credit_boundary.is_some()),
+                    add_boundary
+                );
                 assert_eq!(
                     quota.tiers[1].expires_at.as_deref(),
                     Some("2035-02-01T00:00:00+00:00")

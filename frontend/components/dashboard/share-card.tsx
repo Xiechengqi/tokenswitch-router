@@ -1,4 +1,5 @@
 "use client";
+import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { shareAccountPresentation } from "./share-account-presentation";
@@ -124,6 +125,7 @@ export const ShareCard = React.memo(function ShareCard({
   const averageLatency = averageRecentLatencyMs(appRequests);
   const performance = recentSharePerformance(appRequests);
   const runtime = app ? resolveShareAppRuntime(share, app) : undefined;
+  useBuddyCreditClock([runtime?.quota]);
   const providerLogos = shareProviderLogoEntries(share);
   const modelPolicyEntries = apps.flatMap((entryApp) => {
     const entryRuntime = resolveShareAppRuntime(share, entryApp);
