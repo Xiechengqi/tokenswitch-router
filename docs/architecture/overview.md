@@ -101,11 +101,12 @@ Direct Share:
 
 ### ① Share Market —— 固定拼车位租用
 
-Share Market 内建于 Router,不注册为外部 `router_markets`。Share owner 只能从 Router 的 Share Market 页面通过「添加 Share」选择自己当前 active、尚未挂售的 Share,候选项同时展示 subdomain、owner 和已绑定应用，并创建最多 20 个拼车位。每个拼车位独立配置用户 Token／美元等值用量限制、并发限制、价格、试用和服务期限。新发布的付费拼车位按自然月计价（`prepaid_calendar_month`）；默认试用从独立的「市场试用规则」继承（初始 12 小时，Token 位 100 万 Token，美元等值位 1 美元等值），车位可分别覆盖，0 小时关闭试用、0 预算表示仅时长。同一买家／Provider／Share 的一次性预算跨车位和租约累计，耗尽不复活；不是周期性用户 quota。按日计价（`legacy_metered_daily`）只为既有车位与合同保留。详情见 [市场试用规则](../market/market-trial-rules.md)。
+Share Market 内建于 Router,不注册为外部 `router_markets`。Share owner 只能从 Router 的 Share Market 页面通过「添加 Share」选择自己当前 active、尚未挂售的 Share,候选项同时展示 subdomain、owner 和已绑定应用，并创建最多 20 个拼车位。每个拼车位独立配置用户 Token／美元等值用量限制、并发限制、价格、试用和服务期限。新发布的付费拼车位从付费生效时起按账月计价（`prepaid_calendar_month`）；默认试用从独立的「市场试用规则」继承（初始 12 小时，Token 位 100 万 Token，美元等值位 1 美元等值），车位可分别覆盖，0 小时关闭试用、0 预算表示仅时长。同一买家／Provider／Share 的一次性预算跨车位和租约累计，耗尽不复活；不是周期性用户 quota。按日计价（`legacy_metered_daily`）只为既有车位与合同保留。详情见 [市场试用规则](../market/market-trial-rules.md)。
 
-- Token 与美元等值限额都留空表示不限额，此时周期固定归一为累计且 UI 不显示周期；设置限额后才选择累计不重置、每天、自然周、每 7 天、自然月或每 30 天。用量重置周期与服务期限相互独立。
+- Token 与美元等值限额都留空表示不限额，此时周期固定归一为累计且 UI 不显示周期。有限额度可选累计不重置、每天、自然周、每 7 天、自然月或每 30 天。支持新版租约的月租车位还可按付费账月重置。有限累计额度不会自动续租。
+- 卖家可以按套餐创建多个相同车位，选购时合并同条款的空闲库存。买家可选择立即付费，也可在新版试用租约中主动转正。已开通加量的月租用户可在首页和市场「我的」查看余额并原地购买。加量到期后按未用比例退款，符合条件的账月套餐可预约下期换档。详见 [月租套餐和加量](../share-market/rental-plans.md)。
 - 用量限额可按「Token 数量」或「美元等值」设置（二者互斥，共用同一周期）。美元等值是按请求时模型 API 标价折算的用量上限，不是租金或钱包余额；只有该 Share 的 Server 金额能力就绪且声明支持车位金额额度时才能发布、编辑、恢复或报价，Server 按合同计量（从该合同首次应用金额策略起，新合同重新开始），买家并发不超过 4，达到上限只拒绝新请求。试用预算与车位的用量单位一致：Token 车位用 Token，美元等值车位用美元等值。买家在租用确认中看到完整折算规则，在「我的租用」看到本期已用。
-- 免费拼车位与按日计价的付费拼车位可设置 1–365 天固定服务期限或无固定期限；按月计价的付费拼车位按自然月续期，不设固定期限。固定期限从 Server 首次应用该授权时开始：Router 在 managed grant 中下发相对期限 `durationSeconds`，Server 按自身的 `appliedAtMs` 写入绝对 `expiresAt`，Router 校验一致后冻结到 Subscription。授权下发前的等待不消耗期限，账单暂停也不会顺延，到期后任何状态都不得恢复服务。
+- 免费拼车位与按日计价的付费拼车位可设置 1–365 天固定服务期限或无固定期限；按月计价的付费拼车位按付费账月续期，不设固定期限。固定期限从 Server 首次应用该授权时开始：Router 在 managed grant 中下发相对期限 `durationSeconds`，Server 按自身的 `appliedAtMs` 写入绝对 `expiresAt`，Router 校验一致后冻结到 Subscription。授权下发前的等待不消耗期限，账单暂停也不会顺延，到期后任何状态都不得恢复服务。
 - 价格留空时是免费拼车位，不进入任何资金流程。付费固定期限到期时会立即终止账务合约，并通过现有 revoke 流程安全回收授权；回收失败时座位不会提前恢复为可租。
 - 准入按 `share/free`、`share/paid`、`client_host/free`、`client_host/paid` 四个作用域独立配置。免费默认黑名单，未知用户可先体验；付费默认白名单，需 Owner 明确允许。选择试用后继续租用的付费商品要求完整首期可用余额；「仅试用」不检查、不预留余额，试用结束自动退租。
 - 付费拼车位先授权服务，试用期按健康服务时长消耗、不扣费；按日计价的服务在试用后只按实际健康服务区间计费，未知或不可用时间不计费。扣款、出账、付款与供应商结算规则见 ⑤。
@@ -337,7 +338,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 卡密市场与 Binance Pay | `market_voucher_*`（policy／batches／listings／orders／cards／events／receipts 等，迁移 140 起）、`market_binance_pay_accounts`／`_orders`／`_slots`／`_transfers`／`_payers`（迁移 151）；C2C 表由迁移 142 只读归档 |
 | 请求审核 | `request_moderation_*`（迁移 154：设置、规则、事件、申诉与公开违规计数）；`moderation_hits_v2` 记录每次命中的规则及其正式或试运行修订（迁移 161） |
 | Client Market | `online_client_listings`、`online_client_leases`、`online_client_operations`、`online_client_probes` |
-| 联邦与市场 | `router_gateways`、`share_market_listings`、`share_market_seats`、`share_market_subscriptions`；旧 registry/live/archive 表均已由 migration 21 物理删除 |
+| 联邦与市场 | `router_gateways`、`share_market_listings`、`share_market_seats`、`share_market_subscriptions`、`share_plan_changes`、`share_addon_orders`、`share_rental_alerts`。旧 registry/live/archive 表均已由 migration 21 物理删除 |
 | 租用接入引导 | `share_rental_onboarding`、`client_rental_onboarding`（迁移 163、164：买家首次接入的里程碑事件） |
 | Share 保存围栏 | `share_free_access_intents`、`share_subdomain_intents`、`share_model_filter_intents`、`share_settings_edit_tombstones`（迁移 158、159：开启公开免费和改地址前的十分钟预留；模型名单发布或对账完成前暂停报价与下单；已放弃的设置编辑） |
 | Free Share 防护 | `share_protection`、`share_user_blocks`、`share_protection_events`（迁移 165：Router 本地记录，Client descriptor 同步不会覆盖；Share 换 Owner 时清空） |

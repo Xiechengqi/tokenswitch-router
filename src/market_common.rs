@@ -336,6 +336,49 @@ pub(crate) fn next_calendar_month_at(
     Ok(Utc.from_utc_datetime(&date.and_time(current.time())))
 }
 
+/// Half-open UTC paid month. Always count from the original activation day.
+pub(crate) fn billing_window(anchor: i64, now: i64) -> Option<(i64, i64)> {
+    use chrono::Datelike;
+    let origin = chrono::DateTime::<Utc>::from_timestamp_millis(anchor)?;
+    let at = chrono::DateTime::<Utc>::from_timestamp_millis(now)?;
+    let months = (at.year() - origin.year()) * 12 + at.month() as i32 - origin.month() as i32;
+    let boundary = |n: i32| {
+        if n < 0 {
+            origin.checked_sub_months(chrono::Months::new(n.unsigned_abs()))
+        } else {
+            origin.checked_add_months(chrono::Months::new(n as u32))
+        }
+    };
+    let i = if boundary(months)? > at {
+        months - 1
+    } else {
+        months
+    };
+    Some((
+        boundary(i)?.timestamp_millis(),
+        boundary(i + 1)?.timestamp_millis(),
+    ))
+}
+
+#[cfg(test)]
+mod billing_month_tests {
+    use super::*;
+    #[test]
+    fn short_month_preserves_original_day_and_millisecond() {
+        let ms = |s: &str| {
+            s.parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let a = ms("2028-01-31T17:19:43.982Z");
+        let b = ms("2028-02-29T17:19:43.982Z");
+        let d = ms("2028-03-31T17:19:43.982Z");
+        assert_eq!(billing_window(a, b - 1), Some((a, b)));
+        assert_eq!(billing_window(a, b), Some((b, d)));
+        assert_eq!(billing_window(a, d - 1), Some((b, d)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

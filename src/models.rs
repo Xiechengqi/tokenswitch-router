@@ -1721,9 +1721,30 @@ pub enum ShareManagedGrantAction {
     Revoke,
 }
 
+/// Frozen allowance and Client-measured consumption. Amounts are unsigned
+/// decimal tokens or pico-USD and the time interval is half open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShareAllowance {
+    pub base: String,
+    pub period: ShareTokenPeriod,
+    pub id: String,
+    pub unit: String,
+    pub amount: String,
+    pub period_start_ms: i64,
+    pub end_ms: i64,
+    pub applied_ms: i64,
+    pub used: String,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareManagedGrantOperation {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rental_v2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon: Option<ShareAllowance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<crate::share_market_termination_contract::TerminationFence>,
     pub operation_id: String,
@@ -1773,6 +1794,10 @@ fn is_zero_decimal(value: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareMarketEntitlement {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rental_v2: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons: Vec<ShareAllowance>,
     pub trial_scope_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_token_allowance: Option<u64>,
@@ -1880,6 +1905,7 @@ pub enum ShareTokenPeriod {
     SevenDays,
     CalendarMonth,
     ThirtyDays,
+    BillingMonth,
     AccountReset,
 }
 

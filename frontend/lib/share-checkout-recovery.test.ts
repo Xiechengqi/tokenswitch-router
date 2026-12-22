@@ -18,6 +18,16 @@ test("recovery stores only a login-scoped draft and the exact original purchase 
   assert.equal(parseShareCheckoutRecovery({scope:"user:epoch",draft:trial,pending},"user:epoch"),null);
   assert.equal(parseShareCheckoutRecovery({scope:"user:epoch",draft:{...draft,afterTrial:"later"}},"user:epoch"),null);
 });
+test("a retried immediate purchase cannot silently switch between paid and trial", () => {
+  const scope = "user:epoch";
+  const pay = { ...draft, afterTrial: "now" };
+  const request = { ...pending, afterTrial: "now" };
+  assert.deepEqual(parseShareCheckoutRecovery({ scope, draft: pay, pending: request }, scope)?.pending, request);
+  for (const afterTrial of ["end", "continue", undefined]) {
+    assert.equal(parseShareCheckoutRecovery({ scope, draft: pay, pending: { ...request, afterTrial } }, scope), null);
+  }
+});
+
 test("network, timeout and server failures are unknown, but explicit business rejections are not", () => {
   assert.equal(isUnknownShareCheckoutError(new Error("network")),true);
   for(const status of [0,408,500,502,503]) assert.equal(isUnknownShareCheckoutError(new ApiError(status,"uncertain")),true);

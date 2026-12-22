@@ -3803,6 +3803,7 @@ impl AppStore {
             capabilities: vec![
                 "accountResetV1".into(),
                 "marketTrialV1".into(),
+                "marketRentalV2".into(),
                 "usdEquivalentQuotaV1".into(),
                 "cacheCreationTtlV1".into(),
                 "shareServiceTerminalV1".into(),
@@ -19092,6 +19093,12 @@ fn upsert_share_tx(
             &share.market_entitlements,
             &Utc::now().to_rfc3339(),
         )?;
+        crate::share_market::rentals::observe(
+            conn,
+            &chat_share_id,
+            &share.market_entitlements,
+            &Utc::now().to_rfc3339(),
+        )?;
         commit_account_quota_stream(conn, &share)?;
         conn.execute(
             "DELETE FROM share_bindings WHERE share_id = ?1",
@@ -23634,7 +23641,7 @@ fn parse_ip_im_geo(body: &str) -> Option<GeoLookupResult> {
     Some(result)
 }
 
-fn token_period_window(
+pub(crate) fn token_period_window(
     policy: &ShareUserPolicy,
     now: DateTime<Utc>,
 ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), AppError> {
@@ -23678,6 +23685,18 @@ fn token_period_window(
             .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
             .unwrap_or(start + Duration::days(31));
             (Some(start), Some(resets))
+        }
+        ShareTokenPeriod::BillingMonth => {
+            let (a, b) = policy
+                .token_period_anchor_at_ms
+                .and_then(|anchor| {
+                    crate::market_common::billing_window(anchor, now.timestamp_millis())
+                })
+                .ok_or_else(|| AppError::BadRequest("invalid billing anchor".into()))?;
+            (
+                DateTime::<Utc>::from_timestamp_millis(a),
+                DateTime::<Utc>::from_timestamp_millis(b),
+            )
         }
         period @ (ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays) => {
             let anchor_ms = policy.token_period_anchor_at_ms.ok_or_else(|| {
@@ -23738,7 +23757,7 @@ fn validate_share_user_policy(policy: &ShareUserPolicy, now_ms: i64) -> Result<(
     }
     let anchored = matches!(
         policy.token_period,
-        ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays
+        ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays | ShareTokenPeriod::BillingMonth
     );
     match (anchored, policy.token_period_anchor_at_ms) {
         (true, None) => Err(AppError::BadRequest(
@@ -23750,9 +23769,13 @@ fn validate_share_user_policy(policy: &ShareUserPolicy, now_ms: i64) -> Result<(
         (true, Some(anchor)) if anchor < 0 => Err(AppError::BadRequest(
             "tokenPeriodAnchorAtMs must be a non-negative UTC timestamp".into(),
         )),
-        (true, Some(anchor)) if anchor % 60_000 != 0 => Err(AppError::BadRequest(
-            "tokenPeriodAnchorAtMs must use minute precision".into(),
-        )),
+        (true, Some(anchor))
+            if policy.token_period != ShareTokenPeriod::BillingMonth && anchor % 60_000 != 0 =>
+        {
+            Err(AppError::BadRequest(
+                "tokenPeriodAnchorAtMs must use minute precision".into(),
+            ))
+        }
         (true, Some(anchor)) if anchor > now_ms => Err(AppError::BadRequest(
             "tokenPeriodAnchorAtMs cannot be in the future".into(),
         )),
@@ -24084,6 +24107,11 @@ fn effective_share_user_tokens(
     window_start: Option<&DateTime<Utc>>,
     observed_tokens: u64,
 ) -> u64 {
+    if grant.manager == crate::models::ShareGrantManager::RouterShareMarket
+        && grant.entitlement_id.is_some()
+    {
+        return grant_usage_tokens(grant, window_start);
+    }
     if grant.policy.token_period == ShareTokenPeriod::AccountReset {
         // The Server exact ledger is authoritative, including downward
         // corrections. Router's legacy second-precision history cannot add to
@@ -24109,7 +24137,10 @@ fn effective_share_user_tokens(
     observed_tokens.max(grant_usage_tokens(grant, window_start))
 }
 
-fn grant_usage_tokens(grant: &ShareUserGrant, window_start: Option<&DateTime<Utc>>) -> u64 {
+pub(crate) fn grant_usage_tokens(
+    grant: &ShareUserGrant,
+    window_start: Option<&DateTime<Utc>>,
+) -> u64 {
     let expected_start_ms = window_start.map(|start| start.timestamp_millis());
     match grant.policy.token_period {
         ShareTokenPeriod::AccountReset => grant
@@ -24131,7 +24162,9 @@ fn grant_usage_tokens(grant: &ShareUserGrant, window_start: Option<&DateTime<Utc
             .filter(|start| grant.usage.calendar_month.started_at_ms == *start)
             .map(|_| grant.usage.calendar_month.tokens_used)
             .unwrap_or(0),
-        period @ (ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays) => grant
+        period @ (ShareTokenPeriod::SevenDays
+        | ShareTokenPeriod::ThirtyDays
+        | ShareTokenPeriod::BillingMonth) => grant
             .usage
             .anchored
             .as_ref()
@@ -24881,7 +24914,7 @@ fn user_token_period_allowed(
     email: &str,
     period: ShareTokenPeriod,
 ) -> bool {
-    supported.contains(&period)
+    (period != ShareTokenPeriod::BillingMonth && supported.contains(&period))
         || (period == ShareTokenPeriod::AccountReset
             && existing
                 .get(&email.trim().to_ascii_lowercase())

@@ -861,6 +861,8 @@ mod tests {
 
     fn entitlement() -> ShareMarketEntitlement {
         ShareMarketEntitlement {
+            rental_v2: false,
+            addons: vec![],
             trial_scope_id: "scope".into(),
             trial_token_allowance: None,
             email: "buyer@example.com".into(),
@@ -882,6 +884,8 @@ mod tests {
     fn entitlement_usd_trial_terms_are_paired_canonical_and_exclusive() {
         assert!(valid_entitlement_value_terms(&entitlement()));
         let none = ShareMarketEntitlement {
+            rental_v2: false,
+            addons: vec![],
             trial_value_allowance_usd_micros: None,
             trial_value_limit_usd_micros: None,
             trial_token_allowance: Some(10),

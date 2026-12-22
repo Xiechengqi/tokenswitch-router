@@ -4,9 +4,9 @@ import type { ReactNode } from "react";
 import { CircleDot, Search, X } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import type { ShareMarketListing, ShareProviderCategory } from "@/lib/types";
+import type { ShareMarketCatalog, ShareMarketListing, ShareProviderCategory } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { providerCategoryIdentity, providerCategoryLabel } from "@/lib/provider-presentation";
+import { PROVIDER_CATEGORY_ORDER, providerCategoryIdentity, providerCategoryLabel } from "@/lib/provider-presentation";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import {
   MARKET_CATALOG_SORTS,
@@ -24,6 +24,7 @@ function filterButton(selected: boolean) {
 
 export function MarketListingFilters({
   listings,
+  directory,
   matchingListings = listings,
   families,
   query,
@@ -42,8 +43,9 @@ export function MarketListingFilters({
   onSortChange,
   providerRanking = false,
 }: {
-  listings: ShareMarketListing[];
-  matchingListings?: ShareMarketListing[];
+  directory?: ShareMarketCatalog["directory"];
+  listings: Pick<ShareMarketListing, "providerIdentity">[];
+  matchingListings?: Pick<ShareMarketListing, "providerIdentity">[];
   /** Selected provider families; empty shows every family. */
   families: ShareProviderCategory[];
   query: string;
@@ -52,7 +54,7 @@ export function MarketListingFilters({
   onFamiliesChange: (families: ShareProviderCategory[]) => void;
   onQueryChange: (query: string) => void;
   onOwnersChange?: (owners: string[]) => void;
-  mine?: { selected: boolean; count: number; select: () => void };
+  mine?: { selected: boolean; count: number; select: () => void; all: () => void };
   leading?: ReactNode;
   trailing?: ReactNode;
   refreshButton?: ReactNode;
@@ -63,7 +65,13 @@ export function MarketListingFilters({
   providerRanking?: boolean;
 }) {
   const { t, locale } = useLocaleText();
-  const familyTabs = listingFamilyTabs(listings, matchingListings);
+  const counts = directory?.families ?? Object.fromEntries(
+    listingFamilyTabs(listings, matchingListings).map(({ value, count }) => [value, count]),
+  );
+  // Keep a selected filter removable when switching to a scope with no matching Shares.
+  const familyTabs = PROVIDER_CATEGORY_ORDER
+    .filter(value => Object.hasOwn(counts, value) || families.includes(value))
+    .map(value => ({ value, count: counts[value] ?? 0 }));
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       {leading}
@@ -72,17 +80,18 @@ export function MarketListingFilters({
           {mine && <button type="button" aria-pressed={mine.selected} className={filterButton(mine.selected)} onClick={mine.select}>
             {t("dashboard.mine")} <span className="tabular-nums">{mine.count}</span>
           </button>}
-          <button type="button" aria-pressed={!mine?.selected && !families.length} className={filterButton(!mine?.selected && !families.length)} onClick={() => onFamiliesChange([])}>
-            {t("shareMarket.catalog.all")} <span className="tabular-nums">{matchingListings.length}</span>
+          <button type="button" aria-pressed={!mine?.selected && (!!mine || !families.length)} className={filterButton(!mine?.selected && (!!mine || !families.length))} onClick={() => mine ? mine.all() : onFamiliesChange([])}>
+            {t("shareMarket.catalog.all")}
+            {!mine?.selected && <span className="tabular-nums">{directory?.beforeFamily ?? matchingListings.length}</span>}
           </button>
           {familyTabs.map(({ value, count }) => {
-            const selected = !mine?.selected && families.includes(value);
+            const selected = families.includes(value);
             const label = t(rentableOnly ? "shareMarket.catalog.familyRentableHint" : "shareMarket.catalog.familyCountHint", { family: providerCategoryLabel(value, locale), count });
             return (
               <button type="button" key={value} aria-pressed={selected} aria-label={label} title={label}
                 className={filterButton(selected)}
                 onClick={() => onFamiliesChange(selected ? families.filter((item) => item !== value)
-                  : [...(mine?.selected ? [] : families), value])}>
+                  : [...families, value])}>
                 <ShareProviderLogo provider={{ providerIdentity: providerCategoryIdentity(value, locale) }} size={16} />
                 <span className="tabular-nums">{count}</span>
               </button>
@@ -125,6 +134,7 @@ export function MarketListingFilters({
           ariaLabel={t("shareMarket.catalog.ownerFilter")}
         />
       ) : null}
+      </>}
       <label className="flex h-9 w-44 shrink-0 grow items-center gap-1.5 rounded-md border border-input bg-white px-2.5 text-sm focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring sm:grow-0">
         <Search className="size-3.5 shrink-0 text-slate-500" aria-hidden />
         <input
@@ -141,7 +151,6 @@ export function MarketListingFilters({
           </button>
         ) : null}
       </label>
-      </>}
       {refreshButton && <div className="order-first ml-auto shrink-0 lg:order-last">{refreshButton}</div>}
       {trailing ? <div className="shrink-0">{trailing}</div> : null}
     </div>

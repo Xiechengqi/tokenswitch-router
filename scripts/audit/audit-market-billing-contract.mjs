@@ -232,9 +232,19 @@ function main() {
     ["Client charge history", read("src/client_market_audit.rs"), ["market_platform_periods", "market_usage_posting_batches", "refunded_units"]],
     ["trial renewal UI", read("frontend/components/dashboard/share-market/share-rental-detail.tsx"), ["subscription.walletContract?.id", "MarketWalletRenewalCard"]],
   ]) for (const item of required) if (!source.includes(item)) errors.push(label + " is missing " + item);
-  const redaction = extractRustBlock(share, "fn redact_public_subscription");
-  for (const field of ["wallet_contract = None", "wallet_contract_id = None", "open_wallet_dispute = false"])
-    if (!redaction.includes(field)) errors.push("public Share projection exposes wallet detail: " + field);
+  // Public seats omit the entire subscription, including wallet, renter and add-on history.
+  const redaction = extractRustBlock(share, "fn retain_public_catalog(");
+  if (!redaction.includes("seat.subscription = None")) errors.push("public Share seat exposes rental details");
+  for (const declaration of ["async fn list_catalog(", "async fn public_catalog_value("]) {
+    const handler = extractRustBlock(share, declaration);
+    if (!handler.includes("ShareMarketCatalogScope::Public") || !handler.includes("retain_public_catalog(&mut catalog)"))
+      errors.push(declaration + " must use the redacted public Share projection");
+  }
+  const catalog = extractRustBlock(share, "async fn share_market_catalog_filtered(");
+  if (!/my_subscription_records = if scope == ShareMarketCatalogScope::Public\s*\{\s*Vec::new\(\)/.test(catalog))
+    errors.push("public Share catalog must omit subscription history");
+  if (!catalog.includes("seller_stats: if scope == ShareMarketCatalogScope::Owner && is_owner"))
+    errors.push("Share seller financial statistics must be owner-only");
   if (errors.length) {
     console.error("market wallet contract audit failed:\n" + errors.map(error => "- " + error).join("\n"));
     process.exit(1);

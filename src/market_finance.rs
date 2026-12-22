@@ -1073,3 +1073,56 @@ mod tests {
         tx.commit().unwrap();
     }
 }
+
+pub(crate) fn addon_delivery(
+    c: &Connection,
+    id: &str,
+    units: i64,
+    start: &str,
+    end: &str,
+    at: &str,
+) -> Result<(), AppError> {
+    let (contract,period,debit,buyer,provider,debited):(String,String,String,String,String,String)=c.query_row("SELECT o.contract_id,o.period_id,o.debit_journal,o.buyer_id,c.provider_user_id,j.created_at FROM share_addon_orders o JOIN market_platform_contracts c ON c.id=o.contract_id JOIN market_journal_transactions j ON j.id=o.debit_journal WHERE o.id=?1 AND o.status='active'",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(db_error("read Share add-on funding"))?;
+    validate_slice("share", start, end, units)?;
+    if liability_balance_tx(c, "unfulfilled", id)? < units {
+        return Err(AppError::Conflict("insufficient add-on funding".into()));
+    }
+    let journal = post_journal_tx(
+        c,
+        "share_addon",
+        id,
+        "earn",
+        &format!("{id}:{units}"),
+        &[
+            Posting {
+                kind: "unfulfilled",
+                subject_id: id,
+                signed_units: units,
+            },
+            Posting {
+                kind: "provider_pending",
+                subject_id: &provider,
+                signed_units: -units,
+            },
+        ],
+        at,
+    )?;
+    insert_slice_and_lot_tx(
+        c,
+        "share",
+        &contract,
+        "share_addon",
+        id,
+        Some(&period),
+        &buyer,
+        &provider,
+        start,
+        end,
+        units,
+        &debit,
+        &journal.id,
+        &debited,
+        at,
+    )?;
+    Ok(())
+}

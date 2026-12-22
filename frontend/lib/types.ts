@@ -412,7 +412,7 @@ export type ClientSubdomainChangePreview = {
 };
 
 export type ShareTokenPeriod =
-  "lifetime" | "day" | "week" | "sevenDays" | "calendarMonth" | "thirtyDays" | "accountReset";
+  "lifetime" | "day" | "week" | "sevenDays" | "calendarMonth" | "thirtyDays" | "billingMonth" | "accountReset";
 
 export type AccountQuotaCycle = {
   streamIncarnation: string; sourceRef: string; sourceEpoch: number; bucketId: string;
@@ -3414,7 +3414,12 @@ export type CreateClientSelectionPersist = {
 /** A USD-equivalent quota: API list-price usage, never money. */
 export type ShareValueQuota = NonNullable<ShareUserPolicy["valueQuota"]>;
 
+export type SharePlan = {
+  name: string;
+  addon?: {amount: string; priceMinor: number; perPeriod: number; shareCapacity: number} | null;
+};
 export type ShareMarketSeatInput = {
+  plan?: SharePlan;
   parallelLimit?: number;
   tokenLimit?: number;
   /** Mutually exclusive with `tokenLimit`; shares `tokenPeriod`. */
@@ -3456,6 +3461,10 @@ export type ShareTerminationBlockedReason =
   | "billing_under_review";
 
 export type ShareMarketSubscription = {
+  addonOrders?: RentalAddonOrder[];
+  renewalBlocked?: boolean;
+  plan?: SharePlan;
+  effectiveParallelLimit?: number | null;
   controlProgress?: {
     stage: "awaiting_revocation" | "awaiting_final_usage" | "awaiting_settlement" | "retry_scheduled" | "manual_intervention";
     attempts: number;
@@ -3524,6 +3533,10 @@ export type ShareMarketSubscription = {
 };
 
 export type ShareMarketSeat = ShareMarketSeatInput & {
+  stock?: number;
+  viewerTrialSeconds?: number | null;
+  viewerTrial?: ShareMarketRentQuote["offer"]["trial"];
+  effectiveParallelLimit?: number | null;
   /** Effective terms a new rental of this seat would get. */
   terminationTerms?: ShareTerminationTerms;
   trialHoursOverride?: number | null;
@@ -3624,6 +3637,8 @@ export type ShareMarketAppCapability = {
 };
 
 export type ShareMarketPerformance = {
+  successCount?:number;
+  outcomeCount?:number;
   averageTtftMs?: number;
   averageTps?: number;
   recentRequestCount: number;
@@ -3642,6 +3657,14 @@ export type ShareMarketReliability = {
 };
 
 export type ShareMarketListing = {
+  sellerStats?: {
+    months: number;
+    packs: number;
+    packSalesMinor: number;
+    refundUnits: string;
+    deliveredUnits: string;
+    commissionUnits: string;
+  };
   providerIdentity?: PublicProviderIdentity;
   id: string;
   marketProviderId?: string;
@@ -3691,6 +3714,7 @@ export type ShareMarketListing = {
 };
 
 export type ShareMarketCatalog = {
+  directory?: {page:number;total:number;beforeFamily:number;limit:number;families:Record<string,number>;owners:string[]};
   listings: ShareMarketListing[];
   trialHours: number;
   recommendationMode?: MarketProviderRecommendationMode | string;
@@ -3719,6 +3743,8 @@ export type ShareMarketRentService = {
 };
 
 export type ShareMarketRentQuote = {
+  termsVersion?: string;
+  effectiveParallelLimit?: number | null;
   id: string;
   status: "active" | "consumed" | "expired";
   expiresAt: string;
@@ -3726,6 +3752,8 @@ export type ShareMarketRentQuote = {
 
   walletFunding?: MarketWalletQuoteFunding;
   offer: {
+    plan?: SharePlan;
+    rentalV2?: boolean;
     terminationPolicy?: ShareTerminationTerms;
     seatId: string;
     listingId: string;
@@ -3838,4 +3866,51 @@ export type ShareMarketReopenListingResponse = {
   listingId: string;
   reopenedSeatIds: string[];
   newSeatIds: string[];
+};
+
+export type RentalAddonOrder = {
+  id: string;
+  status: "pending" | "active" | "failed" | "settled";
+  unit: "tokens" | "picos";
+  amount: string;
+  used: string;
+  endMs: number;
+  createdAt: string;
+  priceMinor: number;
+  refundedUnits?: number | null;
+};
+
+export type RentalQuota = {
+  canActivate?: boolean;
+  purchaseKey?: string | null;
+  id: string;
+  shareId: string;
+  phase: string;
+  state: "ready" | "trial" | "applying" | "stale" | "unavailable" | "busy" | "low" | "exhausted";
+  issue?: string;
+  unit: "tokens" | "picos";
+  fresh: boolean;
+  syncedAtMs: number;
+  resetMs?: number;
+  limit?: string;
+  used?: string;
+  pending?: string;
+  extra?: string;
+  remaining?: string;
+  plan?: SharePlan;
+  slots: number;
+  period?: { id: string; endMs: number; autoRenew: boolean } | null;
+  orders: RentalAddonOrder[];
+  change?: {
+    selected?: string | null;
+    options: Array<{
+      id: string;
+      revision: number;
+      price: number;
+      tokens?: number | null;
+      usd?: string | null;
+      parallel?: number | null;
+      plan: SharePlan;
+    }>;
+  } | null;
 };

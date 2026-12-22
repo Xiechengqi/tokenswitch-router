@@ -1,11 +1,11 @@
 /** Session-only, login-scoped recovery. Never store credentials, quotes,
  * wallet balances, contacts, or subscription data here. */
-export type ShareAfterTrial = "continue" | "end";
+export type ShareAfterTrial = "continue" | "end" | "now";
 export type ShareCheckoutDraft = { shareId: string; seatId: string; autoRenew: boolean; afterTrial?: ShareAfterTrial };
 export type SharePendingPurchase = ShareCheckoutDraft & { quoteId: string; idempotencyKey: string };
 type Recovery = { scope: string; draft: ShareCheckoutDraft; pending?: SharePendingPurchase };
 const KEY = "router_share_checkout_v1";
-const afterTrialValue = (v: unknown): v is ShareAfterTrial | undefined => v === undefined || v === "continue" || v === "end";
+const afterTrialValue = (v: unknown): v is ShareAfterTrial | undefined => v === undefined || v === "continue" || v === "end" || v === "now";
 const identifier = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\s\u0000-\u001f\u007f,]/.test(v);
 export function parseShareCheckoutRecovery(value: unknown, scope: string): Recovery | null {
   if (!value || typeof value !== "object" || !scope) return null;

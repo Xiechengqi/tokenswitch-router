@@ -20,7 +20,7 @@
 | [agent-routing.md](architecture/agent-routing.md) | 权威 | 网关 Agent 专门路由、客户端指纹和配置兼容性 |
 | [request-debug.md](architecture/request-debug.md) | 权威 | Owner 联动调试、协议采集与离线重放 |
 | [protocol.md](architecture/protocol.md) | 权威 | Router 与 Client 线协议契约：SSH 隧道、ctl 方法、IngressContext v2、统一入口 |
-| [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0168 逐条说明 |
+| [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0177 逐条说明 |
 | [password-authentication.md](architecture/password-authentication.md) | 权威 | 密码登录、CLI 改密与限流 |
 
 ## Share `docs/share/`
@@ -34,6 +34,7 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
+| [rental-plans.md](share-market/rental-plans.md) | 权威 | Share 月租套餐、试用转正、个人额度、加量包、预约换档和对账 |
 | [share-market-immediate-termination.md](share-market/share-market-immediate-termination.md) | 权威 | Share 立即退租的流程、结算与接口 |
 | [share-market-rental-audit.md](share-market/share-market-rental-audit.md) | 权威 | Share 全站租用审计：身份快照、状态、金额、接口 |
 

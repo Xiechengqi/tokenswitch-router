@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   filterMarketListings,
+  groupPlans,
   listingMatchesOwner,
   catalogOwnerOptions,
   listingFamilyTabs,
@@ -32,6 +33,29 @@ import type {
 } from "@/lib/types";
 
 const seat = (id: string, status = "available", readOnly = false) => ({ id, status, readOnly });
+
+test("equivalent idle plans retain a quotable seat and count only identical inventory", () => {
+  const a = {
+    ...seat("a"),
+    plan: { name: "Small", addon: { amount: "125", priceMinor: 25, perPeriod: 2, shareCapacity: 3 } },
+    canRent: true,
+    viewerTrialSeconds: 60,
+    tokenPeriod: "billingMonth",
+    cyclePriceMinor: 1000,
+  } as ShareMarketSeat;
+  const offers = groupPlans([
+    a,
+    { ...a, id: "copy" },
+    { ...a, id: "sold", status: "occupied" },
+    { ...a, id: "trial", viewerTrialSeconds: 0 },
+    { ...a, id: "restricted", canRent: false },
+    { ...a, id: "other", plan: { name: "Small" } },
+  ]);
+  assert.deepEqual(offers.map(({ id, stock }) => [id, stock]), [
+    ["a", 2], ["sold", 1], ["trial", 1], ["restricted", 1], ["other", 1],
+  ]);
+  assert.equal(a.stock, undefined);
+});
 
 test("retired prepaid subscription states do not revive an old status label", () => {
   assert.equal(

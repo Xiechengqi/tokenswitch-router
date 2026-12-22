@@ -1,4 +1,5 @@
 "use client";
+import { RentalQuotaPanel, RentalQuotaProvider } from "./share-market/rental-quota";
 
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
@@ -284,6 +285,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const state = detail?.resourceState;
   const viewingRental = !!selectedSub || ownLive || !!sub || entryMap.get(shareId ?? "")?.entryKind === "rental";
   return <MarketContext.Provider value={{ entries: entryMap, revision: tick, recovery, recoveryError, summaryError, more, loading, loadMore: () => setPages(n => n + 1), retry, register, open }}>
+    <RentalQuotaProvider enabled={!!userId && (catalog || viewingRental || Array.from(entryMap.values()).some(entry => entry.entryKind === "rental"))} revision={tick}>
     {linkError && <div role="alert" className="flex items-center gap-2 text-sm text-danger">
       {t("clientRentals.detailError")}
       <Button size="sm" variant="outline" onPress={retryLookup}>{t("common.retry")}</Button>
@@ -327,6 +329,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
     </Modal.Backdrop>
     {checkout.dialog}{rentals.dialog}
     <MarketAccessDialog key={access?.seat.id ?? "none"} open={!!access && current()} product="share" ownerEmail={access?.listing.ownerEmail ?? ""} buyerEmail={session?.user?.email ?? ""} contacts={access?.listing.contacts} targetKind="share_seat" targetId={access?.seat.id ?? ""} eligibility={access?.eligibility ?? { allowed: false, status: "access_required" }} onOpenChange={value => !value && setAccess(null)} onOpenChat={() => access ? chat.openClientChat(access.listing.installationId) : undefined} onRequestChanged={changed} />
+    </RentalQuotaProvider>
   </MarketContext.Provider>;
 }
 
@@ -340,6 +343,7 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
   const rental = entry.entryKind === "rental";
   const Icon = rental || entry.entryKind === "manage" ? Settings2 : ShoppingCart;
   return <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
+    {rental && <RentalQuotaPanel shareId={shareId} />}
     {rental && entry.rentalState && entry.rentalState !== "ready" && <span className="text-xs text-amber-800">
       {t(entry.rentalState === "pending" ? "onboard.sync" : "shareRent.receipt.inactive")}
     </span>}

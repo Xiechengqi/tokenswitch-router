@@ -43,6 +43,13 @@ export function listingPerformanceValue(listing: Pick<ShareMarketListing, "perfo
   return { ttft, tps, label: `${ttft} / ${tps === "-" ? "-" : `${tps} tok/s`}` };
 }
 
+export function listingSuccessRate({ performance }: Pick<ShareMarketListing, "performance">, locale: string) {
+  const samples = performance.outcomeCount ?? 0;
+  return samples >= 20
+    ? (((performance.successCount ?? 0) / samples) * 100).toFixed(1) + "%"
+    : (locale.startsWith("zh") ? "样本不足" : "Few samples");
+}
+
 export function listingCardId(prefix: string, shareId: string) {
   return `share-market-${prefix}-${shareId}`;
 }
@@ -129,7 +136,7 @@ export function CatalogSeatPreview({
   const idle = isSeatIdle(seat);
   const discount = seatValueDiscount(seat);
   const showRent = idle && !!onRent && !mine && seat.canRent !== false;
-  const terms = compactSeatTerms(seat, locale, t, discount ? formatSeatValueDiscount(discount, locale) : null);
+  const terms = compactSeatTerms({...seat, parallelLimit:seat.effectiveParallelLimit ?? seat.parallelLimit, trialHours:seat.viewerTrialSeconds==null?seat.trialHours:Number((seat.viewerTrialSeconds/3600).toFixed(2))}, locale, t, discount ? formatSeatValueDiscount(discount, locale) : null);
   const className = cn(
     "grid min-w-0 items-center gap-2 rounded px-1.5 py-1 text-left text-[11px]",
     mine
@@ -140,7 +147,7 @@ export function CatalogSeatPreview({
   );
   const body = (
     <>
-      <span className="font-semibold text-slate-700">#{seat.position}</span>
+      <span className="max-w-24 truncate font-semibold text-slate-700" title={seat.plan?.name}>{seat.plan?.name || "#"+seat.position}{(seat.stock??1)>1 && " × "+seat.stock}</span>
       {mine ? (
         <span className={cn("shrink-0 text-[10px] font-semibold", attention ? "text-amber-800" : "text-sky-800")}>
           {t("shareMarket.catalog.mineSeat")}
@@ -148,6 +155,7 @@ export function CatalogSeatPreview({
       ) : null}
       <span className="flex min-w-0 items-center gap-1">
         <span className="truncate text-slate-500" title={terms}>{terms}</span>
+        {seat.plan?.addon && <span className="shrink-0 font-medium text-sky-800">{locale.startsWith("zh") ? "可加量" : "Add-ons"}</span>}
         {!seat.isFree && seat.terminationTerms?.earlyTermination === "forbidden" ? (
           <span className="shrink-0 rounded bg-amber-50 px-1 text-[10px] font-medium leading-4 text-amber-800" title={t("shareSeatTerms.noEarlyEndHint")}>
             {t("shareSeatTerms.noEarlyEndTag")}
@@ -280,6 +288,7 @@ export function CatalogSeatPreviewList({
 
 export function MarketShareCard({
   listing,
+  displaySeats,
   focused = false,
   muted = false,
   attention = false,
@@ -289,6 +298,7 @@ export function MarketShareCard({
   onOpen,
 }: {
   listing: ShareMarketListing;
+  displaySeats?: ShareMarketSeat[];
   focused?: boolean;
   muted?: boolean;
   attention?: boolean;
@@ -300,6 +310,8 @@ export function MarketShareCard({
   const { locale, t } = useLocaleText();
   const pointerDownRef = React.useRef<{ x: number; y: number } | null>(null);
   const performance = listingPerformanceValue(listing);
+  const samples = listing.performance.outcomeCount ?? 0;
+  const successRate = listingSuccessRate(listing, locale);
   const { state } = modelHealthState(listing.liveModelHealthStatus ?? listing.modelHealthStatus);
   const unavailable = state === "unavailable";
   useBuddyCreditClock(listing.appCapabilities.map(app => app.quota));
@@ -396,8 +408,8 @@ export function MarketShareCard({
           <dl className="min-w-0">
             <MarketShareCardMetric
               label={t("shareSeatTerms.performanceLabel")}
-              value={performance.label}
-              title={t("shareMarket.catalog.performanceSamples", { ttft: listing.performance.ttftSampleCount, tps: listing.performance.tpsSampleCount })}
+              value={performance.label + " · " + successRate}
+              title={t("shareMarket.catalog.performanceSamples", { ttft: listing.performance.ttftSampleCount, tps: listing.performance.tpsSampleCount }) + " · " + (locale.startsWith("zh") ? "近 24 小时请求成功率" : "24h request success") + " (" + samples + ")"}
               warning={performanceWarning}
             />
           </dl>
@@ -405,7 +417,7 @@ export function MarketShareCard({
         <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
       <div className="grid min-w-0 content-start">
-        <CatalogSeatPreviewList listing={listing} seats={listing.seats} onOpen={onOpen} />
+        <CatalogSeatPreviewList listing={listing} seats={displaySeats ?? listing.seats} onOpen={onOpen} />
         {footer}
       </div>
       {workspace === "listing" && <ShareTerminationRowAction shareId={listing.shareId} />}

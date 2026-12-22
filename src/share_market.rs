@@ -30,6 +30,8 @@ use crate::store::{AppStore, ShareRouteTarget, fetch_share_runtime_snapshot_from
 mod client_entries;
 pub(crate) mod control_policy;
 mod control_recovery;
+mod directory;
+pub(crate) mod rentals;
 pub(crate) use control_recovery::reject_invalid_reply_tx;
 pub(crate) use control_recovery::wake_recovered_revocations_tx;
 
@@ -95,6 +97,8 @@ const SUB_BILLING_CONTROL_FAILED: &str = "billing_control_failed";
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareMarketCatalog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<serde_json::Value>,
     pub listings: Vec<ListingView>,
     #[serde(skip)]
     pub my_subscriptions: Vec<SubscriptionView>,
@@ -267,6 +271,8 @@ pub struct ShareMarketAppCapability {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareMarketPerformance {
+    pub outcome_count: u32,
+    pub success_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub average_ttft_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +290,8 @@ impl Default for ShareMarketPerformance {
         Self {
             average_ttft_ms: None,
             average_tps: None,
+            outcome_count: 0,
+            success_count: 0,
             recent_request_count: 0,
             ttft_sample_count: 0,
             tps_sample_count: 0,
@@ -308,6 +316,8 @@ pub struct ShareMarketReliability {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seller_stats: Option<serde_json::Value>,
     pub provider_identity: crate::provider_presentation::PublicProviderIdentity,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +388,10 @@ pub struct ListingView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatView {
+    pub effective_parallel_limit: Option<u32>,
+    pub plan: rentals::Plan,
+    pub viewer_trial_seconds: Option<i64>,
+    pub viewer_trial: Option<crate::market_share_trials::TrialQuote>,
     pub id: String,
     pub position: i64,
     pub status: String,
@@ -430,6 +444,11 @@ pub struct SeatView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionView {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub addon_orders: Vec<rentals::OrderView>,
+    pub renewal_blocked: bool,
+    pub plan: rentals::Plan,
+    pub effective_parallel_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_progress: Option<control_recovery::ControlProgress>,
     pub can_terminate_immediately: bool,
@@ -553,6 +572,8 @@ pub struct OwnedShareView {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatInput {
+    #[serde(default)]
+    pub plan: Option<rentals::Plan>,
     pub parallel_limit: Option<u32>,
     pub token_limit: Option<u64>,
     /// USD-equivalent quota; mutually exclusive with `token_limit`.
@@ -784,6 +805,10 @@ struct ShareAvailabilityRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentQuoteSnapshot {
+    #[serde(default)]
+    pub rental_v2: bool,
+    #[serde(default)]
+    pub plan: rentals::Plan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_policy: Option<crate::share_market_termination::Policy>,
     pub seat_id: String,
@@ -873,6 +898,8 @@ impl RentOfferTerms {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentQuoteView {
+    pub terms_version: String,
+    pub effective_parallel_limit: Option<u32>,
     pub id: String,
     pub status: String,
     pub expires_at: String,
@@ -901,6 +928,7 @@ pub enum AfterTrial {
     #[default]
     Continue,
     End,
+    Now,
 }
 
 #[derive(Debug, Serialize)]
@@ -943,6 +971,7 @@ pub struct ForceRevokeRequest {
 
 #[derive(Debug, Clone)]
 struct NormalizedSeat {
+    plan: Option<rentals::Plan>,
     parallel_limit: Option<u32>,
     token_limit: Option<u64>,
     token_period: ShareTokenPeriod,
@@ -963,6 +992,11 @@ struct NormalizedSeat {
 }
 
 impl NormalizedSeat {
+    fn supported(&self, periods: &[ShareTokenPeriod]) -> bool {
+        (!self.has_quota() || periods.contains(&self.token_period))
+            && (self.plan.as_ref().is_none_or(|p| p.addon.is_none())
+                || periods.contains(&ShareTokenPeriod::BillingMonth))
+    }
     fn is_free(&self) -> bool {
         self.daily_rate_minor.is_none() && self.cycle_price_minor.is_none()
     }
@@ -980,6 +1014,7 @@ fn default_free_pricing_model() -> String {
 pub fn router() -> Router<ServerState> {
     Router::new()
         .merge(client_entries::router())
+        .merge(rentals::router())
         .route(
             "/v1/share-market/listings",
             get(list_catalog).post(create_listing),
@@ -1040,6 +1075,15 @@ pub fn router() -> Router<ServerState> {
 }
 
 fn normalize_seat(input: SeatInput) -> Result<NormalizedSeat, AppError> {
+    let mut plan = input.plan.clone();
+    if let Some(p) = &mut plan {
+        p.validate(&input)?;
+    }
+    if input.token_period == ShareTokenPeriod::BillingMonth && input.cycle_price_minor.is_none() {
+        return Err(AppError::BadRequest(
+            "billingMonth requires a monthly seat".into(),
+        ));
+    }
     if input.token_period == ShareTokenPeriod::AccountReset {
         return Err(AppError::BadRequest(
             "accountReset is not a frozen Share Market contract period".into(),
@@ -1116,6 +1160,7 @@ fn normalize_seat(input: SeatInput) -> Result<NormalizedSeat, AppError> {
             ));
         }
         return Ok(NormalizedSeat {
+            plan,
             parallel_limit: input.parallel_limit,
             token_limit: input.token_limit,
             token_period,
@@ -1169,6 +1214,7 @@ fn normalize_seat(input: SeatInput) -> Result<NormalizedSeat, AppError> {
         input.trial_value_limit_usd_micros,
     )?;
     Ok(NormalizedSeat {
+        plan,
         parallel_limit: input.parallel_limit,
         token_limit: input.token_limit,
         token_period,
@@ -1204,6 +1250,14 @@ fn write_seat_termination_tx(
     seat_id: &str,
     seat: &NormalizedSeat,
 ) -> Result<(), AppError> {
+    if let Some(plan) = &seat.plan {
+        let data = serde_json::to_string(plan).map_err(|e| AppError::Internal(e.to_string()))?;
+        tx.execute(
+            "UPDATE share_market_seats SET plan_json=?2 WHERE id=?1",
+            params![seat_id, data],
+        )
+        .map_err(map_db("save Share plan"))?;
+    }
     if let Some(rule) = seat.early_termination {
         tx.execute(
             "UPDATE share_market_seats SET early_termination = ?2 WHERE id = ?1",
@@ -1595,6 +1649,9 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>, AppError> {
 }
 
 fn token_period_anchor_at_ms(period: ShareTokenPeriod, now: DateTime<Utc>) -> Option<i64> {
+    if period == ShareTokenPeriod::BillingMonth {
+        return Some(now.timestamp_millis());
+    }
     matches!(
         period,
         ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays
@@ -2388,6 +2445,17 @@ pub(crate) fn validate_trial_paid_activation_tx(
     let grant = active_entitlement_grant(Some(&json), &record.entitlement_id)
         .ok_or_else(|| AppError::Conflict("paid phase grant not yet observed".into()))?;
     let expected = contract_policy(&record)?;
+    if rentals::v2(conn, &subscription)?
+        && expected.value_quota.is_some()
+        && grant
+            .value_metering
+            .as_ref()
+            .is_none_or(|binding| binding.effective_from_ms < at.timestamp_millis())
+    {
+        return Err(AppError::Conflict(
+            "paid phase quota boundary not observed".into(),
+        ));
+    }
     if grant.policy != expected {
         return Err(AppError::Conflict(
             "paid phase grant differs from frozen terms".into(),
@@ -4524,7 +4592,7 @@ fn subscription_record(
                      LIMIT 1),
                 sub.pricing_model, sub.cycle_price_minor, sub.billing_interval,
                 EXISTS(SELECT 1 FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share'),
-                (SELECT t.paid_applied_at FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share'),
+                COALESCE(sub.quota_anchor,(SELECT t.paid_applied_at FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share')),
                 sub.value_limit_usd_micros, sub.value_tariff_policy_id
          FROM share_market_subscriptions sub
          LEFT JOIN shares s ON s.share_id = sub.share_id
@@ -4598,6 +4666,10 @@ fn catalog_subscription_records(
     share_ids_json: Option<&str>,
 ) -> Result<HashMap<String, SubscriptionRecord>, AppError> {
     let visibility = catalog_visibility_predicate(scope, "share");
+    // Public inventory has no reason to query private contracts.
+    if scope == ShareMarketCatalogScope::Public {
+        return Ok(HashMap::new());
+    }
     let (cte, filter) = match scope {
         ShareMarketCatalogScope::Visible => (
             format!(
@@ -4644,46 +4716,10 @@ fn catalog_subscription_records(
             ),
             "sub.id IN (SELECT id FROM referenced_subscriptions)",
         ),
-        ShareMarketCatalogScope::Public => (
-            format!(
-                "WITH visible_listings AS (
-            SELECT listing.id
-            FROM share_market_listings listing
-            LEFT JOIN shares share ON share.share_id = listing.share_id
-            WHERE listing.deleted_at IS NULL
-              AND ({visibility})
-         ), referenced_subscriptions AS (
-            SELECT seat.current_subscription_id AS id
-            FROM share_market_seats seat
-            WHERE seat.listing_id IN (SELECT id FROM visible_listings)
-              AND seat.current_subscription_id IS NOT NULL
-         )"
-            ),
-            "sub.id IN (SELECT id FROM referenced_subscriptions)",
-        ),
-        ShareMarketCatalogScope::Renter => (String::new(), "?1 != '' AND sub.renter_user_id = ?1"),
-        ShareMarketCatalogScope::RenterListings => (
-            format!(
-                "WITH visible_listings AS (
-            SELECT listing.id
-            FROM share_market_listings listing
-            LEFT JOIN shares share ON share.share_id = listing.share_id
-            WHERE listing.deleted_at IS NULL
-              AND ({visibility})
-         ), referenced_subscriptions AS (
-            SELECT seat.current_subscription_id AS id
-            FROM share_market_seats seat
-            WHERE seat.listing_id IN (SELECT id FROM visible_listings)
-              AND seat.current_subscription_id IS NOT NULL
-            UNION
-            SELECT seat.retired_subscription_id AS id
-            FROM share_market_seats seat
-            WHERE seat.listing_id IN (SELECT id FROM visible_listings)
-              AND seat.retired_subscription_id IS NOT NULL
-         )"
-            ),
-            "sub.id IN (SELECT id FROM referenced_subscriptions)",
-        ),
+        ShareMarketCatalogScope::Public => unreachable!(),
+        ShareMarketCatalogScope::Renter | ShareMarketCatalogScope::RenterListings => {
+            (String::new(), "?1 != '' AND sub.renter_user_id = ?1")
+        }
     };
     let sql = format!(
         "{cte}
@@ -4732,7 +4768,7 @@ fn catalog_subscription_records(
                      LIMIT 1),
                 sub.pricing_model, sub.cycle_price_minor, sub.billing_interval,
                 EXISTS(SELECT 1 FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share'),
-                (SELECT t.paid_applied_at FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share'),
+                COALESCE(sub.quota_anchor,(SELECT t.paid_applied_at FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=sub.id AND c.product_kind='share')),
                 sub.value_limit_usd_micros, sub.value_tariff_policy_id
          FROM share_market_subscriptions sub
          LEFT JOIN shares share ON share.share_id = sub.share_id
@@ -4809,6 +4845,7 @@ fn catalog_subscription_records(
 
 #[derive(Debug)]
 struct CatalogSeatRecord {
+    plan_json: String,
     id: String,
     position: i64,
     status: String,
@@ -5049,7 +5086,7 @@ fn catalog_seats(
                 seat.pricing_model, seat.cycle_price_minor, seat.billing_interval,
                 (SELECT COUNT(*) FROM share_market_subscriptions subscription
                  WHERE subscription.seat_id = seat.id), seat.funding_rail,
-                seat.value_limit_usd_micros, seat.trial_value_limit_usd_micros, seat.value_tariff_policy_id
+                seat.value_limit_usd_micros, seat.trial_value_limit_usd_micros, seat.value_tariff_policy_id, seat.plan_json
          FROM share_market_seats seat
          JOIN share_market_listings listing ON listing.id = seat.listing_id
          LEFT JOIN shares share ON share.share_id = listing.share_id
@@ -5092,6 +5129,7 @@ fn catalog_seats(
                             value_limit_usd_micros: row.get(21)?,
                             trial_value_limit_usd_micros: row.get(22)?,
                             value_tariff_policy_id: row.get(23)?,
+                            plan_json: row.get(24)?,
                         },
                     ))
                 })?
@@ -5136,6 +5174,8 @@ fn viewer_active_share_subscriptions(
 
 #[derive(Debug, Default)]
 struct PerformanceAccumulator {
+    outcome_count: u32,
+    success_count: u32,
     recent_request_count: u32,
     ttft_samples_ms: Vec<f64>,
     tps_samples: Vec<f64>,
@@ -5242,6 +5282,19 @@ fn share_market_performance_batch(
     {
         let entry = accumulators.entry(share_id).or_default();
         entry.recent_request_count += 1;
+        // Exclude metadata requests, user errors and unresolved routes.
+        if status_code >= 500
+            || status_code == 429
+            || (200..300).contains(&status_code)
+                && (output_tokens > 0 || is_streaming && !stream_status.is_empty())
+        {
+            entry.outcome_count += 1;
+            if (200..300).contains(&status_code)
+                && (!is_streaming || stream_status.eq_ignore_ascii_case("completed"))
+            {
+                entry.success_count += 1;
+            }
+        }
         entry.latest_sample_at = Some(
             entry
                 .latest_sample_at
@@ -5281,6 +5334,8 @@ fn share_market_performance_batch(
                 ShareMarketPerformance {
                     average_ttft_ms: median(&mut entry.ttft_samples_ms),
                     average_tps: median(&mut entry.tps_samples),
+                    outcome_count: entry.outcome_count,
+                    success_count: entry.success_count,
                     recent_request_count: entry.recent_request_count,
                     ttft_sample_count,
                     tps_sample_count,
@@ -5317,28 +5372,6 @@ fn public_catalog_seat_visible(seat: &SeatView) -> bool {
         )
 }
 
-fn redact_public_subscription(subscription: &mut SubscriptionView) {
-    subscription.control_progress = None;
-    subscription.contacts.clear();
-    subscription.wallet_contract = None;
-    subscription.wallet_contract_id = None;
-    subscription.open_wallet_dispute = false;
-    subscription.can_release = false;
-    subscription.can_terminate_immediately = false;
-    subscription.can_report_service_issue = false;
-    subscription.termination_blocked_reason = None;
-    subscription.termination_id = None;
-    subscription.can_force_revoke = false;
-    subscription.can_retry_grant = false;
-    subscription.failure_code = None;
-    subscription.grant_attempts = None;
-    subscription.release_reason = None;
-    subscription.integrity_reason = None;
-    subscription.integrity_violated_at = None;
-    subscription.counterparty_user_id = None;
-    subscription.violations_30d = None;
-}
-
 fn retain_public_catalog(catalog: &mut ShareMarketCatalog) {
     catalog.listings.retain_mut(|listing| {
         if !listing.publicly_listed {
@@ -5348,9 +5381,7 @@ fn retain_public_catalog(catalog: &mut ShareMarketCatalog) {
             if !public_catalog_seat_visible(seat) {
                 return false;
             }
-            if let Some(subscription) = seat.subscription.as_mut() {
-                redact_public_subscription(subscription);
-            }
+            seat.subscription = None;
             true
         });
         !listing.seats.is_empty()
@@ -5522,6 +5553,26 @@ fn subscription_view(
         None
     };
     Ok(SubscriptionView {
+        addon_orders: if is_renter
+            && matches!(record.status.as_str(), SUB_RELEASED | SUB_GRANT_FAILED)
+        {
+            rentals::orders(conn, &record.id)?
+        } else {
+            Vec::new()
+        },
+        renewal_blocked: conn
+            .query_row(
+                "SELECT renewal_blocked FROM share_market_subscriptions WHERE id=?1",
+                params![record.id],
+                |r| r.get(0),
+            )
+            .map_err(map_db("read seller renewal policy"))?,
+        plan: rentals::plan(conn, &record.id, true)?,
+        effective_parallel_limit: rentals::parallel(
+            record.parallel_limit.and_then(|v| v.try_into().ok()),
+            record.value_limit_usd_micros.is_some(),
+            rentals::global_limit(conn, &record.share_id)?,
+        ),
         control_progress,
         can_terminate_immediately: availability.is_some_and(|a| a.can_terminate),
         can_report_service_issue: availability.is_some_and(|a| a.can_report_issue),
@@ -5904,6 +5955,7 @@ impl AppStore {
             .transpose()
             .map_err(|error| AppError::Internal(format!("encode catalog filter: {error}")))?;
         let conn = self.conn.lock().await;
+        let trial_policy = crate::market_trial_policy::policy_tx(&conn)?;
         let visibility = catalog_visibility_predicate(scope, "s");
         let listings_sql = format!(
             "SELECT listing.id, listing.share_id, COALESCE(s.share_name, listing.share_id),
@@ -6146,6 +6198,11 @@ impl AppStore {
             });
             let seat_rows = seats_by_listing.remove(&id).unwrap_or_default();
             let mut seats = Vec::with_capacity(seat_rows.len());
+            let rental_supported =
+                serde_json::from_str::<Vec<ShareTokenPeriod>>(&supported_periods_json)
+                    .unwrap_or_default()
+                    .contains(&ShareTokenPeriod::BillingMonth);
+            let mut price_readiness = HashMap::new();
             for seat in seat_rows {
                 let offer_price_minor = seat.cycle_price_minor.or(seat.daily_rate_minor);
                 let rail_matches_mode =
@@ -6219,8 +6276,34 @@ impl AppStore {
                     && share_status == "active"
                     && current_owner_email.eq_ignore_ascii_case(&owner_email);
                 let seat_idle = seat.status == SEAT_AVAILABLE && seat.retired_at.is_none();
-                let publicly_available =
-                    listing_active && share_online && service_available && seat_idle;
+                let inventory_ok = token_limit.is_none_or(|v| v < 0 || tokens_used < v);
+                let plan: rentals::Plan = serde_json::from_str(&seat.plan_json)
+                    .map_err(|_| AppError::Internal("invalid stored Share plan".into()))?;
+                let protocol_ok = (seat.token_period_json != "\"billingMonth\""
+                    && plan.addon.is_none())
+                    || rental_supported;
+                let ledger_ok = seat.value_limit_usd_micros.is_none()
+                    || *price_readiness
+                        .entry(
+                            seat.value_tariff_policy_id
+                                == crate::share_value_pricing::RESOURCE_TARIFF_POLICY,
+                        )
+                        .or_insert_with_key(|resources| match published_value_pricing_revision_tx(
+                            &conn, &share_id, *resources,
+                        ) {
+                            Ok(revision) => revision.is_some(),
+                            Err(error) => {
+                                tracing::warn!(%share_id,?error,"Share pricing unavailable");
+                                false
+                            }
+                        });
+                let publicly_available = listing_active
+                    && share_online
+                    && service_available
+                    && seat_idle
+                    && inventory_ok
+                    && protocol_ok
+                    && ledger_ok;
                 let base_rent_prerequisites = publicly_available
                     && viewer.is_some()
                     && !viewer_cannot_rent_own_share
@@ -6243,6 +6326,12 @@ impl AppStore {
                     Some("share_offline".to_string())
                 } else if !service_available {
                     Some(rent_block_reason_for_service(service_block_reason.as_deref()).to_string())
+                } else if !inventory_ok {
+                    Some("share_tokens_exhausted".into())
+                } else if !ledger_ok {
+                    Some("ledger_unavailable".into())
+                } else if !protocol_ok {
+                    Some("share_upgrade_required".into())
                 } else if !seat_idle {
                     Some("seat_unavailable".to_string())
                 } else if viewer.is_none() {
@@ -6269,7 +6358,47 @@ impl AppStore {
                     .and_then(|value| u64::try_from(value).ok());
                 let termination_terms =
                     crate::share_market_termination::seat_policy_tx(&conn, &seat.id)?;
+                let (viewer_trial_seconds, viewer_trial) = if let Some(user) =
+                    viewer.filter(|_| offer_price_minor.is_some() && seat_idle && !is_owner)
+                {
+                    let policy = &trial_policy;
+                    let budget = seat_trial_allowance(
+                        value_seat,
+                        seat.trial_token_limit,
+                        seat.trial_value_limit_usd_micros.as_deref(),
+                        policy,
+                    )?;
+                    let rem = crate::market_share_trials::remaining_in_unit_tx(
+                        &conn,
+                        &user.user_id,
+                        &owner_user_id,
+                        &share_id,
+                        trial_seconds_from_hours(seat.trial_hours.unwrap_or(policy.share_hours))?,
+                        budget,
+                    )?;
+                    (
+                        Some(rem.seconds),
+                        Some(trial_quote_terms(
+                            policy.version,
+                            seat.trial_hours.is_none(),
+                            seat.trial_token_limit.is_none(),
+                            seat.trial_value_limit_usd_micros.is_none(),
+                            budget,
+                            &rem,
+                        )),
+                    )
+                } else {
+                    (None, None)
+                };
                 seats.push(SeatView {
+                    effective_parallel_limit: rentals::parallel(
+                        seat.parallel_limit.and_then(|v| v.try_into().ok()),
+                        value_seat,
+                        parallel_limit.and_then(|v| v.try_into().ok()),
+                    ),
+                    plan,
+                    viewer_trial_seconds,
+                    viewer_trial,
                     termination_terms,
                     id: seat.id,
                     position: seat.position,
@@ -6297,27 +6426,21 @@ impl AppStore {
                         .service_duration_days
                         .and_then(|value| u32::try_from(value).ok()),
                     trial_hours: if offer_price_minor.is_some() {
-                        Some(
-                            seat.trial_hours.unwrap_or(
-                                crate::market_trial_policy::policy_tx(&conn)?.share_hours,
-                            ),
-                        )
+                        Some(seat.trial_hours.unwrap_or(trial_policy.share_hours))
                     } else {
                         None
                     },
                     trial_token_limit: if offer_price_minor.is_some() && !value_seat {
-                        Some(
-                            seat_trial_token_limit.unwrap_or(
-                                crate::market_trial_policy::policy_tx(&conn)?.share_tokens,
-                            ),
-                        )
+                        Some(seat_trial_token_limit.unwrap_or(trial_policy.share_tokens))
                     } else {
                         None
                     },
                     trial_value_limit_usd_micros: if offer_price_minor.is_some() && value_seat {
-                        Some(seat.trial_value_limit_usd_micros.clone().unwrap_or(
-                            crate::market_trial_policy::policy_tx(&conn)?.share_value_usd_micros,
-                        ))
+                        Some(
+                            seat.trial_value_limit_usd_micros
+                                .clone()
+                                .unwrap_or(trial_policy.share_value_usd_micros.clone()),
+                        )
                     } else {
                         None
                     },
@@ -6367,6 +6490,11 @@ impl AppStore {
             let rank_position = rank.and_then(|projection| projection.rank_position);
             let provider_score_bps = rank.and_then(|projection| projection.score_bps);
             listings.push(ListingView {
+                seller_stats: if scope == ShareMarketCatalogScope::Owner && is_owner {
+                    Some(rentals::seller_stats(&conn, &id)?)
+                } else {
+                    None
+                },
                 provider_identity: provider_identity_for_viewer(
                     &bindings_json,
                     app_runtimes_json.as_deref(),
@@ -6451,9 +6579,10 @@ impl AppStore {
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         Ok(ShareMarketCatalog {
+            directory: None,
             listings,
             my_subscriptions,
-            trial_hours: crate::market_trial_policy::policy_tx(&conn)?.share_hours,
+            trial_hours: trial_policy.share_hours,
             recommendation_mode: "off".into(),
         })
     }
@@ -6680,6 +6809,7 @@ async fn fill_violation_slots(state: &ServerState, slots: Vec<ViolationSlot<'_>>
 
 async fn list_catalog(
     State(state): State<ServerState>,
+    Query(search): Query<directory::Search>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let viewer = crate::api::resolve_router_session(&state, &headers).await?;
@@ -6699,6 +6829,7 @@ async fn list_catalog(
         .await
         .market_provider_recommendation_mode;
     apply_listing_recommendation_mode(&mut catalog, mode);
+    directory::page(&mut catalog, search, viewer.is_some())?;
     // Guests and signed-in buyers get the same seller count and nothing else:
     // public seat rentals were redacted above, so only sellers have slots.
     let mut slots = Vec::new();
@@ -7209,7 +7340,7 @@ fn validate_publish_seats_tx(
 ) -> Result<(), AppError> {
     if seats
         .iter()
-        .any(|seat| seat.has_quota() && !context.supported_periods.contains(&seat.token_period))
+        .any(|seat| !seat.supported(&context.supported_periods))
     {
         return Err(AppError::BadRequest(
             "a seat uses a token period unsupported by this Server".into(),
@@ -7513,10 +7644,7 @@ impl AppStore {
         }
         let supported: Vec<ShareTokenPeriod> = serde_json::from_str(&periods_json)
             .unwrap_or_else(|_| vec![ShareTokenPeriod::Lifetime]);
-        if seats
-            .iter()
-            .any(|seat| seat.has_quota() && !supported.contains(&seat.token_period))
-        {
+        if seats.iter().any(|seat| !seat.supported(&supported)) {
             return Err(AppError::BadRequest(
                 "a seat uses a token period unsupported by this Server".into(),
             ));
@@ -8040,7 +8168,7 @@ impl AppStore {
         }
         let supported: Vec<ShareTokenPeriod> = serde_json::from_str(&periods_json)
             .unwrap_or_else(|_| vec![ShareTokenPeriod::Lifetime]);
-        if seat.has_quota() && !supported.contains(&seat.token_period) {
+        if !seat.supported(&supported) {
             return Err(AppError::BadRequest(
                 "token period is unsupported by this Server".into(),
             ));
@@ -9318,7 +9446,14 @@ impl AppStore {
                 }),
             ));
         }
+        let rental_v2 = rentals::supported(&tx, &share_id)?;
+        let plan = rentals::plan(&tx, seat_id, false)?;
+        if (token_period_json == "\"billingMonth\"" || plan.addon.is_some()) && !rental_v2 {
+            return Err(AppError::Conflict("Share Client upgrade required".into()));
+        }
         let snapshot = RentQuoteSnapshot {
+            rental_v2,
+            plan,
             termination_policy: crate::share_market_termination::quote_policy_tx(
                 &tx, &share_id, seat_id,
             )?,
@@ -9412,12 +9547,19 @@ impl AppStore {
         )
         .map_err(map_db("insert Share rent quote"))?;
         tx.commit().map_err(map_db("commit Share rent quote"))?;
+        let terms_version = rentals::terms_version(&snapshot, trial_seconds_remaining)?;
         let mut public_snapshot = snapshot;
         public_snapshot.service.provider_binding_fingerprint = None;
         for app in &mut public_snapshot.service.apps {
             app.provider_binding_fingerprint = None;
         }
         Ok(RentQuoteView {
+            terms_version,
+            effective_parallel_limit: rentals::parallel(
+                public_snapshot.parallel_limit,
+                public_snapshot.value_quota.is_some(),
+                public_snapshot.service.share_parallel_limit,
+            ),
             id: quote_id,
             status: "active".into(),
             expires_at,
@@ -9496,7 +9638,9 @@ impl AppStore {
         // Renewal policy is part of the purchased terms. Reusing an
         // idempotency key with a different policy must not silently replay the
         // first request.
-        let fingerprint = if trial_only {
+        let fingerprint = if after_trial == AfterTrial::Now {
+            format!("share-rent-v4:{quote_id}:{seat_id}:now:{auto_renew}")
+        } else if trial_only {
             format!("share-rent-v3:{quote_id}:{seat_id}:trial-only")
         } else {
             format!("share-rent-v2:{quote_id}:{seat_id}:{auto_renew}")
@@ -9672,12 +9816,26 @@ impl AppStore {
             RentSeatRequest { offer_revision },
             Some(&metadata),
             Some(&snapshot),
-            Some(trial_seconds_remaining),
+            Some(if after_trial == AfterTrial::Now {
+                0
+            } else {
+                trial_seconds_remaining
+            }),
             auto_renew,
             trial_only,
             RentFunding::Wallet,
             &now,
         )?;
+        tx.execute(
+            "UPDATE share_market_subscriptions SET rental_v2=?2, plan_json=?3 WHERE id=?1",
+            params![
+                subscription_id,
+                snapshot.rental_v2,
+                serde_json::to_string(&snapshot.plan)
+                    .map_err(|e| AppError::Internal(e.to_string()))?
+            ],
+        )
+        .map_err(map_db("freeze Share plan"))?;
         consume_share_rent_quote_tx(&tx, quote_id, &subscription_id, &session.user_id, &now)?;
         let subdomain = rental_subdomain(&tx, &snapshot.share_id)?;
         tx.commit().map_err(map_db("commit Share rent quote"))?;
@@ -10379,6 +10537,26 @@ impl AppStore {
             {
                 return Err(AppError::Conflict(
                     "Share rent quote no longer matches this seat".into(),
+                ));
+            }
+            if ((snapshot.token_period == ShareTokenPeriod::BillingMonth
+                || snapshot.plan.addon.is_some())
+                && !snapshot.rental_v2)
+                || rentals::plan(tx, seat_id, false)? != snapshot.plan
+                || (snapshot.rental_v2 && !rentals::supported(tx, &share_id)?)
+            {
+                return Err(AppError::Conflict(
+                    "Share plan changed, request a fresh quote".into(),
+                ));
+            }
+            if auto_renew
+                && rentals::non_resetting(
+                    snapshot.token_period,
+                    snapshot.token_limit.is_some() || snapshot.value_quota.is_some(),
+                )
+            {
+                return Err(AppError::Conflict(
+                    "A lifetime allowance cannot renew automatically".into(),
                 ));
             }
             validate_offer_terms_unchanged(snapshot, &current_offer_terms)?;
@@ -12417,6 +12595,7 @@ impl AppStore {
             .transaction()
             .map_err(map_db("begin Share Market reconciliation"))?;
         expire_stale_control_edits_tx(&tx, now_dt)?;
+        rentals::expire_undispatched(&tx, now_dt)?;
         recover_orphaned_control_edits_tx(&tx, &now)?;
 
         let subscription_ids = next_reconcile_subscription_ids(&tx)?;
@@ -12441,6 +12620,9 @@ impl AppStore {
                 active_entitlement_grant(grants.as_deref(), &record.entitlement_id)
             });
             let has_entitlement = entitlement_grant.is_some();
+            if has_entitlement && let Err(error) = rentals::notify(&tx, &record, now_dt) {
+                tracing::warn!(subscription_id=%record.id, ?error, "Share quota notice deferred");
+            }
 
             if !matches!(
                 record.status.as_str(),
@@ -12620,6 +12802,15 @@ impl AppStore {
             }
 
             if record.status == SUB_BILLING_RESUME_PENDING {
+                // A scheduled plan change leaves the old grant in place until
+                // the Client applies the new policy. Do not quarantine the old snapshot.
+                if record.has_active_control_work
+                    && entitlement_grant
+                        .as_ref()
+                        .is_some_and(|g| contract_policy(&record).is_ok_and(|p| p != g.policy))
+                {
+                    continue;
+                }
                 if let Some(grant) = entitlement_grant
                     .as_ref()
                     .filter(|grant| grant.pending_value_quota.is_none())
@@ -13053,6 +13244,8 @@ impl AppStore {
             };
             let patch = ShareSettingsPatch {
                 managed_grant: Some(ShareManagedGrantOperation {
+                    rental_v2: rentals::v2(&tx, &subscription_id)?,
+                    addon: rentals::operation(&tx, &operation_id)?,
                     termination: if action == "revoke" {
                         crate::share_market_termination::fence_tx(&tx, &subscription_id)?
                     } else {
@@ -13325,6 +13518,21 @@ pub(crate) fn handle_control_edit_ack_with_effect(
         .map_err(map_db("retire rejected Share control edit"))?;
     }
     if operation_status != "dispatched" {
+        return Ok(());
+    }
+    // A pack does not change the base grant. Only an authenticated
+    // entitlement projection carrying its ID proves activation.
+    if rentals::operation(conn, &operation_id)?.is_some()
+        && (status == "applied" || retryable != Some(true) || attempts >= MAX_CONTROL_ATTEMPTS)
+    {
+        if status == "rejected"
+            && retryable == Some(false)
+            && attempts <= 1
+            && error_code != Some("control_reply_mismatch")
+        {
+            rentals::reject(conn, &operation_id, now)?;
+        }
+        conn.execute("UPDATE share_control_operations SET status=?2,updated_at=?3,last_error_code=?4 WHERE id=?1",params![operation_id,status,now,error_code]).map_err(map_db("record add-on reply"))?;
         return Ok(());
     }
     if status == "applied" {
@@ -14223,6 +14431,7 @@ mod tests {
     mod client_entries_tests;
     mod control_recovery_tests;
     mod provider_presentation_tests;
+    mod rental_v2_tests;
 
     #[test]
     fn seat_termination_fields_keep_stored_rules_unless_sent() {
@@ -14457,6 +14666,7 @@ mod tests {
 
     fn free_seat() -> SeatInput {
         SeatInput {
+            plan: None,
             early_termination: None,
             termination_rate_bps: None,
             parallel_limit: Some(2),
@@ -16002,19 +16212,10 @@ mod tests {
         assert_eq!(idle.status, SEAT_AVAILABLE);
         assert!(idle.subscription.is_none());
         assert_ne!(rented.status, SEAT_AVAILABLE);
-        let public_subscription = rented.subscription.as_ref().unwrap();
-        assert!(!public_subscription.can_terminate_immediately);
-        assert!(public_subscription.termination_blocked_reason.is_none());
-        assert!(public_subscription.termination_id.is_none());
-        assert_eq!(
-            rented
-                .subscription
-                .as_ref()
-                .map(|subscription| subscription.renter_email.as_str()),
-            Some("renter-secret@example.com")
-        );
-        let public_json = serde_json::to_string(&catalog).expect("encode public catalog");
-        assert!(public_json.contains("renter-secret@example.com"));
+        assert!(rented.subscription.is_none());
+        let public_json = serde_json::to_string(&catalog).unwrap();
+        assert!(!public_json.contains("renter-secret@example.com"));
+        assert!(!public_json.contains("renterEmail"));
         assert!(!public_json.contains("mySubscriptions"));
     }
 
@@ -17133,14 +17334,11 @@ mod tests {
             .expect("public scope keeps the Share including occupied seats");
         assert_eq!(renter_share.seats.len(), 2);
         assert!(renter_share.seats.iter().all(|seat| !seat.can_rent));
-        assert_eq!(
+        assert!(
             renter_share
                 .seats
                 .iter()
-                .find(|seat| seat.id == seat_a)
-                .and_then(|seat| seat.subscription.as_ref())
-                .map(|subscription| subscription.renter_email.as_str()),
-            Some(renter.email.as_str())
+                .all(|seat| seat.subscription.is_none())
         );
         retain_public_catalog(&mut public);
         let mut public_share_ids = public
@@ -17376,6 +17574,8 @@ mod tests {
     #[test]
     fn rent_quote_offer_comparison_covers_every_frozen_term() {
         let quoted = RentQuoteSnapshot {
+            rental_v2: false,
+            plan: Default::default(),
             termination_policy: None,
             seat_id: "seat-terms".into(),
             listing_id: "listing-terms".into(),
@@ -18126,7 +18326,7 @@ mod tests {
             .await
             .unwrap();
         activate_subscription(&store, &subscription, Utc::now()).await;
-        let state=store.conn.lock().await.query_row("SELECT t.scope_id,t.token_allowance,t.token_budget FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=?1",params![subscription],|r|Ok(crate::models::ShareMarketEntitlement {
+        let state=store.conn.lock().await.query_row("SELECT t.scope_id,t.token_allowance,t.token_budget FROM market_share_trial_contracts t JOIN market_platform_contracts c ON c.id=t.contract_id WHERE c.product_ref=?1",params![subscription],|r|Ok(crate::models::ShareMarketEntitlement { rental_v2:false,addons:vec![],
             trial_scope_id:r.get(0)?,trial_token_allowance:Some(r.get(1)?),email:buyer.email.clone(),phase:crate::models::ShareMarketPhase::Trial,active:true,trial_token_limit:Some(r.get(2)?),trial_tokens_used:0,trial_value_allowance_usd_micros:None,trial_value_limit_usd_micros:None,trial_value_used_picos:"0".into(),usage_revision:0,usage_uncertain:false,applied_at_ms:Utc::now().timestamp_millis(),paid_started_at_ms:None
         })).unwrap();
         (store, owner, buyer, subscription, state)
@@ -19402,6 +19602,8 @@ mod tests {
             )
             .unwrap();
         let mut state = crate::models::ShareMarketEntitlement {
+            rental_v2: false,
+            addons: vec![],
             trial_scope_id: scope,
             trial_token_allowance: None,
             email: buyer.email.clone(),

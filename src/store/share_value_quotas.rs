@@ -268,7 +268,7 @@ fn decode_settings(raw: RawSettings) -> Result<PricingSettings, AppError> {
 
 /// Persisted window ids. These exact strings are stored keys; never derive them
 /// from `Debug` output.
-fn natural_window_id(period: ShareTokenPeriod, start: i64, end: Option<i64>) -> String {
+pub(crate) fn natural_window_id(period: ShareTokenPeriod, start: i64, end: Option<i64>) -> String {
     let name = match period {
         ShareTokenPeriod::Lifetime => "Lifetime",
         ShareTokenPeriod::Day => "Day",
@@ -276,6 +276,7 @@ fn natural_window_id(period: ShareTokenPeriod, start: i64, end: Option<i64>) -> 
         ShareTokenPeriod::SevenDays => "SevenDays",
         ShareTokenPeriod::CalendarMonth => "CalendarMonth",
         ShareTokenPeriod::ThirtyDays => "ThirtyDays",
+        ShareTokenPeriod::BillingMonth => "BillingMonth",
         ShareTokenPeriod::AccountReset => "AccountReset",
     };
     format!("{name}:{start}:{}", end.unwrap_or(0))
@@ -316,7 +317,7 @@ fn expected_window(grant: &ShareUserGrant, now: DateTime<Utc>) -> Result<Expecte
         id: natural_window_id(grant.policy.token_period, start, end),
     })
 }
-fn current_projection(
+pub(crate) fn current_projection(
     grant: &ShareUserGrant,
     status: &ValueQuotaStatus,
     now: DateTime<Utc>,
@@ -1291,6 +1292,14 @@ fn apply_watermark(
         .map_err(db_error)?;
     let mark = i64::try_from(status.usage_watermark)
         .map_err(|_| AppError::BadRequest("watermark out of range".into()))?;
+    // A new managed entitlement or trial -> paid phase can have the
+    // same calendar window with a lower watermark. The authenticated grant
+    // epoch above is the fence. Do not inherit the previous phase's cursor.
+    let old = old.filter(|(_, raw)| {
+        grant.manager != crate::models::ShareGrantManager::RouterShareMarket
+            || serde_json::from_str::<ValueQuotaStatus>(raw)
+                .is_ok_and(|old| old.policy_epoch == status.policy_epoch)
+    });
     let response = match old {
         Some((old_mark, _)) if old_mark > mark => {
             serde_json::json!({"ok":true,"usageWatermark":old_mark})

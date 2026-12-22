@@ -81,6 +81,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   const sellingKey = `share-market:selling:${actor}`;
   const { remembered: cachedCatalog } = useRememberedView<ShareMarketCatalog>(catalogKey);
   const { remembered: cachedListings } = useRememberedView<ShareMarketListing[]>(sellingKey);
+  const [directory,setDirectory]=React.useState<string|null>(null);
   const [catalog, setCatalog] = React.useState(cachedCatalog);
   const [ownedListings, setOwnedListings] = React.useState(cachedListings);
   const [canSell, setCanSell] = React.useState<boolean | null>(null);
@@ -129,7 +130,11 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   }, [needsSummary, summaryRefresh]);
 
   const load = React.useCallback(async (background = false) => {
-    if (workspace === "audit" || legacyRentals) return;
+    if (workspace === "audit" || legacyRentals || (workspace === "catalog" && directory == null)) {
+      setBusy(false);
+      setError("");
+      return;
+    }
     if (background && request.current) return;
     request.current?.abort();
     const controller = new AbortController();
@@ -143,10 +148,10 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
         setOwnedListings(listings);
         rememberView(sellingKey, listings);
       } else {
-        const next = await getShareMarketCatalog(controller.signal);
+        const next = await getShareMarketCatalog(controller.signal,directory ?? "");
         if (controller.signal.aborted) return;
         setCatalog(next);
-        rememberView(catalogKey, next);
+        if (directory==="page=1") rememberView(catalogKey, next);
       }
       setError("");
     } catch (reason) {
@@ -157,7 +162,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
         setBusy(false);
       }
     }
-  }, [catalogKey, legacyRentals, sellingKey, t, workspace]);
+  }, [catalogKey, directory, legacyRentals, sellingKey, t, workspace]);
 
   React.useEffect(() => {
     void load();
@@ -203,7 +208,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
   ];
 
   const moved = search.get("from") === "rentals" && !localSelection;
-  const directMine = authed && search.get("scope") === "mine";
+
   React.useEffect(() => {
     if (moved && authed) replaceCurrentSearch(next => next.delete("from"));
   }, [moved, authed]);
@@ -243,12 +248,13 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
         {error}
         {!catalog && workspace === "catalog" && <Button size="sm" variant="outline" onPress={refreshMarket}>{t("common.retry")}</Button>}
       </Alert> : null}
-      {workspace === "catalog" && !directMine && !catalog && !error ? <MarketLoading /> : null}
-      {workspace === "catalog" && (catalog || directMine || error) ? (
+      {workspace === "catalog" ? (
         <ClientShareMarketProvider catalog onChanged={onChanged}
-          key={JSON.stringify([search.get("scope"), search.get("subscriptionId")])}>
+          key={search.get("subscriptionId") || "catalog"}>
           <ShareMarketBuyerCatalog
             key={provider ?? "all"}
+            onDirectory={setDirectory}
+            waitingForCatalog={!catalog && !error}
             rememberCatalog={remember}
             refreshing={busy}
             onRefresh={refreshMarket}

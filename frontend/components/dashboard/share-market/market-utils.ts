@@ -132,6 +132,7 @@ const WINDOWS_PER_30_DAYS: Partial<Record<ShareTokenPeriod, readonly [bigint, bi
   week: [30n, 7n],
   sevenDays: [30n, 7n],
   calendarMonth: [1n, 1n],
+  billingMonth: [1n, 1n],
   thirtyDays: [1n, 1n],
 };
 

@@ -11,6 +11,13 @@ fn window(policy: &ShareUserPolicy, at: i64) -> Result<(i64, i64), AppError> {
     let day = 86_400_000;
     Ok(match policy.token_period {
         ShareTokenPeriod::Lifetime => (0, i64::MAX),
+        ShareTokenPeriod::BillingMonth => crate::market_common::billing_window(
+            policy
+                .token_period_anchor_at_ms
+                .ok_or_else(|| AppError::Internal("missing billing anchor".into()))?,
+            at,
+        )
+        .ok_or_else(|| AppError::Internal("invalid billing window".into()))?,
         ShareTokenPeriod::Day => {
             let s = d
                 .date_naive()

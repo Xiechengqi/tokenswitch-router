@@ -501,6 +501,12 @@ Server 要求:
 3. 普通用户编辑不得修改或删除 **仍为 active** 且 `manager=routerShareMarket` 的 grant。撤销后的 tombstone（`active=false`）保留作历史/用量 deprecated 标记，不再占用该邮箱；普通编辑可将同一邮箱写成新的 Manual `shareto`。不得把 tombstone 重新点亮为市场授权；再次出租仍只走 `managedGrant.upsert`。
 4. edit-ack(`POST /v1/shares/edit-ack`)成功后,Router 将订阅从 `grant_pending` 推进到 `active_free` 或 `active_postpaid`,或完成 revoke 后释放座位。
 
+#### Share 月租与加量包
+
+Router 在心跳能力中提供 `marketRentalV2`。Client 确认一次性试用能力、此独立能力与已启用的终止用量归档后，在 `supportedUserTokenPeriods` 加入 `billingMonth`。该周期仅用于市场月租，UTC 毫秒锚点取首次正式生效时间，短月取当月最后一天，后续恢复原日号。试用转正会更换锚点，连续续租保留锚点，付费中断后重新起算。
+
+新版合同的 `managedGrant.rentalV2` 和对应 `marketEntitlements[id].rentalV2` 为真。原协议省略新字段。加量操作沿用有序 upsert，附带 `addon` 并保持原授权策略。Client 在 `marketEntitlements[id].addons[]` 返回同一包，字段包括 `id`、`unit`、`base`、`amount`、`period`、`periodStartMs`、`endMs`、`appliedMs`、`used` 和 `settled`。数量为无符号十进制字符串，单位为 `tokens` 或 `picos`。下发时生效时间和用量为零、结算标志为假。已签名的授权快照决定是否扣款，最终用量确认后才能结算。详见 [月租套餐和加量](../share-market/rental-plans.md)。
+
 #### Share 立即退租的最终消费回执
 
 `shareTerminationV1` 是独立能力，不可从 reader v10 或 `marketTrialV1` 推断。heartbeat 的 capability 缓存仍须绑定 Router URL、installation，最多有效 300 秒。协商后，SQLite **committed** Server 才能在权威读取和常规 Share 同步中附 `terminationArchiveSinceMs`（UTC 毫秒）。归档起点是持久化能力的真实起点，不能回填到付费周期之前；旧 Router 必须省略该字段。该能力变化进入静态描述符指纹。发布顺序为 Router → Server，与普通设置补丁的升级顺序独立。
@@ -513,7 +519,7 @@ Server 要求:
 
 applied ACK 必须带 `terminationReceipt={terminationId,entitlementId,shareId,email,operationId,cutoffAtMs,periodStartMs,periodEndMs,revokedAtMs,archiveSinceMs,quotaUsedBeforePeriod,windows}`。`windows=[{startsAtMs,endsAtMs,used}]` 是不重叠且排序的执行额度窗口；累计额度使用付费周期边界。`used`、`quotaUsedBeforePeriod` 均为规范十进制字符串：Token 模式为数量，美元模式为已结算 USD picos，**都不是钱包金额**。前者只汇总本周期截止前正式付费的请求，后者是更早付费请求的累计消耗，用于累计额度的期初剩余额度。
 
-独立归档保留每次 admission 的 request、原 entitlement、邮箱、阶段、开始时间、修订及最终状态，不依赖有限展示日志或 Share 内 35 天保留窗口。必须排空所有原 entitlement 的请求，包括试用和截止附近竞态；USD 读取执行 ledger 的全部已结算尝试，缺价格／未结算／不确定不能当作零。只有具备最终失败且零消费凭据的未执行请求才能证明零值。
+独立归档保留每次 admission 的 request、原 entitlement、邮箱、阶段、开始时间、修订及最终状态，不依赖有限展示日志或 Share 内 38 天保留窗口。必须排空所有原 entitlement 的请求，包括试用和截止附近竞态；USD 读取执行 ledger 的全部已结算尝试，缺价格／未结算／不确定不能当作零。只有具备最终失败且零消费凭据的未执行请求才能证明零值。
 
 等待期间返回 rejected ACK，`errorCode=market_termination_pending,retryable=true`。这表示操作可能已在 Server 撤权，**不能**删除 Server 的原操作回放记录，或使 Router 改写同一 operation 的 expectedRevision。Router 保持原 pending edit 和 dispatched operation 重试；成功回执按原 installation、edit revision、operation、租约、计费区间验证并不可变落库。普通描述符缺 grant 或 Share 删除不能替代回执。Server 在活跃市场授权或该成功 ACK 未确认期间拒绝删除 Share，错误码 `tokenswitch_share_market_settlement_pending`。
 

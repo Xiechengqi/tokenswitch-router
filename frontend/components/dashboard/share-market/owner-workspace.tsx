@@ -4,6 +4,7 @@ import * as React from "react";
 import { ShareControlProgressDetails } from "./control-progress-details";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
 import { ProviderCommissionPreview } from "@/components/market/provider-commission-preview";
+import { changeShareRental } from "@/lib/api";
 import { Button, Modal } from "@heroui/react";
 import {
   Copy,
@@ -47,6 +48,9 @@ import {
   useQuotaActor,
 } from "@/components/dashboard/share-market/seat-value-quota";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
+import Link from "next/link";
+import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
+import { formatUnitsCentsDown } from "@/lib/market-wallet-money";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMarketTrialPolicy, type MarketTrialPolicy } from "@/lib/market-trial-policy";
 import {
@@ -117,6 +121,12 @@ import {
 type TFn = ReturnType<typeof useLocaleText>["t"];
 
 type SeatDraft = {
+  name:string;
+  quantity:number;
+  addonAmount:string;
+  addonPrice:string;
+  perPeriod:string;
+  capacity:string;
   parallelLimit: string;
   quotaUnit: QuotaUnit;
   resourceMetering: boolean;
@@ -170,6 +180,7 @@ class SeatDraftError extends Error {
 
 function emptySeat(periods: ShareTokenPeriod[] = TOKEN_PERIODS): SeatDraft {
   return {
+    name:"",quantity:1,addonAmount:"",addonPrice:"",perPeriod:"2",capacity:"10",
     parallelLimit: "",
     quotaUnit: "tokens",
     resourceMetering: false,
@@ -193,6 +204,11 @@ function seatDraft(seat: ShareMarketSeat): SeatDraft {
   const tokens = seat.trialTokenLimitOverride === undefined ? seat.trialTokenLimit : seat.trialTokenLimitOverride;
   const trialValue = seat.trialValueLimitUsdMicrosOverride === undefined ? seat.trialValueLimitUsdMicros : seat.trialValueLimitUsdMicrosOverride;
   return {
+    name:seat.plan?.name ?? "", quantity:1,
+    addonAmount:seat.plan?.addon ? microsToUsdInput(seat.plan.addon.amount) : "",
+    addonPrice:seat.plan?.addon ? (seat.plan.addon.priceMinor/100).toFixed(2) : "",
+    perPeriod:String(seat.plan?.addon?.perPeriod ?? 2),
+    capacity:String(seat.plan?.addon?.shareCapacity ?? 10),
     parallelLimit: seat.parallelLimit == null ? "" : String(seat.parallelLimit),
     quotaUnit: seat.valueQuota ? "usdEquivalent" : "tokens",
     resourceMetering: seat.valueQuota?.tariffPolicyId === "api-equivalent-v2",
@@ -271,7 +287,34 @@ function draftHasQuota(draft: SeatDraft) {
 
 function normalizedSeat(draft: SeatDraft, t: TFn): ShareMarketSeatInput {
   const seat = normalizedSeatTerms(draft, t);
+  seat.plan = { name: draft.name.trim() };
   if (!draft.paid) return seat;
+  if (
+    (draft.addonAmount.trim() || draft.addonPrice.trim()) &&
+    draftHasQuota(draft) &&
+    ["billingMonth", "day", "week"].includes(draft.tokenPeriod)
+  ) {
+    const quantity = parseUsdLimit(draft.addonAmount);
+    const priceMinor = Math.round(Number(draft.addonPrice) * 100);
+    const perPeriod = Number(draft.perPeriod),
+      shareCapacity = Number(draft.capacity);
+    if (
+      !quantity.ok ||
+      Number(quantity.micros) > 9e12 ||
+      !/^\d+(\.\d{1,2})?$/.test(draft.addonPrice) ||
+      priceMinor < 1 ||
+      priceMinor > 1e6 ||
+      !Number.isInteger(perPeriod) ||
+      perPeriod < 1 ||
+      perPeriod > 20 ||
+      !Number.isInteger(shareCapacity) ||
+      shareCapacity < perPeriod ||
+      shareCapacity > 400
+    ) {
+      throw new SeatDraftError("price", t("shareMarket.addon.invalid"));
+    }
+    seat.plan.addon = { amount: quantity.micros, priceMinor, perPeriod, shareCapacity };
+  }
   const forbidden = draft.termination.earlyTermination === "forbidden";
   const terminationRateBps = seatTerminationRateBps(draft.termination.terminationRate);
   if (terminationRateBps === undefined) {
@@ -412,7 +455,8 @@ function SeatFields({
   const readinessId = React.useId();
   const usdState = useMarketValueQuotaReadiness(shareId, draft.resourceMetering);
   const usdReady = usdState.readiness?.ready === true;
-  const periods = supportedPeriods?.length ? supportedPeriods : TOKEN_PERIODS;
+  const periods = (supportedPeriods?.length ? supportedPeriods : TOKEN_PERIODS).filter(p=>p!=="accountReset" && (draft.paid || p!=="billingMonth"));
+  const zh=locale.startsWith("zh");
   const patch = (value: Partial<SeatDraft>) => onChange({ ...draft, ...value });
   const invalid = (field: SeatDraftField) => validation.field === field;
   const describedBy = (field: SeatDraftField) => invalid(field) ? errorId : undefined;
@@ -427,6 +471,9 @@ function SeatFields({
     && effectiveTrialHours != null && effectiveTrialHours > 0 && effectiveTrialValue != null && effectiveTrialValue !== "0";
   return (
     <div className="grid min-w-0 gap-3">
+      <label className="grid gap-1 text-xs text-slate-700">{zh?"套餐名（可选）":"Plan name (optional)"}
+        <input className={fieldClass(false)} maxLength={40} disabled={disabled} value={draft.name} onChange={e=>patch({name:e.target.value})}/>
+      </label>
       {shareId ? (
         <div className="grid gap-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -434,7 +481,7 @@ function SeatFields({
             <div className="w-full sm:w-64">
               <QuotaUnitSwitch
                 value={draft.quotaUnit}
-                onChange={(quotaUnit) => patch({ quotaUnit })}
+                onChange={(quotaUnit) => patch({ quotaUnit, addonAmount: "", addonPrice: "" })}
                 usdDisabled={!usdReady}
                 disabled={disabled}
                 readinessId={readinessId}
@@ -492,12 +539,58 @@ function SeatFields({
         ) : null}
       </div>
       {usd ? <UsdSeatTerms parallelLimit={draft.parallelLimit} /> : null}
+      {draft.paid && draftHasQuota(draft) && draft.tokenPeriod === "lifetime" && (
+        <p className="text-xs text-amber-800">
+          {zh
+            ? "累计额度不会重置，此套餐无法自动续费。"
+            : "Lifetime allowances do not reset. Automatic renewal is disabled."}
+        </p>
+      )}
+      {draft.paid &&
+        draftHasQuota(draft) &&
+        periods.includes("billingMonth") &&
+        ["billingMonth", "day", "week"].includes(draft.tokenPeriod) && (
+          <details className="rounded-lg border border-slate-300 px-3 py-2">
+            <summary className="cursor-pointer text-sm font-medium">
+              {zh ? "按需加量（可选）" : "Optional add-on"}
+              {draft.addonPrice && " · $" + draft.addonPrice}
+            </summary>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              {(
+                [
+                  ["addonAmount", usd ? "USD" : zh ? "百万 Tokens" : "Million tokens"],
+                  ["addonPrice", zh ? "每包售价（$）" : "Price ($)"],
+                  ["perPeriod", zh ? "每人每账月限购" : "Per buyer per month"],
+                  ["capacity", zh ? "Share 同时在售包数上限" : "Share active pack cap"],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="grid gap-1 text-xs">
+                  {label}
+                  <input
+                    disabled={disabled}
+                    className={fieldClass(false)}
+                    inputMode="decimal"
+                    value={draft[key]}
+                    onChange={(e) => patch({ [key]: e.target.value })}
+                  />
+                </label>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-slate-600">
+              {zh
+                ? "数量和售价留空即关闭。先消耗套餐额度，加量包在付费账月结束时到期，余量按比例退款。"
+                : "Leave amount and price blank to disable. Base first. Unused value is refunded at the end of the paid month."}
+            </p>
+          </details>
+        )}
       <SegmentedControl
         value={draft.paid ? "paid" : "free"}
         onChange={(value) => {
           const paid = value === "paid";
           patch({
             paid,
+            tokenPeriod:paid ? (supportedPeriods?.includes("billingMonth") ? "billingMonth" : periods.includes("calendarMonth") ? "calendarMonth" : draft.tokenPeriod)
+              : draft.tokenPeriod==="billingMonth" ? "lifetime" : draft.tokenPeriod,
             ...(paid
               ? { serviceDurationMode: "permanent" as const }
               : !draft.serviceDurationTouched
@@ -653,7 +746,7 @@ export function ShareMarketAddListingDialog({
   onSaved: () => void;
   onReopenListing?: (listingId: string) => void;
 }) {
-  const { t } = useLocaleText();
+  const { locale,t } = useLocaleText();
   const [shares, setShares] = React.useState<ShareMarketOwnedShare[]>([]);
   const [shareId, setShareId] = React.useState("");
   const [seats, setSeats] = React.useState<SeatDraft[]>([emptySeat()]);
@@ -701,14 +794,19 @@ export function ShareMarketAddListingDialog({
   const seatErrors = seats.map((seat) => seatDraftValidation(seat, t, selected?.parallelLimit));
   const hasPaidSeat = seats.some((seat) => seat.paid);
   const paidReadiness = usePaidOfferReadiness(open && hasPaidSeat);
-  const formInvalid = seatErrors.some((validation) => !!validation.message) ||
-    (hasPaidSeat && paidReadiness.blocked);
+  const total = seats.reduce((n, s) => n + s.quantity, 0);
+  const parallel = seats.reduce(
+    (n, s) => n + s.quantity * (Number(s.parallelLimit) || Number(selected?.parallelLimit) || 0),
+    0,
+  );
+  const formInvalid =
+    total > 20 || seatErrors.some((validation) => !!validation.message) || (hasPaidSeat && paidReadiness.blocked);
   const save = async () => {
     if (!shareId || busy || formInvalid) return;
     setBusy(true);
     setError("");
     try {
-      await createShareMarketListing(shareId, seats.map((seat) => normalizedSeat(seat, t)));
+      await createShareMarketListing(shareId, seats.flatMap((seat) => Array.from({length:seat.quantity},()=>normalizedSeat(seat,t))));
       onOpenChange(false);
       onSaved();
     } catch (reason) {
@@ -762,14 +860,35 @@ export function ShareMarketAddListingDialog({
                       <div className="flex items-center justify-between gap-2">
                         <strong className="text-sm">{t("shareMarket.seat", { position: index + 1 })}</strong>
                         <div className="flex gap-1">
-                          <Button isIconOnly size="sm" variant="ghost" aria-label={t("shareMarket.copySeat")} isDisabled={busy || seats.length >= 20} onClick={() => setSeats((items) => [...items.slice(0, index + 1), { ...items[index] }, ...items.slice(index + 1)])}><Copy className="h-4 w-4" /></Button>
+                          <Button isIconOnly size="sm" variant="ghost" aria-label={t("shareMarket.copySeat")} isDisabled={busy || total >= 20}
+                            onClick={() => setSeats((items) => [
+                              ...items.slice(0, index + 1), { ...items[index], quantity: 1 }, ...items.slice(index + 1),
+                            ])}><Copy className="h-4 w-4" /></Button>
                           {seats.length > 1 ? <Button isIconOnly size="sm" variant="ghost" aria-label={t("common.delete")} isDisabled={busy} onClick={() => setSeats((items) => items.filter((_, itemIndex) => itemIndex !== index))}><X className="h-4 w-4" /></Button> : null}
                         </div>
                       </div>
+                      <label className="flex items-center gap-2 text-xs">
+                        {locale.startsWith("zh") ? "车位数" : "Seats"}
+                        <input
+                          type="number"
+                          min={1}
+                          max={20 - total + seat.quantity}
+                          className={cn(fieldClass(false), "w-20")}
+                          disabled={busy}
+                          value={seat.quantity}
+                          onChange={event => {
+                            const requested = Math.max(1, Math.floor(Number(event.target.value) || 1));
+                            const quantity = Math.min(20 - total + seat.quantity, requested);
+                            setSeats(items => items.map((s, i) => i === index ? { ...s, quantity } : s));
+                          }}
+                        />
+                      </label>
                       <SeatFields draft={seat} shareId={selected?.shareId} supportedPeriods={selected?.supportedUserTokenPeriods} disabled={busy} validation={seatErrors[index]} onChange={(next) => setSeats((items) => items.map((item, itemIndex) => itemIndex === index ? next : item))} />
                     </section>
                   ))}
-                  {seats.length < 20 ? <Button variant="outline" isDisabled={busy} onClick={() => setSeats((items) => [...items, emptySeat(selected?.supportedUserTokenPeriods)])}><Plus className="h-4 w-4" />{t("shareMarket.dialog.addSeat")}</Button> : null}
+                  <p className={cn("text-xs",total>20?"text-rose-800":"text-slate-700")}>{t("shareMarket.addon.stock",{count:total})}</p>
+                  {Number(selected?.parallelLimit)>0 && parallel>Number(selected?.parallelLimit) && <p className="text-xs text-amber-800">{locale.startsWith("zh")?"车位并发之和超过 Share 总并发，高峰时需排队。":"Seats share a smaller concurrency pool and may queue at peak demand."}</p>}
+                  {total < 20 ? <Button variant="outline" isDisabled={busy} onClick={() => setSeats((items) => [...items, emptySeat(selected?.supportedUserTokenPeriods)])}><Plus className="h-4 w-4" />{t("shareMarket.dialog.addSeat")}</Button> : null}
                 </div>
                 {hasPaidSeat ? <PaidOfferReadinessNotice readiness={paidReadiness} /> : null}
               </>
@@ -1357,6 +1476,13 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
       });
     }
 
+    if (subscription?.status==="active_prepaid" && subscription.cyclePriceMinor) {
+      const blocked=!subscription.renewalBlocked;
+      const label=blocked ? (locale.startsWith("zh")?"停止续租":"Stop renewal") : (locale.startsWith("zh")?"允许续租":"Allow renewal");
+      compact.push({key:"renewal",label,onClick:()=>setConfirm({title:label,label,tone:"warning",
+        description:locale.startsWith("zh")?"本期租用不变。停止续租会取消已预约的换档，恢复后需租客自行开启续费。":"The current term remains active. Stopping renewal cancels reservations. Buyers must opt in again.",
+        run:()=>changeShareRental(subscription.id,"seller-renewal",{blocked})})});
+    }
     if (subscription?.canForceRevoke) {
 
       destructive.push(
@@ -1506,7 +1632,7 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
                   attention && "bg-rose-50/60",
                 )}
               >
-                <td className="px-3 py-2 font-semibold tabular-nums">#{seat.position}</td>
+                <td className="px-3 py-2 font-semibold tabular-nums">{seat.plan?.name} #{seat.position}</td>
                 <td className="px-2 py-2 text-slate-500">
                   <div className="grid gap-1">
                     <span>{seatStatusLabel(seat, t)}</span>
@@ -1626,7 +1752,8 @@ export function ShareMarketOwnerWorkspace({
   onInteractionChange?: (active: boolean) => void;
   showHeading?: boolean;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
+  const zh = locale.startsWith("zh");
   const actor = useQuotaActor();
   const [addOpen, setAddOpen] = React.useState(false);
   const [families, setFamilies] = React.useState<ShareProviderCategory[]>([]);
@@ -1660,6 +1787,7 @@ export function ShareMarketOwnerWorkspace({
         const reopenable = reopenableListingSeats(listing).length;
         const remaining = listingClosedRentalSeats(listing).length;
         const attention = attentionShareIds.has(listing.id);
+        const stats = listing.sellerStats;
         return (
           <MarketShareCard
             key={listing.id}
@@ -1678,6 +1806,19 @@ export function ShareMarketOwnerWorkspace({
                     {counts.attention ? <span className="font-medium text-rose-700">{t("account.share.seatsAttention")} · {counts.attention}</span> : null}
                   </p>
                 ) : null}
+                {stats && (stats.months > 0 || stats.packs > 0 || Number(stats.deliveredUnits) > 0) && (
+                  <details className="px-1.5 py-1 text-xs text-slate-700" data-no-row-drawer onClick={(event) => event.stopPropagation()}>
+                    <summary className="cursor-pointer py-1 font-medium">
+                      {zh ? "累计履约" : "Delivered"} {formatUnitsCentsDown(stats.deliveredUnits, "$", locale)}
+                    </summary>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 py-1 tabular-nums">
+                      <span>{zh ? "月租账期" : "Paid months"} {stats.months}</span>
+                      <span>{zh ? "加量成交" : "Add-ons"} {stats.packs} · {"$" + (stats.packSalesMinor / 100).toFixed(2)}</span>
+                      <span>{zh ? "月租及加量退款" : "Monthly and add-on refunds"} {formatUnitsCentsDown(stats.refundUnits, "$", locale)}</span>
+                      <span>{zh ? "履约佣金" : "Commission"} {formatUnitsCentsDown(stats.commissionUnits, "$", locale)}</span>
+                    </div>
+                  </details>
+                )}
                 {renderListingActions(listing)}
               </>
             )}
@@ -1720,7 +1861,14 @@ export function ShareMarketOwnerWorkspace({
                     {active.length ? <span className="ml-1.5 tabular-nums text-slate-400">{active.length}</span> : null}
                   </h3>
                 )}
-                trailing={addShareButton(hasListings ? "outline" : "primary")}
+                trailing={(
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link href={PROVIDER_ACCESS_HREF} className="button button--outline h-9 whitespace-nowrap">
+                      {zh ? "租用权限" : "Rental access"}
+                    </Link>
+                    {addShareButton(hasListings ? "outline" : "primary")}
+                  </div>
+                )}
               />
               {attention.length ? (
                 // Owner to-dos used to sit inside "Closed", which owners read as an archive.

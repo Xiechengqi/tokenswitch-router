@@ -88,7 +88,7 @@ pub(crate) fn reject_invalid_reply_tx(
     let Some((id, subscription_id, action)) = operation else {
         return Ok(());
     };
-    if action == "upsert" {
+    if action == "upsert" && rentals::operation(conn, &id)?.is_none() {
         if let Some(record) = subscription_record(conn, &subscription_id)? {
             return quarantine_invalid_effective_grant_tx(
                 conn,
@@ -152,6 +152,8 @@ pub(super) fn retry_patch_tx(
             saved.operation_id == operation_id
                 && saved.operation_id == fresh.operation_id
                 && saved.entitlement_id == fresh.entitlement_id
+                && saved.rental_v2 == fresh.rental_v2
+                && saved.addon == fresh.addon
                 && saved.share_sequence == fresh.share_sequence
                 && saved.action == fresh.action
                 && saved.email.eq_ignore_ascii_case(&fresh.email)
@@ -175,6 +177,16 @@ pub(super) fn block_unreplayable_tx(
     now: &str,
 ) -> Result<(), AppError> {
     const REASON: &str = "control_retry_evidence_missing";
+    // An ambiguous pack must never revoke the user's original paid seat.
+    if rentals::operation(conn, operation_id)?.is_some() {
+        conn.execute(
+            "UPDATE share_control_operations SET status='rejected', dead_lettered_at=?2,
+            last_error_code=?3,next_attempt_at=NULL,updated_at=?2 WHERE id=?1 AND status='pending'",
+            params![operation_id, now, REASON],
+        )
+        .map_err(map_db("isolate unverifiable Share add-on"))?;
+        return Ok(());
+    }
     let record = subscription_record(conn, subscription_id)?
         .ok_or_else(|| AppError::Internal("unreplayable Share subscription is missing".into()))?;
     if action == "upsert" {

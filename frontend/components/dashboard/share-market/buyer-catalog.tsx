@@ -10,13 +10,15 @@ import * as React from "react";
 import Link from "next/link";
 import { Alert, Button, Drawer, toast } from "@heroui/react";
 import { MessageCircle, Settings2 } from "lucide-react";
+import { readShareCheckoutRecovery } from "@/lib/share-checkout-recovery";
+import { useQuotaActor } from "./seat-value-quota";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientChat } from "@/components/chat/client-chat";
 import { ProviderContactsList } from "@/components/common/provider-contacts";
 import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
-import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCard, MarketShareCardMetric, listingCardId } from "./market-share-card";
+import { MARKET_SHARE_CARD_GRID_CLASS, MarketShareCard, MarketShareCardMetric, listingCardId, listingSuccessRate } from "./market-share-card";
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
 import { ListingPricingCard } from "./listing-pricing-card";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
@@ -24,12 +26,13 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getShareMarketRentedListings } from "@/lib/api";
 import { shareMarketTenantHref } from "@/lib/dashboard-nav";
 import type { MessageKey } from "@/lib/i18n";
-import type { MarketEligibility, ShareMarketCatalog, ShareMarketListing, ShareProviderCategory, ShareMarketSeat } from "@/lib/types";
+import type { MarketEligibility, ShareMarketCatalog, ShareMarketListing, ShareProviderCategory, ShareMarketSeat, ShareView } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { formatSeatPrice, formatSeatQuota, isSeatIdle, marketProviderStatusView, subscriptionStatusKey } from "./market-utils";
 import {
   catalogOwnerOptions,
   filterMarketListings,
+  groupPlans,
   isImmediatelyRentable,
   listingMatchesFamily,
   MARKET_CATALOG_PAGE_SIZE,
@@ -53,6 +56,7 @@ import { ShareCard } from "../share-card";
 import { ShareEditDialog } from "../share-edit-dialog";
 import { ShareConnectDialog } from "../share-connect-dialog";
 import { SeatDiscountNote } from "./seat-value-quota";
+import { RentalQuotaPanel } from "./rental-quota";
 import { MarketListingFilters } from "./market-listing-filters";
 import { MarketPagination } from "./market-pagination";
 import { useShareSeatCheckout, type ShareCheckoutSeat } from "./share-seat-checkout";
@@ -71,6 +75,7 @@ const rentReasonKeys = {
   runtime_syncing: "shareMarket.blockReason.runtime_syncing",
   share_expired: "shareMarket.blockReason.share_expired",
   share_upgrade_required: "shareMarket.blockReason.share_upgrade_required",
+  ledger_unavailable: "shareMarket.blockReason.ledger_unavailable",
   share_tokens_exhausted: "shareMarket.blockReason.share_tokens_exhausted",
   model_unavailable: "shareMarket.blockReason.model_unavailable",
   app_unavailable: "shareMarket.blockReason.app_unavailable",
@@ -113,7 +118,7 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
 }) {
   const { t } = useLocaleText();
   const choices = seatsToChoose(offers);
-  const rentCount = offers.filter(({ action }) => isImmediatelyRentable(action)).length;
+  const rentCount = offers.filter(({ action }) => isImmediatelyRentable(action)).reduce((n,o)=>n+(o.seat.stock??1),0);
   const singleChoice = choices.length === 1 ? choices[0] : undefined;
   const status = rentCount
     ? t("shareMarket.catalog.rentableSeats", { count: rentCount })
@@ -126,6 +131,7 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
     <MarketShareCard
       workspace="catalog"
       listing={listing}
+      displaySeats={(choices.length ? choices : offers).map(o => o.seat)}
       focused={focused}
       rented={!!listing.viewerSubscriptionId}
       onOpen={onOpen}
@@ -140,7 +146,7 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
             <Button size="sm" variant="primary" className="h-9" isDisabled={busy}
               onPress={() => singleChoice ? onAction(singleChoice) : onOpen()}>
               {singleChoice ? seatActionLabel(singleChoice, t) : t("shareMarket.catalog.chooseSeat")}
-              {singleChoice && listing.seats.length > 1 ? ` #${singleChoice.seat.position}` : null}
+              {singleChoice && (singleChoice.seat.stock ?? 1) === 1 && listing.seats.length > 1 ? ` #${singleChoice.seat.position}` : null}
             </Button>
           ) : null}
         </div>
@@ -159,25 +165,28 @@ function SeatChoice({ offer, selected, onSelect }: { offer: SeatOffer; selected:
         "grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-2.5 rounded-lg border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         selected ? "border-sky-400 bg-sky-50" : "border-input hover:bg-slate-50",
       )}>
-      <span className="text-xs font-semibold tabular-nums text-slate-600">#{seat.position}</span>
+      <span className="max-w-28 break-words text-xs font-semibold tabular-nums text-slate-600">{seat.plan?.name || "#"+seat.position}{(seat.stock??1)>1 && " × "+seat.stock}</span>
       <span className="min-w-0 text-xs">
         <strong className={ready ? "text-emerald-700" : action === "approval" ? "text-amber-800" : "text-slate-600"}>
           {ready ? t("shareMarket.available") : action === "approval" ? t("shareMarket.catalog.approvalRequired")
             : isSeatIdle(seat) ? rentBlockReason(seat.rentBlockReason, t) : t("shareMarket.occupied")}
         </strong>
         <span className="mt-1 block text-slate-600">
-          {t("shareMarket.parallelShort", { value: seat.parallelLimit == null ? "∞" : seat.parallelLimit })}
+          {t("shareMarket.parallelShort", { value: seat.effectiveParallelLimit ?? seat.parallelLimit ?? "∞" })}
           {" · "}
           {seatQuota(seat, locale, t)}
         </span>
         <SeatDiscountNote seat={seat} />
+        {seat.plan?.addon && <span className="mt-0.5 block text-slate-700">
+          {locale.startsWith("zh") ? "支持按需加量" : "Add-ons available"} · {"$" + (seat.plan.addon.priceMinor / 100).toFixed(2)}
+        </span>}
         <span className="mt-0.5 block text-slate-500">
           {seat.pricingModel === "prepaid_calendar_month"
             ? t("shareMarket.serviceDuration.monthlyManaged")
             : seat.serviceDurationDays == null
               ? t("shareMarket.serviceDuration.permanent")
               : t("shareMarket.serviceDuration.daysValue", { count: seat.serviceDurationDays })}
-          {!seat.isFree && seat.trialHours != null ? ` · ${t("shareMarket.dialog.trialHours")} ${seat.trialHours}` : ""}
+          {!seat.isFree && seat.trialHours != null ? ` · ${t("shareMarket.dialog.trialHours")} ${seat.viewerTrialSeconds == null ? seat.trialHours : Number((seat.viewerTrialSeconds/3600).toFixed(2))}` : ""}
         </span>
       </span>
       <strong className="text-sm tabular-nums">{formatSeatPrice(seat, locale, t("shareMarket.free"), t("market.day"))}</strong>
@@ -187,6 +196,8 @@ function SeatChoice({ offer, selected, onSelect }: { offer: SeatOffer; selected:
 
 export function ShareMarketBuyerCatalog({
   catalog,
+  onDirectory,
+  waitingForCatalog,
   authed,
   focusedShareId,
   marketProviderId,
@@ -199,6 +210,8 @@ export function ShareMarketBuyerCatalog({
   onRefresh = onChanged,
 }: {
   catalog: ShareMarketCatalog;
+  onDirectory?: (query: string | null) => void;
+  waitingForCatalog?: boolean;
   authed: boolean;
   focusedShareId?: string;
   marketProviderId?: string;
@@ -212,6 +225,8 @@ export function ShareMarketBuyerCatalog({
 }) {
   const { locale, t } = useLocaleText();
   const { session } = useAuth();
+  const login = useQuotaActor();
+  const checkoutScope = authed && session?.user?.id ? session.user.id + ":" + login : "";
   const chat = useClientChat();
   const [query, setQuery] = React.useState("");
   const [owners, setOwners] = React.useState<string[]>([]);
@@ -234,6 +249,41 @@ export function ShareMarketBuyerCatalog({
   });
   const mine = authed && (selection ?? (!focusedShareId && !marketProviderId && rememberedMine));
   const leases = useShareRentals(mine, rentals.revision);
+  React.useEffect(() => {
+    if (authed && !scopeReady) return;
+    if (mine) {
+      onDirectory?.(null);
+      return;
+    }
+    // A deep link and checkout recovery may reference stock beyond page one.
+    if (focusedShareId || (checkoutScope && readShareCheckoutRecovery(checkoutScope))) {
+      onDirectory?.("");
+      return;
+    }
+    const filters = new URLSearchParams({ page: String(page) });
+    if (marketProviderId) filters.set("provider", marketProviderId);
+    if (families.length) filters.set("families", families.join(","));
+    if (owners.length) filters.set("owners", owners.join(","));
+    if (query.trim()) filters.set("q", query.trim());
+    if (rentableOnly) filters.set("rentable", "true");
+    if (sort !== "recommended") filters.set("sort", sort);
+    const timer = window.setTimeout(() => onDirectory?.(filters.toString()), query ? 200 : 0);
+    return () => window.clearTimeout(timer);
+  }, [
+    authed,
+    scopeReady,
+    checkoutScope,
+    focusedShareId,
+    mine,
+    marketProviderId,
+    families,
+    owners,
+    query,
+    rentableOnly,
+    sort,
+    page,
+    onDirectory,
+  ]);
   React.useEffect(() => {
     if (mine && leases.ready) scrollToRentalHistory("share-rental-history");
   }, [mine, leases.ready]);
@@ -267,6 +317,8 @@ export function ShareMarketBuyerCatalog({
     onPurchased: order => {
       setSelected(null);
       setRecent(order.shareId);
+      setFamilies([]);
+      setQuery("");
       setMine(true);
       rentals.retry();
       toast.success(t(order.state === "ready" ? "shareRent.receipt.ready" : "shareRent.receipt.pending"));
@@ -281,7 +333,7 @@ export function ShareMarketBuyerCatalog({
     },
   });
   const { busySeatId, error, setError } = checkout;
-  const interacting = checkout.interactionActive || !!accessTarget;
+  const interacting = mine || checkout.interactionActive || !!accessTarget;
   React.useEffect(() => {
     onInteractionChange?.(interacting);
     return () => onInteractionChange?.(false);
@@ -289,7 +341,7 @@ export function ShareMarketBuyerCatalog({
 
   const offersByListing = React.useMemo(() => new Map<string, SeatOffer[]>(catalog.listings.map((listing) => [
     listing.id,
-    listing.seats.map((seat) => ({ seat, action: shareSeatBuyerAction(listing, seat, authed) })),
+    groupPlans(listing.seats).map((seat) => ({ seat, action: shareSeatBuyerAction(listing, seat, authed) })),
   ])), [authed, catalog.listings]);
   const rentableSeats = React.useCallback((listing: ShareMarketListing) =>
     offersByListing.get(listing.id)?.filter(({ action }) => isImmediatelyRentable(action)).map(({ seat }) => seat) ?? [],
@@ -301,7 +353,15 @@ export function ShareMarketBuyerCatalog({
   const filtered = React.useMemo(() => sortCatalogListings(
     matching.filter((listing) => listingMatchesFamily(listing, families)), rentableSeats, sort, catalog.recommendationMode,
   ), [catalog.recommendationMode, families, matching, rentableSeats, sort]);
-  const paged = paginateListings(filtered, page, MARKET_CATALOG_PAGE_SIZE);
+  const directory = catalog.directory;
+  const paged = directory
+    ? {
+        items: providerListings,
+        page: directory.page,
+        total: directory.total,
+        pageCount: Math.max(1, Math.ceil(directory.total / directory.limit)),
+      }
+    : paginateListings(filtered, page, MARKET_CATALOG_PAGE_SIZE);
   const focusedCatalogListing = catalog.listings.find((listing) => listing.shareId === focusedShareId);
   const rentalListing = focusedRental?.shareId === focusedShareId ? focusedRental?.listing : undefined;
   const detail = catalog.listings.find((listing) => listing.id === selected?.listingId)
@@ -350,8 +410,8 @@ export function ShareMarketBuyerCatalog({
   }, [filtered, focusedCatalogListing, focusedShareId, openListing, rentalListing, setMine]);
 
   React.useEffect(() => {
-    setPage((current) => Math.min(current, paged.pageCount));
-  }, [paged.pageCount]);
+    if (!directory) setPage((current) => Math.min(current, paged.pageCount));
+  }, [directory,paged.pageCount]);
 
   const act = (listing: ShareMarketListing, offer: SeatOffer) => {
     setError("");
@@ -371,6 +431,7 @@ export function ShareMarketBuyerCatalog({
   };
 
   if (authed && !scopeReady) return null;
+  if (!mine && waitingForCatalog) return <p role="status" className="py-12 text-center text-sm text-slate-600">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
       {!mine && marketProviderId ? (
@@ -381,19 +442,20 @@ export function ShareMarketBuyerCatalog({
       ) : null}
       {/* Retain the last snapshot between tabs, polling only in Mine. */}
       <DashboardDataProvider enabled={mine}>
-        <MarketListingFilters
+        <BuyerFilters rentalIds={mine && leases.ready && !leases.failed ? new Set(leases.active.keys()) : rentedIds}
           refreshButton={<CatalogRefreshButton busy={refreshing} onRefresh={() => {
             if (authed) rentals.retry();
             onRefresh();
           }} />}
-          mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); } } : undefined}
+          mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); }, all: () => {setMine(false); setPage(1);} } : undefined}
+          directory={mine ? undefined : directory}
           listings={providerListings}
           matchingListings={matching}
           families={families}
           query={query}
           owners={owners}
-          ownerOptions={catalogOwnerOptions(providerListings)}
-          onFamiliesChange={(next) => { setMine(false); setRecent(""); setFamilies(next); setPage(1); }}
+          ownerOptions={directory ? directory.owners.map(label=>({label,value:label.toLowerCase()})) : catalogOwnerOptions(providerListings)}
+          onFamiliesChange={(next) => { setRecent(""); setFamilies(next); setPage(1); }}
           onQueryChange={(next) => { setQuery(next); setPage(1); }}
           onOwnersChange={(next) => { setOwners(next); setPage(1); }}
           rentableOnly={rentableOnly}
@@ -408,13 +470,13 @@ export function ShareMarketBuyerCatalog({
           <Alert status="warning">{t("shareMarket.catalog.focusUnavailable")}</Alert>
         ) : null}
         {mine && <>
-          <RentedShares ids={rentedIds} model={leases} recent={recent} onChanged={onChanged} />
+          <RentedShares families={families} query={query} ids={rentedIds} model={leases} recent={recent} onChanged={onChanged} />
           <ShareRentalHistory model={leases} onChanged={() => { rentals.retry(); return onChanged(); }} />
         </>}
       </DashboardDataProvider>
       {mine ? null : paged.items.length ? (
         <>
-          <p aria-live="polite" className="text-xs tabular-nums text-slate-600">{t("shareMarket.catalog.listingCount", { count: filtered.length })}</p>
+          <p aria-live="polite" className="text-xs tabular-nums text-slate-600">{t("shareMarket.catalog.listingCount", { count: paged.total })}</p>
           <div className={MARKET_SHARE_CARD_GRID_CLASS}>
             {paged.items.map((listing) => <ListingCard key={listing.id} listing={listing} offers={offersByListing.get(listing.id) ?? []}
               focused={focusedShareId === listing.shareId} busy={!!busySeatId}
@@ -467,6 +529,10 @@ export function ShareMarketBuyerCatalog({
                     {showDiagnostics ? (
                       <div className="grid min-w-0 gap-3 pt-3">
                         <dl className="grid grid-cols-2 gap-2">
+                          <MarketShareCardMetric
+                            label={locale.startsWith("zh") ? "近 24 小时成功率" : "24h success"}
+                            value={listingSuccessRate(detail, locale) + " · " + (detail.performance.outcomeCount ?? 0)}
+                          />
                           <MarketShareCardMetric label="TTFT" value={detail.performance.averageTtftMs == null ? "-" : `${(detail.performance.averageTtftMs / 1_000).toFixed(2)}s`} />
                           <MarketShareCardMetric label="TPS" value={detail.performance.averageTps == null ? "-" : detail.performance.averageTps.toFixed(1)} />
                         </dl>
@@ -527,7 +593,45 @@ export function ShareMarketBuyerCatalog({
   );
 }
 
-function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
+function mineMatches(s: ShareView, query: string) {
+  const fields = [
+    s.shareName,
+    s.subdomain,
+    s.ownerEmail,
+    s.description,
+    s.appType,
+    s.upstreamProvider?.providerName,
+    s.upstreamProvider?.providerType,
+    ...(s.upstreamProvider?.models ?? []),
+    ...Object.values(s.appProviders ?? {}).flatMap((rows) =>
+      (rows ?? []).flatMap((p) => [p.name, p.providerType, p.subscriptionLevel]),
+    ),
+    ...Object.values(s.appRuntimes ?? {}).flatMap((r) => [r?.providerName, r?.providerType, ...(r?.models ?? [])]),
+  ];
+  return fields.join(" ").toLowerCase().includes(query.trim().toLowerCase());
+}
+
+function BuyerFilters({
+  rentalIds,
+  ...props
+}: React.ComponentProps<typeof MarketListingFilters> & { rentalIds: Set<string> }) {
+  const { data } = useDashboardData();
+  const rows = (data?.shares ?? []).filter((s) => rentalIds.has(s.shareId));
+  return props.mine?.selected ? (
+    <MarketListingFilters
+      {...props}
+      listings={rows}
+      matchingListings={rows.filter((s) => mineMatches(s, props.query))}
+      rentableOnly={false}
+    />
+  ) : (
+    <MarketListingFilters {...props} />
+  );
+}
+
+function RentedShares({ families, query, ids: fallbackIds, model, recent, onChanged }: {
+  families: ShareProviderCategory[];
+  query: string;
   model: ReturnType<typeof useShareRentals>;
   ids: Set<string>;
   recent: string;
@@ -543,7 +647,8 @@ function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
     const lease = model.active.get(id);
     return lease && needsRentalAttention(lease) ? 2 : Number(id === recent);
   };
-  const shares = (data?.shares ?? []).filter(share => ids.has(share.shareId))
+  const rented = (data?.shares ?? []).filter(share => ids.has(share.shareId));
+  const shares = rented.filter(share => listingMatchesFamily(share, families) && mineMatches(share, query))
     .sort((a, b) => rank(b.shareId) - rank(a.shareId));
   const connect = shares.find(share => share.shareId === connectId && canConnectShare(share)) ?? null;
   const view = shares.find(share => share.shareId === viewId) ?? null;
@@ -564,6 +669,9 @@ function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
     {!recent && !ids.size && !resolving && model.ready && !model.failed && !rentals.failed && !error && (
       <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareMarket.catalog.mineEmpty")}</p>
     )}
+    {!resolving && rented.length > 0 && !shares.length && (
+      <p role="status" className="py-6 text-center text-sm text-slate-600">{t("shareMarket.catalog.empty")}</p>
+    )}
     {shares.length > 0 && <div className={MARKET_SHARE_CARD_GRID_CLASS}>
       {shares.map(share => {
         const lease = model.active.get(share.shareId);
@@ -571,6 +679,7 @@ function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
           onOpen={item => setViewId(item.shareId)} onEdit={item => setViewId(item.shareId)}
           onConnect={item => setConnectId(item.shareId)}
           rentalFooter={lease && <div data-no-row-drawer className="flex min-w-0 flex-wrap items-center justify-between gap-1 border-t border-slate-200 pt-2">
+            <RentalQuotaPanel shareId={share.shareId} lease={lease} onChanged={onChanged}/>
             <div className="grid min-w-0 flex-1 gap-0.5 text-[11px] text-slate-600">
               <span className="font-semibold text-slate-900">{rentalPrice(lease, locale, t)}</span>
               <span>{rentalTermText(lease, locale, t)}</span>
@@ -583,13 +692,13 @@ function RentedShares({ ids: fallbackIds, model, recent, onChanged }: {
       })}
     </div>}
     {!resolving && <>
-      {[...model.active.values()].filter(lease => !shares.some(s => s.shareId === lease.shareId)
+      {[...model.active.values()].filter(lease => !rented.some(s => s.shareId === lease.shareId)
         && !rentals.entries.some(item => item.shareId === lease.shareId)).map(lease =>
         <div key={lease.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-input p-3 text-sm">
           <span className="min-w-0 flex-1 break-all">{lease.subdomain || lease.shareId} · {t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
           <Button size="sm" variant="outline" onPress={() => rentals.open({ shareId: lease.shareId, subscriptionId: lease.id })}>{t("onboard.manage")}</Button>
         </div>)}
-      <ClientShareRecoveryCards rentalsOnly knownShareIds={shares.map(share => share.shareId)} />
+      <ClientShareRecoveryCards rentalsOnly knownShareIds={rented.map(share => share.shareId)} />
     </>}
     <ShareEditDialog share={view} onClose={() => setViewId("")} onSaved={async () => { await refresh(); await onChanged(); }} />
     <ShareConnectDialog share={connect} open={!!connect} onOpenChange={open => { if (!open) setConnectId(""); }} />

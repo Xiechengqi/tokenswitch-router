@@ -75,6 +75,44 @@ export function listingMatchesFamily(
     || providerCategory(listing.providerIdentity) === family;
 }
 
+/** Keep a real seat ID for the quote. Hidden inventory never changes
+ * the price, eligibility or personalized trial of the representative. */
+export function groupPlans(seats: ShareMarketSeat[]) {
+  const grouped = new Map<string, ShareMarketSeat>();
+  for (const s of seats) {
+    const key = !isIdle(s)
+      ? s.id
+      : JSON.stringify([
+          s.plan,
+          s.pricingModel,
+          s.cyclePriceMinor,
+          s.dailyRateMinor,
+          s.currency,
+          s.serviceDurationDays,
+          s.parallelLimit,
+          s.effectiveParallelLimit,
+          s.tokenPeriod,
+          s.tokenLimit,
+          s.valueQuota,
+          s.trialHours,
+          s.trialTokenLimit,
+          s.trialValueLimitUsdMicros,
+          s.viewerTrialSeconds,
+          s.viewerTrial,
+          s.terminationTerms,
+          s.canRent,
+          s.rentBlockReason,
+          s.eligibility,
+          s.publiclyAvailable,
+          s.rentPrerequisitesMet,
+        ]);
+    const match = grouped.get(key);
+    if (match) match.stock = (match.stock ?? 1) + 1;
+    else grouped.set(key, { ...s, stock: 1 });
+  }
+  return [...grouped.values()];
+}
+
 export function listingMatchesQuery(
   listing: Pick<
     ShareMarketListing,
@@ -133,7 +171,10 @@ export function catalogOwnerOptions(
   );
 }
 
-export function listingFamilyTabs(listings: ShareMarketListing[], matchingListings = listings) {
+export function listingFamilyTabs(
+  listings: Pick<ShareMarketListing, "providerIdentity">[],
+  matchingListings = listings,
+) {
   return PROVIDER_CATEGORY_ORDER.map((value) => ({
     value,
     count: matchingListings.filter((listing) => listingMatchesFamily(listing, value)).length,
@@ -169,7 +210,7 @@ function listingSortValue(listing: ShareMarketListing, seats: ShareMarketSeat[],
     case "recommended":
       return rankEnabled && listing.rankState === "ranked" ? listing.rankPosition ?? Number.POSITIVE_INFINITY : Number.POSITIVE_INFINITY;
     case "idle":
-      return -seats.length;
+      return -seats.reduce((n,s)=>n+(s.stock??1),0);
     case "price":
       return listingLowestDailyRate({ seats });
     case "discount":

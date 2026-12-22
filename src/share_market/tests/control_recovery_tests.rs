@@ -469,7 +469,7 @@ async fn recovery_progress_is_private_and_distinguishes_retry_drain_and_operator
         assert_eq!(view.control_progress.unwrap().stage, "retry_scheduled");
     }
     let outsider = session("outsider", "outsider@example.com");
-    let mut public = subscription_view(
+    let public = subscription_view(
         &conn,
         record.clone(),
         Some(&outsider),
@@ -478,15 +478,20 @@ async fn recovery_progress_is_private_and_distinguishes_retry_drain_and_operator
     )
     .unwrap();
     assert!(public.control_progress.is_none());
-    let private =
-        subscription_view(&conn, record.clone(), Some(&buyer), &HashSet::new(), None).unwrap();
-    public.control_progress = private.control_progress;
-    redact_public_subscription(&mut public);
     assert!(
-        serde_json::to_value(public)
+        catalog_subscription_records(
+            &conn,
+            &outsider.user_id,
+            ShareMarketCatalogScope::Public,
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        catalog_subscription_records(&conn, &buyer.user_id, ShareMarketCatalogScope::Public, None)
             .unwrap()
-            .get("controlProgress")
-            .is_none()
+            .is_empty()
     );
     conn.execute("UPDATE share_control_operations SET status='dispatched',last_error='final consumption evidence pending' WHERE id=?1", params![operation]).unwrap();
     assert_eq!(

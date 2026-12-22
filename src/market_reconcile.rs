@@ -39,6 +39,7 @@ const CRITICAL_CODES: &[&str] = &[
     "wallet_projection_mismatch",
     "provider_liability_mismatch",
     "period_unfulfilled_mismatch",
+    "share_addon_mismatch",
     "journal_unsealed",
     "credited_topup_missing_evidence",
     "paid_payout_missing_evidence",
@@ -160,7 +161,13 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
         return Ok(true);
     }
     let broken_share:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_market_terminations t ON t.id=c.object_id WHERE c.status='open' AND c.code='share_termination_evidence_mismatch' AND {predicate} AND ?1 IS NOT NULL)"),params![id],|r|r.get(0)).map_err(db_error("check Share termination finance scope"))?;
-    if broken_share {
+    let broken_addon:bool=conn.query_row(&format!(
+        "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+           JOIN share_addon_orders o ON o.id=c.object_id
+           JOIN (SELECT id AS contract_id,buyer_user_id,provider_user_id FROM market_platform_contracts) t ON t.contract_id=o.contract_id
+           WHERE c.status='open' AND c.code='share_addon_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
+        ),params![id],|r|r.get(0)).map_err(db_error("check add-on finance scope"))?;
+    if broken_share || broken_addon {
         return Ok(true);
     }
     let (sql, subject): (&str, Option<&str>) = match scope {
@@ -346,6 +353,10 @@ fn critical_case_still_failed_tx(
                 || available != -summary.available_units
                 || held != -summary.withdrawal_held_units)
         }
+        ("share_addon_mismatch", "addon") => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_addon_finance_mismatches WHERE id=?1)
+             OR NOT EXISTS(SELECT 1 FROM share_addon_orders WHERE id=?1)",
+            params![object_id], |r| r.get(0)).map_err(db_error("recheck Share add-on")),
         ("period_unfulfilled_mismatch", "period") => {
             let projection = conn
                 .query_row(
@@ -819,6 +830,15 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
         opened += case_tx(conn, "period_unfulfilled_mismatch", "period", &id, now)?;
     }
 
+    for id in fair_ids_tx(
+        conn,
+        "share_addons",
+        "SELECT id FROM share_addon_finance_mismatches",
+        vec![],
+        now,
+    )? {
+        opened += case_tx(conn, "share_addon_mismatch", "addon", &id, now)?;
+    }
     let mismatched_topups = fair_ids_tx(
         conn,
         "credited_topups",

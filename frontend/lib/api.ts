@@ -1859,8 +1859,8 @@ export async function checkClientTunnelSubdomainAvailability(subdomain: string, 
   return parseJson<ClientTunnelSubdomainAvailability>(response);
 }
 
-export async function getShareMarketCatalog(signal?: AbortSignal) {
-  return fetchShareMarketCached<ShareMarketCatalog>("/v1/share-market/listings", signal);
+export async function getShareMarketCatalog(signal?: AbortSignal, query = "") {
+  return fetchShareMarketCached<ShareMarketCatalog>("/v1/share-market/listings" + (query ? "?" + query : ""), signal);
 }
 
 export async function getShareMarketOwnedListings(signal?: AbortSignal) {
@@ -2002,7 +2002,7 @@ export async function rentShareMarketSeat(
   quoteId: string,
   idempotencyKey: string,
   autoRenew = false,
-  afterTrial: "continue" | "end" = "continue",
+  afterTrial: "continue" | "end" | "now" = "continue",
 ) {
   const actor = readAuthState();
   return parseJson<{ ok: true; replayed: boolean } & ShareRentalOrderStatus>(
@@ -2109,6 +2109,21 @@ export async function getShareCatalog(shareId: string, refresh: boolean, signal:
   return parseJson<import("./share-catalog").ShareCatalog>(
     await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/models`, {
       method: refresh ? "POST" : "GET", cache: "no-store", signal,
+    }),
+  );
+}
+
+export async function shareRentalQuotas(signal: AbortSignal) {
+  return parseJson<import("./types").RentalQuota[]>(
+    await authFetch("/v1/share-market/me/quotas", { signal, cache: "no-store" }),
+  );
+}
+
+export async function changeShareRental(id: string, action: "activate" | "addons" | "change-plan" | "seller-renewal", body: object) {
+  return parseJson<{ ok?: boolean; id?: string }>(
+    await authFetch(`/v1/share-market/subscriptions/${encodeURIComponent(id)}/${action}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(25_000),
     }),
   );
 }

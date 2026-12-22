@@ -108,7 +108,12 @@ fn wallet_renewal_view_tx(
 ) -> Result<WalletRenewalView, AppError> {
     let mut view = conn
         .query_row(
-            "SELECT id, product_kind, billing_model, cycle_price_minor, renewal_policy, status,
+            "SELECT id, product_kind, billing_model,
+                COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
+                    JOIN share_market_seats seat ON seat.id=change.seat_id
+                    WHERE contract.product_kind='share' AND change.subscription_id=contract.product_ref
+                      AND change.offer_revision=seat.offer_revision),cycle_price_minor),
+                renewal_policy, status,
                 (SELECT period_end FROM market_platform_periods
                  WHERE contract_id = contract.id AND sequence = contract.current_period_sequence),
                 trial_seconds_remaining
@@ -161,6 +166,11 @@ fn set_wallet_renewal_tx(
     {
         return Err(AppError::Conflict(
             "this contract cannot change renewal policy".into(),
+        ));
+    }
+    if request.auto_renew && crate::share_market::rentals::blocked(conn, contract_id)? {
+        return Err(AppError::Conflict(
+            "This Share plan does not support renewal".into(),
         ));
     }
     if request.auto_renew {
@@ -561,7 +571,10 @@ fn due_funding_claims_tx(
     let mut statement = conn
         .prepare(
             "SELECT c.id, c.billing_model, c.status, c.renewal_policy,
-                    c.daily_rate_minor, c.cycle_price_minor,
+                    c.daily_rate_minor, COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
+                        JOIN share_market_seats seat ON seat.id=change.seat_id
+                        WHERE c.product_kind='share' AND change.subscription_id=c.product_ref
+                          AND change.offer_revision=seat.offer_revision), c.cycle_price_minor),
                     c.trial_seconds_remaining, c.current_period_sequence,
                     c.last_evaluated_at, c.updated_at, c.renewal_priority,
                     c.paid_started_at, COALESCE(h.remaining_units, 0),
@@ -2853,6 +2866,19 @@ pub(crate) fn renew_monthly_contract_tx(
     if period_status != "closed" || previous_end > at {
         return Ok(false);
     }
+    if crate::share_market::rentals::blocked(conn, contract_id)? {
+        mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
+        return Ok(false);
+    }
+    use crate::share_market::rentals::RenewalPrice;
+    let price = match crate::share_market::rentals::renewal_price(conn, contract_id, price, at)? {
+        RenewalPrice::Ready(price) => price,
+        RenewalPrice::WaitForSuspension => return Ok(false),
+        RenewalPrice::Invalid => {
+            mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
+            return Ok(false);
+        }
+    };
     // A stopped worker or funding gap is never retroactively sold as service.
     // Restart the paid calendar month when funds are actually captured.
     let start = if status == "active" && (at - previous_end).num_seconds() <= 20 {
@@ -2986,6 +3012,13 @@ pub(crate) fn renew_monthly_contract_tx(
         ],
     )
     .map_err(db_error("advance monthly contract"))?;
+    crate::share_market::rentals::renew(
+        conn,
+        contract_id,
+        start > previous_end,
+        &start.to_rfc3339(),
+        now,
+    )?;
     Ok(true)
 }
 
@@ -3004,7 +3037,10 @@ pub(crate) fn queue_funding_reminders_tx(
     let renewals = {
         let mut statement = conn
             .prepare(
-                "SELECT c.id, c.buyer_user_id, c.cycle_price_minor, p.period_end
+                "SELECT c.id, c.buyer_user_id, COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
+                        JOIN share_market_seats seat ON seat.id=change.seat_id
+                        WHERE c.product_kind='share' AND change.subscription_id=c.product_ref
+                          AND change.offer_revision=seat.offer_revision), c.cycle_price_minor), p.period_end
                  FROM market_platform_contracts c
                  JOIN market_platform_periods p
                    ON p.contract_id = c.id AND p.sequence = c.current_period_sequence

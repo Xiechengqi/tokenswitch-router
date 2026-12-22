@@ -152,6 +152,7 @@ function currentGrantTokens(grant: ShareUserGrant): number {
     case "calendarMonth":
       return usage.calendarMonth?.tokensUsed ?? 0;
     case "sevenDays":
+    case "billingMonth":
     case "thirtyDays":
       return usage.anchored?.period === grant.policy.tokenPeriod
         ? usage.anchored.tokensUsed ?? 0

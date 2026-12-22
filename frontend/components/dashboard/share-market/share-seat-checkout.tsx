@@ -69,6 +69,7 @@ function offersTrialOnly(quote: ShareMarketRentQuote) {
 
 /** What the buyer agrees to. A refreshed quote that keeps these is the same deal. */
 function termsFingerprint(quote: ShareMarketRentQuote) {
+  if (quote.termsVersion) return quote.termsVersion;
   const o = quote.offer;
   return JSON.stringify([
     o.pricingModel, o.dailyRateMinor ?? null, o.cyclePriceMinor ?? null, o.serviceDurationDays ?? null,
@@ -238,7 +239,7 @@ export function useShareSeatCheckout({
   }, [rentTarget?.quote.id, step, unknown]);
 
   const trialOnlyFor = (target: RentTarget | null) => !!target && offersTrialOnly(target.quote) && afterTrial === "end";
-  const autoRenewFor = (target: RentTarget | null) => !!target && target.quote.offer.pricingModel === "prepaid_calendar_month" && !trialOnlyFor(target);
+  const autoRenewFor = (target: RentTarget | null) => !!target && target.quote.offer.pricingModel === "prepaid_calendar_month" && !trialOnlyFor(target) && !(target.quote.offer.tokenPeriod === "lifetime" && (target.quote.offer.tokenLimit != null || target.quote.offer.valueQuota));
   const confirmRent = async () => {
     if (flight.current || (!rentTarget && !pending.current)) return;
     const current = guard();
@@ -262,7 +263,7 @@ export function useShareSeatCheckout({
       quoteId: target!.quote.id,
       idempotencyKey: target!.idempotencyKey,
       autoRenew: autoRenewFor(target) && rentAutoRenew,
-      ...(trialOnly ? { afterTrial: "end" as const } : offersTrialOnly(target!.quote) ? { afterTrial: "continue" as const } : {}),
+      ...(trialOnly ? { afterTrial: "end" as const } : offersTrialOnly(target!.quote) ? { afterTrial } : {}),
     };
     if (!saveShareCheckoutRecovery(scope, request, request)) { setError(t("shareCheckout.storageError")); return; }
     pending.current = request;
@@ -375,9 +376,9 @@ export function useShareSeatCheckout({
   const quotaSummary = offer
     ? t(offer.valueQuota ? "shareMarket.rentConfirm.quotaSummaryUsd" : "shareMarket.rentConfirm.quotaSummary", {
       // A USD-equivalent seat runs at most USD_SEAT_PARALLEL_CAP requests at once.
-      parallel: offer.valueQuota
+      parallel: rentTarget?.quote.effectiveParallelLimit ?? (offer.valueQuota
         ? Math.min(offer.parallelLimit ?? USD_SEAT_PARALLEL_CAP, USD_SEAT_PARALLEL_CAP)
-        : offer.parallelLimit == null ? t("common.unlimited") : offer.parallelLimit,
+        : offer.parallelLimit == null ? t("common.unlimited") : offer.parallelLimit),
       tokens: formatSeatQuota(offer, locale, t("common.unlimited"), (period) => t(`shareMarket.period.${period}`), (amount) => t("shareMarket.quota.usdAmount", { amount })),
     })
     : "";
@@ -391,7 +392,7 @@ export function useShareSeatCheckout({
   // What happens, in order.
   const timeline: string[] = [];
   if (offer && rentTarget) {
-    const trial = rentTarget.quote.trialSecondsRemaining > 0 && !isFree;
+    const trial = rentTarget.quote.trialSecondsRemaining > 0 && afterTrial !== "now" && !isFree;
     if (isFree) timeline.push(t("shareRent.step.free"));
     else if (trial) {
       timeline.push(t("shareRent.step.trialNow", { hours: trialHours, budget: trialAllowance }));
@@ -416,7 +417,7 @@ export function useShareSeatCheckout({
   const confirmLabel = unknown ? t("shareCheckout.retry")
     : isFree ? t("shareRent.action.free")
     : trialOnly ? t("shareRent.action.trialOnly")
-    : rentTarget && rentTarget.quote.trialSecondsRemaining > 0 ? t("shareRent.action.trial")
+    : rentTarget && afterTrial !== "now" && rentTarget.quote.trialSecondsRemaining > 0 ? t("shareRent.action.trial")
     : offer?.pricingModel === "prepaid_calendar_month" ? t("shareRent.action.pay", { amount: cyclePrice })
     : t("shareRent.action.rent");
   const topupAmount = funding ? suggestedTopupAmount(funding.shortfallUnits) : null;
@@ -478,17 +479,28 @@ export function useShareSeatCheckout({
                   </strong>
                   <span className="shrink-0 text-xs text-muted-foreground">{termSummary}</span>
                 </div>
-                <p className="truncate text-sm font-medium" title={appsSummary}>{appsSummary}</p>
-                <p className="truncate text-xs text-muted-foreground" title={quotaSummary}>{quotaSummary}</p>
+                <p className="break-words text-sm font-medium">{[offer.plan?.name, appsSummary].filter(Boolean).join(" · ")}</p>
+                <p className="text-xs text-slate-700">{quotaSummary}</p>
+                {offer.plan?.addon && (
+                  <p className="text-xs leading-5 text-slate-700">
+                    {locale.startsWith("zh") ? "可选加量" : "Optional add-on"} · {offer.valueQuota
+                      ? formatUsdLimit(offer.plan.addon.amount)
+                      : formatTokenMillions(Number(offer.plan.addon.amount), locale) + " Tokens"}
+                    {" · "}{formatMarketPrice(offer.plan.addon.priceMinor, locale)} · {locale.startsWith("zh")
+                      ? "每账月限购 " + offer.plan.addon.perPeriod + " 包，按库存供应。到期未用部分按比例退回平台余额。"
+                      : "Up to " + offer.plan.addon.perPeriod + " per paid month, subject to stock. Unused value returns to your wallet at expiry."}
+                  </p>
+                )}
               </section>
 
               {trialChoice ? (
                 <fieldset className="grid gap-2" disabled={busy || unknown}>
                   <legend className="mb-2 text-xs font-medium text-muted-foreground">{t("shareRent.mode.label")}</legend>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid gap-2 sm:grid-cols-3">
                     {([
                       ["end", t("shareRent.mode.trialOnly"), t("shareRent.mode.trialOnlyHint", { hours: trialHours })],
                       ["continue", t("shareRent.mode.continue"), t("shareRent.mode.continueHint", { price })],
+                      ["now", t("shareRent.mode.now"), t("shareRent.mode.skip", { price })],
                     ] as const).map(([value, label, hint]) => (
                       <label
                         key={value}

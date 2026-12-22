@@ -1368,6 +1368,7 @@ export function ShareUserLimitsTable({
     sevenDays: t("dashboard.userLimit.periodSevenDays"),
     calendarMonth: t("dashboard.userLimit.periodMonth"),
     thirtyDays: t("dashboard.userLimit.periodThirtyDays"),
+    billingMonth: t("shareMarket.period.billingMonth"),
   };
   const grantByEmail = React.useMemo(() => {
     const map = new Map<string, ShareUserGrant>();

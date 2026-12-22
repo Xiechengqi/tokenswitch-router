@@ -570,6 +570,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (174, include_str!("../schema/0174_freehand_agent_layer.sql")),
     (175, include_str!("../schema/0175_model_route_strategy.sql")),
     (176, include_str!("../schema/0176_share_favorites.sql")),
+    (177, include_str!("../schema/0177_share_rental_plans.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1477,7 +1478,8 @@ mod tests {
     // Migration 165 adds Free Share policy, user blocks and events.
     // Migration 172 adds Client lifecycle operations and pending file cleanup.
     // Migration 173 adds the Share request health evidence table.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 355;
+    // Migration 177 adds Share plan reservations, add-on orders and quota reminders.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 358;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -1771,6 +1773,19 @@ mod tests {
             .unwrap();
         apply(&conn).unwrap();
         apply(&conn).unwrap();
+        // New rental capabilities must not opt a pre-existing contract into
+        // a different accounting protocol or enable purchases after upgrade.
+        assert!(
+            conn.query_row(
+                "SELECT seat.plan_json='{}' AND sub.plan_json='{}' AND sub.rental_v2=0
+                AND sub.quota_anchor IS NULL AND sub.renewal_blocked=0
+             FROM share_market_seats seat JOIN share_market_subscriptions sub ON sub.seat_id=seat.id
+             WHERE sub.id='sub'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
         assert_eq!(conn.query_row("SELECT token_limit,trial_token_limit,offer_revision,value_limit_usd_micros,updated_at FROM share_market_seats WHERE id='seat'", [],
             |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).unwrap(), (1234,500,7,None,"before".into()));
         assert_eq!(conn.query_row("SELECT token_limit,offer_revision,value_limit_usd_micros,value_pricing_revision,updated_at FROM share_market_subscriptions WHERE id='sub'", [],

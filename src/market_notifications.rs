@@ -187,6 +187,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "钱包余额即将不足",
     },
     NotificationKind {
+        kind: "share_quota_low",
+        mandatory: false,
+        subject_en: "Less than 20% of the Share allowance remains",
+        subject_zh: "Share 本期剩余额度不足 20%",
+    },
+    NotificationKind {
+        kind: "share_quota_exhausted",
+        mandatory: false,
+        subject_en: "Share allowance exhausted",
+        subject_zh: "Share 本期额度已用尽",
+    },
+    NotificationKind {
         kind: "renewal_upcoming_shortfall",
         mandatory: false,
         subject_en: "Upcoming renewal needs funds",
@@ -739,6 +751,20 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if matches!(
+        item.event_kind.as_str(),
+        "share_quota_low" | "share_quota_exhausted"
+    ) {
+        let name = item.payload["share"].as_str().unwrap_or("Share");
+        let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!(
+                "{name} · {subject_zh} / {subject_en}\n\n{}/share-market/?scope=mine&subscriptionId={id}",
+                dashboard.trim_end_matches('/')
+            ),
+        );
+    }
     if item.event_kind == "commission_policy_changed" {
         let rate = item
             .payload
