@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Switch } from "@heroui/react";
+import { Button, Switch } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { OPERATION_LABELS, type ShareOperation } from "@/lib/share-capabilities";
@@ -67,16 +67,21 @@ function CodexBillingSummary({ billing, zh }: { billing: readonly CodexBilling[]
 }
 
 export function GrantCapabilityFields({
-  shareId, revision, email, request, selected, reconfirm, quota, zh, disabled, onChange, onReconfirm,
+  shareId, revision, activePricingRevision, email, request, selected, reconfirm, quota, zh, disabled, onChange, onReconfirm,
 }: {
   shareId?: string; revision?: number; email: string; request: GrantCapabilityRequest;
+  activePricingRevision?: string | null;
   selected: readonly ShareOperation[]; reconfirm: readonly ShareOperation[];
   quota: "tokens" | "usd" | "unlimited"; zh: boolean; disabled?: boolean;
   onChange: (operations: ShareOperation[]) => void; onReconfirm: (operation: ShareOperation) => void;
 }) {
   const { t } = useLocaleText();
   const login = useLoginContextKey();
-  const key = shareId && revision != null && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? JSON.stringify([login, shareId, revision, email]) : "";
+  // The quota readiness poll sees a newly active tariff without a Share edit.
+  const pricingKey = quota === "usd" ? activePricingRevision ?? "" : null;
+  const key = shareId && revision != null && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    ? JSON.stringify([login, shareId, revision, email, pricingKey])
+    : "";
   const [attempt, setAttempt] = React.useState(0);
   const [result, setResult] = React.useState<{ key: string; preview?: GrantCapabilityPreview }>();
   React.useEffect(() => {
@@ -97,13 +102,25 @@ export function GrantCapabilityFields({
     .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false, usdAvailable: undefined, codexBilling: undefined }))];
   if (preview?.ready && !preview.unavailable && rows.length === 0 && !selected.length) return null;
   const unavailable = !!current && (!preview?.ready || preview.unavailable);
+  const recheck = () => { setResult(undefined); setAttempt(a => a + 1); };
+  const needsPricingCheck = quota === "usd" && reportedRows.some(row => row.codexBilling?.some(
+    entry => !entry.storeScope && (entry.status === "price" || entry.status === "verification"),
+  ));
   return (
     <fieldset className="min-w-0 space-y-2 border-t border-border pt-3 sm:col-span-2">
       <legend className="pr-2 text-xs font-medium">{t("dashboard.grantMedia.title")}</legend>
       {!current && <p role="status" className="text-xs text-muted-foreground">{t("dashboard.grantMedia.loading")}</p>}
       {unavailable && <p role="status" className="text-xs">{t("dashboard.grantMedia.unavailable")}{" "}
-        <button className="underline" type="button" onClick={() => { setResult(undefined); setAttempt(a => a + 1); }}>{t("common.retry")}</button>
+        <button className="underline" type="button" onClick={recheck}>{t("common.retry")}</button>
       </p>}
+      {!unavailable && needsPricingCheck && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {activePricingRevision && <span>{t("dashboard.grantMedia.billing.recheckHint")}</span>}
+          <Button type="button" size="sm" variant="outline" className="h-9" isDisabled={disabled} onPress={recheck}>
+            {t("dashboard.userLimit.value.readiness.retry")}
+          </Button>
+        </div>
+      )}
       {rows.map(row => {
         const available = (quota === "usd" ? row.usdAvailable : undefined) ?? row.available;
         const enabled = selected.includes(row.operation);

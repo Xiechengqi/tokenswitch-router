@@ -27,11 +27,16 @@ const saved = {
   "b@example.com": { email: "b@example.com", role: "shareto", active: true, revision: 6, policy: { tokenLimit: 1000000, allowedOperations: [] } },
 };
 let situation = "normal";
+let imagesPriced = false;
 async function preview(shareId, input) {
   if (situation === "offline" || situation === "offlineSaved") throw new Error("Unreachable");
   return {
     displayVersion: 3, shareId, subject: input.subject, configRevision: input.expectedConfigRevision, ready: true, unavailable: false,
-    rows: situation === "usd" ? [
+    rows: situation === "images" ? ["image.generate", "image.edit"].map(operation => ({
+      operation, available:true,selected:false,needsReconfirm:false,usdAvailable:imagesPriced,
+      codexBilling:["claude","codex"].map(app=>({app,binding:"a".repeat(64),routes:[],
+        status:imagesPriced ? "ready" : "price", boundedDefaults:imagesPriced})),
+    })) : situation === "usd" ? [
       {operation: op, available: true, selected: false, needsReconfirm: false, usdAvailable: true,
         codexBilling: [{app:"codex",binding:"a".repeat(64),status:"ready",boundedDefaults:true,routes:["gpt-6.2-sol · http"]}]},
       {operation:"tool.file_search",available:true,selected:false,needsReconfirm:false,usdAvailable:false,
@@ -57,6 +62,11 @@ function Harness() {
     cancel: t("common.cancel"),
   });
   const [revision,setRevision] = React.useState(1);
+  const [tariff,setTariff] = React.useState("old");
+  window.changePrices = (ready, next) => {
+    imagesPriced = ready;
+    if (next) setTariff(next);
+  };
   const [selected,setSelected] = React.useState([]);
   const [reconfirm,setReconfirm] = React.useState([]);
   window.loadScenario = name => {
@@ -67,7 +77,8 @@ function Harness() {
   };
   return <main className="mx-auto grid max-w-lg gap-4 p-4">
     <GrantCapabilityFields shareId="share" revision={revision} email={email} request={preview}
-      selected={selected} reconfirm={reconfirm} quota={situation === "usd" ? "usd" : "tokens"} zh={false} onChange={setSelected}
+      selected={selected} reconfirm={reconfirm} activePricingRevision={tariff}
+      quota={situation === "usd" || situation === "images" ? "usd" : "tokens"} zh={false} onChange={setSelected}
       onReconfirm={operation => setReconfirm([operation])} />
     <button type="button" onClick={async () => {
       const draft = {...saved, [email]: {...saved[email], reconfirmOperations: reconfirm,policy:{...saved[email].policy,allowedOperations:selected}}};
@@ -194,6 +205,30 @@ try {
     await page.setViewportSize({width,height:750});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   }
+  // The quota readiness poll observes an activation without changing the Share revision.
+  await page.evaluate(() => window.loadScenario("images"));
+  const generate = page.getByRole("switch", { name: "Image generation" });
+  const edit = page.getByRole("switch", { name: "Image editing" });
+  const recheck = page.getByRole("button", { name: "Check again" });
+  await generate.waitFor();
+  assert.equal(await generate.isDisabled(), true);
+  assert.equal(await edit.isDisabled(), true);
+  await page.evaluate(() => window.changePrices(true, "active"));
+  const verified = page.getByText("Default rates verified", { exact: false }).first();
+  await verified.waitFor({timeout: 4000});
+  assert.equal(await generate.isEnabled(), true);
+  assert.equal(await edit.isEnabled(), true);
+  assert.equal(await generate.isChecked(), false);
+  await generate.press("Space");
+  await page.evaluate(() => window.changePrices(false, "withdrawn"));
+  await recheck.waitFor({timeout: 4000});
+  assert.equal(await generate.isChecked(), true);
+  assert.equal(await edit.isDisabled(), true);
+  await page.evaluate(() => window.changePrices(true));
+  await recheck.click();
+  await verified.waitFor({timeout: 4000});
+  assert.equal(await generate.isChecked(), true);
+  assert.equal(await edit.isEnabled(), true);
   const defaults = { enabled: true, imageOutput: "200000000000", imageReference: "100000000000", webSearch: "30000000000", fileSearch: "10000000000" };
   const priceState = { revision: 2, settings: { models: {}, exactAliases: {}, codexDefaults: defaults }, recommendedCodexDefaults: defaults };
   let saved;
