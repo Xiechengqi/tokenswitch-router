@@ -14,6 +14,7 @@ import { codexAccessConfig } from "@/lib/agent-access";
 import { ApiError, getZenTestProbes, recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import { buildShareProbeCurl, codexImageTestModelLabel, zenTestChoices } from "@/lib/share-model-probe";
+import { allowedChatImageModel, type resolveImageTest } from "@/lib/share-onboarding";
 import { imageTestResult } from "@/lib/share-image-test";
 import { loadZenCliCatalog, zenClaudeCodeCommand, zenCodexCliCommand, ZenCliCatalogError, type ZenCliApp, type ZenCliCatalog } from "@/lib/zen-cli";
 import { openShareLocalTest, SHARE_LOCAL_TEST_ORIGIN, shareLocalTestUnavailable } from "@/lib/share-local-test";
@@ -185,7 +186,7 @@ function InlineCopyButton({ value, t }: { value: string; t: TFn }) {
 type TestState = "idle" | "running" | "done" | "error";
 
 export function ShareConnectionTestRow({
-  autoImageModel,
+  initialImage,
   share,
   app,
   apiToken,
@@ -198,7 +199,7 @@ export function ShareConnectionTestRow({
   accountId,
 }: {
   share: ShareView;
-  autoImageModel?: string;
+  initialImage?: ReturnType<typeof resolveImageTest>;
   app: TestApp;
   apiToken: string;
   baseUrl: string;
@@ -216,7 +217,9 @@ export function ShareConnectionTestRow({
   const [errorMsg, setErrorMsg] = React.useState("");
   const [refreshState, setRefreshState] = React.useState<TestState>("idle");
   const [refreshMsg, setRefreshMsg] = React.useState("");
-  const [operation, setOperation] = React.useState<TestOperation>(autoImageModel ? "codex_chat_auto" : "text");
+  const [operation, setOperation] = React.useState<TestOperation>(initialImage?.operation ?? "text");
+  const [imageModel, setImageModel] = React.useState(initialImage?.model);
+  const modelListId = React.useId();
   const [recoveryState, setRecoveryState] = React.useState<TestState>("idle");
   const [recoveryMsg, setRecoveryMsg] = React.useState("");
   const [localConfirmation, setLocalConfirmation] = React.useState<string | null>(null);
@@ -277,11 +280,23 @@ export function ShareConnectionTestRow({
       if (!controller.signal.aborted) setLoadingChoices(false);
     }
   };
-  const images = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled)?.codexImagePolicy : undefined;
+  const bound = app === "codex" ? share.appProviders?.codex?.find(p => p.id === share.bindings?.codex && p.enabled) : undefined;
+  const images = bound?.codexImagePolicy;
+  const policies = [runtime?.modelPolicy, bound?.modelPolicy];
+  const fixed = policies.find(p => p?.mode === "single")?.upstreamModel;
+  const permitted = (id: string) => allowedChatImageModel(id, ...policies);
+  const suggestions = images ? Array.from(new Set([
+    probe?.wireModel,
+    ...(bound?.models ?? []).map(m => m.actualModel),
+    ...(runtime?.models ?? []).map(m => m.actualModel),
+    ...policies.flatMap(policy => policy?.mode === "passthrough" && policy.requestFilter?.mode === "allowlist"
+      ? policy.requestFilter.models : []),
+  ].filter((id): id is string => !!id && permitted(id)))) : [];
   const isImageTest = operation.startsWith("codex_");
   const expectedProviderId = isImageTest ? share.bindings?.codex : undefined;
   const chatModel = operation === "codex_chat_auto" || operation === "codex_chat_image"
-    ? autoImageModel ?? probe?.wireModel : undefined;
+    ? fixed ?? imageModel ?? probe?.wireModel ?? "" : undefined;
+  const invalidChat = chatModel !== undefined && !permitted(chatModel);
   const imageTestModel = isImageTest && images
     ? codexImageTestModelLabel(operation, images, share.codexImageTestModel, probe, chatModel)
     : undefined;
@@ -334,7 +349,7 @@ export function ShareConnectionTestRow({
     if (
       !canExecute ||
       !isBound ||
-      (operation === "text" && !probe) ||
+      invalidChat || (operation === "text" && !probe) ||
       testState === "running"
     ) return;
     setTestState("running");
@@ -347,6 +362,7 @@ export function ShareConnectionTestRow({
         zenProbeId: choice?.id,
         chatModel,
         expectedProviderId,
+        expectedImagePolicy: isImageTest ? images : undefined,
         imagePreview: isImageTest || undefined,
         timeoutMs: isImageTest ? 180000 : 30000,
       });
@@ -368,7 +384,7 @@ export function ShareConnectionTestRow({
       }
       setTestState("error");
     }
-  }, [canExecute, isBound, probe, choice, testState, share.shareId, app, operation, chatModel, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
+  }, [canExecute, isBound, probe, choice, testState, share.shareId, app, operation, chatModel, invalidChat, images, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
 
   const runUsageRefresh = React.useCallback(async () => {
     if (!canExecute || !isBound || refreshState === "running") return;
@@ -517,7 +533,7 @@ export function ShareConnectionTestRow({
             <Button
               size="sm"
               variant="outline"
-              isDisabled={running || (operation === "text" && !probe)}
+              isDisabled={running || invalidChat || (operation === "text" && !probe)}
               onClick={running ? undefined : isImageTest ? () => setImageConfirmation(localIdentity) : runTest}
             >
               {running ? (
@@ -596,6 +612,21 @@ export function ShareConnectionTestRow({
             app={app} model={runtime.modelPolicy.upstreamModel.replace(/\([^()]+\)$/, "").trim()}
             shareId={share.shareId} providerId={share.bindings[app]} isCurrentActor={isCurrentActor} />
         )}
+      {chatModel !== undefined && images && <div className="grid gap-1 text-xs text-slate-700">
+        <label htmlFor={modelListId + "-input"}>{t(fixed ? "dashboard.images.fixed" : "dashboard.images.model")}</label>
+        <input id={modelListId + "-input"} value={chatModel} list={modelListId} readOnly={!!fixed} disabled={running} maxLength={128}
+          aria-describedby={invalidChat ? modelListId + "-error" : undefined}
+          aria-invalid={invalidChat} className="h-9 w-full min-w-0 rounded-lg border border-input bg-white px-3 text-sm text-slate-900 read-only:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onChange={event => {
+            setImageModel(event.target.value);
+            setImageConfirmation(undefined);
+            setResult(null);
+            setErrorMsg("");
+            setTestState("idle");
+          }}/>
+        <datalist id={modelListId}>{suggestions.map(model => <option value={model} key={model}/>)}</datalist>
+        {invalidChat && <span id={modelListId + "-error"} role="alert" className="text-red-700">{t("dashboard.images.invalidModel")}</span>}
+      </div>}
       {isImageTest && images && <p className="text-xs leading-5 text-slate-600">
         {imageTestModel && <><span className="break-all font-mono text-slate-900">{imageTestModel}</span>{" · "}</>}
         {t(operation === "codex_chat_auto" ? "dashboard.images.autoHint" : "dashboard.images.testHint")}

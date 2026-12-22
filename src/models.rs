@@ -2379,6 +2379,8 @@ pub struct ImageSummary {
     pub height: Option<u32>,
     pub bytes: Option<u64>,
     pub is_test: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub spec_mismatch: bool,
     pub upstream_request_id: Option<String>,
     pub subscription_credits: Option<String>,
@@ -2404,11 +2406,26 @@ impl ImageSummary {
                 self.trigger.as_str()
             ),
             ("api", "images" | "images-bridge", "api")
-                | ("chat", "http" | "ws", "auto" | "explicit")
+                | ("chat", "http" | "ws", "auto" | "explicit" | "observed")
         ) && matches!(
             self.status.as_str(),
             "declared" | "pending" | "completed" | "unused" | "unknown" | "cancelled" | "failed"
         ) && matches!(self.action.as_str(), "edit" | "generate" | "auto")
+            && self.reason.as_deref().is_none_or(|v| {
+                matches!(
+                    v,
+                    "missing_permission"
+                        | "missing_value_quota"
+                        | "missing_price"
+                        | "missing_evidence"
+                        | "unsupported_model"
+                        | "incompatible_reasoning"
+                        | "tool_choice_restricted"
+                        | "continuation"
+                        | "tool_conflict"
+                        | "unsupported_transport"
+                )
+            })
             && self.subscription_credits.as_ref().is_none_or(|s| {
                 s.len() <= 36
                     && s.split_once('.').is_some_and(|(i, f)| {
@@ -2687,6 +2704,8 @@ pub struct ShareModelHealthSummary {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRequestLogFetchResponse {
+    #[serde(default)]
+    pub image_history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_id: Option<String>,
     #[serde(default)]

@@ -1094,12 +1094,13 @@ export type UpdateUsageCardSettingsRequest = {
   publicStatsEnabled: boolean;
 };
 
-export type ImageLogFilter = "image" | "image-direct" | "image-bridge" | "image-chat" | "image-edit";
+export type ImageLogFilter = "image" | "image-direct" | "image-bridge" | "image-chat" | "image-edit" | "image-test" | "image-failed";
 
 export type CodexImageSummary = {
   entry: "chat" | "api";
   transport: "images" | "images-bridge" | "http" | "ws";
-  trigger: "api" | "explicit" | "auto";
+  trigger: "api" | "explicit" | "auto" | "observed";
+  reason?: string;
   action: "generate" | "edit" | "auto";
   status: "pending" | "declared" | "unused" | "completed" | "cancelled" | "failed" | "unknown";
   imageModel?: string | null;
@@ -2813,6 +2814,7 @@ export type ShareConnectionTestRequest = {
   zenProbeId?: string;
   chatModel?: string;
   expectedProviderId?: string;
+  expectedImagePolicy?: ShareAppProvider["codexImagePolicy"];
   imagePreview?: boolean;
   app: "claude" | "codex" | "gemini";
   operation?: "text" | "zen_text" | "image_generation" | "image_edit" | "video_generation" | "codex_image_generation" | "codex_image_edit" | "codex_chat_image" | "codex_chat_auto";

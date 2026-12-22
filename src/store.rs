@@ -3811,6 +3811,7 @@ impl AppStore {
                 "resourceValueQuotaV2".into(),
                 "codexHostedToolsV1".into(),
                 "codexImagesV1".into(),
+                "codexImageHistoryV1".into(),
                 "quotaUnitConversionV1".into(),
                 "shareCapabilityPolicyV1".into(),
                 "shareGrantCapabilitiesV1".into(),
@@ -9242,6 +9243,8 @@ impl AppStore {
                     | "image-direct"
                     | "image-bridge"
                     | "image-chat"
+                    | "image-test"
+                    | "image-failed"
                     | "image-edit"
             )
         }) {
@@ -9274,14 +9277,19 @@ impl AppStore {
                    AND (?2 IS NULL OR lower(app_type) = ?2)
                    AND (?3 IS NULL OR lower(COALESCE(user_email, '')) = ?3)
                    AND (?4 IS NULL OR lower(request_kind) = ?4
-                       OR (?4 IN ('image','image-direct','image-bridge','image-chat','image-edit') AND image_summary_json IS NOT NULL
-                         AND json_extract(image_summary_json,'$.status') NOT IN ('declared','unused')
+                       OR (?4 IN ('image','image-direct','image-bridge','image-chat','image-edit','image-test','image-failed') AND image_summary_json IS NOT NULL
+                         AND (json_extract(image_summary_json,'$.status') NOT IN ('declared','unused')
+                              OR json_extract(image_summary_json,'$.isTest')=1)
                          AND (?4='image'
+                           OR (?4='image-test' AND json_extract(image_summary_json,'$.isTest')=1)
+                           OR (?4='image-failed' AND (json_extract(image_summary_json,'$.status') IN ('failed','cancelled','unknown')
+                             OR (json_extract(image_summary_json,'$.isTest')=1 AND json_extract(image_summary_json,'$.status')='unused')))
                            OR (?4='image-direct' AND json_extract(image_summary_json,'$.transport')='images')
                            OR (?4='image-bridge' AND json_extract(image_summary_json,'$.transport')='images-bridge')
                            OR (?4='image-chat' AND json_extract(image_summary_json,'$.entry')='chat')
                            OR (?4='image-edit' AND json_extract(image_summary_json,'$.action')='edit')))
-                       OR (?4='image-edit' AND request_kind='image' AND operation='image_edit'))
+                       OR (?4='image-edit' AND request_kind='image' AND operation='image_edit')
+                       OR (?4='image-failed' AND request_kind='image' AND status_code>=400))
                    AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND request_id < ?6))
                    AND created_at BETWEEN ?8 AND ?9 AND {point}
                  ORDER BY created_at DESC, request_id DESC
@@ -14607,6 +14615,7 @@ impl AppStore {
                 &target.installation_id,
                 cursor,
                 SHARE_REQUEST_LOG_RECOVERY_PAGE_LIMIT,
+                false,
             )
             .await?;
             if response.share_id.as_deref() != Some(target.share_id.as_str()) {
@@ -14645,6 +14654,105 @@ impl AppStore {
             }
         }
         Ok((pages, recovered))
+    }
+
+    /// The owner can enrich existing rows from the signed Client history.
+    /// This path cannot insert requests, re-run inference or advance the
+    /// normal log cursor, accounting, statistics or billing projections.
+    pub(crate) async fn repair_share_images(
+        &self,
+        config: &Config,
+        owner: &str,
+        share: &str,
+        subdomain: &str,
+        installation: &str,
+        cursor: u64,
+    ) -> Result<(usize, u64, bool), AppError> {
+        let client = reqwest::Client::builder()
+            .timeout(StdDuration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let page = fetch_share_request_logs_from_route(
+            self,
+            config,
+            &client,
+            subdomain,
+            share,
+            installation,
+            cursor,
+            100,
+            true,
+        )
+        .await?;
+        if !page.image_history
+            || page.share_id.as_deref() != Some(share)
+            || page.logs.len() > 100
+            || page.next_sequence < cursor
+            || (page.has_more && page.next_sequence == cursor)
+            || page.logs.iter().any(|row| {
+                row.share_id != share
+                    || row.export_sequence <= cursor
+                    || row.export_sequence > page.next_sequence
+            })
+        {
+            return Err(AppError::Conflict(
+                "Image history unavailable. Check the linked Client version.".into(),
+            ));
+        }
+        let changed = self
+            .enrich_share_images(owner, share, installation, &page.logs)
+            .await?;
+        Ok((changed, page.next_sequence, page.has_more))
+    }
+
+    async fn enrich_share_images(
+        &self,
+        owner: &str,
+        share: &str,
+        installation: &str,
+        logs: &[ShareRequestLogEntry],
+    ) -> Result<usize, AppError> {
+        let conn = self.conn.lock().await;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shares WHERE share_id=?1 AND installation_id=?2 AND lower(owner_email)=lower(?3))",
+            params![share, installation, owner],
+            |row| row.get(0),
+        ).map_err(|e| AppError::Internal(e.to_string()))?;
+        if !current {
+            return Err(AppError::Forbidden("Share owner changed".into()));
+        }
+        let mut changed = 0;
+        for log in logs {
+            let Some(image) = log.image_summary.as_ref().filter(|v| {
+                v.valid()
+                    && v.entry == "chat"
+                    && matches!(
+                        v.status.as_str(),
+                        "completed" | "unknown" | "failed" | "cancelled"
+                    )
+            }) else {
+                continue;
+            };
+            if log.share_id != share || log.is_health_check || log.request_kind != "text" {
+                continue;
+            }
+            let value =
+                serde_json::to_string(image).map_err(|e| AppError::Internal(e.to_string()))?;
+            changed += tx.execute(
+                "UPDATE share_request_logs SET image_summary_json=?1
+                WHERE request_id=?2 AND share_id=?3 AND installation_id=?4 AND usage_revision=?5
+                  AND provider_id=?6 AND app_type=?7 AND created_at=?8 AND COALESCE(is_health_check,0)=0
+                  AND request_kind='text' AND usage_state!='pending'
+                  AND (image_summary_json IS NULL OR json_extract(image_summary_json,'$.status') IN ('declared','unused'))",
+                params![value, log.request_id, share, installation, log.usage_revision, log.provider_id, log.app_type, log.created_at],
+            ).map_err(|e| AppError::Internal(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(changed)
     }
 
     async fn share_request_log_recovery_cursor(
@@ -17328,13 +17436,19 @@ async fn fetch_share_request_logs_from_route(
     installation_id: &str,
     after_sequence: u64,
     limit: usize,
+    image_history: bool,
 ) -> Result<ShareRequestLogFetchResponse, AppError> {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("shareId", share_id)
         .append_pair("afterSequence", &after_sequence.to_string())
         .append_pair("limit", &limit.to_string())
         .finish();
-    let path = format!("/_share-router/request-logs?{query}");
+    let mode = if image_history {
+        "&imageHistory=true"
+    } else {
+        ""
+    };
+    let path = format!("/_share-router/request-logs?{query}{mode}");
     let url = format!("{}{path}", config.tunnel_url(subdomain));
     let control_secret = store
         .installation_control_secret(installation_id)
@@ -41243,6 +41357,98 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_file(&config.database.path);
     }
+    #[tokio::test]
+    async fn codex_image_metadata_repair_is_revision_safe_and_does_not_insert_or_rebill() {
+        let (store, config) = setup_store("image-repair").await;
+        insert_installation(&store, "inst-img").await;
+        insert_share(&store, "inst-img", "share-img", "img-sub", "active").await;
+        let mut log = test_share_request_log_entry(
+            "req_image_test_history",
+            "share-img",
+            Utc::now().timestamp(),
+        );
+        log.usage_revision = 5;
+        log.app_type = "codex".into();
+        let mut skipped = log.clone();
+        skipped.request_id = "req_image_test_skip".into();
+        skipped.image_summary = Some(crate::models::ImageSummary {
+            entry: "chat".into(),
+            transport: "http".into(),
+            trigger: "auto".into(),
+            action: "generate".into(),
+            is_test: true,
+            status: "unused".into(),
+            reason: Some("missing_evidence".into()),
+            ..Default::default()
+        });
+        {
+            let conn = store.conn.lock().await;
+            upsert_share_request_log_tx(&conn, "inst-img", log.clone()).unwrap();
+            upsert_share_request_log_tx(&conn, "inst-img", skipped).unwrap();
+        }
+        let before = store.metric_page([0, 0]).await.unwrap();
+        let owner = "owner@example.com";
+        log.image_summary = Some(crate::models::ImageSummary {
+            entry: "chat".into(),
+            transport: "ws".into(),
+            trigger: "observed".into(),
+            action: "auto".into(),
+            status: "completed".into(),
+            output_count: Some(1),
+            ..Default::default()
+        });
+        let mut old = log.clone();
+        old.usage_revision -= 1;
+        let mut missing = log.clone();
+        missing.request_id = "req_missing".into();
+        assert_eq!(
+            store
+                .enrich_share_images(owner, "share-img", "inst-img", &[old, missing])
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .enrich_share_images("guest@example.com", "share-img", "inst-img", &[log.clone()])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .enrich_share_images(owner, "share-img", "inst-img", &[log.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .enrich_share_images(owner, "share-img", "inst-img", &[log])
+                .await
+                .unwrap(),
+            0
+        );
+        for (kind, n) in [
+            ("image", 2),
+            ("text", 2),
+            ("image-failed", 1),
+            ("image-test", 1),
+            ("image-chat", 2),
+        ] {
+            let page = store
+                .list_share_request_logs_page("share-img", None, Some(kind), None, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.logs.len(), n, "{kind}");
+            assert!(page.logs.iter().all(|l| l.usage_revision == 5));
+        }
+        assert_eq!(
+            store.metric_page([0, 0]).await.unwrap().sequences,
+            before.sequences
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
     #[tokio::test]
     async fn share_request_log_page_filters_before_stable_cursor_pagination() {
         let (store, config) = setup_store("share-request-log-page-cursor").await;

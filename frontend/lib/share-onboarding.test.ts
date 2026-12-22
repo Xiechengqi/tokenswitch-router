@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canConnectShare, activeRental, connectHref, readConnectIntent, remember, reminders } from "./share-onboarding";
+import { allowedChatImageModel, canConnectShare, activeRental, connectHref, readConnectIntent, resolveImageTest, remember, reminders } from "./share-onboarding";
 
 test("Share connection follows access even when secret visibility differs", () => {
   assert.equal(canConnectShare({ canConnect: true, canViewSecret: false }), true);
@@ -58,4 +58,34 @@ test("Client auto image handoff needs a plain chat model and a bound provider", 
   for (const id of ["", "x@low", "x%23high", "gpt-image-2", "a".repeat(129), "x&rental=1"]) {
     assert.equal(read(id)?.autoImage, undefined);
   }
+});
+
+test("paid image links validate the current provider, model policy and active Images transport", () => {
+  const share = {
+    bindings: {codex:"p"},
+    appProviders: {codex:[{id:"p",enabled:true,codexImagePolicy:{api:"images-bridge",chat:"explicit",driver:"text"}}]},
+    appRuntimes: {codex:{modelProbe:{wireModel:"text"},modelPolicy:{mode:"single",upstreamModel:"text"}}},
+  } as unknown as import("./types").ShareView;
+  const target = (suffix: string) => {
+    const url = new URL(connectHref("s") + "&imageProvider=p&imageTest=" + suffix, "https://router.example");
+    return resolveImageTest(share,readConnectIntent(url.search)?.autoImage);
+  };
+  assert.deepEqual(target("explicit&chatModel=text"), {operation:"codex_chat_image",model:"text"});
+  assert.equal(target("explicit&chatModel=other"),undefined);
+  assert.equal(target("auto&chatModel=text"),undefined);
+  assert.deepEqual(target("edit&imageTransport=images-bridge"),{operation:"codex_image_edit"});
+  assert.deepEqual(target("generate&imageTransport=images-bridge"),{operation:"codex_image_generation"});
+  assert.equal(target("generate&imageTransport=images"),undefined);
+  assert.equal(target("generate&imageTransport=images-bridge&rental=x"),undefined);
+});
+
+test("chat image tests respect both the Share and provider filters", () => {
+  const include: import("./types").ShareProviderModelPolicy = { mode: "passthrough", requestFilter: { mode: "allowlist", models: ["sol", "astra"] } };
+  const exclude: import("./types").ShareProviderModelPolicy = { mode: "passthrough", requestFilter: { mode: "denylist", models: ["astra"] } };
+  assert.ok(allowedChatImageModel("sol", include, exclude));
+  assert.ok(!allowedChatImageModel("astra", include, exclude));
+  assert.ok(!allowedChatImageModel("other", include, exclude));
+  assert.ok(!allowedChatImageModel("sol", include, { mode: "single", upstreamModel: "astra" }));
+  assert.ok(!allowedChatImageModel("GPT-IMAGE-2"));
+  assert.ok(!allowedChatImageModel("sol@low"));
 });

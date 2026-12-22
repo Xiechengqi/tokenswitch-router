@@ -1597,6 +1597,14 @@ export async function getOwnerImagePreviews(id: string): Promise<OwnerImagePrevi
   return parseJson(await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-previews", { cache: "no-store" }));
 }
 
+export async function repairShareImageHistory(id: string, afterSequence: number) {
+  return parseJson<{changed: number; hasMore: boolean; nextSequence: number}>(
+    await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-history/repair", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ afterSequence }),
+    }),
+  );
+}
+
 export async function setOwnerImagePreviews(id: string, enabled: boolean) {
   const response = await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-previews", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),

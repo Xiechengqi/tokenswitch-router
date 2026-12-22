@@ -32,6 +32,7 @@ Object.assign(share, {
   }
 });
 if (location.search.includes("imageTest")) {
+  share.canManage = location.search.includes("ownerCheck");
   share.appProviders = {codex:[{id:"p",enabled:true,codexImagePolicy:{api:"images-bridge",chat:"auto",driver:"gpt-6.2-sol"}}]};
   share.appRuntimes.codex.modelProbe.requestedModel = "gpt-5.6-luna@low";
   share.appRuntimes.codex.modelProbe.wireModel = "gpt-5.6-luna";
@@ -135,6 +136,8 @@ try {
     pricing = "free";
   const calendarDays = [];
   const imageTests = [];
+  const repairs = [];
+  let ownerCheck = false;
   const imageId = n => "req_image_test_" + String(n).padStart(32, "0");
   let previewRequests = 0;
   let availabilityRequests = 0;
@@ -235,9 +238,30 @@ try {
         error:success ? null : "Image response interrupted", durationMs:20, request:{method:"POST",path:"/v1/chat/completions",body:"{}"},
         response:{ statusCode:200, headers:[["x-tokenswitch-request-id",imageId(imageTests.length)],["x-tokenswitch-image-trigger","auto"]], bodyText:"{}" } });
     }
-    if (path.endsWith("/image-previews")) previewRequests++;
+    if (path.endsWith("/image-history/repair")) {
+      repairs.push(route.request().postDataJSON());
+      return json({changed: repairs.length === 1 ? 1 : 0, hasMore: repairs.length === 1, nextSequence: 51});
+    }
+    if (path.endsWith("/image-previews")) {
+      previewRequests++;
+      return json({remaining:0,images:{}});
+    }
     if (path === "/v1/shares/s1/request-logs") {
-      const images = new URL(route.request().url()).searchParams.get("requestKind") === "image";
+      const query = new URL(route.request().url()).searchParams;
+      const images = query.get("requestKind") === "image";
+      if (ownerCheck && images) {
+        const more = query.get("cursor") === "page-2";
+        return json({
+          hasMore: !more, nextCursor: more ? undefined : "page-2",
+          logs: [{
+            requestId:more ? "req_old_chat" : "req_new_chat", requestKind:"text", shareId:"s1",
+            statusCode:200, model:"gpt-6.2-sol", createdAt:Math.floor(Date.now()/1000), latencyMs:30,
+            imageSummary:{entry:"chat", transport:"http", trigger:more ? "observed" : "auto",
+              isTest:!more, action:"generate", status:more ? "completed" : "unused",
+              reason:more ? undefined : "missing_evidence"},
+          }],
+        });
+      }
       return json({ logs: images ? imageTests.map((_, i) => ({
         requestId:imageId(i+1), shareId:"s1", model:"gpt-image-2", requestKind:"image", statusCode:200,
         userEmail:"test@example.org", latencyMs:20, createdAt:Math.floor(Date.now()/1000),
@@ -500,7 +524,7 @@ try {
   const paid = page.waitForResponse("**/v1/shares/s1/test-connection");
   await button("Run once").click();
   await paid;
-  assert.deepEqual(imageTests, [{app:"codex", operation:"codex_chat_auto", chatModel:"gpt-6.2-sol", expectedProviderId:"p", imagePreview:true, timeoutMs:180000}]);
+  assert.deepEqual(imageTests, [{app:"codex", operation:"codex_chat_auto", chatModel:"gpt-6.2-sol", expectedProviderId:"p", expectedImagePolicy:{api:"images-bridge",chat:"auto",driver:"gpt-6.2-sol"}, imagePreview:true, timeoutMs:180000}]);
   const dialog = page.getByRole("dialog");
   await dialog.getByText("Complete image received and verified").waitFor();
   const thumbnail = dialog.getByRole("img", { name:"Preview", exact:true });
@@ -518,6 +542,7 @@ try {
   const historyPreview = page.getByRole("img", { name:"Preview", exact:true });
   assert.equal(await historyPreview.count(), 1);
   assert.equal(previewRequests, 0);
+  assert.equal(await button("Check image history").count(), 0);
   assert.equal(imageTests.length, 2);
   await page.evaluate(() => {
     localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({email:"test@example.org", loginEpoch:"b", accessToken:"fixture-b"}));
@@ -526,6 +551,32 @@ try {
   await historyPreview.waitFor({state:"detached"});
   assert.equal(await page.getByText(/Transfer interrupted/).count(), 0);
   assert.equal(await page.getByText(/generation record alone/).count(), 2);
+  // A handoff may select an explicit model, but changing it to an invalid
+  // model disables confirmation. Opening a history page never runs a test.
+  ownerCheck = true;
+  await page.goto(handoff.replace("imageTest=auto", "imageTest=explicit&ownerCheck=1") + "p");
+  const model = page.getByLabel("Chat model for this test", {exact:true});
+  await model.waitFor();
+  assert.equal(await model.inputValue(), "gpt-6.2-sol");
+  await model.fill("gpt-image-2");
+  assert.equal(await button("Test").isDisabled(), true);
+  await model.fill("gpt-6.3-astra");
+  await button("Test").click();
+  await confirm.getByText("gpt-6.3-astra").waitFor();
+  await confirm.getByRole("button", {name:"Cancel"}).click();
+  await confirm.waitFor({state:"detached"});
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({state:"hidden"});
+  await page.getByRole("tab", {name:"Images"}).click();
+  await page.getByText("No matching success in the last 30 minutes").waitFor();
+  await button("Load more images").click();
+  await page.getByText(/Chat image confirmed by upstream/).waitFor();
+  assert.equal(await page.getByText("No matching success in the last 30 minutes").count(), 1);
+  await button("Check image history").click();
+  await button("Check next batch").click();
+  await page.getByText("Restored image summaries (1)").waitFor();
+  assert.deepEqual(repairs, [{afterSequence:0},{afterSequence:51}]);
+  assert.equal(imageTests.length, 2);
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");
 } finally {

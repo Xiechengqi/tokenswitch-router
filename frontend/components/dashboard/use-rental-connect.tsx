@@ -15,12 +15,13 @@ function consumeIntent() {
   url.searchParams.delete("action");
   url.searchParams.delete("rental");
   url.searchParams.delete("imageTest");
+  url.searchParams.delete("imageTransport");
   url.searchParams.delete("imageProvider");
   url.searchParams.delete("chatModel");
   history.replaceState(history.state, "", url);
 }
 
-export function useRentalConnect(mine: ShareView[], email: string, open: (share: ShareView, image?: { provider: string; model: string }) => void) {
+export function useRentalConnect(mine: ShareView[], email: string, open: (share: ShareView, image?: import("@/lib/share-onboarding").ImageTestIntent) => void) {
   const { t } = useLocaleText();
   const { refresh, stale, error } = useDashboardData();
   const login = useLoginContextKey();

@@ -614,7 +614,7 @@ export function ClientBoard({
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
   const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
-  const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: { provider: string; model: string } } | null>(null);
+  const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: import("@/lib/share-onboarding").ImageTestIntent } | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -982,7 +982,7 @@ export function ClientBoard({
     [providerFilterKey, favoritesScope, favoriteIds, rentableShareIds],
   );
 
-  const openConnectShare = React.useCallback((share: ShareView, image?: { provider: string; model: string }) =>
+  const openConnectShare = React.useCallback((share: ShareView, image?: import("@/lib/share-onboarding").ImageTestIntent) =>
     setConnectShare({ shareId: share.shareId, image }), []);
   const rental = useRentalConnect(mineShares, hasViewerIdentity ? sessionEmail : "", openConnectShare);
   React.useEffect(() => {

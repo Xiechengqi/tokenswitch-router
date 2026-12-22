@@ -846,11 +846,16 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 心跳能力 `codexImagesV1` 允许 Client 向 `appProviders` 附加 `codexImagePolicy`。`api` 可为 `disabled`、`images` 或 `images-bridge`，`chat` 可为 `disabled`、`explicit` 或 `auto`，`driver` 表示兼容生图的文本驱动。旧 Client 未发送策略时不提供这些新测试。
 
-绑定的 Codex 供应商已启用且带有图片策略时，Router 在浏览器的 `ShareView` 中返回 `codexImageTestModel`。生成和编辑测试显示该模型，兼容模式同时显示 `driver`，对话测试显示 `modelProbe.requestedModel`。旧 Router 缺少该字段时，页面省略图片模型名。该字段仅用于展示，不写入 Client 签名载荷。
+绑定的 Codex 供应商已启用且带有图片策略时，Router 在浏览器的 `ShareView` 中返回 `codexImageTestModel`。生成和编辑测试显示该模型，兼容模式同时显示 `driver`，对话测试使用去掉推理后缀的 `modelProbe.wireModel` 作为初始值。透传时可以另选本次测试的文本模型，固定时锁定上游模型。旧 Router 缺少该字段时，页面省略图片模型名。该字段仅用于展示，不写入 Client 签名载荷。
 
 请求主记录可带 `imageSummary`。其中 `entry`、`transport`、`trigger` 和 `action` 描述调用方式，`status`、`outputCount`、`referenceCount`、`width`、`height`、`format`、`bytes` 反映结果。可选的 `subscriptionCredits` 表示订阅积分估算。上游请求标识和订阅估算只向授权管理视图展示。摘要不承载提示词、图片、访问 URL 或凭据。缺少回执时保留未知，实际扣费仍从同一请求的计费明细读取。
 
-`requestKind=image` 包含原有图片记录及实际执行的对话生图。新过滤值 `image-direct`、`image-bridge`、`image-chat`、`image-edit` 在分页前生效。`declared` 与 `unused` 的普通对话只保留在文本视图。对话图片沿用原请求 ID 和文本计量，不通过增加账本行来支持多视图。
+`requestKind=image` 包含原有图片记录、实际执行的对话生图和带摘要的生图测试。`image-direct`、`image-bridge`、`image-chat`、`image-edit`、`image-test`、`image-failed` 在分页前过滤，下一页沿用筛选条件和返回游标。未完成筛选包括失败、取消、结果未知、测试未调用和旧版图片接口的 HTTP 错误。普通对话的 `declared` 和 `unused` 只保留在文本视图。对话图片在两处沿用同一请求 ID 和文本计量。
+
+- 心跳额外声明 `codexImageHistoryV1` 后，Client 才在签名同步中发送新增的 `reason` 和 `observed` 摘要，确保旧 Router 重新序列化时仍可验证原签名。显式的签名补查请求可直接读取新版摘要。
+- `trigger=observed` 表示 OpenAI OAuth 对话没有原始图片工具声明摘要，但 Client 已观察到图片工具调用、图片用量或实际输出。图片输入、函数名和消息文字都不足以确认生图。缺少成图证据时保留 `unknown`。测试被跳过时可附带受限的 `reason`，表示授权、美元额度、定价、近期验证、模型、推理强度或工具冲突等原因。
+- 仅所有者可调用 `POST /v1/shares/:share_id/image-history/repair`，请求体为 `{"afterSequence":0}`。Router 以当前安装实例身份签名访问 `/_share-router/request-logs`，使用 `imageHistory=true` 在 Client 明细保留期内补查，每页至多 100 条候选。响应含 `changed`、`nextSequence` 和 `hasMore`。旧 Client 未回传 `imageHistory=true` 时拒绝更新。普通同步游标独立。
+- 写入事务再次核对所有者和安装实例，只接受同一 Share、请求 ID、供应商、应用、创建时间和用量修订的非健康检查、已结束的文本请求。仅补齐缺少或标记未调用的图片摘要。重复补查不会新增记录、改变用量、触发结算、生成图片或恢复原图。Client 本地诊断和无回执记录不能导入 Share。
 
 连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，`response.bodyText` 只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
 
@@ -858,11 +863,11 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 Client 上报的 `imageSummary.status=completed` 表示上游已出图。HTTP 200 后若传输中断，连接测试仍返回 `success=false` 和 `Image response interrupted`，不返回缩略图，也不自动重试。普通请求记录保留原始 HTTP 状态和计费信息。仅凭旧记录无法推断 Router 是否完整收到图片。
 
-Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imageTest=auto&imageProvider=<provider>&chatModel=<model>` 打开对应 Share。Router 验证登录和访问权限，检查当前启用的 Codex 供应商、自动策略和模型探测配置后预选自动生图。链接中没有密钥、确认票据和图片。打开链接不会发出测试请求。用户在弹窗中确认后，前端才调用 `POST /v1/shares/{id}/test-connection`。
+Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imageTest=auto&imageProvider=<provider>&chatModel=<model>` 打开对应 Share。显式对话和自动对话分别使用 `imageTest=explicit|auto` 及 `chatModel`，生成和编辑分别使用 `imageTest=generate|edit` 及 `imageTransport=images|images-bridge`。Router 验证登录、访问权限、绑定的供应商和生图策略。链接中没有密钥、确认票据和图片。打开链接只预选测试，用户在弹窗确认后才调用 `POST /v1/shares/{id}/test-connection`。
 
-四种生图测试均可传 `expectedProviderId`。绑定已变化时请求会被拒绝。仅对话生图两项接受可选的 `chatModel`，值为纯文本模型 ID。省略时沿用该 Share 探测配置的 `wireModel`，不传健康检查中的推理强度后缀。必须符合绑定供应商及运行时的固定模型与请求过滤策略。Client 在实际转发时仍会校验自动添加工具的条件及计价权限。
+四种生图测试均可传 `expectedProviderId` 和确认时的 `expectedImagePolicy`。如与当前绑定或策略不一致，请求在转发前被拒绝。仅对话生图两项接受可选的 `chatModel`，值为纯文本模型 ID。省略时沿用该 Share 探测配置的 `wireModel`，不传健康检查中的推理强度后缀。必须符合绑定供应商及运行时的固定模型与请求过滤策略。Client 在实际转发时仍会校验自动添加工具的条件及计价权限。
 
-新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，默认关闭，仅采集所有者本人后续 HTTP 请求。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。已有流式图片生成的历史预览沿用原权限和保留策略。
+新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，默认关闭，仅采集所有者本人后续 HTTP 请求。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。Responses 的重复终态图片仅保留一份候选。Chat Completions 取最后一个图片增量，收到成功结束信号并正常读完后才解码。已有流式图片生成的历史预览沿用原权限和保留策略。
 
 #### Share 异常请求
 

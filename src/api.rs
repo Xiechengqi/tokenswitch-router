@@ -685,6 +685,10 @@ pub fn router(state: ServerState) -> Router {
             get(list_share_request_logs),
         )
         .route(
+            "/v1/shares/:share_id/image-history/repair",
+            post(repair_share_images),
+        )
+        .route(
             "/v1/shares/:share_id/image-previews",
             get(owner_image_previews).post(set_owner_image_previews),
         )
@@ -11050,6 +11054,8 @@ struct ShareConnectionTestRequest {
     /// A paid test must not use a provider changed since confirmation.
     #[serde(default)]
     expected_provider_id: Option<String>,
+    #[serde(default)]
+    expected_image_policy: Option<crate::models::CodexImagePolicy>,
     /// Return a single verified thumbnail to this caller. Never starts a capture window.
     #[serde(default)]
     image_preview: bool,
@@ -12028,6 +12034,45 @@ struct PreviewPreference {
     enabled: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImageHistoryRepair {
+    #[serde(default)]
+    after_sequence: u64,
+}
+
+async fn repair_share_images(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ImageHistoryRepair>,
+) -> Result<impl IntoResponse, AppError> {
+    let owner = require_share_owner(&state, &headers, &id).await?;
+    let route = state
+        .proxy
+        .route_by_share_id(&id)
+        .await
+        .ok_or_else(|| AppError::Conflict("Share client is offline".into()))?;
+    let installation = route
+        .installation_id()
+        .ok_or_else(|| AppError::Conflict("Share installation unavailable".into()))?;
+    let (changed, next, more) = state
+        .store
+        .repair_share_images(
+            &state.config,
+            &owner,
+            &id,
+            route.subdomain(),
+            installation,
+            input.after_sequence,
+        )
+        .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({"changed":changed,"nextSequence":next,"hasMore":more})),
+    ))
+}
+
 async fn set_owner_image_previews(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -12440,6 +12485,7 @@ pub(crate) async fn client_share_test(
             zen_probe_id,
             chat_model: None,
             expected_provider_id: None,
+            expected_image_policy: None,
             image_preview: false,
             timeout_ms: None,
         },
@@ -12533,6 +12579,17 @@ async fn run_share_test(
         ));
     }
     let codex_image = operation.starts_with("codex_");
+    if input.expected_image_policy.as_ref().is_some_and(|p| {
+        !codex_image
+            || share
+                .app_providers
+                .bound_codex_image_policy(&share.bindings)
+                != Some(p)
+    }) {
+        return Err(AppError::Conflict(
+            "Image policy changed. Reopen the Share before testing.".into(),
+        ));
+    }
     if input.expected_provider_id.is_some() && !codex_image {
         return Err(AppError::BadRequest(
             "expectedProviderId requires a Codex image test".into(),

@@ -93,7 +93,7 @@ pub(super) fn prepare(
             json!({"model":model,"messages":[{"role":"user","content":prompt}],"stream":false});
         if !auto {
             body["tools"] = json!([{"type":"image_generation","model":CODEX_IMAGE_TEST_MODEL,"action":"generate","quality":"medium","size":"1024x1024","output_format":"png"}]);
-            body["max_tool_calls"] = json!(1);
+            body["parallel_tool_calls"] = json!(false);
             body["tool_choice"] = json!({"type":"image_generation"});
         }
         ("/v1/chat/completions", body)
@@ -343,6 +343,10 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
             assert_eq!(body["model"], expected);
             assert!(body.get("reasoning_effort").is_none());
             assert_eq!(body.get("tools").is_some(), operation == "codex_chat_image");
+            assert!(body.get("max_tool_calls").is_none());
+            if operation == "codex_chat_image" {
+                assert_eq!(body["parallel_tool_calls"], false);
+            }
         }
         for bad in [
             "gpt-5.6-luna@low",

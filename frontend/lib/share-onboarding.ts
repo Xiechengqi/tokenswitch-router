@@ -1,5 +1,5 @@
 import { DASHBOARD_CLIENTS_PATH } from "./dashboard-nav";
-import type { ShareView, ShareRentalOrderStatus } from "./types";
+import type { ShareProviderModelPolicy, ShareView, ShareRentalOrderStatus } from "./types";
 
 export type RentalReceipt = ShareRentalOrderStatus & { shareId: string };
 export const connectRequested = "router-client-share-connect";
@@ -13,15 +13,51 @@ export function connectHref(shareId: string, subscriptionId?: string) {
   return DASHBOARD_CLIENTS_PATH + "?" + query;
 }
 
+export type ImageTestIntent =
+  | { provider: string; model: string; action?: "auto" | "explicit" }
+  | { provider: string; transport: "images" | "images-bridge"; action: "generate" | "edit" };
+
+export function allowedChatImageModel(model: string, ...policies: (ShareProviderModelPolicy | undefined)[]) {
+  if (!/^[a-zA-Z0-9._-]{1,128}$/.test(model) || /^gpt-image-/i.test(model)) return false;
+  return policies.every(policy => {
+    if (policy?.mode === "single") return policy.upstreamModel === model;
+    const filter = policy?.requestFilter;
+    return !filter || filter.models.includes(model) === (filter.mode === "allowlist");
+  });
+}
+
+export function resolveImageTest(share: ShareView | undefined, intent?: ImageTestIntent) {
+  if (!intent || !share || share.bindings?.codex !== intent.provider) return;
+  const bound = share.appProviders?.codex?.find(p => p.enabled && p.id === intent.provider);
+  const images = bound?.codexImagePolicy;
+  if (!images) return;
+  if ("transport" in intent) {
+    if (images.api !== intent.transport) return;
+    return { operation: intent.action === "edit" ? "codex_image_edit" as const : "codex_image_generation" as const };
+  }
+  const runtime = share.appRuntimes?.codex;
+  if (!runtime?.modelProbe || images.chat === "disabled" || (intent.action !== "explicit" && images.chat !== "auto")) return;
+  if (!allowedChatImageModel(intent.model, runtime.modelPolicy, bound?.modelPolicy)) return;
+  return { model: intent.model, operation: intent.action === "explicit" ? "codex_chat_image" as const : "codex_chat_auto" as const };
+}
+
 export function readConnectIntent(search: string) {
   const q = new URLSearchParams(search);
   const id = q.get("focusId");
   if (q.get("action") !== "connect" || q.get("focusKind") !== "share" || !id || id.length > 256) return null;
   const model = q.get("chatModel");
   const provider = q.get("imageProvider");
-  const autoImage = q.get("imageTest") === "auto" && !q.has("rental")
-    && provider && provider.length <= 256 && model && /^[a-zA-Z0-9._-]{1,128}$/.test(model)
-    && !model.toLowerCase().startsWith("gpt-image-") ? { model, provider } : null;
+  const action = q.get("imageTest");
+  const transport = q.get("imageTransport");
+  let autoImage: ImageTestIntent | undefined;
+  if (!q.has("rental") && provider && provider.length <= 256) {
+    if ((action === "explicit" || action === "auto") && !transport && model && allowedChatImageModel(model)) {
+      autoImage = action === "auto" ? { model, provider } : { model, provider, action };
+    } else if ((action === "generate" || action === "edit") && !model &&
+      (transport === "images" || transport === "images-bridge")) {
+      autoImage = { provider, action, transport };
+    }
+  }
   return { shareId: id, subscriptionId: q.get("rental") || undefined, ...(autoImage && { autoImage }) };
 }
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { resolveImageTest } from "@/lib/share-onboarding";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { ArrowRight, Check, Copy, ExternalLink, LogIn, Mail, Plug } from "lucide-react";
@@ -35,7 +36,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
 }: {
   share: ShareView | null;
   directApiUrl?: string;
-  autoImage?: { provider: string; model: string };
+  autoImage?: import("@/lib/share-onboarding").ImageTestIntent;
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) {
@@ -85,9 +86,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   }, [ownerEmail, share?.subdomain, share?.shareId]);
 
   const shareApps = shareEnabledApps(share);
-  const target = autoImage && share?.bindings?.codex === autoImage.provider
-    && share.appProviders?.codex?.some(p => p.id === autoImage.provider && p.enabled && p.codexImagePolicy?.chat === "auto")
-    && share.appRuntimes?.codex?.modelProbe && shareApps.includes("codex") ? autoImage.model : undefined;
+  const target = shareApps.includes("codex") ? resolveImageTest(share ?? undefined, autoImage) : undefined;
   const testApps = target
     ? [...shareApps].sort((a, b) => Number(b === "codex") - Number(a === "codex"))
     : shareApps;
@@ -251,9 +250,9 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   {testApps.map((app) => (
                     <div key={app} className="min-w-0 rounded-lg border border-slate-300 bg-white px-3">
                       <ShareConnectionTestRow
-                        key={`${target || ""}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+                        key={`${JSON.stringify(target)}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                         share={share}
-                        autoImageModel={app === "codex" ? target : undefined}
+                        initialImage={app === "codex" ? target : undefined}
                         app={app}
                         apiToken={apiTokenPlain}
                         baseUrl={baseUrl}
