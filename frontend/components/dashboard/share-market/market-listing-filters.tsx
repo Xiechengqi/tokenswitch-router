@@ -80,7 +80,7 @@ export function MarketListingFilters({
           {mine && <button type="button" aria-pressed={mine.selected} className={filterButton(mine.selected)} onClick={mine.select}>
             {t("dashboard.mine")} <span className="tabular-nums">{mine.count}</span>
           </button>}
-          <button type="button" aria-pressed={!mine?.selected && (!!mine || !families.length)} className={filterButton(!mine?.selected && (!!mine || !families.length))} onClick={() => mine ? mine.all() : onFamiliesChange([])}>
+          <button type="button" aria-pressed={!mine?.selected && !families.length} className={filterButton(!mine?.selected && !families.length)} onClick={() => mine ? mine.all() : onFamiliesChange([])}>
             {t("shareMarket.catalog.all")}
             {!mine?.selected && <span className="tabular-nums">{directory?.beforeFamily ?? matchingListings.length}</span>}
           </button>

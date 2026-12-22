@@ -6,6 +6,7 @@ import { Button } from "@heroui/react";
 import { ChevronDown, Loader2, MessageCircle, TriangleAlert } from "lucide-react";
 import { useClientChat } from "@/components/chat/client-chat";
 import { InfoHint } from "@/components/common/info-hint";
+import { DetailRows } from "@/components/common/detail-rows";
 import { RecordDetailList } from "@/components/common/expandable-record-table";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
@@ -201,7 +202,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
             </section>
           ) : null}
           {rental && row.group === "current" ? (
-            <>
+            <DetailRows>
               {row.cyclePriceMinor != null && row.contractId ? (
                 <MarketWalletRenewalCard
                   contractId={row.contractId}
@@ -211,7 +212,6 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                     row.periodEnd,
                     row.trialSecondsRemaining,
                   ])}
-                  compact
                   onChanged={changed}
                 />
               ) : null}
@@ -222,7 +222,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                   onChanged={changed}
                 />
               ) : null}
-            </>
+            </DetailRows>
           ) : null}
           <details className="group min-w-0 rounded-lg border border-border">
             <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-3 px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-accent [&::-webkit-details-marker]:hidden">

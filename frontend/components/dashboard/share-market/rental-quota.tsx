@@ -6,17 +6,23 @@ import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { readAuthState } from "@/lib/auth";
 import { sameLoginContext } from "@/lib/password-auth";
 import { Button } from "@heroui/react";
+import { ArrowLeftRight, Check, History, Loader2, Plus, RefreshCw, Zap } from "lucide-react";
+import { DetailDisclosure, DetailRow } from "@/components/common/detail-rows";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { ApiError, changeShareRental, shareRentalQuotas } from "@/lib/api";
+import { trialHours } from "@/lib/client-checkout";
+import type { MessageKey } from "@/lib/i18n";
 import { suggestedTopupAmount, formatUnitsCentsDown } from "@/lib/market-wallet-money";
 import { formatQuotaPicos, formatUsdLimit } from "@/lib/share-value-quota";
 import type { MarketWalletQuoteFunding, RentalQuota, RentalAddonOrder, ShareMarketSubscription } from "@/lib/types";
-import { compactTokens } from "@/lib/utils";
-import { shareTrialSummary } from "@/lib/share-trial";
+import { cn, compactTokens } from "@/lib/utils";
+import { durationText, rentalBalance, trialBalance } from "./rental-quota-utils";
+import { MeterLegend, QuotaMeter, StatusChip, useMinuteClock, type MeterPart, type RentalTone } from "./rental-ui";
 
-const Quotas = React.createContext<{ rows: RentalQuota[]; failed: boolean; refresh: () => void }>({
+const Quotas = React.createContext<{ rows: RentalQuota[]; ready: boolean; failed: boolean; refresh: () => void }>({
   rows: [],
+  ready: false,
   failed: false,
   refresh: () => {},
 });
@@ -33,6 +39,7 @@ export function RentalQuotaProvider({
   children: React.ReactNode;
 }) {
   const [rows, setRows] = React.useState<RentalQuota[]>([]);
+  const [ready, setReady] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const [key, refresh] = React.useReducer((n) => n + 1, 0);
   React.useEffect(() => {
@@ -46,6 +53,7 @@ export function RentalQuotaProvider({
         const result = await shareRentalQuotas(controller.signal);
         if (!controller.signal.aborted) {
           setRows(result);
+          setReady(true);
           setFailed(false);
         }
       } catch {
@@ -66,63 +74,85 @@ export function RentalQuotaProvider({
       document.removeEventListener("visibilitychange", load);
     };
   }, [enabled, revision, key]);
-  return <Quotas.Provider value={{ rows: enabled ? rows : [], failed: enabled && failed, refresh }}>{children}</Quotas.Provider>;
+  return <Quotas.Provider value={{ rows: enabled ? rows : [], ready, failed: enabled && failed, refresh }}>{children}</Quotas.Provider>;
 }
 
 function money(cents: number) {
   return "$" + (cents / 100).toFixed(2);
 }
 
-export function RentalQuotaPanel({
-  shareId,
-  lease,
-  detail = false,
-  onChanged,
-}: {
-  shareId: string;
-  lease?: ShareMarketSubscription;
-  detail?: boolean;
-  onChanged?: () => void;
-}) {
-  const { locale, t } = useLocaleText();
+function quotaAmount(value: string | null | undefined, unit: RentalQuota["unit"], locale: string) {
+  if (value == null) return "—";
+  return unit === "picos" ? formatQuotaPicos(value) : compactTokens(Number(value), locale) + " Tokens";
+}
+
+function shortDate(ms: number, locale: string) {
+  return new Date(ms).toLocaleDateString(locale, { month: "short", day: "numeric" });
+}
+
+function shortDateTime(ms: number, locale: string) {
+  return new Date(ms).toLocaleString(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+/** The one thing to say about this allowance right now. Null when it is simply usable. */
+function quotaNotice(q: RentalQuota, failed: boolean): { tone: RentalTone; key: MessageKey } | null {
+  switch (q.state) {
+    case "unavailable":
+      if (q.issue === "billing_resume_pending") return { tone: "info", key: "rental.state.resuming" };
+      return {
+        tone: "danger",
+        key: q.issue === "offline" ? "rental.state.offline"
+          : q.issue === "share_tokens_exhausted" || q.issue === "share_exhausted" ? "rental.state.shareExhausted"
+          : "rental.state.unavailable",
+      };
+    case "stale": return { tone: "warn", key: failed ? "rental.quota.unknown" : "rental.state.stale" };
+    case "applying": return { tone: "info", key: "rental.state.applying" };
+    case "busy": return { tone: "info", key: "rental.state.busy" };
+    case "low": return { tone: "warn", key: "rental.state.low" };
+    case "exhausted": return { tone: "danger", key: "rental.state.exhausted" };
+    default: return null;
+  }
+}
+
+const isUsable = (q: RentalQuota) => q.fresh && ["ready", "low", "exhausted"].includes(q.state);
+const resetsBeforeEnd = (q: RentalQuota) =>
+  !!q.resetMs && (!q.period || q.resetMs < q.period.endMs || q.period.autoRenew);
+
+export function useRentalQuota(shareId: string, leaseId?: string) {
+  const { rows, ready, failed, refresh } = React.useContext(Quotas);
+  const q = rows.find((row) => row.shareId === shareId && (!leaseId || leaseId === row.id));
+  return { q, ready, failed, refresh };
+}
+type QuotaState = ReturnType<typeof useRentalQuota>;
+
+type ChangeAction = "activate" | "addons" | "change-plan";
+type ChangeDraft = {
+  action: ChangeAction;
+  /** What is being bought or switched to. */
+  title: string;
+  subject: string;
+  price?: string;
+  /** Short consequences, one per line. */
+  facts: string[];
+  body: object;
+};
+
+/** One pending change at a time: add-on, paid activation or next period's plan. */
+export function useRentalChange({ q, refresh }: QuotaState, onChanged?: () => void) {
   const { session } = useAuth();
-  const { rows, failed, refresh } = React.useContext(Quotas);
-  const q = rows.find((row) => row.shareId === shareId && (!lease || lease.id === row.id));
-  const [choice, setChoice] = React.useState<{
-    id: string;
-    key: string;
-    label: string;
-    action: "activate" | "addons" | "change-plan";
-    body: object;
-  }>();
+  const [choice, setChoice] = React.useState<ChangeDraft & { id: string; key: string }>();
   const [busy, setBusy] = React.useState(false);
+  const [charging, setCharging] = React.useState(false);
   const [error, setError] = React.useState("");
   const [funding, setFunding] = React.useState<MarketWalletQuoteFunding>();
-  const [charging, setCharging] = React.useState(false);
   const lock = React.useRef(false);
-  const zh = locale.startsWith("zh");
-  const tr = (cn: string, en: string) => (zh ? cn : en);
-  if (!q) {
-    return failed ? (
-      <div data-no-row-drawer role="status" className="flex items-center gap-2 text-xs text-amber-800">
-        {tr("暂时无法读取租用额度", "Rental balance unavailable")}
-        <Button size="sm" className="h-9" variant="outline" onPress={refresh}>
-          {t("common.retry")}
-        </Button>
-      </div>
-    ) : null;
-  }
-  const date = (v: number) =>
-    new Date(v).toLocaleString(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  const format = (v?: string) =>
-    v == null ? "—" : q.unit === "picos" ? formatQuotaPicos(v) : compactTokens(Number(v), locale) + " Tokens";
-  const addon = q.plan?.addon;
-  const period = q.period;
-  const current = choice?.id === q.id ? choice : undefined;
-  const start = (action: NonNullable<typeof choice>["action"], label: string, body: object) => {
-    const key = action === "addons" ? q.purchaseKey : q.id;
-    if (!key) return;
-    setChoice({ id: q.id, action, label, body, key });
+  const current = q && choice?.id === q.id ? choice : undefined;
+
+  const start = (draft: ChangeDraft) => {
+    // An add-on keeps the key it was opened with, so a retry returns the same order.
+    const key = draft.action === "addons" ? q?.purchaseKey : q?.id;
+    if (!q || !key) return;
+    setChoice({ ...draft, id: q.id, key });
     setError("");
     setFunding(undefined);
   };
@@ -157,312 +187,355 @@ export function RentalQuotaPanel({
       setBusy(false);
     }
   };
-  const warning = {
-    unavailable:
-      q.issue === "offline"
-        ? tr("Client 已离线", "Client offline")
-        : ["share_tokens_exhausted", "share_exhausted"].includes(q.issue ?? "")
-          ? tr("Share 总额度已用尽", "Share allowance exhausted")
-          : q.issue === "billing_resume_pending"
-            ? tr("正在同步新额度", "Updating allowance")
-            : tr("服务暂不可用", "Service unavailable"),
-    stale: failed
-      ? tr("暂时无法读取租用额度", "Rental balance unavailable")
-      : tr("等待 Client 同步额度", "Awaiting Client quota sync"),
-    trial: tr("试用中", "Trial"),
-    applying: tr("等待 Client 确认", "Awaiting Client confirmation"),
-    busy: tr("请求结算中", "Requests settling"),
-    low: tr("额度即将用尽", "Low balance"),
-    exhausted: tr("本期额度已用尽", "Allowance exhausted"),
-    ready: "",
-  }[q.state];
-  const amount = addon ? addon.amount + (q.unit === "picos" ? "000000" : "") : "";
-  const accessible = q.fresh && ["ready", "low", "exhausted"].includes(q.state);
+  return {
+    current, busy, charging, error, funding, start, submit, setCharging,
+    cancel: () => setChoice(undefined),
+    funded: () => { setFunding(undefined); refresh(); },
+  };
+}
+type RentalChange = ReturnType<typeof useRentalChange>;
+
+function ChangeConfirm({ change }: { change: RentalChange }) {
+  const { t } = useLocaleText();
+  const { current, busy, charging, error, funding } = change;
+  if (!current) return null;
   return (
-    <div
-      data-no-row-drawer
-      className="grid w-full min-w-0 gap-1.5 text-xs text-slate-700"
-      onClick={(event) => event.stopPropagation()}
-    >
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        {q.plan?.name && <strong className="break-all">{q.plan.name}</strong>}
-        {warning && (
-          <span role="status" className="font-medium text-amber-800">
-            {warning}
-          </span>
-        )}
-        {!detail && q.phase === "trial" && lease && <span>{shareTrialSummary(lease, locale, t)}</span>}
-        {q.fresh && q.phase !== "trial" && q.limit && (
-          <span className="tabular-nums">
-            {tr("我的剩余", "My balance")} <b>{format(q.remaining)}</b>
-          </span>
-        )}
-        {q.state === "stale" && (
-          <Button size="sm" className="h-9" variant="outline" onPress={refresh}>
-            {t("common.retry")}
+    <section aria-label={current.title} className="grid min-w-0 gap-3 rounded-xl border border-slate-300 bg-white p-4 text-left">
+      <div className="flex min-w-0 items-end justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs text-slate-600">{current.title}</p>
+          <strong className="block break-words text-lg font-semibold leading-6 tabular-nums text-slate-900">{current.subject}</strong>
+        </div>
+        {current.price ? <strong className="shrink-0 text-lg font-semibold leading-6 tabular-nums text-slate-900">{current.price}</strong> : null}
+      </div>
+      {funding ? (
+        <InPlaceTopup
+          active
+          purpose={`${current.title} ${current.subject}`}
+          idPrefix={"quota-" + current.key}
+          requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
+          suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
+          onBusyChange={change.setCharging}
+          onFunded={change.funded}
+        />
+      ) : (
+        <ul className="grid gap-1.5 text-xs leading-4 text-slate-700">
+          {current.facts.map((fact) => (
+            <li key={fact} className="flex min-w-0 items-start gap-2">
+              <Check aria-hidden className="size-3.5 shrink-0 text-emerald-600" />{fact}
+            </li>
+          ))}
+        </ul>
+      )}
+      {error ? <p role="alert" className="text-xs text-rose-800">{error}</p> : null}
+      <div className="flex justify-end gap-2">
+        <Button variant="ghost" size="sm" className="h-9" isDisabled={busy || charging} onPress={change.cancel}>{t("common.cancel")}</Button>
+        {funding ? null : (
+          <Button size="sm" className="h-9" variant="primary" isDisabled={busy} onPress={() => void change.submit()}>
+            {busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
+            {t("rental.confirm")}
           </Button>
         )}
       </div>
-      {q.fresh && q.limit && q.phase !== "trial" && (
+    </section>
+  );
+}
+
+function meterTone(q: RentalQuota): RentalTone {
+  return !q.fresh ? "idle" : q.state === "exhausted" ? "danger" : q.state === "low" ? "warn" : "ok";
+}
+
+/** Compact balance for a Share card. Buying and switching plans live in the rental dialog. */
+export function RentalQuotaPanel({ shareId, lease, onManage }: {
+  shareId: string;
+  lease?: ShareMarketSubscription;
+  /** Opens the rental dialog, offered only when the allowance is running out. */
+  onManage?: () => void;
+}) {
+  const { locale, t } = useLocaleText();
+  const { q, failed, refresh } = useRentalQuota(shareId, lease?.id);
+  const nowMs = useMinuteClock();
+  if (!q) {
+    return failed ? (
+      <div data-no-row-drawer className="flex w-full items-center justify-between gap-2">
+        <StatusChip tone="warn">{t("rental.quota.unknown")}</StatusChip>
+        <Button size="sm" className="h-9" variant="ghost" onPress={refresh}>{t("common.retry")}</Button>
+      </div>
+    ) : null;
+  }
+  const notice = quotaNotice(q, failed);
+  const balance = q.fresh && q.phase !== "trial" ? rentalBalance(q, nowMs) : null;
+  const trial = q.fresh ? trialBalance(q.trial ?? null) : null;
+  const trialText = (value: string) => trial?.usd ? formatUsdLimit(value) : compactTokens(Number(value), locale) + " Tokens";
+  const shown = balance
+    ? { left: quotaAmount(balance.remaining, q.unit, locale), total: quotaAmount(balance.total, q.unit, locale), percent: balance.percent }
+    : trial ? { left: trialText(trial.remaining), total: trialText(trial.total), percent: trial.percent } : null;
+  const canAdd = isUsable(q) && ["low", "exhausted"].includes(q.state) && !!q.plan?.addon && q.slots > 0 && !!q.purchaseKey;
+  if (!shown && !notice && !q.plan?.name && q.phase !== "trial") return null;
+  return (
+    <div data-no-row-drawer className="grid w-full min-w-0 gap-1.5 text-xs text-slate-700" onClick={(event) => event.stopPropagation()}>
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="min-w-0 truncate" title={q.plan?.name}>{q.plan?.name || t(q.phase === "trial" ? "rental.trial.budget" : "rental.quota.left")}</span>
+        {notice ? <StatusChip tone={notice.tone}>{t(notice.key)}</StatusChip>
+          : q.phase === "trial" ? <StatusChip tone="info">{t("rental.status.trial")}</StatusChip> : null}
+      </div>
+      {shown ? (
         <>
-          <progress
-            aria-label={tr("基础额度已用", "Base used")}
-            className="h-1 w-full accent-slate-600"
-            max={Number(q.limit)}
-            value={Math.min(Number(q.used), Number(q.limit))}
-          />
-          <div className="flex flex-wrap gap-x-2 text-[11px]">
-            <span>
-              {tr("基础已用", "Base used")} {format(Number(q.used) > Number(q.limit) ? q.limit : q.used)} /{" "}
-              {format(q.limit)}
-            </span>
-            {!!Number(q.extra) && (
-              <span>
-                {tr("加量剩余", "Extra left")} {format(q.extra)}
-              </span>
-            )}
-            {!!Number(q.pending) && (
-              <span>
-                {tr("预留", "Pending")} {format(q.pending)}
-              </span>
-            )}
-            {q.resetMs && (!period || q.resetMs < period.endMs || period.autoRenew) && (
-              <span>
-                {tr("重置", "Reset")} {date(q.resetMs)}
-              </span>
-            )}
-          </div>
+          <p className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 tabular-nums">
+            <strong className="text-base font-semibold leading-5 text-slate-900">{shown.left}</strong>
+            <span className="text-[11px] text-slate-600">/ {shown.total}</span>
+            {balance && resetsBeforeEnd(q) && q.resetMs! > nowMs ? (
+              <span className="ml-auto text-[11px] text-slate-600">{t("rental.quota.resets", { time: durationText(q.resetMs! - nowMs, locale) })}</span>
+            ) : null}
+          </p>
+          <QuotaMeter label={t("rental.quota.left")} percent={shown.percent}
+            parts={balance
+              ? [{ percent: balance.basePercent, tone: meterTone(q) }, { percent: balance.extraPercent, tone: "info" }]
+              : [{ percent: shown.percent, tone: shown.percent > 20 ? "ok" : "warn" }]} />
         </>
-      )}
-      {detail && q.syncedAtMs > 0 && (
-        <span>
-          {tr("同步于", "Synced")} {date(q.syncedAtMs)}
-        </span>
-      )}
-      {!current && accessible && addon && period && q.slots > 0 && q.purchaseKey && (
-        <Button
-          variant="outline"
-          className="h-9 w-fit"
-          onPress={() =>
-            start(
-              "addons",
-              tr("增加 ", "Add ") +
-                format(amount) +
-                " · " +
-                money(addon.priceMinor) +
-                " · " +
-                tr("有效至 ", "Ends ") +
-                date(period.endMs),
-              { periodId: period.id, priceMinor: addon.priceMinor, amount },
-            )
-          }
-        >
-          {tr("加量", "Add allowance")} +{format(amount)} · {money(addon.priceMinor)}
+      ) : null}
+      {canAdd && onManage ? (
+        <Button size="sm" variant="outline" className="h-9 w-full" onPress={onManage}>
+          <Plus aria-hidden className="size-3.5" />{t("rental.addon.title")}
         </Button>
-      )}
-      {detail && accessible && !current && addon && period && (
-        <span className="text-xs text-slate-600">
-          {q.slots > 0
-            ? tr(
-                "本期还可购买 " + q.slots + " 包，每人限 " + addon.perPeriod + " 包",
-                "Up to " + q.slots + " more this period, limit " + addon.perPeriod,
-              )
-            : Number(q.pending) > 0
-              ? tr("请求结算完成后可重新查看加量库存", "Check again after pending requests settle")
-              : period.endMs <= Date.now() + 60_000
-                ? tr("本期即将结束，已停止加量", "Purchases close one minute before expiry")
-                : tr("本期达到限购数量或暂时没有库存", "Period limit reached or no packs in stock")}
-        </span>
-      )}
-      {!current && detail && lease && q.canActivate && q.state === "trial" && (
-        <Button
-          variant="outline"
-          className="h-9 w-fit"
-          onPress={() =>
-            start(
-              "activate",
-              tr("结束试用，立即开通付费服务", "End trial and start paid service") +
-                " · " +
-                money(lease.cyclePriceMinor ?? lease.dailyRateMinor ?? 0),
-              {},
-            )
-          }
-        >
-          {tr("立即转付费", "Start paid service")}
-        </Button>
-      )}
-      {detail &&
-        period &&
-        q.change &&
-        !current &&
-        (q.change.selected || (accessible && q.change.options.length > 0)) && (
-          <details>
-            <summary className="cursor-pointer py-2 font-medium">
-              {tr("下期换套餐", "Change next period")} · {date(period.endMs)}
-            </summary>
-            <div className="grid gap-1">
-              {q.change.options.map((o) => {
-                const selected = o.id === q.change?.selected;
-                const label = [
-                  o.plan.name,
-                  o.usd ? formatUsdLimit(o.usd) : o.tokens ? compactTokens(o.tokens, locale) + " Tokens" : "∞",
-                  t("shareMarket.parallelShort", { value: o.parallel ?? "∞" }),
-                  money(o.price),
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <div className="flex flex-wrap items-center justify-between gap-1" key={o.id}>
-                    <span>{label}</span>
-                    {selected ? (
-                      <b>{tr("已预约", "Reserved")}</b>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-9"
-                        onPress={() =>
-                          start("change-plan", date(period.endMs) + " · " + label, {
-                            periodId: period.id,
-                            seatId: o.id,
-                            revision: o.revision,
-                          })
-                        }
-                      >
-                        {tr("预约", "Reserve")}
-                      </Button>
-                    )}
-                  </div>
-                );
-              })}
-              {q.change.selected && (
-                <Button
-                  variant="outline"
-                  className="h-9"
-                  onPress={() =>
-                    start("change-plan", tr("取消换档，保留原套餐", "Cancel change and keep current plan"), {
-                      periodId: period.id,
-                      seatId: null,
-                    })
-                  }
-                >
-                  {tr("取消换档", "Cancel change")}
-                </Button>
-              )}
-            </div>
-          </details>
-        )}
-      {current && (
-        <div className="grid gap-2 rounded-lg border border-slate-300 p-2">
-          <strong>{current.label}</strong>
-          {current.action === "change-plan" && (
-            <span>
-              {tr(
-                "续费时生效，本期额度和费用不变。下一期按预约套餐价格扣款。",
-                "Effective upon renewal at the new price. This period is unchanged.",
-              )}
-            </span>
-          )}
-          {current.action === "addons" && (
-            <span>
-              {tr(
-                "优先用基础额度，不自动续购。到期后未使用部分按比例退回平台余额。",
-                "Base first. No auto-purchase. Unused value returns to your wallet at expiry.",
-              )}
-            </span>
-          )}
-          {error && (
-            <p role="alert" className="text-rose-800">
-              {error}
-            </p>
-          )}
-          {funding && (
-            <InPlaceTopup
-              active
-              purpose={current.label}
-              idPrefix={"quota-" + current.key}
-              requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
-              suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
-              onBusyChange={setCharging}
-              onFunded={() => {
-                setFunding(undefined);
-                refresh();
-              }}
-            />
-          )}
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              className="h-9"
-              isDisabled={busy || charging}
-              onPress={() => setChoice(undefined)}
-            >
-              {t("common.cancel")}
-            </Button>
-            {!funding && (
-              <Button className="h-9" variant="primary" isDisabled={busy} onPress={() => void submit()}>
-                {tr("确认", "Confirm")}
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
-      {detail && <RentalAddonHistory orders={q.orders} />}
+      ) : null}
     </div>
   );
 }
 
-export function RentalAddonHistory({ orders }: { orders?: RentalAddonOrder[] }) {
-  const { locale } = useLocaleText();
-  if (!orders?.length) return null;
-  const tr = (cn: string, en: string) => (locale.startsWith("zh") ? cn : en);
-  const date = (ms: number) =>
-    new Date(ms).toLocaleString(locale, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
+/** The headline of the rental dialog: how much is left, how full, and the way to get more. */
+export function RentalQuotaHero({ lease, quota, change }: {
+  lease: ShareMarketSubscription;
+  quota: QuotaState;
+  change: RentalChange;
+}) {
+  const { locale, t } = useLocaleText();
+  const nowMs = useMinuteClock();
+  const { q, ready, failed, refresh } = quota;
+  if (!q) {
+    if (ready && !failed) return null;
+    return failed ? (
+      <section className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-slate-300 bg-slate-50 p-4">
+        <span role="status" className="text-sm text-slate-700">{t("rental.quota.unknown")}</span>
+        <Button size="sm" variant="outline" className="h-9" onPress={refresh}><RefreshCw aria-hidden className="size-3.5" />{t("common.retry")}</Button>
+      </section>
+    ) : <div role="status" aria-label={t("common.loading")} className="h-32 rounded-xl border border-slate-300 bg-slate-50 motion-safe:animate-pulse" />;
+  }
+  const trialing = q.phase === "trial";
+  const notice = quotaNotice(q, failed);
+  const balance = q.fresh && !trialing ? rentalBalance(q, nowMs) : null;
+  const trial = q.fresh && trialing ? trialBalance(q.trial ?? lease.trial ?? null) : null;
+  const trialText = (value: string) => trial?.usd ? formatUsdLimit(value) : compactTokens(Number(value), locale) + " Tokens";
+  const trialSeconds = lease.walletContract?.trialSecondsRemaining ?? 0;
+  const addon = q.plan?.addon;
+  const { period } = q;
+  const addonUnits = addon ? addon.amount + (q.unit === "picos" ? "000000" : "") : "";
+  const canBuy = isUsable(q) && !!addon && !!period && q.slots > 0 && !!q.purchaseKey;
+  const headline = trialing ? t("rental.trial.hours", { hours: trialHours(trialSeconds, locale) })
+    : !q.limit ? t("rental.quota.unlimited")
+    : balance ? quotaAmount(balance.remaining, q.unit, locale) : "—";
+  const parts: MeterPart[] = balance ? [
+    { percent: balance.basePercent, tone: meterTone(q) },
+    { percent: balance.extraPercent, tone: "info" },
+    { percent: balance.heldPercent, tone: "idle" },
+  ] : trial ? [{ percent: trial.percent, tone: trial.percent > 20 ? "ok" : "warn" }] : [];
+  const percent = balance?.percent ?? trial?.percent;
+  const split = balance && (Number(balance.extra) > 0 || Number(balance.held) > 0) ? balance : null;
+  const stockNote = !addon || !period || !isUsable(q) ? ""
+    : q.slots > 0 ? t("rental.addon.stock", { count: q.slots })
+    : Number(q.pending) > 0 ? t("rental.addon.wait")
+    : period.endMs <= nowMs + 60_000 ? t("rental.addon.closing")
+    : t("rental.addon.none");
+  const changing = change.current?.action;
+  const buyAddon = () => {
+    if (!addon || !period) return;
+    change.start({
+      action: "addons",
+      title: t("rental.addon.title"),
+      subject: "+" + quotaAmount(addonUnits, q.unit, locale),
+      price: money(addon.priceMinor),
+      facts: [t("rental.addon.order"), t("rental.addon.refund", { date: shortDateTime(period.endMs, locale) }), t("rental.addon.once")],
+      body: { periodId: period.id, priceMinor: addon.priceMinor, amount: addonUnits },
     });
+  };
   return (
-    <details className="text-xs text-slate-700">
-      <summary className="cursor-pointer py-2">
-        {tr("加量记录", "Add-ons")} ({orders.length})
-      </summary>
-      <ul className="grid gap-2">
-        {orders.map((o) => {
-          const format = (v: string) =>
-            o.unit === "picos" ? formatQuotaPicos(v) : compactTokens(Number(v), locale) + " Tokens";
-          const status =
-            o.status === "settled"
-              ? o.refundedUnits
-                ? tr("已退回 ", "Refunded ") + formatUnitsCentsDown(String(o.refundedUnits), "$", locale)
-                : tr("已结算", "Settled")
-              : o.status === "failed"
-                ? tr("未生效，已释放预占", "Not applied, hold released")
-                : o.status === "pending"
-                  ? tr("已预占，待确认", "Funds held, awaiting confirmation")
-                  : o.endMs <= Date.now()
-                    ? tr("待结算", "Settling")
-                    : tr("已生效", "Active");
+    <section className="grid min-w-0 gap-3 rounded-xl border border-slate-300 bg-slate-50 p-4">
+      <div className="flex min-h-5 min-w-0 items-center justify-between gap-2">
+        <h3 className="text-xs font-medium text-slate-600">{t(trialing ? "rental.trial.left" : "rental.quota.left")}</h3>
+        {notice ? <StatusChip tone={notice.tone}>{t(notice.key)}</StatusChip> : null}
+      </div>
+      <div className="flex min-w-0 items-end justify-between gap-3">
+        <p className="min-w-0 break-words tabular-nums">
+          <strong className="text-3xl font-semibold leading-9 tracking-tight text-slate-900">{headline}</strong>
+          {balance ? <span className="ml-2 whitespace-nowrap text-sm text-slate-600">{t("rental.quota.of", { total: quotaAmount(balance.total, q.unit, locale) })}</span> : null}
+        </p>
+        {balance ? <span className="shrink-0 text-lg font-semibold leading-8 tabular-nums text-slate-700">{Math.ceil(balance.percent)}%</span> : null}
+      </div>
+      {percent != null ? (
+        <QuotaMeter size="lg" percent={percent} parts={parts} label={t(trialing ? "rental.trial.budget" : "rental.quota.left")} />
+      ) : null}
+      {split || trial || (balance && resetsBeforeEnd(q) && q.resetMs! > nowMs) || !q.fresh ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+          {split ? <MeterLegend tone={meterTone(q)} label={t("rental.quota.base")} value={quotaAmount(split.base, q.unit, locale)} /> : null}
+          {split && Number(split.extra) > 0 ? <MeterLegend tone="info" label={t("rental.quota.extra")} value={quotaAmount(split.extra, q.unit, locale)} /> : null}
+          {split && Number(split.held) > 0 ? <MeterLegend tone="idle" label={t("rental.quota.held")} value={quotaAmount(split.held, q.unit, locale)} /> : null}
+          {trial ? <span className="tabular-nums">{t("rental.trial.budget")} <b className="font-semibold text-slate-900">{trialText(trial.remaining)}</b> / {trialText(trial.total)}</span> : null}
+          {balance && resetsBeforeEnd(q) && q.resetMs! > nowMs ? (
+            <span className="ml-auto" title={shortDateTime(q.resetMs!, locale)}>{t("rental.quota.resets", { time: durationText(q.resetMs! - nowMs, locale) })}</span>
+          ) : null}
+          {!q.fresh ? (
+            <>
+              {q.syncedAtMs > 0 ? <span>{t("rental.quota.synced", { time: shortDateTime(q.syncedAtMs, locale) })}</span> : null}
+              <Button size="sm" variant="outline" className="ml-auto h-9" onPress={refresh}><RefreshCw aria-hidden className="size-3.5" />{t("common.retry")}</Button>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+      {changing === "addons" || changing === "activate" ? <ChangeConfirm change={change} /> : (canBuy || stockNote || (q.canActivate && q.state === "trial")) ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-slate-200 pt-3">
+          {canBuy ? (
+            <Button size="sm" variant="outline" className="h-9" onPress={buyAddon}>
+              <Plus aria-hidden className="size-4" />
+              {t("rental.addon.buy", { amount: quotaAmount(addonUnits, q.unit, locale) })}
+              <span className="tabular-nums text-slate-600">{money(addon!.priceMinor)}</span>
+            </Button>
+          ) : null}
+          {q.canActivate && q.state === "trial" ? (
+            <Button size="sm" variant="outline" className="h-9" onPress={() => change.start({
+              action: "activate",
+              title: t("rental.activate.title"),
+              subject: q.plan?.name || t("rental.activate.action"),
+              price: money(lease.cyclePriceMinor ?? lease.dailyRateMinor ?? 0),
+              facts: [t("rental.activate.endsTrial"), ...(lease.cyclePriceMinor != null ? [t("rental.activate.charge")] : [])],
+              body: {},
+            })}>
+              <Zap aria-hidden className="size-4" />{t("rental.activate.action")}
+            </Button>
+          ) : null}
+          {stockNote ? <span className="text-xs text-slate-600">{stockNote}</span> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** Next period's plan, shown as cards to compare rather than a list of sentences. */
+export function RentalPlanRow({ quota, change }: { quota: QuotaState; change: RentalChange }) {
+  const { locale, t } = useLocaleText();
+  const [open, setOpen] = React.useState(false);
+  const { q } = quota;
+  const period = q?.period;
+  const plans = q?.change;
+  if (!q || !period || !plans || (!plans.selected && !(isUsable(q) && plans.options.length))) return null;
+  const chosen = plans.options.find((option) => option.id === plans.selected);
+  const nameOf = (option: (typeof plans.options)[number]) => option.plan.name || allowance(option);
+  const allowance = (option: (typeof plans.options)[number]) =>
+    option.usd ? formatUsdLimit(option.usd) : option.tokens ? compactTokens(option.tokens, locale) + " Tokens" : t("rental.quota.unlimited");
+  const effective = t("rental.change.effective", { date: shortDate(period.endMs, locale) });
+  const confirming = change.current?.action === "change-plan";
+  const expanded = open || confirming;
+  return (
+    <DetailRow
+      icon={ArrowLeftRight}
+      title={t("rental.change.title")}
+      hint={plans.selected
+        ? <><b className="font-semibold text-sky-800">{t("rental.change.reserved")}{chosen ? ` ${nameOf(chosen)} · ${money(chosen.price)}` : ""}</b> · {effective}</>
+        : t("rental.change.keep")}
+      action={(
+        <Button size="sm" variant="outline" className="h-9" aria-expanded={expanded} isDisabled={confirming} onPress={() => setOpen(!open)}>
+          {t(expanded ? "rental.change.hide" : "rental.change.pick")}
+        </Button>
+      )}
+    >
+      {confirming ? <ChangeConfirm change={change} /> : expanded ? (
+        <div className="grid gap-2">
+          <div className="grid gap-2 sm:grid-cols-2">
+            {plans.options.map((option) => {
+              const selected = option.id === plans.selected;
+              return (
+                <button key={option.id} type="button" aria-pressed={selected} disabled={selected}
+                  onClick={() => change.start({
+                    action: "change-plan",
+                    title: t("rental.change.title"),
+                    subject: nameOf(option),
+                    price: money(option.price),
+                    facts: [effective, t("rental.change.current"), t("rental.change.price")],
+                    body: { periodId: period.id, seatId: option.id, revision: option.revision },
+                  })}
+                  className={cn(
+                    "grid min-w-0 content-start gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    selected ? "border-sky-300 bg-sky-50" : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50",
+                  )}>
+                  <span className="flex min-w-0 items-baseline justify-between gap-2">
+                    <strong className="min-w-0 truncate text-sm font-semibold text-slate-900">{nameOf(option)}</strong>
+                    <strong className="shrink-0 text-sm font-semibold tabular-nums text-slate-900">{money(option.price)}</strong>
+                  </span>
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs tabular-nums text-slate-600">
+                    {option.plan.name ? <span>{allowance(option)}</span> : null}
+                    <span>{t("shareMarket.parallelShort", { value: option.parallel ?? "∞" })}</span>
+                    {selected ? <b className="ml-auto inline-flex items-center gap-1 font-semibold text-sky-800"><Check aria-hidden className="size-3.5" />{t("rental.change.reserved")}</b> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {plans.selected ? (
+            <Button size="sm" variant="ghost" className="h-9 justify-self-end" onPress={() => change.start({
+              action: "change-plan",
+              title: t("rental.change.title"),
+              subject: t("rental.change.cancel"),
+              facts: [t("rental.change.cancelNote")],
+              body: { periodId: period.id, seatId: null },
+            })}>{t("rental.change.cancel")}</Button>
+          ) : null}
+        </div>
+      ) : null}
+    </DetailRow>
+  );
+}
+
+export function RentalAddonHistory({ orders }: { orders?: RentalAddonOrder[] }) {
+  const { locale, t } = useLocaleText();
+  if (!orders?.length) return null;
+  const status = (order: RentalAddonOrder): { tone: RentalTone; text: string } => {
+    if (order.status === "settled") {
+      return order.refundedUnits
+        ? { tone: "ok", text: t("rental.addon.status.refunded", { amount: formatUnitsCentsDown(String(order.refundedUnits), "$", locale) }) }
+        : { tone: "idle", text: t("rental.addon.status.settled") };
+    }
+    if (order.status === "failed") return { tone: "idle", text: t("rental.addon.status.failed") };
+    if (order.status === "pending") return { tone: "warn", text: t("rental.addon.status.pending") };
+    return order.endMs <= Date.now()
+      ? { tone: "warn", text: t("rental.addon.status.settling") }
+      : { tone: "info", text: t("rental.addon.status.active") };
+  };
+  return (
+    <DetailDisclosure icon={History} title={t("rental.addon.history")} hint={String(orders.length)}>
+      <ul className="grid divide-y divide-slate-200">
+        {orders.map((order) => {
+          const { tone, text } = status(order);
+          const total = Number(order.amount);
+          const percent = total > 0 ? Math.min(100, (Number(order.used) / total) * 100) : 0;
           return (
-            <li key={o.id} className="grid gap-1 border-t border-slate-300 pt-2 tabular-nums">
-              <div className="flex flex-wrap justify-between gap-1">
-                <span>
-                  {format(o.used)} / {format(o.amount)} · {money(o.priceMinor)}
+            <li key={order.id} className="grid min-w-0 gap-1.5 py-3 text-xs text-slate-600 first:pt-0 last:pb-0">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <span className="tabular-nums">
+                  <strong className="text-sm font-semibold text-slate-900">+{quotaAmount(order.amount, order.unit, locale)}</strong> · {money(order.priceMinor)}
                 </span>
-                <strong>{status}</strong>
+                <StatusChip tone={tone}>{text}</StatusChip>
               </div>
-              <span>
-                {date(Date.parse(o.createdAt))} – {date(o.endMs)}
-              </span>
-              <span className="select-all break-all text-slate-600">
-                {tr("订单号", "Order")} {o.id}
-              </span>
+              {order.status === "active" || order.status === "settled" ? (
+                <QuotaMeter label={t("rental.addon.used", { used: quotaAmount(order.used, order.unit, locale) })} percent={percent} parts={[{ percent, tone: "idle" }]} />
+              ) : null}
+              <div className="flex min-w-0 flex-wrap justify-between gap-x-3 tabular-nums">
+                <span>{t("rental.addon.used", { used: quotaAmount(order.used, order.unit, locale) })}</span>
+                <span>{shortDateTime(Date.parse(order.createdAt), locale)} – {shortDateTime(order.endMs, locale)}</span>
+              </div>
+              <p className="select-all break-all font-mono text-[11px] text-slate-500" title={t("rental.addon.orderId")}>{order.id}</p>
             </li>
           );
         })}
       </ul>
-    </details>
+    </DetailDisclosure>
   );
 }

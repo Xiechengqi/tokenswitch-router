@@ -349,6 +349,13 @@
     outline-offset: 2px;
   }
 
+  /* Switch: the off track is --default, a slate-100 fill that hides the white
+     thumb on a white dialog. Use the field-border slate-300 instead. */
+  .switch {
+    --switch-control-bg: rgb(var(--router-input));
+    --switch-control-bg-hover: rgb(148 163 184);
+  }
+
   /* Alert: HeroUI gives it no border, a white fill and a 4% shadow, and colors
      only Alert.Title. Plain-text alerts (most of ours) vanish on a white dialog.
      Give each status a tinted fill, a visible border and readable ink. */

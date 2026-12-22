@@ -7,12 +7,15 @@
 
 import * as React from "react";
 import { Button } from "@heroui/react";
+import { MessageSquareWarning } from "lucide-react";
+import { DetailDisclosure, DetailRow } from "@/components/common/detail-rows";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { openMarketServiceDispute } from "@/lib/market-wallet-api";
 
 const REASONS = ["service_unavailable", "billing_incorrect", "service_quality"] as const;
 
+/** One row of a `DetailRows` list. */
 export function MarketServiceDisputeControl({ contractId, initiallyOpen, onChanged }: {
   contractId?: string;
   initiallyOpen?: boolean;
@@ -26,7 +29,8 @@ export function MarketServiceDisputeControl({ contractId, initiallyOpen, onChang
 
   React.useEffect(() => { setOpened(!!initiallyOpen); }, [contractId, initiallyOpen]);
   if (!contractId) return null;
-  if (opened) return <p role="status" className="text-xs text-amber-800">{t("marketWallet.disputeOpen")}</p>;
+  if (opened) return <DetailRow icon={MessageSquareWarning} title={t("marketWallet.reportServiceIssue")}
+    hint={<span role="status" className="font-medium text-amber-800">{t("marketWallet.disputeOpen")}</span>} />;
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -44,21 +48,18 @@ export function MarketServiceDisputeControl({ contractId, initiallyOpen, onChang
     }
   };
 
-  return <details className="min-w-0 text-xs">
-    <summary className="inline-flex min-h-11 cursor-pointer items-center whitespace-nowrap text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-      {t("marketWallet.reportServiceIssue")}
-    </summary>
-    <form className="grid max-w-sm gap-2 pb-2" onSubmit={(event) => void submit(event)}>
-      <p className="text-muted-foreground">{t("marketWallet.disputeHelp")}</p>
+  return <DetailDisclosure icon={MessageSquareWarning} title={t("marketWallet.reportServiceIssue")}>
+    <form className="grid gap-3 text-xs" onSubmit={(event) => void submit(event)}>
       <div className="grid gap-1">
         <span>{t("marketWallet.disputeReason")}</span>
-        <CompactSelect ariaLabel={t("marketWallet.disputeReason")} className="w-full" triggerClassName="h-11" value={reason} onChange={value => setReason(value as (typeof REASONS)[number])}
+        <CompactSelect ariaLabel={t("marketWallet.disputeReason")} className="w-full" triggerClassName="h-9" value={reason} onChange={value => setReason(value as (typeof REASONS)[number])}
           options={REASONS.map(value => ({ value, label: t(`marketWallet.disputeReason.${value}`) }))} />
       </div>
-      {error ? <p role="alert" className="text-destructive">{error}</p> : null}
-      <Button type="submit" size="sm" variant="outline" isDisabled={busy} className="min-h-11 justify-self-start whitespace-nowrap">
+      <p className="leading-4 text-slate-600">{t("marketWallet.disputeHelp")}</p>
+      {error ? <p role="alert" className="text-rose-800">{error}</p> : null}
+      <Button type="submit" size="sm" variant="outline" isDisabled={busy} className="h-9 justify-self-end whitespace-nowrap">
         {busy ? t("common.loading") : t("marketWallet.submitDispute")}
       </Button>
     </form>
-  </details>;
+  </DetailDisclosure>;
 }

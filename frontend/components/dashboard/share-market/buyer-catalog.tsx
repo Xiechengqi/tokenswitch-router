@@ -155,41 +155,44 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
   );
 }
 
+/** One plan to compare: name and price first, then the numbers as chips. */
 function SeatChoice({ offer, selected, onSelect }: { offer: SeatOffer; selected: boolean; onSelect: () => void }) {
   const { locale, t } = useLocaleText();
   const { seat, action } = offer;
   const ready = isImmediatelyRentable(action);
+  const stock = seat.stock ?? 1;
+  const trialHours = seat.isFree ? 0 : seat.viewerTrialSeconds == null ? seat.trialHours ?? 0 : Number((seat.viewerTrialSeconds / 3600).toFixed(2));
+  const addon = seat.plan?.addon;
+  const terms = [
+    t("shareMarket.parallelShort", { value: seat.effectiveParallelLimit ?? seat.parallelLimit ?? "∞" }),
+    seat.pricingModel === "prepaid_calendar_month" ? t("shareMarket.serviceDuration.monthlyManaged")
+      : seat.serviceDurationDays == null ? t("shareMarket.serviceDuration.permanent")
+      : t("shareMarket.serviceDuration.daysValue", { count: seat.serviceDurationDays }),
+    ...(trialHours > 0 ? [t("rental.seat.trial", { hours: trialHours })] : []),
+  ];
   return (
     <button type="button" aria-pressed={selected} onClick={onSelect}
       className={cn(
-        "grid w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-2.5 rounded-lg border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        selected ? "border-sky-400 bg-sky-50" : "border-input hover:bg-slate-50",
+        "grid w-full min-w-0 gap-2 rounded-xl border px-3 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        selected ? "border-sky-400 bg-sky-50" : "border-input bg-white hover:border-slate-400 hover:bg-slate-50",
       )}>
-      <span className="max-w-28 break-words text-xs font-semibold tabular-nums text-slate-600">{seat.plan?.name || "#"+seat.position}{(seat.stock??1)>1 && " × "+seat.stock}</span>
-      <span className="min-w-0 text-xs">
-        <strong className={ready ? "text-emerald-700" : action === "approval" ? "text-amber-800" : "text-slate-600"}>
+      <span className="flex min-w-0 items-baseline justify-between gap-3">
+        <strong className="min-w-0 break-words text-sm font-semibold text-slate-900">{seat.plan?.name || `#${seat.position}`}</strong>
+        <strong className="shrink-0 text-base font-semibold tabular-nums text-slate-900">{formatSeatPrice(seat, locale, t("shareMarket.free"), t("market.day"), t("market.month"))}</strong>
+      </span>
+      <span className="text-sm font-medium tabular-nums text-slate-800">{seatQuota(seat, locale, t)}</span>
+      <span className="flex min-w-0 flex-wrap gap-1.5 text-[11px] leading-4 text-slate-700">
+        {terms.map((term) => <span key={term} className="rounded-md bg-slate-100 px-1.5 py-0.5 tabular-nums">{term}</span>)}
+        {addon ? <span className="rounded-md bg-sky-100 px-1.5 py-0.5 tabular-nums text-sky-800">{t("rental.seat.addon", { price: "$" + (addon.priceMinor / 100).toFixed(2) })}</span> : null}
+      </span>
+      <span className="flex min-w-0 items-center justify-between gap-2 text-xs">
+        <span className={cn("font-medium", ready ? "text-emerald-700" : action === "approval" ? "text-amber-800" : "text-slate-600")}>
           {ready ? t("shareMarket.available") : action === "approval" ? t("shareMarket.catalog.approvalRequired")
             : isSeatIdle(seat) ? rentBlockReason(seat.rentBlockReason, t) : t("shareMarket.occupied")}
-        </strong>
-        <span className="mt-1 block text-slate-600">
-          {t("shareMarket.parallelShort", { value: seat.effectiveParallelLimit ?? seat.parallelLimit ?? "∞" })}
-          {" · "}
-          {seatQuota(seat, locale, t)}
+          {stock > 1 ? <span className="font-normal text-slate-600"> · {t("rental.seat.stock", { count: stock })}</span> : null}
         </span>
         <SeatDiscountNote seat={seat} />
-        {seat.plan?.addon && <span className="mt-0.5 block text-slate-700">
-          {locale.startsWith("zh") ? "支持按需加量" : "Add-ons available"} · {"$" + (seat.plan.addon.priceMinor / 100).toFixed(2)}
-        </span>}
-        <span className="mt-0.5 block text-slate-500">
-          {seat.pricingModel === "prepaid_calendar_month"
-            ? t("shareMarket.serviceDuration.monthlyManaged")
-            : seat.serviceDurationDays == null
-              ? t("shareMarket.serviceDuration.permanent")
-              : t("shareMarket.serviceDuration.daysValue", { count: seat.serviceDurationDays })}
-          {!seat.isFree && seat.trialHours != null ? ` · ${t("shareMarket.dialog.trialHours")} ${seat.viewerTrialSeconds == null ? seat.trialHours : Number((seat.viewerTrialSeconds/3600).toFixed(2))}` : ""}
-        </span>
       </span>
-      <strong className="text-sm tabular-nums">{formatSeatPrice(seat, locale, t("shareMarket.free"), t("market.day"))}</strong>
     </button>
   );
 }
@@ -364,8 +367,13 @@ export function ShareMarketBuyerCatalog({
     : paginateListings(filtered, page, MARKET_CATALOG_PAGE_SIZE);
   const focusedCatalogListing = catalog.listings.find((listing) => listing.shareId === focusedShareId);
   const rentalListing = focusedRental?.shareId === focusedShareId ? focusedRental?.listing : undefined;
-  const detail = catalog.listings.find((listing) => listing.id === selected?.listingId)
+  const listed = catalog.listings.find((listing) => listing.id === selected?.listingId)
     ?? (rentalListing?.id === selected?.listingId ? rentalListing : undefined);
+  // The catalog holds one server page. A poll can move the open Share off it,
+  // which must not close the drawer the buyer is reading.
+  const lastDetail = React.useRef<ShareMarketListing | undefined>(undefined);
+  React.useEffect(() => { lastDetail.current = selected ? listed ?? lastDetail.current : undefined; }, [listed, selected]);
+  const detail = listed ?? (lastDetail.current?.id === selected?.listingId ? lastDetail.current : undefined);
   useBuddyCreditClock(detail?.appCapabilities.map(app => app.quota) ?? []);
   const detailOffers = detail ? offersByListing.get(detail.id) ?? detail.seats.map((seat) => ({ seat, action: shareSeatBuyerAction(detail, seat, authed) })) : [];
   const chosen = detailOffers.find(({ seat }) => seat.id === selected?.seatId);
@@ -447,7 +455,7 @@ export function ShareMarketBuyerCatalog({
             if (authed) rentals.retry();
             onRefresh();
           }} />}
-          mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); }, all: () => {setMine(false); setPage(1);} } : undefined}
+          mine={authed ? { selected: mine, count: mine && leases.ready ? leases.active.size : rentedIds.size, select: () => { setMine(true); rentals.retry(); }, all: () => { setMine(false); setFamilies([]); setPage(1); } } : undefined}
           directory={mine ? undefined : directory}
           listings={providerListings}
           matchingListings={matching}
@@ -670,7 +678,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
       <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareMarket.catalog.mineEmpty")}</p>
     )}
     {!resolving && rented.length > 0 && !shares.length && (
-      <p role="status" className="py-6 text-center text-sm text-slate-600">{t("shareMarket.catalog.empty")}</p>
+      <p role="status" className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">{t("shareMarket.catalog.empty")}</p>
     )}
     {shares.length > 0 && <div className={MARKET_SHARE_CARD_GRID_CLASS}>
       {shares.map(share => {
@@ -678,16 +686,19 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
         return <ShareCard key={share.shareId} standalone highlighted={share.shareId === recent} share={share}
           onOpen={item => setViewId(item.shareId)} onEdit={item => setViewId(item.shareId)}
           onConnect={item => setConnectId(item.shareId)}
-          rentalFooter={lease && <div data-no-row-drawer className="flex min-w-0 flex-wrap items-center justify-between gap-1 border-t border-slate-200 pt-2">
-            <RentalQuotaPanel shareId={share.shareId} lease={lease} onChanged={onChanged}/>
-            <div className="grid min-w-0 flex-1 gap-0.5 text-[11px] text-slate-600">
-              <span className="font-semibold text-slate-900">{rentalPrice(lease, locale, t)}</span>
-              <span>{rentalTermText(lease, locale, t)}</span>
-              {needsRentalAttention(lease) && <span className="text-amber-800">{t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>}
+          rentalFooter={lease && <div data-no-row-drawer className="grid min-w-0 gap-2.5 border-t border-slate-200 pt-2.5">
+            <RentalQuotaPanel shareId={share.shareId} lease={lease} onManage={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })} />
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <div className="grid min-w-0 gap-0.5 text-[11px] leading-4 text-slate-600">
+                <span className="text-xs font-semibold tabular-nums text-slate-900">{rentalPrice(lease, locale, t)}</span>
+                {needsRentalAttention(lease)
+                  ? <span className="font-medium text-amber-800">{t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
+                  : <span>{rentalTermText(lease, locale, t)}</span>}
+              </div>
+              <Button size="sm" variant="outline" className="h-9 shrink-0" onPress={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })}>
+                <Settings2 className="size-3.5" aria-hidden />{t("onboard.manage")}
+              </Button>
             </div>
-            <Button size="sm" variant="outline" className="h-9" onPress={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })}>
-              <Settings2 className="size-3.5" aria-hidden />{t("onboard.manage")}
-            </Button>
           </div>} />;
       })}
     </div>}

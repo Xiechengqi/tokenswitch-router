@@ -1,11 +1,11 @@
 "use client";
 
 import { walletLifecycleKey, trialHours } from "@/lib/client-checkout";
-import { ClientNextTrialNotice } from "@/components/dashboard/client-market/client-next-trial-notice";
 import * as React from "react";
 import Link from "next/link";
-import { Button } from "@heroui/react";
-import { CalendarClock, Loader2, RefreshCw } from "lucide-react";
+import { Button, Switch } from "@heroui/react";
+import { Loader2, RefreshCw } from "lucide-react";
+import { DetailRow } from "@/components/common/detail-rows";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
 import { formatUsdMoney } from "@/lib/market-money";
@@ -15,15 +15,14 @@ import {
   type MarketWalletRenewal,
 } from "@/lib/market-wallet-api";
 
+/** The auto-renew switch of a monthly rental, as one row of a `DetailRows` list. */
 export function MarketWalletRenewalCard({
   contractId,
   onChanged,
-  compact = false,
   refreshKey,
 }: {
   contractId: string;
   onChanged?: () => Promise<void> | void;
-  compact?: boolean;
   refreshKey?: string;
 }) {
   const { locale, t } = useLocaleText();
@@ -65,27 +64,43 @@ export function MarketWalletRenewalCard({
     }
   };
 
-  if (!contract && !error) return <span className="inline-flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />{t("common.loading")}</span>;
-  if (!contract) return <div className="flex flex-wrap items-center gap-2 text-xs text-destructive"><span role="alert">{error}</span><Button size="sm" variant="ghost" onPress={() => setAttempt((value) => value + 1)}><RefreshCw className="h-3.5 w-3.5" />{t("common.retry")}</Button></div>;
+  const title = t("marketWallet.autoRenew");
+  if (!contract) {
+    return error ? (
+      <DetailRow icon={RefreshCw} title={title} hint={<span role="alert" className="text-rose-800">{error}</span>}
+        action={<Button size="sm" variant="outline" className="h-9" onPress={() => setAttempt((value) => value + 1)}>{t("common.retry")}</Button>} />
+    ) : (
+      <DetailRow icon={RefreshCw} title={title} hint={t("common.loading")}
+        action={<Loader2 aria-hidden className="size-4 animate-spin text-slate-400 motion-reduce:animate-none" />} />
+    );
+  }
 
+  const automatic = contract.renewalPolicy === "automatic";
   const canChange = contract.status === "trialing" || contract.status === "active"
-    || (contract.status === "suspended" && contract.renewalPolicy === "automatic");
-  const nextDate = contract.periodEnd && Number.isFinite(Date.parse(contract.periodEnd))
-    ? new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(contract.periodEnd))
+    || (contract.status === "suspended" && automatic);
+  const date = contract.periodEnd && Number.isFinite(Date.parse(contract.periodEnd))
+    ? new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(new Date(contract.periodEnd))
     : null;
-  return <div className={`flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-md border border-border bg-card ${compact ? "px-2 py-1.5 text-xs" : "px-3 py-2 text-sm"}`} data-no-card-open>
-    <span className="inline-flex items-center gap-1.5"><CalendarClock className="h-4 w-4 text-muted-foreground" />
-      <strong>{formatUsdMoney(contract.cyclePriceMinor, locale)} / {t("market.month")}</strong>
-    </span>
-    <span className="text-muted-foreground">{t(walletLifecycleKey(contract), { hours: trialHours(contract.trialSecondsRemaining, locale), date: nextDate || "—" })}</span>
-    <span className="text-muted-foreground">{contract.renewalPolicy === "automatic"
-      ? t("marketWallet.renewal.auto") : t("marketWallet.renewal.manual")}</span>
-    {canChange ? <Button size="sm" variant="outline" isDisabled={busy} onPress={() => void toggle()}>
-      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-      {t(contract.renewalPolicy === "automatic" ? "marketWallet.renewal.stop" : "marketWallet.renewal.start")}
-    </Button> : null}
-    <Link className="font-medium text-primary hover:underline" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("marketWallet.renewal.wallet")}</Link>
-    {!compact ? <ClientNextTrialNotice trial={contract.nextRentalTrial} className="basis-full" /> : null}
-    {error ? <span role="alert" className="basis-full text-xs text-destructive">{error}</span> : null}
-  </div>;
+  const price = formatUsdMoney(contract.cyclePriceMinor, locale);
+  const hint = contract.status === "active" && date
+    ? t(automatic ? "marketWallet.renewal.chargeOn" : "marketWallet.renewal.endsOn", { date, price })
+    : contract.status === "trialing" || contract.status === "active"
+      ? `${price} / ${t("market.month")} · ${t(automatic ? "marketWallet.renewal.auto" : "marketWallet.renewal.manual")}`
+      : t(walletLifecycleKey(contract), { hours: trialHours(contract.trialSecondsRemaining, locale), date: date || "—" });
+  return (
+    <DetailRow
+      data-no-card-open
+      icon={RefreshCw}
+      title={title}
+      hint={<>{hint} · <Link className="font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("marketWallet.renewal.wallet")}</Link></>}
+      action={canChange ? (
+        <Switch aria-label={title} isSelected={automatic} isDisabled={busy} onChange={() => void toggle()}
+          className="min-h-9 [--switch-control-bg-checked-hover:rgb(4_120_87)] [--switch-control-bg-checked:rgb(5_150_105)]">
+          <Switch.Control><Switch.Thumb /></Switch.Control>
+        </Switch>
+      ) : null}
+    >
+      {error ? <p role="alert" className="text-xs text-rose-800">{error}</p> : null}
+    </DetailRow>
+  );
 }

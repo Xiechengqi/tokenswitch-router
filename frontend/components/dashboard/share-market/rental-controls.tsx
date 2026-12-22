@@ -46,20 +46,25 @@ function rentalApps(subscription: ShareMarketSubscription) {
   )];
 }
 
-export function rentalPrice(subscription: ShareMarketSubscription, locale: string, t: Translate) {
+export function rentalPriceParts(subscription: ShareMarketSubscription, locale: string, t: Translate): { amount: string; unit?: string } {
   if (
     subscription.pricingModel === "prepaid_calendar_month"
     && subscription.cyclePriceMinor != null
   ) {
-    return `${formatUsdMoney(subscription.cyclePriceMinor, locale)} / ${t("market.month")}`;
+    return { amount: formatUsdMoney(subscription.cyclePriceMinor, locale), unit: t("market.month") };
   }
   if (
     subscription.pricingModel === "free"
     || subscription.dailyRateMinor == null
   ) {
-    return t("shareMarket.free");
+    return { amount: t("shareMarket.free") };
   }
-  return `${formatUsdMoney(subscription.dailyRateMinor, locale)} / ${t("market.day")}`;
+  return { amount: formatUsdMoney(subscription.dailyRateMinor, locale), unit: t("market.day") };
+}
+
+export function rentalPrice(subscription: ShareMarketSubscription, locale: string, t: Translate) {
+  const { amount, unit } = rentalPriceParts(subscription, locale, t);
+  return unit ? `${amount} / ${unit}` : amount;
 }
 
 /** The term frozen into the rental at rent time, independent of what the listing says today. */
@@ -131,53 +136,48 @@ export function RentalApps({ subscription, size = 16 }: { subscription: ShareMar
   );
 }
 
+/** The exits: return, end early, report a problem, open the settlement. */
 export function RentalActions({
   subscription,
   t,
   busy,
+  renewalShown = false,
   onRelease,
   onTerminate,
   onViewTermination,
   onReportIssue,
-  onAfterTrial,
 }: {
   subscription: ShareMarketSubscription;
   t: Translate;
   busy?: boolean;
+  /** A renewal switch is on screen. "Do not renew" is that same switch turned off. */
+  renewalShown?: boolean;
   onRelease?: () => void;
   onTerminate?: () => void;
   onViewTermination?: () => void;
   /** The seat forbids early termination; only a service problem can end it. */
   onReportIssue?: () => void;
-  onAfterTrial?: () => void;
 }) {
-
-  const releaseMode = rentalReleaseMode(subscription);
+  const mode = rentalReleaseMode(subscription);
+  const releaseMode = renewalShown && mode === "period_end" ? null : mode;
   const blockedMessage = !subscription.canTerminateImmediately && !subscription.terminationId
     && subscription.status !== "revoke_pending" && subscription.status !== "revoke_failed"
     ? shareTerminationBlockedMessage(subscription.terminationBlockedReason)
     : null;
-  const afterTrial = shareAfterTrialSwitch(subscription);
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-      {afterTrial && onAfterTrial ? (
-        <Button size="sm" variant={afterTrial === "continue" ? "primary" : "ghost"} className="h-7 min-w-0 px-2 text-xs" isDisabled={busy} onPress={onAfterTrial}>
-          {t(afterTrial === "continue" ? "shareRent.afterTrial.continueShort" : "shareRent.afterTrial.endShort")}
-        </Button>
-      ) : null}
-
+    <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden">
+      {blockedMessage ? <p className="min-w-0 flex-1 basis-48 text-xs leading-4 text-slate-600">{t(blockedMessage)}</p> : null}
       {releaseMode && onRelease ? (
-        <Button size="sm" variant="outline" className="h-7 min-w-0 px-2 text-xs" isDisabled={busy} onClick={onRelease}>
+        <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onClick={onRelease}>
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
           {t(releaseMode === "period_end" ? "shareTermination.renewalOff" : "shareMarket.release")}
         </Button>
       ) : null}
-      {subscription.canTerminateImmediately && onTerminate ? <Button size="sm" variant="danger" className="h-7 min-w-0 px-2 text-xs" isDisabled={busy} onPress={onTerminate}>{t("shareTermination.immediate")}</Button> : null}
       {!subscription.canTerminateImmediately && subscription.canReportServiceIssue && !subscription.terminationId && onReportIssue
-        ? <Button size="sm" variant="outline" className="h-7 min-w-0 px-2 text-xs" isDisabled={busy} onPress={onReportIssue}>{t("shareRent.reportIssue")}</Button>
+        ? <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={onReportIssue}>{t("shareRent.reportIssue")}</Button>
         : null}
-      {subscription.terminationId && onViewTermination ? <Button size="sm" variant="outline" className="h-7 min-w-0 px-2 text-xs" onPress={onViewTermination}>{t("shareTermination.view")}</Button> : null}
-      {blockedMessage ? <p className="basis-full text-xs leading-5 text-muted-foreground">{t(blockedMessage)}</p> : null}
+      {subscription.terminationId && onViewTermination ? <Button size="sm" variant="outline" className="h-9" onPress={onViewTermination}>{t("shareTermination.view")}</Button> : null}
+      {subscription.canTerminateImmediately && onTerminate ? <Button size="sm" variant="danger-soft" className="h-9" isDisabled={busy} onPress={onTerminate}>{t("shareTermination.immediate")}</Button> : null}
     </div>
   );
 }

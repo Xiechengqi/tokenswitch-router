@@ -10,7 +10,7 @@ import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { connectHref, connectRequested, type RentalReceipt } from "@/lib/share-onboarding";
 import { ShareConnectCredentials } from "./share-connect-dialog";
-import { ShareRentalDetail } from "./share-market/share-rental-detail";
+import { ShareRentalDetail, ShareRentalHeader } from "./share-market/share-rental-detail";
 import { getShareRentalOrderStatus } from "@/lib/api";
 import { closeRental, openRental } from "@/lib/rental-navigation";
 import { ClientShareOwnerManagement } from "./client-share-owner-management";
@@ -295,11 +295,17 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
     {ownerMode && selection && !blocked && current() ? <ClientShareOwnerManagement key={`${actor}:${selection.shareId}`} shareId={selection.shareId} actor={actor} onClose={close} onChanged={changed} /> : null}
     <Modal.Backdrop isOpen={!!selection && !ownerMode && !blocked && current()} onOpenChange={value => !value && close()}>
       <Modal.Container placement="center">
-        <Modal.Dialog className="light max-h-[calc(100dvh-1rem)] w-[min(620px,calc(100vw-1rem))] max-w-none overflow-hidden !bg-white !text-slate-900">
-          <Modal.Header><div className="min-w-0"><Modal.Heading>{t(viewingRental ? "shareMarket.workspace.rentals" : "clientShares.title")}</Modal.Heading><p className="mt-1 break-all text-xs text-slate-500">{detail?.listing?.shareName || entryMap.get(shareId ?? "")?.subdomain || shareId}</p></div></Modal.Header>
-          <Modal.Body className="grid min-h-0 gap-4 overflow-y-auto">
+        <Modal.Dialog className="light flex max-h-[calc(100dvh-1rem)] w-[min(560px,calc(100vw-1rem))] max-w-none flex-col overflow-hidden !bg-white !p-0 !text-slate-900">
+          <Modal.CloseTrigger />
+          <Modal.Header className="shrink-0 border-b border-slate-200 !px-4 !py-4 sm:!px-5">
+            {sub ? <ShareRentalHeader subscription={sub} /> : <div className="min-w-0 pr-11"><Modal.Heading>{t(viewingRental ? "shareMarket.workspace.rentals" : "clientShares.title")}</Modal.Heading><p className="mt-1 break-all text-xs text-slate-600">{detail?.listing?.shareName || entryMap.get(shareId ?? "")?.subdomain || shareId}</p></div>}
+          </Modal.Header>
+          <Modal.Body className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto !px-4 !py-4 sm:!px-5">
             {(detailLoading || waitingForEntry) && !sub && !groups ? <p role="status" className="flex gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />{t("common.loading")}</p> : null}
-            {detailError || checkout.error || rentals.error ? <p role="alert" className="text-sm text-danger">{detailError ? t("clientShares.loadError") : checkout.error || rentals.error}</p> : null}
+            {detailError || checkout.error || rentals.error ? <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+              <span className="min-w-0 break-words">{detailError ? t("clientShares.loadError") : checkout.error || rentals.error}</span>
+              {detailError ? <Button size="sm" variant="outline" className="h-9 shrink-0" onPress={retry}>{t("common.retry")}</Button> : null}
+            </div> : null}
             {state && state !== "listed" ? <p className="text-xs text-muted-foreground">{t(state === "missing" ? "clientShares.missing" : "clientShares.unlisted")}</p> : null}
             {sub ? <ShareRentalDetail key={sub.id} showHistory={!catalog} subscription={sub} busy={detailError || rentals.busyId === sub.id} {...(!detailError ? rentals.rowActions(sub) : {})} onChanged={changed} /> : groups ? <>
               {groups.mine.length ? <section className="grid gap-2"><h3 className="text-sm font-semibold">{t("clientShares.mine")}</h3>{groups.mine.map(s => <Button key={s.id} variant="outline" className="min-h-11 justify-between whitespace-normal" onPress={() => showRental(s.id, s.seatId)}><span>#{s.seatPosition}</span><span>{t(subscriptionStatusKey(s.status) ?? "shareMarket.unavailable")}</span></Button>)}</section> : null}
@@ -319,11 +325,9 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
               {detail?.nextCursor ? <Button variant="outline" onPress={() => setDetailPages(n => n + 1)}>{t("clientShares.more")}</Button> : null}
             </> : null}
           </Modal.Body>
-          <Modal.Footer className="flex-wrap">
-            {!catalog && requestedSub && groups?.mine.length !== 1 ? <Button variant="outline" onPress={() => { const next = { shareId: shareId! }; setSelection(next); replaceSelection(next); }}>{t("clientShares.previous")}</Button> : null}
-            <Button variant="ghost" onPress={close}>{t("common.close")}</Button>
-            <Button variant="outline" onPress={retry}>{t("common.reload")}</Button>
-          </Modal.Footer>
+          {!catalog && requestedSub && groups?.mine.length !== 1 ? <Modal.Footer className="shrink-0 justify-start border-t border-slate-200 !px-4 !py-3 sm:!px-5">
+            <Button size="sm" variant="ghost" className="h-9" onPress={() => { const next = { shareId: shareId! }; setSelection(next); replaceSelection(next); }}>{t("clientShares.previous")}</Button>
+          </Modal.Footer> : null}
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
@@ -343,7 +347,7 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
   const rental = entry.entryKind === "rental";
   const Icon = rental || entry.entryKind === "manage" ? Settings2 : ShoppingCart;
   return <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
-    {rental && <RentalQuotaPanel shareId={shareId} />}
+    {rental && <RentalQuotaPanel shareId={shareId} onManage={() => context?.open({ shareId })} />}
     {rental && entry.rentalState && entry.rentalState !== "ready" && <span className="text-xs text-amber-800">
       {t(entry.rentalState === "pending" ? "onboard.sync" : "shareRent.receipt.inactive")}
     </span>}

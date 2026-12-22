@@ -3898,6 +3898,7 @@ export type RentalQuota = {
   issue?: string;
   unit: "tokens" | "picos";
   fresh: boolean;
+  trial?: ShareMarketSubscription["trial"] | null;
   syncedAtMs: number;
   resetMs?: number;
   limit?: string;

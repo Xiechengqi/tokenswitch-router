@@ -34,6 +34,7 @@ const css = fs.readFileSync(path.join(frontendRoot, "app/globals.css"), "utf8");
 for (const [marker, why] of [
   [":is(.modal__close-trigger, .drawer__close-trigger, .alert-dialog__close-trigger) {", "the shared dialog close button style"],
   [".alert--danger {", "the tinted Alert statuses"],
+  ["--switch-control-bg: rgb(var(--router-input));", "the visible off state of Switch"],
   ["--tw-ring-inset: inset;", "the inset focus ring for hand-rolled native fields"],
   ["--field-border: rgb(var(--router-input));", "the slate-300 HeroUI field border"],
 ]) {

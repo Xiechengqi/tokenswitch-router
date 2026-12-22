@@ -3,7 +3,7 @@ import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
 import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
-import { CheckCircle2, ChevronDown, CircleSlash, Info, Loader2, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
+import { CheckCircle2, ChevronDown, CircleSlash, Info, Loader2, Plus, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { VerifiedClientsDetail } from "./verified-clients";
@@ -481,16 +481,16 @@ export function useShareSeatCheckout({
                 </div>
                 <p className="break-words text-sm font-medium">{[offer.plan?.name, appsSummary].filter(Boolean).join(" · ")}</p>
                 <p className="text-xs text-slate-700">{quotaSummary}</p>
-                {offer.plan?.addon && (
-                  <p className="text-xs leading-5 text-slate-700">
-                    {locale.startsWith("zh") ? "可选加量" : "Optional add-on"} · {offer.valueQuota
-                      ? formatUsdLimit(offer.plan.addon.amount)
-                      : formatTokenMillions(Number(offer.plan.addon.amount), locale) + " Tokens"}
-                    {" · "}{formatMarketPrice(offer.plan.addon.priceMinor, locale)} · {locale.startsWith("zh")
-                      ? "每账月限购 " + offer.plan.addon.perPeriod + " 包，按库存供应。到期未用部分按比例退回平台余额。"
-                      : "Up to " + offer.plan.addon.perPeriod + " per paid month, subject to stock. Unused value returns to your wallet at expiry."}
+                {offer.plan?.addon ? (
+                  <p className="flex min-w-0 items-start gap-1.5 text-xs leading-4 text-slate-700">
+                    <Plus className="size-3.5 shrink-0 text-sky-700" aria-hidden />
+                    {t("rental.checkout.addon", {
+                      amount: offer.valueQuota ? formatUsdLimit(offer.plan.addon.amount) : formatTokenMillions(Number(offer.plan.addon.amount), locale) + " Tokens",
+                      price: formatMarketPrice(offer.plan.addon.priceMinor, locale),
+                      count: offer.plan.addon.perPeriod,
+                    })}
                   </p>
-                )}
+                ) : null}
               </section>
 
               {trialChoice ? (
@@ -572,6 +572,7 @@ export function useShareSeatCheckout({
                     {terms?.billing ? <p className="text-muted-foreground">{t(terms.billing.key, terms.billing.params)}</p> : null}
                     {terms ? <p className="text-muted-foreground">{t(terms.service.key, terms.service.params)}</p> : null}
                     {paidTermsDetail ? <p className="text-muted-foreground">{paidTermsDetail}</p> : null}
+                    {offer.plan?.addon ? <p className="text-muted-foreground">{t("rental.checkout.addonNote")}</p> : null}
                     {offer.trial?.unitLocked ? <p className="text-muted-foreground">{t("shareMarket.rentConfirm.trialUnitLocked")}</p> : null}
                   </section>
                   {offer.valueQuota ? <UsdSeatRentTerms offer={offer} /> : null}
