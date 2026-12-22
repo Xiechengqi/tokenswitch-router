@@ -2969,6 +2969,7 @@ export const messages = {
     "dashboard.activeRequests": "Active requests",
     "dashboard.created": "Created",
     "dashboard.expires": "Expires",
+    "dashboard.shareAge": "Created for",
     "dashboard.parallel": "Parallel",
     "dashboard.parallelOccupancyEmpty": "No active concurrency usage",
     "dashboard.parallelOccupancyUnknown":
@@ -6450,6 +6451,7 @@ export const messages = {
     "dashboard.activeRequests": "活跃请求",
     "dashboard.created": "创建时间",
     "dashboard.expires": "过期",
+    "dashboard.shareAge": "已创建",
     "dashboard.parallel": "并发",
     "dashboard.parallelOccupancyEmpty": "当前没有占用并发",
     "dashboard.parallelOccupancyUnknown": "有请求占用并发，但无法识别用户",

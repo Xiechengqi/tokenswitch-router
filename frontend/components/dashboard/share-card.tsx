@@ -20,8 +20,10 @@ import {
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import {
   averageRecentLatencyMs,
+  formatDurationShort,
   formatLatencySeconds,
   formatTtftTps,
+  isUnlimitedExpiry,
   latencyResponseToneClass,
   parallelOccupancyTitle,
   modelHealthTitle,
@@ -173,8 +175,12 @@ export const ShareCard = React.memo(function ShareCard({
     !isUnlimited(tokenLimit) && Number(tokenLimit) > 0
       ? Math.min(100, Math.max(0, (tokensUsed / Number(tokenLimit)) * 100))
       : null;
-  const expiryLabel = shareExpiryProgress(share, locale);
-  const expiryHint = `${formatDateTime(share.createdAt)} / ${expiryTitle(share.expiresAt)}`;
+  // Unlimited dimensions show only the current value: "/ ∞" reads as a quota.
+  const neverExpires = isUnlimitedExpiry(share.expiresAt);
+  const expiryLabel = neverExpires
+    ? formatDurationShort(share.createdAt, locale, "elapsed")
+    : shareExpiryProgress(share, locale);
+  const expiryHint = `${formatDateTime(share.createdAt)} / ${neverExpires ? t("dashboard.permanent") : expiryTitle(share.expiresAt)}`;
   const parallelTitle = parallelOccupancyTitle(
     share,
     apps.length === 1 ? app : null,
@@ -367,9 +373,12 @@ export const ShareCard = React.memo(function ShareCard({
               <span className="block text-muted-foreground">
                 {t("dashboard.usage")}
               </span>
-              <strong className="tabular-nums">
-                {compactTokens(tokensUsed)} /{" "}
-                {isUnlimited(tokenLimit) ? "∞" : compactTokens(tokenLimit)}
+              <strong
+                className="tabular-nums"
+                title={isUnlimited(tokenLimit) ? t("common.unlimited") : undefined}
+              >
+                {compactTokens(tokensUsed)}
+                {isUnlimited(tokenLimit) ? null : ` / ${compactTokens(tokenLimit)}`}
               </strong>
               {usagePercent != null ? (
                 <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-100">
@@ -386,16 +395,16 @@ export const ShareCard = React.memo(function ShareCard({
               </span>
               <strong className="cursor-help tabular-nums">
                 {activeRequests}
-                <span className="text-muted-foreground">
-                  /{isUnlimited(parallelLimit) ? "∞" : parallelLimit || 0}
-                </span>
+                {isUnlimited(parallelLimit) ? null : (
+                  <span className="text-muted-foreground">/{parallelLimit || 0}</span>
+                )}
               </strong>
             </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div className="min-w-0">
               <span className="block text-muted-foreground">
-                {t("dashboard.expires")}
+                {t(neverExpires ? "dashboard.shareAge" : "dashboard.expires")}
               </span>
               <strong className="tabular-nums" title={expiryHint}>
                 {expiryLabel}
