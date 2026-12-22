@@ -36,6 +36,17 @@ const source = `
   }
   const quota = ${quota};
   render(quota);
+  window.receiveGrants = () => {
+    const grant = (label, used, limit, expiresAt) => ({
+      label, used, limit, expiresAt, unit: "credits", scope: "account", source: "codebuddy_billing_resource_v2",
+    });
+    render({ ...quota, tiers: [
+      grant("已用完", 500, 500, "2027-01-01T00:00:00Z"),
+      grant("已过期", 20, 100, "2026-12-31T16:00:00Z"),
+      grant("注册", 4.25, 300, "2026-12-31T16:00:05Z"),
+      grant("签到", 1, 100, "2027-01-01T16:00:05Z"),
+    ] });
+  };
   window.receiveBill = () => render({
     ...quota, queriedAt: Date.now(), tiers: [{
       ...quota.tiers[0], used: 8.5, utilization: 8.5,
@@ -51,6 +62,8 @@ const bundle = await build({
   plugins: [{
     name: "fixture-focus",
     setup(b) {
+      b.onResolve({ filter: /\/auth-provider$/ }, args => ({ namespace: "auth", path: args.path }));
+      b.onLoad({ filter: /.*/, namespace: "auth" }, () => ({ contents: "export const useAuth=()=>({session:null});" }));
       b.onResolve({ filter: /\/dashboard-focus$/ }, args => ({ namespace: "stub", path: args.path }));
       b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
         contents: "export const useDashboardFocus=()=>({isFocused:()=>false,isRelated:()=>false});",
@@ -105,6 +118,20 @@ try {
       }
       await page.locator('#hub [title*="' + label + '"]').waitFor({ timeout: 4000 });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.deepEqual(errors, []);
+    }
+    await page.evaluate(() => window.receiveGrants());
+    for (const [used, balance, expiry] of [["5.25/400", "394.75", "1m"], ["1/100", "99", "1d0h"]]) {
+      if (used === "1/100") await page.clock.runFor(5000);
+      const label = `已用 ${used} credits · 最近到期 ${expiry}`;
+      for (const id of ['[data-share-id="demo"]', "#market", "#providers"]) {
+        const panel = page.locator(id);
+        await panel.getByText(label, { exact: false }).first().waitFor({ timeout: 4000 });
+        const title = await panel.locator(`[title*="剩余 ${balance} credits"]`).first().getAttribute("title", { timeout: 4000 });
+        assert.equal(title.match(/最近到期/g)?.length, 1);
+        assert.doesNotMatch(title, /已用完|已过期|注册|签到|500\/500/);
+      }
+      await page.locator(`#hub [title*="${label}"]`).waitFor({ timeout: 4000 });
       assert.deepEqual(errors, []);
     }
     await page.close();

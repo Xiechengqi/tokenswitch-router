@@ -594,15 +594,9 @@ test("market and Client account views share the product's credit summary and tit
     const client = shareAccountPresentation({ app: input.app, providerType, quota: input.quota }, "zh-CN");
     assert.equal(market.primaryLine, client.primaryLine);
     assert.equal(market.primaryTitle, client.primaryTitle);
-    if (providerType === "workbuddy_oauth") {
-      assert.match(market.primaryLine, /^已用 0\/300 credits · 最近到期/);
-      assert.match(market.primaryTitle!, /剩余 300 credits/);
-      assert.doesNotMatch(market.primaryTitle!, /100 credits|200 credits/);
-      continue;
-    }
-    assert.match(market.primaryLine, /签到 0\/300 credits/);
-    assert.match(market.primaryTitle!, /100 credits/);
-    assert.match(market.primaryTitle!, /200 credits/);
+    assert.match(market.primaryLine, /^已用 0\/300 credits · 最近到期/);
+    assert.match(market.primaryTitle!, /剩余 300 credits/);
+    assert.doesNotMatch(market.primaryTitle!, /100 credits|200 credits/);
   }
 });
 

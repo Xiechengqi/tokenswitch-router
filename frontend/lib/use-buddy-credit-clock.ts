@@ -5,7 +5,7 @@ import type { ShareUpstreamProvider } from "./types";
 
 type Quota = ShareUpstreamProvider["quota"];
 
-// One visible-tab timer for all mounted international credit summaries.
+// One visible-tab timer for all mounted Buddy credit summaries.
 // No quota fetch or balance mutation on a clock tick.
 const listeners = new Map<() => void, number>();
 let timer: number | undefined;
@@ -46,8 +46,8 @@ export function useBuddyCreditClock(quotas: Quota[]) {
   const now = Date.now();
   let next = Infinity;
   for (const quota of quotas) {
-    if (!quota?.tiers?.some(tier => tier.buddyCreditBoundary)) continue;
-    for (const tier of quota.tiers) {
+    for (const tier of quota?.tiers ?? []) {
+      if (!tier.buddyCreditBoundary && !/^credits?$/i.test(tier.unit?.trim() ?? "")) continue;
       for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt]) {
         const at = value && Date.parse(value);
         if (at && at > now) next = Math.min(next, at);

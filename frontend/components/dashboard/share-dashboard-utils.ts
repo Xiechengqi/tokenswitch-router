@@ -1,7 +1,7 @@
 "use client";
 
 import { requestFilterSummary } from "@/lib/provider-request-filter";
-import { buddyQuotaPresentation, workBuddyQuotaPresentation } from "@/lib/buddy-quota-summary";
+import { buddyAccountQuota } from "@/lib/buddy-quota-summary";
 
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -1163,16 +1163,16 @@ export function quotaSummary(
       buddyOfficialUsageText(quota.providerUsage, locale),
     ].filter(Boolean).join(" · ");
   }
-  // WorkBuddy credits are account-wide. Claude's preferred window labels do not apply.
-  if (normalizedProviderType(runtime) === "workbuddy_oauth") {
-    return [workBuddyQuotaPresentation(quota, locale, now).text, buddyOfficialUsageText(quota.providerUsage, locale)]
+  // Account credits are independent of app-specific window labels.
+  if (buddy) {
+    return [buddyAccountQuota(quota, locale, now).text, buddyOfficialUsageText(quota.providerUsage, locale)]
       .filter(Boolean).join(" · ");
   }
   const observedTiers = (quota.tiers || [])
     .map((tier) => ({ ...tier, label: tier.label || tier.name }))
     .filter((tier) => tier.label);
   let tiers = observedTiers;
-  if (!buddy && runtime.app === "claude") {
+  if (runtime.app === "claude") {
     const preferredLabels = new Set(["5h", "1w", "7d", "fable 7d"]);
     const preferredTiers = tiers.filter((tier) =>
       preferredLabels.has(String(tier.label).toLowerCase()),
@@ -1181,7 +1181,6 @@ export function quotaSummary(
   }
   const tierText = tiers
     .map((tier) => {
-      if (buddy) return "";
       if (!isOllamaCloudRuntime(runtime)) {
         return formatCompactQuotaTier(tier, locale);
       }
@@ -1211,11 +1210,6 @@ export function quotaSummary(
   const resetText = runtime.providerType === "codex_oauth"
     ? bankedResetSummary(quota.bankedReset, locale)
     : "";
-  if (buddy) {
-    const packageText = [buddyQuotaPresentation(tiers, locale, now, unobservedTierText.length > 0).text, ...unobservedTierText].filter(Boolean).join(" · ")
-      || messages[locale]["quota.buddy.numericNotExposed"];
-    return [packageText, buddyOfficialUsageText(quota.providerUsage, locale)].filter(Boolean).join(" · ");
-  }
   return [
     quotaPlanLabel(runtime, quota.plan || quota.credentialMessage),
     expireText,
@@ -1363,8 +1357,10 @@ export function providerQuotaStatusLine(
 
 export function providerAccountTierLabel(runtime?: ShareUpstreamProvider) {
   if (!runtime) return "-";
-  // The legacy plan field can name a spent WorkBuddy grant.
-  if (normalizedProviderType(runtime) === "workbuddy_oauth") return runtime.providerName || "WorkBuddy";
+  // The legacy plan field can name a spent grant.
+  if (isBuddyOAuthRuntime(runtime)) {
+    return runtime.providerName || (normalizedProviderType(runtime) === "workbuddy_oauth" ? "WorkBuddy" : "CodeBuddy");
+  }
   if (isCursorApiKeyRuntime(runtime)) {
     const quota = runtime.quota;
     if (quota) {
@@ -1403,10 +1399,7 @@ export function providerQuotaExpiry(
   if (isBuddyOAuthRuntime(runtime)) {
     const status = runtime.quota.status?.toLowerCase();
     if (status && !["ok", "success", "valid"].includes(status)) return "-";
-    const view = normalizedProviderType(runtime) === "workbuddy_oauth"
-      ? workBuddyQuotaPresentation(runtime.quota, locale)
-      : buddyQuotaPresentation(runtime.quota.tiers || [], locale);
-    return view.countdown ?? "-";
+    return buddyAccountQuota(runtime.quota, locale).countdown ?? "-";
   }
   const tiers = preferredQuotaTiers(runtime);
   const resets = tiers
@@ -1646,11 +1639,6 @@ export function providerQuotaDetails(runtime?: ShareUpstreamProvider, locale: Ap
   if (!runtime || !isBuddyOAuthRuntime(runtime) || !runtime.quota) return providerQuotaStatusLine(runtime, locale, now);
   const status = String(runtime.quota.status || "").toLowerCase();
   if (status && !["ok", "success", "valid"].includes(status)) return quotaSummary(runtime, locale, now);
-  if (normalizedProviderType(runtime) === "workbuddy_oauth") {
-    return [workBuddyQuotaPresentation(runtime.quota, locale, now).details,
-      buddyOfficialUsageText(runtime.quota.providerUsage, locale)].filter(Boolean).join("\n");
-  }
-  return [buddyQuotaPresentation(runtime.quota.tiers || [], locale, now).details,
-    ...(runtime.quota.unobservedTiers || []).map(tier => formatUnobservedQuotaTier(tier, locale)),
+  return [buddyAccountQuota(runtime.quota, locale, now).details,
     buddyOfficialUsageText(runtime.quota.providerUsage, locale)].filter(Boolean).join("\n");
 }
