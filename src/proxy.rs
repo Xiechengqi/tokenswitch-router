@@ -8562,6 +8562,7 @@ fn infer_share_request_app(path: &str) -> Option<String> {
         || path.starts_with("v1/responses")
         || path.starts_with("v1/v1/responses")
         || path.starts_with("v1/images/generations")
+        || path.starts_with("v1/images/files/")
         || path.starts_with("images/generations")
         || path == "responses"
         || path.starts_with("responses/")
@@ -11082,8 +11083,117 @@ mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
+    #[tokio::test]
+    async fn codex_image_download_uses_authenticated_signed_share_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = proxy_test_config("chat-image-download");
+        config.api_addr = listener.local_addr().unwrap();
+        let proxy = Arc::new(ProxyRegistry::default());
+        let state = proxy_test_state(&config, proxy.clone());
+        crate::store::tests::insert_signed_installation(&state.store, "inst").await;
+        {
+            let conn = state.store.conn.lock().await;
+            conn.execute("UPDATE installations SET control_secret_b64='test-control-secret-at-least-thirty-two-bytes' WHERE id='inst'",[]).unwrap();
+            conn.execute(r#"INSERT INTO shares (share_id, capacity_pool_id, installation_id, share_name, owner_email,
+                subdomain, app_type, enabled_claude, enabled_codex, enabled_gemini, bindings_json, free_access,
+                token_limit, parallel_limit, tokens_used, requests_count, share_status, created_at, expires_at, updated_at)
+                VALUES ('s1','pool','inst','Share','owner@example.com','chat--fixture','proxy',0,1,0,'{"codex":"provider"}',0,
+                -1,-1,0,0,'active','2026-01-01T00:00:00Z','2099-12-31T23:59:59Z','2026-01-01T00:00:00Z')"#,[]).unwrap();
+            conn.execute("INSERT INTO share_bindings (share_id,app_type,provider_id) VALUES ('s1','codex','provider')",[]).unwrap();
+        }
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxy
+            .set_route_with_kind(
+                "chat--fixture".into(),
+                endpoint.local_addr().unwrap().to_string(),
+                RouteKind::Share,
+                Some("inst".into()),
+                None,
+                Some("s1".into()),
+                None,
+                false,
+                -1,
+                None,
+            )
+            .await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let calls = hits.clone();
+        let backend = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/images/files/chat-req_test",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    assert!(!headers.contains_key(header::AUTHORIZATION));
+                    assert!(headers.contains_key(crate::ingress_context::INGRESS_CONTEXT_HEADER));
+                    assert_eq!(headers["x-tokenswitch-user-email"], "owner@example.com");
+                    assert_eq!(headers["x-tokenswitch-share-id"], "s1");
+                    ([(header::CONTENT_TYPE, "image/png")], "fixture-image")
+                }),
+            );
+            axum::serve(endpoint, app).await.unwrap();
+        });
+        let app =
+            crate::api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for email in ["other@example.com", "owner@example.com"] {
+            // Match the dashboard's session even in debug builds with dev auth.
+            crate::store::tests::insert_test_login_challenge(
+                &state.store,
+                &config,
+                email,
+                "inst",
+                "234567",
+                Utc::now(),
+            )
+            .await;
+            let session = state
+                .store
+                .verify_client_web_email_code(
+                    &config,
+                    crate::models::ClientWebVerifyEmailCodeRequest {
+                        email: email.into(),
+                        installation_id: "inst".into(),
+                        code: "234567".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let response = client
+                .get(format!(
+                    "http://{}/v1/shares/s1/chat-images/req_test",
+                    config.api_addr
+                ))
+                .header("host", "router.test")
+                .bearer_auth(session.access_token)
+                .send()
+                .await
+                .unwrap();
+            if email == "other@example.com" {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert_eq!(hits.load(AtomicOrdering::SeqCst), 0);
+                continue;
+            }
+            let status = response.status();
+            let headers = response.headers().clone();
+            let data = response.bytes().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{data:?}");
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+            assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+            assert_eq!(data, "fixture-image");
+        }
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        server.abort();
+        backend.abort();
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
     #[test]
     fn image_generation_paths_infer_codex_app() {
+        assert_eq!(
+            infer_share_request_app("/v1/images/files/chat-req_test").as_deref(),
+            Some("codex")
+        );
         assert_eq!(
             infer_share_request_app("/v1/images/generations").as_deref(),
             Some("codex")

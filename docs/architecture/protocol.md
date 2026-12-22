@@ -865,6 +865,10 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，`response.bodyText` 只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
 
+对话测试接受 `chatProtocol` 和 `reasoningEffort`。缺省协议 `chat` 走 Chat Completions，`responses` 走 HTTP Responses。`lite` 只适用于自动测试，发送 HTTP Responses 和 `x-openai-internal-codex-responses-lite: true`。推理强度可省略或选 `low`、`medium`、`high`、`xhigh`、`max`。这些测试只验证 HTTP。Responses 必须返回成功终态和恰好一个可解码的完整图片结果。
+
+心跳协商 `codexChatBridgeV1` 后，`imageSummary` 可携带 `chatProtocol`、`executionMode`、`conversationModel`、`reasoningEffort` 和 `downloadAvailable`。兼容生图的对话和生图驱动独立结算，共用一个用户请求 ID。原始调用者可通过 `GET /v1/shares/:share_id/chat-images/:request_id` 下载临时副本。Router 使用当前登录人的授权和令牌，走原 Share 的签名请求 `GET /v1/images/files/chat-<request_id>`。Client 再检查 Share、调用者和请求编号。仅返回图片并禁止缓存，副本最长保留一小时，容量不足可能提前失效。下载不会生成新图。
+
 弹窗在用户确认后随本次请求发送 `imagePreview: true`，缺省为 `false`。Router 验证成功后可在顶层 `imagePreview` 返回一张重新编码的 JPEG 缩略图（data URI，最长边 160 像素，编码前的 JPEG 最多 48 KiB）。测试响应使用 `Cache-Control: private, no-store`，缩略图不写入请求日志。此选项不会开启所有者的 HTTP 预览窗口。当前标签页按登录会话、Share 和 `x-tokenswitch-request-id` 将测试结果与图片记录关联，最多暂存最近 10 次，每次最多 10 分钟，登录切换或页面刷新即清除。
 
 Client 上报的 `imageSummary.status=completed` 表示上游已出图。HTTP 200 后若传输中断，连接测试仍返回 `success=false` 和 `Image response interrupted`，不返回缩略图，也不自动重试。普通请求记录保留原始 HTTP 状态和计费信息。仅凭旧记录无法推断 Router 是否完整收到图片。

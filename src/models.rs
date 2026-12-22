@@ -2410,6 +2410,16 @@ pub struct ImageSummary {
     pub spec_mismatch: bool,
     pub upstream_request_id: Option<String>,
     pub subscription_credits: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_available: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2433,10 +2443,29 @@ impl ImageSummary {
             ),
             ("api", "images" | "images-bridge", "api")
                 | ("chat", "http" | "ws", "auto" | "explicit" | "observed")
-        ) && matches!(
-            self.status.as_str(),
-            "declared" | "pending" | "completed" | "unused" | "unknown" | "cancelled" | "failed"
-        ) && matches!(self.action.as_str(), "edit" | "generate" | "auto")
+        ) && self
+            .chat_protocol
+            .as_deref()
+            .is_none_or(|s| matches!(s, "lite" | "responses" | "chat"))
+            && self
+                .execution_mode
+                .as_deref()
+                .is_none_or(|s| matches!(s, "native" | "bridge" | "skipped"))
+            && (self.download_available.is_none()
+                || (self.entry == "chat"
+                    && self.execution_mode.as_deref() == Some("bridge")
+                    && self.status == "completed"))
+            && matches!(
+                self.status.as_str(),
+                "declared"
+                    | "pending"
+                    | "completed"
+                    | "unused"
+                    | "unknown"
+                    | "cancelled"
+                    | "failed"
+            )
+            && matches!(self.action.as_str(), "edit" | "generate" | "auto")
             && self.reason.as_deref().is_none_or(|v| {
                 matches!(
                     v,
@@ -2446,6 +2475,10 @@ impl ImageSummary {
                         | "missing_evidence"
                         | "unsupported_model"
                         | "incompatible_reasoning"
+                        | "bridge_disabled"
+                        | "unsafe_context"
+                        | "incompatible_format"
+                        | "image_stage_failed"
                         | "tool_choice_restricted"
                         | "continuation"
                         | "tool_conflict"
@@ -2465,6 +2498,8 @@ impl ImageSummary {
                 .as_deref()
                 .is_none_or(|f| matches!(f, "jpg" | "jpeg" | "webp" | "png"))
             && [
+                &self.conversation_model,
+                &self.reasoning_effort,
                 &self.image_model,
                 &self.driver_model,
                 &self.requested_size,

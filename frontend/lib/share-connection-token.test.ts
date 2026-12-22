@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getUserApiToken } from "./api";
+import { downloadChatImage, getUserApiToken } from "./api";
 import { AuthError, type AuthState } from "./auth";
 import { shareConnectionActor } from "./use-share-connection-token";
 
@@ -115,5 +115,34 @@ test("closing aborts an in-flight Key read and even a late successful body is re
     globalThis.fetch = async () => { calls++; return Response.json(result); };
     await assert.rejects(getUserApiToken(controller.signal), { name: "AbortError" });
     assert.equal(calls, 0);
+  });
+});
+
+test("a chat image belongs to the original caller and cannot follow a new login", async () => {
+  await withEnvironment(async setAuth => {
+    let calls = 0;
+    globalThis.fetch = async (url, init) => {
+      calls++;
+      assert.equal(String(url), "/v1/shares/my-share/chat-images/req_turn_one");
+      assert.equal(init?.cache, "no-store");
+      assert.equal(init?.redirect, "error");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + initial.accessToken);
+      setAuth({ ...initial, loginEpoch: "new" });
+      return new Response("fixture", { headers: { "Content-Type": "image/png" } });
+    };
+    assert.equal(await downloadChatImage("my-share", "req_turn_one", "other@example.test"), false);
+    assert.equal(await downloadChatImage("my-share", "..", initial.email!), false);
+    assert.equal(calls, 0);
+    assert.equal(await downloadChatImage("my-share", "req_turn_one", initial.email!), false);
+    assert.equal(calls, 1);
+  });
+});
+
+test("expired copies and non-image bodies never create browser downloads", async () => {
+  await withEnvironment(async () => {
+    globalThis.fetch = async () => new Response(null, { status: 404 });
+    assert.equal(await downloadChatImage("share", "abc", initial.email!), false);
+    globalThis.fetch = async () => new Response("<html>error</html>", { headers: { "content-type": "text/html" } });
+    await assert.rejects(downloadChatImage("share", "abc", initial.email!), /Invalid image/);
   });
 });

@@ -126,12 +126,182 @@ pub(super) fn prepare(
     })
 }
 
-fn verify(body: &[u8], chat: bool, preview: bool) -> Result<(Value, Option<String>), &'static str> {
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChatProtocol {
+    #[default]
+    Chat,
+    Responses,
+    Lite,
+}
+pub(super) const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+
+pub(super) fn set_protocol(
+    test: &mut PreparedConnectionTest,
+    protocol: ChatProtocol,
+    effort: Option<&str>,
+    auto: bool,
+) -> Result<(), AppError> {
+    if protocol == ChatProtocol::Lite && !auto {
+        return Err(AppError::BadRequest(
+            "Responses Lite requires automatic image generation".into(),
+        ));
+    }
+    if effort.is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh" | "max")) {
+        return Err(AppError::BadRequest("Invalid reasoning effort".into()));
+    }
+    let mut body: Value = serde_json::from_str(&test.echo_body)
+        .map_err(|_| AppError::Internal("Invalid chat probe".into()))?;
+    if protocol != ChatProtocol::Chat {
+        test.path = "/v1/responses".into();
+        body["input"] = body
+            .as_object_mut()
+            .and_then(|o| o.remove("messages"))
+            .ok_or_else(|| AppError::Internal("Missing chat prompt".into()))?;
+        body["store"] = json!(false);
+        if let Some(effort) = effort {
+            body["reasoning"] = json!({"effort":effort});
+        }
+    } else if let Some(effort) = effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    test.echo_body = body.to_string();
+    test.body = ConnectionTestBody::Json(test.echo_body.clone());
+    Ok(())
+}
+
+/// Forward through the same signed Share route used by API callers. The UI
+/// never receives an API key or a reusable capability URL.
+pub(super) async fn download(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((share_id, id)): Path<(String, String)>,
+) -> Result<Response, AppError> {
+    let actor = require_user_email(&state, &headers, "share:read").await?;
+    let missing = || AppError::NotFound("Image unavailable or expired".into());
+    let unavailable = || AppError::ServiceUnavailable("Image download unavailable".into());
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(missing());
+    }
+    let share = state
+        .store
+        .get_share_for_test(&share_id)
+        .await?
+        .ok_or_else(missing)?;
+    state.store.ensure_not_blocked(&share_id, &actor).await?;
+    if !share.can_test_connection(&actor)
+        || !share.bindings.contains_key("codex")
+        || !share_model_probe_app_enabled(&share, "codex")
+    {
+        return Err(missing());
+    }
+    let token = state
+        .store
+        .get_default_api_token(&actor)
+        .await?
+        .api_token
+        .ok_or_else(unavailable)?;
+    let mut resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| unavailable())?
+        .get(format!(
+            "http://{}/v1/images/files/chat-{id}",
+            state.config.api_addr
+        ))
+        .header(
+            header::HOST,
+            format!("{}.{}", share.subdomain, state.config.tunnel_domain),
+        )
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    if resp.status() != StatusCode::OK {
+        return Err(
+            if resp.status().is_server_error() || resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                unavailable()
+            } else {
+                missing()
+            },
+        );
+    }
+    let (mime, ext) = match resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("image/png") => ("image/png", "png"),
+        Some("image/jpeg") => ("image/jpeg", "jpg"),
+        Some("image/webp") => ("image/webp", "webp"),
+        _ => return Err(missing()),
+    };
+    let mut data = Vec::new();
+    while let Some(bytes) = resp.chunk().await.map_err(|_| unavailable())? {
+        // Keep in sync with the Client's MAX_CODEX_IMAGE_BYTES limit.
+        if data.len().saturating_add(bytes.len()) > 20 * 1024 * 1024 {
+            return Err(unavailable());
+        }
+        data.extend_from_slice(&bytes);
+    }
+    if data.is_empty() {
+        return Err(missing());
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.{ext}\""),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+fn verify(
+    body: &[u8],
+    chat: Option<ChatProtocol>,
+    preview: bool,
+) -> Result<(Value, Option<String>), &'static str> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "Invalid image JSON")?;
     if !v["error"].is_null() {
         return Err("Image response contains an error");
     }
-    let data = if chat {
+    let data = if matches!(chat, Some(ChatProtocol::Lite | ChatProtocol::Responses)) {
+        if v["status"] != "completed" {
+            return Err("Incomplete Responses image");
+        }
+        let mut images = v["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "image_generation_call");
+        let item = images
+            .next()
+            .filter(|item| item["status"] == "completed")
+            .ok_or("Chat did not return a final image")?;
+        if images.next().is_some() {
+            return Err("Unexpected multiple images");
+        }
+        item["result"].as_str().ok_or("Missing final image")?
+    } else if chat.is_some() {
+        if v.pointer("/choices/0/message/images")
+            .and_then(Value::as_array)
+            .is_some_and(|images| images.len() != 1)
+        {
+            return Err("Unexpected image count");
+        }
         v.pointer("/choices/0/message/images/0/image_url/url")
             .and_then(Value::as_str)
             .and_then(|uri| uri.strip_prefix("data:image/"))
@@ -159,7 +329,7 @@ fn verify(body: &[u8], chat: bool, preview: bool) -> Result<(Value, Option<Strin
 
 pub(super) async fn read(
     resp: reqwest::Response,
-    chat: bool,
+    chat: Option<ChatProtocol>,
     preview: bool,
 ) -> (ProbeBodyRead, Option<String>) {
     if !resp.status().is_success() {
@@ -232,16 +402,30 @@ fn codex_image_probe_requires_complete_decodable_image() {
         json!({"choices":[{"message":{"images":[{"image_url":{"url":url}}]}}]}).to_string()
     };
     assert!(
-        verify(chat(TEST_IMAGE).as_bytes(), true, true)
+        verify(chat(TEST_IMAGE).as_bytes(), Some(ChatProtocol::Chat), true)
             .unwrap()
             .1
             .is_some()
     );
-    assert!(verify(chat(&TEST_IMAGE[..50]).as_bytes(), true, true).is_err());
-    assert!(verify(br#"{"choices":[{"message":{"content":"ok"}}]}"#, true, true).is_err());
-    assert!(verify(br#"{"data":[{"b64_json":"aGVsbG8="}]}"#, false, true).is_err());
+    assert!(
+        verify(
+            chat(&TEST_IMAGE[..50]).as_bytes(),
+            Some(ChatProtocol::Chat),
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        verify(
+            br#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            Some(ChatProtocol::Chat),
+            true
+        )
+        .is_err()
+    );
+    assert!(verify(br#"{"data":[{"b64_json":"aGVsbG8="}]}"#, None, true).is_err());
     let image = json!({"data":[{"b64_json":TEST_IMAGE.split_once(',').unwrap().1}]});
-    let (summary, thumbnail) = verify(image.to_string().as_bytes(), false, false).unwrap();
+    let (summary, thumbnail) = verify(image.to_string().as_bytes(), None, false).unwrap();
     assert_eq!(summary["height"], 1);
     assert!(thumbnail.is_none());
 }
@@ -255,7 +439,7 @@ async fn codex_image_test_preview_requires_confirmation_and_a_complete_response(
     let png = TEST_IMAGE.split_once(',').unwrap().1;
     let image = json!({"data":[{"b64_json":png}]}).to_string();
     let response = |body: reqwest::Body| reqwest::Response::from(http::Response::new(body));
-    let (body, thumbnail) = read(response(image.clone().into()), false, true).await;
+    let (body, thumbnail) = read(response(image.clone().into()), None, true).await;
     assert_eq!(body.terminal_event.as_deref(), Some("image.completed"));
     let summary = String::from_utf8(body.preview).unwrap();
     assert!(!summary.contains("base64") && !summary.contains(png));
@@ -272,7 +456,7 @@ async fn codex_image_test_preview_requires_confirmation_and_a_complete_response(
         Ok(image),
         Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
     ]);
-    let (body, thumbnail) = read(response(reqwest::Body::wrap_stream(chunks)), false, true).await;
+    let (body, thumbnail) = read(response(reqwest::Body::wrap_stream(chunks)), None, true).await;
     assert_eq!(body.error.as_deref(), Some("Image response interrupted"));
     assert!(body.preview.is_empty() && thumbnail.is_none() && body.terminal_event.is_none());
 }
@@ -375,4 +559,98 @@ fn codex_image_tests_require_the_bound_enabled_policy_and_redact_edit_input() {
     share.app_providers.codex[0].enabled = false;
     assert_eq!(displayed_model(&share), None);
     assert!(prepare(&share, "codex", "codex_image_edit", None, None).is_err());
+}
+
+#[test]
+fn codex_image_protocol_test_checks_lite_and_verifies_only_completed_outputs() {
+    let base = || {
+        PreparedConnectionTest {
+        method:"POST".into(),path:"/v1/chat/completions".into(),
+        echo_body:json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"draw"}],"stream":false}).to_string(),
+        body:ConnectionTestBody::Json(String::new()),response_mode:ProbeResponseMode::ImageJson,expected_output_limit:None,
+    }
+    };
+    for protocol in [
+        ChatProtocol::Lite,
+        ChatProtocol::Responses,
+        ChatProtocol::Chat,
+    ] {
+        let mut request = base();
+        set_protocol(&mut request, protocol, Some("medium"), true).unwrap();
+        let ConnectionTestBody::Json(body) = request.body else {
+            panic!("expected json")
+        };
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body, request.echo_body);
+        assert!(v.get("tools").is_none() && v.get("max_tool_calls").is_none());
+        assert_eq!(v["model"], "gpt-6.3-astra");
+        if protocol == ChatProtocol::Chat {
+            assert_eq!(v["reasoning_effort"], "medium");
+        } else {
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(v["input"][0]["role"], "user");
+            assert!(v.get("messages").is_none());
+            assert_eq!(v["reasoning"]["effort"], "medium");
+        }
+    }
+    assert!(set_protocol(&mut base(), ChatProtocol::Lite, None, false).is_err());
+    assert!(set_protocol(&mut base(), ChatProtocol::Responses, Some("unknown"), true).is_err());
+    let png = TEST_IMAGE.split_once(',').unwrap().1;
+    let mut value = json!({"status":"completed","output":[{"type":"image_generation_call","status":"completed","result":png}]});
+    assert!(verify(value.to_string().as_bytes(), Some(ChatProtocol::Chat), true).is_err());
+    let (metadata, thumbnail) =
+        verify(value.to_string().as_bytes(), Some(ChatProtocol::Lite), true).unwrap();
+    assert_eq!(metadata["width"], 1);
+    assert!(thumbnail.is_some() && !metadata.to_string().contains(png));
+    for field in ["/status", "/output/0/status", "/output/0/result"] {
+        let mut broken = value.clone();
+        *broken.pointer_mut(field).unwrap() = json!("incomplete");
+        assert!(
+            verify(
+                broken.to_string().as_bytes(),
+                Some(ChatProtocol::Responses),
+                true
+            )
+            .is_err()
+        );
+    }
+    value["output"] = json!([value["output"][0], value["output"][0]]);
+    assert!(verify(value.to_string().as_bytes(), Some(ChatProtocol::Lite), true).is_err());
+}
+
+#[test]
+fn codex_image_summary_accepts_scoped_bridge_delivery_and_preserves_old_wire() {
+    let mut summary = crate::models::ImageSummary {
+        entry: "chat".into(),
+        transport: "ws".into(),
+        trigger: "auto".into(),
+        action: "generate".into(),
+        status: "completed".into(),
+        ..Default::default()
+    };
+    let old = serde_json::to_value(&summary).unwrap();
+    for name in [
+        "executionMode",
+        "chatProtocol",
+        "conversationModel",
+        "reasoningEffort",
+        "downloadAvailable",
+    ] {
+        assert!(old.get(name).is_none());
+    }
+    summary.chat_protocol = Some("lite".into());
+    summary.conversation_model = Some("gpt-6.3-astra".into());
+    summary.driver_model = Some("gpt-6.2-sol".into());
+    summary.reasoning_effort = Some("medium".into());
+    summary.execution_mode = Some("bridge".into());
+    summary.download_available = Some(true);
+    assert!(summary.valid());
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(wire["downloadAvailable"], true);
+    assert_eq!(wire["chatProtocol"], "lite");
+    summary.status = "unused".into();
+    assert!(!summary.valid());
+    summary.download_available = None;
+    summary.execution_mode = Some("bad".into());
+    assert!(!summary.valid());
 }

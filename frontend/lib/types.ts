@@ -1096,7 +1096,13 @@ export type UpdateUsageCardSettingsRequest = {
 
 export type ImageLogFilter = "image" | "image-direct" | "image-bridge" | "image-chat" | "image-edit" | "image-test" | "image-failed";
 
+export type ImageChatProtocol = "chat" | "responses" | "lite";
 export type CodexImageSummary = {
+  chatProtocol?: ImageChatProtocol;
+  conversationModel?: string;
+  reasoningEffort?: string;
+  executionMode?: "native" | "bridge" | "skipped";
+  downloadAvailable?: boolean;
   entry: "chat" | "api";
   transport: "images" | "images-bridge" | "http" | "ws";
   trigger: "api" | "explicit" | "auto" | "observed";
@@ -2813,6 +2819,8 @@ export type ZenTestChoice = { id: string; probe: ProviderModelProbe };
 export type ShareConnectionTestRequest = {
   zenProbeId?: string;
   chatModel?: string;
+  chatProtocol?: ImageChatProtocol;
+  reasoningEffort?: string;
   expectedProviderId?: string;
   expectedImagePolicy?: ShareAppProvider["codexImagePolicy"];
   imagePreview?: boolean;

@@ -3813,6 +3813,7 @@ impl AppStore {
                 "codexHostedToolsV1".into(),
                 "codexImagesV1".into(),
                 "codexImageHistoryV1".into(),
+                "codexChatBridgeV1".into(),
                 "quotaUnitConversionV1".into(),
                 "shareCapabilityPolicyV1".into(),
                 "shareGrantCapabilitiesV1".into(),

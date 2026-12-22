@@ -219,6 +219,8 @@ export function ShareConnectionTestRow({
   const [refreshMsg, setRefreshMsg] = React.useState("");
   const [operation, setOperation] = React.useState<TestOperation>(initialImage?.operation ?? "text");
   const [imageModel, setImageModel] = React.useState(initialImage?.model);
+  const [protocol, setProtocol] = React.useState<import("@/lib/types").ImageChatProtocol>("chat");
+  const [effort, setEffort] = React.useState("default");
   const modelListId = React.useId();
   const [recoveryState, setRecoveryState] = React.useState<TestState>("idle");
   const [recoveryMsg, setRecoveryMsg] = React.useState("");
@@ -296,6 +298,21 @@ export function ShareConnectionTestRow({
   const expectedProviderId = isImageTest ? share.bindings?.codex : undefined;
   const chatModel = operation === "codex_chat_auto" || operation === "codex_chat_image"
     ? fixed ?? imageModel ?? probe?.wireModel ?? "" : undefined;
+  const chatProtocol = chatModel === undefined || protocol === "chat" ? undefined
+    : protocol === "lite" && operation !== "codex_chat_auto" ? "responses" : protocol;
+  const reasoningEffort = chatModel !== undefined && effort !== "default" ? effort : undefined;
+  const protocols = [
+    { value: "chat", label: "Chat Completions" },
+    { value: "responses", label: "Responses" },
+    ...(operation === "codex_chat_auto" ? [{ value: "lite", label: "Codex CLI · Responses Lite" }] : []),
+  ];
+  const protocolName = protocols.find(p => p.value === (chatProtocol ?? "chat"))?.label;
+  const clearChatResult = () => {
+    setImageConfirmation(undefined);
+    setResult(null);
+    setErrorMsg("");
+    setTestState("idle");
+  };
   const invalidChat = chatModel !== undefined && !permitted(chatModel);
   const imageTestModel = isImageTest && images
     ? codexImageTestModelLabel(operation, images, share.codexImageTestModel, probe, chatModel)
@@ -306,7 +323,7 @@ export function ShareConnectionTestRow({
   const localInput = { app, operation, baseUrl, apiToken, probe, authenticated, canExecute, isBound, tokenLoading, tokenError };
   const localUnavailable = manualZen && app === "codex" && !choice
     ? "dashboard.connectDialog.zenTest.choose" : shareLocalTestUnavailable(localInput);
-  const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint, share.bindings?.[app], images, chatModel]);
+  const localIdentity = JSON.stringify([share.shareId, app, operation, baseUrl, probe?.requestedModel, probe?.healthFingerprint, share.bindings?.[app], images, chatModel, chatProtocol, reasoningEffort]);
   const localDialogOpen = localConfirmation === localIdentity && !localUnavailable && isCurrentActor();
   const launchLocalTest = (remember: boolean) => {
     if (localUnavailable || !isCurrentActor()) {
@@ -361,6 +378,8 @@ export function ShareConnectionTestRow({
         operation: choice ? "zen_text" : operation,
         zenProbeId: choice?.id,
         chatModel,
+        chatProtocol,
+        reasoningEffort,
         expectedProviderId,
         expectedImagePolicy: isImageTest ? images : undefined,
         imagePreview: isImageTest || undefined,
@@ -384,7 +403,7 @@ export function ShareConnectionTestRow({
       }
       setTestState("error");
     }
-  }, [canExecute, isBound, probe, choice, testState, share.shareId, app, operation, chatModel, invalidChat, images, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
+  }, [canExecute, isBound, probe, choice, testState, share.shareId, app, operation, chatModel, chatProtocol, reasoningEffort, invalidChat, images, expectedProviderId, isCurrentActor, refreshDashboard, isImageTest, rememberImageTest]);
 
   const runUsageRefresh = React.useCallback(async () => {
     if (!canExecute || !isBound || refreshState === "running") return;
@@ -613,16 +632,29 @@ export function ShareConnectionTestRow({
             shareId={share.shareId} providerId={share.bindings[app]} isCurrentActor={isCurrentActor} />
         )}
       {chatModel !== undefined && images && <div className="grid gap-1 text-xs text-slate-700">
+        <div className="mb-1 grid gap-2 sm:grid-cols-2">
+          <div className="grid min-w-0 gap-1">
+            <span>{t("dashboard.images.protocol")}</span>
+            <CompactSelect value={chatProtocol ?? "chat"} options={protocols} disabled={running}
+              ariaLabel={t("dashboard.images.protocol")} triggerClassName="h-9 min-w-0"
+              onChange={value => { setProtocol(value as typeof protocol); clearChatResult(); }} />
+          </div>
+          <div className="grid min-w-0 gap-1">
+            <span>{t("dashboard.images.effort")}</span>
+            <CompactSelect value={effort} disabled={running} ariaLabel={t("dashboard.images.effort")}
+              triggerClassName="h-9 min-w-0"
+              options={[{value: "default", label: t("dashboard.images.defaultEffort")},
+                ...["low", "medium", "high", "xhigh", "max"].map(value => ({ value, label: value }))]}
+              onChange={value => { setEffort(value); clearChatResult(); }} />
+          </div>
+        </div>
         <label htmlFor={modelListId + "-input"}>{t(fixed ? "dashboard.images.fixed" : "dashboard.images.model")}</label>
         <input id={modelListId + "-input"} value={chatModel} list={modelListId} readOnly={!!fixed} disabled={running} maxLength={128}
           aria-describedby={invalidChat ? modelListId + "-error" : undefined}
           aria-invalid={invalidChat} className="h-9 w-full min-w-0 rounded-lg border border-input bg-white px-3 text-sm text-slate-900 read-only:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           onChange={event => {
             setImageModel(event.target.value);
-            setImageConfirmation(undefined);
-            setResult(null);
-            setErrorMsg("");
-            setTestState("idle");
+            clearChatResult();
           }}/>
         <datalist id={modelListId}>{suggestions.map(model => <option value={model} key={model}/>)}</datalist>
         {invalidChat && <span id={modelListId + "-error"} role="alert" className="text-red-700">{t("dashboard.images.invalidModel")}</span>}
@@ -635,6 +667,8 @@ export function ShareConnectionTestRow({
         title={t("dashboard.images.confirm")} description={t("dashboard.images.charge")}
         extra={<div className="grid gap-2 text-xs text-slate-700">
           {imageTestModel && <p className="break-all font-mono">{imageTestModel}</p>}
+          {chatModel && <p>HTTP · {protocolName} · {reasoningEffort ?? t("dashboard.images.defaultEffort")}</p>}
+          {operation === "codex_chat_auto" && <p>{t("dashboard.images.bridgeCost", { model: images?.driver ?? "" })}</p>}
           <p>{t("dashboard.images.testPreviewHint")}</p>
         </div>}
         confirmLabel={t("dashboard.images.run")} cancelLabel={t("common.cancel")}

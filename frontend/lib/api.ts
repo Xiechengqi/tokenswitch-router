@@ -2127,3 +2127,24 @@ export async function changeShareRental(id: string, action: "activate" | "addons
     }),
   );
 }
+
+export async function downloadChatImage(shareId: string, requestId: string, caller: string) {
+  const started = readAuthState();
+  if (!caller || caller.toLowerCase() !== started.email?.toLowerCase() ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) return false;
+  const response = await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/chat-images/${encodeURIComponent(requestId)}`,
+    { cache: "no-store", redirect: "error" }, started);
+  if (response.status === 404 || response.status === 410) return false;
+  if (!response.ok) throw new Error("Download unavailable");
+  const blob = await response.blob();
+  const current = readAuthState();
+  if (current.loginEpoch !== started.loginEpoch || current.email !== started.email) return false;
+  const ext = new Map([["image/png","png"], ["image/jpeg","jpg"], ["image/webp","webp"]]).get(blob.type);
+  if (!ext || !blob.size) throw new Error("Invalid image");
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${requestId}.${ext}`;
+  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 30_000); }
+  return true;
+}

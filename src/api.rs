@@ -649,6 +649,10 @@ pub fn router(state: ServerState) -> Router {
         )
         .route("/v1/shares/:share_id/zen-test-probes", get(zen_test_probes))
         .route(
+            "/v1/shares/:share_id/chat-images/:request_id",
+            get(codex_image_test::download),
+        )
+        .route(
             "/v1/shares/:share_id/zen-observations",
             get(zen_observations),
         )
@@ -11051,6 +11055,8 @@ struct ShareConnectionTestRequest {
     /// Optional wire ID carried over from a successful Client chat image test.
     #[serde(default)]
     chat_model: Option<String>,
+    chat_protocol: Option<codex_image_test::ChatProtocol>,
+    reasoning_effort: Option<String>,
     /// A paid test must not use a provider changed since confirmation.
     #[serde(default)]
     expected_provider_id: Option<String>,
@@ -12484,6 +12490,8 @@ pub(crate) async fn client_share_test(
             operation: zen_probe_id.as_ref().map(|_| "zen_text".into()),
             zen_probe_id,
             chat_model: None,
+            chat_protocol: None,
+            reasoning_effort: None,
             expected_provider_id: None,
             expected_image_policy: None,
             image_preview: false,
@@ -12571,7 +12579,9 @@ async fn run_share_test(
             "share does not enable the {app} API"
         )));
     }
-    if input.chat_model.is_some()
+    if (input.chat_model.is_some()
+        || input.chat_protocol.is_some()
+        || input.reasoning_effort.is_some())
         && !matches!(operation.as_str(), "codex_chat_image" | "codex_chat_auto")
     {
         return Err(AppError::BadRequest(
@@ -12614,7 +12624,7 @@ async fn run_share_test(
     } else {
         None
     };
-    let prepared = if codex_image {
+    let mut prepared = if codex_image {
         codex_image_test::prepare(
             &share,
             &app,
@@ -12752,6 +12762,15 @@ async fn run_share_test(
             _ => unreachable!("operation was validated"),
         }
     };
+    let protocol = input.chat_protocol.unwrap_or_default();
+    if operation.starts_with("codex_chat_") {
+        codex_image_test::set_protocol(
+            &mut prepared,
+            protocol,
+            input.reasoning_effort.as_deref(),
+            operation == "codex_chat_auto",
+        )?;
+    }
     let requested_model = if operation == "image_edit" {
         Some("grok-imagine".to_string())
     } else {
@@ -12801,7 +12820,7 @@ async fn run_share_test(
     let public_host = format!("{}.{}", subdomain, state.config.tunnel_domain);
 
     // Echo headers with redacted token for response
-    let echo_headers = vec![
+    let mut echo_headers = vec![
         ["Authorization".to_string(), "Bearer [redacted]".to_string()],
         [
             "Content-Type".to_string(),
@@ -12814,12 +12833,16 @@ async fn run_share_test(
         ],
     ];
 
+    if protocol == codex_image_test::ChatProtocol::Lite {
+        echo_headers.push([codex_image_test::LITE_HEADER.into(), "true".into()]);
+    }
     let timeout_ms = if codex_image {
         input.timeout_ms.unwrap_or(180_000).min(180_000)
     } else {
         input.timeout_ms.unwrap_or(15_000).min(30_000)
     };
     let client = reqwest::Client::builder()
+        .no_proxy()
         .user_agent("tokenswitch-router/0.1 test-connection")
         .timeout(std::time::Duration::from_millis(timeout_ms))
         // No redirects: a 3xx mid-flight would otherwise drop Authorization
@@ -12860,6 +12883,9 @@ async fn run_share_test(
                 ),
         ),
     };
+    if protocol == codex_image_test::ChatProtocol::Lite {
+        request = request.header(codex_image_test::LITE_HEADER, "true");
+    }
     if codex_image {
         request = request
             .header("x-tokenswitch-image-test", "1")
@@ -12919,7 +12945,7 @@ async fn run_share_test(
             let (body, image_preview) = if codex_image {
                 codex_image_test::read(
                     resp,
-                    operation.starts_with("codex_chat"),
+                    operation.starts_with("codex_chat").then_some(protocol),
                     input.image_preview,
                 )
                 .await

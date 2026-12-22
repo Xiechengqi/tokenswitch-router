@@ -136,6 +136,7 @@ try {
     pricing = "free";
   const calendarDays = [];
   const imageTests = [];
+  let downloads = 0;
   const repairs = [];
   let ownerCheck = false;
   const imageId = n => "req_image_test_" + String(n).padStart(32, "0");
@@ -176,6 +177,7 @@ try {
     const lease = {id:"sub1",shareId:"s1",seatId:"seat",seatPosition:1,status:"active_free",isFree:true,
         ownerEmail:"seller@example.org",canRelease:false,canTerminateImmediately:false,subdomain:"rented",updatedAt:new Date().toISOString()};
     const past = { ...lease, id:"past", subdomain:"past", status:"released", releasedAt:lease.updatedAt };
+    if (path === "/v1/share-market/me/quotas") return json([]);
     if (path.endsWith("/subscriptions")) {
       const more = new URL(route.request().url()).searchParams.get("cursor") === "next";
       const old = { ...past, id:"failed", status:"grant_failed" };
@@ -238,6 +240,15 @@ try {
         error:success ? null : "Image response interrupted", durationMs:20, request:{method:"POST",path:"/v1/chat/completions",body:"{}"},
         response:{ statusCode:200, headers:[["x-tokenswitch-request-id",imageId(imageTests.length)],["x-tokenswitch-image-trigger","auto"]], bodyText:"{}" } });
     }
+    if (path === `/v1/shares/s1/chat-images/${imageId(1)}`) {
+      downloads++;
+      const png = await page.evaluate(() => {
+        const image = document.createElement("canvas");
+        image.width = image.height = 1;
+        return image.toDataURL("image/png").split(",")[1];
+      });
+      return route.fulfill({ contentType: "image/png", body: Buffer.from(png, "base64") });
+    }
     if (path.endsWith("/image-history/repair")) {
       repairs.push(route.request().postDataJSON());
       return json({changed: repairs.length === 1 ? 1 : 0, hasMore: repairs.length === 1, nextSequence: 51});
@@ -265,7 +276,10 @@ try {
       return json({ logs: images ? imageTests.map((_, i) => ({
         requestId:imageId(i+1), shareId:"s1", model:"gpt-image-2", requestKind:"image", statusCode:200,
         userEmail:"test@example.org", latencyMs:20, createdAt:Math.floor(Date.now()/1000),
-        imageSummary:{isTest:true,entry:"api",action:"generate",transport:"images-bridge",status:"completed",outputCount:1},
+        imageSummary:{isTest:true,entry:"chat",action:"generate",transport:"http",status:"completed",outputCount:1,
+          trigger:"auto",chatProtocol:i ? "lite" : "chat", executionMode:"bridge", downloadAvailable:i === 0,
+          conversationModel:"gpt-6.2-sol",driverModel:"gpt-6.2-sol",imageModel:"gpt-image-2",
+          reasoningEffort:i ? "max" : undefined},
       })) : [] });
     }
     if (path.endsWith("/onboarding")) {
@@ -473,7 +487,7 @@ try {
   await page.locator('[data-record-key="past"]').waitFor();
   assert.equal(await page.locator("[data-client-share-seat]").count(), 0);
   await page.keyboard.press("Escape");
-  await page.getByRole("button", {name:/^All 0$/}).click();
+  await page.getByRole("button", {name:"All", exact:true, pressed:false}).click();
   dashboardGate = Promise.withResolvers();
   const refreshing = page.waitForRequest("**/v1/dashboard");
   await page.getByRole("button", {name:/^Mine 1$/}).click();
@@ -485,7 +499,7 @@ try {
   dashboardGate.resolve();
   await recovery.waitFor();
   dashboardShares = [await page.evaluate(() => globalThis.testShare)];
-  await page.getByRole("button", {name:/^All 0$/}).click();
+  await page.getByRole("button", {name:"All", exact:true, pressed:false}).click();
   await page.goto("https://router.test/share-market/?view=catalog");
   await page.getByRole("button", {name:/^All 0$/, pressed:true}).waitFor();
   assert.equal(await page.locator("#share-market-catalog-s1").count(), 0);
@@ -508,14 +522,14 @@ try {
   const handoff = "https://router.test/?tab=mine&focusKind=share&focusId=s1&action=connect&imageTest=auto&chatModel=gpt-6.2-sol&imageProvider=";
   await page.goto(handoff + "previous");
   await page.getByText(/This Share has not synced/).waitFor();
-  assert.equal(await page.getByText(/No tool is declared/).count(), 0);
+  assert.equal(await page.getByText(/Tests automatic selection without client tools/).count(), 0);
   await page.goto(handoff + "p");
-  await page.getByText(/No tool is declared/).waitFor();
+  await page.getByText(/Tests automatic selection without client tools/).waitFor();
   assert.equal(new URL(page.url()).search, "?tab=mine&focusKind=share&focusId=s1");
   assert.equal(await page.getByText("gpt-6.2-sol", { exact: true }).count(), 1);
   await button("Test").click();
   const confirm = page.getByRole("alertdialog");
-  await confirm.getByText("gpt-6.2-sol").waitFor();
+  await confirm.getByText("gpt-6.2-sol", {exact:true}).waitFor();
   assert.equal(imageTests.length, 0);
   await confirm.getByRole("button", {name:"Cancel"}).click();
   await confirm.waitFor({state:"detached"});
@@ -530,9 +544,17 @@ try {
   const thumbnail = dialog.getByRole("img", { name:"Preview", exact:true });
   await thumbnail.waitFor();
   assert.ok(await thumbnail.evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }));
+  await dialog.getByRole("button", {name:/Chat Completions/}).click();
+  await page.getByRole("option",{name:/Responses Lite/}).click();
+  await dialog.getByRole("button", {name:/Model default/}).click();
+  await page.getByRole("option",{name:"max",exact:true}).click();
+  assert.equal(imageTests.length, 1);
   await button("Test").click();
+  await confirm.getByText(/HTTP · Codex CLI · Responses Lite · max/).waitFor();
   await button("Run once").click();
   await dialog.getByText(/Transfer interrupted/).waitFor();
+  assert.equal(imageTests[1].chatProtocol,"lite");
+  assert.equal(imageTests[1].reasoningEffort,"max");
   assert.equal(await thumbnail.count(), 0);
   await page.keyboard.press("Escape");
   await dialog.waitFor({state:"hidden"});
@@ -541,6 +563,15 @@ try {
   assert.equal(await page.getByText("Caller · test@example.org").count(), 2);
   const historyPreview = page.getByRole("img", { name:"Preview", exact:true });
   assert.equal(await historyPreview.count(), 1);
+  assert.equal(await page.getByText("Server image tool", {exact:true}).count(), 2);
+  assert.equal(await page.getByText("Responses Lite", {exact:true}).count(), 1);
+  assert.equal(downloads, 0);
+  const original = page.waitForEvent("download");
+  await button("Download original").click();
+  const downloaded = await original;
+  assert.equal(downloaded.suggestedFilename(), `${imageId(1)}.png`);
+  assert.equal(await downloaded.failure(), null);
+  assert.equal(downloads, 1);
   assert.equal(previewRequests, 0);
   assert.equal(await button("Check image history").count(), 0);
   assert.equal(imageTests.length, 2);

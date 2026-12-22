@@ -4,7 +4,8 @@ import { ShareAvailabilityMetric } from "@/components/dashboard/share-availabili
 import { canConnectShare } from "@/lib/share-onboarding";
 import { QuotaChargePanel } from "./quota-charge-panel";
 import { ShareRequestMetering } from "./share-request-metering";
-import { getShareRequestMetering, getOwnerImagePreviews, setOwnerImagePreviews, repairShareImageHistory, type OwnerImagePreviews } from "@/lib/api";
+import { readAuthState } from "@/lib/auth";
+import { downloadChatImage, getShareRequestMetering, getOwnerImagePreviews, setOwnerImagePreviews, repairShareImageHistory, type OwnerImagePreviews } from "@/lib/api";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { useDashboardData } from "./dashboard-data";
 import type { ImageTestResult } from "@/lib/share-image-test";
@@ -1985,12 +1986,34 @@ export function ShareUsageTrendChart({
 }
 
 
+function ChatImageDownload({shareId, requestId, caller}: {shareId: string; requestId: string; caller: string}) {
+  const { t } = useLocaleText();
+  const [status, setStatus] = React.useState<"idle" | "loading" | "expired" | "error">("idle");
+  const login = useLoginContextKey();
+  const [active, setActive] = React.useState("");
+  React.useEffect(() => { setActive(readAuthState().email?.toLowerCase() ?? ""); }, [login]);
+  if (!active || active !== caller.toLowerCase()) return null;
+  return <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+    <Button size="sm" variant="secondary" isDisabled={status === "loading" || status === "expired"}
+      onClick={async () => {
+        setStatus("loading");
+        try { setStatus(await downloadChatImage(shareId, requestId, caller) ? "idle" : "expired"); }
+        catch { setStatus("error"); }
+      }}>{t("dashboard.images.download")}</Button>
+    <span role="status">{t(status === "expired" ? "dashboard.images.expired" : status === "error"
+      ? "dashboard.images.downloadError" : "dashboard.images.retention")}</span>
+  </div>;
+}
+
 function ImageFacts({ image }: { image: CodexImageSummary }) {
   const { t } = useLocaleText();
   const route = image.entry === "chat" ? image.trigger === "observed" ? "observed" : image.trigger === "auto" ? "auto" : "explicit" : image.transport === "images" ? "direct" : "bridge";
   return <div className="grid gap-1 rounded-md border border-default-200 px-3 py-2 text-xs">
     <div className="flex flex-wrap items-center gap-2 font-medium">
       <span>{t(("dashboard.images." + route) as "dashboard.images.direct")}{image.entry === "chat" && " · " + image.transport.toUpperCase()}</span>
+      {image.chatProtocol && <span>{image.chatProtocol === "lite" ? "Responses Lite" : image.chatProtocol === "chat" ? "Chat Completions" : "Responses"}</span>}
+      {image.executionMode && image.executionMode !== "skipped" && <span>{t(image.executionMode === "bridge" ? "dashboard.images.chatBridge" : "dashboard.images.chatNative")}</span>}
+      {image.reasoningEffort && <span>{image.reasoningEffort}</span>}
       {image.action === "edit" && <span>{t("dashboard.images.edit")}</span>}
       {image.isTest && <span>{t("dashboard.images.test")}</span>}
       <span>{t(("dashboard.images." + image.status) as "dashboard.images.unknown")}</span>
@@ -1998,7 +2021,7 @@ function ImageFacts({ image }: { image: CodexImageSummary }) {
       {image.specMismatch && <span className="text-warning-700">{t("dashboard.images.mismatch")}</span>}
     </div>
     <div className="flex flex-wrap gap-x-3 gap-y-1 break-all text-muted-foreground">
-      <span>{[image.driverModel,image.imageModel].filter(Boolean).join(" → ")}</span>
+      <span>{[image.conversationModel, image.conversationModel !== image.driverModel && image.driverModel, image.imageModel].filter(Boolean).join(" → ")}</span>
       {image.outputCount != null && <span>{t("dashboard.images.count", { n: String(image.outputCount) })}</span>}
       {!!image.referenceCount && <span>{t("dashboard.images.refs", { n: String(image.referenceCount) })}</span>}
       {image.requestedSize && <span>{t("dashboard.images.requested")} {image.requestedSize} {image.quality}</span>}
@@ -2207,7 +2230,7 @@ export function ShareProviderRequestsPanel({
           {share.canManage && <span>{t("dashboard.images.previewHint")}</span>}
           <span>{t("dashboard.images.testPreviewHint")}</span>
         </div>}
-        <ShareRequestLogs logs={logs} showAll={selectedKey === "image"} testResults={testResults} thumbnails={previews?.images} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
+        <ShareRequestLogs logs={logs} downloadShareId={share.shareId} showAll={selectedKey === "image"} testResults={testResults} thumbnails={previews?.images} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
         {selectedKey === "image" && cursor && <Button size="sm" variant="outline" isDisabled={loading} onPress={() => void loadLogs(cursor)}>
           {t("dashboard.images.more")}
         </Button>}
@@ -2399,6 +2422,7 @@ export function ShareRequestLogs({
   testResults = [],
   imagePreviews = {},
   thumbnails = {},
+  downloadShareId,
   meteringShareId,
   meteringRequest = getShareRequestMetering,
   meteringLogin,
@@ -2408,6 +2432,7 @@ export function ShareRequestLogs({
   testResults?: ImageTestResult[];
   imagePreviews?: Record<string, ImageGenerationRequestLog>;
   thumbnails?: Record<string,string>;
+  downloadShareId?: string;
   meteringShareId?: string;
   meteringRequest?: RequestMeteringLoader;
   meteringLogin?: string;
@@ -2502,6 +2527,9 @@ export function ShareRequestLogs({
               {typeof thumbnail === "string" && thumbnail.startsWith("data:image/jpeg;base64,") && <img className="size-24 rounded-md border border-input object-contain" src={thumbnail} alt={t("dashboard.imageLog.preview")}/>}
               <div className="grid min-w-0 flex-1 gap-1">
                 <ImageFacts image={log.imageSummary} />
+                {log.imageSummary.executionMode === "bridge" && log.imageSummary.status === "completed" && log.imageSummary.downloadAvailable &&
+                  (downloadShareId || log.shareId) && log.userEmail && <ChatImageDownload
+                    shareId={downloadShareId ?? log.shareId!} requestId={log.requestId} caller={log.userEmail} />}
                 {deliveryFailed ? (
                   <p className="text-xs text-amber-800">{t(test.delivery === "interrupted" ? "dashboard.images.interrupted" : "dashboard.images.unverified")}</p>
                 ) : log.imageSummary.isTest && log.imageSummary.status === "completed" && !thumbnail && !imagePreview?.resultUrl ? (
