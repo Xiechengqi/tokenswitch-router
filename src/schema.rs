@@ -571,6 +571,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (175, include_str!("../schema/0175_model_route_strategy.sql")),
     (176, include_str!("../schema/0176_share_favorites.sql")),
     (177, include_str!("../schema/0177_share_rental_plans.sql")),
+    (
+        178,
+        include_str!("../schema/0178_share_blocked_renewals.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -7074,6 +7078,88 @@ mod tests {
         // Migration 142 completes the cutover when C2C retires. The legacy
         // voucher switch columns stay 0; nothing reads them any more.
         assert_eq!(conn.query_row("SELECT cutover*10+issuing+trading+exporting+(SELECT COUNT(*) FROM market_voucher_cards) FROM market_voucher_policy",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    }
+
+    #[test]
+    fn migration_178_states_manual_renewal_only_for_terms_that_cannot_renew() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 177);
+        // Only the rows and columns the migration reads matter here.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+             CREATE TEMP TABLE cases(id TEXT, period TEXT, tokens INTEGER, blocked INTEGER,
+                                     kind TEXT, status TEXT, expected TEXT);
+             INSERT INTO cases VALUES
+               ('lifetime','\"lifetime\"',100,0,'share','active','manual'),
+               ('stopped','\"day\"',100,1,'share','active','manual'),
+               ('unlimited','\"lifetime\"',NULL,0,'share','active','automatic'),
+               ('monthly','\"billingMonth\"',100,0,'share','active','automatic'),
+               ('client','\"lifetime\"',100,0,'client_host','active','automatic'),
+               ('past','\"lifetime\"',100,0,'share','ended','automatic');",
+        )
+        .unwrap();
+        let fill = |table: &str, set: &[(&str, &str)]| {
+            let columns = conn
+                .prepare(&format!(
+                    "SELECT name, type FROM pragma_table_info('{table}')
+                     WHERE \"notnull\"=1 AND dflt_value IS NULL AND name NOT IN ({})",
+                    set.iter()
+                        .map(|(name, _)| format!("'{name}'"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let mut names = set.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+            let mut values = set.iter().map(|(_, v)| v.to_string()).collect::<Vec<_>>();
+            for (name, kind) in columns {
+                values.push(if kind == "INTEGER" {
+                    "1".into()
+                } else {
+                    format!("id||'-{name}'")
+                });
+                names.push(name);
+            }
+            conn.execute_batch(&format!(
+                "INSERT INTO {table}({}) SELECT {} FROM cases",
+                names.join(","),
+                values.join(",")
+            ))
+            .unwrap();
+        };
+        fill(
+            "share_market_subscriptions",
+            &[
+                ("id", "id"),
+                ("token_period_json", "period"),
+                ("token_limit", "tokens"),
+                ("renewal_blocked", "blocked"),
+            ],
+        );
+        fill(
+            "market_platform_contracts",
+            &[
+                ("id", "id"),
+                ("product_ref", "id"),
+                ("product_kind", "kind"),
+                ("billing_model", "'calendar_month'"),
+                ("renewal_policy", "'automatic'"),
+                ("status", "status"),
+            ],
+        );
+        upgrade_schema_through(&conn, 178);
+        let wrong: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cases LEFT JOIN market_platform_contracts c ON c.id=cases.id
+                 WHERE c.renewal_policy IS NOT cases.expected",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wrong, 0);
     }
 
     #[test]

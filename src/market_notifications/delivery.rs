@@ -22,6 +22,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "voucher_seller_changed" => Some("voucher_seller_status"),
         "voucher_card_redeemed" => Some("voucher_card_redeemed"),
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
+        "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "contract_resumed" => Some("service_recovery_summary"),
         "topup_credited" => Some("topup_receipt"),
         "topup_review_required" => Some("topup_payment_review"),

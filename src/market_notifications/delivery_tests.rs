@@ -131,6 +131,22 @@ fn client_termination_emails_link_to_the_exact_case_without_private_text_or_untr
 }
 
 #[test]
+fn quota_alerts_name_the_share_and_open_its_rental() {
+    for (kind, title) in [
+        ("share_quota_low", "Share allowance running low"),
+        ("share_quota_exhausted", "Share allowance used up"),
+    ] {
+        let item = item(kind, json!({"share":"demo-share","subscriptionId":"a/b"}));
+        assert_eq!(purpose(&item), Some("share_quota_notice"));
+        let (_, html, text) = render_email(&item, "https://router.example");
+        let link = "https://router.example/share-market/?scope=mine&subscriptionId=a%2Fb";
+        assert!(text.contains(link), "{text}");
+        assert!(html.contains(title) && html.contains("demo-share"));
+        assert!(!html.contains("Wallet update") && !html.contains("View wallet"));
+    }
+}
+
+#[test]
 fn every_financial_email_is_english_and_uses_the_shared_layout() {
     for kind in KINDS {
         let item = item(

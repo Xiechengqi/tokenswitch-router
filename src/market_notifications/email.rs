@@ -124,6 +124,14 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if item.event_kind.starts_with("share_quota_") {
+        url.set_path("/share-market/");
+        url.query_pairs_mut().append_pair("scope", "mine");
+        if let Some(id) = field(&item.payload, "subscriptionId") {
+            url.query_pairs_mut().append_pair("subscriptionId", id);
+        }
+        return Some(url.to_string());
+    }
     // The voucher market has its own page; handlers review on the finance desk below.
     let handler = field(&item.payload, "role") == Some("handler");
     if !handler && item.event_kind.starts_with("voucher_") {
@@ -307,6 +315,14 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Wallet funding needed",
             "Your available balance may not cover upcoming renewals or continued service. Review the current funding needs in your wallet.",
         ),
+        "share_quota_low" => (
+            "Share allowance running low",
+            "Less than 20% of the current allowance is left on this Share rental. Open the rental to see the balance, the reset time and whether an extra pack is available.",
+        ),
+        "share_quota_exhausted" => (
+            "Share allowance used up",
+            "This Share rental has used its current allowance, so new requests are refused until it resets. Open the rental to see the reset time and whether an extra pack is available.",
+        ),
         "contract_suspended" => (
             "Service paused",
             "A service was paused. Review the current status and funding requirements in your account.",
@@ -346,6 +362,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         ),
     };
     let mut rows: Vec<(&str, String)> = Vec::new();
+    if item.event_kind.starts_with("share_quota_")
+        && let Some(share) = field(p, "share")
+    {
+        rows.push(("Share", share.into()));
+    }
     if let Some(name) = field(p, "serviceName") {
         rows.push(("Service name", name.chars().take(160).collect()));
     }
@@ -486,7 +507,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if item.event_kind.starts_with("client_termination_") {
+    let cta = if item.event_kind.starts_with("share_quota_") {
+        "View rental"
+    } else if item.event_kind.starts_with("client_termination_") {
         "View termination"
     } else if item.event_kind == "voucher_order_updated" {
         "View order"

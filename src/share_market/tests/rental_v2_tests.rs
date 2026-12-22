@@ -173,7 +173,8 @@ async fn billing_month_skip_trial_and_pack_settlement_are_isolated_and_idempoten
     let applied = (now + Duration::seconds(2)).to_rfc3339();
     let mut tampered = states.clone();
     tampered.get_mut(&s.entitlement_id).unwrap().addons[0].amount = "6000".into();
-    assert!(rentals::observe(&c, share, &tampered, &applied).is_err());
+    // Bad evidence costs this pack its confirmation, not the Share its sync.
+    rentals::observe(&c, share, &tampered, &applied).unwrap();
     assert_eq!(wallet().held_units, 100 * 86400);
     let mut wrong_buyer = states.clone();
     wrong_buyer.get_mut(&s.entitlement_id).unwrap().email = owner.email.clone();
@@ -393,6 +394,37 @@ async fn check_scheduled_renewal(funding_gap: bool) {
         set_subscription(SUB_BILLING_SUSPENDED);
         assert!(renewal(&resume_time));
     } else {
+        // An outage at the boundary postpones the charge and the switch.
+        let exhausted = |on: bool| {
+            let (limit, used) = if on { (1, 1) } else { (-1, 0) };
+            c.execute(
+                "UPDATE shares SET token_limit=?1,tokens_used=?2",
+                params![limit, used],
+            )
+            .unwrap();
+        };
+        let contract_status = || {
+            c.query_row(
+                "SELECT status FROM market_platform_contracts WHERE id=?1",
+                params![contract],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        exhausted(true);
+        assert!(!renewal(&end));
+        assert_eq!(contract_status(), "active");
+        assert_eq!(status(&target), "reserved");
+        assert_eq!(balance(), 2800 * 86400);
+        // It does not wait forever.
+        c.execute_batch("SAVEPOINT too_late").unwrap();
+        let late = (parse_time(&end).unwrap() + Duration::hours(25)).to_rfc3339();
+        assert!(!renewal(&late));
+        assert_eq!(contract_status(), "ending");
+        assert_eq!(balance(), 2800 * 86400);
+        c.execute_batch("ROLLBACK TO SAVEPOINT too_late; RELEASE SAVEPOINT too_late")
+            .unwrap();
+        exhausted(false);
         assert!(renewal(&end));
     }
     assert_eq!(status(&target), "occupied");
@@ -494,4 +526,303 @@ async fn trial_only_buyer_can_convert_once_and_catalog_scopes_stay_private() {
     let wallet = crate::market_wallet::wallet_snapshot_tx(&c, &buyer.user_id).unwrap();
     assert_eq!(wallet.held_units, 1200 * 86400);
     assert_eq!(wallet.posted_units, 2000 * 86400);
+}
+
+/// A paid month with one reserved pack whose control operation is pending.
+struct PackRental {
+    buyer: AuthSession,
+    share: &'static str,
+    subscription: SubscriptionRecord,
+    states: BTreeMap<String, crate::models::ShareMarketEntitlement>,
+    operation: String,
+    pack: crate::models::ShareAllowance,
+    now: DateTime<Utc>,
+}
+
+async fn rental_with_reserved_pack(store: &AppStore) -> PackRental {
+    let owner = session("pack-owner", "pack-owner@example.com");
+    let buyer = session("pack-buyer", "pack-buyer@example.com");
+    let share = "pack-rental";
+    insert_share(
+        store,
+        share,
+        &owner.email,
+        &[ShareTokenPeriod::BillingMonth],
+    )
+    .await;
+    let mut terms = monthly_seat();
+    terms.token_period = ShareTokenPeriod::BillingMonth;
+    terms.plan = Some(rentals::Plan {
+        name: "Pack".into(),
+        addon: Some(rentals::Addon {
+            amount: "5000".into(),
+            price_minor: 100,
+            per_period: 2,
+            share_capacity: 2,
+        }),
+    });
+    let (_, seat) = create_listing(store, &owner, share, terms).await;
+    crate::market_wallet::credit_verified_topup_tx(
+        &*store.conn.lock().await,
+        &buyer.user_id,
+        "pack-topup",
+        2000,
+        "pack-receipt",
+        &Utc::now().to_rfc3339(),
+    )
+    .unwrap();
+    let quote = store
+        .share_market_create_rent_quote(&buyer, &seat, Some("codex"))
+        .await
+        .unwrap();
+    let id = store
+        .share_market_commit_rent_quote_with_renewal_and_online_state(
+            &buyer,
+            &seat,
+            &quote.id,
+            "pack-rental",
+            true,
+            AfterTrial::Now,
+            true,
+        )
+        .await
+        .unwrap()
+        .subscription_id;
+    let now = Utc::now();
+    activate_subscription(store, &id, now).await;
+    let c = store.conn.lock().await;
+    let subscription = subscription_record(&c, &id).unwrap().unwrap();
+    let states = BTreeMap::from([(
+        subscription.entitlement_id.clone(),
+        crate::models::ShareMarketEntitlement {
+            rental_v2: true,
+            addons: vec![],
+            trial_scope_id: "scope".into(),
+            trial_token_allowance: None,
+            email: buyer.email.clone(),
+            phase: crate::models::ShareMarketPhase::Paid,
+            active: true,
+            trial_token_limit: None,
+            trial_tokens_used: 0,
+            trial_value_allowance_usd_micros: None,
+            trial_value_limit_usd_micros: None,
+            trial_value_used_picos: "0".into(),
+            usage_revision: 0,
+            usage_uncertain: false,
+            applied_at_ms: now.timestamp_millis(),
+            paid_started_at_ms: Some(now.timestamp_millis()),
+        },
+    )]);
+    c.execute(
+        "UPDATE shares SET market_entitlements_json=?1 WHERE share_id=?2",
+        params![serde_json::to_string(&states).unwrap(), share],
+    )
+    .unwrap();
+    let info = rentals::summary(&c, &subscription, true, now).unwrap();
+    let input = serde_json::from_value(serde_json::json!({
+        "periodId":info["period"]["id"],"requestKey":info["purchaseKey"],
+        "priceMinor":100,"amount":"5000"
+    }))
+    .unwrap();
+    let online = HashSet::from([subscription.subdomain.clone()]);
+    rentals::buy_tx(&c, &buyer, &id, &input, &online).unwrap();
+    let operation: String = c
+        .query_row(
+            "SELECT operation_id FROM share_addon_orders",
+            params![],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut pack = rentals::operation(&c, &operation).unwrap().unwrap();
+    pack.applied_ms = now.timestamp_millis() + 1;
+    drop(c);
+    PackRental {
+        buyer,
+        share,
+        subscription,
+        states,
+        operation,
+        pack,
+        now,
+    }
+}
+
+impl PackRental {
+    fn order(&self, c: &Connection) -> (String, i64, i64) {
+        let status = c
+            .query_row(
+                "SELECT status FROM share_addon_orders WHERE id=?1",
+                params![self.pack.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let wallet = crate::market_wallet::wallet_snapshot_tx(c, &self.buyer.user_id).unwrap();
+        crate::market_wallet::reconcile_wallet_tx(c, &self.buyer.user_id).unwrap();
+        let mismatches: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM share_addon_finance_mismatches",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mismatches, 0);
+        (
+            status,
+            wallet.held_units / 86400,
+            wallet.posted_units / 86400,
+        )
+    }
+
+    fn with_pack(
+        &self,
+        pack: &crate::models::ShareAllowance,
+    ) -> BTreeMap<String, crate::models::ShareMarketEntitlement> {
+        let mut states = self.states.clone();
+        states
+            .get_mut(&self.subscription.entitlement_id)
+            .unwrap()
+            .addons
+            .push(pack.clone());
+        states
+    }
+
+    /// The Share row goes away and the base rental has finished releasing.
+    fn retire(&self, c: &Connection) {
+        c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        c.execute("DELETE FROM shares WHERE share_id=?1", params![self.share])
+            .unwrap();
+        c.execute(
+            "UPDATE share_market_subscriptions SET status='released' WHERE id=?1",
+            params![self.subscription.id],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_pack_is_released_by_signed_absence_never_by_time_alone() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let r = rental_with_reserved_pack(&store).await;
+    let c = store.conn.lock().await;
+    c.execute(
+        "UPDATE share_control_operations SET status='rejected',attempts=8,updated_at=?2,
+            last_error_code='control_ack_timeout' WHERE id=?1",
+        params![r.operation, r.now.to_rfc3339()],
+    )
+    .unwrap();
+    let observe = |states: &BTreeMap<_, _>, minutes| {
+        let at = (r.now + Duration::minutes(minutes)).to_rfc3339();
+        rentals::observe(&c, r.share, states, &at).unwrap();
+        r.order(&c)
+    };
+    let held = ("pending".to_string(), 100, 800);
+    rentals::expire_undispatched(&c, r.now + Duration::days(40)).unwrap();
+    assert_eq!(r.order(&c), held);
+    // A delivery from before the timeout could still be in progress.
+    assert_eq!(observe(&r.states, 1), held);
+    // Neither a missing entitlement nor somebody else's proves anything yet.
+    assert_eq!(observe(&BTreeMap::new(), 6), held);
+    let mut other = r.states.clone();
+    other.get_mut(&r.subscription.entitlement_id).unwrap().email = "other@example.com".into();
+    assert_eq!(observe(&other, 6), held);
+    // The pack arrived after all: charge for it.
+    c.execute_batch("SAVEPOINT late_pack").unwrap();
+    assert_eq!(
+        observe(&r.with_pack(&r.pack), 6),
+        ("active".to_string(), 0, 700)
+    );
+    c.execute_batch("ROLLBACK TO SAVEPOINT late_pack; RELEASE SAVEPOINT late_pack")
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(observe(&r.states, 6), ("failed".to_string(), 0, 800));
+    }
+}
+
+#[tokio::test]
+async fn finance_hold_delays_one_settlement_without_failing_the_share_sync() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let r = rental_with_reserved_pack(&store).await;
+    let c = store.conn.lock().await;
+    let applied = (r.now + Duration::seconds(2)).to_rfc3339();
+    rentals::observe(&c, r.share, &r.with_pack(&r.pack), &applied).unwrap();
+    let mut pack = r.pack.clone();
+    pack.settled = true;
+    pack.used = "2000".into();
+    let states = r.with_pack(&pack);
+    let end = DateTime::from_timestamp_millis(pack.end_ms)
+        .unwrap()
+        .to_rfc3339();
+    crate::market_reconcile::case_tx(
+        &c,
+        "wallet_projection_mismatch",
+        "wallet",
+        &r.buyer.user_id,
+        &end,
+    )
+    .unwrap();
+    rentals::observe(&c, r.share, &states, &end).unwrap();
+    assert_eq!(r.order(&c), ("active".to_string(), 0, 700));
+    let used: String = c
+        .query_row("SELECT used FROM share_addon_orders", params![], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(used, "2000");
+    c.execute("DELETE FROM market_finance_reconciliation_cases", params![])
+        .unwrap();
+    rentals::observe(&c, r.share, &states, &end).unwrap();
+    assert_eq!(r.order(&c), ("settled".to_string(), 0, 760));
+}
+
+#[tokio::test]
+async fn deleted_share_returns_unconfirmed_packs_and_settles_active_ones_on_signed_usage() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let r = rental_with_reserved_pack(&store).await;
+    let c = store.conn.lock().await;
+    rentals::settle_retired(&c, r.now).unwrap();
+    assert_eq!(r.order(&c), ("pending".to_string(), 100, 800));
+
+    c.execute_batch("SAVEPOINT unconfirmed").unwrap();
+    r.retire(&c);
+    for _ in 0..2 {
+        rentals::settle_retired(&c, r.now).unwrap();
+        assert_eq!(r.order(&c), ("failed".to_string(), 0, 800));
+    }
+    c.execute_batch("ROLLBACK TO SAVEPOINT unconfirmed; RELEASE SAVEPOINT unconfirmed")
+        .unwrap();
+
+    let mut pack = r.pack.clone();
+    pack.used = "2000".into();
+    let applied = (r.now + Duration::seconds(2)).to_rfc3339();
+    rentals::observe(&c, r.share, &r.with_pack(&pack), &applied).unwrap();
+    r.retire(&c);
+    for _ in 0..2 {
+        rentals::settle_retired(&c, r.now + Duration::days(1)).unwrap();
+        assert_eq!(r.order(&c), ("settled".to_string(), 0, 760));
+    }
+}
+
+#[tokio::test]
+async fn policy_update_never_reuses_an_open_pack_operation() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let r = rental_with_reserved_pack(&store).await;
+    let c = store.conn.lock().await;
+    let s = &r.subscription;
+    let update = || {
+        enqueue_control_operation_tx(
+            &c,
+            &s.share_id,
+            &s.id,
+            &s.entitlement_id,
+            "upsert",
+            &s.renter_email,
+            Some(&contract_policy(s).unwrap()),
+            &r.now.to_rfc3339(),
+        )
+        .unwrap()
+    };
+    let first = update();
+    assert_ne!(first, r.operation);
+    assert!(rentals::operation(&c, &first).unwrap().is_none());
+    assert_eq!(update(), first);
 }

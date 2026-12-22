@@ -22,7 +22,7 @@ test("notification center labels cover every category and known new kind in both
   }
   // Owner alerts render their localized title from the payload, so the kind
   // label may fall back to the generic account update.
-  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed"];
+  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed"];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
@@ -65,6 +65,9 @@ test("notification links use existing local routes and cannot follow payload URL
   assert.equal(notificationHref({ ...item, eventKind: "share_termination_updated", payload: { terminationId: "old/id?x=1", href: "https://evil.test" } }), "/share-market/?terminationId=old%2Fid%3Fx%3D1");
   assert.equal(notificationHref({ ...item, objectKind: "share_termination", objectId: "original", payload: { terminationId: 42 } }), "/share-market/?terminationId=original");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "client_termination", objectId: "old/id?x=1", payload: { href: "https://evil.test" } }), "/client-market/?terminationId=old%2Fid%3Fx%3D1");
+  for (const eventKind of ["share_quota_low", "share_quota_exhausted"]) {
+    assert.equal(notificationHref({ ...item, category: "service", eventKind, objectKind: "share_subscription", objectId: "a/b" }), "/share-market/?scope=mine&subscriptionId=a%2Fb");
+  }
   assert.equal(notificationHref({ ...item, category: "system" }), "/metrics/?tab=alerts");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident", objectId: "a/b?c", payload: { href: "https://invalid.test/" } }), "/metrics/?tab=alerts&incident=a%2Fb%3Fc");
 });

@@ -815,6 +815,7 @@ export async function reverseMarketFinanceTopup(id: string, input: {
 export const MARKET_NOTIFICATION_KINDS = [
   "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_reversed",
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
+  "share_quota_low", "share_quota_exhausted",
   "contract_terminating_soon", "contract_terminated", "refund_status", "dispute_resolved",
   "earnings_held", "earnings_released", "earnings_converted",
   "wallet_transfer_sent", "wallet_transfer_received",

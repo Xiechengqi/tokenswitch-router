@@ -309,3 +309,4 @@ separate and is not versioned here.
 | 0175 | `0175_model_route_strategy.sql` | Adds `user_model_routes.strategy` (`priority` / `balanced`, default `priority`): how new client sessions pick a failover target |
 | 0176 | `0176_share_favorites.sql` | Personal Share favorites keyed by session email and Share ID |
 | 0177 | `0177_share_rental_plans.sql` | Frozen Share rental terms, renewal reservations, add-on orders, financial reconciliation and quota reminders |
+| 0178 | `0178_share_blocked_renewals.sql` | Turns automatic renewal off on monthly Share contracts whose terms cannot renew (finite lifetime allowance, or seller stopped renewals) |

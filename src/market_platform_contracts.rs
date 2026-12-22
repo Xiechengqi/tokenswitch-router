@@ -2873,7 +2873,7 @@ pub(crate) fn renew_monthly_contract_tx(
     use crate::share_market::rentals::RenewalPrice;
     let price = match crate::share_market::rentals::renewal_price(conn, contract_id, price, at)? {
         RenewalPrice::Ready(price) => price,
-        RenewalPrice::WaitForSuspension => return Ok(false),
+        RenewalPrice::Wait => return Ok(false),
         RenewalPrice::Invalid => {
             mark_for_confirmed_cleanup_tx(conn, contract_id, now)?;
             return Ok(false);

@@ -8798,27 +8798,22 @@ fn enqueue_control_operation_tx(
             "Share revoke is dead-lettered and requires operator intervention".into(),
         ));
     }
-    if tx
+    // A pack is also an upsert, but it carries the policy of the month it was
+    // bought in. A policy change must never be folded into it.
+    let open: Option<String> = tx
         .query_row(
-            "SELECT 1 FROM share_control_operations
+            "SELECT id FROM share_control_operations operation
              WHERE subscription_id = ?1 AND action = ?2 AND status IN ('pending', 'dispatched')
-             LIMIT 1",
+               AND NOT EXISTS (SELECT 1 FROM share_addon_orders pack
+                               WHERE pack.operation_id = operation.id)
+             ORDER BY share_sequence LIMIT 1",
             params![subscription_id, action],
-            |_| Ok(()),
+            |row| row.get(0),
         )
         .optional()
-        .map_err(map_db("check pending Share control operation"))?
-        .is_some()
-    {
-        return tx
-            .query_row(
-                "SELECT id FROM share_control_operations
-                 WHERE subscription_id = ?1 AND action = ?2 AND status IN ('pending', 'dispatched')
-                 ORDER BY share_sequence LIMIT 1",
-                params![subscription_id, action],
-                |row| row.get(0),
-            )
-            .map_err(map_db("read pending Share control operation"));
+        .map_err(map_db("read pending Share control operation"))?;
+    if let Some(open) = open {
+        return Ok(open);
     }
     if action == "revoke" {
         let retry_id = tx
@@ -12596,6 +12591,7 @@ impl AppStore {
             .map_err(map_db("begin Share Market reconciliation"))?;
         expire_stale_control_edits_tx(&tx, now_dt)?;
         rentals::expire_undispatched(&tx, now_dt)?;
+        rentals::settle_retired(&tx, now_dt)?;
         recover_orphaned_control_edits_tx(&tx, &now)?;
 
         let subscription_ids = next_reconcile_subscription_ids(&tx)?;
@@ -13532,6 +13528,8 @@ pub(crate) fn handle_control_edit_ack_with_effect(
         {
             rentals::reject(conn, &operation_id, now)?;
         }
+        // After several deliveries a refusal may answer only the last one.
+        // `rentals::observe` then waits for the signed snapshot to decide.
         conn.execute("UPDATE share_control_operations SET status=?2,updated_at=?3,last_error_code=?4 WHERE id=?1",params![operation_id,status,now,error_code]).map_err(map_db("record add-on reply"))?;
         return Ok(());
     }

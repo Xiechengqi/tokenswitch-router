@@ -649,6 +649,9 @@ pub(super) fn reject(c: &Connection, op: &str, now: &str) -> Result<(), AppError
     Ok(())
 }
 
+/// Apply signed pack evidence. Every pack has its own savepoint: a frozen
+/// wallet or one bad receipt must not reject the Share sync that carries it,
+/// or hold up the other packs in the same snapshot.
 pub(crate) fn observe(
     c: &Connection,
     share: &str,
@@ -661,81 +664,209 @@ pub(crate) fn observe(
             continue;
         }
         for pack in &e.addons {
-            let row=c.query_row("SELECT request_json,hold_id,buyer_id,price_minor,contract_id,status,applied_ms,created_at FROM share_addon_orders o WHERE id=?1 AND share_id=?2 AND entitlement_id=?3 AND status IN ('pending','active')
-             AND EXISTS(SELECT 1 FROM share_market_subscriptions s JOIN market_platform_periods p ON p.contract_id=o.contract_id
-              WHERE s.id=o.subscription_id AND s.rental_v2=1 AND s.renter_user_id=o.buyer_id AND s.entitlement_id=o.entitlement_id AND s.share_id=o.share_id
-                AND lower(s.renter_email)=lower(?4) AND p.id=o.period_id
-                AND s.installation_id=(SELECT installation_id FROM shares WHERE share_id=o.share_id)
-                AND EXISTS(SELECT 1 FROM market_share_trial_contracts trial WHERE trial.contract_id=o.contract_id
-                    AND trial.phase IN ('paid','revoking') AND trial.usage_revision<=?5))",params![pack.id,share,eid,e.email,e.usage_revision],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,String>(7)?))).optional().map_err(map_db("read signed add-on evidence"))?;
-            let Some((raw, hold, buyer, price, contract, status, applied, created)) = row else {
-                continue;
-            };
-            let mut expected: ShareAllowance =
-                serde_json::from_str(&raw).map_err(|e| AppError::Internal(e.to_string()))?;
-            expected.applied_ms = applied.unwrap_or(pack.applied_ms);
-            expected.used = pack.used.clone();
-            expected.settled = pack.settled;
-            let used = crate::share_value_pricing::unsigned_decimal(&pack.used).unwrap_or(-1);
-            let amount = expected.amount.parse::<i128>().unwrap_or_default();
-            if pack.applied_ms < pack.period_start_ms
-                || expected != *pack
-                || amount <= 0
-                || !(0..=amount).contains(&used)
-                || pack.applied_ms < parse_time(&created)?.timestamp_millis() - 5000
-                || pack.applied_ms >= pack.end_ms
-                || pack.applied_ms > now + 5000
-            {
-                return Err(AppError::Conflict("invalid add-on evidence".into()));
+            isolated(c, &pack.id, || {
+                observe_pack(c, share, eid, e, pack, now, at)
+            })?;
+        }
+    }
+    release_unapplied(c, share, states, now, at)
+}
+
+/// Undo a failed pack completely and keep going. Only a broken transaction
+/// is an error here. The order stays open, so the next pass tries it again.
+fn isolated(
+    c: &Connection,
+    id: &str,
+    run: impl FnOnce() -> Result<(), AppError>,
+) -> Result<bool, AppError> {
+    c.execute_batch("SAVEPOINT share_addon")
+        .map_err(map_db("begin add-on savepoint"))?;
+    match run() {
+        Ok(()) => {
+            c.execute_batch("RELEASE SAVEPOINT share_addon")
+                .map_err(map_db("commit add-on savepoint"))?;
+            Ok(true)
+        }
+        Err(error) => {
+            c.execute_batch("ROLLBACK TO SAVEPOINT share_addon; RELEASE SAVEPOINT share_addon")
+                .map_err(map_db("roll back add-on savepoint"))?;
+            if crate::market_reconcile::is_finance_hold(&error) {
+                tracing::debug!(addon_id = %id, "Share add-on waits for its finance hold");
+            } else {
+                tracing::warn!(addon_id = %id, %error, "Share add-on evidence deferred");
             }
-            let units = wallet::units_from_minor(price)?;
+            Ok(false)
+        }
+    }
+}
+
+fn observe_pack(
+    c: &Connection,
+    share: &str,
+    eid: &str,
+    e: &ShareMarketEntitlement,
+    pack: &ShareAllowance,
+    now: i64,
+    at: &str,
+) -> Result<(), AppError> {
+    let row=c.query_row("SELECT request_json,hold_id,price_minor,status,applied_ms,created_at FROM share_addon_orders o WHERE id=?1 AND share_id=?2 AND entitlement_id=?3 AND status IN ('pending','active')
+     AND EXISTS(SELECT 1 FROM share_market_subscriptions s JOIN market_platform_periods p ON p.contract_id=o.contract_id
+      WHERE s.id=o.subscription_id AND s.rental_v2=1 AND s.renter_user_id=o.buyer_id AND s.entitlement_id=o.entitlement_id AND s.share_id=o.share_id
+        AND lower(s.renter_email)=lower(?4) AND p.id=o.period_id
+        AND s.installation_id=(SELECT installation_id FROM shares WHERE share_id=o.share_id)
+        AND EXISTS(SELECT 1 FROM market_share_trial_contracts trial WHERE trial.contract_id=o.contract_id
+            AND trial.phase IN ('paid','revoking') AND trial.usage_revision<=?5))",params![pack.id,share,eid,e.email,e.usage_revision],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,String>(5)?))).optional().map_err(map_db("read signed add-on evidence"))?;
+    let Some((raw, hold, price, status, applied, created)) = row else {
+        return Ok(());
+    };
+    let mut expected: ShareAllowance =
+        serde_json::from_str(&raw).map_err(|e| AppError::Internal(e.to_string()))?;
+    expected.applied_ms = applied.unwrap_or(pack.applied_ms);
+    expected.used = pack.used.clone();
+    expected.settled = pack.settled;
+    let used = crate::share_value_pricing::unsigned_decimal(&pack.used).unwrap_or(-1);
+    let amount = expected.amount.parse::<i128>().unwrap_or_default();
+    if pack.applied_ms < pack.period_start_ms
+        || expected != *pack
+        || amount <= 0
+        || !(0..=amount).contains(&used)
+        || pack.applied_ms < parse_time(&created)?.timestamp_millis() - 5000
+        || pack.applied_ms >= pack.end_ms
+        || pack.applied_ms > now + 5000
+    {
+        return Err(AppError::Conflict("invalid add-on evidence".into()));
+    }
+    if status == "pending" {
+        let debit = wallet::capture_hold_tx(
+            c,
+            &hold,
+            wallet::units_from_minor(price)?,
+            "unfulfilled",
+            &pack.id,
+            "share_addon",
+            &pack.id,
+            at,
+        )?;
+        c.execute("UPDATE share_addon_orders SET status='active',applied_ms=?2,debit_journal=?3 WHERE id=?1",params![pack.id,pack.applied_ms,debit.id]).map_err(map_db("confirm Share add-on"))?;
+    }
+    c.execute(
+        "UPDATE share_addon_orders SET used=?2,updated_at=?3 WHERE id=?1 AND used!=?2",
+        params![pack.id, pack.used, at],
+    )
+    .map_err(map_db("sync add-on usage"))?;
+    if pack.settled && now >= pack.end_ms {
+        // Usage above stays recorded while a finance hold delays the money.
+        isolated(c, &pack.id, || settle(c, &pack.id, pack.end_ms, at))?;
+    }
+    Ok(())
+}
+
+/// Pay for the used share of an active pack and return the rest to the wallet.
+fn settle(c: &Connection, id: &str, end_ms: i64, at: &str) -> Result<(), AppError> {
+    let (contract,buyer,price,amount,used,applied):(String,String,i64,String,String,i64)=c.query_row("SELECT contract_id,buyer_id,price_minor,amount,used,applied_ms FROM share_addon_orders WHERE id=?1 AND status='active'",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(map_db("read settling add-on"))?;
+    crate::market_reconcile::ensure_contract_finance_safe_tx(c, &contract)?;
+    let units = wallet::units_from_minor(price)?;
+    let (used, amount) = used
+        .parse::<i128>()
+        .ok()
+        .zip(amount.parse::<i128>().ok())
+        .filter(|(used, amount)| *amount > 0 && (0..=*amount).contains(used))
+        .ok_or_else(|| AppError::Internal("invalid stored pack usage".into()))?;
+    let earned = (i128::from(units) * used / amount) as i64;
+    let refund = units - earned;
+    if earned > 0 {
+        crate::market_finance::addon_delivery(
+            c,
+            id,
+            earned,
+            &stamp(applied)?,
+            &stamp(end_ms)?,
+            at,
+        )?;
+    }
+    if refund > 0 {
+        wallet::credit_wallet_from_liability_tx(
+            c,
+            &buyer,
+            refund,
+            "unfulfilled",
+            id,
+            "share_addon",
+            id,
+            "refund",
+            at,
+        )?;
+    }
+    c.execute("UPDATE share_addon_orders SET status='settled',refunded_units=?2,updated_at=?3 WHERE id=?1",params![id,refund,at]).map_err(map_db("close Share add-on"))?;
+    Ok(())
+}
+
+/// A lost reply alone proves nothing, so the hold survives it. It ends when a
+/// signed snapshot, taken after the last delivery could still have been
+/// processed, shows the renter's entitlement without the pack. An entitlement
+/// the Client no longer reports counts only after the pack itself has ended:
+/// the Client refuses an expired pack.
+fn release_unapplied(
+    c: &Connection,
+    share: &str,
+    states: &BTreeMap<String, ShareMarketEntitlement>,
+    now: i64,
+    at: &str,
+) -> Result<(), AppError> {
+    let rows=c.prepare("SELECT o.id,o.operation_id,o.entitlement_id,o.end_ms,op.updated_at,s.renter_email FROM share_addon_orders o
+        JOIN share_control_operations op ON op.id=o.operation_id AND op.status IN ('applied','rejected')
+        JOIN share_market_subscriptions s ON s.id=o.subscription_id
+        JOIN shares h ON h.share_id=o.share_id AND h.installation_id=s.installation_id
+        WHERE o.share_id=?1 AND o.status='pending'").map_err(map_db("prepare unconfirmed packs"))?
+        .query_map(params![share],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))
+        .map_err(map_db("query unconfirmed packs"))?.collect::<Result<Vec<_>,_>>().map_err(map_db("read unconfirmed packs"))?;
+    let grace = CONTROL_EDIT_TTL_SECS * 1000;
+    for (id, operation, entitlement, end_ms, closed, email) in rows {
+        let absent = match states.get(&entitlement) {
+            Some(e) => {
+                e.rental_v2
+                    && e.email.eq_ignore_ascii_case(&email)
+                    && e.addons.iter().all(|pack| pack.id != id)
+            }
+            None => now >= end_ms + grace,
+        };
+        if absent && now >= parse_time(&closed)?.timestamp_millis() + grace {
+            isolated(c, &id, || reject(c, &operation, at))?;
+        }
+    }
+    Ok(())
+}
+
+/// Close packs whose Share is gone (deleted, or its Client was replaced). No
+/// further evidence can arrive: return unconfirmed holds in full and settle
+/// active packs on the last signed usage. Runs from the control worker, so a
+/// finance hold only postpones it.
+pub(super) fn settle_retired(c: &Connection, now: DateTime<Utc>) -> Result<(), AppError> {
+    let rows=c.prepare("SELECT o.id,o.status,o.operation_id,o.applied_ms,o.end_ms FROM share_addon_orders o JOIN share_market_subscriptions s ON s.id=o.subscription_id
+        WHERE o.status IN ('pending','active') AND s.status IN ('released','grant_failed')
+          AND NOT EXISTS(SELECT 1 FROM shares h WHERE h.share_id=o.share_id AND h.installation_id=s.installation_id)
+        ORDER BY o.updated_at LIMIT 100").map_err(map_db("prepare retired packs"))?
+        .query_map(params![],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,i64>(4)?)))
+        .map_err(map_db("query retired packs"))?.collect::<Result<Vec<_>,_>>().map_err(map_db("read retired packs"))?;
+    let at = now.to_rfc3339();
+    for (id, status, operation, applied, end_ms) in rows {
+        let closed = isolated(c, &id, || {
             if status == "pending" {
-                let debit = wallet::capture_hold_tx(
-                    c,
-                    &hold,
-                    units,
-                    "unfulfilled",
-                    &pack.id,
-                    "share_addon",
-                    &pack.id,
-                    at,
-                )?;
-                c.execute("UPDATE share_addon_orders SET status='active',applied_ms=?2,debit_journal=?3 WHERE id=?1",params![pack.id,pack.applied_ms,debit.id]).map_err(map_db("confirm Share add-on"))?;
+                c.execute("UPDATE share_control_operations SET status='rejected',last_error_code='share_retired',updated_at=?2 WHERE id=?1 AND status IN ('pending','dispatched')",params![operation,at]).map_err(map_db("retire add-on operation"))?;
+                return reject(c, &operation, &at);
             }
+            // Delivery stopped with the Share, not at the end of the month.
+            let start = applied.unwrap_or_default();
+            let end = end_ms.min(now.timestamp_millis().max(start + 1000));
+            settle(c, &id, end, &at)
+        })?;
+        if !closed {
+            // Let the packs behind a held one have their turn.
             c.execute(
-                "UPDATE share_addon_orders SET used=?2,updated_at=?3 WHERE id=?1 AND used!=?2",
-                params![pack.id, pack.used, at],
+                "UPDATE share_addon_orders SET updated_at=?2 WHERE id=?1",
+                params![id, at],
             )
-            .map_err(map_db("sync add-on usage"))?;
-            if pack.settled && now >= pack.end_ms {
-                crate::market_reconcile::ensure_contract_finance_safe_tx(c, &contract)?;
-                let earned = (i128::from(units) * used / amount) as i64;
-                let refund = units - earned;
-                if earned > 0 {
-                    crate::market_finance::addon_delivery(
-                        c,
-                        &pack.id,
-                        earned,
-                        &stamp(pack.applied_ms)?,
-                        &stamp(pack.end_ms)?,
-                        at,
-                    )?;
-                }
-                if refund > 0 {
-                    wallet::credit_wallet_from_liability_tx(
-                        c,
-                        &buyer,
-                        refund,
-                        "unfulfilled",
-                        &pack.id,
-                        "share_addon",
-                        &pack.id,
-                        "refund",
-                        at,
-                    )?;
-                }
-                c.execute("UPDATE share_addon_orders SET status='settled',refunded_units=?2,updated_at=?3 WHERE id=?1",params![pack.id,refund,at]).map_err(map_db("close Share add-on"))?;
-            }
+            .map_err(map_db("postpone retired pack"))?;
         }
     }
     Ok(())
@@ -896,9 +1027,14 @@ pub(super) fn change_tx(
 
 pub(crate) enum RenewalPrice {
     Ready(i64),
-    WaitForSuspension,
+    /// Nothing is wrong with the terms; ask again on the next pass.
+    Wait,
     Invalid,
 }
+
+/// How long an unpaid month may wait for the service to recover before a
+/// scheduled plan change ends the rental.
+const RENEWAL_WAIT_HOURS: i64 = 24;
 
 /// Validate a reservation again inside the wallet transaction. Never charge
 /// the old price or fall back to the old plan after a failed switch.
@@ -918,11 +1054,26 @@ pub(crate) fn renewal_price(
     // A funding suspension temporarily removes the grant. Keep the reserved
     // seat until the revoke is acknowledged, even if funds arrive meanwhile.
     if s.status == SUB_BILLING_SUSPEND_PENDING {
-        return Ok(RenewalPrice::WaitForSuspension);
+        return Ok(RenewalPrice::Wait);
     }
-    let valid:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM market_platform_contracts c JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence WHERE c.id=?1 AND p.id=?2 AND c.renewal_policy='automatic')",params![contract,period],|r|r.get(0)).map_err(map_db("check selected billing period"))?;
-    if !valid {
+    let boundary:Option<(String,String)>=c.query_row("SELECT c.status,p.period_end FROM market_platform_contracts c JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence WHERE c.id=?1 AND p.id=?2 AND c.renewal_policy='automatic'",params![contract,period],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(map_db("check selected billing period"))?;
+    let Some((status, ended)) = boundary else {
         return Ok(RenewalPrice::Invalid);
+    };
+    // An unfinished control reply or a short outage says nothing about the
+    // chosen plan. Charge once it clears: the new month starts at that moment.
+    // A suspended contract is already bounded by the suspension deadline.
+    if s.has_active_control_work
+        || !supported(c, &s.share_id)?
+        || service_health(c, &s, now)?.is_some()
+    {
+        let waiting = status == "suspended"
+            || now - parse_time(&ended)? < Duration::hours(RENEWAL_WAIT_HOURS);
+        return Ok(if waiting {
+            RenewalPrice::Wait
+        } else {
+            RenewalPrice::Invalid
+        });
     }
     let p = Period {
         id: period,
@@ -942,18 +1093,16 @@ pub(crate) fn renewal_price(
     else {
         return Ok(RenewalPrice::Invalid);
     };
-    if s.has_active_control_work
-        || service_health(c, &s, now)?.is_some()
-        || !crate::market_access::market_eligibility_tx(
-            c,
-            &s.owner_user_id,
-            &s.renter_user_id,
-            &s.renter_email,
-            crate::market_access::PRODUCT_SHARE,
-            Some(next),
-            Some("USD"),
-        )?
-        .allowed
+    if !crate::market_access::market_eligibility_tx(
+        c,
+        &s.owner_user_id,
+        &s.renter_user_id,
+        &s.renter_email,
+        crate::market_access::PRODUCT_SHARE,
+        Some(next),
+        Some("USD"),
+    )?
+    .allowed
     {
         return Ok(RenewalPrice::Invalid);
     }
