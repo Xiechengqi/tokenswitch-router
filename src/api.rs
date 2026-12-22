@@ -677,6 +677,10 @@ pub fn router(state: ServerState) -> Router {
             post(refresh_share_usage),
         )
         .route(
+            "/v1/shares/:share_id/diagnostic-leases",
+            post(crate::proxy::diagnostic::issue).delete(crate::proxy::diagnostic::revoke),
+        )
+        .route(
             "/v1/shares/:share_id/request-logs",
             get(list_share_request_logs),
         )

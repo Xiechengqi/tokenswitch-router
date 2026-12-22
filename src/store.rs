@@ -8076,11 +8076,18 @@ impl AppStore {
         if token.is_empty() {
             return Ok(None);
         }
+        self.resolve_user_api_token_hash(&hash_token(token), required_scope)
+            .await
+    }
+
+    pub(crate) async fn resolve_user_api_token_hash(
+        &self,
+        hash: &str,
+        required_scope: &str,
+    ) -> Result<Option<UserApiTokenPrincipal>, AppError> {
         let now = Utc::now();
         let conn = self.conn.lock().await;
-        let Some((id, user_id, email, scopes)) =
-            get_user_api_token_by_hash(&conn, &hash_token(token))?
-        else {
+        let Some((id, user_id, email, scopes)) = get_user_api_token_by_hash(&conn, hash)? else {
             return Ok(None);
         };
         if !scopes.iter().any(|scope| scope == required_scope) {
@@ -30698,7 +30705,7 @@ pub(crate) fn mask_email(email: &str) -> String {
     format!("{first}***{last}@{domain}")
 }
 
-fn hash_token(value: &str) -> String {
+pub(crate) fn hash_token(value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())

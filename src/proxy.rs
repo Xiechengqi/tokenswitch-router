@@ -1,5 +1,6 @@
 mod client_connection;
 pub(crate) mod client_lifecycle;
+pub(crate) mod diagnostic;
 pub(crate) mod image_previews;
 mod web_capacity;
 use axum::body::Body;
@@ -1449,6 +1450,7 @@ impl KeyedConcurrencyLimiter {
 
 #[derive(Debug, Default)]
 pub struct ProxyRegistry {
+    diagnostics: diagnostic::Registry,
     pub(crate) image_previews: Arc<image_previews::Sessions>,
     web_registry: web_capacity::Registry,
     request_body_budget: Arc<BodyBudget>,
@@ -5548,37 +5550,70 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 record_router_auth_failure(&state, &user_ip).await;
                 return simple_response(StatusCode::UNAUTHORIZED, "missing-router-api-token");
             };
-            let principal =
-                match client_connection::invocation_principal(&state, &route, share_id, user_token)
-                    .await
+            let resolution = if user_token.starts_with(diagnostic::PREFIX) {
+                if method != axum::http::Method::POST
+                    || parts.headers.contains_key("content-encoding")
+                    || model_route_dispatch.is_some()
                 {
-                    Ok(Some(principal)) => principal,
-                    Ok(None) => {
-                        record_router_auth_failure(&state, &user_ip).await;
-                        return simple_response(
-                            StatusCode::UNAUTHORIZED,
-                            "invalid-router-api-token",
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            method = %method,
-                            host = %host,
-                            path = %path_and_query,
-                            share_id = %share_id,
-                            client_ip = %user_ip,
-                            client_country = %user_country,
-                            client_asn = %user_asn,
-                            user_agent = %user_agent,
-                            error = %err,
-                            "proxy request rejected: router api token authentication failed"
-                        );
-                        return simple_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "router-api-token-lookup-failed",
-                        );
-                    }
+                    return simple_response(StatusCode::FORBIDDEN, "diagnostic-scope");
+                }
+                let Some(grant) = state
+                    .proxy
+                    .diagnostics
+                    .take(user_token, share_id, &path_and_query)
+                    .await
+                else {
+                    return simple_response(StatusCode::UNAUTHORIZED, "diagnostic-expired");
                 };
+                let bytes = match read_proxy_request_body(
+                    &state,
+                    &body_context,
+                    &parts.headers,
+                    body,
+                    &path,
+                    "diagnostic",
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(error) => return body_context.error_response(&error, false),
+                };
+                if !grant.matches(&bytes) {
+                    return simple_response(StatusCode::FORBIDDEN, "diagnostic-model");
+                }
+                body = Body::from(bytes);
+                state
+                    .store
+                    .resolve_user_api_token_hash(&grant.parent, "share:invoke")
+                    .await
+            } else {
+                client_connection::invocation_principal(&state, &route, share_id, user_token).await
+            };
+            let principal = match resolution {
+                Ok(Some(principal)) => principal,
+                Ok(None) => {
+                    record_router_auth_failure(&state, &user_ip).await;
+                    return simple_response(StatusCode::UNAUTHORIZED, "invalid-router-api-token");
+                }
+                Err(err) => {
+                    warn!(
+                        method = %method,
+                        host = %host,
+                        path = %path_and_query,
+                        share_id = %share_id,
+                        client_ip = %user_ip,
+                        client_country = %user_country,
+                        client_asn = %user_asn,
+                        user_agent = %user_agent,
+                        error = %err,
+                        "proxy request rejected: router api token authentication failed"
+                    );
+                    return simple_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "router-api-token-lookup-failed",
+                    );
+                }
+            };
             let access = state
                 .store
                 .share_invocation_access(
@@ -10695,6 +10730,41 @@ mod tests {
             invoke("other--figode", scoped).await.status(),
             StatusCode::UNAUTHORIZED
         );
+        // Delegation uses the same owner, ACL, route and billing path.
+        let mut auth = HeaderMap::new();
+        auth.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        let subject = store
+            .resolve_user_api_token(&key, "share:invoke")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = || {
+            serde_json::from_value(
+                serde_json::json!({"model":"test","protocol":"responses","requests":2}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            diagnostic::issue_for(&state, "s1".into(), &auth, scope(), "")
+                .await
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        let lease = read(
+            diagnostic::issue_for(&state, "s1".into(), &auth, scope(), &subject.user_id)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let delegated = lease["token"].as_str().unwrap();
+        assert_eq!(
+            invoke("other--figode", delegated).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(invoke(host, delegated).await.status(), StatusCode::OK);
         backend.abort();
         assert!(read(call(&key, origin, host).await).await["apiToken"] == key);
         insert_test_login_challenge(store, &config, owner, "inst", "234567", Utc::now()).await;
@@ -10711,6 +10781,10 @@ mod tests {
             .unwrap();
         assert!(read(call(&session.access_token, origin, host).await).await["apiToken"] == key);
         store.reset_default_api_token(owner).await.unwrap();
+        assert_eq!(
+            invoke(host, delegated).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             invoke(host, scoped).await.status(),
             StatusCode::UNAUTHORIZED
