@@ -5,7 +5,7 @@ Provider icons bundled in `frontend/public/provider-icons` are vendored from
 under the MIT License. Brand names and logos remain trademarks of their
 respective owners.
 
-The README uses local copies of the Claude Code, Codex and Devin color marks
+The offline compatibility export includes local copies of the Claude Code, Codex and Devin color marks
 from the same package. WorkBuddy and CodeBuddy come from the shared catalog
 described below. The exported file hashes are in `docs/assets/compatibility/manifest.json`.
 
