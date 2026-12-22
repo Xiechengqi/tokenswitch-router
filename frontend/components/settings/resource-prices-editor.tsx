@@ -4,12 +4,108 @@ import { Button } from "@heroui/react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getAdminResourcePrices, updateAdminResourcePrices } from "@/lib/api";
-import { publicImageModels, publicImageTemplate, codexImageTemplate, imageSurfaces, imageVariants, RESOURCE_UNITS, parseResourceRate, resourceRateInput, type ResourceDimension, type ResourcePriceState } from "@/lib/resource-prices";
+import {
+  codexDefaultRateKeys, codexDefaultsInput, codexFileSearchTemplate, codexImageTemplate, codexStoreDigest,
+  imageSurfaces, imageVariants, parseCodexDefaults, parseResourceRate, publicImageModels,
+  publicImageTemplate, RESOURCE_UNITS, resourceRateInput, searchSurfaces,
+  type CodexDefaults, type ResourceDimension, type ResourcePriceState,
+} from "@/lib/resource-prices";
 import type { MessageKey } from "@/lib/i18n";
 
 type RateRow = { id: number; model: string; dimension: ResourceDimension; qualifier: string; usd: string; bindings: string };
 type AliasRow = { id: number; alias: string; target: string };
 const inputClass = "min-w-0 rounded-md border border-input focus-visible:ring-inset bg-background px-2 py-1.5 text-sm";
+function CodexDefaultPrices({ draft, recommended, busy, update }: {
+  draft: CodexDefaults; recommended?: CodexDefaults; busy: boolean; update: (next: CodexDefaults) => void;
+}) {
+  const { t } = useLocaleText();
+  return <fieldset disabled={busy} className="grid min-w-0 gap-3 rounded-md border border-slate-300 p-3 text-sm">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <label className="flex items-center gap-2 font-medium">
+        <input type="checkbox" checked={draft.enabled} onChange={event => update({ ...draft, enabled: event.target.checked })} />
+        {t("settings.resources.codex.title")}
+      </label>
+      {recommended && <Button variant="outline" size="sm" className="h-9" isDisabled={busy}
+        onClick={() => update({ ...codexDefaultsInput(recommended), enabled: draft.enabled })}>
+        {t("settings.resources.codex.restore")}
+      </Button>}
+    </div>
+    <p className="text-xs text-muted-foreground">{t("settings.resources.codex.hint")}</p>
+    <div className="grid min-w-0 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+      {codexDefaultRateKeys.map(key => {
+        const rate = parseResourceRate(draft[key], 1n);
+        return <label key={key} className="grid min-w-0 gap-1 text-xs">
+          {t(("settings.resources.codex." + key) as MessageKey)}
+          <input className={inputClass} inputMode="decimal" value={draft[key]} aria-invalid={!rate || rate === "0"}
+            onChange={event => update({ ...draft, [key]: event.target.value })} />
+        </label>;
+      })}
+    </div>
+    <p className="text-xs text-muted-foreground">{t("settings.resources.codex.priority")}</p>
+    {!parseCodexDefaults(draft) && <p role="alert" className="text-xs text-danger">{t("settings.resources.codex.invalid")}</p>}
+  </fieldset>;
+}
+
+function FileSearchTemplate({ rates, usd, busy, add }: {
+  rates: RateRow[]; usd: string; busy: boolean; add: (rows: Omit<RateRow, "id">[]) => void;
+}) {
+  const { t } = useLocaleText();
+  const [scope, setScope] = React.useState("");
+  const [binding, setBinding] = React.useState("");
+  const [store, setStore] = React.useState("");
+  const [digest, setDigest] = React.useState<{ id: string; value?: string }>();
+  const [model, setModel] = React.useState("gpt-6.2-sol");
+  const [surfaces, setSurfaces] = React.useState<readonly (typeof searchSurfaces)[number][]>(searchSurfaces);
+  const [verifiedPrice, setVerifiedPrice] = React.useState<string>();
+  const verified = verifiedPrice === usd;
+  const id = store.trim();
+  React.useEffect(() => {
+    let current = true;
+    if (!id) { setDigest(undefined); return; }
+    void codexStoreDigest(id).then(value => {
+      if (current) setDigest({ id, value });
+    }).catch(() => { if (current) setDigest({ id }); });
+    return () => { current = false; };
+  }, [id]);
+  const preview = codexFileSearchTemplate(surfaces, model.trim(), scope.trim(),
+    digest?.id === id ? digest.value ?? "" : "", binding, usd, rates);
+  return <details className="rounded-md border border-input p-3 text-sm">
+    <summary className="cursor-pointer font-medium">{t("settings.resources.codex.indexTitle")}</summary>
+    <fieldset disabled={busy} className="mt-3 grid min-w-0 gap-3">
+      <p className="text-xs text-muted-foreground">{t("settings.resources.codex.indexHint")}</p>
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2" onChange={() => setVerifiedPrice(undefined)}>
+        <label className="grid min-w-0 gap-1 text-xs">{t("settings.resources.codex.scope")}
+          <input className={inputClass} value={scope} onChange={e => setScope(e.target.value)} /></label>
+        <label className="grid min-w-0 gap-1 text-xs">{t("settings.resources.codex.store")}
+          <input className={inputClass} value={store} autoComplete="off" placeholder="vs_…" onChange={e => setStore(e.target.value)} /></label>
+        <label className="grid min-w-0 gap-1 text-xs">{t("settings.resources.model")}
+          <input className={inputClass} value={model} onChange={e => setModel(e.target.value)} /></label>
+        <label className="grid min-w-0 gap-1 text-xs">{t("settings.resources.verification")}
+          <textarea className={inputClass} rows={2} value={binding} onChange={e => setBinding(e.target.value)} /></label>
+        <div className="flex gap-3">{searchSurfaces.map(surface => <label key={surface} className="flex items-center gap-1">
+          <input type="checkbox" checked={surfaces.includes(surface)}
+            onChange={e => setSurfaces(e.target.checked ? [...surfaces, surface] : surfaces.filter(s => s !== surface))} />
+          {surface.toUpperCase()}
+        </label>)}</div>
+      </div>
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={verified} disabled={!preview?.rows.length} onChange={e => setVerifiedPrice(e.target.checked ? usd : undefined)} />
+        {t("settings.resources.codex.confirm", { usd })}
+      </label>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button variant="outline" size="sm" className="h-9" isDisabled={busy || !verified || !preview?.rows.length}
+          onClick={() => { if (verified && preview?.rows.length) { add(preview.rows); setStore(""); setVerifiedPrice(undefined); } }}>
+          {t("settings.resources.imageAdd")}
+        </Button>
+        <span className="text-xs text-muted-foreground" aria-live="polite">
+          {preview ? t("settings.resources.imagePreview", { n: preview.rows.length, skipped: preview.duplicates })
+            : t("settings.resources.codex.requirements")}
+        </span>
+      </div>
+    </fieldset>
+  </details>;
+}
+
 function PublicImageTemplate({ rates, busy, add }: { rates: RateRow[]; busy: boolean; add: (rows: Omit<RateRow, "id">[]) => void }) {
   const { t } = useLocaleText();
   const [prices, setPrices] = React.useState(() => publicImageModels.map(() => ""));
@@ -76,6 +172,7 @@ export function ResourcePricesEditor() {
   const { t } = useLocaleText();
   const [state, setState] = React.useState<ResourcePriceState>();
   const [rates, setRates] = React.useState<RateRow[]>([]);
+  const [defaults, setDefaults] = React.useState<CodexDefaults>();
   const [aliases, setAliases] = React.useState<AliasRow[]>([]);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -89,6 +186,7 @@ export function ResourcePricesEditor() {
         bindings: (data.settings.hostedToolVerifications ?? []).filter(v => v.model === model && v.resource === key).map(v => v.binding).join("\n"),
         usd: resourceRateInput(picos, RESOURCE_UNITS[dimension as ResourceDimension]) };
     }));
+    setDefaults(data.settings.codexDefaults && codexDefaultsInput(data.settings.codexDefaults));
     setState(data); setRates(rows);
     setAliases(Object.entries(data.settings.exactAliases).map(([alias, target]) => ({ id: nextId.current++, alias, target })));
     setDirty(false);
@@ -110,6 +208,10 @@ export function ResourcePricesEditor() {
   const save = async () => {
     if (!state) return;
     const settings: ResourcePriceState["settings"] = { models: Object.create(null), exactAliases: Object.create(null) };
+    if (defaults) {
+      settings.codexDefaults = parseCodexDefaults(defaults);
+      if (!settings.codexDefaults) { setError(t("settings.resources.codex.invalid")); return; }
+    }
     for (const row of rates) {
       const model = row.model.trim(), qualifier = row.qualifier.trim();
       const picos = parseResourceRate(row.usd, RESOURCE_UNITS[row.dimension]);
@@ -135,14 +237,19 @@ export function ResourcePricesEditor() {
     catch (cause) { setError((cause instanceof Error ? cause.message : String(cause)) + " " + t("settings.resources.conflictHint")); }
     finally { setBusy(false); }
   };
-  return <div className="grid gap-3 border-t pt-5">
+  return <div className="grid min-w-0 grid-cols-1 gap-3 border-t pt-5">
     <div className="flex min-w-0 items-center gap-1"><h3 className="font-medium">{t("settings.resources.title")}</h3><InfoHint>{t("settings.resources.hint")} {t("settings.resources.verificationHint")}</InfoHint></div>
+    {defaults && <>
+      <CodexDefaultPrices draft={defaults} recommended={state?.recommendedCodexDefaults} busy={busy}
+        update={next => { setDefaults(next); setDirty(true); }} />
+      <FileSearchTemplate key={state?.revision} rates={rates} usd={defaults.fileSearch} busy={busy} add={addPrices} />
+    </>}
     <ImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
     <PublicImageTemplate rates={rates} busy={busy || !state} add={addPrices} />
     {(["image.output", "tool.web_search"] as const).map(dimension => <datalist key={dimension} id={`codex-price-${dimension}`}>
       {(dimension === "image.output" ? ["http", "ws", "images", "images-bridge"] : ["http", "ws"]).flatMap(surface =>
         (dimension === "image.output" ? ["gpt-image-2/1024x1024/medium", ...["low","high"].flatMap(f => ["plain","mask"].map(m => `gpt-image-2/reference/${f}/${m}`))]
-          : ["web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11"]).map(variant =>
+          : ["web_search"]).map(variant =>
           <option key={surface + variant} value={`codex-v1/${surface}/${variant}`} />))}
     </datalist>)}
     <div className="overflow-x-auto"><table className="w-full min-w-[740px] text-left text-xs">
@@ -170,7 +277,7 @@ export function ResourcePricesEditor() {
     <p className="break-all text-xs text-muted-foreground">{t("settings.resources.publication", { revision: state?.pricingRevision ?? "—" })}</p>
     {error ? <p role="alert" className="text-sm text-red-600">{error}</p> : null}
     <div className="flex gap-2">
-      <Button variant="primary" isDisabled={busy || !dirty || !state} onClick={() => void save()}>{t("common.save")}</Button>
+      <Button variant="primary" isDisabled={busy || !dirty || !state || (!!defaults && !parseCodexDefaults(defaults))} onClick={() => void save()}>{t("common.save")}</Button>
       <Button variant="outline" isDisabled={busy} onClick={() => void reload()}>{t(dirty ? "settings.resources.discardReload" : "common.reload")}</Button>
     </div>
   </div>;

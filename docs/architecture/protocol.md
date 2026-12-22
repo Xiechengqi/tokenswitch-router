@@ -1495,12 +1495,27 @@ Router 首次载入旧缓存时，仅由原清单引入的非种子地址退出�
 
 Router 以 `codexHostedToolsV1` 宣告支持，支持该策略的 Server 在签名 fetch 的 `supportedTariffPolicies` 中携带 `codex-hosted-tools-v1`。使用 v2 价目的原有 revision、ack 与生效点。个人 USD 授权按最终模型或显式 exact alias 的精确正价结算。所有单价为每单位整数 picoUSD，示例中的 `http` 可按实际入口替换成 `ws`、`images-bridge` 或 `images`。搜索只支持前两种。
 
+管理员可在「资源价格与模型映射」设置 `codexDefaults`。推荐单价用于 Share 内部美元折算，不能据此推算 OpenAI 订阅账单。直接生图绑定 `gpt-image-2`，兼容及对话生图和网页搜索绑定有文本价格的 GPT-5、GPT-6 执行模型。文本用量另计。开启默认价不会给用户添加权限，也不会修改供应商开关。
+
+| `codexDefaults` 字段 | 推荐值（美元） | 适用范围 |
+| --- | --- | --- |
+| `imageOutput` | 0.20 / 张 | 一次最多 1 张 1024 × 1024 中等质量图片 |
+| `imageReference` | 0.10 / 张 | 编辑另计 1 张可测参考图，每边不超过 1024 像素，允许同尺寸蒙版 |
+| `webSearch` | 0.03 / 次 | 每轮最多 2 次，按实际搜索次数结算 |
+| `fileSearch` | 0.01 / 次 | 仅用于新增索引授权的价格草稿，不会覆盖已有索引 |
+
+接口使用正整数 picoUSD 字符串传递以上四个单价。未配置过 OAuth 专用行的安装默认启用。已有 `codex-v1` 手工行或旧配置不足以容纳默认项时，需管理员明确启用。管理接口返回当前设置及 `recommendedCodexDefaults`。修改时沿用版本检查。旧编辑器省略该字段时保留已有定价和关闭选择。
+
+Router 启动同步和改价时从文本价目重新生成 v2 快照，v1 文本价格不变。每条默认单价配有同一模型、同一路径的 `<dimension>/codex-bounded-v1/<path>` 零值标记。Client 只对已强制限制次数和规格的图片、网页搜索请求认可该标记，仍核对实际绑定、模型、通道与授权。旧 Client 不识别该标记，继续要求手工核实。手工配置的同名精确项总是优先，填 0 禁用该项，正价需单独核实绑定。删除手工行会重新采用已启用的默认价。关闭默认价后仅保留手工行。管理员无法直接写入两类保留标记。
+
+文件搜索需从 Share 用户的文件搜索明细复制范围和绑定标识，在「授权文件搜索索引」中指定已有索引、实际模型和允许的通道，确认后加入草稿并保存。浏览器在本地计算索引摘要。新增授权不会允许其他用户、索引、模型或通道使用该价格。美元限额下禁止供应商代码执行，因为上游无法确认容器计费周期。资源请求在授权、定价及余额检查通过后可执行完毕，超出余额的部分由分享方承担，余额归零后拒绝新请求。
+
 | 维度示例 | 一单位 |
 | --- | --- |
-| `tool.web_search/codex-v1/http/web_search` | 一次实际搜索。preview 类型用完整类型名另配。单价应覆盖未包含在文本回执中的检索成本。 |
+| `tool.web_search/codex-v1/http/web_search` | 一次实际搜索。支持的 preview 及日期版本会在出站前统一为 `web_search`。单价应覆盖未包含在文本回执中的检索成本。 |
 | `image.output/codex-v1/http/gpt-image-2/1024x1024/medium` | 一张实际输出。 |
 | `image.output/codex-v1/http/gpt-image-2/reference/high/mask` | 一张有同尺寸蒙版的参考图。可选 `low` / `high` 和 `plain` / `mask`。单价覆盖这个档位的像素上限。 |
-| `tool.file_search/codex-v1/http/<scope>/<store>` | 一次查询。管理员填写此档位即为相应授权提供已有索引并承担存储费。 |
+| `tool.file_search/codex-v1/http/<scope>/<store>` | 一次完成的文件搜索调用，按调用 ID 去重。管理员为相应授权提供已有索引并承担存储费。 |
 
 文件搜索的 `scope` 取 UTF-8 编码的 Share ID、单个换行、规范化小写授权邮箱的 SHA-256 前 32 个小写十六进制字符。`store` 取原始 `vs_…` 索引 ID 的完整 SHA-256 小写十六进制。可在本地生成价格键：
 
@@ -1513,6 +1528,6 @@ def file_search_key(share_id, email, store_id, transport="http"):
     return f"tool.file_search/codex-v1/{transport}/{scope}/{store}"
 ```
 
-管理设置 `hostedToolVerifications[]` 的每项含 `model`、精确的 `resource` 和授权预览给出的 `binding`。该标识同时绑定 installation 和运行时指纹。管理员在核实该模型、入口和规格的执行上限后填写。发布时用保留键 `<dimension>/codex-verified-v1/<sha256(binding + LF + resource)>` 和字符串 `"0"` 编码这项独立声明，沿用既有 v2 读取器。这些元数据不能作为单价或通配授权。撤销核实记录、移除费率和调整费率均生成新的快照。
+手工核实设置 `hostedToolVerifications[]` 的每项含 `model`、精确的 `resource` 和授权预览给出的 `binding`。该标识同时绑定 installation 和运行时指纹。管理员在核实该模型、入口和规格的执行上限后填写。发布时用保留键 `<dimension>/codex-verified-v1/<sha256(binding + LF + resource)>` 和字符串 `"0"` 编码这项独立声明，沿用既有 v2 读取器。这些元数据不能作为单价或通配授权。撤销核实记录、移除费率和调整费率均生成新的快照。
 
 请求明细的 `grossPicos = settledPicos + absorbedPicos`。`quotedPicos` 是工具及适用文本的冻结估价，`fallbackPicos` 是当前已计量但仍待真实回执替换的估算部分。`pendingRiskPicos` 是在途占用。Model breakdown 的 `absorbedPicos` 可省略或为零；已观察实扣与人工调整仍使用原有 watermark 等式。用户限额以 Server 的事务结算为准。给有吸收金额的原周期提额时，已吸收金额不再占用新额度。

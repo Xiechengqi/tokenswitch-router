@@ -9,13 +9,17 @@ export const RESOURCE_UNITS = {
   "context.cached_token": 1000000n,
 } as const;
 export type ResourceDimension = keyof typeof RESOURCE_UNITS;
+export const codexDefaultRateKeys = ["imageOutput", "imageReference", "webSearch", "fileSearch"] as const;
+export type CodexDefaults = { enabled: boolean } & Record<typeof codexDefaultRateKeys[number], string>;
 export type ResourcePriceSettings = {
+  codexDefaults?: CodexDefaults;
   models: Record<string, Record<string, string>>;
   exactAliases: Record<string, string>;
   hostedToolVerifications?: { model: string; resource: string; binding: string }[];
 };
 export type ResourcePriceState = {
   revision: number; settings: ResourcePriceSettings;
+  recommendedCodexDefaults?: CodexDefaults;
   pricingRevision?: string | null; effectiveFromMs?: number | null;
 };
 const SCALE = 1000000000000n;
@@ -31,6 +35,54 @@ export function parseResourceRate(usd: string, unit: bigint): string | undefined
   const amount = BigInt(match[1]) * SCALE + BigInt((match[2] ?? "").padEnd(12, "0"));
   if (amount % unit !== 0n || amount / unit > 9223372036854775807n) return undefined;
   return (amount / unit).toString();
+}
+
+export function codexDefaultsInput(prices: CodexDefaults): CodexDefaults {
+  const draft = { ...prices };
+  for (const key of codexDefaultRateKeys) draft[key] = resourceRateInput(prices[key], 1n);
+  return draft;
+}
+
+export function parseCodexDefaults(draft: CodexDefaults): CodexDefaults | undefined {
+  const prices = { ...draft };
+  for (const key of codexDefaultRateKeys) {
+    const picos = parseResourceRate(draft[key], 1n);
+    if (!picos || picos === "0") return;
+    prices[key] = picos;
+  }
+  return prices;
+}
+
+// Only the digest is copied into the draft. Share + user scope is supplied by
+// the Client, so the administrator never needs to enter an email address here.
+export async function codexStoreDigest(id: string): Promise<string | undefined> {
+  if (!/^vs_[a-zA-Z0-9_-]{1,253}$/.test(id)) return;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export const searchSurfaces = ["http", "ws"] as const;
+type FileRate = { model: string; dimension: "tool.file_search"; qualifier: string; usd: string; bindings: string };
+export function codexFileSearchTemplate(
+  surfaces: readonly (typeof searchSurfaces)[number][], model: string, scope: string, storeDigest: string,
+  binding: string, usd: string, existing: ReadonlyArray<{ model: string; dimension: string; qualifier: string }>,
+): { rows: FileRate[]; duplicates: number } | undefined {
+  const bindings = [...new Set(binding.trim().split(/\s+/).filter(Boolean))];
+  const picos = parseResourceRate(usd, 1n);
+  if (!picos || picos === "0" || !surfaces.length || !bindings.length || bindings.some(v => !/^[a-f0-9]{64}$/.test(v))
+    || !/^[a-f0-9]{32}$/.test(scope) || !/^[a-f0-9]{64}$/.test(storeDigest)
+    || !/^[a-zA-Z0-9][\w./-]{0,127}$/.test(model) || model.startsWith("gpt-image-")) return;
+  const rows: FileRate[] = [];
+  let duplicates = 0;
+  for (const surface of new Set(surfaces)) {
+    const qualifier = "codex-v1/" + surface + "/" + scope + "/" + storeDigest;
+    if (existing.some(r => r.dimension === "tool.file_search" && r.model.trim() === model && r.qualifier.trim() === qualifier)) {
+      duplicates++;
+      continue;
+    }
+    rows.push({ model, dimension: "tool.file_search", qualifier, usd, bindings: bindings.join("\n") });
+  }
+  return { rows, duplicates };
 }
 
 export const imageVariants = ["1024x1024/medium", "reference/high/plain", "reference/high/mask", "reference/low/plain", "reference/low/mask"] as const;

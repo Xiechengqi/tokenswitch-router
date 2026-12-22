@@ -13,6 +13,7 @@ const source = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { LocaleProvider, useLocaleText } from "@/components/i18n/locale-provider";
+import { ResourcePricesEditor } from "@/components/settings/resource-prices-editor";
 import { GrantCapabilityFields } from "@/components/dashboard/share-edit/grant-capability-fields";
 import { ShareRequestMetering } from "@/components/dashboard/share-request-metering";
 import { changedShareSettings } from "@/lib/share-settings";
@@ -30,7 +31,14 @@ async function preview(shareId, input) {
   if (situation === "offline" || situation === "offlineSaved") throw new Error("Unreachable");
   return {
     displayVersion: 3, shareId, subject: input.subject, configRevision: input.expectedConfigRevision, ready: true, unavailable: false,
-    rows: situation === "empty" ? [] : [{operation: op, available: situation !== "gone", selected: situation === "changed" || situation === "gone", needsReconfirm: situation === "changed"}],
+    rows: situation === "usd" ? [
+      {operation: op, available: true, selected: false, needsReconfirm: false, usdAvailable: true,
+        codexBilling: [{app:"codex",binding:"a".repeat(64),status:"ready",boundedDefaults:true,routes:["gpt-6.2-sol · http"]}]},
+      {operation:"tool.file_search",available:true,selected:false,needsReconfirm:false,usdAvailable:false,
+        codexBilling:[{app:"codex",binding:"b".repeat(64),status:"price",storeScope:"c".repeat(32),routes:[]}]},
+      {operation:"tool.code_execution",available:true,selected:false,needsReconfirm:false,usdAvailable:false,
+        codexBilling:[{app:"codex",binding:"d".repeat(64),status:"container",routes:[]}]},
+    ] : situation === "empty" ? [] : [{operation: op, available: situation !== "gone", selected: situation === "changed" || situation === "gone", needsReconfirm: situation === "changed"}],
     requiredAcknowledgements: Object.keys(input.grantCapabilityEdits).map(scope => ({scope, operation: op, condition: "gap:" + scope})),
     previewCredential: "test-ticket", expiresAt: Date.now() + 60000,
   };
@@ -59,7 +67,7 @@ function Harness() {
   };
   return <main className="mx-auto grid max-w-lg gap-4 p-4">
     <GrantCapabilityFields shareId="share" revision={revision} email={email} request={preview}
-      selected={selected} reconfirm={reconfirm} quota="tokens" zh={false} onChange={setSelected}
+      selected={selected} reconfirm={reconfirm} quota={situation === "usd" ? "usd" : "tokens"} zh={false} onChange={setSelected}
       onReconfirm={operation => setReconfirm([operation])} />
     <button type="button" onClick={async () => {
       const draft = {...saved, [email]: {...saved[email], reconfirmOperations: reconfirm,policy:{...saved[email].policy,allowedOperations:selected}}};
@@ -71,7 +79,7 @@ function Harness() {
     <ShareRequestMetering requestId="one" shareId="share" load={meter} zh={false} />
   </main>;
 }
-createRoot(document.getElementById("root")).render(<LocaleProvider><Harness /></LocaleProvider>);
+createRoot(document.getElementById("root")).render(<LocaleProvider>{location.search === "?prices" ? <ResourcePricesEditor /> : <Harness />}</LocaleProvider>);
 `;
 const bundle = await build({
   stdin: { contents: source, loader: "tsx", resolveDir: root },
@@ -172,12 +180,73 @@ try {
   await page.getByText("Debited from USD quota $0.03", {exact:false}).waitFor();
   await page.getByText("Gross usage $0.20 · Covered by Share owner $0.17", {exact:true}).waitFor();
   await page.getByText("Estimated from the frozen quote for missing receipts $0.01", {exact:true}).waitFor();
+  await page.evaluate(() => window.loadScenario("usd"));
+  await page.getByText("Default rates verified", { exact: false }).waitFor();
+  assert.equal(await search.isChecked(), false);
+  await search.press("Space");
+  assert.equal(await search.isChecked(), true);
+  assert.equal(await page.getByRole("switch", {name: "File search"}).isDisabled(), true);
+  assert.equal(await page.getByRole("switch", {name: "Hosted code execution"}).isDisabled(), true);
+  await page.getByText("Ask the Router administrator", { exact: false }).waitFor();
+  await page.locator("fieldset details summary").nth(1).click();
+  await page.getByText("c".repeat(32), {exact: true}).waitFor();
   for (const width of [320, 375, 414, 768]) {
     await page.setViewportSize({width,height:750});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   }
+  const defaults = { enabled: true, imageOutput: "200000000000", imageReference: "100000000000", webSearch: "30000000000", fileSearch: "10000000000" };
+  const priceState = { revision: 2, settings: { models: {}, exactAliases: {}, codexDefaults: defaults }, recommendedCodexDefaults: defaults };
+  let saved;
+  await page.route("**/v1/admin/resource-prices", route => {
+    if (route.request().method() === "PUT") {
+      saved = route.request().postDataJSON();
+      priceState.settings = saved.settings;
+      priceState.revision++;
+    }
+    return route.fulfill({json: priceState});
+  });
+  await page.goto("http://127.0.0.1:" + server.address().port + "/?prices");
+  const enabled = page.getByLabel("Use default OpenAI OAuth prices");
+  assert.equal(await enabled.isChecked(), true);
+  const webPrice = page.getByLabel("Web · USD per search");
+  assert.equal(await webPrice.inputValue(), "0.03");
+  await webPrice.fill("0");
+  await page.getByText("Use positive USD prices", { exact: false }).waitFor();
+  await enabled.uncheck();
+  await page.getByRole("button", { name: "Restore suggested prices" }).click();
+  assert.equal(await enabled.isChecked(), false);
+  assert.equal(await webPrice.inputValue(), "0.03");
+  await webPrice.fill("0.024");
+  const file = page.locator("details").filter({ hasText: "Authorize a file search index" });
+  await file.locator("summary").click();
+  await file.getByLabel("Share and user scope ID").fill("c".repeat(32));
+  await file.getByLabel("Vector store ID").fill("vs_example");
+  await file.getByLabel("Verified Codex bindings").fill("b".repeat(64));
+  const confirm = file.getByLabel("I verified this user's index", {exact: false});
+  await confirm.check();
+  const filePrice = page.getByLabel("New indexes · USD per search");
+  await filePrice.fill("0.02");
+  assert.equal(await confirm.isChecked(), false);
+  await filePrice.fill("0.01");
+  await confirm.check();
+  await file.getByLabel("WS", {exact: true}).uncheck();
+  assert.equal(await confirm.isChecked(), false);
+  await confirm.check();
+  await file.getByRole("button", {name:"Add to draft"}).click();
+  await page.getByRole("button", {name:"Save", exact:true}).click();
+  await page.getByRole("button", {name:"Reload", exact:true}).waitFor();
+  assert.equal(saved.expectedRevision, 2);
+  assert.deepEqual(saved.settings.codexDefaults, {...defaults, enabled: false, webSearch: "24000000000"});
+  const resource = "tool.file_search/codex-v1/http/" + "c".repeat(32) + "/0f18be7112d26ace5517e051e4cee80a4ed96d2d2768d5af64464686e419283e";
+  assert.deepEqual(saved.settings.models, { "gpt-6.2-sol": { [resource]: "10000000000" } });
+  assert.deepEqual(saved.settings.hostedToolVerifications, [{ model:"gpt-6.2-sol", resource, binding:"b".repeat(64) }]);
+  assert.equal(JSON.stringify(saved).includes("vs_example"), false);
+  for (const width of [320, 768]) {
+    await page.setViewportSize({width, height:750});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  }
   assert.deepEqual(errors, []);
-  console.log("PASS individual media and tool grants, retry, new bindings, stale removal, and request metering");
+  console.log("PASS individual media and tool grants, retry, new bindings, stale removal, request metering, default prices and scoped file search");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

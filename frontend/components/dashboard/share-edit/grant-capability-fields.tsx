@@ -33,17 +33,20 @@ function billingIssues(billing: readonly CodexBilling[]) {
 function CodexBillingSummary({ billing, zh }: { billing: readonly CodexBilling[]; zh: boolean }) {
   const { t } = useLocaleText();
   const issues = billingIssues(billing);
+  const bounded = billing.some(entry => entry.boundedDefaults && entry.status === "ready");
+  const missingStore = billing.some(entry => entry.storeScope && entry.status === "price");
   const separator = zh ? "、" : ", ";
   const surface = (value: string) => value === "images" ? t("dashboard.images.direct")
     : value === "images-bridge" ? t("dashboard.images.bridge") : `${t("dashboard.images.chat")} ${value.toUpperCase()}`;
   return (
     <div className="grid gap-0.5 break-words text-xs text-muted-foreground">
+      {bounded && <p>{t("dashboard.grantMedia.billing.bounded")}</p>}
       {issues.size ? [...issues].map(([status, issue]) => <p key={status}>
-        {t(`dashboard.grantMedia.billing.${status}`)} · {t("dashboard.grantMedia.billing.affected", { apps: [...issue.apps].join(separator), count: issue.count })}
-      </p>) : <p>{t("dashboard.grantMedia.billing.ready")}</p>}
+        {missingStore && status === "price" ? t("dashboard.grantMedia.billing.index") : t(`dashboard.grantMedia.billing.${status}`)} · {t("dashboard.grantMedia.billing.affected", { apps: [...issue.apps].join(separator), count: issue.count })}
+      </p>) : !bounded && <p>{t("dashboard.grantMedia.billing.ready")}</p>}
       <details>
         <summary className="cursor-pointer">{t("dashboard.grantMedia.billing.details")}</summary>
-        <div className="mt-1 grid gap-1.5 border-l border-slate-300 pl-2">
+        <div className="mt-1 grid max-h-52 min-w-0 gap-1.5 overflow-auto border-l border-slate-300 pl-2">
           {billing.map(entry => {
             const groups = new Map<string, string[]>();
             for (const check of entry.imagePrices ?? []) {
@@ -53,7 +56,8 @@ function CodexBillingSummary({ billing, zh }: { billing: readonly CodexBilling[]
             return <div key={entry.binding + entry.app} className="grid gap-0.5 break-all">
               <p className="font-medium text-foreground">{entry.app} · {t(`dashboard.grantMedia.billing.${entry.status}`)}{entry.routes.length ? ` · ${entry.routes.join(", ")}` : ""}</p>
               {[...groups].map(([key, variants]) => <p key={key}>{key} · {variants.join(", ")}</p>)}
-              {entry.status !== "container" ? <p>{t("dashboard.grantMedia.billing.binding")} <code>{entry.binding}</code></p> : null}
+              {entry.storeScope && <p>{t("dashboard.grantMedia.billing.scope")} <code className="select-all">{entry.storeScope}</code></p>}
+              {entry.status !== "container" ? <p>{t("dashboard.grantMedia.billing.binding")} <code className="select-all">{entry.binding}</code></p> : null}
             </div>;
           })}
         </div>

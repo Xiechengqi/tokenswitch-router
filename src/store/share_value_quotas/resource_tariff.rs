@@ -1,6 +1,7 @@
 //! Independent v1/v2 publication. A signed fetch is the installation's
 //! explicit declaration that it understands resource tariffs.
 use super::*;
+mod codex;
 use crate::share_value_pricing::{
     ContextInputBasis, ExecutionModelPrice, RESOURCE_TARIFF_POLICY, validate_resource_rates,
 };
@@ -22,6 +23,8 @@ pub(crate) struct ResourcePriceSettings {
     pub exact_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosted_tool_verifications: Vec<HostedToolVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_defaults: Option<codex::CodexDefaults>,
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,7 +67,7 @@ fn overlay(
                 .models
                 .values()
                 .flat_map(|r| r.keys())
-                .any(|k| k.contains("/codex-verified-v1/"))
+                .any(|k| k.contains("/codex-verified-v1/") || k.contains("/codex-bounded-v1/"))
         {
             return Err(AppError::BadRequest(
                 "invalid hosted tool verification metadata".into(),
@@ -133,6 +136,7 @@ fn overlay(
                 ));
             }
         }
+        codex::publish_defaults(snapshot, settings)?;
     }
     for (alias, target) in &settings.exact_aliases {
         if !snapshot.models.contains_key(target) {
@@ -243,17 +247,34 @@ pub(super) fn installation_meta(conn: &Connection, id: &str) -> Result<SettingsM
 impl AppStore {
     pub(crate) async fn resource_price_settings(&self) -> Result<Value, AppError> {
         let conn = self.conn.lock().await;
-        let (revision, settings) = resource_settings(&conn)?;
+        let (revision, mut settings) = resource_settings(&conn)?;
+        settings.codex_defaults = Some(settings.effective_codex_defaults());
         let tariff = read_resource_settings_meta(&conn)?;
         Ok(
-            serde_json::json!({"revision":revision,"settings":settings,"pricingRevision":tariff.revision,"effectiveFromMs":tariff.effective_from_ms}),
+            serde_json::json!({"revision":revision,"settings":settings,"recommendedCodexDefaults":codex::CodexDefaults::default(),"pricingRevision":tariff.revision,"effectiveFromMs":tariff.effective_from_ms}),
         )
     }
     pub(crate) async fn edit_resource_prices(
         &self,
-        input: ResourcePriceEdit,
+        mut input: ResourcePriceEdit,
         actor: &str,
     ) -> Result<Value, AppError> {
+        if input.settings.codex_defaults.is_none() {
+            // A client predating this setting cannot reset an owner's prices
+            // or undo an explicit opt-out. The transaction below still checks CAS.
+            let conn = self.conn.lock().await;
+            let (revision, previous) = resource_settings(&conn)?;
+            if revision != input.expected_revision {
+                return Err(AppError::Conflict(
+                    "resource prices changed; reload before saving".into(),
+                ));
+            }
+            let mut defaults = previous.effective_codex_defaults();
+            if previous.codex_defaults.is_none() {
+                defaults.enabled &= input.settings.effective_codex_defaults().enabled;
+            }
+            input.settings.codex_defaults = Some(defaults);
+        }
         let json = serde_json::to_string(&input.settings).map_err(db_error)?;
         if json.len() > 1024 * 1024 {
             return Err(AppError::BadRequest(
@@ -338,6 +359,101 @@ mod tests {
         );
         assert!(!snapshot.canonical_json().unwrap().contains("\"resources\""));
         snapshot
+    }
+
+    #[test]
+    fn bounded_codex_defaults_are_exact_and_only_published_on_v2() {
+        let mut base = text_fixture();
+        for name in [
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-5.6-luna",
+            "gpt-5",
+            "gpt-60",
+        ] {
+            base.models
+                .insert(name.into(), base.models["text-model"].clone());
+        }
+        let mut settings = ResourcePriceSettings::default();
+        let text_revision = base.revision().unwrap();
+        overlay_text_mappings(&mut base, &settings).unwrap();
+        assert_eq!(base.revision().unwrap(), text_revision);
+        let mut snapshot = base.clone();
+        overlay(&mut snapshot, &settings, true).unwrap();
+        let direct = &snapshot.models["gpt-image-2"];
+        assert!(direct.rates.is_empty());
+        assert_eq!(direct.resources.len(), 10);
+        assert_eq!(
+            direct.resources["image.output/codex-v1/images/gpt-image-2/1024x1024/medium"],
+            "200000000000"
+        );
+        let web = "tool.web_search/codex-v1/http/web_search";
+        let marker = "tool.web_search/codex-bounded-v1/http/web_search";
+        for name in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.6-luna", "gpt-5"] {
+            let prices = &snapshot.models[name].resources;
+            assert_eq!(prices.len(), 34);
+            assert_eq!(prices[web], "30000000000");
+            assert_eq!(prices[marker], "0");
+            assert_eq!(
+                prices["image.output/codex-v1/images-bridge/gpt-image-2/reference/low/mask"],
+                "100000000000"
+            );
+            assert_eq!(
+                prices["image.output/codex-bounded-v1/ws/gpt-image-2/1024x1024/medium"],
+                "0"
+            );
+            assert!(
+                !prices
+                    .keys()
+                    .any(|k| k.starts_with("tool.file_search")
+                        || k.starts_with("tool.code_execution"))
+            );
+        }
+        assert!(snapshot.models["text-model"].resources.is_empty());
+        assert!(snapshot.models["gpt-60"].resources.is_empty());
+
+        // Older, explicitly restricted prices stay restricted until opt-in.
+        settings.models.insert(
+            "gpt-6.2-sol".into(),
+            BTreeMap::from([(web.into(), "1".into())]),
+        );
+        let mut legacy = base.clone();
+        overlay(&mut legacy, &settings, true).unwrap();
+        assert_eq!(legacy.models["gpt-6.2-sol"].resources.len(), 1);
+        assert!(!legacy.models.contains_key("gpt-image-2"));
+        settings.codex_defaults = Some(codex::CodexDefaults {
+            web_search: "123".into(),
+            ..Default::default()
+        });
+        for rate in ["1", "0"] {
+            settings
+                .models
+                .get_mut("gpt-6.2-sol")
+                .unwrap()
+                .insert(web.into(), rate.into());
+            let mut updated = base.clone();
+            overlay(&mut updated, &settings, true).unwrap();
+            let prices = &updated.models["gpt-6.2-sol"].resources;
+            assert_eq!(prices[web], rate);
+            assert!(!prices.contains_key(marker));
+            assert_eq!(prices["tool.web_search/codex-v1/ws/web_search"], "123");
+        }
+        settings
+            .models
+            .get_mut("gpt-6.2-sol")
+            .unwrap()
+            .insert(marker.into(), "0".into());
+        assert!(overlay(&mut base.clone(), &settings, true).is_err());
+        settings.models.clear();
+        settings.codex_defaults.as_mut().unwrap().enabled = false;
+        let mut disabled = base.clone();
+        overlay(&mut disabled, &settings, true).unwrap();
+        assert!(!disabled.models.contains_key("gpt-image-2"));
+        assert!(disabled.models["gpt-6.2-sol"].resources.is_empty());
+        for invalid in ["0", "-1", "1.1", "9223372036854775808"] {
+            settings.codex_defaults.as_mut().unwrap().web_search = invalid.into();
+            assert!(overlay(&mut base.clone(), &settings, true).is_err());
+        }
     }
 
     #[test]
@@ -518,18 +634,35 @@ mod tests {
         let store = AppStore::new_in_memory_for_tests().unwrap();
         store.reload_pricing_catalog().await.unwrap();
         let initial = store.resource_price_settings().await.unwrap();
-        let target = {
-            let conn = store.conn.lock().await;
-            let snapshot: PricingSnapshot =
-                serde_json::from_str(&read_settings_raw(&conn).unwrap().unwrap().3).unwrap();
-            snapshot.models.keys().next().unwrap().clone()
-        };
+        assert_eq!(
+            initial["settings"]["codexDefaults"],
+            initial["recommendedCodexDefaults"]
+        );
+        assert_eq!(initial["settings"]["codexDefaults"]["enabled"], true);
+        let target =
+            {
+                let conn = store.conn.lock().await;
+                let snapshot: PricingSnapshot =
+                    serde_json::from_str(&read_settings_raw(&conn).unwrap().unwrap().3).unwrap();
+                let active = read_resource_settings_raw(&conn).unwrap().unwrap();
+                let live: PricingSnapshot = serde_json::from_str(&active.3).unwrap();
+                assert!(live.models["gpt-image-2"].resources.contains_key(
+                    "image.output/codex-bounded-v1/images/gpt-image-2/1024x1024/medium"
+                ));
+                assert!(!snapshot.models.values().any(|m| !m.resources.is_empty()));
+                snapshot.models.keys().next().unwrap().clone()
+            };
         let settings = ResourcePriceSettings {
             models: BTreeMap::from([(
                 target.clone(),
                 BTreeMap::from([("tool.web_search".into(), "0".into())]),
             )]),
             exact_aliases: BTreeMap::from([("private-runtime-model".into(), target)]),
+            codex_defaults: Some(codex::CodexDefaults {
+                enabled: false,
+                web_search: "123".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let first = store
@@ -560,6 +693,7 @@ mod tests {
         );
         let mut removed = settings;
         removed.exact_aliases.clear();
+        removed.codex_defaults = None; // Older editors omit the field.
         store
             .edit_resource_prices(
                 ResourcePriceEdit {
@@ -570,6 +704,13 @@ mod tests {
             )
             .await
             .unwrap();
+        let current = store.resource_price_settings().await.unwrap();
+        assert_eq!(
+            current["settings"]["codexDefaults"],
+            first["settings"]["codexDefaults"]
+        );
+        assert_eq!(current["settings"]["codexDefaults"]["enabled"], false);
+        assert_eq!(current["settings"]["codexDefaults"]["webSearch"], "123");
         let conn = store.conn.lock().await;
         for raw in [
             read_settings_raw(&conn).unwrap(),
