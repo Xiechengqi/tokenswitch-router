@@ -66,6 +66,36 @@ enum Read {
     Manual,
     Maintain,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogRead {
+    Normal,
+    Manual,
+    ZenProbes,
+}
+
+impl CatalogRead {
+    fn path(self, key: &Key) -> String {
+        let query = {
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("shareId", &key.id)
+                .append_pair("app", &key.app)
+                .append_pair("providerId", &key.provider)
+                .append_pair("scope", &key.scope);
+            if self == Self::ZenProbes {
+                q.append_pair("zenTestProbes", "true");
+            }
+            if self == Self::Manual {
+                q.append_pair("refreshBuddy", "true");
+            }
+            if let Some(version) = &key.version {
+                q.append_pair("version", version);
+            }
+            q.finish()
+        };
+        format!("/_share-router/model-catalog?{query}")
+    }
+}
+
 impl Catalogs {
     pub(super) async fn retire_installation(&self, installation: &str) {
         self.scopes
@@ -240,9 +270,12 @@ impl AppStore {
         if slot.should_fetch(read) {
             slot.refreshes += 1;
             let start = Instant::now();
-            let result = timeout(Duration::from_secs(15), self.fetch_catalog(config, key))
-                .await
-                .unwrap_or(Err(true));
+            let result = timeout(
+                Duration::from_secs(15),
+                self.fetch_catalog(config, key, read == Read::Manual),
+            )
+            .await
+            .unwrap_or(Err(true));
             slot.attempt = Some(Instant::now());
             match result {
                 Ok(value) => {
@@ -280,7 +313,7 @@ impl AppStore {
         &self,
         config: &Config,
         key: &Key,
-        zen_probes: bool,
+        purpose: CatalogRead,
     ) -> Result<Vec<u8>, bool> {
         let secret = self
             .installation_control_secret(&key.installation)
@@ -288,21 +321,7 @@ impl AppStore {
             .map_err(|_| false)?
             .filter(|s| !s.is_empty())
             .ok_or(false)?;
-        let query = {
-            let mut q = url::form_urlencoded::Serializer::new(String::new());
-            q.append_pair("shareId", &key.id)
-                .append_pair("app", &key.app)
-                .append_pair("providerId", &key.provider)
-                .append_pair("scope", &key.scope);
-            if zen_probes {
-                q.append_pair("zenTestProbes", "true");
-            }
-            if let Some(version) = &key.version {
-                q.append_pair("version", version);
-            }
-            q.finish()
-        };
-        let path = format!("/_share-router/model-catalog?{query}");
+        let path = purpose.path(key);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -334,8 +353,23 @@ impl AppStore {
         Ok(bytes)
     }
 
-    async fn fetch_catalog(&self, config: &Config, key: &Key) -> Result<Catalog, bool> {
-        let mut bytes = self.signed_catalog_bytes(config, key, false).await?;
+    async fn fetch_catalog(
+        &self,
+        config: &Config,
+        key: &Key,
+        manual: bool,
+    ) -> Result<Catalog, bool> {
+        let mut bytes = self
+            .signed_catalog_bytes(
+                config,
+                key,
+                if manual {
+                    CatalogRead::Manual
+                } else {
+                    CatalogRead::Normal
+                },
+            )
+            .await?;
         let mut doc: Value = serde_json::from_slice(&bytes).map_err(|_| false)?;
         let policy: Option<crate::models::ShareProviderModelPolicy> =
             serde_json::from_str(&key.policy).map_err(|_| false)?;
@@ -681,6 +715,40 @@ mod tests {
         .unwrap();
         assert_eq!(out["reasoning"][0], "low");
         assert!(!out.to_string().contains("private"));
+    }
+    #[test]
+    fn only_manual_catalog_refresh_signs_buddy_recheck() {
+        let key = Key {
+            id: "share".into(),
+            installation: "test".into(),
+            domain: "domain".into(),
+            scope: "scope".into(),
+            revision: 1,
+            provider: "id&refreshBuddy=false".into(),
+            app: "codex".into(),
+            version: Some("0.177.0".into()),
+            blocks: 0,
+            policy: "null".into(),
+            zen: false,
+        };
+        for purpose in [
+            CatalogRead::Normal,
+            CatalogRead::Manual,
+            CatalogRead::ZenProbes,
+        ] {
+            let path = purpose.path(&key);
+            let pairs = url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes())
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(pairs["providerId"], key.provider);
+            assert_eq!(
+                pairs.get("refreshBuddy").map(|s| s.as_ref()),
+                (purpose == CatalogRead::Manual).then_some("true")
+            );
+            assert_eq!(
+                pairs.contains_key("zenTestProbes"),
+                purpose == CatalogRead::ZenProbes
+            );
+        }
     }
     #[test]
     fn idle_warmup_and_retry_limits() {

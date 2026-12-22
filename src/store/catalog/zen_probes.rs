@@ -147,7 +147,7 @@ impl AppStore {
         let key = self.zen_test_key(id, actor, app).await?;
         let bytes = timeout(
             Duration::from_secs(15),
-            self.signed_catalog_bytes(config, &key, true),
+            self.signed_catalog_bytes(config, &key, CatalogRead::ZenProbes),
         )
         .await
         .map_err(|_| AppError::ServiceUnavailable("Zen catalog timeout".into()))?
