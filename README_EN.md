@@ -28,6 +28,12 @@ Public routers default to open federation discovery on first init, contacting th
 
 The same data is exported as JSON at `GET /v1/public/usage/global?period=24h` (also `7d`/`30d`): pure aggregates — totals, input/output/cache splits, per-model rows, per-bucket trends, active share/client counts. No emails, accounts or amounts. All model rows are returned by default; `?models=N` truncates — cross-region aggregation must merge before truncating or long-tail models are silently dropped. [Discovery protocol](docs/architecture/protocol.md#14-router-节点发现)
 
+## Agent compatibility tests
+
+[![TokenSwitch Validator matrix of provider and agent compatibility](https://validator.tokenswitch.org/embed/matrix.svg?theme=auto)](https://validator.tokenswitch.org/)
+
+[View the latest test results](https://validator.tokenswitch.org/) for the specific environment, models and client versions tested.
+
 ## Architecture at a glance
 
 ```mermaid

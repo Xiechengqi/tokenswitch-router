@@ -28,6 +28,12 @@
 
 同一份数据的 JSON 出口:`GET /v1/public/usage/global?period=24h`(另有 `7d`/`30d`)。响应为纯聚合量——总量、输入/输出/缓存分项、逐模型明细、逐桶趋势、活跃 Share 与 Client 数,不含邮箱、账号或金额。默认返回**全部**模型行,`?models=N` 才截断;跨区域汇总必须先合并再截断,否则长尾模型会被静默丢掉。[发现协议](docs/architecture/protocol.md#14-router-节点发现)
 
+## Agent 兼容性实测
+
+[![TokenSwitch Validator 供应商与 Agent 客户端兼容性实测矩阵](https://validator.tokenswitch.org/embed/matrix.svg?theme=auto)](https://validator.tokenswitch.org/)
+
+[查看最新测试结果](https://validator.tokenswitch.org/) · 图中结果对应实测环境、模型和客户端版本。下表汇总项目已审核的兼容性记录。
+
 <!-- BEGIN GENERATED AGENT COMPATIBILITY -->
 
 ## 供应商与 Agent 客户端兼容性
