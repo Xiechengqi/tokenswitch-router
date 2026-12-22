@@ -39,7 +39,7 @@ function ReviewRow({
   return (
     <div className="grid min-w-0 gap-1 py-1.5">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600">
-        <span className="inline-flex items-center gap-1 font-medium text-slate-900">
+        <span className="inline-flex flex-wrap items-center gap-1 font-medium text-slate-900">
           <ClientName client={entry.client} /> {entry.clientVersion}
         </span>
         {protocols.map((protocol) => (

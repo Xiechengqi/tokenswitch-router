@@ -73,13 +73,14 @@ async function checkClientRefresh(context, clientOrigin, clientRoute, preference
   try {
     await page.route(clientOrigin + "/**", clientRoute);
     await page.goto(clientOrigin + "/policy-frame?view=providers");
-    const edit = page.getByTitle("Edit", { exact: true });
+    const edit = page.getByRole("button", { name: "Edit", exact: true });
     const surfaces = page.locator("#bundle-card-surfaces");
     const codex = page.getByRole("button", { name: "Codex API", exact: true });
-    const summary = page.locator("[data-agent-summary]");
+    await page.getByRole("button", { name: /^WorkBuddy · Supported/ }).waitFor();
+    await edit.click();
+    const summary = page.locator("#bundle-card-clients [data-agent-summary]");
     await summary.getByText("WorkBuddy", { exact: true }).waitFor();
     assert.equal(await summary.getByText("Codex", { exact: true }).count(), 1);
-    await edit.click();
     const clients = page.locator("#bundle-card-clients");
     await clients.waitFor();
     assert.equal(await clients.getAttribute("aria-expanded"), "false");
@@ -261,10 +262,23 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await agents.getByText("Pi Agent", { exact: true }).first().waitFor();
   assert.ok(await summary.locator('img[alt=""], svg').count() >= 4);
   await summary.press("Space");
+  const modelDetails = frame.getByRole("button", { name: "Model details", exact: true });
+  const help = frame.getByRole("dialog", { name: "Model details", exact: true });
+  await modelDetails.waitFor();
+  const initialHeight = await iframe.evaluate((el) => el.clientHeight);
+  await modelDetails.hover();
+  await help.hover();
+  assert.match(await help.innerText(), /swe-2-1-max/);
+  assert.equal(await iframe.evaluate((el) => el.clientHeight), initialHeight);
+  assert.equal(await frame.locator('[aria-label*="Saved runtime configuration"]').count(), 0);
+  await modelDetails.click();
+  await modelDetails.press("Escape");
+  await help.waitFor({ state: "hidden" });
   await checkPolicyScrolling(page, frame);
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   assert.equal(await codexOpen.isChecked(), true);
   await frame.getByRole("tab", { name: "Allowlist", exact: true }).click();
+  await frame.getByRole("tab", { name: "Allowlist", exact: true, selected: true }).waitFor();
   const search = frame.getByRole("searchbox", { name: "Search model candidates" });
   await search.fill("never-send-search");
   assert.equal(await frame.getByRole("textbox", { name: /exact model ID/i }).inputValue(), "");
@@ -280,7 +294,8 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
       "Client editor overflows at " + width,
     );
   }
-  await frame.getByRole("tab", { name: "Shared (global)", exact: true }).click();
+  await frame.getByRole("tab", { name: "Shared (global)", exact: true }).press("Enter");
+  await frame.getByRole("radio").first().waitFor({ timeout: 5000 });
   const longOption = frame.getByRole("radio", { name: new RegExp(longModel) });
   await longOption.waitFor();
   await frame.getByRole("radio").first().focus();
@@ -314,7 +329,8 @@ export async function testShareInterfaces(page, distDir, shareWrites) {
   await frame.getByRole("tab", { name: "Per interface" }).click();
   await frame.getByRole("button", { name: "Codex API", exact: true }).click();
   await frame.getByRole("tab", { name: "Pass through", exact: true }).click();
-  await frame.getByRole("tab", { name: "Allowlist", exact: true }).click();
+  await frame.getByRole("tab", { name: "Allowlist", exact: true }).press("Enter");
+  await frame.getByRole("tab", { name: "Allowlist", exact: true, selected: true }).waitFor();
   await search.fill("never-send-search");
   await frame.getByRole("textbox", { name: /exact model ID/i }).fill("Case-Sensitive-ID");
   await codexOpen.focus();
