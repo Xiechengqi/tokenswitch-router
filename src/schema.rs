@@ -575,6 +575,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
         178,
         include_str!("../schema/0178_share_blocked_renewals.sql"),
     ),
+    (179, include_str!("../schema/0179_token_market.sql")),
+    (
+        180,
+        include_str!("../schema/0180_token_market_key_secrets.sql"),
+    ),
+    (
+        181,
+        include_str!("../schema/0181_token_market_scheduling.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1483,7 +1492,10 @@ mod tests {
     // Migration 172 adds Client lifecycle operations and pending file cleanup.
     // Migration 173 adds the Share request health evidence table.
     // Migration 177 adds Share plan reservations, add-on orders and quota reminders.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 358;
+    // Migration 179 adds the fifteen tables for metered Token Market orders and summaries.
+    // Migration 180 stores the encrypted copies of Token Market keys.
+    // Migration 181 stores Client capacity observations and anonymous refusal counts.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 376;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -7078,6 +7090,130 @@ mod tests {
         // Migration 142 completes the cutover when C2C retires. The legacy
         // voucher switch columns stay 0; nothing reads them any more.
         assert_eq!(conn.query_row("SELECT cutover*10+issuing+trading+exporting+(SELECT COUNT(*) FROM market_voucher_cards) FROM market_voucher_policy",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    }
+
+    #[test]
+    fn migration_181_keeps_existing_attempts_and_holds_without_inventing_affinity() {
+        use crate::market_wallet as wallet;
+        let c = memory_connection();
+        install_schema_through(&c, 180);
+        let at = "2026-12-23T00:00:00Z";
+        wallet::credit_verified_topup_tx(&c, "buyer", "receipt", 100, "proof", at).unwrap();
+        let hold = wallet::reserve_wallet_tx(
+            &c,
+            "buyer",
+            "token_order",
+            "legacy",
+            "generation",
+            864000,
+            None,
+            at,
+        )
+        .unwrap();
+        c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,
+            started_ms,deadline_ms,status,attempt_id,input_estimate,input_cap,output_cap,reserve_units)
+            VALUES('legacy','buyer','web','idem','req','m','{}',?1,1,10,'active','a',0,1,1,864000)",params![hold]).unwrap();
+        c.execute_batch("INSERT INTO token_market_attempts(id,order_id,position,seller,share_id,model,pool,binding,generation,account_generation,started_ms)
+            VALUES('a','legacy',1,'s','share','m','pool','{}',0,0,1);
+            INSERT INTO token_market_sessions VALUES('chat','share','{}',10,0);").unwrap();
+        let before = wallet::wallet_snapshot_tx(&c, "buyer").unwrap();
+        apply(&c).unwrap();
+        apply(&c).unwrap();
+        let after = wallet::wallet_snapshot_tx(&c, "buyer").unwrap();
+        assert_eq!(before.held_units, after.held_units);
+        assert_eq!(before.available_units, after.available_units);
+        assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_orders o
+            JOIN token_market_attempts a ON a.id=o.attempt_id JOIN token_market_sessions s ON s.share_id=a.share_id
+            WHERE o.id='legacy' AND o.status='active' AND o.max_coefficient_ppm IS NULL
+            AND a.decision_json IS NULL AND a.finished_ms IS NULL AND s.confirmed_seq=0 AND s.input_hash='')",
+            [], |r| r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute(
+                "UPDATE token_market_orders SET max_coefficient_ppm=50000 WHERE id='legacy'",
+                []
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_180_preserves_legacy_key_identity_and_spending_rules() {
+        let c = memory_connection();
+        install_schema_through(&c, 179);
+        c.execute("INSERT INTO token_market_keys(id,buyer,key_hash,label,suffix,auth_version,created_ms,limit_units,limit_period,paused,revision)
+            VALUES('existing','buyer','digest','CI','suffix',2,1,864000,'month',1,9)",[]).unwrap();
+        apply(&c).unwrap();
+        apply(&c).unwrap();
+        let intact = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM token_market_keys k
+            WHERE id='existing' AND buyer='buyer' AND key_hash='digest' AND auth_version=2
+            AND limit_units=864000 AND limit_period='month' AND paused=1 AND revision=9
+            AND NOT EXISTS(SELECT 1 FROM token_market_key_secrets WHERE key_id=k.id))",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert!(intact);
+    }
+
+    #[test]
+    fn migration_179_preserves_wallet_and_reopens_without_resetting_market() {
+        use crate::market_wallet as wallet;
+        let c = memory_connection();
+        install_schema_through(&c, 178);
+        wallet::credit_verified_topup_tx(
+            &c,
+            "buyer",
+            "upgrade-receipt",
+            123,
+            "proof",
+            "2026-12-23T00:00:00Z",
+        )
+        .unwrap();
+        let before = wallet::wallet_snapshot_tx(&c, "buyer").unwrap();
+        let count = |sql| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        let postings = count("SELECT count(*) FROM market_journal_postings");
+        assert!(postings > 0);
+        apply(&c).unwrap();
+        assert_eq!(count("SELECT enabled FROM token_market_settings"), 0);
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO token_market_suppliers VALUES('codex',300000)",
+            [],
+        )
+        .unwrap();
+        apply(&c).unwrap();
+        assert_eq!(count("SELECT enabled FROM token_market_settings"), 1);
+        assert_eq!(
+            count("SELECT coefficient_ppm FROM token_market_suppliers WHERE provider_type='codex'"),
+            300000
+        );
+        assert_eq!(count("SELECT count(*) FROM token_market_orders"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM market_journal_postings"),
+            postings
+        );
+        let after = wallet::wallet_snapshot_tx(&c, "buyer").unwrap();
+        assert_eq!(after.available_units, before.available_units);
+        assert_eq!(after.held_units, before.held_units);
+        wallet::reconcile_wallet_tx(&c, "buyer").unwrap();
+
+        // A database with a different draft of migration 179 must never be
+        // silently accepted or re-seeded by a normal upgrade.
+        c.execute(
+            "UPDATE schema_migrations SET checksum='different-draft' WHERE version=179",
+            [],
+        )
+        .unwrap();
+        assert!(
+            apply(&c)
+                .unwrap_err()
+                .to_string()
+                .contains("migration 179 checksum mismatch")
+        );
+        assert_eq!(count("SELECT enabled FROM token_market_settings"), 1);
     }
 
     #[test]
