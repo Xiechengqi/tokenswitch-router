@@ -107,6 +107,7 @@ use crate::registration_admission::{
     RegistrationAdmissionPolicy, RegistrationQuotaWindow, registration_source_scope,
 };
 
+pub(crate) mod browser_accounts;
 mod browser_sessions;
 mod client_identities;
 pub use client_identities::ClientIdentityRecoveryRequest;
@@ -7589,6 +7590,17 @@ impl AppStore {
         Ok(result)
     }
 
+    fn check_login_renewal(
+        &self,
+        current: &AuthSession,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        if current.refresh_expires_at <= now {
+            return Err(AppError::Unauthorized("refresh session expired".into()));
+        }
+        Ok(())
+    }
+
     pub async fn refresh_session(
         &self,
         config: &Config,
@@ -7602,16 +7614,10 @@ impl AppStore {
             .map_err(|e| AppError::Internal(format!("begin refresh session failed: {e}")))?;
         let current = get_refreshable_session_by_refresh_hash(&tx, &refresh_hash, now)?
             .ok_or_else(|| AppError::Unauthorized("refresh session not found".into()))?;
-        if current.refresh_expires_at <= now {
-            return Err(AppError::Unauthorized("refresh session expired".into()));
-        }
+        self.check_login_renewal(&current, now)?;
         record_verified_email_user(&tx, &current.user_id, now)?;
         let user = get_user_by_id(&tx, &current.user_id)?
             .ok_or_else(|| AppError::Unauthorized("user not found".into()))?;
-        let access_token = generate_secret(48);
-        let refresh_token = generate_secret(64);
-        let access_expires_at = now + Duration::seconds(config.auth_session_ttl_secs);
-        let refresh_expires_at = now + Duration::seconds(config.auth_refresh_ttl_secs);
         let rotated = tx
             .execute(
                 "UPDATE user_sessions
@@ -7633,6 +7639,26 @@ impl AppStore {
             ));
         }
 
+        let response = Self::renew_login(&tx, config, current, user, now)?;
+        tx.commit()
+            .map_err(|e| AppError::Internal(format!("commit refresh session failed: {e}")))?;
+
+        Ok(response)
+    }
+
+    // Renewal preserves proof times and the login event. Explicit account
+    // switches additionally mark the session as non-interactive before commit.
+    fn renew_login(
+        tx: &Connection,
+        config: &Config,
+        current: AuthSession,
+        user: AuthUser,
+        now: DateTime<Utc>,
+    ) -> Result<VerifyEmailCodeResponse, AppError> {
+        let access_token = generate_secret(48);
+        let refresh_token = generate_secret(64);
+        let access_expires_at = now + Duration::seconds(config.auth_session_ttl_secs);
+        let refresh_expires_at = now + Duration::seconds(config.auth_refresh_ttl_secs);
         let replacement = AuthSession {
             financial_proof_id: None,
             session_id: Uuid::new_v4().to_string(),
@@ -7647,12 +7673,9 @@ impl AppStore {
             created_at: now,
             last_used_at: now,
         };
-        persist_session(&tx, &replacement)?;
-        password_auth::inherit_login(&tx, &current.session_id, &replacement.session_id)?;
-        let password = Some(password_auth::session_state(&tx, &replacement.session_id)?);
-        tx.commit()
-            .map_err(|e| AppError::Internal(format!("commit refresh session failed: {e}")))?;
-
+        persist_session(tx, &replacement)?;
+        password_auth::inherit_login(tx, &current.session_id, &replacement.session_id)?;
+        let password = Some(password_auth::session_state(tx, &replacement.session_id)?);
         Ok(VerifyEmailCodeResponse {
             password,
             user,
@@ -7661,7 +7684,7 @@ impl AppStore {
             expires_at: access_expires_at,
             refresh_expires_at,
             api_token: None,
-            api_token_prefix: get_default_user_api_token(&conn, &current.user_id)?
+            api_token_prefix: get_default_user_api_token(tx, &current.user_id)?
                 .map(|token| token.prefix),
         })
     }
@@ -15223,16 +15246,22 @@ impl AppStore {
                 params![cutoff],
             )
             .map_err(|e| AppError::Internal(format!("delete stale auth challenges failed: {e}")))?;
+            // A saved expired login supplies an email hint for up to a week.
+            // Revocation and the original refresh deadline still apply immediately.
             tx.execute(
                 "DELETE FROM user_sessions
-                 WHERE refresh_expires_at < ?1
+                 WHERE (refresh_expires_at < ?1
                     OR (revoked_at IS NOT NULL AND (
                         rotated_at IS NULL OR rotated_at < ?2
-                    ))",
+                    )))
+                   AND NOT EXISTS (SELECT 1 FROM router_browser_accounts a
+                       WHERE a.session_id=user_sessions.id
+                         AND coalesce(user_sessions.revoked_at,user_sessions.refresh_expires_at)>?3)",
                 params![
                     cutoff,
                     (Utc::now() - Duration::seconds(SESSION_REFRESH_ROTATION_GRACE_SECS))
-                        .to_rfc3339()
+                        .to_rfc3339(),
+                    (Utc::now() - Duration::days(7)).to_rfc3339()
                 ],
             )
             .map_err(|e| AppError::Internal(format!("delete stale user sessions failed: {e}")))?;

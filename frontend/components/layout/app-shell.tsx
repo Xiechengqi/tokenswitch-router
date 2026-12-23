@@ -3,9 +3,11 @@
 import Image from "next/image";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Button, Dropdown, Header, Toast } from "@heroui/react";
-import { Activity, Coins, House, Languages, Lock, LogOut, Network, ServerCog, Settings, Share2, Ticket, Trophy, Waypoints } from "lucide-react";
+import { Button, Dropdown, Header, Toast, toast } from "@heroui/react";
+import { Activity, ArrowLeftRight, Coins, House, UserPlus, Languages, Lock, LogOut, Network, ServerCog, Settings, Share2, Ticket, Trophy, Waypoints } from "lucide-react";
 import * as React from "react";
+import { AccountsDialog, useBrowserAccounts, type AccountControls } from "@/components/auth/browser-accounts";
+import { useLoginContextKey } from "@/lib/use-login-context";
 import { LoginDialog } from "@/components/auth/login-dialog";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -15,7 +17,7 @@ import { AppFooter } from "@/components/layout/app-footer";
 import { NavbarWalletBalance } from "@/components/layout/navbar-wallet-balance";
 import { LanguageToggle } from "@/components/layout/preference-controls";
 import { MarketWalletBalanceProvider } from "@/components/market/market-wallet-balance-provider";
-import { refreshAccessToken } from "@/lib/auth";
+import { BROWSER_ACCOUNT_LIMIT, refreshAccessToken } from "@/lib/auth";
 import { ShareRentalReminders } from "@/components/dashboard/share-rental-reminders";
 import { DashboardDataProvider } from "@/components/dashboard/dashboard-data";
 import { AnnouncementDialog } from "@/components/announcement/announcement-dialog";
@@ -108,7 +110,13 @@ function AccountMenu({
   email,
   disabled,
   pendingAccessRequests,
+  controls,
+  signIn,
+  manage,
 }: {
+  controls: AccountControls;
+  signIn: (email?: string) => void;
+  manage: (all?: boolean) => void;
   email: string;
   disabled: boolean;
   pendingAccessRequests: number;
@@ -117,16 +125,19 @@ function AccountMenu({
   const { t, locale, setLocale, displayCurrency, setDisplayCurrency, fxRateFresh, fxRateLabel } = useLocaleText();
   const router = useRouter();
   const pathname = usePathname() || "";
+  const accounts = controls.list.accounts;
+  const current = accounts.find(account => account.active && account.id === session?.user?.id);
+  const others = accounts.filter(account => account !== current);
   const initial = (email.trim()[0] || "?").toUpperCase();
   const pendingLabel = pendingAccessRequests > 0 ? t("nav.userMenuPending", { count: pendingAccessRequests }) : "";
   const openAdmin = (path: string) => window.open(path, "_blank", "noopener,noreferrer");
   const currencyTitle = fxRateFresh ? t("common.currencyRate", { rate: fxRateLabel }) : t("common.currencyUnavailable");
 
   return (
-    <Dropdown>
+    <Dropdown onOpenChange={open => { if (open) void controls.refresh(); }}>
       <Dropdown.Trigger
         aria-label={[t("nav.userMenu"), email, pendingLabel].filter(Boolean).join(" · ")}
-        isDisabled={disabled}
+        isDisabled={disabled || controls.busy}
         className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-full outline-none transition-colors hover:bg-slate-100 active:bg-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <span className="grid size-8 place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600 ring-1 ring-inset ring-slate-200" aria-hidden>
@@ -136,10 +147,30 @@ function AccountMenu({
           <span className="absolute right-1.5 top-1.5 size-2.5 rounded-full bg-rose-500 ring-2 ring-background" aria-hidden />
         ) : null}
       </Dropdown.Trigger>
-      <Dropdown.Popover placement="bottom end" className="w-64 max-w-[calc(100vw-2rem)]">
+      <Dropdown.Popover placement="bottom end" className="w-72 max-w-[calc(100vw-2rem)]">
         <Dropdown.Menu aria-label={t("nav.userMenu")}>
           <Dropdown.Section>
             <Header className="truncate px-2 pb-1 pt-2 text-xs font-medium text-slate-500" title={email}>{email}</Header>
+            {others.slice(0, 3).map(account => (
+              <Dropdown.Item key={account.id} id={"switch-" + account.id} textValue={account.email}
+                onAction={() => controls.choose(account, signIn)}>
+                <span aria-hidden className="grid size-6 shrink-0 place-items-center rounded-full bg-slate-100 text-xs font-semibold text-slate-700">
+                  {account.email[0]?.toUpperCase()}
+                </span>
+                <span className="min-w-0 flex-1 truncate" title={account.email}>{account.email}</span>
+                {account.expired && <span className="text-xs text-slate-600">{t("accounts.expired")}</span>}
+              </Dropdown.Item>
+            ))}
+            <Dropdown.Item id="add-account" onAction={() => accounts.length >= BROWSER_ACCOUNT_LIMIT ? manage() : signIn()}>
+              <UserPlus className="size-4 shrink-0" aria-hidden />{t("accounts.add")}
+            </Dropdown.Item>
+            {accounts.length > 0 && (
+              <Dropdown.Item id="manage-accounts" onAction={() => manage()}>
+                <ArrowLeftRight className="size-4 shrink-0" aria-hidden />{t("accounts.manage")}
+              </Dropdown.Item>
+            )}
+          </Dropdown.Section>
+          <Dropdown.Section>
             {ACCOUNT_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const pending = item.href === DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH ? pendingAccessRequests : 0;
@@ -207,7 +238,7 @@ function AccountMenu({
                 <Dropdown.SubmenuIndicator />
               </Dropdown.Item>
               {/* Wide enough for the CNY rate note to wrap in two lines, not five. */}
-              <Dropdown.Popover className="w-64 max-w-[calc(100vw-2rem)]">
+              <Dropdown.Popover className="w-72 max-w-[calc(100vw-2rem)]">
                 <Dropdown.Menu
                   aria-label={t("common.currency")}
                   selectionMode="single"
@@ -250,10 +281,22 @@ function AccountMenu({
             </Dropdown.Section>
           ) : null}
           <Dropdown.Section>
-            <Dropdown.Item id="logout" onAction={() => logout().catch(console.error)} className="text-destructive">
+            <Dropdown.Item id="logout" className="text-destructive"
+              onAction={() => void controls.run(async () => {
+                if (!controls.mayLeave()) return;
+                if (current) {
+                  if (await controls.forget(current)) manage();
+                } else await logout();
+              })}>
               <LogOut className="h-4 w-4 shrink-0" aria-hidden />
-              {t("nav.logout")}
+              {t(others.length ? "accounts.logout" : "nav.logout")}
             </Dropdown.Item>
+            {others.length > 0 && (
+              <Dropdown.Item id="logout-all" onAction={() => manage(true)} className="text-destructive">
+                <LogOut className="h-4 w-4 shrink-0" aria-hidden />
+                {t("accounts.all")}
+              </Dropdown.Item>
+            )}
           </Dropdown.Section>
         </Dropdown.Menu>
       </Dropdown.Popover>
@@ -264,23 +307,37 @@ function AccountMenu({
 function Topbar({ active }: { active: DashboardShellActive }) {
   const { session, loading, passwordSettingsOpen } = useAuth();
   const { t } = useLocaleText();
+  const controls = useBrowserAccounts(!loading);
+  const [accountsOpen, setAccountsOpen] = React.useState<"choose" | "all" | null>(null);
+  const [initialEmail, setInitialEmail] = React.useState("");
   const [loginOpen, setLoginOpen] = React.useState(false);
   const [loginResetPassword, setLoginResetPassword] = React.useState(false);
+  const manage = (all = false) => {
+    controls.setError("");
+    setAccountsOpen(all ? "all" : "choose");
+  };
+  const signIn = (email = "") => {
+    if (session?.authenticated && !controls.mayLeave()) return;
+    setAccountsOpen(null);
+    setInitialEmail(email);
+    setLoginResetPassword(false);
+    setLoginOpen(true);
+  };
   const [clientRedirect, setClientRedirect] = React.useState<string | null>(null);
   const redirectStartedRef = React.useRef(false);
-  const lastAuthedEmailRef = React.useRef<string | null>(null);
-  if (session?.authenticated && session.user?.email) {
-    lastAuthedEmailRef.current = session.user.email;
-  } else if (session && !session.authenticated) {
-    lastAuthedEmailRef.current = null;
-  }
   const authed = !!session?.authenticated;
-  const showAuthedChrome = authed || (loading && !!lastAuthedEmailRef.current);
-  const displayEmail = session?.user?.email || lastAuthedEmailRef.current || "";
+  const displayEmail = session?.user?.email || "";
   const showDashboardNav = DASHBOARD_NAV_PAGES.includes(active);
 
   const inbox = useMarketAccessInboxSummary(authed ? session?.user?.id || session?.user?.email : null);
   const pendingAccessRequests = authed ? inbox.pendingRequests : 0;
+
+  React.useEffect(() => {
+    if (!accountsOpen && controls.error) {
+      toast.danger(controls.error);
+      controls.setError("");
+    }
+  }, [accountsOpen, controls.error, controls.setError]);
 
   React.useEffect(() => {
     setClientRedirect(sameRouterDomainClientRedirect(new URLSearchParams(window.location.search).get("clientRedirect")));
@@ -296,6 +353,7 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   // AuthProvider）。
   React.useEffect(() => {
     const handler = (event: Event) => {
+      setInitialEmail("");
       setLoginResetPassword(!!(event as CustomEvent<{ resetPassword?: boolean }>).detail?.resetPassword);
       setLoginOpen(true);
     };
@@ -339,15 +397,15 @@ function Topbar({ active }: { active: DashboardShellActive }) {
 
           {showDashboardNav ? (
             <div className="col-span-2 row-start-2 min-w-0 max-w-full overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] xl:col-span-1 xl:col-start-2 xl:row-start-1 [&::-webkit-scrollbar]:hidden">
-              <DashboardNav active={active} authed={showAuthedChrome} />
+              <DashboardNav active={active} authed={authed} />
             </div>
           ) : null}
 
           <div className="col-start-2 row-start-1 flex min-w-0 flex-nowrap items-center justify-end gap-0.5 justify-self-end sm:gap-1.5 xl:col-start-3">
             {authed ? <NotificationsBell key={session?.user?.id || displayEmail} /> : null}
             <NavbarWalletBalance />
-            {showAuthedChrome ? (
-              <AccountMenu email={displayEmail} disabled={loading && !authed} pendingAccessRequests={pendingAccessRequests} />
+            {authed ? (
+              <AccountMenu controls={controls} signIn={signIn} manage={manage} email={displayEmail} disabled={loading} pendingAccessRequests={pendingAccessRequests} />
             ) : (
               <>
                 <LanguageToggle />
@@ -355,7 +413,7 @@ function Topbar({ active }: { active: DashboardShellActive }) {
                   variant="ghost"
                   size="sm"
                   className="h-11 shrink-0 px-2.5 text-sm font-medium text-slate-500 hover:text-slate-700 active:bg-slate-100"
-                  onClick={() => { setLoginResetPassword(false); setLoginOpen(true); }}
+                  onClick={() => controls.list.accounts.length ? manage() : signIn()}
                   isDisabled={loading}
                 >
                   {t("nav.login")}
@@ -367,7 +425,9 @@ function Topbar({ active }: { active: DashboardShellActive }) {
         </header>
       </div>
 
-      <LoginDialog open={loginOpen} onOpenChange={setLoginOpen} resetPassword={loginResetPassword} />
+      <AccountsDialog controls={controls} open={!!accountsOpen} close={() => setAccountsOpen(null)}
+        currentId={session?.user?.id} signIn={signIn} shouldConfirmAll={accountsOpen === "all"} />
+      <LoginDialog initialEmail={initialEmail} adding={authed && !loginResetPassword && !initialEmail} open={loginOpen} onOpenChange={setLoginOpen} resetPassword={loginResetPassword} />
     </>
   );
 }
@@ -384,6 +444,7 @@ export function AppShell({
 }) {
   const { t } = useLocaleText();
   const dashboardDataEnabled = active === "clients";
+  const login = useLoginContextKey();
   return (
     <DashboardDataProvider enabled={dashboardDataEnabled}>
       <MarketWalletBalanceProvider>
@@ -396,6 +457,7 @@ export function AppShell({
         <div className="flex min-h-dvh min-w-0 flex-col">
           <Topbar active={active} />
           <div
+            key={login}
             id="main-content"
             tabIndex={-1}
             className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5"

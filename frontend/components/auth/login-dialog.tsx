@@ -20,7 +20,7 @@ function fallbackMask(email: string) {
   return `${local[0]}${"*".repeat(Math.max(3, local.length - 1))}${domain}`;
 }
 
-export function LoginDialog({ open, onOpenChange, resetPassword = false }: { open: boolean; onOpenChange: (open: boolean) => void; resetPassword?: boolean }) {
+export function LoginDialog({ open, onOpenChange, resetPassword = false, initialEmail = "", adding = false }: { initialEmail?: string; adding?: boolean; open: boolean; onOpenChange: (open: boolean) => void; resetPassword?: boolean }) {
   const { refresh, emailLoginCompleted } = useAuth();
   const { t } = useLocaleText();
   const [step, setStep] = React.useState<"email" | "code">("email");
@@ -41,6 +41,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
   React.useEffect(() => {
     setPassword("");
     if (open) {
+      setEmail(initialEmail);
       setMode("email");
       setResetIntent(resetPassword);
       setUnavailable(false);
@@ -50,7 +51,13 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
       setChallengeIdentity(null);
       setError("");
     }
-  }, [open, resetPassword]);
+  }, [open, resetPassword, initialEmail]);
+
+  function loginError(err: unknown) {
+    if (err instanceof AuthError && err.code === "account_limit") return t("accounts.limit");
+    if (err instanceof AuthError && err.code === "accounts_changed") return t("accounts.refresh");
+    return err instanceof Error ? err.message : String(err);
+  }
 
   async function sendCode(options?: { resend?: boolean }) {
     const isResend = !!options?.resend;
@@ -68,7 +75,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
       setStep("code");
       if (isResend) setCode("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(loginError(err));
     } finally {
       sendingRef.current = false;
       if (isResend) setResending(false);
@@ -88,7 +95,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
       onOpenChange(false);
       emailLoginCompleted(result, resetIntent);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(loginError(err));
     } finally {
       verifyingRef.current = false;
       setBusy(false);
@@ -109,7 +116,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
     } catch (err) {
       const key = passwordErrorKey(err instanceof AuthError ? err.code : undefined);
       setUnavailable(err instanceof AuthError && err.code === "password_unavailable");
-      setError(key ? t(key) : err instanceof Error ? err.message : String(err));
+      setError(key ? t(key) : loginError(err));
       setPassword("");
     } finally { verifyingRef.current = false; setBusy(false); }
   }
@@ -121,7 +128,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
             {!busy && !resending ? <Modal.CloseTrigger /> : null}
             <Modal.Header>
               <div>
-                <Modal.Heading className="!text-slate-900">{isCodeStep ? t("auth.verifyTitle") : t("auth.title")}</Modal.Heading>
+                <Modal.Heading className="!text-slate-900">{isCodeStep ? t("auth.verifyTitle") : adding ? t("accounts.add") : t("auth.title")}</Modal.Heading>
                 {isCodeStep ? (
                   <p className="mt-1 text-sm text-muted-foreground">
                     {t("auth.verifySubtitle", { destination: maskedDestination || fallbackMask(email) })}
@@ -143,6 +150,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false }: { ope
               }}
             >
               <Modal.Body className="grid gap-4 !text-slate-900">
+                {adding && !isCodeStep && <p className="text-sm text-slate-600">{t("accounts.trust")}</p>}
                 {!isCodeStep ? <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label={t("auth.title")}>
                   {(["email", "password"] as const).map((item) => <button key={item} type="button" disabled={busy}
                     aria-pressed={mode === item} className={`flex-1 rounded-md px-3 py-2 text-sm ${mode === item ? "bg-white font-medium shadow-sm" : "text-slate-500"}`}

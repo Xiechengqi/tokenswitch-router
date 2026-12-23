@@ -4,17 +4,19 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Input } from "@heroui/react";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { AccountRow, useBrowserAccounts } from "@/components/auth/browser-accounts";
 import { PasswordField } from "@/components/auth/password-field";
 import {
   AuthError,
   authFetch,
   loginWithPassword,
+  readAuthState,
   requestEmailCode,
   sessionStatus,
   verifyEmailCode,
   type AuthDeviceIdentity,
 } from "@/lib/auth";
-import { passwordErrorKey } from "@/lib/password-auth";
+import { passwordErrorKey, sameLoginContext } from "@/lib/password-auth";
 
 type Target = {
   installationId: string;
@@ -29,14 +31,23 @@ type Phase = "checking" | "form" | "launching" | "rejected" | "invalid";
 
 const SUBDOMAIN = /^[a-z0-9-]{1,63}$/;
 
-async function postJson(path: string, body: object) {
+function signInErrorKey(cause: unknown) {
+  if (!(cause instanceof AuthError)) return;
+  if (cause.code === "account_limit") return "accounts.limit";
+  if (cause.code === "accounts_changed") return "accounts.refresh";
+  return passwordErrorKey(cause.code);
+}
+
+async function postJson(path: string, body: object, login: ReturnType<typeof readAuthState>) {
   const response = await authFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-  });
+  }, login);
   if (!response.ok) throw new Error("denied");
-  return response.json();
+  const data = await response.json();
+  if (!sameLoginContext(login, readAuthState())) throw new Error("login changed");
+  return data;
 }
 
 /**
@@ -50,7 +61,11 @@ export default function ClientLogin() {
   const tr = (zh: string, en: string) => (locale === "zh-CN" ? zh : en);
   const [target, setTarget] = useState<Target>();
   const [phase, setPhase] = useState<Phase>("checking");
+  const [currentId, setCurrentId] = useState<string>();
+  const [manual, setManual] = useState(false);
   const [reject, setReject] = useState(false);
+  const allowSwitch = phase === "form" && !target?.claim && !target?.password && !reject;
+  const accounts = useBrowserAccounts(allowSwitch);
   const [mode, setMode] = useState<"email" | "password">("email");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -66,13 +81,13 @@ export default function ClientLogin() {
 
   // Opens the Client with a single-use ticket posted from a top-level form,
   // which keeps the credential out of URLs and history.
-  async function launch(next: Target, first: boolean) {
+  async function launch(next: Target, first: boolean, login = readAuthState()) {
     const nonce = crypto.randomUUID();
     const grant = await postJson("/v1/auth/client-web-tickets", {
       installationId: next.installationId,
       nonce,
       kind: "console",
-    });
+    }, login);
     if (!grant.ticket || grant.origin !== expectedOrigin(next.subdomain)) {
       throw new Error("target changed");
     }
@@ -122,6 +137,7 @@ export default function ClientLogin() {
     setReject(declining);
     void (async () => {
       const status = await sessionStatus().catch(() => null);
+      setCurrentId(status?.user?.id);
       if (status?.user?.email) setEmail(status.user.email);
       // A claimed Client opens straight away for its signed-in owner. A
       // pending Client, a decline or a password change always signs in again.
@@ -148,13 +164,14 @@ export default function ClientLogin() {
   // Runs after a fresh sign-in on this page.
   async function finish() {
     if (!target) return;
+    const login = readAuthState();
     let first = false;
     try {
       const result = await postJson("/v1/auth/client-activation", {
         installationId: target.installationId,
         subdomain: target.subdomain,
         reject,
-      });
+      }, login);
       if (reject) {
         setPhase("rejected");
         return;
@@ -165,11 +182,11 @@ export default function ClientLogin() {
       // ticket; a pending Client or a decline must not continue.
       if (reject || target.claim) throw claimError;
     }
-    await launch(target, first);
+    await launch(target, first, login);
   }
 
   async function submit() {
-    if (!target || busy) return;
+    if (!target || busy || accounts.busy) return;
     setBusy(true);
     setError("");
     try {
@@ -177,9 +194,7 @@ export default function ClientLogin() {
         try {
           await loginWithPassword(address, password);
         } catch (loginError) {
-          const key = passwordErrorKey(
-            loginError instanceof AuthError ? loginError.code : undefined,
-          );
+          const key = signInErrorKey(loginError);
           setError(
             key
               ? t(key)
@@ -198,9 +213,10 @@ export default function ClientLogin() {
         await verifyEmailCode(address, code, identity);
       }
       await finish();
-    } catch {
+    } catch (cause) {
+      const key = signInErrorKey(cause);
       setError(
-        tr(
+        key ? t(key) : tr(
           "请检查邮箱、验证码和设备地址，或稍后重试。",
           "Check the email, code and Client address, then try again.",
         ),
@@ -218,6 +234,18 @@ export default function ClientLogin() {
     setCode("");
     setPassword("");
     setError("");
+  };
+
+  const canChoose = allowSwitch && !manual && !identity
+    && accounts.list.accounts.some(account => account.id !== currentId || account.expired);
+  const signIn = (address = "") => {
+    setEmail(address);
+    setManual(true);
+    setIdentity(undefined);
+    setPassword("");
+    setCode("");
+    setError("");
+    accounts.setError("");
   };
 
   const title =
@@ -278,7 +306,26 @@ export default function ClientLogin() {
                     "Only sign in to a server you installed or trust. Its administrator may read saved provider credentials.",
                   )}
             </p>
-            <form
+            {allowSwitch && accounts.error && <p role="alert" className="text-sm text-red-700">{accounts.error}</p>}
+            {canChoose ? (
+              <div className="grid min-w-0 gap-3">
+                <p className="text-sm font-medium">{t("accounts.client")}</p>
+                <div className="grid max-h-[40dvh] divide-y divide-slate-200 overflow-y-auto rounded-xl border border-slate-300 p-1">
+                  {accounts.list.accounts.map(account => (
+                    <AccountRow key={account.id} account={account} current={account.id === currentId && !account.expired}
+                      busy={accounts.busy} choose={() => accounts.choose(account, signIn, async () => {
+                        setCurrentId(account.id);
+                        setEmail(account.email);
+                        try { await launch(target, false); }
+                        catch { accounts.setError(t("accounts.denied")); }
+                      })} />
+                  ))}
+                </div>
+                <Button variant="outline" className="h-11" isDisabled={accounts.busy} onPress={() => signIn()}>
+                  {t("accounts.other")}
+                </Button>
+              </div>
+            ) : <form
               className="grid gap-3"
               onSubmit={(event) => {
                 event.preventDefault();
@@ -382,10 +429,11 @@ export default function ClientLogin() {
                 {busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
                 {submitLabel}
               </Button>
-              {!target.password && (
+            </form>}
+            {!target.password && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || accounts.busy}
                   className="justify-self-center text-xs text-slate-500 underline-offset-4 hover:text-slate-800 hover:underline disabled:opacity-50"
                   onClick={() => {
                     setReject(!reject);
@@ -397,7 +445,6 @@ export default function ClientLogin() {
                     : tr("不是我安装的？", "Didn't install this Client?")}
                 </button>
               )}
-            </form>
           </>
         )}
       </section>

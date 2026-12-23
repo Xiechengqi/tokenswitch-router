@@ -193,7 +193,7 @@ pub(crate) fn inherit_login(conn: &Connection, from: &str, to: &str) -> Result<(
         params![from, to],
     )
     .map_err(|e| AppError::Internal(format!("inherit primary authentication failed: {e}")))?;
-    Ok(())
+    browser_accounts::follow_rotation(conn, from, to)
 }
 
 pub(crate) fn session_state(conn: &Connection, id: &str) -> Result<PasswordState, AppError> {

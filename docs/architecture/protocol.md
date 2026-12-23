@@ -126,9 +126,27 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 成功返回与验证码验证相同的用户和 Session token 字段（不创建／返回 API Token），并增加 `password: { hasPassword, version, canResetWithoutPassword, loginEventId }`。`session/me`、验证码验证和 refresh 也返回当前用户自己的该状态。未知用户和未设密码返回相同的 `401 password_unavailable`；已设密码但密码错误、账号禁用或邮箱未验证返回 `401 password_invalid`。
 
-`PUT /v1/auth/password` 接收 `newPassword`、可选 `currentPassword` 和 `expectedVersion`。只接受当前有效 Session 显式 Bearer，校验浏览器 Origin，不允许 Cookie／API Token／开发模式替代。最近真实邮箱验证在 10 分钟内时无需旧密码，否则必须提供旧密码；首次设置必须有最近邮箱证明。旧密码错误和证明不足分别为 `403 password_current_invalid`／`403 password_email_required`，不当作全局 Session 401。并发凭据变更为 `409 password_changed`。尝试过量为 `429`，计算繁忙为 `503 password_busy`。
+`PUT /v1/auth/password` 接收 `newPassword` 和 `expectedVersion`。只接受当前有效 Session 显式 Bearer，校验浏览器 Origin，不允许 Cookie／API Token／开发模式替代。网页设置或修改密码均无需提交当前密码。并发凭据变更为 `409 password_changed`。尝试过量为 `429`，计算繁忙为 `503 password_busy`。
 
 凭据更新原子提升用户 `auth_version` 并撤销全部旧 Session；网页更新返回替换 Session。CLI 更新不返回用户 Session。refresh 继承原认证方式、邮箱验证时间和 login event，不延长邮箱证明，也不能通过 rotation grace 恢复改密前的会话。历史 Session 的认证方式为 `legacy`，邮箱证明为空。CLI、限流与运维见 [密码登录文档](password-authentication.md)。
+
+#### 浏览器账号管理
+
+迁移 0183 新增 `router_browser_accounts`。同一 Router 主机、浏览器 Cookie 和签名设备最多关联 10 个用户，同一时刻至多一个活动账号。网页只在原有 `tokenswitch_router_auth_v2` 中保存当前账号的令牌和设备密钥。服务端保存账号列表 Cookie 的哈希，以及指向各登录会话的引用。生产 Cookie 为 `__Host-tokenswitch_router_accounts`，使用 `Path=/`、HttpOnly、Secure 和 SameSite=Strict，不设置 Domain。localhost 使用 `tokenswitch_router_accounts` 并省略 Secure。有效期沿用刷新期限，成功登录、切换或匹配活动会话的刷新与改密可续期。
+
+网页通过 `x-router-account-proof` 发送 JSON 对象，字段为 `authDeviceId`、`timestampMs`、`nonce`、`signature`、`revision`。沿用第 3 节签名格式，payload 固定按 `{"revision":"…","target":"…"}` 顺序紧凑序列化。只接受有效 browser 设备，时钟允许偏差 60 秒，成功请求的 nonce 不可重用。写操作要求 Router 同源 Origin，并提交最近一次列表的 revision。浏览器对切换、登录、退出、刷新和改密共用 Web Lock。
+
+| 请求 | action | target | 成功结果 |
+| --- | --- | --- | --- |
+| `GET /v1/auth/accounts` | `auth_accounts_list` | 空字符串，revision 也为空 | `{revision, accounts: [{id, email, active, expired}]}`，无列表 Cookie 时返回空列表 |
+| `POST /v1/auth/email/verify-code` 或 `POST /v1/auth/password/login` | `auth_accounts_login` | 规范化邮箱 | 交互登录成功后加入列表，返回原登录结果 |
+| `POST /v1/auth/accounts/switch`，正文 `{"id":"…"}` | `auth_accounts_switch` | 目标用户 ID | 新的登录会话与令牌 |
+| `DELETE /v1/auth/accounts/:id` | `auth_accounts_remove` | 目标用户 ID | 移除后的列表 |
+| `POST /v1/auth/accounts/logout-all` | `auth_accounts_logout_all` | 空字符串 | 空列表，清除会话和账号列表 Cookie |
+
+交互登录的附加签名为可选项，旧客户端保留原有流程。首次添加时可以迁移同一设备显式提交的有效旧会话 Bearer。列表写入按版本串行校验，冲突返回 `409 accounts_changed`，超过上限返回 `409 account_limit`，目标需要重新登录时返回 `409 account_expired`。列表响应不包含会话令牌，禁止缓存。
+
+切走时立即作废该次登录的访问令牌、刷新令牌、并发轮换宽限和旧窗口授权。切回时校验原刷新期限、用户状态及凭据版本，签发新会话并继承原始认证时间和登录事件。过期或撤销的记录可在清理前短期提供邮箱提示，通常保留至失效后七天。移除当前账号后保持未登录。普通 `POST /v1/auth/session/logout` 只退出对应登录。上述操作不变更账号的 API Token、Share 或租约。
 
 ### 3.3 Client Web 窗口登录
 
@@ -143,6 +161,8 @@ Client 的所有网页登录都在 Router 主站 `/client-login/` 完成，Route
 - `/?verify-password=1`（旧 Client 的改密入口），附 `password=1`。
 
 登录页对用户只呈现"登录 Client"。首次登录即认领：主站 `POST /v1/auth/client-activation` 检查同源请求、设备会话、10 分钟内在本站完成的交互登录（邮箱验证码或 Router 密码，`auth_method ∈ {email,password}` 且 `authenticated_at` 新鲜）、安装 ID、当前子域名、归属邮箱和租约。仅凭旧会话不能认领，所以待认领节点总要重新登录。已认领节点在主站已登录时直接签发票据进入。页面底部的"不是我安装的？"与注册邮件中的 `reject=1` 链接进入拒绝模式，登录后关闭隧道并锁定本次安装身份。登录完成后，主站通过表单 POST 将一次性票据交给对应子域名的 `/web-api/auth/router-launch`，Client 在内存中兑换窗口凭据；刷新页面或 Router 重启后经由登录页重新进入。
+
+已认领的 Client 如果当前账号无法取得窗口票据，登录页可显示此浏览器已保存的其他账号。切换后重新向 Router 申请 Client 票据，仍由 Router 验证归属或租约。首次认领、拒绝安装和旧 Client 密码管理页面不提供快切。通过快切签发的会话标记为 `auth_method=account_switch`，即使原认证时间仍在十分钟内，也不能用于认领或拒绝。后续令牌刷新保留该标记。
 
 新 Client 没有本机密码，也不在自身页面提供邮箱验证码或 API Token 登录。旧 Client 的本机密码仍按原规则工作：`/web-api/auth/password/set` 需要已激活的 Owner 会话或当前有效的 Client Web 密码会话，租户不能管理宿主密码。换绑需要原归属匹配、安装签名和新邮箱的验证码或有效会话。安装邮件不包含密码或 API Key。
 

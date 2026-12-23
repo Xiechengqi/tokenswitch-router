@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AuthError,
+  authFetch,
   readAuthState,
+  syncLoginRequests,
   updateLoginPassword,
   type AuthState,
 } from "./auth";
@@ -165,5 +167,78 @@ test("password updates send only two-field form data and its version, never an o
       });
     };
     await updateLoginPassword("valid6", 3);
+  });
+});
+
+for (const status of [200, 401]) {
+  test(`ordinary requests discard a ${status} after an account switch without replaying writes`, async () => {
+    await withAuthEnvironment(async setState => {
+      const calls: string[] = [];
+      globalThis.fetch = async (_url, options) => {
+        calls.push(new Headers(options?.headers).get("authorization") ?? "");
+        setState({ ...initial, email: "b@example.test", loginEpoch: "b", accessToken: "b-access" });
+        return Response.json({}, { status });
+      };
+      await assert.rejects(
+        authFetch("/v1/test-only", { method: "POST", body: "{}" }),
+        (error: unknown) => status === 401
+          ? error instanceof AuthError && error.code === "password_session_changed"
+          : error instanceof DOMException && error.name === "AbortError",
+      );
+      assert.deepEqual(calls, ["Bearer original-access"]);
+      assert.equal(readAuthState().email, "b@example.test");
+    });
+  });
+}
+
+test("ordinary reads may retry a rotation within the same login", async () => {
+  await withAuthEnvironment(async setState => {
+    const calls: string[] = [];
+    globalThis.fetch = async (_url, options) => {
+      calls.push(new Headers(options?.headers).get("authorization") ?? "");
+      setState({ ...initial, accessToken: "rotated", refreshToken: "replacement" });
+      return Response.json({}, { status: calls.length === 1 ? 401 : 200 });
+    };
+    assert.equal((await authFetch("/v1/test-only")).status, 200);
+    assert.deepEqual(calls, ["Bearer original-access", "Bearer rotated"]);
+  });
+});
+
+test("an expired bearer never falls back to the browser cookie after a failed refresh", async () => {
+  await withAuthEnvironment(async setState => {
+    setState({ ...initial, expiresAt: "2000-01-01T00:00:00Z" });
+    const calls: string[] = [];
+    globalThis.fetch = async input => {
+      calls.push(String(input));
+      return new Response(null, { status: 503 });
+    };
+    assert.equal((await authFetch("/private", { method: "POST" })).status, 401);
+    assert.deepEqual(calls, ["/v1/auth/session/refresh"]);
+  });
+});
+
+test("a switch cancels in-flight response bodies, while token rotation keeps them open", async () => {
+  await withAuthEnvironment(async setState => {
+    syncLoginRequests(initial);
+    const caller = new AbortController();
+    let stream: AbortSignal | undefined;
+    globalThis.fetch = async (_url, options) => {
+      stream = options?.signal ?? undefined;
+      return Response.json({});
+    };
+    await authFetch("/private-stream", { signal: caller.signal });
+    syncLoginRequests({ ...initial, accessToken: "rotated" });
+    assert.equal(stream?.aborted, false);
+    setState({ ...initial, loginEpoch: "other", email: "b@example.test" });
+    // Another tab already wrote the new login. This tab's storage event
+    // has yet to run, so the old UI cannot authorize work with it.
+    await assert.rejects(authFetch("/old-form", { method: "POST" }), { name: "AbortError" });
+    syncLoginRequests(readAuthState());
+    assert.equal(stream?.aborted, true);
+    assert.equal(caller.signal.aborted, false);
+    await authFetch("/another-stream", { signal: caller.signal });
+    assert.equal(stream?.aborted, false);
+    caller.abort();
+    assert.equal(stream?.aborted, true);
   });
 });

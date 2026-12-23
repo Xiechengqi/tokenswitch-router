@@ -54,7 +54,11 @@ mod tests {
 }
 
 impl AppStore {
-    pub(crate) async fn issue_browser_cookie(&self, access: &str) -> Result<String, AppError> {
+    pub(crate) async fn issue_browser_cookie(
+        &self,
+        access: &str,
+        accounts_cookie: Option<&str>,
+    ) -> Result<(String, bool), AppError> {
         let conn = self.conn.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -62,6 +66,17 @@ impl AppStore {
         let session = get_session_by_access_hash(&tx, &hash_token(access))?
             .filter(|s| s.access_expires_at > Utc::now())
             .ok_or_else(|| AppError::Unauthorized("login session expired".into()))?;
+        // Only this browser's matching active login can extend its list cookie.
+        let renew_accounts = if let Some(secret) = accounts_cookie {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM router_browser_accounts
+                  WHERE browser_hash=?1 AND session_id=?2 AND active=1)",
+                params![hash_token(secret), session.session_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
         let cookie = format!("browser_{}", generate_secret(48));
         tx.execute(
             "DELETE FROM router_browser_sessions WHERE session_id=?1 OR expires_at<=?2",
@@ -73,7 +88,7 @@ impl AppStore {
             .map_err(|e| AppError::Internal(format!("issue browser credential failed: {e}")))?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit browser credential failed: {e}")))?;
-        Ok(cookie)
+        Ok((cookie, renew_accounts))
     }
 
     pub(crate) async fn resolve_browser_session(
@@ -91,24 +106,38 @@ impl AppStore {
         Ok(session)
     }
 
-    pub(crate) async fn revoke_browser_session(&self, cookie: &str) -> Result<(), AppError> {
+    pub(crate) async fn logout_browser(
+        &self,
+        access: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<bool, AppError> {
         let conn = self.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| AppError::Internal(format!("begin browser logout failed: {e}")))?;
-        tx.execute(
-            "UPDATE user_sessions SET revoked_at=COALESCE(revoked_at,?2),rotated_at=NULL
-            WHERE id IN(SELECT session_id FROM router_browser_sessions WHERE cookie_hash=?1)",
-            params![hash_token(cookie), Utc::now().to_rfc3339()],
-        )
-        .map_err(|e| AppError::Internal(format!("revoke browser session failed: {e}")))?;
-        tx.execute(
-            "DELETE FROM router_browser_sessions WHERE cookie_hash=?1",
-            params![hash_token(cookie)],
-        )
-        .map_err(|e| AppError::Internal(format!("remove browser credential failed: {e}")))?;
-        tx.commit()
-            .map_err(|e| AppError::Internal(format!("commit browser logout failed: {e}")))
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let by_cookie: Option<String> = tx
+            .query_row(
+                "SELECT b.session_id FROM router_browser_sessions b
+                 JOIN user_sessions s ON s.id=b.session_id
+                 WHERE b.cookie_hash=?1 AND s.revoked_at IS NULL
+                   AND julianday(b.expires_at)>julianday('now')",
+                params![cookie.map(hash_token)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(access) = access {
+            tx.query_row(
+                "SELECT id FROM user_sessions WHERE access_token_hash=?1 AND revoked_at IS NULL",
+                params![hash_token(access)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        } else {
+            by_cookie.clone()
+        };
+        if let Some(id) = &id {
+            browser_accounts::logout(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(by_cookie.is_none() || by_cookie == id)
     }
 
     pub(crate) async fn resolved_session_status(

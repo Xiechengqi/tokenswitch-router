@@ -134,6 +134,8 @@ pub(super) fn decide(
 pub(super) fn recent(c: &Connection, sid: &str) -> Result<bool, AppError> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE id=?1
+         AND revoked_at IS NULL AND julianday(access_expires_at)>julianday('now')
+         AND julianday(refresh_expires_at)>julianday('now')
          AND auth_method IN ('email','password')
          AND julianday(authenticated_at) BETWEEN julianday('now','-10 minutes')
          AND julianday('now','+5 seconds'))",

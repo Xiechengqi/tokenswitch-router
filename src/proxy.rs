@@ -9104,6 +9104,7 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | crate::ingress_context::INGRESS_BODY_LIMIT_HEADER
                 | "x-client-binding"
                 | "x-client-operation"
+                | "x-router-account-proof"
                 | crate::store::client_web_sessions::WINDOW_HEADER
         )
 }
@@ -9130,6 +9131,7 @@ mod credential_boundary_tests {
 
     #[test]
     fn all_tunnel_forwarders_strip_browser_credentials_in_both_directions() {
+        assert!(is_internal_share_context_header("x-router-account-proof"));
         assert!(is_internal_share_context_header(
             crate::store::client_web_sessions::WINDOW_HEADER
         ));

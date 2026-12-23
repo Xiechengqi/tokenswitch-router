@@ -3,6 +3,7 @@
 import * as React from "react";
 import { onlineRequest } from "@/lib/online-client-market";
 import { authFetch, readAuthState } from "@/lib/auth";
+import { loginContextKey } from "@/lib/password-auth";
 import type { ConsoleWindowKind } from "./client-console-manager";
 
 export function useClientFrame(
@@ -23,24 +24,26 @@ export function useClientFrame(
     setSrc(target.toString());
     const origin = target.origin;
     let active = true;
+    const login = readAuthState();
+    const current = () => active && loginContextKey(login) === loginContextKey(readAuthState());
     let handshakeSeen = false;
     let expectedNonce = "";
     report?.("waiting");
     const milestones = new Set<string>();
     const milestone = (event: "ready" | "provider" | "load_failed") => {
-      if (!report || milestones.has(event)) return;
+      if (!current() || !report || milestones.has(event)) return;
       milestones.add(event);
       void onlineRequest("leases/" + encodeURIComponent(clientId) + "/onboarding", "POST", { event }).catch(() => {});
     };
     const fail = () => {
+      if (!current()) return;
       report?.("failed");
       milestone("load_failed");
     };
     const timeout = window.setTimeout(fail, 15_000);
-    let login = readAuthState();
     const pending = new Map<string, Promise<unknown>>();
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== frameRef.current?.contentWindow || event.origin !== origin) return;
+      if (event.source !== frameRef.current?.contentWindow || event.origin !== origin || !current()) return;
       if (expectedNonce && event.data?.nonce === expectedNonce && event.data.leaseId === clientId) {
         if (event.data.type === "cc-client-workspace-provider") milestone("provider");
         if (event.data.type === "cc-client-workspace-ready") {
@@ -62,9 +65,9 @@ export function useClientFrame(
           const response = await authFetch("/v1/auth/client-web-tickets", {
             method: "POST", headers: { "content-type": "application/json" },
             body: JSON.stringify({ installationId: clientId, kind, nonce }),
-          });
+          }, login);
           const data = response.ok ? await response.json() : null;
-          if (active && event.source === frameRef.current?.contentWindow) {
+          if (current() && event.source === frameRef.current?.contentWindow) {
             if (data?.origin !== origin || !data.ticket) fail();
             else if (!supportsReady) {
               clearTimeout(timeout);
@@ -76,18 +79,19 @@ export function useClientFrame(
             }, origin);
           }
         } catch {
-          if (active) fail();
-          if (active) frameRef.current?.contentWindow?.postMessage({ type: "cc-client-login-ticket", nonce, kind, ticket: null }, origin);
+          if (!current()) return;
+          fail();
+          frameRef.current?.contentWindow?.postMessage({ type: "cc-client-login-ticket", nonce, kind, ticket: null }, origin);
         } finally { pending.delete(nonce); }
       })();
       pending.set(nonce, request);
     };
     const onAuthChanged = () => {
-      const next = readAuthState();
-      if (login.email !== next.email || login.loginEpoch !== next.loginEpoch || (!!login.accessToken && !next.accessToken)) {
+      if (active && !current()) {
+        active = false;
+        clearTimeout(timeout);
         frameRef.current?.contentWindow?.postMessage({ type: "cc-client-login-reset" }, origin);
       }
-      login = next;
     };
     globalThis.window.addEventListener("message", onMessage);
     globalThis.window.addEventListener("router-auth-changed", onAuthChanged);

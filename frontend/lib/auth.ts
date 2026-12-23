@@ -3,7 +3,7 @@
 import { isFinancialWrite, signedFinancialFetch } from "@/lib/financial-auth";
 
 import type { AuthResult, SessionStatus } from "@/lib/types";
-import { sameLoginContext } from "@/lib/password-auth";
+import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 
 const AUTH_KEY = "tokenswitch_router_auth_v2";
 const PROTOCOL_EPOCH = "namespace-flat-1";
@@ -14,6 +14,7 @@ const FALLBACK_REFRESH_RECHECK_MS = 200;
 
 let accessTokenRefresh: Promise<boolean> | null = null;
 let authDeviceIdentityInitialization: Promise<AuthDeviceIdentity> | null = null;
+let loginRequests: { key: string; controller: AbortController } | undefined;
 
 export type AuthState = {
   authDeviceId?: string | null;
@@ -275,7 +276,7 @@ export async function signAuthPayload(action: string, payload: Record<string, un
   return signAuthPayloadWithIdentity(identity, action, payload);
 }
 
-export function authBearerHeaders() {
+export function authBearerHeaders(): Record<string, string> {
   const state = readAuthState();
   return state.accessToken ? { Authorization: `Bearer ${state.accessToken}` } : {};
 }
@@ -410,55 +411,102 @@ function checkLoginContext(expected: AuthState | undefined, current = readAuthSt
   }
 }
 
-export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}, expectedContext?: AuthState) {
+/** Called by the root AuthProvider on local and cross-tab auth changes.
+ * Aborting fetch also cancels response bodies still being read or streamed. */
+export function syncLoginRequests(state: AuthState) {
+  const key = loginContextKey(state);
+  if (loginRequests?.key === key) return;
+  const previous = loginRequests;
+  loginRequests = { key, controller: new AbortController() };
+  previous?.controller.abort();
+}
+
+export function authFetch(input: RequestInfo | URL, init: RequestInit = {}, expectedContext?: AuthState) {
+  return fetchForLogin(input, init, expectedContext, refreshAccessToken);
+}
+
+async function fetchForLogin(
+  input: RequestInfo | URL, init: RequestInit, expectedContext: AuthState | undefined,
+  refresh: () => Promise<boolean>,
+) {
   let state = readAuthState();
-  if (isFinancialWrite(input, init)) expectedContext ||= state;
-  checkLoginContext(expectedContext, state);
+  // A new account must never inherit a request, even on the ordinary 401
+  // retry path. Rotation within a login keeps the same epoch.
+  const context = expectedContext ?? state;
+  const send = async (token: string | null) => {
+    checkLoginContext(context);
+    // Storage can change before this tab receives the corresponding event.
+    // Its old UI must not submit work as the new user during that interval.
+    if (loginRequests && loginRequests.key !== loginContextKey(context)) {
+      throw new DOMException("Sign-in changed", "AbortError");
+    }
+    const active = loginRequests?.controller.signal;
+    const caller = init.signal || (input instanceof Request ? input.signal : undefined);
+    const signal = active && caller ? AbortSignal.any([active, caller]) : active || caller;
+    const result = await requestWithAccessToken(input, signal ? { ...init, signal } : init, token);
+    const current = readAuthState();
+    // Discard late responses before any private data reaches the new account.
+    if (result.status !== 401 && (!sameLoginContext(context, current) || (context.accessToken && !current.accessToken))) {
+      throw new DOMException("Sign-in changed", "AbortError");
+    }
+    checkLoginContext(context, current);
+    return result;
+  };
+  checkLoginContext(context, state);
   if (accessTokenExpiresSoon(state)) {
-    await refreshAccessToken();
+    await refresh();
     state = readAuthState();
-    checkLoginContext(expectedContext, state);
+    checkLoginContext(context, state);
   }
 
   const attemptedAccessToken = bearerTokenForRequest(state);
-  const response = await requestWithAccessToken(input, init, attemptedAccessToken);
+  if (context.accessToken && !attemptedAccessToken) {
+    // An expired Bearer must not silently fall back to a newly issued cookie.
+    return new Response(null, { status: 401 });
+  }
+  const response = await send(attemptedAccessToken);
   if (response.status !== 401) return response;
 
-  checkLoginContext(expectedContext);
+  checkLoginContext(context);
   let currentAccessToken = bearerTokenForRequest(readAuthState());
   if (currentAccessToken && currentAccessToken !== attemptedAccessToken) {
-    return requestWithAccessToken(input, init, currentAccessToken);
+    return send(currentAccessToken);
   }
 
-  const refreshed = await refreshAccessToken();
-  checkLoginContext(expectedContext);
+  const refreshed = await refresh();
+  checkLoginContext(context);
   if (refreshed) {
     currentAccessToken = bearerTokenForRequest(readAuthState());
-    if (currentAccessToken) return requestWithAccessToken(input, init, currentAccessToken);
+    if (currentAccessToken) return send(currentAccessToken);
   }
 
   // Another tab may have completed token rotation while this tab's refresh was rejected.
   currentAccessToken = bearerTokenForRequest(readAuthState());
   if (currentAccessToken && currentAccessToken !== attemptedAccessToken) {
-    return requestWithAccessToken(input, init, currentAccessToken);
+    return send(currentAccessToken);
   }
-  return requestWithAccessToken(input, init, null);
+  return response;
 }
 
-
 export async function sessionStatus(): Promise<SessionStatus> {
-  const response = await authFetch("/v1/auth/session/me");
+  const started = readAuthState();
+  const response = await authFetch("/v1/auth/session/me", { cache: "no-store" }, started);
   if (!response.ok) return { authenticated: false, isAdmin: false };
-  return response.json();
+  const session = await response.json();
+  checkLoginContext(started);
+  return session;
 }
 
 export async function logoutSession() {
-  const headers = new Headers();
-  Object.entries(authBearerHeaders()).forEach(([key, value]) => headers.set(key, value));
-  await fetch("/v1/auth/session/logout", {
-    method: "POST",
-    headers,
-  }).catch(() => undefined);
+  const started = readAuthState();
+  await accountWrite(started, async () => {
+    const response = await fetch("/v1/auth/session/logout", {
+      method: "POST", headers: authBearerHeaders(),
+    });
+    if (!response.ok) throw new AuthError("Sign-out failed");
+    checkLoginContext(started);
+    clearSessionTokens();
+  });
 }
 
 async function requestEmailCodeWithIdentity(
@@ -491,16 +539,129 @@ export async function requestEmailCode(email: string) {
   }
 }
 
+export type BrowserAccount = {
+  id: string;
+  email: string;
+  active: boolean;
+  expired: boolean;
+};
+
+export type BrowserAccounts = { revision: string; accounts: BrowserAccount[] };
+
+export const BROWSER_ACCOUNT_LIMIT = 10;
+const accountsPath = "/v1/auth/accounts";
+
+// Signed operations use the same device and cross-tab lock as session refresh.
+// A server revision also fences other tabs in browsers without Web Locks.
+async function accountWrite<T>(started: AuthState, run: () => Promise<T>) {
+  const guarded = () => {
+    checkLoginContext(started);
+    return run();
+  };
+  return typeof navigator !== "undefined" && navigator.locks
+    ? navigator.locks.request(AUTH_REFRESH_LOCK_NAME, guarded)
+    : guarded();
+}
+
+async function accountHeaders(
+  identity: AuthDeviceIdentity,
+  action: "list" | "login" | "switch" | "remove" | "logout_all",
+  revision = "",
+  target = "",
+) {
+  const signed = await signAuthPayloadWithIdentity(identity, "auth_accounts_" + action, { revision, target });
+  return { "x-router-account-proof": JSON.stringify({ ...signed, revision }) };
+}
+
+async function accountResult(response: Response) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new AuthError(data.message || "Account request failed", data.code);
+  return data;
+}
+
+export async function getBrowserAccounts(
+  identity = authDeviceIdentityFromState(readAuthState()),
+): Promise<BrowserAccounts> {
+  if (!identity) return { revision: "", accounts: [] };
+  const started = readAuthState();
+  const response = await fetch(accountsPath, {
+    cache: "no-store", mode: "same-origin", headers: await accountHeaders(identity, "list"),
+  });
+  const data = await accountResult(response);
+  checkLoginContext(started);
+  return Array.isArray(data.accounts) && typeof data.revision === "string"
+    ? data : { revision: "", accounts: [] };
+}
+
+async function interactiveLogin(
+  path: string, body: object, email: string, identity: AuthDeviceIdentity, started: AuthState,
+) {
+  // Migrate the current single-account login with a live Bearer. Refresh uses
+  // the same cross-tab lock, so finish it before entering accountWrite.
+  if (accessTokenExpiresSoon(started)) await refreshAccessToken();
+  return accountWrite(started, async () => {
+    const { revision, accounts } = await getBrowserAccounts(identity);
+    const target = email.trim().toLowerCase();
+    if (accounts.length >= BROWSER_ACCOUNT_LIMIT && !accounts.some(account => account.email === target)) {
+      throw new AuthError("Browser account limit reached", "account_limit");
+    }
+    const proof = await accountHeaders(identity, "login", revision, target);
+    checkLoginContext(started);
+    const response = await fetch(path, {
+      method: "POST", mode: "same-origin",
+      headers: { "Content-Type": "application/json", ...authBearerHeaders(), ...proof },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new AuthError(data.message || "Login failed",
+      data.code || (response.status === 429 ? "password_rate_limited" : undefined));
+    return acceptAuthResult(data, identity, started);
+  });
+}
+
+export async function switchBrowserAccount(account: BrowserAccount, revision: string) {
+  const started = readAuthState();
+  return accountWrite(started, async () => {
+    const identity = await ensureAuthDeviceIdentity();
+    const headers = await accountHeaders(identity, "switch", revision, account.id);
+    checkLoginContext(started);
+    const result: AuthResult = await accountResult(await fetch(accountsPath + "/switch", {
+      method: "POST", mode: "same-origin", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: account.id }),
+    }));
+    if (result.user?.id !== account.id) throw new AuthError("Unexpected account response", "accounts_changed");
+    return acceptAuthResult(result, identity, started);
+  });
+}
+
+export async function forgetBrowserAccount(list: BrowserAccounts, account?: BrowserAccount): Promise<BrowserAccounts> {
+  const started = readAuthState();
+  if (account && list.accounts.find(item => item.id === account.id)?.active !== account.active) {
+    throw new AuthError("The browser accounts changed", "accounts_changed");
+  }
+  return accountWrite(started, async () => {
+    const identity = await ensureAuthDeviceIdentity();
+    const headers = await accountHeaders(identity, account ? "remove" : "logout_all", list.revision, account?.id);
+    checkLoginContext(started);
+    const path = account ? "/" + encodeURIComponent(account.id) : "/logout-all";
+    const next: BrowserAccounts = await accountResult(await fetch(accountsPath + path, {
+      method: account ? "DELETE" : "POST", mode: "same-origin", headers,
+    }));
+    checkLoginContext(started);
+    if (!account || account.active) clearSessionTokens();
+    if ((account && !account.active) || !started.accessToken) {
+      // Inactive removal and signing out all from the signed-out chooser can
+      // leave AUTH_KEY unchanged. Notify other tabs without sending identities.
+      localStorage.setItem("tokenswitch_router_accounts_changed", crypto.randomUUID());
+    }
+    return next;
+  });
+}
+
 export async function verifyEmailCode(email: string, code: string, identity: AuthDeviceIdentity): Promise<AuthResult> {
   const started = readAuthState();
-  const response = await fetch("/v1/auth/email/verify-code", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, code, authDeviceId: identity.authDeviceId }),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.message || `verify failed (${response.status})`);
-  return acceptAuthResult(data, identity, started);
+  return interactiveLogin("/v1/auth/email/verify-code",
+    { email, code, authDeviceId: identity.authDeviceId }, email, identity, started);
 }
 
 export class AuthError extends Error {
@@ -522,13 +683,8 @@ async function loginWithPasswordIdentity(email: string, password: string, identi
   checkLoginContext(started);
   const signed = await signAuthPayloadWithIdentity(identity, "auth_password_login", { email, password });
   checkLoginContext(started);
-  const response = await fetch("/v1/auth/password/login", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password, ...signed }),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new AuthError(data.message || "Password login failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined));
-  return acceptAuthResult(data, identity, started);
+  return interactiveLogin("/v1/auth/password/login",
+    { email, password, ...signed }, email, identity, started);
 }
 
 export async function loginWithPassword(email: string, password: string): Promise<AuthResult> {
@@ -547,11 +703,15 @@ export async function loginWithPassword(email: string, password: string): Promis
 
 export async function updateLoginPassword(newPassword: string, expectedVersion: number): Promise<AuthResult> {
   const started = readAuthState();
-  const response = await authFetch("/v1/auth/password", {
-    method: "PUT", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ newPassword, expectedVersion }),
-  }, started);
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new AuthError(data.message || "Password update failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined));
-  return acceptAuthResult(data, undefined, started);
+  return accountWrite(started, async () => {
+    // The response replaces the session cookie. Serialize it with account
+    // changes, refreshing inside the lock without trying to acquire it twice.
+    const response = await fetchForLogin("/v1/auth/password", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ newPassword, expectedVersion }),
+    }, started, () => refreshSessionWithState(readAuthState(), typeof navigator !== "undefined" && !!navigator.locks));
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new AuthError(data.message || "Password update failed", data.code || (response.status === 429 ? "password_rate_limited" : undefined));
+    return acceptAuthResult(data, undefined, started);
+  });
 }

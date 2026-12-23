@@ -2,14 +2,14 @@
 
 import * as React from "react";
 import {
-  clearSessionTokens,
   ensureAuthDeviceIdentity,
   logoutSession,
   readAuthState,
   sessionStatus,
+  syncLoginRequests,
 } from "@/lib/auth";
 import type { AuthResult, SessionStatus } from "@/lib/types";
-import { sameLoginContext, shouldPromptForPassword } from "@/lib/password-auth";
+import { loginContextKey, shouldPromptForPassword } from "@/lib/password-auth";
 import { PasswordDialog } from "./password-dialog";
 import { FinancialConfirmDialog } from "./financial-confirm-dialog";
 
@@ -55,12 +55,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   React.useEffect(() => {
     void refresh().catch(() => undefined);
+    let login = readAuthState();
+    syncLoginRequests(login);
     const handler = () => {
+      const next = readAuthState();
+      syncLoginRequests(next);
+      if (loginContextKey(next) !== loginContextKey(login) && (login.email !== next.email || !next.accessToken)) {
+        setSession(null);
+        setLoading(true);
+        setPasswordTarget(null);
+      }
+      login = next;
       void refresh().catch(() => undefined);
     };
     window.addEventListener("router-auth-changed", handler);
     const storageHandler = (event: StorageEvent) => {
-      if (event.key === "tokenswitch_router_auth_v2") handler();
+      if (event.key === null || event.key === "tokenswitch_router_auth_v2") handler();
     };
     window.addEventListener("storage", storageHandler);
     return () => {
@@ -71,15 +81,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const logout = React.useCallback(async () => {
-    const started = readAuthState();
-    refreshGeneration.current++;
     setPasswordTarget(null);
     await logoutSession();
-    if (sameLoginContext(started, readAuthState())) {
-      clearSessionTokens();
-      await refresh();
-    }
-  }, [refresh]);
+  }, []);
 
   const emailLoginCompleted = React.useCallback(
     (result: AuthResult, resetIntent = false) => {
@@ -117,7 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
-      <FinancialConfirmDialog onPasswordRequired={openPasswordSettings} />
+      <FinancialConfirmDialog key={session?.user?.id} onPasswordRequired={openPasswordSettings} />
       <PasswordDialog
         open={passwordSettingsOpen}
         onOpenChange={(open) => {

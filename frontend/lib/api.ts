@@ -2133,8 +2133,11 @@ export async function downloadChatImage(shareId: string, requestId: string, call
   if (!caller || caller.toLowerCase() !== started.email?.toLowerCase() ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) return false;
   const response = await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/chat-images/${encodeURIComponent(requestId)}`,
-    { cache: "no-store", redirect: "error" }, started);
-  if (response.status === 404 || response.status === 410) return false;
+    { cache: "no-store", redirect: "error" }, started).catch(error => {
+      if (!sameLoginContext(started, readAuthState())) return null;
+      throw error;
+    });
+  if (!response || response.status === 404 || response.status === 410) return false;
   if (!response.ok) throw new Error("Download unavailable");
   const blob = await response.blob();
   const current = readAuthState();

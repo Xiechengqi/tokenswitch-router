@@ -33,11 +33,12 @@ const server = createServer(async (request, response) => {
       ".ttf": "font/ttf",
       ".woff2": "font/woff2",
     };
+    const data = await readFile(path);
     response.writeHead(200, {
       "Content-Type": types[extname(path)] || "application/octet-stream",
       "Cache-Control": "no-store",
     });
-    response.end(await readFile(path));
+    response.end(data);
   } catch {
     response.writeHead(404).end();
   }
@@ -66,7 +67,8 @@ try {
     headless: true,
     args: ["--no-sandbox"],
   });
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -96,6 +98,25 @@ try {
   let publicKey = pair.publicKey;
   let holdNextSession = false;
   let releaseSession;
+  let heldRequest;
+  let saved = [];
+  let revision = "";
+  let expiredId;
+  const accounts = () => ({
+    revision,
+    accounts: saved.map(({ id, email }) => ({
+      id, email, active: actor?.id === id, expired: id === expiredId,
+    })),
+  });
+  const proof = (route, action, target = "") => {
+    const signed = JSON.parse(route.request().headers()["x-router-account-proof"]);
+    const expected = action === "list" ? "" : revision;
+    assert.equal(signed.revision, expected);
+    const payload = JSON.stringify({ revision: expected, target });
+    const canonical = ["namespace-flat-1", signed.authDeviceId, "auth_accounts_" + action,
+      payload, signed.timestampMs, signed.nonce].join("\n");
+    assert.ok(verifySignature(null, Buffer.from(canonical), publicKey, Buffer.from(signed.signature, "base64")));
+  };
   const json = (route, body, status = 200) =>
     route.fulfill({
       status,
@@ -110,9 +131,36 @@ try {
     expiresAt: "2099-01-01T00:00:00Z",
     refreshExpiresAt: "2099-02-01T00:00:00Z",
   });
-  await page.route("**/v1/**", async (route) => {
+  await context.route("**/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/v1/ui/context") return json(route, { mode: "router" });
+    if (path === "/v1/auth/accounts") {
+      proof(route, "list");
+      return json(route, accounts());
+    }
+    if (path === "/v1/auth/accounts/switch") {
+      const { id } = route.request().postDataJSON();
+      proof(route, "switch", id);
+      actor = saved.find((entry) => entry.id === id);
+      assert.ok(actor && id !== expiredId);
+      revision += "s";
+      return json(route, result());
+    }
+    if (path === "/v1/auth/accounts/logout-all") {
+      proof(route, "logout_all");
+      actor = null;
+      saved = [];
+      revision = "";
+      return json(route, accounts());
+    }
+    if (path.startsWith("/v1/auth/accounts/") && route.request().method() === "DELETE") {
+      const id = path.split("/").at(-1);
+      proof(route, "remove", id);
+      saved = saved.filter((entry) => entry.id !== id);
+      if (actor?.id === id) actor = null;
+      revision += "d";
+      return json(route, accounts());
+    }
     if (path === "/v1/auth/session/me") {
       const response = actor
         ? {
@@ -124,6 +172,7 @@ try {
         : { authenticated: false, isAdmin: false };
       if (holdNextSession) {
         holdNextSession = false;
+        heldRequest = route.request();
         await new Promise((release) => {
           releaseSession = release;
         });
@@ -147,6 +196,7 @@ try {
       return json(route, { maskedDestination: "b***@example.test" });
     }
     if (path === "/v1/auth/email/verify-code") {
+      proof(route, "login", route.request().postDataJSON().email);
       actor = user;
       state = {
         ...state,
@@ -161,6 +211,7 @@ try {
         return json(route, { message: "auth device not found" }, 401);
       }
       const body = route.request().postDataJSON();
+      proof(route, "login", body.email);
       const canonical = `namespace-flat-1\n${body.authDeviceId}\nauth_password_login\n${JSON.stringify({ email: body.email, password: body.password })}\n${body.timestampMs}\n${body.nonce}`;
       assert.equal(
         verifySignature(
@@ -185,6 +236,10 @@ try {
           401,
         );
       actor = user;
+      if (revision) {
+        saved = [user, ...saved.filter((entry) => entry.id !== user.id)];
+        revision += "a";
+      }
       state = {
         ...state,
         loginEventId: `password-${passwordRequests}`,
@@ -257,7 +312,7 @@ try {
   const dialog = () =>
     page.locator('[role="dialog"][data-slot="modal-dialog"]');
   const changeMenu = async (label) => {
-    await page.getByRole("button", { name: user.email, exact: true }).click();
+    await page.getByRole("button", { name: user.email }).click();
     await page.getByRole("menuitem", { name: label, exact: true }).click();
   };
   const verifyOtp = async () => {
@@ -318,9 +373,9 @@ try {
   await page.evaluate(() =>
     window.dispatchEvent(new Event("router-auth-changed")),
   );
-  await page.getByRole("button", { name: user.email, exact: true }).waitFor();
+  await page.getByRole("button", { name: user.email }).waitFor();
   await page.reload();
-  await page.getByRole("button", { name: user.email, exact: true }).waitFor();
+  await page.getByRole("button", { name: user.email }).waitFor();
   assert.equal(
     await dialog().count(),
     0,
@@ -466,26 +521,24 @@ try {
       new StorageEvent("storage", { key: "tokenswitch_router_auth_v2" }),
     );
   });
-  await page.getByRole("button", { name: actor.email, exact: true }).waitFor();
-  const staleResponse = page.waitForResponse(
-    (response) => new URL(response.url()).pathname === "/v1/auth/session/me",
-  );
+  await page.getByRole("button", { name: actor.email }).waitFor();
   releaseSession();
-  await (await staleResponse).finished();
+  // An aborted read has no response. A completed one must still be discarded.
+  await (await heldRequest.response())?.finished();
   await page.evaluate(
     () =>
       new Promise((done) =>
         requestAnimationFrame(() => requestAnimationFrame(done)),
       ),
   );
-  await page.getByRole("button", { name: actor.email, exact: true }).waitFor();
+  await page.getByRole("button", { name: actor.email }).waitFor();
   assert.equal(await dialog().count(), 0);
   console.log(
     "PASS cross-tab actor isolation and stale-session response protection",
   );
 
   // A completed password response also cannot overwrite a newer cross-tab login.
-  await page.getByRole("button", { name: actor.email, exact: true }).click();
+  await page.getByRole("button", { name: actor.email }).click();
   await page.getByRole("menuitem", { name: "Logout", exact: true }).click();
   await page.getByRole("button", { name: "Login", exact: true }).click();
   await dialog().getByRole("button", { name: "Password", exact: true }).click();
@@ -517,7 +570,7 @@ try {
       new StorageEvent("storage", { key: "tokenswitch_router_auth_v2" }),
     );
   });
-  await page.getByRole("button", { name: actor.email, exact: true }).waitFor();
+  await page.getByRole("button", { name: actor.email }).waitFor();
   releasePasswordLogin();
   await dialog()
     .getByRole("alert")
@@ -539,7 +592,7 @@ try {
   );
   await page.setViewportSize({ width: 375, height: 812 });
   await page.reload();
-  await page.getByRole("button", { name: actor.email, exact: true }).click();
+  await page.getByRole("button", { name: actor.email }).click();
   await page
     .getByRole("menuitem", { name: "修改登录密码", exact: true })
     .click();
@@ -569,6 +622,67 @@ try {
   console.log(
     "PASS credential-response actor isolation, Chinese password copy and mobile dialog geometry; no screenshots",
   );
+
+  const other = actor;
+  saved = [other];
+  revision = "1";
+  await page.evaluate(() => localStorage.setItem("tokenswitch_router_locale_v1", "en"));
+  await page.reload();
+  const tab = await context.newPage();
+  tab.on("pageerror", (error) => errors.push(error.message));
+  await tab.goto(`${base}/account/security/`);
+  const avatar = (target, current) => target.getByRole("button", { name: current.email });
+  const menu = async (current, name) => {
+    await avatar(page, current).click();
+    await page.getByRole("menuitem", { name }).first().click();
+  };
+  const addUser = async () => {
+    await menu(other, "Add account");
+    await dialog().getByRole("button", { name: "Password", exact: true }).click();
+    await dialog().getByRole("textbox", { name: "Email", exact: true }).fill(user.email);
+    await dialog().getByLabel("Password", { exact: true }).fill(credential);
+    await dialog().getByRole("button", { name: "Sign in", exact: true }).click();
+    await dialog().waitFor({ state: "hidden" });
+    await avatar(tab, user).waitFor();
+  };
+  await avatar(tab, other).waitFor();
+  await addUser();
+  const interactive = passwordRequests;
+  await menu(user, other.email);
+  await avatar(tab, other).waitFor();
+  assert.equal(passwordRequests, interactive);
+  assert.equal(await page.evaluate(() => {
+    const auth = JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2"));
+    return Array.isArray(auth.accounts) || !!auth.sessions;
+  }), false);
+  expiredId = user.id;
+  await menu(other, "Manage accounts");
+  await dialog().getByRole("button", { name: user.email + " Sign in again" }).click();
+  await page.getByRole("dialog", { name: "Switch account" }).waitFor({ state: "hidden" });
+  assert.equal(await dialog().getByRole("textbox", { name: "Email", exact: true }).inputValue(), user.email);
+  await page.keyboard.press("Escape");
+  await dialog().waitFor({ state: "hidden" });
+  expiredId = undefined;
+  await menu(other, "Manage accounts");
+  await dialog().getByRole("button", { name: "Remove " + user.email }).click();
+  await dialog().getByRole("button", { name: "Remove", exact: true }).click();
+  await dialog().getByRole("button", { name: "Close", exact: true }).last().click();
+  await dialog().waitFor({ state: "hidden" });
+  assert.deepEqual(saved, [other]);
+  await addUser();
+  await menu(user, "Sign out of current account");
+  await tab.getByRole("button", { name: "Login", exact: true }).waitFor();
+  await dialog().getByRole("button", { name: other.email, exact: true }).click();
+  await dialog().waitFor({ state: "hidden" });
+  await avatar(tab, other).waitFor();
+  await addUser();
+  await menu(user, "Sign out of all accounts");
+  await dialog().getByRole("button", { name: "Sign out of all accounts", exact: true }).click();
+  await tab.getByRole("button", { name: "Login", exact: true }).waitFor();
+  assert.deepEqual(saved, []);
+  await tab.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS signed account add, switch, expiry, removal and both logout scopes across tabs");
 } finally {
   await browser?.close();
   await new Promise((done) => server.close(done));

@@ -163,6 +163,7 @@ where
     ))
 }
 
+mod browser_accounts;
 mod ui_assets;
 mod ui_seo;
 
@@ -471,6 +472,13 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/auth/session/refresh", post(refresh_session))
         .route("/v1/auth/session/logout", post(logout_session))
         .route("/v1/auth/session/me", get(session_me))
+        .route("/v1/auth/accounts", get(browser_accounts::list))
+        .route("/v1/auth/accounts/switch", post(browser_accounts::switch))
+        .route("/v1/auth/accounts/:id", delete(browser_accounts::remove))
+        .route(
+            "/v1/auth/accounts/logout-all",
+            post(browser_accounts::logout_all),
+        )
         .route("/v1/admin/debug/*path", axum::routing::any(debug_api))
         .route("/share-api/context", get(share_api_context))
         .route("/v1/ui/context", get(ui_context))
@@ -4196,10 +4204,11 @@ async fn request_client_web_email_code(
 
 async fn verify_email_code(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(input): Json<VerifyEmailCodeRequest>,
 ) -> Result<Response, AppError> {
     let response = state.store.verify_email_code(&state.config, input).await?;
-    with_session_cookie(&state, Json(response)).await
+    browser_accounts::signed_in(&state, &headers, response).await
 }
 
 async fn password_login(
@@ -4228,7 +4237,7 @@ async fn password_login(
             extract_client_metadata(&headers, addr),
         )
         .await?;
-    with_session_cookie(&state, Json(response)).await
+    browser_accounts::signed_in(&state, &headers, response).await
 }
 
 async fn update_password(
@@ -4249,7 +4258,12 @@ async fn update_password(
             metadata.ip.as_deref().unwrap_or("unknown"),
         )
         .await?;
-    with_session_cookie(&state, Json(response)).await
+    with_session_cookie(
+        &state,
+        Json(response),
+        browser_accounts::account_cookie(&headers, &state),
+    )
+    .await
 }
 
 async fn verify_client_web_email_code(
@@ -4266,29 +4280,35 @@ async fn verify_client_web_email_code(
 
 async fn refresh_session(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(input): Json<RefreshSessionRequest>,
 ) -> Result<Response, AppError> {
     let response = state.store.refresh_session(&state.config, input).await?;
-    with_session_cookie(&state, Json(response)).await
+    with_session_cookie(
+        &state,
+        Json(response),
+        browser_accounts::account_cookie(&headers, &state),
+    )
+    .await
 }
 
 async fn logout_session(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(access_token) = extract_bearer_token(&headers) {
-        state
-            .store
-            .revoke_session_by_access_token(access_token)
-            .await?;
-    }
-    if let Some(cookie) = extract_router_access_cookie(&headers, state.config.use_localhost) {
-        state.store.revoke_browser_session(cookie).await?;
-    }
-    Ok(with_clear_session_cookie(
-        &state,
-        Json(serde_json::json!({ "ok": true })),
-    ))
+    let clear = state
+        .store
+        .logout_browser(
+            extract_bearer_token(&headers),
+            extract_router_access_cookie(&headers, state.config.use_localhost),
+        )
+        .await?;
+    let result = Json(serde_json::json!({ "ok": true }));
+    Ok(if clear {
+        with_clear_session_cookie(&state, result)
+    } else {
+        result.into_response()
+    })
 }
 
 async fn session_me(
@@ -8880,6 +8900,10 @@ fn extract_router_access_cookie(headers: &HeaderMap, use_localhost: bool) -> Opt
     } else {
         ROUTER_ACCESS_COOKIE
     };
+    extract_host_cookie(headers, expected)
+}
+
+fn extract_host_cookie<'a>(headers: &'a HeaderMap, expected: &str) -> Option<&'a str> {
     let mut found = None;
     for value in headers.get_all(header::COOKIE) {
         for part in value.to_str().ok()?.split(';') {
@@ -8900,10 +8924,11 @@ fn extract_router_access_cookie(headers: &HeaderMap, use_localhost: bool) -> Opt
 async fn with_session_cookie(
     state: &ServerState,
     Json(response): Json<VerifyEmailCodeResponse>,
+    accounts_cookie: Option<&str>,
 ) -> Result<Response, AppError> {
-    let browser_cookie = state
+    let (browser_cookie, renew_accounts) = state
         .store
-        .issue_browser_cookie(&response.access_token)
+        .issue_browser_cookie(&response.access_token, accounts_cookie)
         .await?;
     let cookie = build_session_cookie(
         &state.config.tunnel_domain,
@@ -8914,6 +8939,9 @@ async fn with_session_cookie(
     let mut output = with_clear_session_cookie(state, Json(response));
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         output.headers_mut().append(header::SET_COOKIE, value);
+    }
+    if renew_accounts {
+        browser_accounts::set_cookie(&mut output, state, accounts_cookie);
     }
     output.headers_mut().insert(
         header::CACHE_CONTROL,
