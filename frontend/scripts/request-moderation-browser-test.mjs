@@ -50,6 +50,7 @@ try {
 
     let evidenceReads = 0;
     let pending = true;
+    let reviewed = false;
     let published = false;
     let owner = true;
     const writes = [];
@@ -163,6 +164,21 @@ try {
         const body = await readBody(req);
         if (body) writes.push([route, body]);
         switch (route) {
+          case "feedback":
+            return json(res, {
+              summary: { total: 1, users: 1, rejections: 1, appealed: 0, confirmed: Number(reviewed) },
+              recurring: [],
+              nextCursor: null,
+              items: [{
+                id: 21, version: 1, requestId: "c9f31bf2-5321-42d8-ad95-d73ca3b2da7e",
+                userId: "b77afcdf-6d2c-488c-b789-85d4e7db36f9", shareId: "share-1", createdMs: Date.now(),
+                kind: "request_policy_rejected", reason: "cyber_policy", review: reviewed ? "confirmed" : "open",
+                ingress: "market", repeats: 1, rejections: 1,
+              }],
+            });
+          case "feedback/21/review":
+            reviewed = true;
+            return json(res, { ok: true });
           case "overview":
             return json(res, {
               since: Date.now() - 86400000,
@@ -309,6 +325,12 @@ try {
       await button(zh ? "保存" : "Save", dialog).click();
       await dialog.waitFor({ state: "hidden" });
       assert.equal(category.ruleCountPolicy, "none");
+      await tab(zh ? "上游反馈" : "Upstream feedback");
+      await page.getByText("cyber_policy", { exact: true }).waitFor();
+      await fits();
+      await button(zh ? "确认信号" : "Confirm signal").click();
+      await button(zh ? "确认信号" : "Confirm signal").waitFor({ state: "hidden" });
+      assert.deepEqual(writes.at(-1), ["feedback/21/review", { expectedVersion: 1, decision: "confirmed" }]);
       await tab(zh ? "审核设置" : "Settings");
       const force = page.getByRole("radio", { name: zh ? "全站仅观察" : "Observe everywhere" });
       await force.click();
@@ -317,6 +339,9 @@ try {
         page.locator("button[type=submit]:visible").first().click(),
       ]);
       assert.ok(settings.forceObserve);
+      assert.equal(settings.policySession, false);
+      assert.equal(settings.checkFiles, false);
+      assert.equal(settings.guardImages, false);
       assert.equal(settings.mode, "enforce");
       await fits();
       await tab(zh ? "运行状态" : "Runtime");

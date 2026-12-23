@@ -1151,6 +1151,7 @@ impl ShareErrorSnapshotContext {
 
 #[derive(Debug, Default)]
 struct ProxyResponseLifecycle {
+    policy: Option<crate::request_moderation::feedback::Observer>,
     _web: Option<WebPermit>,
     _route: Option<RouteInflightGuard>,
     share: Option<ShareConcurrencyPermit>,
@@ -3251,11 +3252,8 @@ async fn user_model_proxy_handler_inner(
     // Request moderation, once per request before any route is picked; the
     // marker stops every candidate's direct handler from judging it again.
     let moderation_blocked = if state.request_moderation.is_on() {
-        parts
-            .extensions
-            .insert(crate::request_moderation::hook::Moderated);
-        crate::request_moderation::hook::check(
-            &state.request_moderation,
+        match crate::request_moderation::hook::prepare(
+            &state,
             crate::request_moderation::hook::Ingested {
                 request_id: &body_context.request_id,
                 ingress: crate::request_moderation::Ingress::Unified,
@@ -3273,8 +3271,16 @@ async fn user_model_proxy_handler_inner(
                 share_id: None,
                 share_name: None,
             },
+            crate::request_moderation::feedback::session(&parts.headers),
         )
         .await
+        {
+            Ok(moderated) => {
+                parts.extensions.insert(moderated);
+                None
+            }
+            Err(response) => Some(response),
+        }
     } else {
         None
     };
@@ -3513,11 +3519,11 @@ fn model_route_breaker_outcomes(
     if !did_forward {
         return (Neutral, Neutral);
     }
-    if status.is_success() || status.is_redirection() {
-        return (Success, Success);
-    }
     if request_rejected {
         return (Neutral, Neutral);
+    }
+    if status.is_success() || status.is_redirection() {
+        return (Success, Success);
     }
     match status {
         StatusCode::UNAUTHORIZED => (DefinitiveFailure { retry_after }, Neutral),
@@ -3867,8 +3873,12 @@ async fn execute_resolved_model_route(
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = started.elapsed().as_millis() as u64;
         let request_rejected = did_forward
-            && share_error_code(status, response.headers())
-                .is_some_and(crate::models::is_devin_request_rejection);
+            && (response
+                .extensions()
+                .get::<crate::request_moderation::feedback::Signal>()
+                .is_some()
+                || share_error_code(status, response.headers())
+                    .is_some_and(crate::models::is_devin_request_rejection));
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
         let failoverable = !request_rejected && model_route_status_is_failoverable(status);
@@ -5735,14 +5745,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // Request moderation (docs/routing/router-request-moderation-plan.md): after the
     // caller, ACL and bans are settled, before model blocks, permits and the
     // upstream send. A unified-API candidate was already judged there.
+    let mut moderated = parts
+        .extensions
+        .get::<crate::request_moderation::hook::Moderated>()
+        .cloned();
     if route.is_share()
         && !skips_share_edge_auth
         && !is_health_check_request
         && method == axum::http::Method::POST
-        && parts
-            .extensions
-            .get::<crate::request_moderation::hook::Moderated>()
-            .is_none()
+        && moderated.is_none()
         && state.request_moderation.is_on()
     {
         // Every POST, not only the paths `infer_share_request_app` knows:
@@ -5785,8 +5796,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         } else {
             crate::request_moderation::Ingress::Share
         };
-        if let Some(blocked) = crate::request_moderation::hook::check(
-            &state.request_moderation,
+        match crate::request_moderation::hook::prepare(
+            &state,
             crate::request_moderation::hook::Ingested {
                 request_id: &body_context.request_id,
                 ingress,
@@ -5804,10 +5815,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 share_id: route.share_id.as_deref(),
                 share_name: route.share_name.as_deref(),
             },
+            crate::request_moderation::feedback::session(&parts.headers),
         )
         .await
         {
-            return blocked;
+            Ok(context) => moderated = Some(context),
+            Err(blocked) => return blocked,
         }
         drop(decoded);
         body = Body::from(body_bytes);
@@ -6589,6 +6602,32 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let is_event_stream = is_event_stream_response(&response_headers);
     let response_length = upstream.content_length();
+    let signal = route
+        .is_share()
+        .then(|| {
+            crate::request_moderation::feedback::Signal::headers(upstream_status, &response_headers)
+        })
+        .flatten();
+    let mut policy = moderated
+        .and_then(|context| context.0)
+        .zip(route.share_id.as_deref())
+        .filter(|(s, _)| {
+            api_user_id.as_deref() == Some(s.user_id.as_str()) && !is_health_check_request
+        })
+        .map(|(subject, share)| {
+            crate::request_moderation::feedback::Observer::new(
+                state.request_moderation.clone(),
+                subject,
+                share,
+                live_request_id.as_deref(),
+            )
+        });
+    if let Some(observer) = &mut policy {
+        observer.observe(signal);
+    }
+    if !is_event_stream {
+        drop(policy.take());
+    }
 
     // Stream the response body instead of buffering it entirely.
     // This is critical for SSE (text/event-stream) responses so that
@@ -6611,6 +6650,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         response_timeouts,
         state.metrics.clone(),
         ProxyResponseLifecycle {
+            policy,
             _web: web_permit,
             _route: Some(route_inflight_guard),
             share: share_permit,
@@ -6660,6 +6700,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     *response.status_mut() = status;
     response.headers_mut().clear();
     copy_upstream_response_headers(&response_headers, response.headers_mut());
+    if let Some(signal) = signal {
+        response.extensions_mut().insert(signal);
+    }
     if is_dashboard_test
         && let Some(id) = live_request_id
             .as_deref()
@@ -9733,6 +9776,11 @@ where
                         match detector.push(&bytes) {
                             Ok(observation) => {
                                 terminal_end = observation.terminal_chunk_end;
+                                if let Some(observer) =
+                                    lifecycle.as_mut().and_then(|l| l.policy.as_mut())
+                                {
+                                    observer.observe(observation.policy);
+                                }
                                 if let Some(terminal) = observation.terminal_status {
                                     record_proxy_terminal(&mut lifecycle, terminal);
                                 }

@@ -31,6 +31,9 @@ const FIELD_CLASS =
   "h-9 w-full min-w-0 rounded-md border border-input bg-white px-2.5 text-sm shadow-sm transition-colors hover:border-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-[invalid=true]:border-rose-400 disabled:cursor-not-allowed disabled:opacity-50 placeholder:text-slate-400";
 
 type Draft = {
+  policySession: "on" | "off";
+  guardImages: "on" | "off";
+  checkFiles: "on" | "off";
   mode: Exclude<ModerationMode, "off">;
   operation: "off" | "force" | "policy";
   guardUrl: string;
@@ -50,6 +53,9 @@ function draftFrom(settings: ModerationSettings): Draft {
   return {
     operation: settings.mode === "off" ? "off" : settings.forceObserve ? "force" : "policy",
     mode: settings.mode === "enforce" ? "enforce" : "observe",
+    policySession: settings.policySession ? "on" : "off",
+    guardImages: settings.guardImages ? "on" : "off",
+    checkFiles: settings.checkFiles ? "on" : "off",
     guardUrl: settings.guardUrl,
     guardModel: settings.guardModel,
     guardScope: settings.guardScope,
@@ -197,7 +203,7 @@ export function RequestModerationSettings({ active, onSaved }: { active: boolean
   }
 
   function edit<K extends keyof Draft>(field: K, value: Draft[K]) {
-    setDraft((current) => (current ? { ...current, [field]: value } : current));
+    setDraft((current) => (current ? { ...current, ...(field === "guardUrl" ? { guardImages: "off" as const } : {}), [field]: value } : current));
     setSaved(false);
     if (field !== "mode" && field !== "guardScope") setTest(null);
     setFieldErrors((current) => {
@@ -244,6 +250,9 @@ export function RequestModerationSettings({ active, onSaved }: { active: boolean
         expectedRevision: base.revision,
         mode: draft.operation === "off" ? "off" : draft.mode,
         forceObserve: draft.operation === "force",
+        policySession: draft.policySession === "on",
+        checkFiles: draft.checkFiles === "on",
+        guardImages: draft.guardImages === "on",
         guardUrl: draft.guardUrl.trim(),
         guardModel: draft.guardModel.trim(),
         guardKeyAction: keyAction,
@@ -412,6 +421,24 @@ export function RequestModerationSettings({ active, onSaved }: { active: boolean
                 </p>
               </section>
 
+              <section className="grid gap-4 border-t border-slate-200 pt-5" aria-labelledby={fieldId("policy")}>
+                <SectionHeading id={fieldId("policy")}>{t("feedback.controls")}</SectionHeading>
+                {(["policySession", "checkFiles", "guardImages"] as const).map((key) => (
+                  <div key={key} className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-center">
+                    <div className="grid gap-1">
+                      <span id={fieldId(key)} className="text-sm font-medium text-slate-900">{t("feedback." + key as MessageKey)}</span>
+                      <p className="text-xs leading-5 text-slate-600">{t("feedback." + key + "Help" as MessageKey)}</p>
+                    </div>
+                    <RadioTabs
+                      value={draft[key]}
+                      ariaLabelledby={fieldId(key)}
+                      disabled={disabled || (key === "guardImages" && !draft.guardUrl.trim())}
+                      options={[{ value: "off", label: t("moderation.mode.off") }, { value: "on", label: t("feedback.on") }]}
+                      onSelect={(value) => edit(key, value)}
+                    />
+                  </div>
+                ))}
+              </section>
               <section className="grid gap-4 border-t border-slate-200 pt-5" aria-labelledby={fieldId("guard")}>
                 <span className="inline-flex items-center gap-1">
                   <SectionHeading id={fieldId("guard")}>{t("settings.requestModeration.guard")}</SectionHeading>

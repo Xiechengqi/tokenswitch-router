@@ -337,13 +337,18 @@ impl GuardClient {
         }
     }
 
-    fn cache_key(config: &GuardConfig, text: &str) -> [u8; 32] {
+    fn cache_key(config: &GuardConfig, text: &str, images: &[String]) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(config.endpoint.as_bytes());
         hasher.update([0]);
         hasher.update(config.model.as_bytes());
         hasher.update([0]);
+        hasher.update(text.len().to_le_bytes());
         hasher.update(text.as_bytes());
+        for image in images {
+            hasher.update(image.len().to_le_bytes());
+            hasher.update(image.as_bytes());
+        }
         hasher.finalize().into()
     }
 
@@ -421,9 +426,19 @@ impl GuardClient {
     }
 
     /// Judges `text` (already cut to [`MAX_SUBMIT_CHARS`]).
+    #[cfg(test)]
     pub async fn judge(&self, config: &GuardConfig, text: &str) -> GuardCall {
+        self.judge_media(config, text, &[]).await
+    }
+
+    pub async fn judge_media(
+        &self,
+        config: &GuardConfig,
+        text: &str,
+        images: &[String],
+    ) -> GuardCall {
         let started = Instant::now();
-        let key = Self::cache_key(config, text);
+        let key = Self::cache_key(config, text, images);
         if let Some(verdict) = self.cached(&key) {
             return GuardCall {
                 result: Ok(verdict),
@@ -457,7 +472,7 @@ impl GuardClient {
                 .admit(config.timeout)
                 .ok_or(GuardFailure::BreakerOpen)?;
             called = true;
-            let result = self.call(config, text).await;
+            let result = self.call(config, text, images).await;
             self.record(result.is_ok(), probe);
             if let Ok(verdict) = &result {
                 self.remember(key, verdict);
@@ -477,11 +492,30 @@ impl GuardClient {
         }
     }
 
-    async fn call(&self, config: &GuardConfig, text: &str) -> Result<GuardVerdict, GuardFailure> {
+    async fn call(
+        &self,
+        config: &GuardConfig,
+        text: &str,
+        images: &[String],
+    ) -> Result<GuardVerdict, GuardFailure> {
         let deadline = tokio::time::Instant::now() + config.timeout;
+        let content = if images.is_empty() {
+            json!(text)
+        } else {
+            let mut parts = vec![];
+            if !text.is_empty() {
+                parts.push(json!({"type":"text","text":text}));
+            }
+            parts.extend(
+                images
+                    .iter()
+                    .map(|url| json!({"type":"image_url","image_url":{"url":url}})),
+            );
+            Value::Array(parts)
+        };
         let body = json!({
             "model": config.model,
-            "messages": [{ "role": "user", "content": text }],
+            "messages": [{ "role": "user", "content": content }],
             "temperature": 0,
             "max_tokens": 64,
             "stream": false,
@@ -531,7 +565,7 @@ impl GuardClient {
     /// and slots. Returns the verdict and latency, or a readable error.
     pub async fn test(&self, config: &GuardConfig) -> Result<(GuardVerdict, u64), String> {
         let started = Instant::now();
-        let result = self.call(config, TEST_PROMPT).await;
+        let result = self.call(config, TEST_PROMPT, &[]).await;
         let latency = started.elapsed().as_millis() as u64;
         match result {
             Ok(verdict) => Ok((verdict, latency)),
@@ -609,6 +643,12 @@ mod tests {
         let app = Router::new().route(
             "/review",
             post(|Json(request): Json<Value>| async move {
+                if let Some(parts)=request["messages"][0]["content"].as_array(){
+                    assert_eq!(parts[0]["text"],"ok");
+                    assert_eq!(parts[1]["type"],"image_url");
+                    assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+                    return Json(json!({"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}));
+                }
                 let text = request["messages"][0]["content"].as_str().unwrap();
                 let answer = match text {
                     "large" => "x".repeat(70 * 1024),
@@ -638,6 +678,13 @@ mod tests {
         assert!(one.result.is_ok() && two.result.is_ok());
         assert_ne!(one.called, two.called);
         assert_ne!(one.joined, two.joined);
+        let first = vec!["data:image/png;base64,iVBORw0KGgo=".to_owned()];
+        let second = vec!["data:image/png;base64,iVBORw0KGgoA".to_owned()];
+        let reviewed = client.judge_media(&cfg, "ok", &first).await;
+        assert!(reviewed.called);
+        assert_eq!(reviewed.result.unwrap().safety, Safety::Unsafe);
+        assert!(client.judge_media(&cfg, "ok", &first).await.cached);
+        assert!(client.judge_media(&cfg, "ok", &second).await.called);
         let held = cfg.slots.acquire().await.unwrap();
         assert!(client.judge(&cfg, "ok").await.cached);
         assert_eq!(

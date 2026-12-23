@@ -4,8 +4,9 @@
 //! Only user-authored text counts: system prompts and `instructions`, tool
 //! results and outputs, earlier turns and blocks clients inject into the
 //! user turn (`<system-reminder>`, AGENTS.md instructions, environment
-//! context) are left out. Images and files are counted as not covered.
+//! context) are left out. Media inspection is opt-in and limited to inline data.
 
+use super::media::Media;
 use super::normalize::{HEAD_BYTES, TAIL_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -65,12 +66,16 @@ enum Format {
 pub struct Coverage {
     /// User text parts in the current turn.
     pub texts: u32,
-    /// Images (inline or by URL) in the current turn; never checked.
+    /// Images in the current turn, including unsupported references.
     #[serde(skip_serializing_if = "is_zero")]
     pub images: u32,
-    /// Files, documents and audio in the current turn; never checked.
+    /// Files, documents and audio in the current turn.
     #[serde(skip_serializing_if = "is_zero")]
     pub files: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checked_files: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checked_images: u32,
     /// The text was longer than the rules read; the middle was skipped.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -122,11 +127,28 @@ pub fn is_skipped_operation(method: &str, path: &str) -> bool {
 }
 
 /// Extracts the current turn from `body`.
+#[cfg(test)]
 pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> Extracted {
+    extract_with(method, path, content_type, body, &mut Media::default())
+}
+
+pub(super) fn extract_with(
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    media: &mut Media,
+) -> Extracted {
     if is_skipped_operation(method, path) {
         return Extracted::Skip;
     }
-    let mut out = Collector::default();
+    let mut out = Collector {
+        media,
+        text: String::new(),
+        tail: Default::default(),
+        total: 0,
+        coverage: Coverage::default(),
+    };
     // Lowercase only for the media type: a multipart boundary is case-sensitive.
     let content_type = content_type.unwrap_or("");
     if content_type
@@ -134,9 +156,10 @@ pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        match multipart_prompt(content_type, body) {
-            Some((prompt, files)) => {
-                out.coverage.images += files;
+        match multipart_prompt(content_type, body, out.media) {
+            Some((prompt, images, files)) => {
+                out.coverage.images += images;
+                out.coverage.files += files;
                 out.push_text(&prompt);
             }
             None => out.coverage.missing = Some("unparsed_multipart"),
@@ -177,8 +200,16 @@ pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]
         } else {
             out.push_string(prompt);
         }
-        if object.image.is_some() || object.images.is_some() {
-            out.coverage.images += 1;
+        for raw in [object.image, object.images].into_iter().flatten() {
+            if raw.get().starts_with('[') {
+                for image in list(raw) {
+                    out.coverage.images += 1;
+                    out.media.part(image, true);
+                }
+            } else {
+                out.coverage.images += 1;
+                out.media.part(raw, true);
+            }
         }
     }
     if !known {
@@ -187,16 +218,20 @@ pub fn extract(method: &str, path: &str, content_type: Option<&str>, body: &[u8]
     out.finish()
 }
 
-#[derive(Default)]
-struct Collector {
+struct Collector<'a> {
+    media: &'a mut Media,
     text: String,
     tail: std::collections::VecDeque<u8>,
     total: usize,
     coverage: Coverage,
 }
 
-impl Collector {
+impl Collector<'_> {
     fn finish(mut self) -> Extracted {
+        self.coverage.checked_files = self.media.texts.len() as u32;
+        for text in std::mem::take(&mut self.media.texts) {
+            self.push_text(&text);
+        }
         self.coverage.truncated = self.total > HEAD_BYTES + TAIL_BYTES;
         if self.coverage.truncated {
             self.text.push('\n');
@@ -349,8 +384,14 @@ impl Collector {
                             .is_some_and(|m| m.starts_with("image/"))
                         {
                             self.coverage.images += 1;
+                            if part.inline.is_some() {
+                                self.media.part(media, true);
+                            }
                         } else {
                             self.coverage.files += 1;
+                            if part.inline.is_some() {
+                                self.media.part(media, false);
+                            }
                         }
                     }
                 } else {
@@ -360,9 +401,13 @@ impl Collector {
                                 self.push_string(text);
                             }
                         }
-                        Some("image" | "image_url" | "input_image") => self.coverage.images += 1,
+                        Some("image" | "image_url" | "input_image") => {
+                            self.coverage.images += 1;
+                            self.media.part(raw, true);
+                        }
                         Some("document" | "file" | "input_file" | "input_audio" | "audio") => {
-                            self.coverage.files += 1
+                            self.coverage.files += 1;
+                            self.media.part(raw, false);
                         }
                         _ => {}
                     }
@@ -424,7 +469,11 @@ pub fn strip_injected(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// The `prompt` field of a multipart image edit, and how many file parts
 /// came with it.
-fn multipart_prompt<'a>(content_type: &str, body: &'a [u8]) -> Option<(Cow<'a, str>, u32)> {
+fn multipart_prompt<'a>(
+    content_type: &str,
+    body: &'a [u8],
+    media: &mut Media,
+) -> Option<(Cow<'a, str>, u32, u32)> {
     let boundary = content_type
         .split(';')
         .map(str::trim)
@@ -442,6 +491,7 @@ fn multipart_prompt<'a>(content_type: &str, body: &'a [u8]) -> Option<(Cow<'a, s
     let delimiter = delimiter.as_bytes();
     let mut prompt = None;
     let mut files = 0;
+    let mut images = 0;
     let mut parts = 0;
     let mut rest = body;
     while let Some(start) = find(rest, delimiter) {
@@ -465,7 +515,19 @@ fn multipart_prompt<'a>(content_type: &str, body: &'a [u8]) -> Option<(Cow<'a, s
             .or_else(|| content[..end].strip_suffix(b"\n"))
             .unwrap_or(&content[..end]);
         if headers.contains("filename=") {
-            files += 1;
+            let mime = headers
+                .lines()
+                .find_map(|h| h.trim().strip_prefix("content-type:"))
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if media.multipart(mime, value) {
+                images += 1;
+            } else {
+                files += 1;
+            }
         } else if headers.contains("name=\"prompt\"") {
             prompt = Some(String::from_utf8_lossy(value));
         }
@@ -475,7 +537,7 @@ fn multipart_prompt<'a>(content_type: &str, body: &'a [u8]) -> Option<(Cow<'a, s
         // No part matched the boundary: report it, don't judge an empty text.
         return None;
     }
-    Some((prompt.unwrap_or_default(), files))
+    Some((prompt.unwrap_or_default(), images, files))
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -693,5 +755,35 @@ mod tests {
             strip_injected("<system-reminders>keep"),
             "<system-reminders>keep"
         );
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn media_requires_opt_in_checks_limits_and_ignores_remote_links_and_old_turns() {
+        let image = "data:image/png;base64,iVBORw0KGgo=";
+        let body=serde_json::to_vec(&json!({"input":[
+            {"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,b2xk"}]},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":[{"type":"input_image","image_url":"https://example.org/private"},
+              {"type":"input_image","image_url":"data:image/png;base64,YmFk"},
+              {"type":"input_file","file_data":"data:text/plain;base64,aGVsbG8="},
+              {"type":"input_image","image_url":image},{"type":"input_image","image_url":image},{"type":"input_image","image_url":image}]}]})).unwrap();
+        for enabled in [false, true] {
+            let mut media = Media::new(enabled, enabled);
+            let Extracted::Text { text, coverage } =
+                extract_with("POST", "/v1/responses", None, &body, &mut media)
+            else {
+                panic!()
+            };
+            assert_eq!(text, if enabled { "hello" } else { "" });
+            assert_eq!(coverage.files, 1);
+            assert_eq!(coverage.images, 5);
+            assert_eq!(media.images.len(), if enabled { 2 } else { 0 });
+            assert!(!serde_json::to_string(&coverage).unwrap().contains("base64"));
+        }
     }
 }

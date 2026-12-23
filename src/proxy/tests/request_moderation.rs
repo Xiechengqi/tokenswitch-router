@@ -63,6 +63,23 @@ async fn moderation_http_permissions_publication_and_unified_ingress() {
     };
     call(
         Method::GET,
+        "feedback",
+        "visitor",
+        Value::Null,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let empty = call(
+        Method::GET,
+        "feedback",
+        "operator",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(empty["summary"]["total"], 0);
+    call(
+        Method::GET,
         "overview",
         "visitor",
         Value::Null,
@@ -78,7 +95,10 @@ async fn moderation_http_permissions_publication_and_unified_ingress() {
     )
     .await;
     assert_eq!(settings["canManage"], false);
-    let update = json!({"expectedRevision":settings["revision"],"mode":"enforce","forceObserve":false,
+    for key in ["policySession", "guardImages", "checkFiles"] {
+        assert_eq!(settings[key], false);
+    }
+    let update = json!({"expectedRevision":settings["revision"],"mode":"enforce","forceObserve":false,"policySession":true,"checkFiles":true,
         "guardUrl":"","guardModel":"","guardKeyAction":"keep","guardScope":"signal","timeoutMs":1500,"concurrency":2});
     call(
         Method::PUT,
@@ -105,6 +125,8 @@ async fn moderation_http_permissions_publication_and_unified_ingress() {
     )
     .await;
     assert_eq!(saved["mode"], "enforce");
+    assert_eq!(saved["policySession"], true);
+    assert_eq!(saved["checkFiles"], true);
     call(
         Method::PUT,
         "settings",

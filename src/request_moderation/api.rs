@@ -43,9 +43,21 @@ const MAX_GUARD_KEY_CHARS: usize = 1024;
 const MAX_TEST_TEXT_BYTES: usize = 256 * 1024;
 const MAX_REPLAY_ITEMS: usize = 50;
 
+#[path = "api_feedback.rs"]
+mod feedback;
+
 pub fn router() -> Router<ServerState> {
     const ADMIN: &str = "/v1/admin/request-moderation";
     Router::new()
+        .route(&format!("{ADMIN}/feedback"), get(feedback::list))
+        .route(
+            &format!("{ADMIN}/feedback/:id/review"),
+            post(feedback::review),
+        )
+        .route(
+            "/v1/me/moderation-feedback/:id/appeal",
+            post(feedback::appeal),
+        )
         .route(&format!("{ADMIN}/overview"), get(overview))
         .route(&format!("{ADMIN}/metrics"), get(overview))
         .route(&format!("{ADMIN}/runtime"), get(runtime_status))
@@ -279,6 +291,9 @@ fn settings_view(runtime: &ModerationRuntime, owner: bool) -> Value {
     json!({
         "mode": s.mode,
         "forceObserve":s.force_observe,
+        "policySession":s.policy_session,
+        "guardImages":s.guard_images,
+        "checkFiles":s.check_files,
         "canManage":owner,
         "redactGuardText":true,
         "guardReady":snap.guard.is_some(),
@@ -330,6 +345,9 @@ struct SettingsInput {
     expected_revision: i64,
     mode: Mode,
     force_observe: Option<bool>,
+    policy_session: Option<bool>,
+    guard_images: Option<bool>,
+    check_files: Option<bool>,
     guard_url: String,
     guard_model: String,
     guard_key_action: KeyAction,
@@ -463,12 +481,28 @@ async fn put_settings(
         )? {
             return Err(manage::conflict("settings", before.revision));
         }
+        let session = input.policy_session.unwrap_or(before.policy_session);
+        let files = input.check_files.unwrap_or(before.check_files);
+        // Moving the endpoint must not silently transfer consent for images.
+        let images = input
+            .guard_images
+            .unwrap_or(before.guard_images && before.guard_url == url);
+        if images && url.is_empty() {
+            return Err(invalid(
+                "request_moderation_guard_missing",
+                "configure a vision guard first",
+                Value::Null,
+            ));
+        }
+        conn.execute("UPDATE request_moderation_settings SET policy_session=?1, guard_images=?2, check_files=?3 WHERE id=1",
+            crate::db::params![session,images,files])?;
         admin.audit(
             &conn,
             "request_moderation.settings_update",
             json!({
                 "before": {
                     "mode": before.mode, "forceObserve":before.force_observe,
+                    "policySession":before.policy_session,"guardImages":before.guard_images,"checkFiles":before.check_files,
                     "guardUrl": before.guard_url,
                     "guardModel": before.guard_model,
                     "guardKeySet": before.guard_key.is_some(),
@@ -478,6 +512,7 @@ async fn put_settings(
                 },
                 "after": {
                     "mode": input.mode,"forceObserve":update.force_observe,
+                    "policySession":session,"guardImages":images,"checkFiles":files,
                     "guardUrl": url,
                     "guardModel": model,
                     "guardKeyAction": match input.guard_key_action {
@@ -1983,7 +2018,7 @@ async fn own_events(
 ) -> Result<impl IntoResponse, AppError> {
     let session = signed_in(&state, &headers).await?;
     let now = now_ms();
-    let (page, violations) = {
+    let (page, violations, cooldowns) = {
         let conn = state.store.conn.lock().await;
         let page = events::own_list(
             &conn,
@@ -1994,7 +2029,11 @@ async fn own_events(
         )?;
         let violations =
             mstore::violations_30d(&conn, std::slice::from_ref(&session.user_id), now)?;
-        (page, violations.get(&session.user_id).copied().unwrap_or(0))
+        (
+            page,
+            violations.get(&session.user_id).copied().unwrap_or(0),
+            feedback::own(&conn, &session.user_id, now)?,
+        )
     };
     let names = category_names(&state.request_moderation.snapshot());
     let items: Vec<Value> = page
@@ -2017,6 +2056,7 @@ async fn own_events(
             "items": items,
             "nextCursor": page.next_cursor,
             "violations30d": violations,
+            "cooldowns":cooldowns,
         })),
     ))
 }

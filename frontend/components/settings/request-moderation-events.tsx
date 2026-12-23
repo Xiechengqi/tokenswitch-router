@@ -279,8 +279,8 @@ function num(value: unknown) {
 function coverageText(t: Translate, coverage: Record<string, unknown> | null) {
   if (!coverage) return "";
   const parts = [t("operations.requestModeration.events.coverage.texts", { count: num(coverage.texts) })];
-  if (num(coverage.images)) parts.push(t("operations.requestModeration.events.coverage.images", { count: num(coverage.images) }));
-  if (num(coverage.files)) parts.push(t("operations.requestModeration.events.coverage.files", { count: num(coverage.files) }));
+  if (num(coverage.images)) parts.push(t("operations.requestModeration.events.coverage.images", { count: num(coverage.images), checked: num(coverage.checkedImages) }));
+  if (num(coverage.files)) parts.push(t("operations.requestModeration.events.coverage.files", { count: num(coverage.files), checked: num(coverage.checkedFiles) }));
   if (coverage.truncated === true) parts.push(t("operations.requestModeration.events.coverage.truncated"));
   if (typeof coverage.missing === "string") parts.push(t("operations.requestModeration.events.coverage.missing", { reason: coverage.missing }));
   return parts.join(" · ");

@@ -10,6 +10,7 @@ import { AccountSectionError } from "@/components/dashboard/account-section";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import type { MessageKey } from "@/lib/i18n";
+import { appealCooldown, type SessionCooldown } from "@/lib/request-moderation-api";
 import { APPEAL_WINDOW_DAYS, MODERATION_LIMITS, appealModerationEvent, listOwnModerationEvents, type OwnModerationEvent } from "@/lib/request-moderation-api";
 import { cn, formatDateTime } from "@/lib/utils";
 
@@ -58,6 +59,8 @@ export function AccountModerationEvents() {
   const actor = session?.authenticated ? session.user?.id || session.user?.email || "" : "";
   const headingId = React.useId();
   const [items, setItems] = React.useState<OwnModerationEvent[]>([]);
+  const [cooldowns, setCooldowns] = React.useState<SessionCooldown[]>([]);
+  const [appealing, setAppealing] = React.useState(false);
   const [violations, setViolations] = React.useState(0);
   const [nextCursor, setNextCursor] = React.useState<string | null>(null);
   const [loaded, setLoaded] = React.useState(false);
@@ -79,6 +82,7 @@ export function AccountModerationEvents() {
       setItems((previous) => (cursor ? [...previous, ...page.items] : page.items));
       setNextCursor(page.nextCursor);
       setViolations(page.violations30d);
+      setCooldowns(page.cooldowns ?? []);
       setLoaded(true);
       setError("");
     } catch (cause) {
@@ -86,6 +90,7 @@ export function AccountModerationEvents() {
       // A Router without moderation: nothing to show.
       if (cause instanceof ApiError && (cause.status === 403 || cause.status === 404)) {
         setItems([]);
+        setCooldowns([]);
         setNextCursor(null);
         setViolations(0);
         setLoaded(true);
@@ -104,6 +109,7 @@ export function AccountModerationEvents() {
   React.useEffect(() => {
     generation.current += 1;
     setItems([]);
+    setCooldowns([]);
     setNextCursor(null);
     setViolations(0);
     setLoaded(false);
@@ -134,7 +140,20 @@ export function AccountModerationEvents() {
   if (error && !loaded) {
     return <AccountSectionError message={t("accountModeration.loadFailed", { error })} onRetry={() => void load(null)} />;
   }
-  if (!loaded || (!items.length && violations === 0)) return null;
+  if (!loaded || (!items.length && !cooldowns.length && violations === 0)) return null;
+
+  async function appealSession(id: number) {
+    const current = generation.current;
+    setAppealing(true);
+    try {
+      await appealCooldown(id);
+      if (generation.current === current) await load(null);
+    } catch (cause) {
+      if (generation.current === current) setError(errorText(cause));
+    } finally {
+      setAppealing(false);
+    }
+  }
 
   const now = Date.now();
   const columns: RecordTableColumn<OwnModerationEvent>[] = [
@@ -203,6 +222,23 @@ export function AccountModerationEvents() {
       <p role="status" className={cn("text-sm text-emerald-700", !notice && "sr-only")}>
         {notice}
       </p>
+      {cooldowns.length ? (
+        <section className="grid gap-2 rounded-lg border border-slate-300 bg-slate-50 p-3">
+          <h4 className="text-sm font-semibold text-slate-900">{t("feedback.sessions")}</h4>
+          <p className="text-xs leading-5 text-slate-600">{t("feedback.sessionHelp")}</p>
+          {cooldowns.map((row) => (
+            <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+              <div className="grid gap-1">
+                <span>{formatDateTime(row.createdMs, locale)} · {row.untilMs > now ? t("feedback.until", { time: formatDateTime(row.untilMs, locale) }) : t("feedback.ended")}</span>
+                <code className="break-all">{row.requestId}</code>
+              </div>
+              {row.review === "open" ? (
+                <Button size="sm" className="h-9" variant="outline" isDisabled={appealing} onPress={() => void appealSession(row.id)}>{t("feedback.appeal")}</Button>
+              ) : <span>{t("feedback." + row.review as MessageKey)}</span>}
+            </div>
+          ))}
+        </section>
+      ) : null}
       <ExpandableRecordTable
         rows={items}
         rowKey={(event) => String(event.id)}

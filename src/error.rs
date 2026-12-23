@@ -283,3 +283,9 @@ mod tests {
         );
     }
 }
+
+impl From<crate::db::Error> for AppError {
+    fn from(error: crate::db::Error) -> Self {
+        Self::Internal(format!("database operation failed: {error}"))
+    }
+}

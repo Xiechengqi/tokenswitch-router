@@ -584,6 +584,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         181,
         include_str!("../schema/0181_token_market_scheduling.sql"),
     ),
+    (182, include_str!("../schema/0182_moderation_feedback.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1495,7 +1496,8 @@ mod tests {
     // Migration 179 adds the fifteen tables for metered Token Market orders and summaries.
     // Migration 180 stores the encrypted copies of Token Market keys.
     // Migration 181 stores Client capacity observations and anonymous refusal counts.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 376;
+    // Migration 182 separates policy feedback from counted violations.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 377;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

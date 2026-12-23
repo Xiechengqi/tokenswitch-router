@@ -82,6 +82,7 @@ impl ProxyStreamProtocol {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ProxyStreamObservation {
+    pub(crate) policy: Option<crate::request_moderation::feedback::Signal>,
     pub(crate) meaningful_progress: bool,
     pub(crate) terminal_chunk_end: Option<usize>,
     pub(crate) terminal_status: Option<&'static str>,
@@ -138,6 +139,10 @@ impl ProxyStreamDetector {
             let event = self.pending[..event_end].to_vec();
             let parsed = parse_event(self.protocol, &event);
             observation.meaningful_progress |= parsed.meaningful;
+            observation.policy = crate::request_moderation::feedback::Signal::merge(
+                observation.policy,
+                parsed.policy,
+            );
             if parsed.terminal {
                 observation.terminal_status = parsed.status;
                 observation.terminal_chunk_end = Some(
@@ -165,6 +170,7 @@ impl ProxyStreamDetector {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ParsedEvent {
+    policy: Option<crate::request_moderation::feedback::Signal>,
     meaningful: bool,
     terminal: bool,
     status: Option<&'static str>,
@@ -173,6 +179,7 @@ struct ParsedEvent {
 fn parse_event(protocol: ProxyStreamProtocol, event: &[u8]) -> ParsedEvent {
     let Ok(text) = std::str::from_utf8(event) else {
         return ParsedEvent {
+            policy: None,
             meaningful: event.iter().any(|byte| !byte.is_ascii_whitespace()),
             terminal: false,
             status: None,
@@ -204,7 +211,16 @@ fn parse_event(protocol: ProxyStreamProtocol, event: &[u8]) -> ParsedEvent {
         Some(data.join("\n").trim().to_string())
     };
     let declared_keepalive = declared_event.is_some_and(is_keepalive_name);
-    let payload_keepalive = payload.as_deref().is_some_and(payload_is_keepalive);
+    // Parse once for liveness, terminal status and structured policy evidence.
+    let value = payload
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let payload_keepalive = payload.as_deref().is_some_and(is_keepalive_name)
+        || value
+            .as_ref()
+            .and_then(|v| v.get("type").or_else(|| v.get("event")))
+            .and_then(Value::as_str)
+            .is_some_and(is_keepalive_name);
     let meaningful = !declared_keepalive
         && !payload_keepalive
         && (payload.as_deref().is_some_and(|value| !value.is_empty())
@@ -212,17 +228,26 @@ fn parse_event(protocol: ProxyStreamProtocol, event: &[u8]) -> ParsedEvent {
     let terminal = declared_event.is_some_and(|event| declared_event_is_terminal(protocol, event))
         || payload
             .as_deref()
-            .is_some_and(|payload| payload_is_terminal(protocol, payload));
+            .is_some_and(|payload| payload_is_terminal(protocol, payload, value.as_ref()));
+    let policy = value
+        .as_ref()
+        .filter(|_| meaningful)
+        .and_then(|v| crate::request_moderation::feedback::Signal::event(v, declared_event));
     ParsedEvent {
+        policy,
         meaningful,
         terminal,
-        status: terminal.then(|| terminal_status(declared_event, payload.as_deref())),
+        status: terminal.then(|| {
+            terminal_status(
+                declared_event,
+                value.as_ref().unwrap_or(&Value::Null),
+                policy.is_some(),
+            )
+        }),
     }
 }
 
-fn terminal_status(declared: Option<&str>, payload: Option<&str>) -> &'static str {
-    let value = payload.and_then(|data| serde_json::from_str::<Value>(data).ok());
-    let value = value.as_ref().unwrap_or(&Value::Null);
+fn terminal_status(declared: Option<&str>, value: &Value, has_policy: bool) -> &'static str {
     let event = value
         .get("type")
         .and_then(Value::as_str)
@@ -247,6 +272,9 @@ fn terminal_status(declared: Option<&str>, payload: Option<&str>) -> &'static st
         .filter(|e| !e.is_null());
     if event == "error" || event.ends_with(".failed") || status == Some("failed") || error.is_some()
     {
+        if has_policy {
+            return "client_error";
+        }
         let details = error.unwrap_or(value);
         // Older Clients and OpenAI surfaces encode a Devin request rejection as
         // a permission_error even though its cause belongs to this request.
@@ -307,23 +335,6 @@ fn is_keepalive_name(value: &str) -> bool {
     value.eq_ignore_ascii_case("ping") || value.eq_ignore_ascii_case("keepalive")
 }
 
-fn payload_is_keepalive(payload: &str) -> bool {
-    let payload = payload.trim();
-    if is_keepalive_name(payload) {
-        return true;
-    }
-    serde_json::from_str::<Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("type")
-                .or_else(|| value.get("event"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .is_some_and(|value| is_keepalive_name(&value))
-}
-
 fn declared_event_is_terminal(protocol: ProxyStreamProtocol, event: &str) -> bool {
     match protocol {
         ProxyStreamProtocol::OpenAiResponses => matches!(
@@ -353,14 +364,18 @@ fn declared_event_is_terminal(protocol: ProxyStreamProtocol, event: &str) -> boo
     }
 }
 
-fn payload_is_terminal(protocol: ProxyStreamProtocol, payload: &str) -> bool {
+fn payload_is_terminal(
+    protocol: ProxyStreamProtocol,
+    payload: &str,
+    value: Option<&Value>,
+) -> bool {
     if payload == "[DONE]" {
         return matches!(
             protocol,
             ProxyStreamProtocol::OpenAiResponses | ProxyStreamProtocol::OpenAiChat
         );
     }
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+    let Some(value) = value else {
         return false;
     };
     if value.get("error").is_some_and(|error| !error.is_null())
@@ -409,7 +424,7 @@ fn payload_is_terminal(protocol: ProxyStreamProtocol, payload: &str) -> bool {
             value.get("type").and_then(Value::as_str),
             Some("message_stop" | "error")
         ),
-        ProxyStreamProtocol::Gemini => gemini_terminal(&value),
+        ProxyStreamProtocol::Gemini => gemini_terminal(value),
     }
 }
 

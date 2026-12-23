@@ -1225,6 +1225,19 @@ Router 原样转发 Server 的公开错误头与响应体,不得按状态码重�
 
 ---
 
+### 10.3 上游策略反馈
+
+Server 在已验签的 Share 响应上使用可选内部头 x-tokenswitch-internal-policy。先剥离上游同名头和重复值，再仅从本地识别的结构化结果写入单值。Router 在隧道响应侧读取，不把该头或其他内部头传给公网客户端。该头不改变用量凭证或上游实际发送状态。
+
+| 头值 | 含义 |
+| --- | --- |
+| cyber_policy、content_policy_violation、safety_violation、moderation_blocked、prompt_blocked、grok_content_policy | request_policy_rejected |
+| content_filter | response_content_filtered |
+| refusal | model_refusal |
+| ambiguous_rejection | ambiguous_rejection |
+
+Router 只接受成功状态或 400、403、422 中的单一白名单值。缺失或未知的头保持原行为，旧版 Devin 具备明确 request 作用域的内容错误仍可识别。已提交的流不能再修改头。Router 复用 SSE 解析器识别结构化字段，不缓存完整回复，不扫描自然语言。Server 单独处理其上游 WebSocket 的本轮终止和健康归因。仅有流内信号时，已按 HTTP 头记录的成功不回写为失败。历史 Server 未转发的私有拒绝原因无法补齐，混合部署应先升级 Router。
+
 ## 11. 边界策略
 
 Client web 隧道上的路径可达性(`src/proxy.rs`):

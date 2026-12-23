@@ -544,6 +544,60 @@ async fn devin_request_rejections_stay_on_the_original_share_without_opening_the
 }
 
 #[tokio::test]
+async fn policy_feedback_stops_replay_and_only_pauses_the_rejected_session() {
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::FORBIDDEN;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-internal-policy",
+        HeaderValue::from_static("cyber_policy"),
+    );
+    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+    let runtime = &f.state.request_moderation;
+    {
+        let c = f.state.store.conn.lock().await;
+        c.execute(
+            "UPDATE request_moderation_settings SET mode='enforce', policy_session=1",
+            [],
+        )
+        .unwrap();
+    }
+    runtime.reload(&f.state.store).await.unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(crate::request_moderation::run_writer(
+        runtime.clone(),
+        f.state.store.clone(),
+        shutdown,
+    ));
+    for _ in 0..3 {
+        let response = f.request_in_session(Some("test-session-a")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !response
+                .headers()
+                .contains_key("x-tokenswitch-internal-policy")
+        );
+    }
+    assert_eq!(f.counts(), vec![3, 0, 0, 0, 0, 0]);
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+    stop.send(true).unwrap();
+    writer.await.unwrap().unwrap();
+    {
+        let c = f.state.store.conn.lock().await;
+        let n=c.query_row("SELECT count(*) FROM request_moderation_feedback WHERE kind='request_policy_rejected' AND ingress='unified' AND attempt_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+    let blocked = f.request_in_session(Some("test-session-a")).await;
+    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+    assert!(blocked.headers().contains_key("retry-after"));
+    assert_eq!(
+        f.request_in_session(Some("test-session-b")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.counts(), vec![4, 0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn request_model_filter_403_continues_without_tripping_the_provider_breaker() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::FORBIDDEN;

@@ -20,7 +20,7 @@
 | [agent-routing.md](architecture/agent-routing.md) | 权威 | 网关 Agent 专门路由、客户端指纹和配置兼容性 |
 | [request-debug.md](architecture/request-debug.md) | 权威 | Owner 联动调试、协议采集与离线重放 |
 | [protocol.md](architecture/protocol.md) | 权威 | Router 与 Client 线协议契约：SSH 隧道、ctl 方法、IngressContext v2、统一入口 |
-| [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0178 逐条说明 |
+| [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0182 逐条说明 |
 | [password-authentication.md](architecture/password-authentication.md) | 权威 | 密码登录、CLI 改密与限流 |
 
 ## Share `docs/share/`
@@ -74,7 +74,7 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
-| [router-request-moderation-plan.md](routing/router-request-moderation-plan.md) | 权威 | 请求拦截、复核与 30 天违规标签（迁移 0154、0161） |
+| [router-request-moderation-plan.md](routing/router-request-moderation-plan.md) | 权威 | 请求拦截、上游反馈、会话冷却与 30 天违规标签（迁移 0154、0161、0182） |
 
 ## UI `docs/ui/`
 

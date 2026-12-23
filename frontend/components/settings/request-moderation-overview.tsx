@@ -19,6 +19,10 @@ const missing = ["no_text", "empty_body", "unknown_shape", "unparsed_body", "unp
 const metrics = [
   "full",
   "partial",
+  "has_images",
+  "images_checked",
+  "has_files",
+  "files_checked",
   ...missing,
   "truncated",
   "skipped",

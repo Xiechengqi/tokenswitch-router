@@ -115,6 +115,9 @@ export async function getModerationRuntime(signal?: AbortSignal) {
 
 export type ModerationSettings = {
   forceObserve: boolean;
+  policySession: boolean;
+  guardImages: boolean;
+  checkFiles: boolean;
   canManage: boolean;
   guardReady: boolean;
   redactGuardText: boolean;
@@ -142,6 +145,9 @@ export type ModerationSettings = {
 
 export type ModerationSettingsInput = {
   forceObserve: boolean;
+  policySession: boolean;
+  guardImages: boolean;
+  checkFiles: boolean;
   expectedRevision: number;
   mode: ModerationMode;
   guardUrl: string;
@@ -642,7 +648,7 @@ export async function listShareModerationEvents(shareId: string, cursor?: string
 }
 
 export async function listOwnModerationEvents(cursor?: string | null, limit?: number) {
-  return parseJson<CursorPage<OwnModerationEvent> & { violations30d: number }>(
+  return parseJson<CursorPage<OwnModerationEvent> & { violations30d: number; cooldowns?: SessionCooldown[] }>(
     await authFetch(`/v1/me/moderation-events${pageQuery(cursor, limit)}`, { cache: "no-store" }),
   );
 }
@@ -676,4 +682,43 @@ export function parseWordList(text: string): string[] {
 
 function json(method: string, body: unknown): RequestInit {
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+export type FeedbackReview = "open" | "confirmed" | "dismissed" | "appealed";
+export type SessionCooldown = { id: number; requestId: string; createdMs: number; untilMs: number; review: FeedbackReview };
+export type FeedbackKind = "request_policy_rejected" | "response_content_filtered" | "model_refusal" | "ambiguous_rejection";
+export type FeedbackItem = {
+  id: number;
+  requestId: string;
+  userId: string;
+  attemptId: string | null;
+  shareId: string;
+  ingress: string;
+  createdMs: number;
+  reason: string;
+  kind: FeedbackKind;
+  review: FeedbackReview;
+  version: number;
+  cooldownUntilMs: number | null;
+  repeats: number;
+  rejections: number;
+  eventId: number | null;
+  category: string | null;
+};
+export type FeedbackPage = {
+  items: FeedbackItem[];
+  nextCursor: number | null;
+  summary: { total: number; rejections: number; users: number; appealed: number; confirmed: number };
+  recurring: { userId: string; requests: number; days: number; shares: number }[];
+};
+
+export async function listFeedback(query: URLSearchParams, signal: AbortSignal) {
+  return parseJson<FeedbackPage>(await authFetch(`${BASE}/feedback?${query}`, { cache: "no-store", signal }));
+}
+
+export async function reviewFeedback(item: FeedbackItem, decision: "confirmed" | "dismissed") {
+  return parseJson<{ ok: boolean }>(await authFetch(`${BASE}/feedback/${item.id}/review`, json("POST", { expectedVersion: item.version, decision })));
+}
+
+export async function appealCooldown(id: number) {
+  return parseJson<{ ok: boolean }>(await authFetch(`/v1/me/moderation-feedback/${id}/appeal`, json("POST", {})));
 }

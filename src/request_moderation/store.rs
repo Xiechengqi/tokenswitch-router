@@ -47,6 +47,9 @@ pub fn day_of(ms: i64) -> String {
 
 #[derive(Debug, Clone)]
 pub struct SettingsRow {
+    pub policy_session: bool,
+    pub guard_images: bool,
+    pub check_files: bool,
     pub mode: Mode,
     pub force_observe: bool,
     pub guard_url: String,
@@ -66,7 +69,8 @@ pub fn load_settings(conn: &Connection) -> Result<SettingsRow, AppError> {
     conn.query_row(
         "SELECT mode, guard_url, guard_model, guard_key_ciphertext, guard_key_nonce,
                 guard_key_version, guard_scope, guard_timeout_ms, guard_concurrency,
-                ruleset_version, revision, updated_by, updated_ms, force_observe
+                ruleset_version, revision, updated_by, updated_ms, force_observe,
+                policy_session, guard_images, check_files
          FROM request_moderation_settings WHERE id = 1",
         [],
         |row| {
@@ -90,6 +94,9 @@ pub fn load_settings(conn: &Connection) -> Result<SettingsRow, AppError> {
                 updated_by: row.get(11)?,
                 updated_ms: row.get(12)?,
                 force_observe: row.get(13)?,
+                policy_session: row.get(14)?,
+                guard_images: row.get(15)?,
+                check_files: row.get(16)?,
             })
         },
     )
@@ -894,6 +901,11 @@ pub fn cleanup(conn: &Connection, now: chrono::DateTime<chrono::Utc>) -> Result<
             params![now_ms - EVIDENCE_RETENTION_MS, CLEANUP_BATCH],
         )
         .storage(context)?;
+    deleted += conn.execute(
+        "DELETE FROM request_moderation_feedback WHERE id IN (
+           SELECT id FROM request_moderation_feedback WHERE created_ms <= ?1 ORDER BY created_ms LIMIT ?2)",
+        params![now_ms - VIOLATION_WINDOW_MS, CLEANUP_BATCH],
+    ).storage(context)?;
     // The same ordered batch of expired events, its hits and evidence first.
     let expired = "SELECT id FROM request_moderation_events
                    WHERE created_ms <= ?1 ORDER BY id LIMIT ?2";

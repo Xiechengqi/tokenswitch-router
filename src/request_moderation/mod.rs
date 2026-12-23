@@ -13,10 +13,12 @@ mod writer;
 pub use writer::run_writer;
 pub mod builtin;
 pub mod events;
+pub(crate) mod feedback;
 pub mod guard;
 pub mod hook;
 pub mod input;
 pub mod manage;
+mod media;
 pub mod normalize;
 pub mod redact;
 pub mod rules;
@@ -242,6 +244,9 @@ impl Snapshot {
         Self {
             settings: SettingsRow {
                 mode: Mode::Off,
+                policy_session: false,
+                guard_images: false,
+                check_files: false,
                 force_observe: false,
                 guard_url: String::new(),
                 guard_model: String::new(),
@@ -629,17 +634,31 @@ impl ModerationRuntime {
     }
 
     /// Decisions are made on one immutable snapshot per request.
+    #[cfg(test)]
     pub async fn moderate(self: &Arc<Self>, request: ModerationRequest<'_>) -> Verdict {
+        self.moderate_with(request, None).await
+    }
+
+    async fn moderate_with(
+        self: &Arc<Self>,
+        request: ModerationRequest<'_>,
+        subject: Option<&mut feedback::Subject>,
+    ) -> Verdict {
         let snap = self.snapshot();
         if snap.settings.mode == Mode::Off {
             return Verdict::Allow;
         }
         let started = Instant::now();
-        let (text, coverage) = match input::extract(
+        let mut media = media::Media::new(
+            snap.settings.guard_images && snap.guard.is_some(),
+            snap.settings.check_files,
+        );
+        let (text, mut coverage) = match input::extract_with(
             request.method,
             request.path,
             request.content_type,
             request.body,
+            &mut media,
         ) {
             Extracted::Skip => {
                 self.activity.add(&request, "skipped");
@@ -648,7 +667,16 @@ impl ModerationRuntime {
             }
             Extracted::Text { text, coverage } => (text, coverage),
         };
-        if text.trim().is_empty() {
+        if coverage.images > 0 {
+            self.activity.add(&request, "has_images");
+        }
+        if coverage.files > 0 {
+            self.activity.add(&request, "has_files");
+        }
+        if coverage.checked_files > 0 {
+            self.activity.add(&request, "files_checked");
+        }
+        if text.trim().is_empty() && media.images.is_empty() {
             self.activity
                 .add(&request, coverage.missing.unwrap_or("no_text"));
             Metrics::bump(&self.metrics.skipped);
@@ -656,6 +684,15 @@ impl ModerationRuntime {
         }
         let norm = normalize::normalize(&text);
         drop(text);
+        if let Some(subject) = subject
+            && !norm.is_empty()
+        {
+            subject.content = self
+                .ring
+                .lookup_tags(CONTENT_TAG_DOMAIN, &norm)
+                .into_iter()
+                .next();
+        }
         let hits: Vec<RuleHit> = snap
             .rules
             .evaluate(&norm)
@@ -668,14 +705,6 @@ impl ModerationRuntime {
             .into_iter()
             .filter(RuleHit::matched)
             .collect::<Vec<_>>();
-        self.activity.add(
-            &request,
-            if coverage.truncated || coverage.images > 0 || coverage.files > 0 {
-                "partial"
-            } else {
-                "full"
-            },
-        );
         if coverage.truncated {
             self.activity.add(&request, "truncated");
         }
@@ -738,10 +767,11 @@ impl ModerationRuntime {
         // would block in an enforcing category.
         let strict_blocks = outcome.as_ref().is_some_and(|o| o.blocked);
         if !strict_blocks
-            && let Some(config) = snap
-                .guard
-                .as_ref()
-                .filter(|_| !signal.is_empty() || snap.settings.guard_scope == GuardScope::All)
+            && let Some(config) = snap.guard.as_ref().filter(|_| {
+                !media.images.is_empty()
+                    || !signal.is_empty()
+                    || snap.settings.guard_scope == GuardScope::All
+            })
         {
             let spans: Vec<Span> = signal
                 .iter()
@@ -749,7 +779,14 @@ impl ModerationRuntime {
                 .collect();
             let submitted = guard::submission(&norm, &spans);
             self.activity.add(&request, "guard_attempt");
-            let call = snap.client.judge(config, &submitted).await;
+            let call = snap
+                .client
+                .judge_media(config, &submitted, &media.images)
+                .await;
+            if call.result.is_ok() && !media.images.is_empty() {
+                coverage.checked_images = media.images.len() as u32;
+                self.activity.add(&request, "images_checked");
+            }
             if call.cached {
                 Metrics::bump(&self.metrics.guard_cache_hits);
                 self.activity.add(&request, "guard_cached");
@@ -810,6 +847,17 @@ impl ModerationRuntime {
         } else if !strict_blocks && !signal.is_empty() && outcome.is_none() {
             Metrics::bump(&self.metrics.signal_only);
         }
+        self.activity.add(
+            &request,
+            if coverage.truncated
+                || coverage.images > coverage.checked_images
+                || coverage.files > coverage.checked_files
+            {
+                "partial"
+            } else {
+                "full"
+            },
+        );
         if outcome.is_none()
             && let Some(first) = trial
                 .first()
@@ -877,7 +925,10 @@ impl ModerationRuntime {
         let count_policy = snap
             .category(&outcome.category)
             .map(|c| {
-                if outcome.source == "model" {
+                if outcome.source == "model" && coverage.checked_images > 0 {
+                    // Image evidence is not retained. Never turn a vision decision into a strike.
+                    CountPolicy::None
+                } else if outcome.source == "model" {
                     c.model_count_policy
                 } else {
                     c.rule_count_policy

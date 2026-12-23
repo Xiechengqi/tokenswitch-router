@@ -1,4 +1,4 @@
-//! Two bounded queues keep observation traffic out of block admission capacity.
+//! Separate bounded queues keep observations and feedback out of block admission capacity.
 use super::{AppStore, Metrics, ModerationRuntime, NewEvent, store};
 use serde_json::{Value, json};
 use std::sync::{
@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const BATCH: usize = 32;
+type ReceiverSet = (
+    mpsc::Receiver<Queued>,
+    mpsc::Receiver<Queued>,
+    mpsc::Receiver<super::feedback::Record>,
+);
 struct Queued {
     event: NewEvent,
     at: Instant,
@@ -17,7 +22,8 @@ struct Queued {
 pub(super) struct EventWriter {
     blocks: mpsc::Sender<Queued>,
     observations: mpsc::Sender<Queued>,
-    receivers: Mutex<Option<(mpsc::Receiver<Queued>, mpsc::Receiver<Queued>)>>,
+    feedback: mpsc::Sender<super::feedback::Record>,
+    receivers: Mutex<Option<ReceiverSet>>,
     dropped: AtomicU64,
     retries: AtomicU64,
     last_wait: AtomicU64,
@@ -26,10 +32,12 @@ impl EventWriter {
     pub fn new() -> Self {
         let (blocks, high) = mpsc::channel(256);
         let (observations, low) = mpsc::channel(128);
+        let (feedback, facts) = mpsc::channel(256);
         Self {
             blocks,
             observations,
-            receivers: Mutex::new(Some((high, low))),
+            feedback,
+            receivers: Mutex::new(Some((high, low, facts))),
             dropped: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             last_wait: AtomicU64::new(0),
@@ -52,8 +60,13 @@ impl EventWriter {
             Metrics::bump(&self.dropped);
         }
     }
+    pub fn feedback(&self, item: super::feedback::Record) {
+        if self.feedback.try_send(item).is_err() {
+            Metrics::bump(&self.dropped);
+        }
+    }
     pub fn status(&self) -> Value {
-        json!({"blocks":self.blocks.max_capacity()-self.blocks.capacity(),
+        json!({"feedback":self.feedback.max_capacity()-self.feedback.capacity(),"blocks":self.blocks.max_capacity()-self.blocks.capacity(),
             "observations":self.observations.max_capacity()-self.observations.capacity(),
             "dropped":self.dropped.load(Ordering::Relaxed),"retries":self.retries.load(Ordering::Relaxed),
             "lastWaitMs":self.last_wait.load(Ordering::Relaxed)})
@@ -66,7 +79,7 @@ pub async fn run_writer(
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let writer = &runtime.writer;
-    let (mut high, mut low) = writer
+    let (mut high, mut low, mut facts) = writer
         .receivers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -77,9 +90,23 @@ pub async fn run_writer(
         let first = tokio::select! {
             biased;
             _=shutdown.changed(), if !draining=>{
-                high.close(); low.close(); draining=true; continue;
+                high.close(); low.close(); facts.close(); draining=true; continue;
             }
             Some(item)=high.recv()=>item,
+            Some(item)=facts.recv()=>{
+                {
+                    let conn=store.conn.lock().await;
+                    if let Err(error)=super::feedback::write(&conn,&item) {
+                        Metrics::bump(&runtime.metrics.event_write_failures);
+                        tracing::warn!(%error,"moderation feedback write failed");
+                    }
+                }
+                // A sustained burst of feedback must not starve observations.
+                let Ok(next) = high.try_recv().or_else(|_| low.try_recv()) else {
+                    continue;
+                };
+                next
+            }
             Some(item)=low.recv()=>item,
             else=>break,
         };

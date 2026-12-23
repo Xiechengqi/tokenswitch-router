@@ -310,3 +310,7 @@ separate and is not versioned here.
 | 0176 | `0176_share_favorites.sql` | Personal Share favorites keyed by session email and Share ID |
 | 0177 | `0177_share_rental_plans.sql` | Frozen Share rental terms, renewal reservations, add-on orders, financial reconciliation and quota reminders |
 | 0178 | `0178_share_blocked_renewals.sql` | Turns automatic renewal off on monthly Share contracts whose terms cannot renew (finite lifetime allowance, or seller stopped renewals) |
+| 0179 | `0179_token_market.sql` | Local metered model catalog, paid keys, allocation, order holds, settlement, audit and reconciliation |
+| 0180 | `0180_token_market_key_secrets.sql` | Encrypted API key copies for the signed-in buyer, removed on revocation or replacement |
+| 0181 | `0181_token_market_scheduling.sql` | Paid Key price ceilings, delivery-confirmed sessions, scoped decisions and expiring account load |
+| 0182 | `0182_moderation_feedback.sql` | Upstream policy feedback, review and appeals, with optional session cooldowns and media checks |

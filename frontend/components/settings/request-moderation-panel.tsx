@@ -5,6 +5,7 @@ import * as React from "react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { choiceTabClass } from "@/components/settings/agent-detection-shared";
+import { RequestModerationFeedback } from "./request-moderation-feedback";
 import { RequestModerationCategories } from "@/components/settings/request-moderation-categories";
 import { RequestModerationEvents } from "@/components/settings/request-moderation-events";
 import { RequestModerationRules } from "@/components/settings/request-moderation-rules";
@@ -14,7 +15,7 @@ import { ModerationOverviewPanel } from "./request-moderation-overview";
 import { RequestModerationSettings } from "./request-moderation-settings";
 import { getModerationSettings, type EventFilter, type ModerationSettings } from "@/lib/request-moderation-api";
 
-const VIEWS = ["overview", "events", "rules", "samples", "categories", "runtime", "settings"] as const;
+const VIEWS = ["overview", "events", "feedback", "rules", "samples", "categories", "runtime", "settings"] as const;
 type View = (typeof VIEWS)[number];
 
 function readView(): View {
@@ -122,6 +123,7 @@ export function RequestModerationPanel() {
               onRefresh={() => setRefresh((v) => v + 1)}
             />
           ) : null}
+          {view === "feedback" ? <RequestModerationFeedback openEvent={(requestId) => select("events", { requestId })} openSamples={() => select("samples")} /> : null}
           {view === "settings" ? <RequestModerationSettings active onSaved={setSettings} /> : null}
           {view === "events" ? <RequestModerationEvents initial={initial} canManage={!!settings?.canManage} /> : null}
           {view === "rules" ? <RequestModerationRules openEvents={(filter) => select("events", filter)} onChange={() => setRefresh((v) => v + 1)} /> : null}

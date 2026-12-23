@@ -20,8 +20,8 @@ const BLOCKED_MESSAGE: &str = "This request was blocked by the Router content po
 
 /// Request extension: this request was already judged (and allowed) by an
 /// earlier ingress in the same Router process.
-#[derive(Debug, Clone, Copy)]
-pub struct Moderated;
+#[derive(Clone, Default)]
+pub struct Moderated(pub(crate) Option<super::feedback::Subject>);
 
 /// What the ingress knows about the request.
 pub struct Ingested<'a> {
@@ -55,21 +55,78 @@ pub async fn check(
     runtime: &std::sync::Arc<ModerationRuntime>,
     request: Ingested<'_>,
 ) -> Option<Response> {
+    judge(runtime, request, None).await
+}
+
+/// The same authenticated subject travels with all attempts of a logical request.
+pub async fn prepare(
+    state: &crate::ServerState,
+    request: Ingested<'_>,
+    session: Option<&str>,
+) -> Result<Moderated, Response> {
+    let runtime = &state.request_moderation;
+    if !runtime.is_on() {
+        return Ok(Moderated::default());
+    }
+    if super::input::is_skipped_operation(request.method, request.path) {
+        // Preserve the existing skipped-operation counter without applying a cooldown.
+        let _ = judge(runtime, request, None).await;
+        return Ok(Moderated::default());
+    }
+    let mut subject = request.user_id.filter(|id| !id.is_empty()).map(|user| {
+        super::feedback::Subject::new(
+            runtime,
+            user,
+            request.request_id,
+            request.ingress.as_str(),
+            session,
+        )
+    });
+    if let Some(s) = &subject
+        && let Some((id, until)) = s.restriction(&state.store).await
+    {
+        let block = Block {
+            request_id: id,
+            category: "session_cooldown".into(),
+            category_name: "Temporary session cooldown".into(),
+            source: "session",
+        };
+        let mut response = blocked_response(request.app, &block);
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from(((until - super::now_ms() + 999) / 1000).clamp(1, 300) as u32),
+        );
+        return Err(response);
+    }
+    if let Some(response) = judge(runtime, request, subject.as_mut()).await {
+        return Err(response);
+    }
+    Ok(Moderated(subject))
+}
+
+async fn judge(
+    runtime: &std::sync::Arc<ModerationRuntime>,
+    request: Ingested<'_>,
+    subject: Option<&mut super::feedback::Subject>,
+) -> Option<Response> {
     let verdict = runtime
-        .moderate(ModerationRequest {
-            request_id: request.request_id,
-            ingress: request.ingress,
-            app: request.app,
-            method: request.method,
-            path: request.path,
-            content_type: request.content_type,
-            body: request.body,
-            model: request.model,
-            user_id: request.user_id,
-            gateway_id: request.gateway_id,
-            share_id: request.share_id,
-            share_name: request.share_name,
-        })
+        .moderate_with(
+            ModerationRequest {
+                request_id: request.request_id,
+                ingress: request.ingress,
+                app: request.app,
+                method: request.method,
+                path: request.path,
+                content_type: request.content_type,
+                body: request.body,
+                model: request.model,
+                user_id: request.user_id,
+                gateway_id: request.gateway_id,
+                share_id: request.share_id,
+                share_name: request.share_name,
+            },
+            subject,
+        )
         .await;
     match verdict {
         Verdict::Allow => None,
