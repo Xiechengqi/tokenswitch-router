@@ -37,6 +37,16 @@ if (location.search.includes("imageTest")) {
   share.appRuntimes.codex.modelProbe.requestedModel = "gpt-5.6-luna@low";
   share.appRuntimes.codex.modelProbe.wireModel = "gpt-5.6-luna";
 }
+const imageGuide = new URLSearchParams(location.search).get("imageGuide");
+if (imageGuide) {
+  const key = imageGuide === "key";
+  share.grantCapabilityPolicy = true;
+  share.userGrants = {"test@example.org":{email:"test@example.org",active:true,role:"shareto",policy:{tokenPeriod:"lifetime"},
+    effectiveOperations:key ? ["image.generate"] : ["image.generate","image.edit"]}};
+  share.appProviders = {codex:[{id:"p",app:"codex",name:"OpenAI",enabled:true,...(key
+    ? {providerIdentity:{familyId:"family.openai_api_key"}}
+    : {codexImagePolicy:{api:"images-bridge",chat:"disabled",driver:"gpt-6.2-sol"}})}]};
+}
 globalThis.testShare = share;
 function Catalog() {
   const listing = { ...share, id:"l", ownerEmail:"seller@example.org", status:"active", shareOnline:true,
@@ -69,7 +79,8 @@ function Client() {
     {location.search.includes("freeShare") && <ShareCard share={{...share,shareId:"free",ownerEmail:"owner@example.org",freeAccess:true,canViewSecret:false,canConnect:true}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>}
     {mine.map(s=><div key={s.shareId} style={{maxWidth:175}}><ShareCard share={s} onConnect={open} onOpen={()=>{}} onEdit={()=>{}} /></div>)}
     {share.appProviders && <ShareProviderRequestsPanel share={share}/>}
-    <ShareConnectDialog open={!!selected} share={selected} autoImage={image} onOpenChange={v=>{if(!v){setImage(undefined);open(null);}}}/></>;
+    <ShareConnectDialog open={!!selected} share={selected} autoImage={image} directApiUrl={imageGuide === "key" ? "https://direct.edge.test:8443" : undefined}
+      onOpenChange={v=>{if(!v){setImage(undefined);open(null);}}}/></>;
 }
 createRoot(document.querySelector("main")).render(<LocaleProvider><DashboardDataProvider enabled={false}><ShareRentalReminders/>{location.pathname==="/" ? <Client/> : location.search.includes("catalog") ? <Catalog/> : <Market/>}</DashboardDataProvider></LocaleProvider>);
 `;
@@ -391,11 +402,41 @@ try {
   await button("Connect").click();
   await button("Show").waitFor();
   await page.getByText("Configure your AI tool").click();
+  assert.equal(await page.getByRole("region", { name: "OpenAI Images API" }).count(), 0);
   await page.getByText("Codex · ~/.codex/config.toml").click();
   await page.getByRole("tabpanel", { name: "Connect" }).getByText("[model_providers.tokenswitch]", { exact: false }).waitFor();
   await page.getByRole("tab", { name: "Test" }).click();
   await page.getByText("Copy includes your API Key").waitFor();
   assert(!(await page.locator("pre").allTextContents()).join("").includes("sk-fixture-secret"));
+  await page.goto("https://router.test/?imageGuide=oauth");
+  await page.locator('[data-share-id="s1"] [data-connect-share]').click();
+  const guide = page.getByRole("region", { name: "OpenAI Images API" });
+  await guide.getByText("Compatible images · gpt-image-2").waitFor();
+  for (const [label, path] of [["Generate image","generations"],["Edit image","edits"]]) {
+    const url = "https://rented.router.test/v1/images/" + path;
+    await guide.getByText(url, {exact:true}).waitFor();
+    await guide.getByRole("button", {name:"Copy · " + label + " URL"}).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), url);
+    await guide.getByRole("button", {name:label + " · cURL example"}).click();
+    await guide.getByRole("button", {name:"Copy · " + label + " cURL"}).click();
+    const command = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(await guide.locator("pre").innerText(), command);
+    assert(command.includes(url) && command.includes("Bearer <YOUR_API_KEY>") && command.includes("gpt-image-2"));
+    assert(!command.includes("sk-fixture-secret") && !command.includes("gpt-6.2-sol"));
+    assert(command.includes(path === "edits" ? "image=@input.png" : "application/json"));
+    assert(await guide.evaluate(el => [el, ...el.querySelectorAll("pre,code")].every(node => node.scrollWidth <= node.clientWidth + 1)));
+  }
+  assert.equal(imageTests.length, 0);
+  await page.evaluate(() => localStorage.setItem("tokenswitch_router_locale_v1", "zh-CN"));
+  await page.goto("https://router.test/?imageGuide=key");
+  await page.locator('[data-share-id="s1"] [data-connect-share]').click();
+  const keyGuide = page.getByRole("region", { name: "OpenAI 图片 API" });
+  await keyGuide.getByText("https://direct.edge.test:8443/v1/images/generations", {exact:true}).waitFor();
+  await keyGuide.getByText("未授权", {exact:true}).waitFor();
+  assert.equal(await keyGuide.getByRole("button", {name:/编辑图片 · cURL/}).count(), 0);
+  await keyGuide.getByRole("button", {name:"生成图片 · cURL 示例"}).click();
+  assert.match(await keyGuide.locator("pre").innerText(), /gpt-image-2\.6-flare/);
+  await page.evaluate(() => localStorage.removeItem("tokenswitch_router_locale_v1"));
   await page.goto("https://router.test/?freeShare");
   await page.locator('[data-share-id="free"] [data-connect-share]').click();
   await button("Test connection").click();

@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { shareImageApi } from "./share-image-api";
+import type { ShareAppProvider, ShareView } from "./types";
 import { allowedChatImageModel, canConnectShare, activeRental, connectHref, readConnectIntent, resolveImageTest, remember, reminders } from "./share-onboarding";
 
 test("Share connection follows access even when secret visibility differs", () => {
@@ -88,4 +90,97 @@ test("chat image tests respect both the Share and provider filters", () => {
   assert.ok(!allowedChatImageModel("sol", include, { mode: "single", upstreamModel: "astra" }));
   assert.ok(!allowedChatImageModel("GPT-IMAGE-2"));
   assert.ok(!allowedChatImageModel("sol@low"));
+});
+
+function imageShare() {
+  const provider: ShareAppProvider = {
+    id: "openai", app: "codex", name: "OpenAI", enabled: true,
+    codexImagePolicy: { api: "images-bridge", chat: "disabled", driver: "gpt-6.2-sol" },
+    modelPolicy: { mode: "single", upstreamModel: "gpt-6.3-astra" },
+  };
+  const share = {
+    bindings: { codex: "openai", claude: "other" },
+    appProviders: { codex: [provider] },
+    grantCapabilityPolicy: true,
+    userGrants: {
+      "a@test.com": {
+        active: true, role: "owner", email: "a@test.com",
+        effectiveOperations: ["image.edit"],
+        policy: { tokenPeriod: "lifetime", allowedOperations: ["image.generate", "image.edit"] },
+      },
+    },
+  } as unknown as ShareView;
+  return { provider, share };
+}
+
+test("Images setup follows the active Codex binding and distinguishes API access from chat images", () => {
+  const { provider, share } = imageShare();
+  const guide = (url = "https://demo.example/v1/") => shareImageApi(share, "A@test.com", url);
+  const [generate, edit] = guide()!.endpoints!;
+  assert.equal(generate.url, "https://demo.example/v1/images/generations");
+  assert.equal(edit.url, "https://demo.example/v1/images/edits");
+  assert.equal(generate.curl, undefined);
+  assert.match(edit.curl!, /model=gpt-image-2'/);
+  assert.doesNotMatch(edit.curl!, /gpt-6/);
+  for (const url of ["https://demo.example/?x=1", "https://example.org/'$(id)", "https://user@example.com", "http://example.org"]) {
+    assert.equal(guide(url), undefined);
+  }
+  provider.codexImageGenerationEnabled = true;
+  provider.codexImagePolicy = { api: "disabled", chat: "auto", driver: "gpt-6.2-sol" };
+  assert.equal(guide()?.mode, "disabled");
+  delete provider.codexImagePolicy;
+  assert.equal(guide()?.mode, "legacy");
+  provider.enabled = false;
+  assert.equal(guide(), undefined);
+  provider.enabled = true;
+  share.support = { claude: true, codex: false, gemini: false };
+  assert.equal(guide(), undefined);
+  share.support.codex = true;
+  share.bindings!.codex = "stale";
+  assert.equal(guide(), undefined);
+});
+
+test("Images examples use the caller's effective grant including App scope and legacy restrictions", () => {
+  const { share } = imageShare();
+  const access = (email = "a@test.com") => shareImageApi(share, email, "https://demo.example")!
+    .endpoints!.map(endpoint => !!endpoint.curl);
+  const grant = share.userGrants!["a@test.com"];
+  assert.deepEqual(access("b@test.com"), [false, false]);
+  assert.deepEqual(access(), [false, true]);
+  grant.policy.allowedApps = ["claude"];
+  assert.deepEqual(access(), [false, false]);
+  grant.policy.allowedApps = ["codex"];
+  grant.policy.expiresAt = 1;
+  assert.deepEqual(access(), [false, false]);
+  delete grant.policy.expiresAt;
+  grant.active = false;
+  assert.deepEqual(access(), [false, false]);
+  grant.active = true;
+  grant.effectiveOperations = [];
+  assert.deepEqual(access(), [false, false]);
+  share.grantCapabilityPolicy = false;
+  delete grant.effectiveOperations;
+  assert.deepEqual(access(), [false, false]);
+  share.capabilityPolicy = { version: 1, allowedOperations: ["image.generate", "image.edit"], operationBindings: {} };
+  grant.policy.allowedOperations = ["image.generate"];
+  assert.deepEqual(access(), [true, false]);
+  share.capabilityPolicy.operationBindings["image.generate"] = [{app:"claude",fingerprint:"other"}];
+  assert.deepEqual(access(), [false, false]);
+});
+
+test("Images examples use only supported image models allowed by the bound provider", () => {
+  const { share, provider } = imageShare();
+  const guide = () => shareImageApi(share, "a@test.com", "https://demo.example");
+  provider.codexImagePolicy!.api = "images";
+  assert.equal(guide()?.model, "gpt-image-2");
+  provider.modelPolicy = { mode: "passthrough", requestFilter: { mode:"denylist", models:["gpt-image-2"] } };
+  assert.equal(guide()?.mode, "filtered");
+  delete provider.codexImagePolicy;
+  assert.equal(guide(), undefined);
+  provider.providerIdentity = { familyId:"family.openai_api_key" } as ShareAppProvider["providerIdentity"];
+  assert.equal(guide()?.model, "gpt-image-2.6-flare");
+  provider.modelPolicy.requestFilter = { mode: "allowlist", models: ["gpt-image-2.6-sunburst"] };
+  assert.equal(guide()?.model, "gpt-image-2.6-sunburst");
+  provider.modelPolicy.requestFilter = { mode: "allowlist", models: ["gpt-6.2-sol"] };
+  assert.equal(guide()?.mode, "filtered");
 });

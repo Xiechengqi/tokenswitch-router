@@ -1,13 +1,13 @@
 "use client";
 
-import { resolveImageTest } from "@/lib/share-onboarding";
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
-import { ArrowRight, Check, Copy, ExternalLink, LogIn, Mail, Plug } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Copy, ExternalLink, ImageIcon, LogIn, Mail, Plug } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
-import { canConnectShare } from "@/lib/share-onboarding";
+import { canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
+import { shareImageApi } from "@/lib/share-image-api";
 import { recordShareOnboarding } from "@/lib/api";
 import { DASHBOARD_ACCOUNT_SECURITY_PATH } from "@/lib/dashboard-nav";
 import { ShareSetupGuide } from "./share-setup-guide";
@@ -214,7 +214,12 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                     {locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}
                   </p>
                 )}
-                {canConnect && <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />}
+                {canConnect && (
+                  <>
+                    <ShareImageApiGuide key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
+                    <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />
+                  </>
+                )}
               </div>
               <div
                 id="share-connect-panel-test"
@@ -324,6 +329,75 @@ function BaseUrlRow({
   );
 }
 
+function ShareImageApiGuide({ share, baseUrl, email }: { share: ShareView; baseUrl: string; email: string }) {
+  const { t } = useLocaleText();
+  const [expanded, setExpanded] = React.useState<string>();
+  const api = shareImageApi(share, email, baseUrl);
+  if (!api) return null;
+
+  return (
+    <section className="grid min-w-0 gap-2" aria-labelledby="share-images-api-title">
+      <div className="flex flex-wrap items-center gap-2">
+        <ImageIcon className="size-4 shrink-0 text-slate-500" aria-hidden="true" />
+        <h3 id="share-images-api-title" className="text-sm font-semibold text-slate-900">{t("onboard.images.title")}</h3>
+        {api.endpoints && (
+          <span className="text-xs text-slate-600">
+            {api.mode !== "legacy" && `${t(api.mode === "images" ? "dashboard.images.direct" : "dashboard.images.bridge")} · `}
+            {api.model}
+          </span>
+        )}
+      </div>
+      {!api.endpoints ? (
+        <p className="text-xs leading-5 text-slate-600">{t(api.mode === "disabled" ? "onboard.images.disabled" : "onboard.images.filtered")}</p>
+      ) : (
+        <>
+          {api.endpoints.map(({ operation, url, curl }) => {
+            const edit = operation === "image.edit";
+            const label = t(edit ? "dashboard.connectDialog.test.operationImageEdit" : "dashboard.connectDialog.test.operationImageGeneration");
+            const isOpen = expanded === operation;
+            return (
+              <div key={operation} className="grid min-w-0 gap-1">
+                <div className="flex min-h-8 flex-wrap items-center gap-x-2">
+                  <span className={FIELD_LABEL}>{label}</span>
+                  <span className="font-mono text-xs font-medium text-slate-600">POST</span>
+                  {curl ? (
+                    <Button variant="ghost" size="sm" className="ml-auto gap-1 px-2 text-xs"
+                      aria-label={`${label} · ${t("onboard.images.curl")}`} aria-expanded={isOpen}
+                      onPress={() => setExpanded(isOpen ? undefined : operation)}>
+                      {t("onboard.images.curl")}
+                      <ChevronDown className={`size-3.5 ${isOpen ? "rotate-180" : ""}`} aria-hidden="true" />
+                    </Button>
+                  ) : (
+                    <span className="ml-auto text-xs text-amber-800">{t("onboard.images.denied")}</span>
+                  )}
+                </div>
+                <div className={FIELD_BOX}>
+                  <code className="min-w-0 flex-1 text-xs leading-5 [overflow-wrap:anywhere]">{url}</code>
+                  <CopyButton value={url} t={t} subject={`${label} URL`} />
+                </div>
+                {curl && isOpen && (
+                  <>
+                    <div className="flex min-w-0 items-start gap-1 rounded-lg border border-slate-300 bg-white py-1 pl-3 pr-1">
+                      <pre className="min-w-0 flex-1 whitespace-pre-wrap py-1.5 font-mono text-xs leading-5 text-slate-800 [overflow-wrap:anywhere]">{curl}</pre>
+                      <CopyButton value={curl} t={t} subject={`${label} cURL`} />
+                    </div>
+                    <p className="break-words text-xs leading-5 text-slate-600">
+                      {edit && `${t("onboard.images.file")} `}{t("onboard.images.hint")}
+                    </p>
+                  </>
+                )}
+              </div>
+            );
+          })}
+          {api.endpoints.some(endpoint => !endpoint.curl) && (
+            <p className="text-xs leading-5 text-slate-600">{t("onboard.images.permission")}</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 type ApiKeyState =
   | "loading"
   | "unauth"
@@ -394,10 +468,12 @@ function ApiKeyRow({
 
 function CopyButton({
   onCopied,
+  subject,
   value,
   t,
 }: {
-  onCopied: () => void;
+  onCopied?: () => void;
+  subject?: string;
   value: string;
   t: ReturnType<typeof useLocaleText>["t"];
 }) {
@@ -415,7 +491,7 @@ function CopyButton({
       try {
         await navigator.clipboard.writeText(value);
         setFailed(false);
-        onCopied();
+        onCopied?.();
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
       } catch {
@@ -424,14 +500,16 @@ function CopyButton({
     },
     [value, onCopied],
   );
+  const action = t(copied ? "dashboard.connectDialog.copyOk" : "dashboard.connectDialog.copy");
+  const label = subject ? `${action} · ${subject}` : action;
   return (
     <span className="relative inline-flex shrink-0">
       <button
         type="button"
         onClick={copy}
         disabled={!value}
-        title={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
-        aria-label={copied ? t("dashboard.connectDialog.copyOk") : t("dashboard.connectDialog.copy")}
+        title={label}
+        aria-label={label}
         className="inline-flex size-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
       >
         <Copy className="h-4 w-4" />

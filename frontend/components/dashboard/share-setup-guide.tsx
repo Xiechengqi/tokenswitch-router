@@ -5,6 +5,7 @@ import { Check, Copy, TerminalSquare } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { codexAccessConfig } from "@/lib/agent-access";
+import { shareSetupOrigin } from "@/lib/share-onboarding";
 import { CORE_SHARE_APPS, SHARE_APP_LABELS, type CoreShareApp } from "@/lib/share-app";
 
 function examples(app: CoreShareApp, url: string) {
@@ -59,8 +60,9 @@ export function ShareSetupGuide({ apps, baseUrl }: { apps: readonly string[]; ba
   const [format, setFormat] = React.useState(0);
   const [copied, setCopied] = React.useState(false);
   const app = picked && supported.includes(picked) ? picked : supported[0];
-  if (!app || !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(baseUrl)) return null;
-  const rows = examples(app, baseUrl);
+  const origin = shareSetupOrigin(baseUrl);
+  if (!app || !origin) return null;
+  const rows = examples(app, origin);
   const [name, content] = rows[Math.min(format, rows.length - 1)];
   const copy = async () => {
     try {

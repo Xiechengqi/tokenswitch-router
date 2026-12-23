@@ -8564,6 +8564,7 @@ fn infer_share_request_app(path: &str) -> Option<String> {
         || path.starts_with("v1/images/generations")
         || path.starts_with("v1/images/files/")
         || path.starts_with("images/generations")
+        || matches!(path.as_str(), "v1/images/edits" | "images/edits")
         || path == "responses"
         || path.starts_with("responses/")
         || path.starts_with("chat/")
@@ -11083,13 +11084,9 @@ mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    #[tokio::test]
-    async fn codex_image_download_uses_authenticated_signed_share_get() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = proxy_test_config("chat-image-download");
-        config.api_addr = listener.local_addr().unwrap();
+    async fn codex_image_share(config: &Config) -> (ServerState, tokio::net::TcpListener) {
         let proxy = Arc::new(ProxyRegistry::default());
-        let state = proxy_test_state(&config, proxy.clone());
+        let state = proxy_test_state(config, proxy.clone());
         crate::store::tests::insert_signed_installation(&state.store, "inst").await;
         {
             let conn = state.store.conn.lock().await;
@@ -11116,6 +11113,83 @@ mod tests {
                 None,
             )
             .await;
+        (state, endpoint)
+    }
+
+    #[tokio::test]
+    async fn codex_image_api_checks_share_access_for_generation_and_edits() {
+        let config = proxy_test_config("share-images-api");
+        let (state, endpoint) = codex_image_share(&config).await;
+        let backend = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/images/:action",
+                axum::routing::post(|headers: HeaderMap, body: Bytes| async move {
+                    assert!(!headers.contains_key(header::AUTHORIZATION));
+                    assert!(headers.contains_key(crate::ingress_context::INGRESS_CONTEXT_HEADER));
+                    assert_eq!(headers["x-tokenswitch-user-email"], "owner@example.com");
+                    assert_eq!(headers["x-tokenswitch-share-id"], "s1");
+                    body
+                }),
+            );
+            axum::serve(endpoint, app).await.unwrap();
+        });
+        for (email, expected) in [
+            ("other@example.com", StatusCode::FORBIDDEN),
+            ("owner@example.com", StatusCode::OK),
+        ] {
+            let token = state
+                .store
+                .get_default_api_token(email)
+                .await
+                .unwrap()
+                .api_token
+                .unwrap();
+            for (path, content_type, body) in [
+                (
+                    "/v1/images/generations",
+                    "application/json",
+                    r#"{"model":"gpt-image-2","prompt":"circle"}"#,
+                ),
+                (
+                    "/v1/images/edits",
+                    "multipart/form-data; boundary=fixture",
+                    "--fixture\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n\r\nimage-bytes\r\n--fixture--\r\n",
+                ),
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("host", "chat--fixture.router.test")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(body))
+                    .unwrap();
+                let response = proxy_handler(
+                    State(state.clone()),
+                    ConnectInfo("127.0.0.1:3234".parse().unwrap()),
+                    request,
+                )
+                .await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(status, expected, "{path} {email} {bytes:?}");
+                if expected == StatusCode::OK {
+                    assert_eq!(bytes, body);
+                }
+            }
+        }
+        backend.abort();
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn codex_image_download_uses_authenticated_signed_share_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = proxy_test_config("chat-image-download");
+        config.api_addr = listener.local_addr().unwrap();
+        let (state, endpoint) = codex_image_share(&config).await;
         let hits = Arc::new(AtomicUsize::new(0));
         let calls = hits.clone();
         let backend = tokio::spawn(async move {
@@ -11202,6 +11276,11 @@ mod tests {
             infer_share_request_app("/images/generations").as_deref(),
             Some("codex")
         );
+        for path in ["/v1/images/edits", "/images/edits?mask=true"] {
+            assert_eq!(infer_share_request_app(path).as_deref(), Some("codex"));
+            assert!(!is_text_metric_request(&axum::http::Method::POST, path));
+        }
+        assert_eq!(infer_share_request_app("/v1/images/edits/extra"), None);
     }
 
     #[tokio::test]

@@ -443,6 +443,7 @@ export type AccountResetPreview = {
 };
 
 export type ShareUserPolicy = {
+  allowedApps?: string[];
   allowedOperations?: ShareOperation[];
   parallelLimit?: number;
   tokenLimit?: number;

@@ -66,6 +66,12 @@ export function canConnectShare(share: Pick<ShareView, "canConnect" | "canManage
   return share.canConnect ?? !!(share.canManage || share.canViewSecret);
 }
 
+// Setup examples interpolate the origin into shell commands. Accept only a
+// Share host, including when an OpenAI client already appended /v1.
+export function shareSetupOrigin(baseUrl: string) {
+  return /^(https:\/\/[a-z0-9.-]+(?::\d+)?)(?:\/v1)?\/?$/i.exec(baseUrl)?.[1];
+}
+
 export function activeRental(status: string) {
   return ["active_free", "active_postpaid", "active_prepaid"].includes(status);
 }
