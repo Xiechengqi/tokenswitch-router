@@ -11,8 +11,19 @@ function countDistinctCountries(data: DashboardResponse | null) {
   return set.size;
 }
 
-export function StatsStrip({ data, className }: { data: DashboardResponse | null; className?: string }) {
+export function StatsStrip({
+  data,
+  myInFlight,
+  className,
+}: {
+  data: DashboardResponse | null;
+  /** Counts only the viewer's running requests; `null` while they load. Omit for the Router-wide count. */
+  myInFlight?: number | null;
+  className?: string;
+}) {
   const { t } = useLocaleText();
+  const mine = myInFlight !== undefined;
+  const inFlight = mine ? myInFlight : data?.stats?.totalActiveRequests || 0;
 
   return (
     <div
@@ -31,8 +42,8 @@ export function StatsStrip({ data, className }: { data: DashboardResponse | null
         <strong className="text-foreground">{formatNumber(data?.stats?.activeShares || 0)}</strong> {t("nav.activeShares")}
       </span>
       <span className="opacity-40">·</span>
-      <span title={t("nav.inFlightTitle")}>
-        <strong className="text-foreground">{formatNumber(data?.stats?.totalActiveRequests || 0)}</strong> {t("nav.inFlight")}
+      <span title={t(mine ? "nav.myInFlightTitle" : "nav.inFlightTitle")}>
+        <strong className="text-foreground">{inFlight == null ? "–" : formatNumber(inFlight)}</strong> {t(mine ? "nav.myInFlight" : "nav.inFlight")}
       </span>
     </div>
   );

@@ -20,3 +20,16 @@ export const MAP_MINE_ONLY_PREFIX = "tokenswitch_map_mine_only_v1:";
 export function mapMineOnlyKey(accountId: string) {
   return `${MAP_MINE_ONLY_PREFIX}${encodeURIComponent(accountId)}`;
 }
+
+/** The viewer's requests still running; `null` until their list has loaded. */
+export function myInflightCount(events: { isInflight?: boolean }[] | null) {
+  return events ? events.filter((event) => event.isInflight).length : null;
+}
+
+/**
+ * Requests running towards a country, which decide its flow line and pulsing
+ * dot: the viewer's own with "mine only" on, otherwise the Router's count.
+ */
+export function countryInflight(mineOnly: boolean, routerCount: number | undefined, ownCount: number | undefined) {
+  return (mineOnly ? ownCount : routerCount) || 0;
+}

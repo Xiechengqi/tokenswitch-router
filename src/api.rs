@@ -2354,6 +2354,15 @@ fn own_request_events(
     };
     snapshot.events.retain(|event| own(event));
     snapshot.recent_events.retain(|event| own(event));
+    // `recent_events` holds the Router's latest few, so on a busy Router the
+    // viewer's older requests still running are only in the full list.
+    snapshot.recent_events.extend(
+        snapshot
+            .events
+            .iter()
+            .filter(|event| event.is_inflight)
+            .cloned(),
+    );
     confirmed_ticker_events(&snapshot, ticker_shares, logs).0
 }
 
@@ -6227,7 +6236,12 @@ mod tests {
                 live_event("unknown-live", None, None, None),
             ],
             country_counts: HashMap::new(),
-            events: Vec::new(),
+            // Still running, but pushed out of the latest few by other traffic.
+            events: vec![
+                live_event("mine-live", Some("me@example.com"), None, None),
+                live_event("mine-running", Some("me@example.com"), None, None),
+                live_event("theirs-running", Some("other@example.com"), None, None),
+            ],
         };
         let events = own_request_events(
             snapshot,
@@ -6240,7 +6254,10 @@ mod tests {
             .map(|event| event.request_id.as_str())
             .collect::<Vec<_>>();
         ids.sort();
-        assert_eq!(ids, ["mine-live", "mine-logged", "mine-persisted"]);
+        assert_eq!(
+            ids,
+            ["mine-live", "mine-logged", "mine-persisted", "mine-running"]
+        );
         // A live update takes precedence, even for a request with a log.
         let merged = events
             .iter()

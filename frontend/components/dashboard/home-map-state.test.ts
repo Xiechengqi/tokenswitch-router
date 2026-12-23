@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { HOME_MAP_COLLAPSED_KEY, homeMapCollapsed, MAP_MINE_ONLY_PREFIX, mapMineOnlyKey } from "@/components/dashboard/home-map-state";
+import { countryInflight, HOME_MAP_COLLAPSED_KEY, homeMapCollapsed, MAP_MINE_ONLY_PREFIX, mapMineOnlyKey, myInflightCount } from "@/components/dashboard/home-map-state";
 
 test("a stored map choice wins and phones start collapsed without one", () => {
   assert.equal(homeMapCollapsed(true, false), true);
@@ -31,4 +31,16 @@ test("the map's mine-only choice is stored per account", () => {
   assert.notEqual(mapMineOnlyKey("user-1"), mapMineOnlyKey("user-2"));
   // Account ids never break out of the key namespace.
   assert.equal(mapMineOnlyKey("a:b/c"), `${MAP_MINE_ONLY_PREFIX}a%3Ab%2Fc`);
+});
+
+test("mine only counts the viewer's running requests, not the Router's", () => {
+  assert.equal(myInflightCount(null), null);
+  assert.equal(myInflightCount([]), 0);
+  assert.equal(myInflightCount([{ isInflight: true }, { isInflight: false }, {}]), 1);
+
+  // Other people's requests to a country draw no line and no pulse.
+  assert.equal(countryInflight(true, 5, undefined), 0);
+  assert.equal(countryInflight(true, 5, 2), 2);
+  assert.equal(countryInflight(false, 5, undefined), 5);
+  assert.equal(countryInflight(false, undefined, 2), 0);
 });

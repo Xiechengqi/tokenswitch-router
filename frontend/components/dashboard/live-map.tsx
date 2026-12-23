@@ -6,6 +6,7 @@ import { ChevronUp, CircleDot } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import type { MessageKey } from "@/lib/i18n";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { countryInflight, myInflightCount } from "@/components/dashboard/home-map-state";
 import { useMapMineOnly, useMyMapRequests } from "@/components/dashboard/map-mine-only";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import { useDashboardViewState } from "@/components/dashboard/dashboard-view-state";
@@ -587,8 +588,9 @@ export function LiveMap({
   const accountId = session?.authenticated ? session.user?.id || null : null;
   const [mineOnly, setMineOnly] = useMapMineOnly(accountId);
   const { events: myRequests, failed: myRequestsFailed } = useMyMapRequests(accountId, mineOnly, dashboard?.generatedAt);
-  // "Mine only" swaps just the request events: the ticker and the flow lines
-  // follow it, while stats, heat and country boards stay Router-wide.
+  // "Mine only" swaps the request events: the ticker, flow lines, pulsing
+  // dots and the in-flight count follow it. The client, country and Share
+  // counts and the heat stay Router-wide.
   const data = React.useMemo(
     () => (mineOnly && dashboard ? { ...dashboard, recentRequestEvents: myRequests ?? [] } : dashboard),
     [dashboard, mineOnly, myRequests],
@@ -826,6 +828,7 @@ export function LiveMap({
       <div className="pointer-events-none absolute inset-0 z-10 bg-[radial-gradient(circle_at_6%_12%,rgba(0,82,255,0.10),transparent_38%),radial-gradient(circle_at_94%_88%,rgba(77,124,255,0.07),transparent_42%)]" />
       <StatsStrip
         data={data}
+        myInFlight={mineOnly ? myInflightCount(myRequests) : undefined}
         className="pointer-events-auto absolute left-3 top-3 z-30 max-w-[min(72%,560px)] select-text"
       />
       <RequestTickerPanel
@@ -887,7 +890,7 @@ export function LiveMap({
             ? countryPlaced.map(({ country, pos: b }) => {
                 const a = serverPlaced.pos;
                 const flow = requestFlows.get(country.countryCodeIso3);
-                if ((country.inflightRequests || 0) <= 0) return null;
+                if (!countryInflight(mineOnly, country.inflightRequests, flow?.inflight)) return null;
                 const related = !focus.target || isCountryRelated(country);
                 const focused = focus.target?.kind === "request" && related;
                 const stroke = flow?.failures
@@ -916,6 +919,7 @@ export function LiveMap({
         </svg>
         {countryPlaced.map(({ country, pos }) => {
           const related = !focus.target || isCountryRelated(country);
+          const inflight = countryInflight(mineOnly, country.inflightRequests, requestFlows.get(country.countryCodeIso3)?.inflight);
           return (
             <button
               type="button"
@@ -930,7 +934,7 @@ export function LiveMap({
               title={[
                 country.countryName || country.countryCode,
                 t("map.countryClients", { count: country.clientCount }),
-                country.inflightRequests ? t("map.active", { count: country.inflightRequests }) : "",
+                inflight ? t("map.active", { count: inflight }) : "",
               ].filter(Boolean).join(" · ")}
               aria-label={[
                 country.countryName || country.countryCode,
@@ -951,7 +955,7 @@ export function LiveMap({
                 className={cn(
                   "rounded-full bg-primary shadow-[0_0_0_2px_rgba(0,82,255,0.16)]",
                   country.clientCount > 1 ? "h-2 w-2" : "h-1.5 w-1.5",
-                  country.inflightRequests > 0 ? "pulse-dot opacity-100" : "opacity-80",
+                  inflight > 0 ? "pulse-dot opacity-100" : "opacity-80",
                 )}
               />
             </button>
