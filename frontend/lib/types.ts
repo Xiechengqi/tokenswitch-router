@@ -1094,8 +1094,6 @@ export type UpdateUsageCardSettingsRequest = {
   publicStatsEnabled: boolean;
 };
 
-export type ImageLogFilter = "image" | "image-direct" | "image-bridge" | "image-chat" | "image-edit" | "image-test" | "image-failed";
-
 export type ImageChatProtocol = "chat" | "responses" | "lite";
 export type CodexImageSummary = {
   chatProtocol?: ImageChatProtocol;

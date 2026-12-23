@@ -837,8 +837,8 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - 旧 Server 未发送这些字段时，Router 按 `usageState=observed`、`usageRevision=0` 兼容；新 Server 必须发送明确状态。
 - `agentKey`（`claude-code` / `codex` / `grok` / `agy` / `opencode` / `pi`）只由 Router 写入：统一入口沿用 9.2 的 Agent 识别结果（Owner 模式为 `off` 时只认显式声明，见 9.6），直连 Share 的请求按同一规则（不含路径前缀）尽力识别。它只用于首页地图 ticker 和请求日志展示，不参与选路、计费或容量统计（这些仍读应用族 `requestAgent`）。Server 上送的同名字段被忽略；识别不出时省略，前端不显示图标。
 - Dashboard（`GET /v1/dashboard`）返回的请求日志和 `recentRequestEvents` 中，`userEmail` 只对管理员、该 Share 的管理者和请求者本人保留原值，其余访客（含匿名）看到 `r***r@example.com` 形式的掩码；`sessionId` 规则不变。
-- `GET /v1/dashboard/my-requests`（须登录，否则 401；`no-store`）返回 `{recentRequestEvents}`：当前账号作为请求者的最近 100 条 AI 请求，结构同上，按请求 ID 合并已落盘日志（`user_email` 等于账号邮箱，不含健康检查）与内存中的实时事件（带本人邮箱，或已落盘为本人的请求）。首页地图的「只看我的请求」开关（仅登录可见，按账号记在浏览器）打开时随 Dashboard 刷新调用它（至多每 10 秒一次，失败时保留上次结果并提示），只替换请求列表和飞线的数据；统计、热度和国家面板仍是整个 Router。经 Client gateway 转发的请求在进行中尚无请求者身份，写入日志后才出现在该视图。
-- `not_applicable` 不代表 token 为零；Image/Video 卡片不得渲染 token grid。`GET /v1/shares/:id/request-logs?requestKind=text|image|video` 在分页前过滤，并排除 `isHealthCheck=true` 记录。Dashboard 侧边栏以三个 Tab 读取同一接口；Image Tab 可用同一个 canonical `requestId` 关联旧图片结果表中的受控预览 URL。
+- `GET /v1/dashboard/my-requests`（须登录，否则 401；`no-store`）返回 `{recentRequestEvents}`：当前账号作为请求者的最近 100 条 AI 请求，结构同上，按请求 ID 合并已落盘日志（`user_email` 等于账号邮箱，不含健康检查）与内存中的实时事件（带本人邮箱，或已落盘为本人的请求）。首页地图的「只看我的请求」开关（仅登录可见，按账号记在浏览器）打开时随 Dashboard 刷新调用它（至多每 10 秒一次，失败时保留上次结果并提示），请求列表、飞线、国家圆点的脉冲和左上角的 in-flight 数都只算当前账号；其余统计、热度和国家面板仍是整个 Router。地图收起后的摘要栏没有该开关，始终显示整个 Router。经 Client gateway 转发的请求在进行中尚无请求者身份，写入日志后才出现在该视图，因此不计入飞线和 in-flight 数。
+- `not_applicable` 不代表 token 为零；Image/Video 卡片不得渲染 token grid。`GET /v1/shares/:id/request-logs?requestKind=text|image|video` 在分页前过滤，并排除 `isHealthCheck=true` 记录。Dashboard 侧边栏按 Tab 读取同一接口，每个 Tab 只显示最近 10 条：文字 Tab 固定显示，图片和视频 Tab 仅在保留期内的日志中有过该类请求（含生图连接测试，不含健康检查和未调用的生图工具）时出现，以 `limit=1` 各查一次判断；Image Tab 可用同一个 canonical `requestId` 关联旧图片结果表中的受控预览 URL。
 - `GET /v1/shares/:id/request-logs` 可组合 `requestId` 精确匹配与 `from`、`until` 两个 Unix 秒时间边界，按 `created_at` 取左闭右开区间。时间不能为负，提供两端时须满足 `from < until`。先按当前安装实例、Share、时间和既有条件筛选，再按创建时间及请求 ID 倒序分页。下一页沿用原筛选和返回的游标。接口只查 Router 本地保留的日志，继续隐藏会话 ID 并按访问者身份遮罩邮箱。无结果不能证明 Client 没有历史用量。
 - Router 仍通过签名接口补拉。每页日志和游标在同一事务内提交，再次核对 Share 归属。导出序号只在同一安装实例内单调前进。跨安装实例或跨 Share 的请求 ID 冲突会拒绝整批。Router 的 `TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS` 默认 30 天，确认收到某个修订不授权清除 Client 账本或原始证据。
 
@@ -856,11 +856,11 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 
 请求主记录可带 `imageSummary`。其中 `entry`、`transport`、`trigger` 和 `action` 描述调用方式，`status`、`outputCount`、`referenceCount`、`width`、`height`、`format`、`bytes` 反映结果。可选的 `subscriptionCredits` 表示订阅积分估算。上游请求标识和订阅估算只向授权管理视图展示。摘要不承载提示词、图片、访问 URL 或凭据。缺少回执时保留未知，实际扣费仍从同一请求的计费明细读取。
 
-`requestKind=image` 包含原有图片记录、实际执行的对话生图和带摘要的生图测试。`image-direct`、`image-bridge`、`image-chat`、`image-edit`、`image-test`、`image-failed` 在分页前过滤，下一页沿用筛选条件和返回游标。未完成筛选包括失败、取消、结果未知、测试未调用和旧版图片接口的 HTTP 错误。普通对话的 `declared` 和 `unused` 只保留在文本视图。对话图片在两处沿用同一请求 ID 和文本计量。
+`requestKind=image` 包含原有图片记录、实际执行的对话生图和带摘要的生图测试。`image-direct`、`image-bridge`、`image-chat`、`image-edit`、`image-test`、`image-failed` 在分页前过滤，下一页沿用筛选条件和返回游标。未完成筛选包括失败、取消、结果未知、测试未调用和旧版图片接口的 HTTP 错误。Dashboard 只使用 `image`，细分筛选仅供 API 调用。普通对话的 `declared` 和 `unused` 只保留在文本视图。对话图片在两处沿用同一请求 ID 和文本计量。
 
 - 心跳额外声明 `codexImageHistoryV1` 后，Client 才在签名同步中发送新增的 `reason` 和 `observed` 摘要，确保旧 Router 重新序列化时仍可验证原签名。显式的签名补查请求可直接读取新版摘要。
 - `trigger=observed` 表示 OpenAI OAuth 对话没有原始图片工具声明摘要，但 Client 已观察到图片工具调用、图片用量或实际输出。图片输入、函数名和消息文字都不足以确认生图。缺少成图证据时保留 `unknown`。测试被跳过时可附带受限的 `reason`，表示授权、美元额度、定价、近期验证、模型、推理强度或工具冲突等原因。
-- 仅所有者可调用 `POST /v1/shares/:share_id/image-history/repair`，请求体为 `{"afterSequence":0}`。Router 以当前安装实例身份签名访问 `/_share-router/request-logs`，使用 `imageHistory=true` 在 Client 明细保留期内补查，每页至多 100 条候选。响应含 `changed`、`nextSequence` 和 `hasMore`。旧 Client 未回传 `imageHistory=true` 时拒绝更新。普通同步游标独立。
+- 仅所有者可调用 `POST /v1/shares/:share_id/image-history/repair`，请求体为 `{"afterSequence":0}`。Router 以当前安装实例身份签名访问 `/_share-router/request-logs`，使用 `imageHistory=true` 在 Client 明细保留期内补查，每页至多 100 条候选。响应含 `changed`、`nextSequence` 和 `hasMore`。旧 Client 未回传 `imageHistory=true` 时拒绝更新。普通同步游标独立。所有者打开 Share 侧边栏且 Client 在线时，Dashboard 自动补查，每次最多 10 页，进度按 Share 和安装实例记在浏览器，下次接着查；失败时静默，不影响日志显示。
 - 写入事务再次核对所有者和安装实例，只接受同一 Share、请求 ID、供应商、应用、创建时间和用量修订的非健康检查、已结束的文本请求。仅补齐缺少或标记未调用的图片摘要。重复补查不会新增记录、改变用量、触发结算、生成图片或恢复原图。Client 本地诊断和无回执记录不能导入 Share。
 
 连接测试接受 `codex_image_generation`、`codex_image_edit`、`codex_chat_image`、`codex_chat_auto`。测试只使用已绑定的启用策略与当前用户令牌。自动测试不主动声明工具，`x-tokenswitch-image-trigger` 指示工具是否被添加。图片需完整解码才能通过，`response.bodyText` 只回显图片尺寸和字节数。这些付费请求不参与文本模型健康恢复。
@@ -877,7 +877,7 @@ Client 可通过 `/?tab=mine&focusKind=share&focusId=<share>&action=connect&imag
 
 四种生图测试均可传 `expectedProviderId` 和确认时的 `expectedImagePolicy`。如与当前绑定或策略不一致，请求在转发前被拒绝。仅对话生图两项接受可选的 `chatModel`，值为纯文本模型 ID。省略时沿用该 Share 探测配置的 `wireModel`，不传健康检查中的推理强度后缀。必须符合绑定供应商及运行时的固定模型与请求过滤策略。Client 在实际转发时仍会校验自动添加工具的条件及计价权限。
 
-新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，默认关闭，仅采集所有者本人后续 HTTP 请求。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。Responses 的重复终态图片仅保留一份候选。Chat Completions 取最后一个图片增量，收到成功结束信号并正常读完后才解码。已有流式图片生成的历史预览沿用原权限和保留策略。
+新增的 `POST /v1/shares/:share_id/image-previews` 接受 `{"enabled":true}` 或 `{"enabled":false}`，同路径 GET 返回剩余秒数和缩略图。仅限所有者，仅采集所有者本人后续 HTTP 请求。窗口不会自行开启；所有者打开有过图片请求的 Share 侧边栏时，Dashboard 自动开启，到期后在页面可见时自动续开，已取得的缩略图保留到侧边栏关闭。单次开启 10 分钟，保留最近 10 张、最长边 160 像素的内存缩略图。关闭或到期清除，重启不保留。超过容量、压缩响应、无内嵌图、WebSocket 等情形可能没有预览，均不影响正常输出和计费。Responses 的重复终态图片仅保留一份候选。Chat Completions 取最后一个图片增量，收到成功结束信号并正常读完后才解码。已有流式图片生成的历史预览沿用原权限和保留策略。
 
 #### Share 异常请求
 

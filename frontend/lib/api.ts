@@ -1591,7 +1591,7 @@ export async function refreshShareUsage(
   );
 }
 
-export type OwnerImagePreviews = { remaining: number; images: Record<string,string> };
+type OwnerImagePreviews = { remaining: number; images: Record<string,string> };
 
 export async function getOwnerImagePreviews(id: string): Promise<OwnerImagePreviews> {
   return parseJson(await authFetch("/v1/shares/" + encodeURIComponent(id) + "/image-previews", { cache: "no-store" }));
@@ -1646,7 +1646,7 @@ export async function getShareRequestLogs(
   shareId: string,
   options: {
     app?: "claude" | "codex" | "gemini";
-    requestKind?: "text" | import("./types").ImageLogFilter | "video";
+    requestKind?: "text" | "image" | "video";
     cursor?: string;
     limit?: number;
   } = {},

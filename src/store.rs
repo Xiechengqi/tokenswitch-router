@@ -9270,10 +9270,21 @@ impl AppStore {
         } else {
             "?10 IS NULL"
         };
+        // Most Shares have few or no media rows. Without a constant predicate
+        // SQLite would read the Share's whole log to find that out; these two
+        // match `share_request_image_history` and the request kind index.
+        let media = match request_kind.as_deref() {
+            Some("video") => "request_kind = 'video'",
+            Some(kind) if kind.starts_with("image") => {
+                "(image_summary_json IS NOT NULL OR request_kind = 'image')"
+            }
+            _ => "1",
+        };
         let mut stmt = conn
             .prepare(&format!(
                 "{SHARE_LOG_SELECT} FROM share_request_logs
                  WHERE share_id = ?1
+                   AND {media}
                    AND installation_id = (SELECT installation_id FROM shares WHERE share_id = ?1)
                    AND COALESCE(is_health_check, 0) = 0
                    AND (?2 IS NULL OR lower(app_type) = ?2)

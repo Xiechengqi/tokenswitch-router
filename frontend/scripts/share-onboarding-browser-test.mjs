@@ -261,16 +261,15 @@ try {
       const query = new URL(route.request().url()).searchParams;
       const images = query.get("requestKind") === "image";
       if (ownerCheck && images) {
-        const more = query.get("cursor") === "page-2";
         return json({
-          hasMore: !more, nextCursor: more ? undefined : "page-2",
-          logs: [{
+          hasMore: true, nextCursor: "page-2",
+          logs: [false, true].map(more => ({
             requestId:more ? "req_old_chat" : "req_new_chat", requestKind:"text", shareId:"s1",
             statusCode:200, model:"gpt-6.2-sol", createdAt:Math.floor(Date.now()/1000), latencyMs:30,
             imageSummary:{entry:"chat", transport:"http", trigger:more ? "observed" : "auto",
               isTest:!more, action:"generate", status:more ? "completed" : "unused",
               reason:more ? undefined : "missing_evidence"},
-          }],
+          })),
         });
       }
       return json({ logs: images ? imageTests.map((_, i) => ({
@@ -573,13 +572,14 @@ try {
   assert.equal(await downloaded.failure(), null);
   assert.equal(downloads, 1);
   assert.equal(previewRequests, 0);
-  assert.equal(await button("Check image history").count(), 0);
+  assert.equal(repairs.length, 0);
   assert.equal(imageTests.length, 2);
   await page.evaluate(() => {
     localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({email:"test@example.org", loginEpoch:"b", accessToken:"fixture-b"}));
     window.dispatchEvent(new Event("router-auth-changed"));
   });
   await historyPreview.waitFor({state:"detached"});
+  await page.getByText(/generation record alone/).first().waitFor();
   assert.equal(await page.getByText(/Transfer interrupted/).count(), 0);
   assert.equal(await page.getByText(/generation record alone/).count(), 2);
   // A handoff may select an explicit model, but changing it to an invalid
@@ -600,13 +600,14 @@ try {
   await dialog.waitFor({state:"hidden"});
   await page.getByRole("tab", {name:"Images"}).click();
   await page.getByText("No matching success in the last 30 minutes").waitFor();
-  await button("Load more images").click();
   await page.getByText(/Chat image confirmed by upstream/).waitFor();
   assert.equal(await page.getByText("No matching success in the last 30 minutes").count(), 1);
-  await button("Check image history").click();
-  await button("Check next batch").click();
-  await page.getByText("Restored image summaries (1)").waitFor();
+  // The owner's history repair and preview window run by themselves, and a
+  // Share without video requests has no video tab.
   assert.deepEqual(repairs, [{afterSequence:0},{afterSequence:51}]);
+  assert.ok(previewRequests > 0);
+  assert.equal(await page.getByRole("tab", {name:"Images"}).count(), 1);
+  assert.equal(await page.getByRole("tab", {name:"Videos"}).count(), 0);
   assert.equal(imageTests.length, 2);
   assert.deepEqual(errors, []);
   console.log("Share onboarding browser checks passed");

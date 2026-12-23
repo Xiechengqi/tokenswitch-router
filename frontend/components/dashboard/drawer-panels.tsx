@@ -5,12 +5,12 @@ import { canConnectShare } from "@/lib/share-onboarding";
 import { QuotaChargePanel } from "./quota-charge-panel";
 import { ShareRequestMetering } from "./share-request-metering";
 import { readAuthState } from "@/lib/auth";
-import { downloadChatImage, getShareRequestMetering, getOwnerImagePreviews, setOwnerImagePreviews, repairShareImageHistory, type OwnerImagePreviews } from "@/lib/api";
+import { downloadChatImage, getShareRequestMetering, getOwnerImagePreviews, setOwnerImagePreviews, repairShareImageHistory } from "@/lib/api";
+import { imageHistoryCursor, repairImageHistory, requestLogTabs, type RequestLogTab } from "@/lib/share-image-history";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { useDashboardData } from "./dashboard-data";
 import type { ImageTestResult } from "@/lib/share-image-test";
-import { CompactSelect } from "@/components/common/compact-select";
-import type { CodexImageSummary, ImageLogFilter } from "@/lib/types";
+import type { CodexImageSummary } from "@/lib/types";
 import type { RequestMeteringLoader } from "@/lib/share-request-metering";
 import { ChevronDown, ChevronRight, Eye, Link2, Maximize2, Pencil } from "lucide-react";
 import { Button, Card, Chip, Modal, ProgressBar, Tabs } from "@heroui/react";
@@ -2032,7 +2032,51 @@ function ImageFacts({ image }: { image: CodexImageSummary }) {
   </div>;
 }
 
-type RequestLogTab = "text" | "image" | "video";
+const REQUEST_LOG_TAB_LABELS = {
+  text: "dashboard.textRequests",
+  image: "dashboard.imageJobs",
+  video: "dashboard.videoJobs",
+} as const;
+const IMAGE_PREVIEW_WINDOW_MS = 600_000;
+
+/**
+ * Thumbnails of the owner's own image requests. The Router only keeps them for
+ * a ten-minute window, so the window opens by itself and is renewed while the
+ * panel is on screen. Thumbnails already received stay until it closes.
+ */
+function useOwnerImagePreviews(shareId: string, enabled: boolean, refreshKey: string) {
+  const account = useLoginContextKey();
+  const key = JSON.stringify([shareId, account]);
+  const [state, setState] = React.useState<{ key: string; images: Record<string, string> }>();
+  const [renewal, setRenewal] = React.useState(0);
+  React.useEffect(() => {
+    if (!enabled) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const renew = () => {
+      // A tab left in the background must not hold one of the Router's windows.
+      if (document.hidden) document.addEventListener("visibilitychange", renew, { once: true });
+      else setRenewal(value => value + 1);
+    };
+    void (async () => {
+      try {
+        const { remaining, images } = await getOwnerImagePreviews(shareId);
+        if (stopped) return;
+        setState(current => ({ key, images: current?.key === key ? { ...current.images, ...images } : images }));
+        if (!remaining) await setOwnerImagePreviews(shareId, true);
+        if (!stopped) timer = setTimeout(renew, remaining ? remaining * 1000 : IMAGE_PREVIEW_WINDOW_MS);
+      } catch {
+        // Previews are a bonus. The next request or visit tries again.
+      }
+    })();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", renew);
+    };
+  }, [enabled, key, shareId, refreshKey, renewal]);
+  return enabled && state?.key === key ? state.images : undefined;
+}
 
 export function ShareProviderRequestsPanel({
   share,
@@ -2043,29 +2087,64 @@ export function ShareProviderRequestsPanel({
   const [selectedKey, setSelectedKey] = React.useState<RequestLogTab>("text");
   const account = useLoginContextKey();
   const { imageTests } = useDashboardData();
-  const testResults = selectedKey === "image" ? imageTests.filter(test => test.shareId === share.shareId) : [];
-  const latestTest = testResults[0]?.requestId;
-  const previewKey = JSON.stringify([share.shareId,account,selectedKey,share.canManage]);
-  const [previewState,setPreviewState] = React.useState<{key:string; data:OwnerImagePreviews}>();
-  const previews = previewState?.key === previewKey && selectedKey === "image" && share.canManage ? previewState.data : undefined;
-  const [changing, setChanging] = React.useState(false);
-  const [imageFilter, setImageFilter] = React.useState<ImageLogFilter>("image");
-  const [cursor, setCursor] = React.useState<string>();
-  const [loading, setLoading] = React.useState(false);
-  const [repair, setRepair] = React.useState<{ changed: number; next?: number }>();
-  const [repairing, setRepairing] = React.useState(false);
+  const shareTests = imageTests.filter(test => test.shareId === share.shareId);
+  const latestTest = shareTests[0]?.requestId;
+  const recentRequestVersion = React.useMemo(
+    () => (share.recentRequests || [])
+      .map((log) => `${log.requestId}:${log.usageRevision || 0}`)
+      .join("|"),
+    [share.recentRequests],
+  );
   const [repairVersion, setRepairVersion] = React.useState(0);
-  const canRepair = share.canManage && (
+
+  // Which kinds of request this Share has ever had. Recent rows answer at
+  // once; the history answers for older ones.
+  const historyKey = JSON.stringify([share.shareId, account]);
+  const [history, setHistory] = React.useState<{ key: string; image?: boolean; video?: boolean }>({ key: historyKey });
+  const known = history.key === historyKey ? history : undefined;
+  const tabs = requestLogTabs(share.recentRequests || [], known);
+  const recentTabs = requestLogTabs(share.recentRequests || []).join();
+  React.useEffect(() => {
+    let stopped = false;
+    for (const kind of ["image", "video"] as const) {
+      if (known?.[kind]) continue;
+      getShareRequestLogs(share.shareId, { requestKind: kind, limit: 1 })
+        .then(page => {
+          if (stopped || !page.logs.length) return;
+          setHistory(current => ({ ...(current.key === historyKey ? current : {}), key: historyKey, [kind]: true }));
+        })
+        .catch(() => {});
+    }
+    return () => { stopped = true; };
+    // `known` only skips finished lookups; it must not start new ones.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyKey, share.shareId, recentTabs, latestTest, repairVersion]);
+  const activeTab = tabs.includes(selectedKey) ? selectedKey : "text";
+  const testResults = activeTab === "image" ? shareTests : [];
+
+  const canRepair = !!share.canManage && share.isOnline && (
     share.appRuntimes?.codex?.providerType === "codex_oauth"
     || share.appRuntimes?.claude?.providerType === "codex_oauth"
-    || share.appProviders?.codex?.some(p => p.id === share.bindings?.codex && !!p.codexImagePolicy)
+    || !!share.appProviders?.codex?.some(p => p.id === share.bindings?.codex && !!p.codexImagePolicy)
   );
-  const repairSequence = React.useRef(0);
   React.useEffect(() => {
-    setRepair(undefined);
-    setRepairing(false);
-    return () => { repairSequence.current++; };
-  }, [previewKey]);
+    if (!canRepair) return;
+    let stopped = false;
+    void repairImageHistory({
+      ...imageHistoryCursor(share.shareId, share.installationId),
+      fetchPage: after => repairShareImageHistory(share.shareId, after),
+      stopped: () => stopped,
+    }).then(changed => {
+      if (!stopped && changed) setRepairVersion(value => value + 1);
+    });
+    return () => { stopped = true; };
+  }, [canRepair, share.shareId, share.installationId, account]);
+
+  const thumbnails = useOwnerImagePreviews(
+    share.shareId,
+    !!share.canManage && tabs.includes("image"),
+    activeTab === "image" ? recentRequestVersion : "",
+  );
   const [logs, setLogs] = React.useState<ShareRequestLog[]>(
     (share.recentRequests || [])
       .filter((log) => (log.requestKind || "text") === "text")
@@ -2076,46 +2155,16 @@ export function ShareProviderRequestsPanel({
   >({});
   const [error, setError] = React.useState("");
   const requestSequence = React.useRef(0);
-  const recentRequestVersion = React.useMemo(
-    () => (share.recentRequests || [])
-      .map((log) => `${log.requestId}:${log.usageRevision || 0}`)
-      .join("|"),
-    [share.recentRequests],
-  );
 
-  const previewSequence = React.useRef(0);
-  const loadPreviews = React.useCallback(async () => {
-    const sequence = ++previewSequence.current;
-    if (!share.canManage || selectedKey !== "image") return;
-    const data = await getOwnerImagePreviews(share.shareId).catch(() => undefined);
-    if (sequence === previewSequence.current) setPreviewState(data ? { key:previewKey,data } : undefined);
-  },[previewKey,share.canManage,share.shareId,selectedKey]);
-  React.useEffect(() => {
-    setPreviewState(undefined);
-    return () => { previewSequence.current++; };
-  },[previewKey]);
-  React.useEffect(() => {
-    if (!previews?.remaining) return;
-    const timer = setTimeout(() => setPreviewState(undefined),previews.remaining*1000);
-    return () => clearTimeout(timer);
-  },[previews]);
-  const loadLogs = React.useCallback(async (after?: string) => {
+  const loadLogs = React.useCallback(async () => {
     const sequence = ++requestSequence.current;
-    setLoading(true);
-    if (!after) setCursor(undefined);
     setError("");
     try {
-      const page = await getShareRequestLogs(share.shareId, {
-        requestKind: selectedKey === "image" ? imageFilter : selectedKey,
-        cursor: after,
-        limit: 10,
-      });
+      const page = await getShareRequestLogs(share.shareId, { requestKind: activeTab, limit: 10 });
       if (sequence !== requestSequence.current) return;
-      setLogs(current => after ? Array.from(new Map([...current,...page.logs].map(log => [log.requestId,log])).values()) : page.logs);
-      setCursor(page.hasMore ? page.nextCursor : undefined);
-      if (after) return;
+      setLogs(page.logs);
       setImagePreviews({});
-      if (selectedKey === "image" && share.canManage) {
+      if (activeTab === "image" && share.canManage) {
         const legacy = await getShareImageGenerationRequestLogs(share.shareId, 10).catch(() => []);
         if (sequence === requestSequence.current) {
           setImagePreviews(Object.fromEntries(legacy.map((log) => [log.requestId, log])));
@@ -2125,42 +2174,21 @@ export function ShareProviderRequestsPanel({
       if (sequence === requestSequence.current) {
         setError(err instanceof Error ? err.message : String(err));
       }
-    } finally {
-      if (sequence === requestSequence.current) setLoading(false);
     }
-  }, [selectedKey, imageFilter, share.shareId, share.canManage, account]);
+    // `account`: the visible rows depend on who is signed in.
+  }, [activeTab, share.shareId, share.canManage, account]);
 
-  const repairImages = async () => {
-    const sequence = ++repairSequence.current;
-    setRepairing(true);
-    try {
-      const page = await repairShareImageHistory(share.shareId, repair?.next ?? 0);
-      if (sequence !== repairSequence.current) return;
-      setRepair({
-        changed: (repair?.next ? repair.changed : 0) + page.changed,
-        next: page.hasMore ? page.nextSequence : undefined,
-      });
-      // Reload whichever filter is current when the response arrives.
-      setRepairVersion(value => value + 1);
-    } catch (err) {
-      if (sequence === repairSequence.current) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (sequence === repairSequence.current) setRepairing(false);
-    }
-  };
   React.useEffect(() => {
     setLogs([]);
     setImagePreviews({});
-    setCursor(undefined);
   }, [loadLogs]);
 
   React.useEffect(() => {
     void loadLogs();
-    void loadPreviews();
     return () => {
       requestSequence.current += 1;
     };
-  }, [loadLogs, loadPreviews, recentRequestVersion, latestTest, repairVersion]);
+  }, [loadLogs, recentRequestVersion, latestTest, repairVersion]);
 
   return (
     <div className="grid gap-3">
@@ -2168,72 +2196,28 @@ export function ShareProviderRequestsPanel({
         {t("dashboard.requestLogs")}
       </div>
       <Tabs
-        selectedKey={selectedKey}
+        selectedKey={activeTab}
         onSelectionChange={(key: React.Key) =>
           setSelectedKey(String(key) as RequestLogTab)
         }
         variant="secondary"
         className="text-foreground"
       >
+        {/* Always three columns: a tab that appears later never moves the others. */}
         <Tabs.List className="grid w-full grid-cols-3 text-foreground">
-          <Tabs.Tab
-            id="text"
-            className="rounded-md border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors data-[selected=true]:border-primary/30 data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary"
-          >
-            {t("dashboard.textRequests")}
-          </Tabs.Tab>
-          <Tabs.Tab
-            id="image"
-            className="rounded-md border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors data-[selected=true]:border-primary/30 data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary"
-          >
-            {t("dashboard.imageJobs")}
-          </Tabs.Tab>
-          <Tabs.Tab
-            id="video"
-            className="rounded-md border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors data-[selected=true]:border-primary/30 data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary"
-          >
-            {t("dashboard.videoJobs")}
-          </Tabs.Tab>
+          {tabs.map(tab => (
+            <Tabs.Tab
+              key={tab}
+              id={tab}
+              className="rounded-md border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors data-[selected=true]:border-primary/30 data-[selected=true]:bg-primary/10 data-[selected=true]:text-primary"
+            >
+              {t(REQUEST_LOG_TAB_LABELS[tab])}
+            </Tabs.Tab>
+          ))}
         </Tabs.List>
       </Tabs>
       <div className="grid gap-3">
-        {selectedKey === "image" && <CompactSelect value={imageFilter} onChange={v => setImageFilter(v as ImageLogFilter)}
-          ariaLabel={t("dashboard.imageJobs")} options={[
-            { value:"image",label:t("dashboard.images.all") },
-            { value:"image-direct",label:t("dashboard.images.direct") },
-            { value:"image-bridge",label:t("dashboard.images.bridge") },
-            { value:"image-chat",label:t("dashboard.images.chat") },
-            { value:"image-edit",label:t("dashboard.images.edit") },
-            { value:"image-test",label:t("dashboard.images.test") },
-            { value:"image-failed",label:t("dashboard.images.incomplete") },
-          ]}/>}
-        {selectedKey === "image" && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          {share.canManage && <Button isDisabled={changing} variant="outline" size="sm" onPress={async () => {
-            setChanging(true);
-            try {
-              await setOwnerImagePreviews(share.shareId,!previews?.remaining);
-              setPreviewState(undefined);
-              await loadPreviews();
-            } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-            finally { setChanging(false); }
-          }}>{t(previews?.remaining ? "dashboard.images.previewOff" : "dashboard.images.previewOn")}</Button>}
-          <Button variant="ghost" size="sm" onPress={() => { void loadLogs(); void loadPreviews(); }}>
-            {t("common.reload")}
-          </Button>
-          {canRepair && <>
-            <Button variant="outline" size="sm" isDisabled={repairing || loading} onPress={() => void repairImages()}>
-              {t(repair?.next ? "dashboard.images.repairMore" : "dashboard.images.repair")}
-            </Button>
-            {repair && <span role="status">{t("dashboard.images.repaired", {n: String(repair.changed)})}</span>}
-            <span>{t("dashboard.images.repairHint")}</span>
-          </>}
-          {share.canManage && <span>{t("dashboard.images.previewHint")}</span>}
-          <span>{t("dashboard.images.testPreviewHint")}</span>
-        </div>}
-        <ShareRequestLogs logs={logs} downloadShareId={share.shareId} showAll={selectedKey === "image"} testResults={testResults} thumbnails={previews?.images} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
-        {selectedKey === "image" && cursor && <Button size="sm" variant="outline" isDisabled={loading} onPress={() => void loadLogs(cursor)}>
-          {t("dashboard.images.more")}
-        </Button>}
+        <ShareRequestLogs logs={logs} downloadShareId={share.shareId} testResults={testResults} thumbnails={thumbnails} imagePreviews={imagePreviews} meteringShareId={share.canManage ? share.shareId : undefined} />
         {error ? <EmptyBlock>{error}</EmptyBlock> : null}
       </div>
     </div>
@@ -2418,7 +2402,6 @@ export function ShareImageRequestLogs({ shareId }: { shareId: string }) {
 
 export function ShareRequestLogs({
   logs,
-  showAll = false,
   testResults = [],
   imagePreviews = {},
   thumbnails = {},
@@ -2428,7 +2411,6 @@ export function ShareRequestLogs({
   meteringLogin,
 }: {
   logs: ShareRequestLog[];
-  showAll?: boolean;
   testResults?: ImageTestResult[];
   imagePreviews?: Record<string, ImageGenerationRequestLog>;
   thumbnails?: Record<string,string>;
@@ -2442,7 +2424,7 @@ export function ShareRequestLogs({
     return <EmptyBlock>{t("dashboard.noRequestLogs")}</EmptyBlock>;
   return (
     <div className="grid gap-2">
-      {(showAll ? logs : logs.slice(0, 10)).map((log) => {
+      {logs.slice(0, 10).map((log) => {
         const imagePreview = imagePreviews[log.requestId];
         const test = log.imageSummary?.isTest ? testResults.find(item => item.requestId === log.requestId) : undefined;
         const deliveryFailed = test && test.delivery !== "received";
