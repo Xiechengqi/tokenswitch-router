@@ -131,6 +131,7 @@ struct Confirmation {
 /// An uncommitted target must never change the decryption boundary. Only
 /// delivered terminal responses can claim a session. Keep just a prefix
 /// digest and discard all foreign reasoning on an edited/branched history.
+#[cfg(test)]
 pub(super) fn confirm_session_tx(c: &Connection, a: &Attempt, now: i64) -> Result<()> {
     confirm(
         c,

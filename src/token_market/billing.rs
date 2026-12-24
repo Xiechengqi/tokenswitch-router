@@ -11,7 +11,6 @@ use pricing::Terms;
 pub(super) const MINIMUM: i64 = 10 * crate::market_common::MONEY_UNITS_PER_MINOR;
 const MATURITY_MS: i64 = 7 * 86_400_000;
 /// Legacy contracts alone used a daily threshold for charging disconnects.
-const FREE_DROPS: i64 = 10;
 pub(super) const OPEN_CLAIMS: i64 = 5;
 
 /// What this request can plausibly use, fixed before a seller sees it.
@@ -264,9 +263,7 @@ fn write_carry_tx(c: &Connection, subject: &str, n: i64) -> Result<()> {
     Ok(())
 }
 
-/// A new order accepts and settles a stop atomically. Only legacy orders
-/// retain the previous reference floor when stopped during an upgrade.
-/// Ordinary network closes never call this function. An API key reaches only
+/// Accepts and settles a stop in one commit. Ordinary network closes never call this function. An API key reaches only
 /// its own orders; the signed-in buyer (`None`) reaches all of them.
 pub(super) fn cancel_tx(
     c: &Connection,
@@ -279,9 +276,7 @@ pub(super) fn cancel_tx(
         "SELECT status,cancel_ms IS NOT NULL,deadline_ms FROM token_market_orders WHERE id=?1 AND buyer=?2 AND (?3 IS NULL OR key_id=?3)",
         params![id,buyer,key],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(||AppError::NotFound("order not found".into()))?;
     if status != "active" {
-        // A legacy cancellation could lose to a complete response. V2
-        // accepts and settles in one commit, even for a zero-cost stop.
-        return Ok(status == "buyer_cancelled" || (cancelled && evidence::stop_v2(c, id)?));
+        return Ok(status == "buyer_cancelled" || cancelled);
     }
     if now >= deadline {
         return Ok(false);
@@ -289,65 +284,33 @@ pub(super) fn cancel_tx(
     if cancelled {
         return Ok(true);
     }
-    if evidence::stop_v2(c, id)? {
-        return stops::accept(c, id, now);
-    }
-    c.execute(
-        "UPDATE token_market_orders AS o SET cancel_ms=?3,reference_id=(
-        SELECT h.id FROM token_market_orders h WHERE h.buyer=o.buyer AND h.key_id=o.key_id AND h.model=o.model AND h.api=o.api
-        AND h.supplier=o.supplier
-        AND (h.supplier<>'codex' OR (h.started_ms>=(SELECT started_ms FROM token_market_source_epoch))=(o.started_ms>=(SELECT started_ms FROM token_market_source_epoch)))
-        AND json_extract(h.terms_json,'$.coefficientPpm','$.tier','$.priceKey','$.price')
-          = json_extract(o.terms_json,'$.coefficientPpm','$.tier','$.priceKey','$.price')
-        AND h.status='success' AND h.paid_units>0 AND h.payout IN ('pending','credited')
-        ORDER BY h.settlement_seq DESC LIMIT 1) WHERE id=?1 AND buyer=?2 AND status='active'",
-        params![id, buyer, now],
-    )?;
-    Ok(true)
+    stops::accept(c, id, now)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Outcome<'a> {
     Complete(ValueTokens),
     Stopped(&'a stops::Stop),
-    /// Explicit stop, with the output tokens already sent.
-    Cancelled(u64),
-    /// The buyer went away, with the output tokens already sent.
-    Dropped(&'a str, u64),
     Interrupted(&'a str),
     Failed(&'a str),
 }
 
 pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64) -> Result<()> {
-    let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,o.cancel_ms,o.reference_id,
+    let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,
         a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result FROM token_market_orders o
         LEFT JOIN token_market_attempts a ON a.id=o.attempt_id AND a.order_id=o.id WHERE o.id=?1",
         params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<String>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<String>>(5)?,
-            r.get::<_,Option<i64>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<i64>>(8)?,r.get::<_,String>(9)?,r.get::<_,i64>(10)?,
-            r.get::<_,Option<String>>(11)?,r.get::<_,Option<String>>(12)?)))?;
-    let (
-        buyer,
-        hold,
-        raw_terms,
-        seller,
-        cancel,
-        reference,
-        dispatched,
-        attempt,
-        seq,
-        phase,
-        deadline,
-        share,
-        result,
-    ) = row;
+            r.get::<_,Option<i64>>(6)?,r.get::<_,String>(7)?,r.get::<_,i64>(8)?,
+            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?)))?;
+    let (buyer, hold, raw_terms, seller, dispatched, attempt, seq, phase, deadline, share, result) =
+        row;
     if seq.is_some() {
         return Ok(());
     }
     // A late receipt cannot capture a hold just because the sweeper has
     // not run yet. Releasing an expired hold needs no price calculation.
     let strict = evidence::strict(c, id)?;
-    let modern_stop = strict || evidence::stop_v2(c, id)?;
     let outcome = if now >= deadline && !(strict && phase == "awaiting_usage") {
         Outcome::Interrupted(if phase == "awaiting_usage" {
             "missing_usage"
@@ -363,34 +326,14 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
             reject_usage_tx(c, id, share.as_deref(), &tokens, &bounds, now)?;
             Outcome::Interrupted("usage_out_of_range")
         }
-        Outcome::Dropped(code, output)
-            if modern_stop
-                || output == 0
-                || dispatched.is_none()
-                || free_drops_tx(c, &buyer, now)? < FREE_DROPS =>
-        {
-            Outcome::Interrupted(code)
-        }
         other => other,
     };
     let mut usage = None;
-    let terms = matches!(
-        outcome,
-        Outcome::Complete(_) | Outcome::Stopped(_) | Outcome::Cancelled(_) | Outcome::Dropped(..)
-    )
-    .then(|| decode::<Terms>(&raw_terms))
-    .transpose()?;
-    let mut estimate = |output: u64| -> Result<i64> {
-        let tokens = bounds.estimate(output);
-        usage = Some(encode(&tokens)?);
-        Ok(estimate_units(
-            terms.as_ref().ok_or_else(inactive)?,
-            &tokens,
-        ))
-    };
+    let terms = matches!(outcome, Outcome::Complete(_) | Outcome::Stopped(_))
+        .then(|| decode::<Terms>(&raw_terms))
+        .transpose()?;
     let before = carry_tx(c, &buyer)?;
     let mut after = before;
-    let mut ref_id = None;
     let (status, reason, due) = match outcome {
         Outcome::Complete(tokens) => {
             if dispatched.is_none() {
@@ -413,7 +356,6 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         }
         Outcome::Stopped(s) => {
             usage = s.tokens.as_ref().map(encode).transpose()?;
-            ref_id = s.reference.clone();
             (
                 if usage.is_some() {
                     "buyer_cancelled"
@@ -424,29 +366,6 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
                 s.gross - s.waived,
             )
         }
-        Outcome::Cancelled(_) if modern_stop => ("interrupted", "unconfirmed_stop", 0),
-        Outcome::Dropped(_, output) => ("buyer_cancelled", "interruption_limit", estimate(output)?),
-        Outcome::Cancelled(output)
-            if cancel
-                .zip(dispatched)
-                .is_some_and(|(stop, start)| stop >= start) =>
-        {
-            let rate = c
-                .query_row(
-                    "SELECT paid_units FROM token_market_orders WHERE id=?1 AND buyer=?2",
-                    params![reference, buyer],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            ref_id = reference;
-            (
-                "buyer_cancelled",
-                "explicit_stop",
-                rate.max(estimate(output)?),
-            )
-        }
-        Outcome::Cancelled(_) => ("interrupted", "no_confirmed_execution", 0),
         Outcome::Interrupted(code) => ("interrupted", code, 0),
         Outcome::Failed(code) => ("failed", code, 0),
     };
@@ -515,11 +434,11 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         json!({"status":status,"due":due,"paid":paid,"fee":fee,"reason":reason}),
         now,
     )?;
-    let changed=c.execute("UPDATE token_market_orders SET status=?2,reason=?3,usage_json=?4,reference_id=?5,retry_ms=NULL,
-        due_units=?6,paid_units=?7,fee_units=?8,remainder_before=?9,remainder_after=?10,fee_before=?11,fee_after=?12,
-        settlement_seq=?13,settled_ms=?14,completed_ms=coalesce(completed_ms,?14),
-        payout=CASE WHEN ?7>0 THEN 'pending' END,unlock_ms=CASE WHEN ?7>0 THEN ?14+?15 END
-        WHERE id=?1 AND settlement_seq IS NULL",params![id,status,reason,usage,ref_id,due,paid,fee,before,after,fee_before,fee_after,seq,now,MATURITY_MS])?;
+    let changed=c.execute("UPDATE token_market_orders SET status=?2,reason=?3,usage_json=?4,retry_ms=NULL,
+        due_units=?5,paid_units=?6,fee_units=?7,remainder_before=?8,remainder_after=?9,fee_before=?10,fee_after=?11,
+        settlement_seq=?12,settled_ms=?13,completed_ms=coalesce(completed_ms,?13),
+        payout=CASE WHEN ?6>0 THEN 'pending' END,unlock_ms=CASE WHEN ?6>0 THEN ?13+?14 END
+        WHERE id=?1 AND settlement_seq IS NULL",params![id,status,reason,usage,due,paid,fee,before,after,fee_before,fee_after,seq,now,MATURITY_MS])?;
     if changed != 1 {
         return Err(AppError::Conflict("order changed during settlement".into()));
     }
@@ -883,7 +802,7 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
             let Some(tokens) = usage.as_deref().and_then(|s| decode::<ValueTokens>(s).ok()) else {
                 return Ok(false);
             };
-            if evidence::stop_v2(c, id)? {
+            if evidence::strict(c, id)? {
                 return Ok(before == after
                     && bounds.admit(&tokens)
                     && stops::reprice(c, id, &t, &tokens, reference.as_deref(), due)?);

@@ -8,19 +8,11 @@ use scheduler::{Attempt, Effect};
 pub(super) const STOP_LIMIT: i64 = 864_000;
 /// The longest a finished answer waits for usage nobody has confirmed.
 const HARD_MS: i64 = 300_000;
-pub(super) fn create(c: &Connection, id: &str, strict: bool) -> Result<()> {
-    c.execute("INSERT INTO token_market_contracts(order_id,version,wait_ms,stop_limit) VALUES(?1,?2,2000,?3)",params![id,if strict{2}else{1},STOP_LIMIT])?;
+pub(super) fn create(c: &Connection, id: &str) -> Result<()> {
+    c.execute("INSERT INTO token_market_contracts(order_id,version,wait_ms,stop_limit) VALUES(?1,2,2000,?2)",params![id,STOP_LIMIT])?;
     Ok(())
 }
-/// Shadow comparison changes only the ordinary usage algorithm. Every
-/// newly created order gets the same published stop ceiling.
-pub(super) fn stop_v2(c: &Connection, id: &str) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=?1)",
-        params![id],
-        |r| r.get(0),
-    )?)
-}
+/// False only for settled orders older than the evidence ledger.
 pub(super) fn strict(c: &Connection, id: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT version=2 FROM token_market_contracts WHERE order_id=?1",
@@ -114,10 +106,12 @@ pub(crate) fn record_receipt(
  |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?))).optional()?;
     let Some((id, model, status, version, require_receipt, metered)) = row else {
         // Never attach a mismatched report to someone else's order. Count it
-        // separately only when it references a known market attempt.
+        // once, and only when it references a known market attempt. The Client
+        // repeats its reports.
         if c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=?1)",
-            params![l.request_id],
+            "SELECT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=?1)
+             AND NOT EXISTS(SELECT 1 FROM token_market_audit WHERE subject=?2 AND action='rejected_receipt')",
+            params![l.request_id, hash(&l.request_id)],
             |r| r.get::<_, bool>(0),
         )? {
             audit(
@@ -260,17 +254,12 @@ pub(super) fn deliver(
     a: &Attempt,
     obs: &delivery::Observer,
     ts: i64,
-) -> Result<bool> {
-    let Some((version, wait)) = c
-        .query_row(
-            "SELECT version,wait_ms FROM token_market_contracts WHERE order_id=?1",
-            params![a.order],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()?
-    else {
-        return Ok(false);
-    };
+) -> Result<()> {
+    let wait: i64 = c.query_row(
+        "SELECT wait_ms FROM token_market_contracts WHERE order_id=?1",
+        params![a.order],
+        |r| r.get(0),
+    )?;
     let mut fact = terminal(obs, &a.model)?;
     let metered: bool = c.query_row(
         "SELECT coalesce(json_extract(permit_source,'$.metered'),0) FROM token_market_attempts WHERE id=?1",
@@ -293,13 +282,10 @@ pub(super) fn deliver(
             HARD_MS
         };
     c.execute("UPDATE token_market_contracts SET delivered_ms=?2,due_ms=?3,session_json=?4 WHERE order_id=?1",params![a.order,ts,deadline,scheduler::pending_session(a)?])?;
-    if version != 2 {
-        return Ok(false);
-    }
     // Release capacity, retaining the generation fence on any half-open probe.
     c.execute("UPDATE token_market_attempts SET finished_ms=?2,effect='verifying',result=?3,http_status=200 WHERE id=?1 AND finished_ms IS NULL",
  params![a.id,ts,if obs.truncated{"truncated"}else{"completed"}])?;
-    Ok(true)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -532,9 +518,9 @@ fn late(c: &Connection, id: &str, ts: i64) -> Result<()> {
 }
 
 pub(super) fn settle(c: &Connection, id: &str, ts: i64) -> Result<()> {
-    let row=c.query_row("SELECT o.attempt_id,t.due_ms,t.delivered_ms+?3,t.version,o.status FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id
- WHERE t.order_id=?1 AND t.due_ms<=?2",params![id,ts,HARD_MS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
-    let Some((a, mut cutoff, hard, v, status)) = row else {
+    let row=c.query_row("SELECT o.attempt_id,t.due_ms,t.delivered_ms+?3,o.status FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id
+ WHERE t.order_id=?1 AND t.version=2 AND t.due_ms<=?2",params![id,ts,HARD_MS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?))).optional()?;
+    let Some((a, mut cutoff, hard, status)) = row else {
         return Ok(());
     };
     let mut d = decide(c, id, cutoff)?;
@@ -563,32 +549,12 @@ pub(super) fn settle(c: &Connection, id: &str, ts: i64) -> Result<()> {
     } else {
         "completed"
     };
-    if v == 1 && status == "awaiting_usage" {
-        // The legacy transaction must fix its own carry before comparison.
-        return Ok(());
-    }
-    let mut decision = json!({"source":d.source,"revision":d.revision,"cutoffMs":cutoff,"reason":reason,"shadow":v==1,"usage":d.tokens});
-    if v == 1 {
-        let (price, carry, due): (String, i64, i64) = c.query_row(
-            "SELECT terms_json,remainder_before,due_units FROM token_market_orders WHERE id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let terms: pricing::Terms = decode(&price)?;
-        let bounds = billing::bounds_tx(c, id)?;
-        let projected = d
-            .tokens
-            .filter(|t| d.ready() && bounds.admit(t))
-            .and_then(|t| terms.units(&t, carry).ok())
-            .map_or(0, |t| t.0);
-        decision["shadowDueUnits"] = json!(projected.to_string());
-        decision["deltaUnits"] = json!((projected - due).to_string());
-    }
+    let decision = json!({"source":d.source,"revision":d.revision,"cutoffMs":cutoff,"reason":reason,"usage":d.tokens});
     c.execute(
         "UPDATE token_market_contracts SET due_ms=NULL,decision_json=?2 WHERE order_id=?1",
         params![id, encode(&decision)?],
     )?;
-    if v == 1 || status != "awaiting_usage" {
+    if status != "awaiting_usage" {
         return Ok(());
     }
     c.execute(

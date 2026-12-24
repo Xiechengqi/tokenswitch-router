@@ -53,6 +53,7 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/orders/:id/cancel", post(cancel))
         .route("/v1/token-market/me/orders/:id/dispute", post(dispute))
         .route("/v1/token-market/me/earnings", get(earnings))
+        .route("/v1/admin/token-market/verifications", get(admission::list))
         .route(
             "/v1/admin/token-market/verifications/:id",
             get(admission::lookup),
@@ -149,7 +150,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             supply::View::Catalog,
         )?;
         let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
-            WHERE model=?1 AND started_ms>=?2 AND (supplier<>'codex' OR started_ms>=(SELECT started_ms FROM token_market_source_epoch)) AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            WHERE model=?1 AND started_ms>=?2 AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let windows = hours(&c, &p.model, supplier, p.api, ts)?;
         let Hour {
             samples,
@@ -200,7 +201,7 @@ fn hours(
     let first = ts / 60000 - 1439;
     let mut all = vec![None; 24];
     let mut stmt=c.prepare("SELECT (minute-?2)/60,count(*),sum(pools>0),sum(pools=0 AND busy>0)
-      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND api=?4 AND (supplier<>'codex' OR minute>(SELECT started_ms/60000 FROM token_market_source_epoch)) AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
+      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND api=?4 AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
     for row in stmt.query_map(params![model, first, supplier, api.id()], |r| {
         Ok((
             r.get::<_, usize>(0)?,
@@ -341,6 +342,9 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 )
                 .collect::<Vec<_>>()
         );
+        if !listing.current {
+            summary["ended"] = json!(listing::last_end(&c, installation, s, &user.email)?);
+        }
         summary["confirmed"] = json!(
             listing.current
                 && admission::grant(s, &state.store.market_email)
@@ -805,7 +809,7 @@ fn ledger_tx(
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
     let query=format!("{REVIEW_QUEUE} SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
-      'reason',o.reason,'supplier',o.supplier,'legacySource',o.started_ms<(SELECT started_ms FROM token_market_source_epoch),'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
+      'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
       'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
       'stopRule',CASE WHEN EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id) THEN 2 ELSE 1 END,
@@ -1071,10 +1075,7 @@ fn validate_suppliers(
         )?;
         let mut active = product.clone();
         active.configure(&config.api_rules);
-        if active
-            .effective
-            .values()
-            .any(|v| v.contains_key(&Api::Gemini))
+        if active.effective.values().any(|v| v.contains(&Api::Gemini))
             && !request::gemini_model(&product.model)
         {
             return Err(invalid("invalid Gemini model ID"));
@@ -1174,7 +1175,7 @@ fn affected_keys(c: &Connection, old: &[Product], next: &[Product], ts: i64) -> 
                 .enabled
                 .then(|| new.effective.get(supplier))
                 .flatten()
-                .filter(|rules| rules.contains_key(&one.api))
+                .filter(|rules| rules.contains(&one.api))
                 .and_then(|_| new.coefficient(supplier));
             if current.is_none_or(|v| v > prior) {
                 changes.push((supplier, p.model.as_str(), prior, current));
@@ -1242,7 +1243,7 @@ async fn preview(
                 !product
                     .effective
                     .get(*id)
-                    .is_some_and(|a| a.contains_key(&one.api))
+                    .is_some_and(|a| a.contains(&one.api))
             }) {
                 let prior =
                     supply::evaluate(&c, &s.store, &before, &data, &one, ts, supply::View::Manage)?;
@@ -1382,6 +1383,22 @@ async fn update(
             {
                 supply::terms(c, &state.store, p, ts)?;
             }
+            // An order keeps the revision it was priced under. Saving another
+            // product must not look like a change to this one.
+            let rev = current
+                .iter()
+                .find(|old| {
+                    old.model == p.model
+                        && old.price_key == p.price_key
+                        && old.sources == p.sources
+                        && old.enabled == p.enabled
+                        && old.effective == p.effective
+                        && old
+                            .sources
+                            .keys()
+                            .all(|id| old.coefficient(id) == p.coefficient(id))
+                })
+                .map_or(rev, |old| old.revision);
             c.execute("INSERT INTO token_market_products(model,price_key,enabled,sources_json,revision) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(model) DO UPDATE SET price_key=?2,enabled=?3,sources_json=?4,revision=?5",
                 params![p.model,p.price_key,p.enabled,encode(&p.sources)?,rev])?;
@@ -1563,10 +1580,9 @@ mod tests {
         validate_suppliers(&settings, &empty, &[]).unwrap();
         settings.suppliers.insert("cursor_oauth".into(), 100000);
         assert!(validate_suppliers(&settings, &empty, &[]).is_err());
-        settings.api_rules.insert(
-            "cursor_oauth".into(),
-            [(Api::Chat, routes::Mode::Both)].into(),
-        );
+        settings
+            .api_rules
+            .insert("cursor_oauth".into(), [Api::Chat].into());
         assert!(validate_suppliers(&settings, &empty, &[]).is_err());
         settings.api_rules.remove("cursor_oauth");
         settings.products[0]

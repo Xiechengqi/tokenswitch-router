@@ -16,7 +16,6 @@ import {
   Search,
   Square,
   Tag,
-  Terminal,
   Wrench,
 } from "lucide-react";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
@@ -33,6 +32,7 @@ import {
   Empty,
   multiple,
   field,
+  heading,
   LowBalance,
   modelName,
   money,
@@ -167,36 +167,40 @@ export function Models({
     <>
       {!user && <PublicItemList names={rows.map((row) => row.model)} />}
       {recovery}
-      <h3 className="sr-only">{w("模型", "Models")}</h3>
-      {apis.length > 1 && (
-        <Tabs
-          label={w("API 类型", "API type")}
-          value={selectedApi}
-          choose={(api) => setProtocol(api as Api | "")}
-          className="w-full"
-          items={apis.map((a) => [a, apiNames[a]])}
-        />
-      )}
+      {data.models.length ? (
+        <div className="grid min-w-0 gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+          <Tabs
+            label={w("供应商", "Suppliers")}
+            value={from}
+            choose={(id) => {
+              setSupplier(id);
+              // Keep the model when the other supplier sells it too.
+              if (!visible.some((m) => m.model === only && (!id || m.supplier === id))) setModel("");
+            }}
+            items={suppliers.map((id) => [id, <Provider key={id} id={id} />])}
+          />
+          <Tabs
+            label={w("模型", "Models")}
+            value={only}
+            choose={setModel}
+            items={names.map((id) => [id, modelName(id)])}
+          />
+          {apis.length > 1 && (
+            <Tabs
+              label="API"
+              value={selectedApi}
+              choose={(api) => setProtocol(api as Api | "")}
+              items={apis.map((a) => [a, apiNames[a]])}
+            />
+          )}
+        </div>
+      ) : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Tabs
-          className="sm:flex-1 sm:basis-0"
-          label={w("供应商", "Suppliers")}
-          value={from}
-          choose={(id) => {
-            setSupplier(id);
-            // Keep the model when the other supplier sells it too.
-            if (!visible.some((m) => m.model === only && (!id || m.supplier === id))) setModel("");
-          }}
-          items={suppliers.map((id) => [id, <Provider key={id} id={id} />])}
-        />
-        <Tabs
-          className="sm:order-last"
-          label={w("模型", "Models")}
-          value={only}
-          choose={setModel}
-          items={names.map((id) => [id, modelName(id)])}
-        />
-        <label className="flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-input bg-white px-2.5 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring sm:flex-none sm:w-48">
+        <h3 className={heading}>
+          {w("模型", "Models")}
+          {rows.length ? <span className="ml-1.5 tabular-nums text-slate-400">{rows.length}</span> : null}
+        </h3>
+        <label className="ml-auto flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-input bg-white px-2.5 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring sm:w-48 sm:flex-none">
           <Search className="size-4 shrink-0 text-slate-500" />
           <input
             className="min-w-0 flex-1 bg-transparent text-xs outline-none"
@@ -291,32 +295,31 @@ export function Models({
   );
 }
 
-/** One row of the filter. It scrolls sideways and always starts with "all". */
+/** One named row of the filter. It scrolls sideways and always starts with "all". */
 function Tabs({
   label,
   value,
   choose,
   items,
-  className,
 }: {
   label: string;
   value: string;
   choose: (id: string) => void;
   items: [string, React.ReactNode][];
-  className: string;
 }) {
   const w = useWords();
   return (
-    <div
-      role="group"
-      aria-label={label}
-      className={"flex min-w-0 basis-full items-center gap-1 overflow-x-auto " + className}
-    >
-      {[["", w("全部", "All")] as const, ...items].map(([id, text]) => (
-        <button key={id} className={tab(id === value)} aria-pressed={id === value} onClick={() => choose(id)}>
-          {text}
-        </button>
-      ))}
+    <div role="group" aria-label={label} className="flex min-w-0 items-center gap-2">
+      <span aria-hidden className="w-12 shrink-0 text-xs text-slate-500">
+        {label}
+      </span>
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        {[["", w("全部", "All")] as const, ...items].map(([id, text]) => (
+          <button key={id} className={tab(id === value)} aria-pressed={id === value} onClick={() => choose(id)}>
+            {text}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -411,7 +414,7 @@ function ModelCard({ m, catalog, open }: { m: Model; catalog: Catalog; open: () 
   return (
     <article className="@container relative isolate flex min-w-0 flex-col gap-2 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm transition-[border-color,box-shadow] duration-200 hover:border-slate-300 hover:shadow-md">
       <header className="grid min-w-0 gap-1.5">
-        <div className="flex min-w-0 items-center justify-between gap-1 text-[13px] font-medium leading-5 text-slate-700 @max-[15rem]:text-xs">
+        <div className="flex min-h-6 min-w-0 items-center justify-between gap-1 text-[13px] font-medium leading-5 text-slate-700 @max-[15rem]:text-xs">
           {m.supplier === "router_verified" ? <VerificationBadge model={m.model} /> : <Provider id={m.supplier} />}
           <span className="flex shrink-0 items-center gap-1">
             <ModelStatus m={m} open={catalog.open} />
@@ -588,7 +591,7 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
   const estimate = estimate100M(price, ppm, mix);
   if (!estimate) {
     return (
-      <p className={muted}>
+      <p className={"px-3 py-3 " + muted}>
         {w(
           "计费单价不完整，暂无法估算每 1 亿 Token 的费用。",
           "Some rates needed for the 100M token estimate are unavailable.",
@@ -607,7 +610,6 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
   };
   const source = asOfMs ? w("近 7 天真实用量", "Last 7 days of usage") : w("默认估算", "Default estimate");
   return (
-    <DetailRows>
       <DetailDisclosure
         icon={Calculator}
         title={w("每 1 亿 Token 估价", "100M token estimate") + " · " + estimate.total}
@@ -676,7 +678,6 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
           {w("实际费用取决于每次请求的用量和档位。", " Actual charges depend on each request’s usage and tier.")}
         </p>
       </DetailDisclosure>
-    </DetailRows>
   );
 }
 
@@ -784,12 +785,12 @@ function ModelDialog({
           </button>
         ))}
       </div>
-      <CopyValue label={w("模型 ID", "Model ID")} value={m.model} />
       <Tariff price={m.price} ppm={m.coefficientPpm} />
-      {m.price?.rates["standard/base"] ? (
-        <EstimateDetails price={m.price} ppm={m.coefficientPpm} mix={m.estimateMix} />
-      ) : null}
-      <div className="grid gap-1 border-t border-slate-200 pt-3">
+      <section aria-label={w("调用示例", "Example")} className="grid min-w-0 gap-3 border-t border-slate-200 pt-4">
+        <CopyValue label={w("模型 ID", "Model ID")} value={m.model} />
+        <Examples baseUrl={catalog.baseUrl} model={m.model} protocol={m.api} />
+      </section>
+      <div className="grid gap-1 border-t border-slate-200 pt-4">
         <Availability m={m} details />
         <p className={"flex justify-between " + muted}>
           <span>{w("24 小时成功率", "24h success")}</span>
@@ -801,35 +802,31 @@ function ModelDialog({
         </p>
       </div>
       <DetailRows>
-        <DetailDisclosure
-          icon={Terminal}
-          title={w("调用示例", "Example")}
-          hint={w("Key 保存为环境变量 TOKEN_MARKET_KEY", "Keep the key in TOKEN_MARKET_KEY")}
-        >
-          <Examples baseUrl={catalog.baseUrl} model={m.model} protocol={m.api} />
-        </DetailDisclosure>
+        {m.price?.rates["standard/base"] ? (
+          <EstimateDetails price={m.price} ppm={m.coefficientPpm} mix={m.estimateMix} />
+        ) : null}
         <DetailDisclosure
           icon={Wrench}
           title={w("支持哪些请求", "What requests can do")}
-          hint={w("文本和你自己执行的工具，可用于 Codex", "Text and tools you run, including Codex")}
+          hint={w("文本、图片输入和你自己执行的工具", "Text, image input and tools you run")}
         >
           <ul className={"grid list-disc gap-1 pl-4 " + muted}>
             <li>
               {w(
-                "支持上方所选 API 的流式及非流式请求。",
-                "Use the selected API with streaming or non-streaming requests.",
+                "图片须随请求内联发送（base64），不支持图片链接、文件、音频和视频。",
+                "Send images inline as base64. Image links, files, audio and video are not supported.",
               )}
             </li>
             <li>
               {w(
-                "不支持联网搜索、生成图片或代码解释器等托管工具。",
-                "Hosted tools, including web search, image generation and code interpreter, are unavailable.",
+                "联网搜索、生成图片等托管工具会被移除，其余照常执行。",
+                "Hosted tools such as web search and image generation are removed. The rest runs as usual.",
               )}
             </li>
             <li>
               {w(
-                "不支持图片、文件和 previous_response_id，请发送完整上下文。",
-                "Images, files and previous_response_id are not supported. Send the full context.",
+                "每次请发送完整上下文，不支持 previous_response_id。",
+                "Send the full context each time. previous_response_id is not supported.",
               )}
             </li>
           </ul>
@@ -842,26 +839,20 @@ function ModelDialog({
           <ul className={"grid list-disc gap-1 pl-4 " + muted}>
             <li>
               {w(
-                "优先选择可用的最低价供应商，同价时优先复用当前会话。低价供给忙或不可用时，可能切换到更贵的供应商并按其价格收费。可在 API Key 中限定供应商和最高价格倍率。",
-                "The lowest available price wins. Ties favor your current session. If cheaper suppliers are busy or unavailable, you may pay a higher rate. Set a price cap or limit suppliers in your API key settings.",
+                "先选最低价的可用供应商，繁忙时可能换到更贵的，按实际接单方的价格收费。可在 Key 中限价或限定供应商。",
+                "The cheapest available supplier serves first. If it is busy, a more expensive one may, at its own price. Set a cap or limit suppliers on your key.",
               )}
             </li>
             <li>
               {w(
-                "每个进行中的请求暂占钱包 $0.10，结束后按实际用量结算。设置了 Key 额度时，额度按 $0.10 和预计输入费用中的较高值预留。",
-                "Each running request holds $0.10 in your wallet. Key limits reserve the higher of $0.10 and estimated input cost. You pay for actual usage.",
+                "进行中的请求暂占钱包 $0.10，结束后按实际用量结算。",
+                "A running request holds $0.10 in your wallet, then settles at actual usage.",
               )}
             </li>
             <li>
               {w(
-                "主动停止按输入和已收到的输出收费，最多 $0.10。还没有输出时免费。",
-                "Stopping charges the input and the output you received, up to $0.10. Before any output it is free.",
-              )}
-            </li>
-            <li>
-              {w(
-                "网络断开时，回答已完整生成的照常收费，其余免费。频繁断开可能触发限速。",
-                "After a disconnect you pay only if the answer was complete. Repeated disconnects may trigger rate limits.",
+                "主动停止按输入和已收到的输出收费，最多 $0.10。断网时，回答未完整生成则免费。",
+                "Stopping charges the input and the output you received, up to $0.10. A disconnect is free unless the answer was complete.",
               )}
             </li>
             <li>
@@ -869,11 +860,6 @@ function ModelDialog({
                 "重试时带上同一个 Idempotency-Key，避免重复扣款。",
                 "Reuse the Idempotency-Key on retries to avoid paying twice.",
               )}
-            </li>
-            <li>
-              {w("停止请求：", "To stop a request, POST ")}
-              <code>/v1/orders/&#123;id&#125;/cancel</code>
-              {w("，订单号在响应头 X-TokenSwitch-Order-Id。", ". The ID is in X-TokenSwitch-Order-Id.")}
             </li>
           </ul>
         </DetailDisclosure>
@@ -1083,7 +1069,7 @@ function TryDialog({
         notify(w("回答未完整返回，费用以下方订单为准。", "The answer is incomplete. See the order for the charge."));
     });
   return (
-    <Dialog title={modelName(m.model)} subtitle={<Provider id={m.supplier} />} close={close}>
+    <Dialog title={modelName(m.model)} subtitle={<Provider id={m.supplier} />} dirty={!!prompt} close={close}>
       <ThirdPartyRisk />
       <Tariff price={m.price} ppm={m.coefficientPpm} />
       <textarea

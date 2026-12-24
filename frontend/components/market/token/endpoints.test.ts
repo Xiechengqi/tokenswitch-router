@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { designationId, designationMatches, offersByApi, samplePath, sampleRequest } from "./endpoints";
+import { designationId, offersByApi, samplePath, sampleRequest, serves } from "./endpoints";
 import type { Api, Model } from "./common";
 test("market cards never add up pools shared by APIs or mix quotes", () => {
   const row = (api: Api, supplier: string, available: number) =>
@@ -50,16 +50,15 @@ test("owner lookup accepts only exact local Share card links or IDs", () => {
     assert.equal(designationId(input, origin), undefined);
   }
 });
-test("owner review respects the installed model policy and per-API rule", () => {
+test("a fixed Share serves one model and a passthrough one follows its filter", () => {
   const fixed = { mode: "single", upstreamModel: "a" } as const;
-  assert.equal(designationMatches(fixed, "both", "a"), true);
-  assert.equal(designationMatches(fixed, "single", "b"), false);
-  assert.equal(designationMatches(fixed, "passthrough", "a"), false);
-  assert.equal(designationMatches(fixed, undefined, "a"), false);
+  assert.equal(serves(fixed, "a"), true);
+  assert.equal(serves(fixed, "b"), false);
+  assert.equal(serves({ mode: "passthrough" }, "b"), true);
+  assert.equal(serves(undefined, "a"), false);
   for (const mode of ["allowlist", "denylist"] as const) {
     const pass = { mode: "passthrough" as const, requestFilter: { mode, models: ["a"] } };
-    assert.equal(designationMatches(pass, "both", "a"), mode === "allowlist");
-    assert.equal(designationMatches(pass, "passthrough", "b"), mode === "denylist");
-    assert.equal(designationMatches(pass, "single", "b"), false);
+    assert.equal(serves(pass, "a"), mode === "allowlist");
+    assert.equal(serves(pass, "b"), mode === "denylist");
   }
 });

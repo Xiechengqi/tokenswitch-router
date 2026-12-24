@@ -460,12 +460,7 @@ pub(super) fn evaluate(
         let policy_match = p.api.enabled(s)
             && route
                 .and_then(|r| p.effective.get(r))
-                .and_then(|v| v.get(&p.api))
-                .is_some_and(|m| {
-                    provider
-                        .and_then(|v| v.model_policy.as_ref())
-                        .is_some_and(|policy| m.accepts(policy))
-                })
+                .is_some_and(|apis| apis.contains(&p.api))
             && provider
                 .zip(bound)
                 .is_some_and(|(v, b)| match_policy(p, b, v, route))
@@ -474,16 +469,6 @@ pub(super) fn evaluate(
         if details && !policy_match && route.is_some_and(|id| p.sources.contains_key(id)) {
             let why = if !p.api.enabled(s) || !provider.is_some_and(|v| v.enabled) {
                 "disabled"
-            } else if !route
-                .and_then(|id| p.effective.get(id))
-                .and_then(|rules| rules.get(&p.api))
-                .is_some_and(|mode| {
-                    provider
-                        .and_then(|v| v.model_policy.as_ref())
-                        .is_some_and(|p| mode.accepts(p))
-                })
-            {
-                "policy"
             } else if provider.is_some_and(|v| {
                 matches!(
                     v.model_policy,

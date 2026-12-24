@@ -607,6 +607,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0188_token_market_admission.sql"),
     ),
     (189, include_str!("../schema/0189_token_market_listing.sql")),
+    (
+        190,
+        include_str!("../schema/0190_token_market_listing_edits.sql"),
+    ),
+    (
+        191,
+        include_str!("../schema/0191_token_market_api_lists.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1159,6 +1167,35 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_191_turns_model_policies_into_api_lists() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 190);
+        conn.execute_batch(
+            r#"INSERT INTO token_market_api_rules VALUES
+             ('','{"codex_oauth":{"responses":"both","chat":"single"},"gemini":{"gemini":"passthrough"},"kiro_oauth":{}}'),
+             ('m','{"codex_oauth":{"chat":"passthrough"}}')"#,
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATIONS.iter().find(|(v, _)| *v == 191).unwrap().1)
+            .unwrap();
+        let rules = |model: &str| -> serde_json::Value {
+            let raw: String = conn
+                .query_row(
+                    "SELECT rules FROM token_market_api_rules WHERE model=?1",
+                    params![model],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            rules(""),
+            serde_json::json!({"codex_oauth":["responses","chat"],"gemini":["gemini"],"kiro_oauth":[]})
+        );
+        assert_eq!(rules("m"), serde_json::json!({"codex_oauth":["chat"]}));
     }
 
     #[test]

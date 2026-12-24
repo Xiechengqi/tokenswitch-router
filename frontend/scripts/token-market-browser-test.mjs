@@ -116,8 +116,8 @@ try {
     enabled: true,
     open: true,
     suppliers: { codex_oauth: 100_000, openrouter: 300_000 },
-    apiRules: { codex_oauth: {responses:"both"}, openrouter:{responses:"both"} },
-    apiCapabilities: Object.fromEntries(["codex_oauth","openrouter","codex","router_verified","devin_oauth"].map(id=>[id,{responses:"both",messages:"both",chat:"both"}])) ,
+    apiRules: { codex_oauth: ["responses"], openrouter: ["responses"] },
+    apiCapabilities: Object.fromEntries(["codex_oauth","openrouter","codex","router_verified","devin_oauth"].map(id=>[id,["responses","messages","chat"]])) ,
     commissionBps: 1000,
     email: "token@example.test",
     baseUrl: "https://token.example.test",
@@ -205,6 +205,33 @@ try {
       }
       return json(configured ? { ...market, ...configured, revision: 2 } : market);
     }
+    if (pathname === "/v1/admin/token-market/verifications")
+      return json({
+        items: ["verified", "expired"].map((status, i) => ({
+          shareId: "custom-" + status,
+          subdomain: status + "--relay",
+          status,
+          listed: true,
+          apis: ["responses"],
+          models: ["gpt-6.1-fixture"],
+          explanation: "已核对账号",
+          expiresMs: Date.now() + (i ? -1 : 60) * 86_400_000,
+        })),
+      });
+    if (pathname === "/v1/admin/token-market/verifications/share-relay")
+      return json({
+        shareId: "share-relay",
+        subdomain: "relay--home",
+        version: 0,
+        identity: "i",
+        apis: ["responses", "chat"],
+        sources: ["responses", "chat"].map((api) => ({
+          api,
+          profile: "codex.custom_http",
+          driver: "http.openai_responses",
+          policy: { mode: "single", upstreamModel: "gpt-6.1-fixture" },
+        })),
+      });
     if (pathname === "/v1/admin/token-market/preview")
       return json({
         priceStamp:"test-tariff",
@@ -369,8 +396,9 @@ try {
   await page.goto("https://fixture.test/token-market/");
   const connection = page.getByRole("dialog");
   const button = (name) => page.getByRole("button", { name, exact: true });
+  // Esc never throws away typed input, so close with the button.
   const dismiss = async () => {
-    await page.keyboard.press("Escape");
+    await connection.locator(".modal__close-trigger").click();
     await connection.waitFor({ state: "hidden" });
   };
   const connect = async (offer) => {
@@ -573,8 +601,7 @@ try {
     await page.setViewportSize({ width: 390, height: 844 });
   }
   await findProvider.fill("自定义");
-  await popup.getByRole("button", { name: /自定义.*本站官验/ }).click();
-  await popup.getByText(/仅接受本站逐张核验/).waitFor();
+  await popup.getByText("未找到匹配的供应商").waitFor();
   await findProvider.fill("No matches");
   await popup.getByText("未找到匹配的供应商").waitFor();
   assert.equal(await confirmSupplier.isDisabled(), true, "never stage a selection hidden by search");
@@ -592,41 +619,78 @@ try {
   await apply();
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
   await openai.getByRole("button", { name: "修改", exact: true }).click();
-  assert.equal(await popup.getByRole("checkbox", { name: "Devin OAuth" }).count(), 1);
-  await popup.getByRole("checkbox", { name: "OpenRouter" }).check();
-  await popup.getByLabel("OpenRouter 单独折扣").fill("0.05");
+  // A supplier's row only ever edits that supplier.
+  assert.equal(await popup.getByText("OpenRouter").count(), 0);
+  assert.equal(await popup.getByRole("button", { name: "从该供应商移除" }).count(), 0);
+  await popup.getByRole("button", { name: "Close" }).or(popup.getByRole("button", { name: "关闭" })).first().click();
+  await openai.getByRole("button", { name: "添加模型" }).click();
+  await popup.getByLabel("模型 ID").fill("gpt-6.1-fixture");
+  await popup.getByText(/这个供应商已有该模型/).waitFor();
+  assert.equal(await confirmSupplier.isDisabled(), true);
+  await popup.getByRole("button", { name: "Close" }).or(popup.getByRole("button", { name: "关闭" })).first().click();
+  // A model that another supplier sells joins it instead of failing.
+  await router.getByRole("button", { name: "添加模型" }).click();
+  assert.equal(await popup.getByText("OpenAI OAuth").count(), 0);
+  await popup.getByLabel("模型 ID").fill("gpt-6.1-fixture");
+  await popup.getByText(/OpenAI OAuth 已在出售该模型/).waitFor();
+  await popup.getByLabel("售价折扣").fill("0.05");
   await apply();
   await router.getByText("$0.10 / $0.50", { exact: true }).waitFor();
   await router.getByText("单独 × 0.05").waitFor();
   // Edits wait in a draft that survives a look at another tab.
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
+  // Custom sources: every review is listed, and a new one prices its model at once.
+  const custom = page.getByRole("region", { name: /自定义来源/ });
+  await custom.getByText("verified--relay").waitFor();
+  await custom.getByText("已到期", { exact: true }).waitFor();
+  await custom.getByRole("button", { name: "核验来源" }).click();
+  await popup.getByLabel(/Share ID/).fill("share-relay");
+  await popup.getByRole("button", { name: "查找" }).click();
+  await popup.getByText("relay--home").waitFor();
+  assert.equal(await popup.getByRole("checkbox", { name: "Responses", exact: true }).isChecked(), true);
+  assert.equal(await popup.getByRole("checkbox", { name: "gpt-6.1-fixture" }).isChecked(), true);
+  await popup.getByLabel("GPT-6.1 Fixture 折扣").fill("0.04");
+  await popup.getByLabel(/公开说明/).fill("已核对账号");
+  await popup.getByRole("button", { name: "加入草稿" }).click();
+  await custom.getByText("share-relay").waitFor();
+  await custom.getByText("单独 × 0.04").waitFor();
   assert.equal(configured, undefined);
   await page.getByRole("tab", { name: "模型广场", exact: true }).click();
   await page.getByRole("tab", { name: "管理", exact: true }).click();
   await page.getByRole("tab", { name: "设置" }).click();
-  await page.getByText("3 项修改未保存").waitFor();
+  await page.getByText("5 项修改未保存").waitFor();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   const save = page.getByRole("dialog").getByRole("button", { name: "保存", exact: true });
+  await popup.getByText("× 0.2", { exact: true }).waitFor();
+  await popup.getByText("+ × 0.05", { exact: true }).waitFor();
   assert.equal(await save.isDisabled(), true, "resale confirmation is required");
   await page.getByRole("dialog").getByRole("checkbox").check();
   await save.click();
   await page.getByText("设置已保存").waitFor();
   assert.match(configured.operationId, /^[a-f0-9-]{36}$/);
+  const [reviewed] = configured.verifications;
+  assert.equal(reviewed.shareId, "share-relay");
+  assert.deepEqual([reviewed.apis, reviewed.models], [["responses", "chat"], ["gpt-6.1-fixture"]]);
+  delete configured.verifications;
   assert.deepEqual(configured, {
     operationId: configured.operationId,
     priceStamp: "test-tariff",
     enabled: true,
-    apiRules:{...market.apiRules,devin_oauth:{responses:"both"}},
-    suppliers: { codex_oauth: 200_000, openrouter: 300_000, devin_oauth: 100_000 },
-    products: [{ ...market.products[0], apiRules:{}, sources: { codex_oauth: null, openrouter: 50_000 } }],
+    apiRules: { ...market.apiRules, devin_oauth: ["responses"], router_verified: ["responses", "chat"] },
+    suppliers: { codex_oauth: 200_000, openrouter: 300_000, devin_oauth: 100_000, router_verified: 100_000 },
+    products: [{ ...market.products[0], apiRules:{}, sources: { codex_oauth: null, openrouter: 50_000, router_verified: 40_000 } }],
     rightsConfirmed: true,
     revision: 1,
   });
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
   // Defaults are visible next to the button and can be edited in place.
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
-  await page.getByRole("button", { name: /额度\s*不限.*并发\s*1/ }).click();
+  await button("设置并挂售").click();
+  await connection.getByText(/额度\s*不限 · 并发\s*1/).waitFor();
+  await button("调整").click();
   await page.getByLabel("并发", { exact: true }).fill("3");
+  await page.keyboard.press("Escape");
+  await connection.getByText(/额度\s*不限 · 并发\s*3/).waitFor();
   await connection.getByRole("button", { name: /每天夜间/ }).click();
   await connection.getByText("结束 · 次日").waitFor();
   await connection.getByText(/本次授权仅覆盖/).waitFor();
@@ -649,11 +713,12 @@ try {
   assert.deepEqual(hours.scheduleEdit, { expectedScheduleRevision: 2, plan: { mode: "always" } });
   assert.equal(hours.policy, undefined);
   await button("收益明细").click();
-  assert.equal(await button("挂售收益").getAttribute("aria-pressed"), "true");
+  assert.equal(await button("收益明细").getAttribute("aria-pressed"), "true");
+  assert.equal(new URL(page.url()).searchParams.get("view"), "selling");
   assert.equal(new URL(page.url()).searchParams.get("tab"), "earnings");
   await page.reload();
-  await page.getByRole("button", { name: "挂售收益", pressed: true }).waitFor();
-  await button("消费记录").click();
+  await page.getByRole("button", { name: "收益明细", pressed: true }).waitFor();
+  await button("我的挂售").click();
   assert.equal(new URL(page.url()).searchParams.has("tab"), false);
   // A new key is limited to $10 a month unless the buyer says otherwise.
   await page.getByRole("tab", { name: "API Key", exact: true }).click();
@@ -744,8 +809,9 @@ try {
   assert.equal(filteredQuery.get("key"), "web");
   await page.getByText(/筛选只影响订单列表/).waitFor();
   await page.getByText("没有符合筛选条件的订单").waitFor();
-  await button("挂售收益").click();
-  await button("消费记录").click();
+  // Leaving the page drops its filters.
+  await page.getByRole("tab", { name: "挂售", exact: true }).click();
+  await page.getByRole("tab", { name: "我的用量", exact: true }).click();
   await usageKey.getByText(/CI/).waitFor({ state: "attached" });
   assert.equal(await usageKey.inputValue(), "");
   await page.getByRole("tab", { name: "API Key" }).click();
@@ -853,7 +919,7 @@ try {
       .count(),
     0,
   );
-  await keyRow("Ongoing").getByText("全部，含官验及未来新增").waitFor();
+  await keyRow("Ongoing").getByText("全部，含自定义来源及未来新增").waitFor();
   // Three suppliers still take one of the three visible slots. Keep the
   // retired grant identifiable, even when another supplier is still listed.
   const overflow = keyRow("Unlimited");
@@ -866,7 +932,7 @@ try {
   await hint.waitFor({ state: "hidden" });
   keyCases = undefined;
   await page.getByRole("tab", { name: "模型广场", exact: true }).click();
-  // Two rows of tabs: suppliers, then the models of the chosen one.
+  // Named filter rows: suppliers, then the models of the chosen one.
   const suppliers = page.getByRole("group", { name: "供应商" });
   const models = page.getByRole("group", { name: "模型" });
   assert.deepEqual(await suppliers.getByRole("button").allInnerTexts(), ["全部", "OpenAI OAuth", "OpenRouter"]);
@@ -944,8 +1010,7 @@ try {
   ]);
   await page.getByRole("button", { name: "停止请求", exact: true }).waitFor();
   await dialog.getByText("正在等待模型回复…").waitFor();
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
+  await dismiss();
   assert.equal(await page.evaluate(() => sessionStorage.getItem("tm:pending:buyer")), awaiting);
   await page.route("**/v1/token-market/models", (route) => route.abort("failed"), { times: 1 });
   await page.reload();

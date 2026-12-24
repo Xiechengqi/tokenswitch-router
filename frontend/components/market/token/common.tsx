@@ -47,9 +47,8 @@ export type Price = {
 /** One supplier's offer of a model. The same model from another supplier is
  * another row, with its own price and supply. */
 export type Api = "responses" | "messages" | "chat" | "gemini";
-export type Mode = "single" | "passthrough" | "both";
-export type ApiMap = Partial<Record<Api, Mode>>;
-export type ApiRulesMap = Record<string, ApiMap>;
+/** The buyer APIs each supplier accepts. */
+export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
   api?: Api;
   endpoints?: Model[];
@@ -173,7 +172,6 @@ export type Summary = {
 };
 export type Order = {
   api?: Api;
-  legacySource?: boolean;
   paidOutMs?: number;
   cancelMs?: number;
   rule?: number;
@@ -350,8 +348,8 @@ export function Tariff({ price, ppm, netBps = 10000 }: { price: Price | null; pp
       <table className="w-full table-fixed text-left text-xs leading-6 tabular-nums text-slate-700">
         <thead>
           <tr className="text-slate-500">
-            <th className="w-[41%] font-normal">{w("每百万 Token", "Per 1M tokens")}</th>
-            <th className="text-right font-normal">{w("标准", "Standard")}</th>
+            <th className="w-[41%] font-normal">{w("每 100 万 Token", "Per 1M tokens")}</th>
+            <th className="text-right font-normal">{w("常规", "Standard")}</th>
             {extended ? <th className="text-right font-normal">{w("长上下文", "Long")}</th> : null}
           </tr>
         </thead>
@@ -373,8 +371,8 @@ export function Tariff({ price, ppm, netBps = 10000 }: { price: Price | null; pp
       </table>
       {extended ? (
         <p className={muted}>
-          {w("长上下文按总输入", "Long pricing for total input")} {price.longContextInclusive ? "≥ " : "> "}
-          {price.longContextThreshold?.toLocaleString()} tokens
+          {w("长上下文：总输入", "Long context: total input")} {price.longContextInclusive ? "≥ " : "> "}
+          {price.longContextThreshold?.toLocaleString()} Token
         </p>
       ) : null}
     </div>
@@ -405,7 +403,8 @@ export function useData<T>(path: string | null, version = 0, pollMs = 0) {
     const load = async () => {
       if (running) return;
       running = true;
-      set((old) => ({ path, data: old?.path === path ? old.data : undefined, loading: true }));
+      // A retry keeps the last answer and the last error, so neither blinks.
+      set((old) => (old?.path === path ? { ...old, loading: true } : { path, loading: true }));
       try {
         const data = await api<T>(path, "GET", undefined, controller.signal);
         if (!controller.signal.aborted) set({ path, data, loading: false });
@@ -467,18 +466,26 @@ export function Empty({ children }: { children: React.ReactNode }) {
 export function Dialog({
   title,
   subtitle,
+  dirty = false,
   close,
   children,
   footer,
 }: {
   title: string;
   subtitle?: React.ReactNode;
+  /** Holds unsaved input. Only the close button may discard it, not a stray click or Esc. */
+  dirty?: boolean;
   close: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }) {
   return (
-    <Modal.Backdrop isOpen isDismissable onOpenChange={(v) => !v && close()}>
+    <Modal.Backdrop
+      isOpen
+      isDismissable={!dirty}
+      isKeyboardDismissDisabled={dirty}
+      onOpenChange={(v) => !v && close()}
+    >
       <Modal.Container placement="center">
         <Modal.Dialog className="w-[min(570px,calc(100vw-2rem))] max-w-none bg-white">
           <Modal.CloseTrigger />
@@ -568,10 +575,12 @@ export function CopyValue({ label, value, secret }: { label: string; value: stri
 
 /** `gpt-6.1-sol` reads as "GPT-6.1 Sol". Other IDs are shown as they are. */
 export function modelName(id: string) {
+  const word = (v: string) => v[0].toUpperCase() + v.slice(1);
   const [, version, rest] = /^gpt-(\d[\w.]*)((?:-[a-z0-9.]+)*)$/i.exec(id) ?? [];
-  if (!version) return id;
-  const words = rest.split("-").filter(Boolean);
-  return ["GPT-" + version, ...words.map((v) => v[0].toUpperCase() + v.slice(1))].join(" ");
+  if (version) return ["GPT-" + version, ...rest.split("-").filter(Boolean).map(word)].join(" ");
+  if (!/^(claude|gemini)(-[a-z0-9.]+)+$/i.test(id)) return id;
+  // claude-opus-4-5-20251101: a short number pair is a version, a long one a date.
+  return id.replace(/-(\d{1,2})-(\d{1,2})(?=-|$)/, "-$1.$2").split("-").map(word).join(" ");
 }
 /** Logo and name, or the logo alone where the name stands next to it. */
 export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: boolean }) {

@@ -37,10 +37,6 @@ for (const [id, rule] of Object.entries(execution)) {
     id,
   );
   assert(
-    (rule.legacyApis ?? []).every((api) => Object.hasOwn(rule.routes, api)),
-    id,
-  );
-  assert(
     Object.keys(rule.customProviders ?? {}).every((scheme) => driver.acceptedAuthSchemes.includes(scheme)),
     id,
   );
@@ -89,7 +85,8 @@ for (const { familyId, label, surfaces } of registry.families) {
           revision: rule.revision,
           ...(rule.blocked && { blocked: rule.blocked }),
           ...(rule.metering && { metering: rule.metering }),
-          legacyApis: variant === provider ? apis.filter((api) => rule.legacyApis?.includes(api)) : [],
+          // Spoken by the upstream itself. The Client converts the others.
+          native: apis.filter((api) => rule.routes[api] === api),
           provider: variant,
           apis,
           policies,

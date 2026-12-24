@@ -41,12 +41,13 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     );
   if (owner) items.push({ id: "manage", label: w("管理", "Manage") });
   const [offer, setOffer] = React.useState(params.get("offer") ?? "");
-  const [requested, setView] = React.useState(() => (offer ? "catalog" : params.get("view")));
+  const earnings = params.get("tab") === "earnings" && ["usage", "selling"].includes(params.get("view") ?? "");
+  const [requested, setView] = React.useState(() => (offer ? "catalog" : earnings ? "selling" : params.get("view")));
   const view = items.find((i) => i.id === requested)?.id ?? "catalog";
   const [usage, setUsage] = React.useState<Usage>(() => {
     const id = params.get("order") ?? "";
     if (view === "usage" && /^tm_[0-9a-f]{32}$/.test(id)) return { mode: "usage", receipt: id };
-    return { mode: view === "usage" && params.get("tab") === "earnings" ? "earnings" : "usage" };
+    return { mode: view === "selling" && earnings ? "earnings" : "usage" };
   });
   const usageKey = usage.mode === "usage" ? (usage.keyId ?? "") : "";
   const [connection, connect] = React.useState<Model>();
@@ -134,7 +135,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
               ariaLabel={w("Token 市场", "Token Market")}
               items={items}
               onChange={(next) => {
-                if (next !== view) changeView(next);
+                if (next !== view || usage.mode === "earnings") changeView(next);
               }}
             />
           </div>
@@ -173,20 +174,29 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           refresh={bump}
           openUsage={(keyId) => changeView("usage", { mode: "usage", keyId })}
         />
+      ) : view === "selling" && usage.mode === "earnings" ? (
+        <Orders
+          mode="earnings"
+          back={() => changeView("selling")}
+          keyId=""
+          receipt=""
+          dismissReceipt={() => {}}
+          version={version}
+          refresh={bump}
+        />
       ) : view === "selling" && data ? (
         <Selling
           catalog={data}
           version={version}
           refresh={bump}
-          openEarnings={() => changeView("usage", { mode: "earnings" })}
+          openEarnings={() => changeView("selling", { mode: "earnings" })}
         />
       ) : view === "manage" ? (
         <Manage initial={params.get("tab")} draft={draft} setDraft={setDraft} version={version} refresh={bump} />
       ) : view === "usage" ? (
         <Orders
-          mode={usage.mode}
-          onMode={(mode) => changeView("usage", { mode })}
-          key={usage.mode + usageKey}
+          mode="usage"
+          key={usageKey}
           keyId={usageKey}
           version={version}
           refresh={bump}

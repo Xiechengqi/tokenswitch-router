@@ -3,87 +3,6 @@ use crate::{ServerState, share_value_pricing::ValueTokens};
 use billing::Outcome;
 use std::time::Duration;
 
-/// Read only a signed Client log attributed to the actual attempt, never
-/// an unrelated successful request by another buyer on the same grant.
-pub(super) fn receipt_tx(c: &Connection, id: &str, ts: i64) -> Result<bool> {
-    let row=c.query_row("SELECT a.id,l.usage_revision,l.input_tokens,l.output_tokens,l.cache_read_tokens,l.cache_creation_tokens,
-        l.cache_creation_5m_tokens,l.cache_creation_1h_tokens,l.usage_state,l.usage_estimated,l.status_code,
-        CASE WHEN json_valid(l.service_terminal_json) THEN json_extract(l.service_terminal_json,'$.outcome') END,l.stream_status,l.is_streaming,coalesce(a.result='truncated',0)
-        FROM token_market_orders o JOIN token_market_attempts a ON o.attempt_id=a.id AND a.order_id=o.id
-        JOIN share_request_logs l ON l.request_id=a.id AND l.share_id=a.share_id
-        AND l.installation_id=json_extract(a.binding,'$.installation') AND l.provider_id=json_extract(a.binding,'$.provider')
-        AND l.user_email=json_extract(a.binding,'$.email') AND l.app_type=json_extract(a.binding,'$.app') AND coalesce(json_extract(a.binding,'$.api'),'responses')=o.api AND l.is_health_check=0
- AND (json_extract(a.binding,'$.api') IS NULL OR (l.request_model=a.model AND l.operation=CASE o.api WHEN 'chat' THEN 'chat_completions' WHEN 'gemini' THEN 'gemini_generate_content' ELSE o.api END))
-        WHERE o.id=?1 AND o.status='awaiting_usage' AND o.deadline_ms>?2",params![id,ts],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?,
-            r.get::<_,u64>(4)?,r.get::<_,u64>(5)?,r.get::<_,Option<u64>>(6)?,r.get::<_,Option<u64>>(7)?,
-            r.get::<_,String>(8)?,r.get::<_,bool>(9)?,r.get::<_,i64>(10)?,r.get::<_,Option<String>>(11)?,
-            r.get::<_,Option<String>>(12)?,r.get::<_,bool>(13)?,r.get::<_,bool>(14)?))).optional()?;
-    let Some((
-        a,
-        rev,
-        fresh_input,
-        output,
-        cache_read,
-        total,
-        five,
-        hour,
-        state,
-        estimated,
-        status,
-        terminal,
-        stream,
-        streaming,
-        truncated,
-    )) = row
-    else {
-        return Ok(false);
-    };
-    if state == "pending" {
-        return Ok(false);
-    }
-    if !(200..300).contains(&status)
-        // The Client logs an output limit as an interruption. The Router saw
-        // the terminal itself, so only that label is excused.
-        || terminal.is_some_and(|s| s != "success" && !(truncated && s == "interrupted"))
-        || state == "interrupted"
-        || (streaming
-            && stream.is_some()
-            && !matches!(
-                stream.as_deref(),
-                Some("completed" | "success" | "response.completed")
-            )
-            && !(truncated && stream.as_deref() == Some("incomplete")))
-    {
-        billing::settle_tx(c, id, Outcome::Interrupted("conflicting_receipt"), ts)?;
-        return Ok(true);
-    }
-    if estimated || state != "observed" || (streaming && stream.is_none()) {
-        return Ok(false);
-    }
-    let (cache_write5m, cache_write1h) = (five.unwrap_or(0), hour.unwrap_or(0));
-    let Some(cache_write_unknown) = total
-        .checked_sub(cache_write5m)
-        .and_then(|n| n.checked_sub(cache_write1h))
-    else {
-        return Ok(false);
-    };
-    let usage = ValueTokens {
-        fresh_input,
-        output,
-        cache_read,
-        cache_write5m,
-        cache_write1h,
-        cache_write_unknown,
-    };
-    c.execute(
-        "UPDATE token_market_attempts SET usage_revision=?2 WHERE id=?1",
-        params![a, rev],
-    )?;
-    complete_tx(c, id, usage, ts)?;
-    Ok(true)
-}
-
 pub(super) fn complete_tx(c: &Connection, id: &str, usage: ValueTokens, ts: i64) -> Result<()> {
     match billing::settle_tx(c, id, Outcome::Complete(usage), ts) {
         Err(AppError::Coded {
@@ -98,22 +17,16 @@ pub(super) fn complete_tx(c: &Connection, id: &str, usage: ValueTokens, ts: i64)
 enum Task {
     Evidence,
     Expire,
-    Receipt,
     Credit,
     Verify,
 }
 
 fn due(c: &Connection, kind: Task, ts: i64) -> Result<Vec<String>> {
     let sql=match kind{
-        Task::Evidence=>"SELECT t.order_id FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id WHERE t.due_ms<=?1 AND (t.version=2 OR o.settlement_seq IS NOT NULL) AND (o.retry_ms IS NULL OR o.retry_ms<=?1) ORDER BY t.due_ms LIMIT 100",
+        Task::Evidence=>"SELECT t.order_id FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id WHERE t.due_ms<=?1 AND t.version=2 AND (o.retry_ms IS NULL OR o.retry_ms<=?1) ORDER BY t.due_ms LIMIT 100",
         Task::Expire=>"SELECT id FROM token_market_orders WHERE status IN ('active','awaiting_usage')
             AND (status='active' OR NOT EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=token_market_orders.id AND version=2))
             AND deadline_ms<=?1 AND (retry_ms IS NULL OR retry_ms<=?1) ORDER BY deadline_ms LIMIT 100",
-        Task::Receipt=>"SELECT o.id FROM token_market_orders o JOIN share_request_logs l ON l.request_id=o.attempt_id
-            WHERE o.status='awaiting_usage' AND NOT EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id AND version=2) AND o.deadline_ms>?1 AND (o.retry_ms IS NULL OR o.retry_ms<=?1)
-            AND l.usage_state!='pending' AND (l.usage_state IN ('interrupted','observed') OR l.status_code NOT BETWEEN 200 AND 299
-                OR (json_valid(l.service_terminal_json) AND json_extract(l.service_terminal_json,'$.outcome')!='success'))
-            ORDER BY o.deadline_ms LIMIT 100",
         Task::Verify=>"SELECT order_id FROM token_market_reviews WHERE valid IS NULL AND check_seq>0 AND ?1>0 ORDER BY check_seq LIMIT 100",
         Task::Credit=>"SELECT o.id FROM token_market_orders o WHERE o.payout='pending' AND o.unlock_ms<=?1
             AND (o.retry_ms IS NULL OR o.retry_ms<=?1) ORDER BY o.unlock_ms LIMIT 50",
@@ -128,17 +41,6 @@ fn process(c: &Connection, kind: Task, id: &str, ts: i64) -> Result<()> {
         Task::Evidence => evidence::settle(c, id, ts)?,
         Task::Expire => {
             billing::expire_tx(c, id, ts)?;
-        }
-        Task::Receipt => {
-            if !receipt_tx(c, id, ts)? {
-                // An unusable receipt may be revised. Do not let a group
-                // of them monopolize the batch or delay hold expiration.
-                c.execute(
-                    "UPDATE token_market_orders SET retry_ms=min(?2,deadline_ms)
-                    WHERE id=?1 AND status='awaiting_usage'",
-                    params![id, ts + 10000],
-                )?;
-            }
         }
         Task::Verify => review::check(c, id, ts)?,
         Task::Credit => {
@@ -174,7 +76,6 @@ fn defer(c: &Connection, kind: Task, id: &str, ts: i64) -> Result<()> {
             review::blocked(c, id, "verification", ts)?;
             ts + 10000
         }
-        Task::Receipt => ts + 10000,
         Task::Expire => ts + 30000,
         Task::Verify => {
             c.execute(
@@ -211,13 +112,7 @@ fn defer(c: &Connection, kind: Task, id: &str, ts: i64) -> Result<()> {
 }
 
 async fn tick(state: &ServerState) -> Result<()> {
-    for kind in [
-        Task::Evidence,
-        Task::Receipt,
-        Task::Expire,
-        Task::Credit,
-        Task::Verify,
-    ] {
+    for kind in [Task::Evidence, Task::Expire, Task::Credit, Task::Verify] {
         let start = std::time::Instant::now();
         loop {
             // Keep the global connection available for inference between orders.
@@ -269,7 +164,7 @@ async fn maintain(state: &ServerState) -> Result<()> {
         )?;
         c.execute(
             "DELETE FROM token_market_availability WHERE minute<?1",
-            params![ts / 60000 - 43200],
+            params![ts / 60000 - 2880],
         )?;
     }
     let network = supply::Snapshot::new(state).await;
@@ -299,6 +194,10 @@ async fn maintain(state: &ServerState) -> Result<()> {
             ts,
             supply::View::Catalog,
         )?;
+        // Nobody sells this offer. An empty sample would say nothing more.
+        if s.authorized == 0 {
+            continue;
+        }
         c.execute(
             "INSERT OR IGNORE INTO token_market_availability VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -313,7 +212,28 @@ async fn maintain(state: &ServerState) -> Result<()> {
     }
     Ok(())
 }
+/// The streams of the previous process are gone. Give their buyers the hold
+/// back and free the seller's slots now, not at each order's own deadline.
+async fn recover(state: &ServerState, before: i64) -> Result<()> {
+    release(&*state.store.conn.lock().await, before)
+}
+pub(super) fn release(c: &Connection, before: i64) -> Result<()> {
+    let ids = c
+        .prepare("SELECT id FROM token_market_orders WHERE status='active' AND started_ms<?1")?
+        .query_map(params![before], |r| r.get(0))?
+        .collect::<crate::db::Result<Vec<String>>>()?;
+    for id in ids {
+        if let Err(e) = atomic(c, |c| {
+            billing::settle_tx(c, &id, Outcome::Interrupted("router_restarted"), now())
+        }) {
+            tracing::error!(order=%id,error=%e,"interrupted order was not released");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn start(state: ServerState) {
+    let booted = now();
     estimates::start(state.store.clone());
     let controls = state.clone();
     tokio::spawn(async move {
@@ -336,6 +256,9 @@ pub(crate) fn start(state: ServerState) {
         }
     });
     tokio::spawn(async move {
+        if let Err(e) = recover(&state, booted).await {
+            tracing::error!(error=%e,"token market recovery failed");
+        }
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

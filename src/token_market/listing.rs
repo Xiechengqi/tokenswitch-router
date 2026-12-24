@@ -27,15 +27,18 @@ pub(crate) struct Intent<'a> {
 #[derive(Clone, Default)]
 pub(super) struct Listing {
     pub targets: Vec<MarketTarget>,
+    /// Offers the seller saw and left out: (API, model).
+    pub declined: Vec<(String, String)>,
     pub current: bool,
 }
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
-        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms FROM token_market_listings l
+        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined FROM token_market_listings l
          JOIN users u ON u.id=l.seller AND u.email_normalized=l.owner AND u.status='active' AND u.email_verified_at IS NOT NULL
-         WHERE l.share_id=?1 AND l.installation=?2 AND l.owner=?3 AND l.market=?4 AND l.pool=?5 AND l.retired_ms IS NULL",
-         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
-        let Some((op, raw, rev, applied, consent, expires)) = row else {
+         WHERE l.share_id=?1 AND l.installation=?2 AND l.owner=?3 AND l.market=?4 AND l.pool=?5 AND l.retired_ms IS NULL
+         ORDER BY l.applied_ms IS NULL LIMIT 1",
+         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?))).optional()?;
+        let Some((op, raw, rev, applied, consent, expires, declined)) = row else {
             return Ok(Self::default());
         };
         let current = applied.is_some()
@@ -53,6 +56,7 @@ impl Listing {
         Ok(Self {
             current,
             targets: decode(&raw)?,
+            declined: decode(&declined)?,
         })
     }
     pub fn covers(&self, s: &ShareDescriptor, api: Api, supplier: &str, model: &str) -> bool {
@@ -65,10 +69,52 @@ impl Listing {
                         t.supplier == supplier
                             && t.api == api.id()
                             && t.binding == x.binding
-                            && (t.model == model || t.follow)
+                            && (t.model == model
+                                || (t.follow
+                                    && !self
+                                        .declined
+                                        .iter()
+                                        .any(|(a, m)| a == api.id() && m == model)))
                     })
             })
     }
+}
+
+/// Why a confirmed listing no longer matches what the Client publishes.
+pub(super) fn ended(s: &ShareDescriptor, op: &str, market: &str, ts: i64) -> &'static str {
+    match admission::grant(s, market) {
+        None => "grant_removed",
+        Some(g) if g.policy.expires_at.is_some_and(|end| end <= ts) => "expired",
+        Some(g) if g.role != "token_market" => "source_changed",
+        _ if s
+            .market_source
+            .as_ref()
+            .is_some_and(|x| x.listing.as_deref().is_some_and(|v| v != op)) =>
+        {
+            "replaced"
+        }
+        _ => "source_changed",
+    }
+}
+
+/// The last confirmed listing of this Share, when it ended by itself.
+pub(super) fn last_end(
+    c: &Connection,
+    install: &str,
+    s: &ShareDescriptor,
+    owner: &str,
+) -> Result<Option<Value>> {
+    Ok(c.query_row(
+        "SELECT reason,retired_ms FROM token_market_listings
+         WHERE share_id=?1 AND installation=?2 AND owner=?3 AND applied_ms IS NOT NULL
+         ORDER BY created_ms DESC LIMIT 1",
+        params![s.share_id, install, owner],
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+    )
+    .optional()?
+    .and_then(|(why, at)| Some((why?, at?)))
+    .filter(|(why, _)| !matches!(why.as_str(), "withdrawn" | "replaced"))
+    .map(|(reason, at)| json!({"reason":reason,"atMs":at})))
 }
 
 impl<'a> Intent<'a> {
@@ -111,15 +157,13 @@ pub(crate) fn stage(
     if ctx.selected.is_empty() != ctx.preserve || ctx.selected.len() > 400 {
         return Err(invalid("select one or more published market offers"));
     }
-    if ctx.revision
-        != c.query_row(
-            "SELECT revision FROM token_market_settings WHERE id=1 AND enabled=1",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .ok_or_else(changed)?
-    {
+    // Each choice carries the quote the seller saw, so an Owner's change to
+    // another product does not send this seller back to the start.
+    if !c.query_row(
+        "SELECT enabled FROM token_market_settings WHERE id=1",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
         return Err(changed());
     }
     let items = crate::store::select_shares(c, Some(&ctx.user.email), None, Some(share))?;
@@ -129,6 +173,7 @@ pub(crate) fn stage(
     // A quota-only edit reuses the full confirmed scope, including
     // temporarily disabled combinations. It cannot create a new scope or
     // revive a withdrawn, expired or rebound listing.
+    let mut declined = Vec::new();
     let mut targets = if ctx.preserve {
         let prior = Listing::read(c, i, s, market)?;
         if !prior.current
@@ -148,6 +193,7 @@ pub(crate) fn stage(
         {
             return Err(changed());
         }
+        declined = prior.declined;
         prior.targets
     } else {
         Vec::new()
@@ -192,12 +238,17 @@ pub(crate) fn stage(
             follow: choice.follow,
         });
     }
+    if targets.iter().any(|t| t.follow) && !ctx.preserve {
+        declined = left_out(c, store, &ctx.network, &items, &products, &targets, ts)?;
+    }
+    // The current listing keeps selling until the Client accepts this one.
     c.execute(
-        "UPDATE token_market_listings SET retired_ms=?2 WHERE share_id=?1 AND retired_ms IS NULL",
+        "UPDATE token_market_listings SET retired_ms=?2,reason='superseded'
+         WHERE share_id=?1 AND retired_ms IS NULL AND applied_ms IS NULL",
         params![share, ts],
     )?;
-    c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,encode(&targets)?,ts])?;
+    c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,declined,created_ms)
+ VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,encode(&targets)?,encode(&declined)?,ts])?;
     audit(
         c,
         &ctx.user.user_id,
@@ -208,6 +259,35 @@ pub(crate) fn stage(
     )?;
     Ok(targets)
 }
+/// What a "follow new models" choice does not include: every offer this Share
+/// could already sell through the same API that the seller did not tick.
+fn left_out(
+    c: &Connection,
+    store: &crate::store::AppStore,
+    network: &supply::Snapshot,
+    items: &[(String, ShareDescriptor)],
+    products: &[supply::Product],
+    targets: &[MarketTarget],
+    ts: i64,
+) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for p in products.iter().filter(|p| p.enabled) {
+        for one in p.variants() {
+            let api = one.api.id();
+            if !targets.iter().any(|t| t.follow && t.api == api)
+                || targets.iter().any(|t| t.api == api && t.model == p.model)
+            {
+                continue;
+            }
+            let view = supply::evaluate(c, store, network, items, &one, ts, supply::View::Manage)?;
+            if view.rows.iter().any(|r| r["eligible"] == true) {
+                out.push((api.to_owned(), p.model.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn acknowledge(c: &Connection, edit: &ShareEditView, market: &str) -> Result<()> {
     let Some(ctx) = edit
         .patch
@@ -242,9 +322,17 @@ pub(crate) fn acknowledge(c: &Connection, edit: &ShareEditView, market: &str) ->
     {
         return Ok(());
     }
+    // Only one confirmed listing can be live. This one replaces the last.
+    let ts = now();
+    c.execute(
+        "UPDATE token_market_listings SET retired_ms=?3,reason='replaced'
+         WHERE share_id=?1 AND operation<>?2 AND retired_ms IS NULL
+         AND EXISTS(SELECT 1 FROM token_market_listings WHERE operation=?2 AND retired_ms IS NULL AND applied_ms IS NULL)",
+        params![s.share_id, edit.id, ts],
+    )?;
     if c.execute("UPDATE token_market_listings SET grant_revision=?2,applied_ms=?3,consent=?10,expires_ms=?11 WHERE operation=?1 AND share_id=?4 AND installation=?5 AND owner=?6 AND market=?7 AND pool=?8 AND scope=?9 AND retired_ms IS NULL AND applied_ms IS NULL",
- params![edit.id,g.revision,now(),s.share_id,i,s.owner_email,market,s.capacity_pool_id,encode(&ctx.market_targets)?,consent,g.policy.expires_at])?==1{
-    audit(c,&edit.created_by_email,"listing_confirmed",&s.share_id,json!({"operation":edit.id,"revision":g.revision}),now())?;
+ params![edit.id,g.revision,ts,s.share_id,i,s.owner_email,market,s.capacity_pool_id,encode(&ctx.market_targets)?,consent,g.policy.expires_at])?==1{
+    audit(c,&edit.created_by_email,"listing_confirmed",&s.share_id,json!({"operation":edit.id,"revision":g.revision}),ts)?;
  }
     Ok(())
 }

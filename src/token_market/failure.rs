@@ -84,6 +84,8 @@ pub(super) fn provider(
 pub(super) fn local(code: &str) -> Option<(Effect, &'static str)> {
     Some(match code {
         "token_market_permit_expired" => (Effect::Neutral, "schedule_closed"),
+        // The Client's binding no longer matches the signed order.
+        "token_market_refused" => (Effect::Neutral, "binding_changed"),
         "token_market_clock_skew" => (Effect::Neutral, "clock_skew"),
         "provider_requested_model_filtered" => (Effect::Binding, "binding_filtered"),
         "tokenswitch_user_concurrency_limit_exceeded" => (Effect::Grant, "grant_busy"),

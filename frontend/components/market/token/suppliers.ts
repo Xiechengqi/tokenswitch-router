@@ -33,7 +33,7 @@ export function supplierIcon(id: string) {
 }
 
 export function providerName(id: string, w: Words) {
-  if (id === "router_verified") return w("本站官验", "Site verified");
+  if (id === "router_verified") return w("自定义来源", "Custom source");
   const family = families.get(id);
   return family ? w(family.zh ?? family.en, family.en) : (legacy.get(id)?.[0] ?? id);
 }
@@ -41,7 +41,7 @@ export function providerName(id: string, w: Words) {
 type Catalog = Pick<Config, "providerTypes" | "apiCapabilities" | "apiBlocks" | "suppliers">;
 
 export function supplierApis(config: Catalog, id: string) {
-  return config.apiBlocks?.[id] ? [] : apiIds.filter((api) => config.apiCapabilities?.[id]?.[api]);
+  return config.apiBlocks?.[id] ? [] : apiIds.filter((api) => config.apiCapabilities?.[id]?.includes(api));
 }
 
 export function canLinkModel(config: Catalog, id: string) {
@@ -59,7 +59,7 @@ export function supplierChoices(config: Catalog, query: string, w: Words) {
   return [...new Set(config.providerTypes ?? [])]
     .filter((id) => {
       const entry = families.get(id);
-      if (!entry || Object.hasOwn(config.suppliers, id)) return false;
+      if (!entry || id === "router_verified" || Object.hasOwn(config.suppliers, id)) return false;
       const category = categories.get(familyOf(id)?.category ?? "");
       const search = [
         id,

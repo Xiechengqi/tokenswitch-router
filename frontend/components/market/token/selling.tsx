@@ -11,12 +11,13 @@ import {
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { ChevronRight, Coins, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
+import { Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleEditor, ScheduleLine, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
-import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
+import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
+import { SellingTabs } from "./orders";
 import { QuotaMeter, RentalStat, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { ApiError, getShareUserLimitStatus } from "@/lib/api";
 import {
@@ -37,14 +38,18 @@ import {
   Provider,
   field,
   heading,
+  modelName,
   money,
   muted,
   panel,
+  providerName,
   sum,
+  tab,
   Tariff,
   useAction,
   useData,
   useWords,
+  type Api,
   type Catalog,
   type Ledger,
   type Summary,
@@ -88,6 +93,11 @@ export function supplyState(w: Words, reason: string): State {
     stopped: { tone: "warn", label: w("已停止接单", "Orders stopped") },
     syncing: { tone: "info", label: w("同步中", "Syncing") },
     eligible: { tone: "idle", label: w("未挂售", "Not listed") },
+    listing_ended: {
+      tone: "warn",
+      label: w("挂售已失效", "Listing ended"),
+      fix: w("上游绑定或授权有变动，请重新确认挂售。", "The upstream or grant changed. Confirm the listing again."),
+    },
     cooldown: { tone: "warn", label: w("冷却中", "Cooling down") },
     paused: { tone: "idle", label: w("市场暂停", "Market paused") },
     health: { tone: "info", label: w("健康检查中", "Checking health") },
@@ -192,7 +202,6 @@ export function supplyState(w: Words, reason: string): State {
       label: w("未启用对应 API", "API disabled"),
       fix: w("请检查供应商和 Share 的 API 开关。", "Check both the provider and Share API switches."),
     },
-    policy_mismatch: { tone: "idle", label: w("模型策略不匹配", "Model policy mismatch") },
     no_selected_offer: {
       tone: "warn",
       label: w("已暂停 · 无匹配商品", "Paused · No matching offer"),
@@ -201,9 +210,21 @@ export function supplyState(w: Words, reason: string): State {
         "Your previous selection is unavailable. Choose another offer in listing settings.",
       ),
     },
-    verification_required: { tone: "idle", label: w("本站未指定此来源", "Source not verified") },
-    verification_expired: { tone: "warn", label: w("官验已到期", "Review expired") },
-    verification_revoked: { tone: "warn", label: w("官验已撤销", "Review revoked") },
+    verification_required: {
+      tone: "warn",
+      label: w("待核验", "Not verified"),
+      fix: w("自定义来源需由站长核验后才能接单。", "The site owner must verify custom sources before they sell."),
+    },
+    verification_expired: {
+      tone: "warn",
+      label: w("核验已到期", "Review expired"),
+      fix: w("请联系站长重新核验。", "Ask the site owner to verify it again."),
+    },
+    verification_revoked: {
+      tone: "warn",
+      label: w("核验已撤销", "Review revoked"),
+      fix: w("请联系站长了解原因。", "Ask the site owner for the reason."),
+    },
     source_required: {
       tone: "warn",
       label: w("等待来源信息", "Awaiting source"),
@@ -230,13 +251,17 @@ function lead(list: Supply[]) {
     return at < 0 ? ORDER.length : at;
   };
   const first = [...list].sort((a, b) => Number(!!b.selected) - Number(!!a.selected) || rank(a) - rank(b))[0];
-  if (
-    first.authorized &&
-    !first.selected &&
-    first.schedule?.confirmed &&
-    ["eligible", "market_waiting", "model_mismatch", "policy_mismatch", "binding_missing"].includes(first.reason)
-  )
-    return { ...first, reason: "no_selected_offer" };
+  const waiting = [
+    "eligible",
+    "market_waiting",
+    "model_mismatch",
+    "binding_missing",
+    "verification_required",
+  ];
+  if (first.authorized && !first.selected && waiting.includes(first.reason)) {
+    if (first.schedule?.ended) return { ...first, reason: "listing_ended" };
+    if (first.schedule?.confirmed) return { ...first, reason: "no_selected_offer" };
+  }
   return first;
 }
 
@@ -502,25 +527,32 @@ function capacityLabel(w: Words, s: Supply) {
   return s.capacityReason && causes[s.capacityReason];
 }
 
+/** Each model once, with its APIs. Offers in the same state share a chip. */
 function Models({ list, main }: { list: Supply[]; main: string }) {
   const w = useWords();
-  const rows = list.filter((x) => x.model);
-  if (!rows.length) return null;
+  const chips = new Map<string, { model: string; apis: Api[]; note: string }>();
+  for (const x of list) {
+    if (!x.model) continue;
+    const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason).label : "");
+    const until = x.cooldownUntil && list.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : "";
+    const note = why ? why + until : "";
+    const id = JSON.stringify([x.model, note]);
+    const chip = chips.get(id) ?? { model: x.model, apis: [], note };
+    if (x.api && !chip.apis.includes(x.api)) chip.apis.push(x.api);
+    chips.set(id, chip);
+  }
+  if (!chips.size) return null;
   return (
     <ul className="flex min-w-0 flex-wrap gap-1">
-      {rows.map((x) => (
+      {[...chips].map(([id, { model, apis, note }]) => (
         <li
-          key={targetId(x)}
-          className="max-w-full break-all rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4 text-slate-700"
+          key={id}
+          title={model}
+          className="max-w-full break-words rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4 text-slate-600"
         >
-          {x.model} · {x.api && apiNames[x.api]}
-          {x.reason !== main || x.cooldownUntil || capacityLabel(w, x) ? (
-            <span className="text-amber-800">
-              {" · "}
-              {capacityLabel(w, x) || supplyState(w, x.reason).label}
-              {x.cooldownUntil && rows.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : ""}
-            </span>
-          ) : null}
+          <b className="font-semibold text-slate-900">{modelName(model)}</b>{" "}
+          {apis.map((api) => apiNames[api]).join(" / ")}
+          {note ? <span className="text-amber-800"> · {note}</span> : null}
         </li>
       ))}
     </ul>
@@ -597,6 +629,8 @@ function ListedCard({
   const state = supplyState(w, s.reason);
   const syncing = s.reason === "syncing" || !!s.stopped;
   const disputed = totals ? sum(totals, "disputedUnits") : 0n;
+  // Offers the seller left out are no problem of this listing.
+  const chosen = list.filter((x) => x.selected);
   return (
     <article className={panel + " flex flex-col gap-3"}>
       <Title s={s}>
@@ -652,7 +686,7 @@ function ListedCard({
           </>
         ) : null}
       </dl>
-      <Models list={list} main={s.reason} />
+      <Models list={chosen} main={s.reason} />
       {s.cooldownUntil && list.length === 1 ? (
         <p className="text-xs leading-5 text-amber-800">
           {w("最早重新检查", "Next check from")} {date(s.cooldownUntil)}
@@ -705,36 +739,20 @@ function EligibleCard({
 }) {
   const w = useWords();
   const s = list.find((x) => x.available) ?? list[0];
-  const limited = s.schedule?.plan?.mode !== "always" || !!s.schedule?.problem;
   return (
     <article className={panel + " flex flex-col gap-3"}>
       <Title s={s} />
-      <Models list={list} main={s.reason} />
-      <div className="mt-auto grid min-w-0 gap-2">
-        <ScheduleLine value={s.schedule} />
-        <button
-          type="button"
-          className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-2 text-left text-xs leading-5 text-slate-700 hover:bg-slate-200 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          onClick={() => edit(s)}
-        >
-          <span className="min-w-0 flex-1">
-            {w("额度不限 · 并发 1", "No cap · Parallel 1")} · {untilText(w, s.defaultExpiresAt)}
-            <span className="block font-semibold">
-              {w("接单时段", "Selling hours")} · {limited ? w("查看设置", "Review") : w("全天", "All day")}
-            </span>
-          </span>
-          <ChevronRight className="size-4 shrink-0" aria-hidden />
-        </button>
-        <Button
-          className="h-9 w-full"
-          size="sm"
-          variant="primary"
-          isDisabled={busy || !s.schedule}
-          onPress={() => edit(s)}
-        >
-          {w("设置并挂售", "Review and list")}
-        </Button>
-      </div>
+      <Models list={list.filter((x) => x.available)} main={s.reason} />
+      <ScheduleLine value={s.schedule} />
+      <Button
+        className="mt-auto h-9 w-full"
+        size="sm"
+        variant="primary"
+        isDisabled={busy || !s.schedule}
+        onPress={() => edit(s)}
+      >
+        {w("设置并挂售", "Review and list")}
+      </Button>
     </article>
   );
 }
@@ -977,11 +995,8 @@ export function Selling({
     <div className="grid min-w-0 gap-5">
       {notice ? <Alert status="accent">{notice}</Alert> : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <h3 className={heading}>{w("收益概览", "Earnings")} · UTC</h3>
-        <Button size="sm" className="ml-auto h-9" variant="outline" onPress={openEarnings}>
-          <ReceiptText className="size-4" />
-          {w("收益明细", "View earnings")}
-        </Button>
+        <SellingTabs earnings={false} choose={(earnings) => earnings && openEarnings()} />
+        <span className={"ml-auto " + muted}>UTC</span>
         <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
       </div>
       <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
@@ -1115,32 +1130,21 @@ export function Selling({
           <ul className={"grid list-disc gap-1 pl-4 " + muted}>
             <li>
               {w(
-                "仅出售已确认的 API 和模型，共用同一份额度和并发。跟随新增模型需要单独勾选。",
-                "Only confirmed APIs and models share the limits. Following new models is optional.",
+                "收益是买家实付减去服务费。上游失败的请求不收费，买家余额不足的差额不补付。",
+                "Income is what the buyer paid minus the fee. Failed requests are free and shortfalls are not made up.",
+              )}
+            </li>
+            <li>{w("美元额度按官方价扣减。", "Dollar limits count list price.")}</li>
+            <li>
+              {w(
+                "只转发文本、图片和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
+                "Only text, images and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
               )}
             </li>
             <li>
               {w(
-                "美元额度按官方价扣减，收益按买家实付金额减去服务费计算。",
-                "Dollar limits count list price. Income is what the buyer paid minus the fee.",
-              )}
-            </li>
-            <li>
-              {w(
-                "买家余额不足以支付整笔时，差额不补付。上游失败的请求不收费，也没有收益。",
-                "Amounts a buyer cannot cover are not made up. Failed requests are free and earn nothing.",
-              )}
-            </li>
-            <li>
-              {w(
-                "只转发文本和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
-                "Only text and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
-              )}
-            </li>
-            <li>
-              {w(
-                "默认挂售至周额度重置。没有周额度时取月额度重置时间，两者都未知时挂售 24 小时。最晚在订阅或 Share 到期时结束。",
-                "Listings default to the weekly reset, then the monthly reset, or 24 hours if neither is known. Earlier subscription and Share expiries apply.",
+                "默认挂售到上游额度重置，最晚到订阅或 Share 到期。",
+                "Listings default to the upstream quota reset, and end by the subscription or Share expiry.",
               )}
             </li>
           </ul>
@@ -1200,6 +1204,7 @@ function Limits({
   const initial = offers.filter((r) => !s.authorized || r.selected).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
+  const [terms, openTerms] = React.useState(false);
   const choices = offers
     .filter((r) => chosen.includes(targetId(r)))
     .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
@@ -1229,6 +1234,7 @@ function Limits({
             : w("挂售设置", "Listing settings")
       }
       subtitle={s.subdomain}
+      dirty={!remove && (different || changed || confirmed || schedule.changed)}
       close={() => {
         if (!busy) close();
       }}
@@ -1286,75 +1292,105 @@ function Limits({
               )}
             </label>
           ) : null}
-          <div className="grid gap-3">
-            <strong className="text-sm">{w("出售范围和预计到手价", "Scope and estimated net price")}</strong>
-            {!!omitted.length && (
-              <Alert status="warning">
-                {w("暂不可售", "Unavailable")} · {omitted.map((t) => apiNames[t.api] + " / " + t.model).join(", ")}。
-                {preserve
-                  ? w("仅调整额度或时段会保留原范围。", "Changing limits or hours preserves these selections.")
-                  : w("保存新范围将移除以上组合。", "Saving a new scope removes these combinations.")}
-              </Alert>
-            )}
-            {!offers.length && !omitted.length && (
-              <Alert status="warning">
-                {w("暂无符合条件的商品。可调整时段或下架。", "No eligible offers. You can change hours or unlist.")}
-              </Alert>
-            )}
-            {apiIds.map((api) => {
-              const rows = offers.filter((x) => x.api === api);
-              if (!rows.length) return null;
-              return (
-                <fieldset key={api} className="grid min-w-0 gap-2 rounded-lg border border-slate-300 p-3 text-sm">
-                  <legend className="px-1 font-medium">{apiNames[api]}</legend>
+          {!!omitted.length && (
+            <Alert status="warning">
+              {w("暂不可售", "Unavailable")} · {omitted.map((t) => modelName(t.model) + " / " + apiNames[t.api]).join(", ")}。
+              {preserve
+                ? w("仅调整额度或时段会保留。", "Kept if you only change limits or hours.")
+                : w("保存后会移除。", "Saving removes them.")}
+            </Alert>
+          )}
+          {!offers.length && !omitted.length && (
+            <Alert status="warning">
+              {w("暂无符合条件的商品。可调整时段或下架。", "No eligible offers. You can change hours or unlist.")}
+            </Alert>
+          )}
+          {apiIds.map((api) => {
+            const rows = offers.filter((x) => x.api === api);
+            if (!rows.length) return null;
+            const on = rows.filter((r) => chosen.includes(targetId(r))).length;
+            const following = follow.includes(api);
+            return (
+              <div key={api} role="group" aria-label={apiNames[api]} className="grid min-w-0 gap-2">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <h4 className="text-sm font-semibold text-slate-900">{apiNames[api]}</h4>
+                  <span className={"tabular-nums " + muted}>
+                    {on} / {rows.length}
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-wrap gap-1.5">
                   {rows.map((row) => {
                     const id = targetId(row);
+                    const picked = chosen.includes(id);
                     return (
-                      <label key={id} className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={chosen.includes(id)}
-                          onChange={(e) => {
-                            choose(e.target.checked ? [...chosen, id] : chosen.filter((x) => x !== id));
-                            if (!e.target.checked) setFollow(follow.filter((x) => x !== api));
-                          }}
-                        />
-                        <span className="min-w-0 flex-1 break-all">{row.model}</span>
-                        <Provider id={row.supplier!} />
-                        <span className="text-xs tabular-nums">
-                          {w("官方价", "List")} × {multiple(((row.coefficientPpm ?? 0) * (10000 - fee)) / 10000)}
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={picked}
+                        title={row.model + " · " + providerName(row.supplier!, w)}
+                        className={tab(picked) + " max-w-full"}
+                        onClick={() => {
+                          choose(picked ? chosen.filter((x) => x !== id) : [...chosen, id]);
+                          if (picked && on === 1) setFollow(follow.filter((x) => x !== api));
+                        }}
+                      >
+                        <Provider id={row.supplier!} logoOnly />
+                        <span className="min-w-0 truncate">{modelName(row.model!)}</span>
+                        <span className={"tabular-nums " + (picked ? "text-sky-700" : "text-slate-500")}>
+                          × {multiple(((row.coefficientPpm ?? 0) * (10000 - fee)) / 10000)}
                         </span>
-                      </label>
+                      </button>
                     );
                   })}
-                  <label className={"flex items-center gap-2 " + muted}>
-                    <input
-                      type="checkbox"
-                      disabled={!rows.some((r) => chosen.includes(targetId(r)))}
-                      checked={follow.includes(api)}
-                      onChange={(e) => {
-                        setFollow(e.target.checked ? [...follow, api] : follow.filter((x) => x !== api));
-                        if (e.target.checked) choose([...new Set([...chosen, ...rows.map(targetId)])]);
-                      }}
-                    />
-                    {w(
-                      "跟随此绑定和 API 的所有合规模型（含后续新增）",
-                      "Follow all eligible models on this API and binding, including future additions",
-                    )}
-                  </label>
-                </fieldset>
-              );
-            })}
-            <p className={muted}>
-              {w("所选模型共用以下额度、并发和接单时段。", "All selected models share these limits and hours.")}
+                </div>
+                <label className="flex min-h-9 w-fit cursor-pointer items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    disabled={!on}
+                    checked={following}
+                    onChange={(e) => setFollow(e.target.checked ? [...follow, api] : follow.filter((x) => x !== api))}
+                  />
+                  {w("以后新增的模型也自动挂售", "Also sell models added later")}
+                </label>
+              </div>
+            );
+          })}
+          {offers.length ? (
+            <p className={"-mt-2 " + muted}>
+              {w("× 后为到手价，按官方价倍数，已扣服务费。", "× is what you receive, as a multiple of list price after the fee.")}
             </p>
-          </div>
+          ) : null}
+          <DetailRows>
+            <DetailRow
+              icon={Gauge}
+              title={
+                w("额度 ", "Limit ") +
+                limitText(w, policy ?? undefined) +
+                " · " +
+                w("并发 ", "Parallel ") +
+                (policy?.parallelLimit ?? w("不限", "unlimited"))
+              }
+              hint={
+                w("所有买家共用，到期 ", "Shared by all buyers. Until ") +
+                untilText(w, policy?.expiresAt) +
+                (s.resetMs ? w(" · 上游重置 ", " · Upstream resets ") + date(s.resetMs) : "")
+              }
+              action={
+                <Button
+                  size="sm"
+                  className="h-9"
+                  variant="outline"
+                  aria-expanded={terms || !policy}
+                  onPress={() => openTerms(!terms)}
+                >
+                  {terms ? w("收起", "Hide") : w("调整", "Adjust")}
+                </Button>
+              }
+            >
+              {terms || !policy ? <TermFields s={s} draft={draft} set={set} /> : null}
+            </DetailRow>
+          </DetailRows>
           <ScheduleEditor draft={schedule} />
-          <TermFields s={s} draft={draft} set={set} />
-          <p className={muted}>
-            {w("到期输入按本设备时区。", "Expiry uses this device’s time zone.")}{" "}
-            {s.resetMs ? w("上游额度重置 ", "Quota resets ") + date(s.resetMs) : null}
-          </p>
         </>
       )}
       {error ? <Alert status="danger">{error}</Alert> : null}

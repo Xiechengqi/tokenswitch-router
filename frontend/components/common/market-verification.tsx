@@ -27,7 +27,7 @@ export function VerificationBadge({ value, model }: { value?: MarketVerification
     return () => clearTimeout(timer);
   }, [value]);
   if (!model && (!value || Date.now() >= value.expiresMs)) return null;
-  const label = zh ? "官验" : "Verified";
+  const label = zh ? "本站核验" : "Verified";
   return (
     <span
       className="relative z-[1] inline-flex shrink-0 align-middle"
@@ -35,7 +35,7 @@ export function VerificationBadge({ value, model }: { value?: MarketVerification
       onPointerDown={(e) => e.stopPropagation()}
     >
       <InfoHint
-        label={zh ? "官验说明" : "Verification details"}
+        label={zh ? "核验说明" : "Verification details"}
         trigger={
           <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-1 text-[11px] font-semibold leading-4 text-sky-800 ring-1 ring-inset ring-sky-200">
             <ShieldCheck className="size-3.5" aria-hidden />

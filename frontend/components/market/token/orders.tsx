@@ -110,6 +110,7 @@ export function names(w: Words): Record<string, string> {
     supply_unreachable: w("卖家设备无法连接", "Seller unreachable"),
     missing_usage: w("用量核对超时", "Usage timeout"),
     execution_expired: w("执行超时", "Execution expired"),
+    router_restarted: w("平台重启中断", "Platform restarted"),
     downstream_closed: w("连接断开", "Disconnected"),
     downstream_stalled: w("接收超时", "Read timeout"),
     no_confirmed_execution: w("未确认执行", "Execution unconfirmed"),
@@ -194,9 +195,22 @@ function keyText(w: Words, o: Order) {
 function net(o: Order, seller: boolean) {
   return money(BigInt(o.paidUnits) - (seller ? BigInt(o.feeUnits) : 0n));
 }
+/** The seller's two pages: what is listed, and what it earned. */
+export function SellingTabs({ earnings, choose }: { earnings: boolean; choose: (earnings: boolean) => void }) {
+  const w = useWords();
+  return (
+    <div role="group" aria-label={w("挂售", "Sell")} className="flex gap-1">
+      {[false, true].map((v) => (
+        <button key={String(v)} className={tab(v === earnings)} aria-pressed={v === earnings} onClick={() => choose(v)}>
+          {v ? w("收益明细", "Earnings") : w("我的挂售", "Listings")}
+        </button>
+      ))}
+    </div>
+  );
+}
 export function Orders({
   mode,
-  onMode,
+  back,
   keyId,
   receipt,
   dismissReceipt,
@@ -209,9 +223,7 @@ export function Orders({
   dismissReceipt: () => void;
   version: number;
   refresh: () => void;
-} & (
-  { mode: "audit"; onMode?: never } | { mode: "usage" | "earnings"; onMode: (mode: "usage" | "earnings") => void }
-)) {
+} & ({ mode: "audit" | "usage"; back?: never } | { mode: "earnings"; back: () => void })) {
   const w = useWords(),
     labels = names(w);
   const admin = mode === "audit";
@@ -259,21 +271,10 @@ export function Orders({
   return (
     <div className="grid min-w-0 gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        {admin ? (
-          <h3 className={heading}>{w("全站订单", "All orders")}</h3>
+        {back ? (
+          <SellingTabs earnings choose={(earnings) => !earnings && back()} />
         ) : (
-          [false, true].map((v) => (
-            <button
-              key={String(v)}
-              className={tab(v === seller)}
-              aria-pressed={v === seller}
-              onClick={() => {
-                if (v !== seller) onMode(v ? "earnings" : "usage");
-              }}
-            >
-              {v ? w("挂售收益", "Earnings") : w("消费记录", "Spending")}
-            </button>
-          ))
+          <h3 className={heading}>{admin ? w("全站订单", "All orders") : w("消费记录", "Spending")}</h3>
         )}
         <span className={"ml-auto " + muted}>UTC</span>
         <MarketRefreshButton busy={res.loading} onRefresh={refresh} />
@@ -721,11 +722,7 @@ export function Details({
     ...(!seller && !admin ? [["API Key", keyText(w, o)]] : []),
     [
       w("供应商", "Supplier"),
-      o.legacySource && o.supplier === "codex"
-        ? w("Codex（旧兼容口径）", "Codex (legacy compatibility)")
-        : o.supplier
-          ? providerName(o.supplier, w)
-          : "",
+      o.supplier ? providerName(o.supplier, w) : "",
     ],
     [w("售价折扣", "Discount"), w("官方价", "list") + " × " + multiple(o.price.coefficientPpm)],
     ...(o.ceilingPpm ? [[w("本单最高倍率", "Order price cap"), "× " + multiple(o.ceilingPpm)]] : []),
@@ -969,7 +966,7 @@ export function Details({
                     <div className={"mt-1 grid gap-1 break-normal tabular-nums " + muted}>
                       <p className="font-medium text-slate-900">
                         {t.verification
-                          ? w("官验", "Review") + " #" + t.verification
+                          ? w("核验", "Review") + " #" + t.verification
                           : t.supplier && providerName(t.supplier, w)}{" "}
                         × {multiple(t.decision.coefficientPpm)}
                         {" · "}

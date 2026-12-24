@@ -1,4 +1,4 @@
-import type { Api, Mode, Model } from "./common";
+import type { Api, Model } from "./common";
 import type { ShareProviderModelPolicy } from "../../../lib/types";
 
 // Accept the location produced by shareCardUrl, never an external lookup
@@ -14,12 +14,9 @@ export function designationId(value: string, origin: string): string | undefined
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : undefined;
 }
 
-export function designationMatches(
-  policy: ShareProviderModelPolicy | undefined,
-  mode: Mode | undefined,
-  model: string,
-) {
-  if (!policy || !mode || (mode !== "both" && mode !== policy.mode)) return false;
+/** A fixed Share serves its own model, a passthrough one what its filter lets by. */
+export function serves(policy: ShareProviderModelPolicy | undefined, model: string) {
+  if (!policy) return false;
   if (policy.mode === "single") return policy.upstreamModel === model;
   const filter = policy.requestFilter;
   return !filter || filter.models.includes(model) === (filter.mode === "allowlist");

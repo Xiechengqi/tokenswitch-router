@@ -83,8 +83,7 @@ pub(crate) fn stop(
         {
             return Err(AppError::Conflict("market grant changed".into()));
         }
-        admission::retire(c, share, "withdrawn", ts)?;
-        c.execute("UPDATE token_market_listings SET retired_ms=?2 WHERE share_id=?1 AND retired_ms IS NULL",params![share,ts])?;
+        c.execute("UPDATE token_market_listings SET retired_ms=?2,reason='withdrawn' WHERE share_id=?1 AND retired_ms IS NULL",params![share,ts])?;
         let seq = if let Some((seq, _)) = state(c, &installation, share, owner, market)? {
             // A fresh seller command may explicitly target the new grant. Invalidate
             // any older child and consent, including an ACK still in transit.

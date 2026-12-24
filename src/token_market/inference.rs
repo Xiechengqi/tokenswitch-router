@@ -520,14 +520,7 @@ async fn execute(
                     ts,
                     ceiling,
                 )?;
-                evidence::create(
-                    c,
-                    &id,
-                    !matches!(
-                        std::env::var("TOKENSWITCH_MARKET_EVIDENCE").as_deref(),
-                        Ok("shadow")
-                    ) || projection.requires_receipt,
-                )?;
+                evidence::create(c, &id)?;
                 let attempt = scheduler::select_tx(
                     c,
                     &id,
@@ -964,12 +957,12 @@ async fn forward(
                 data=axum::body::to_bytes(r.into_body(),MAX_RESPONSE)=>match data{
                     Ok(data)=>data,
                     Err(_)=>{
-                        interrupt(&state.store,&a,"invalid_response_body",0).await?;
+                        interrupt(&state.store,&a,"invalid_response_body").await?;
                         return Err(inactive())
                     }
                 },
                 reason=stop(&state.store,&guard.token,&a.order,deadline)=>{
-                    interrupt(&state.store,&a,reason,0).await?;
+                    interrupt(&state.store,&a,reason).await?;
                     return Err(inactive())
                 }
             };
@@ -1267,13 +1260,10 @@ async fn interrupt(
     store: &crate::store::AppStore,
     a: &Attempt,
     reason: &'static str,
-    output: u64,
 ) -> Result<()> {
     let (effect, outcome) = match reason {
-        "explicit_stop" => (Effect::Neutral, Outcome::Cancelled(output)),
-        "downstream_closed" | "downstream_stalled" => {
-            (Effect::Neutral, Outcome::Dropped(reason, output))
-        }
+        // The stop settles the order itself, so this only covers a race.
+        "explicit_stop" => (Effect::Neutral, Outcome::Interrupted("unconfirmed_stop")),
         "stream_error" | "invalid_response_body" | "deadline" => {
             (Effect::Model, Outcome::Interrupted(reason))
         }
@@ -1287,25 +1277,22 @@ async fn delivered(
     a: &Attempt,
     obs: &delivery::Observer,
 ) -> Result<()> {
-    let usage = match obs.evidence() {
-        Err(reason) => {
-            let c = store.conn.lock().await;
-            let ts = now();
-            return atomic(&c, |c| {
-                scheduler::finish_tx(
-                    c,
-                    &a.id,
-                    obs.failure_effect(),
-                    reason,
-                    Some(200),
-                    obs.retry_at_ms,
-                    ts,
-                )?;
-                billing::settle_tx(c, &a.order, Outcome::Interrupted(reason), ts)
-            });
-        }
-        Ok(usage) => usage,
-    };
+    if let Err(reason) = obs.evidence() {
+        let c = store.conn.lock().await;
+        let ts = now();
+        return atomic(&c, |c| {
+            scheduler::finish_tx(
+                c,
+                &a.id,
+                obs.failure_effect(),
+                reason,
+                Some(200),
+                obs.retry_at_ms,
+                ts,
+            )?;
+            billing::settle_tx(c, &a.order, Outcome::Interrupted(reason), ts)
+        });
+    }
     let c = store.conn.lock().await;
     let ts = now();
     atomic(&c, |c| {
@@ -1314,22 +1301,7 @@ async fn delivered(
         }
         if c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000
             WHERE id=?1 AND attempt_id=?3 AND status='active'",params![a.order,ts,a.id])?==0{return Ok(())}
-        if evidence::deliver(c, a, obs, ts)? {
-            return Ok(());
-        }
-        // Settlement and receipts read this result.
-        let result = if obs.truncated {
-            "truncated"
-        } else {
-            "completed"
-        };
-        scheduler::finish_tx(c, &a.id, Effect::Success, result, Some(200), 0, ts)?;
-        if !worker::receipt_tx(c, &a.order, ts)?
-            && let Some(usage) = usage
-        {
-            worker::complete_tx(c, &a.order, usage, ts)?;
-        }
-        scheduler::confirm_session_tx(c, a, ts)
+        evidence::deliver(c, a, obs, ts)
     })
 }
 
@@ -1362,13 +1334,12 @@ fn relay(
         // Set once the buyer stopped reading.
         let mut gone: Option<&'static str> = None;
         let result = loop {
-            let output = obs.output_estimate();
             let item = tokio::select! {
                 biased;
-                _=&mut lifetime, if !obs.completed()=>break interrupt(&store,&a,"deadline",output).await,
+                _=&mut lifetime, if !obs.completed()=>break interrupt(&store,&a,"deadline").await,
                 _=&mut closing, if obs.terminal_seen()=>break delivered(&store,&a,&obs).await,
                 reason=&mut stopping, if !cancelling && !obs.terminal_seen()=>{
-                    if reason!="explicit_stop"{break interrupt(&store,&a,reason,output).await}
+                    if reason!="explicit_stop"{break interrupt(&store,&a,reason).await}
                     // The upstream may already have a terminal, EOF or an
                     // error queued when the stop arrives. Poll once without
                     // waiting or starving cancellation on a hot stream.
@@ -1376,20 +1347,20 @@ fn relay(
                     continue
                 }
                 _=tx.closed(), if gone.is_none() && !cancelling && !obs.terminal_seen()=>{
-                    if obs.answer()==0{break interrupt(&store,&a,"downstream_closed",0).await}
+                    if obs.answer()==0{break interrupt(&store,&a,"downstream_closed").await}
                     gone=Some("downstream_closed");
                     draining.as_mut().reset(tokio::time::Instant::now()+DRAIN_LIMIT);
                     continue
                 }
                 _=&mut draining, if gone.is_some() && !obs.terminal_seen()=>{
-                    break interrupt(&store,&a,gone.unwrap_or("downstream_closed"),output).await
+                    break interrupt(&store,&a,gone.unwrap_or("downstream_closed")).await
                 }
                 data=input.next()=>data,
-                _=std::future::ready(()), if cancelling && !obs.terminal_seen()=>break interrupt(&store,&a,"explicit_stop",output).await,
+                _=std::future::ready(()), if cancelling && !obs.terminal_seen()=>break interrupt(&store,&a,"explicit_stop").await,
             };
             let bytes = match item {
                 None => break delivered(&store, &a, &obs).await,
-                Some(Err(_)) => break interrupt(&store, &a, "stream_error", output).await,
+                Some(Err(_)) => break interrupt(&store, &a, "stream_error").await,
                 Some(Ok(bytes)) => bytes,
             };
             let terminal_sent = obs.terminal_seen();
@@ -1398,7 +1369,7 @@ fn relay(
             if !obs.terminal_seen() && !obs.matches_execution(&a.model) {
                 // A conflicting execution declaration also invalidates a
                 // prior partial measurement. Never use a comparable order.
-                break interrupt(&store, &a, "execution_mismatch", output).await;
+                break interrupt(&store, &a, "execution_mismatch").await;
             }
             if obs.terminal_seen() && !terminal_sent {
                 closing
@@ -1406,7 +1377,7 @@ fn relay(
                     .reset(tokio::time::Instant::now() + CLOSE_GRACE);
             }
             if cancelling && !obs.terminal_seen() {
-                break interrupt(&store, &a, "explicit_stop", output).await;
+                break interrupt(&store, &a, "explicit_stop").await;
             }
             let grown = obs.answer() > answered;
             if !terminal_sent && obs.terminal_seen() {
@@ -1421,7 +1392,7 @@ fn relay(
             if let Some(reason) = gone {
                 // There was more to say, so the buyer did not get it all.
                 if grown {
-                    break interrupt(&store, &a, reason, output).await;
+                    break interrupt(&store, &a, reason).await;
                 }
                 continue;
             }
@@ -1464,7 +1435,7 @@ fn relay(
                 continue;
             }
             if grown || answered == 0 {
-                break interrupt(&store, &a, failure, if answered == 0 { 0 } else { output }).await;
+                break interrupt(&store, &a, failure).await;
             }
             // Only the ending was not taken. The text itself was.
             gone = Some(failure);

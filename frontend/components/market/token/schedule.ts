@@ -6,6 +6,8 @@ export type Plan =
 export type ScheduleEdit = { expectedScheduleRevision: number; plan: Plan };
 export type Schedule = {
   confirmed?: boolean;
+  /** Why the last confirmed listing ended, when the seller did not end it. */
+  ended?: { reason: string; atMs: number } | null;
   listedScope?: { api: import("./common").Api; model: string; supplier: string; follow: boolean }[];
   scheduleRevision: number;
   plan: Plan | null;

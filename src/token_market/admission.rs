@@ -24,23 +24,17 @@ fn identity(install: &str, s: &Share, market: &str) -> Option<String> {
     if s.capacity_pool_id.is_empty() || s.market_source.as_ref()?.version != Some(2) {
         return None;
     }
-    let mut bindings = Vec::new();
+    // One entry per installed App. APIs are granted separately, so a Client
+    // that learns another one keeps a still-valid verification.
+    let mut bindings = Vec::<Value>::new();
     for a in Api::ALL {
         if let Some(cap) = a.capability(s) {
-            // API grants are keyed separately. Adding an operation on the
-            // same binding must not retire a still-valid custom verification.
-            if !cap.legacy_apis.is_empty()
-                && !cap.legacy_apis.contains(&a)
-                && cap
-                    .legacy_apis
-                    .iter()
-                    .any(|api| api.capability(s).is_some())
-            {
+            if bindings.iter().any(|v| v[0] == a.app()) {
                 continue;
             }
             let p = a.provider(s)?;
             bindings.push(json!([
-                a,
+                a.app(),
                 cap.supplier,
                 a.source(s)?.binding,
                 p.id,
@@ -79,11 +73,16 @@ pub(crate) fn publish(c: &Connection, install: &str, s: &Share) -> Result<()> {
     let raw = s.market_source.as_ref().map(encode).transpose()?;
     c.execute("UPDATE shares SET market_source_json=?2 WHERE share_id=?1 AND market_source_json IS NOT ?2",params![s.share_id,raw])?;
     // Do not allow a later heartbeat to resurrect a withdrawn identity.
-    if let Some((op,market))=c.query_row("SELECT operation,market FROM token_market_listings WHERE share_id=?1 AND retired_ms IS NULL AND applied_ms IS NOT NULL",params![s.share_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
-       if !listing::Listing::read(c,install,s,&market)?.current{
-          c.execute("UPDATE token_market_listings SET retired_ms=?2 WHERE operation=?1",params![op,now()])?;
-          retire(c,&s.share_id,"consent_ended",now())?;
-       }
+    if let Some((op, market)) = c.query_row("SELECT operation,market FROM token_market_listings WHERE share_id=?1 AND retired_ms IS NULL AND applied_ms IS NOT NULL",params![s.share_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+        if !listing::Listing::read(c, install, s, &market)?.current {
+            let ts = now();
+            let why = listing::ended(s, &op, &market, ts);
+            c.execute(
+                "UPDATE token_market_listings SET retired_ms=?2,reason=?3 WHERE operation=?1",
+                params![op, ts, why],
+            )?;
+            audit(c, "router", "listing_ended", &s.share_id, json!({"operation":op,"reason":why}), ts)?;
+        }
     }
     let head=c.query_row("SELECT market,identity FROM token_market_verifications WHERE share_id=?1 AND retired_ms IS NULL",params![s.share_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
     if let Some((market, key)) = head
@@ -103,7 +102,6 @@ pub(super) struct Review {
     evidence: BTreeSet<String>,
     text: String,
     until: i64,
-    consent_end: Option<i64>,
     retired: Option<String>,
 }
 impl Review {
@@ -112,10 +110,7 @@ impl Review {
         // can never spring back to life when the seller renews later.
         let v = c
             .query_row(
-                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,
-            (SELECT min(l.expires_ms) FROM token_market_listings l
-             WHERE l.share_id=v.share_id AND l.applied_ms IS NOT NULL AND l.expires_ms IS NOT NULL
-             AND (l.retired_ms IS NULL OR l.retired_ms>=l.expires_ms) AND l.expires_ms>v.created_ms)
+                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note
             FROM token_market_verifications v WHERE share_id=?1 ORDER BY id DESC LIMIT 1",
                 params![id],
                 |r| {
@@ -128,12 +123,11 @@ impl Review {
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
-                        r.get::<_, Option<i64>>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, key, models, text, until, retired, apis, note, consent_end)) = v else {
+        let Some((id, key, models, text, until, retired, apis, note)) = v else {
             return Ok(Self::default());
         };
         Ok(Self {
@@ -151,7 +145,6 @@ impl Review {
                 .unwrap_or_default(),
             text,
             until,
-            consent_end,
             retired,
         })
     }
@@ -160,8 +153,6 @@ impl Review {
             "unverified"
         } else if let Some(v) = &self.retired {
             v
-        } else if self.consent_end.is_some_and(|end| end <= ts) {
-            "consent_ended"
         } else if self.until <= ts {
             "expired"
         } else {
@@ -175,11 +166,10 @@ impl Review {
 }
 
 pub(crate) fn badges(c: &Connection, market: &str, ts: i64) -> Result<HashMap<String, Value>> {
-    let mut stmt=c.prepare("SELECT share_id,models,explanation,expires_ms FROM token_market_verifications v
-      WHERE retired_ms IS NULL AND expires_ms>?1 AND market=?2 AND NOT EXISTS (
-        SELECT 1 FROM token_market_listings l WHERE l.share_id=v.share_id AND l.applied_ms IS NOT NULL
-        AND l.expires_ms IS NOT NULL AND (l.retired_ms IS NULL OR l.retired_ms>=l.expires_ms)
-        AND l.expires_ms>v.created_ms AND l.expires_ms<=?1)")?;
+    let mut stmt = c.prepare(
+        "SELECT share_id,models,explanation,expires_ms FROM token_market_verifications v
+      WHERE retired_ms IS NULL AND expires_ms>?1 AND market=?2",
+    )?;
     let mut result = HashMap::new();
     for item in stmt.query_map(params![ts, market], |r| {
         Ok((
@@ -250,10 +240,7 @@ impl Source {
     }
     pub fn boundary(&self) -> i64 {
         if self.review.status(now()) == "verified" {
-            self.review
-                .consent_end
-                .unwrap_or(i64::MAX)
-                .min(self.review.until)
+            self.review.until
         } else {
             i64::MAX
         }
@@ -291,17 +278,13 @@ impl Source {
                 let Some(id) = self.route(s, a, &p.model, ts) else {
                     continue;
                 };
-                let Some(mode) = p.effective.get(id).and_then(|r| r.get(&a)) else {
+                if !p.effective.get(id).is_some_and(|r| r.contains(&a)) {
                     continue;
-                };
+                }
                 let Some(v) = a.provider(s) else { continue };
                 if !a.enabled(s) || !v.enabled {
                     if reason == fallback {
                         reason = "binding_missing";
-                    }
-                } else if !v.model_policy.as_ref().is_some_and(|m| mode.accepts(m)) {
-                    if reason != "model_mismatch" {
-                        reason = "policy_mismatch";
                     }
                 } else {
                     reason = "model_mismatch";
@@ -476,12 +459,7 @@ impl Batch<'_> {
                         || !product
                             .effective
                             .get(VERIFIED)
-                            .and_then(|x| x.get(&api))
-                            .is_some_and(|m| {
-                                p.model_policy
-                                    .as_ref()
-                                    .is_some_and(|policy| m.accepts(policy))
-                            })
+                            .is_some_and(|x| x.contains(&api))
                     {
                         return Err(changed());
                     }
@@ -497,7 +475,16 @@ impl Batch<'_> {
                         ) {
                             Some((true, _)) => (),
                             None if d.manual_evidence.contains_key(model) => (),
-                            _ => return Err(changed()),
+                            None => {
+                                return Err(invalid(
+                                    "verification evidence required: no catalog record",
+                                ));
+                            }
+                            Some(_) => {
+                                return Err(invalid(
+                                    "the source catalog does not offer this model",
+                                ));
+                            }
                         }
                     }
                 }
@@ -531,7 +518,6 @@ impl Batch<'_> {
                 evidence: d.manual_evidence.keys().cloned().collect(),
                 text: d.explanation.trim().into(),
                 until: d.expires_ms,
-                consent_end: v.review.consent_end.filter(|end| *end > self.ts),
                 retired: None,
             };
             net.sources.borrow_mut().insert(s.share_id.clone(), v);
@@ -582,6 +568,47 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
 };
+/// Every source this site has reviewed, newest decision only. A lapsed one
+/// stays a month, so the owner can renew it.
+pub(super) async fn list(State(s): State<crate::ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    let actor = control::reader(&s, &h, true).await?;
+    let c = s.store.conn.lock().await;
+    let ts = now();
+    crate::market_finance_auth::require_live_session_tx(&c, &actor, &time(ts)?)?;
+    Ok(Json(
+        json!({"items": reviewed(&c, &s.store.market_email, ts)?}),
+    ))
+}
+fn reviewed(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
+    let ids = c
+        .prepare(
+            "SELECT share_id FROM token_market_verifications v WHERE market=?1
+              AND id=(SELECT max(id) FROM token_market_verifications WHERE share_id=v.share_id)
+              AND min(coalesce(retired_ms,expires_ms),expires_ms)>?2
+             ORDER BY retired_ms IS NOT NULL,expires_ms,id LIMIT 500",
+        )?
+        .query_map(params![market, ts - 30 * 86_400_000], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<crate::db::Result<Vec<_>>>()?;
+    let mut items = Vec::new();
+    for id in ids {
+        let Some((install, share)) = crate::store::select_shares(c, None, None, Some(&id))?.pop()
+        else {
+            continue;
+        };
+        let v = Source::load(c, &install, &share, market)?;
+        let listed = v.review.apis.iter().any(|a| {
+            v.review
+                .models
+                .iter()
+                .any(|m| v.listing.covers(&share, *a, VERIFIED, m))
+        });
+        items.push(json!({"shareId":id,"subdomain":share.subdomain,"status":v.review.status(ts),"listed":listed,
+            "apis":v.review.apis,"models":v.review.models,"explanation":v.review.text,"expiresMs":v.review.until}));
+    }
+    Ok(items)
+}
 pub(super) async fn lookup(
     State(s): State<crate::ServerState>,
     h: HeaderMap,
@@ -632,7 +659,10 @@ mod tests {
             ..Default::default()
         });
         s.market_source = Some(MarketSource {
-            execution: None,
+            execution: Some(crate::models::MarketExecution {
+                revision: 2,
+                apis: vec!["responses".into()],
+            }),
             version: Some(2),
             listing: None,
             interfaces: Default::default(),
@@ -656,6 +686,7 @@ mod tests {
         let x = s.market_source.as_mut().unwrap();
         x.driver = "http.openai_chat".into();
         x.protocol = "open_ai_chat".into();
+        x.execution.as_mut().unwrap().apis = vec!["chat".into()];
         let before = identity("i", &s, MARKET).unwrap();
         assert!(Api::Chat.capability(&s).is_some());
         assert!(Api::Responses.capability(&s).is_none());
@@ -702,6 +733,7 @@ mod tests {
         };
         let mut state = listing::Listing {
             targets: vec![target],
+            declined: vec![("responses".into(), "seen".into())],
             current: false,
         };
         s.market_source.as_mut().unwrap().listing = Some("operation".into());
@@ -713,6 +745,7 @@ mod tests {
         assert!(!covers(&state, Api::Responses, "next"));
         state.targets[0].follow = true;
         assert!(covers(&state, Api::Responses, "next"));
+        assert!(!covers(&state, Api::Responses, "seen"));
         assert!(!covers(&state, Api::Chat, "next"));
         assert!(!state.covers(&s, Api::Responses, "codex", "next"));
         state.targets[0].binding = "c".repeat(64);
@@ -754,6 +787,51 @@ mod tests {
         assert!(grant(&s, MARKET).is_none());
     }
     #[test]
+    fn the_owner_sees_the_newest_review_of_each_source() {
+        let c = crate::test_support::database().unwrap();
+        let day = 86_400_000;
+        c.execute("INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,client_activated_at)
+            VALUES('i','i','linux','1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','fixture','2026-01-01T00:00:00Z')",[]).unwrap();
+        for id in ["live", "ended", "revoked", "old", "elsewhere"] {
+            c.execute("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at,subdomain)
+                VALUES(?1,?1,'i',?1,'o@example.test','codex',-1,0,0,'active','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1)",params![id]).unwrap();
+        }
+        let add = |id: &str, market: &str, op: &str, until: i64, retired: Option<&str>| {
+            let retired_ms = retired.map(|_| 40 * day);
+            c.execute("INSERT INTO token_market_verifications(share_id,installation,market,identity,owner,binding,models,explanation,private_note,actor,operation,created_ms,expires_ms,retired_ms,reason) VALUES(?1,'i',?2,'k','o','a','[\"m\"]','ok','owner-only','u',?3,1,?4,?5,?6)",
+                params![id,market,op,until,retired_ms,retired]).unwrap();
+        };
+        add("live", MARKET, "1", 60 * day, Some("superseded"));
+        add("live", MARKET, "2", 45 * day, None);
+        add("ended", MARKET, "3", 39 * day, None);
+        add("revoked", MARKET, "4", 90 * day, Some("revoked"));
+        add("old", MARKET, "5", 5 * day, None);
+        add("elsewhere", "token@other.test", "6", 90 * day, None);
+        let rows = reviewed(&c, MARKET, 41 * day).unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["shareId"].as_str().unwrap(),
+                    r["expiresMs"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("ended", 39 * day),
+                ("live", 45 * day),
+                ("revoked", 90 * day)
+            ]
+        );
+        // These bare Shares no longer match what was reviewed.
+        assert_eq!(rows[1]["status"], "source_changed");
+        assert_eq!(rows[2]["status"], "revoked");
+        assert_eq!(rows[1]["listed"], false);
+        assert!(!json!(rows).to_string().contains("owner-only"));
+    }
+    #[test]
     fn review_expires_exclusively_and_retirement_survives_switch_back() {
         let c = crate::test_support::database().unwrap();
         let mut s = sample();
@@ -768,15 +846,18 @@ mod tests {
         assert!(v.badge(20).is_none());
         c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms,expires_ms)
             VALUES('op','a','i','o','s',?1,'p','[]',10,11,15)", params![MARKET]).unwrap();
-        let during = origin(&s);
-        assert!(during.badge(14).is_some());
-        assert!(during.badge(15).is_none());
-        assert!(badges(&c, MARKET, 15).unwrap().is_empty());
-        c.execute("UPDATE token_market_listings SET retired_ms=16", [])
+        // The end of a listing says nothing about the source.
+        assert!(origin(&s).badge(15).is_some());
+        assert_eq!(badges(&c, MARKET, 15).unwrap().len(), 1);
+        publish(&c, "i", &s).unwrap();
+        let ended: (bool, String) = c
+            .query_row(
+                "SELECT retired_ms IS NOT NULL,reason FROM token_market_listings",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
-        assert!(origin(&s).badge(16).is_none());
-        c.execute("UPDATE token_market_verifications SET created_ms=16", [])
-            .unwrap();
+        assert_eq!(ended, (true, "source_changed".into()));
         assert!(origin(&s).badge(17).is_some());
         let old = s.clone();
         s.market_source.as_mut().unwrap().binding = "c".repeat(64);

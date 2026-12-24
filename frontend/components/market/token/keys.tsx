@@ -247,9 +247,10 @@ export function Keys({
   const w = useWords();
   const keys = useData<{ items: KeyInfo[]; nowMs: number }>("me/keys", version, 30000);
   const { items = [], nowMs = Date.now() } = keys.data ?? {};
-  const [editing, edit] = React.useState<string>();
+  // The key as it was when the editor opened. A later poll must not hand its
+  // revision to values that were typed against the older one.
+  const [editing, edit] = React.useState<KeyInfo | "new">();
   const [access, view] = React.useState<KeyAccess>();
-  const selected = items.find((k) => k.id === editing);
   const done = (issued?: KeyAccess) => {
     edit(undefined);
     view(issued);
@@ -299,7 +300,7 @@ export function Keys({
               nowMs={nowMs}
               catalog={catalog}
               show={() => view(k)}
-              edit={() => edit(k.id)}
+              edit={() => edit(k)}
               usage={() => openUsage(k.id)}
             />
           ))}
@@ -312,8 +313,13 @@ export function Keys({
           </p>
         </Empty>
       ) : null}
-      {editing === "new" || selected ? (
-        <Editor key={editing} saved={selected} catalog={catalog} close={() => edit(undefined)} done={done} />
+      {editing ? (
+        <Editor
+          saved={editing === "new" ? undefined : editing}
+          catalog={catalog}
+          close={() => edit(undefined)}
+          done={done}
+        />
       ) : null}
       {access ? (
         <KeyDialog
@@ -323,7 +329,7 @@ export function Keys({
           close={() => view(undefined)}
           manage={() => {
             view(undefined);
-            edit(access.id);
+            edit(items.find((k) => k.id === access.id));
           }}
         />
       ) : null}
@@ -575,7 +581,7 @@ function Row({
           .join(" · ")
       : "";
   return (
-    <li className="grid min-w-0 gap-3 px-4 py-4 md:grid-cols-[minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(12.5rem,1.2fr)_auto] md:items-center lg:gap-x-6">
+    <li className="grid min-w-0 gap-3 px-4 py-4 md:grid-cols-[minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(12.5rem,1.2fr)_11.5rem] md:items-center lg:gap-x-6">
       <div className="min-w-0">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <h4 className="truncate text-sm font-semibold text-slate-900" title={k.label}>
@@ -607,7 +613,7 @@ function Row({
           </>
         ) : (
           <span className="text-xs text-slate-700">
-            {w("全部，含官验及未来新增", "All, including verified and future sources")}
+            {w("全部，含自定义来源及未来新增", "All, including custom and future sources")}
           </span>
         )}
         {k.maxCoefficientPpm != null ? (
@@ -650,16 +656,18 @@ function Row({
           </p>
         )}
       </div>
-      <div className="flex gap-2">
+      <div className="grid grid-cols-3 gap-2">
         {k.state !== "invalid" ? (
-          <Button size="sm" className="h-9 flex-1" variant="outline" onPress={show}>
+          <Button size="sm" className="h-9 w-full" variant="outline" onPress={show}>
             {w("查看", "View")}
           </Button>
-        ) : null}
-        <Button size="sm" className="h-9 flex-1" variant="outline" onPress={edit}>
+        ) : (
+          <span className="max-md:hidden" />
+        )}
+        <Button size="sm" className="h-9 w-full" variant="outline" onPress={edit}>
           {w("管理", "Manage")}
         </Button>
-        <Button size="sm" className="h-9 flex-1" variant="ghost" onPress={usage}>
+        <Button size="sm" className="h-9 w-full" variant="ghost" onPress={usage}>
           {w("用量", "Usage")}
         </Button>
       </div>
@@ -841,10 +849,13 @@ function Editor({
           });
         });
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
+  const typed = JSON.stringify([label, all, picked, period, cap, amount, expiry, day, consent]);
+  const [untouched] = React.useState(typed);
   return (
     <Dialog
       title={saved ? w("管理 Key", "Manage key") : w("创建 API Key", "Create an API key")}
       subtitle={saved ? "…" + saved.suffix : undefined}
+      dirty={typed !== untouched}
       close={() => {
         if (!busy) close();
       }}
@@ -910,17 +921,11 @@ function Editor({
                 {w("指定供应商和模型", "Selected suppliers and models")}
               </button>
             </div>
-            <div className={"my-1 flex flex-wrap items-center gap-x-2 " + muted}>
-              {all
-                ? w(
-                    "包含本站官验来源及未来新增的来源和模型。",
-                    "Includes site-verified sources and all future sources and models.",
-                  )
-                : null}
-              {catalog.models.some((m) => m.supplier !== "router_verified") && (
+            {catalog.models.some((m) => m.supplier === "router_verified") &&
+              catalog.models.some((m) => m.supplier !== "router_verified") && (
                 <button
                   type="button"
-                  className="min-h-9 rounded-md font-medium text-sky-800 underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="min-h-9 rounded-md text-xs font-medium text-sky-800 underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   onClick={() => {
                     setAll(false);
                     pick(
@@ -930,16 +935,15 @@ function Editor({
                     );
                   }}
                 >
-                  {w("仅选当前标准来源", "Select current standard sources")}
+                  {w("排除自定义来源", "Leave out custom sources")}
                 </button>
               )}
-            </div>
             {all ? null : <ScopePicker catalog={catalog} saved={saved?.scope ?? {}} scope={picked} set={pick} />}
             {shared ? (
               <p className={"mt-1.5 " + muted}>
                 {w(
-                  "同一模型优先选可用的最低价，同价优先复用会话。低价供给忙或不可用时，可能按更高价收费。",
-                  "The lowest available price wins. Ties favor your current session. You may pay more if cheaper suppliers are busy or unavailable.",
+                  "同一模型先选可用的最低价，同价优先复用会话。需要时可在下方限价。",
+                  "The lowest available price wins. Ties favor your current session. Set a cap below if needed.",
                 )}
               </p>
             ) : null}
@@ -965,10 +969,7 @@ function Editor({
                 ? w("请输入 0.000001 至 100，最多六位小数。", "Enter 0.000001 to 100, with up to six decimals.")
                 : ceiling != null && !reachable.some((m) => m.coefficientPpm <= ceiling)
                   ? w("所选范围内暂时没有符合限价的模型。", "No selected model currently fits this price cap.")
-                  : w(
-                      "例如 0.1 表示最多支付官方价的一折。换池时同样生效，留空不限。",
-                      "Use 0.1 for 10% of list, including retries. Leave blank for no cap.",
-                    )}
+                  : w("0.1 即最多付官方价的一折。", "0.1 pays at most 10% of list.")}
             </p>
           </div>
         </>
@@ -1007,8 +1008,8 @@ function Editor({
             : period === "none"
               ? w("Key 泄露时可能花光钱包余额。", "A leaked key could spend your whole wallet balance.")
               : w(
-                  "每次派单按 $0.10 和预计输入费用中的较高值预留额度。按实际用量结算，最终花费可能超出额度。",
-                  "Each dispatch reserves at least $0.10 or the estimated input cost, whichever is higher. Final usage can exceed the limit.",
+                  "用满后停止接受新请求，最后一笔可能略微超出。",
+                  "New requests stop at the limit. The last one may go slightly over.",
                 )}
         </p>
       </fieldset>

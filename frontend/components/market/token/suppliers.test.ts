@@ -10,17 +10,18 @@ import {
   supplierApis,
   unavailableReason,
 } from "./suppliers";
+import type { Api } from "./common";
 
 const zh = (text: string) => text;
 const en = (_: string, text: string) => text;
 const config = {
   providerTypes: Object.keys(catalog),
   apiCapabilities: {
-    claude_oauth: { messages: "both" },
-    codex_oauth: { responses: "both", messages: "both", chat: "both" },
-    devin_oauth: { responses: "both", messages: "both", chat: "both" },
-    muse_web: { chat: "both" },
-  } as const,
+    claude_oauth: ["messages"],
+    codex_oauth: ["responses", "messages", "chat"],
+    devin_oauth: ["responses", "messages", "chat"],
+    muse_web: ["chat"],
+  } as Record<string, Api[]>,
   apiBlocks: { muse_web: "no_token_receipt" },
   suppliers: {},
 };
@@ -42,7 +43,7 @@ test("every creatable Client family appears once with its own logo and a distinc
     active.sort(),
   );
   for (const w of [zh, en]) {
-    const ids = supplierChoices(config, "", w);
+    const ids = [...supplierChoices(config, "", w), "router_verified"];
     assert.equal(ids.length, active.length);
     assert.equal(new Set(ids.map((id) => providerName(id, w))).size, active.length);
     for (const id of ids) assert.ok(Object.hasOwn(presentation.icons, supplierIcon(id)!), id);
@@ -53,14 +54,14 @@ test("every creatable Client family appears once with its own logo and a distinc
   assert.equal(providerName("cursor_apikey", en), "Cursor API");
 });
 
-test("search includes Client names, family IDs, translations and verified custom supply", () => {
+test("search includes Client names, family IDs, and translations", () => {
   assert.deepEqual(supplierChoices(config, "  Devin OAuth ", zh), ["devin_oauth"]);
   assert.deepEqual(supplierChoices(config, "百炼 国际", en), ["bailian_coding_plan_global"]);
   assert.deepEqual(supplierChoices(config, "智谱", zh).sort(), ["zhipu_glm_cn", "zhipu_glm_global"]);
   assert.deepEqual(supplierChoices(config, "openai_api_key", zh), ["codex"]);
-  for (const query of ["自定义", "custom", "官验"]) {
-    assert.deepEqual(supplierChoices(config, query, zh), ["router_verified"]);
-  }
+  // Custom sources have their own section and are never a brand to pick.
+  assert.deepEqual(supplierChoices(config, "自定义", zh), []);
+  assert.equal(providerName("router_verified", zh), "自定义来源");
   assert.deepEqual(supplierChoices(config, "unknown", zh), []);
 });
 
