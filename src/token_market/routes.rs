@@ -122,7 +122,13 @@ impl Api {
     }
     pub(super) fn requires_receipt(self, s: &Share) -> bool {
         self.capability(s)
-            .is_none_or(|rule| !rule.legacy_apis.contains(&self))
+            .is_none_or(|rule| rule.metering.is_none() && !rule.legacy_apis.contains(&self))
+    }
+    /// The upstream reports no tokens, so the Router counts what it sent
+    /// and received. A seller's own figure is never used here.
+    pub(super) fn metered(self, s: &Share) -> bool {
+        self.capability(s)
+            .is_some_and(|rule| rule.metering.is_some())
     }
     pub(super) fn execution_problem(s: &Share) -> Option<&'static str> {
         let mut reason = None;
@@ -170,6 +176,7 @@ pub(super) struct Capability {
     revision: u32,
     pub(super) legacy_apis: Vec<Api>,
     pub(super) blocked: Option<String>,
+    metering: Option<String>,
     provider: String,
     apis: Vec<Api>,
     policies: Vec<String>,
@@ -435,7 +442,13 @@ mod tests {
         assert_eq!(all["claude_oauth"], [(Api::Messages, Mode::Both)].into());
         assert_eq!(all["trae_raw_chat"][&Api::Chat], Mode::Passthrough);
         assert_eq!(all["muse_oauth"].len(), 4);
-        assert!(!all.contains_key("muse_web"));
+        assert_eq!(all["muse_web"].len(), 3);
+        let metered = |id: &str| {
+            capabilities()
+                .iter()
+                .any(|c| c.supplier == id && c.metering.is_some())
+        };
+        assert!(metered("muse_web") && !metered("muse_oauth"));
         assert!(!defaults().contains_key("github_copilot"));
     }
 }

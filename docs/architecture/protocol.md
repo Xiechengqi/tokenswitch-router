@@ -1601,7 +1601,7 @@ Client 在已签名静态描述中提供 `marketSource.version=2`。首个 App �
 
 订单使用签名 IngressContext v2，`tokenMarket.executionVersion=3`。外层 `requestId` 为尝试 ID，`userEmail` 为市场授权邮箱。签名绑定 Share、安装、方法、路径、正文摘要、时间和完整市场上下文。`tokenMarket` 记录 `orderId`、`buyerScope`、`model`、`providerId`、`providerType`、`app`、`pool`、`configRevision`、`grantRevision` 和 `expiresAtMs`。`tokenMarket.admission` 指定供应商、绑定、授权及适用的官验编号和截止时间。Client 根据签名路径确定买家 API，普通调用省略市场对象。
 
-Responses 和 Chat Completions 各自使用 Codex 绑定，Messages 使用 Claude，Gemini 使用 Gemini。Router 保持请求协议，Client 可以复用现有适配。Client 在入口和出站前分别核对 API、绑定、授权范围、模型和截止时间。只支持已验收的文本生成及调用方执行的函数工具。计量回执按原尝试、App、API 和模型核对。具体限制见[站内 Token 市场](token-market.md)。
+Responses 和 Chat Completions 各自使用 Codex 绑定，Messages 使用 Claude，Gemini 使用 Gemini。Router 保持请求协议，Client 可以复用现有适配。Client 在入口和出站前分别核对 API、绑定、授权范围、模型和截止时间。只支持已验收的文本生成、内联图片输入及调用方执行的函数工具。计量回执按原尝试、App、API 和模型核对。具体限制见[站内 Token 市场](token-market.md)。
 
 时段挂售复用 v16 的签名字段。Router 保存私有时区和规则，Client 只收到每次尝试的 `tokenMarket.expiresAtMs`，取原订单截止与本次连续有效窗口结束的较早者。Router 在发送许可事务中复核版本和窗口。Client 在入口和实际向上游发送前都检查，等于截止点即拒绝。签发时刻加本次接收后经过的单调时间构成校时下界。该期限不改变响应读取、用量核验、审核和入账期限。
 

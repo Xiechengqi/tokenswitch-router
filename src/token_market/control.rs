@@ -1527,6 +1527,7 @@ mod tests {
             "devin_oauth",
             "codebuddy_oauth",
             "workbuddy_oauth",
+            "muse_web",
         ] {
             assert!(catalog.contains(id), "{id}");
             assert!(eligible.contains_key(id));
@@ -1560,14 +1561,17 @@ mod tests {
             .unwrap(),
         );
         validate_suppliers(&settings, &empty, &[]).unwrap();
-        settings.suppliers.insert("muse_web".into(), 100000);
+        settings.suppliers.insert("cursor_oauth".into(), 100000);
         assert!(validate_suppliers(&settings, &empty, &[]).is_err());
-        settings
-            .api_rules
-            .insert("muse_web".into(), [(Api::Chat, routes::Mode::Both)].into());
+        settings.api_rules.insert(
+            "cursor_oauth".into(),
+            [(Api::Chat, routes::Mode::Both)].into(),
+        );
         assert!(validate_suppliers(&settings, &empty, &[]).is_err());
-        settings.api_rules.remove("muse_web");
-        settings.products[0].sources.insert("muse_web".into(), None);
+        settings.api_rules.remove("cursor_oauth");
+        settings.products[0]
+            .sources
+            .insert("cursor_oauth".into(), None);
         assert!(validate_suppliers(&settings, &empty, &[]).is_err());
         let old = settings.products.clone();
         validate_suppliers(&settings, &settings.suppliers, &old).unwrap();

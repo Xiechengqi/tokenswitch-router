@@ -10,24 +10,43 @@ pub(super) struct State {
 }
 
 fn number(v: &Value, key: &str) -> Option<u64> {
-    v.get(key).map_or(Some(0), Value::as_u64)
+    match v.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(n) => n.as_u64(),
+    }
+}
+/// Vendors name the cached part of a prompt differently.
+fn chat_read(v: &Value) -> Option<&Value> {
+    [
+        &v["prompt_tokens_details"]["cached_tokens"],
+        &v["cached_tokens"],
+        &v["prompt_cache_hit_tokens"],
+    ]
+    .into_iter()
+    .find(|n| !n.is_null())
 }
 fn tokens(api: Api, v: &Value) -> Option<ValueTokens> {
     let mut out = ValueTokens::default();
     match api {
         Api::Chat => {
-            out.cache_read = number(&v["prompt_tokens_details"], "cached_tokens")?;
+            out.cache_read = chat_read(v).map_or(Some(0), Value::as_u64)?;
             out.cache_write_unknown = number(&v["prompt_tokens_details"], "cache_write_tokens")?;
             out.fresh_input = v["prompt_tokens"]
                 .as_u64()?
                 .checked_sub(out.cache_read)?
                 .checked_sub(out.cache_write_unknown)?;
             out.output = v["completion_tokens"].as_u64()?;
-            if v.get("total_tokens").is_some()
-                && v["total_tokens"].as_u64()?
-                    != v["prompt_tokens"].as_u64()?.checked_add(out.output)?
-            {
-                return None;
+            if let Some(total) = v["total_tokens"].as_u64() {
+                let extra = total
+                    .checked_sub(v["prompt_tokens"].as_u64()?)?
+                    .checked_sub(out.output)?;
+                // Some vendors report reasoning beside the completion.
+                if extra != 0 {
+                    if v["completion_tokens_details"]["reasoning_tokens"] != extra {
+                        return None;
+                    }
+                    out.output += extra
+                }
             }
         }
         Api::Messages => {
@@ -53,9 +72,12 @@ fn tokens(api: Api, v: &Value) -> Option<ValueTokens> {
             out.fresh_input = v["promptTokenCount"]
                 .as_u64()?
                 .checked_sub(out.cache_read)?;
-            out.output = v["candidatesTokenCount"]
-                .as_u64()?
-                .checked_add(number(v, "thoughtsTokenCount")?)?;
+            // A limit reached while thinking reports no candidate tokens.
+            if v.get("candidatesTokenCount").is_none() && v.get("thoughtsTokenCount").is_none() {
+                return None;
+            }
+            out.output =
+                number(v, "candidatesTokenCount")?.checked_add(number(v, "thoughtsTokenCount")?)?;
             if v.get("totalTokenCount").is_some()
                 && v["totalTokenCount"].as_u64()?
                     != v["promptTokenCount"].as_u64()?.checked_add(out.output)?
@@ -81,9 +103,9 @@ impl Observer {
             self.malformed = true
         }
         self.observed_read = match self.api {
-            Api::Chat => v.pointer("/prompt_tokens_details/cached_tokens").is_some(),
-            Api::Messages => v.get("cache_read_input_tokens").is_some(),
-            Api::Gemini => v.get("cachedContentTokenCount").is_some(),
+            Api::Chat => chat_read(v).is_some(),
+            Api::Messages => v["cache_read_input_tokens"].is_u64(),
+            Api::Gemini => v["cachedContentTokenCount"].is_u64(),
             _ => false,
         };
         self.usage = Some(t);
@@ -104,7 +126,7 @@ impl Observer {
             | (Api::Messages, Some("end_turn" | "tool_use" | "stop_sequence"))
             | (Api::Gemini, Some("STOP")) => {}
             (Api::Chat, Some("length"))
-            | (Api::Messages, Some("max_tokens"))
+            | (Api::Messages, Some("max_tokens" | "model_context_window_exceeded"))
             | (Api::Gemini, Some("MAX_TOKENS")) => self.truncated = true,
             (
                 _,
@@ -192,6 +214,8 @@ impl Observer {
                     self.identity(&v["message"]);
                     self.native.started = true;
                     self.native.initial = v["message"]["usage"].clone();
+                    self.partial = tokens(Api::Messages, &self.native.initial)
+                        .filter(|t| t.raw_input().is_ok_and(|n| n > 0));
                 }
                 Some("message_stop") if self.native.finished => self.completed = true,
                 _ if !self.native.started || self.native.finished => self.failed = true,
@@ -204,16 +228,29 @@ impl Observer {
                     if let Some(o) = merged.as_object_mut() {
                         o.remove("output_tokens");
                     }
-                    if let Some(o) = v["usage"].as_object() {
-                        for (k, n) in o {
-                            if merged.get(k).is_some_and(|prev| prev != n) {
-                                self.malformed = true;
-                            }
-                            if merged.is_null() || merged.is_object() {
+                    if v["usage"]["cache_creation_input_tokens"].is_u64()
+                        && v["usage"]["cache_creation"].is_null()
+                        && merged["cache_creation_input_tokens"]
+                            != v["usage"]["cache_creation_input_tokens"]
+                        && let Some(o) = merged.as_object_mut()
+                    {
+                        // The split described the earlier count.
+                        o.remove("cache_creation");
+                    }
+                    // The last count is the cumulative one. A converted
+                    // stream cannot know its input before the end, so it
+                    // starts at zero. Only a count that shrinks is wrong.
+                    for (k, n) in v["usage"].as_object().into_iter().flatten() {
+                        let (before, after) = (merged[k.as_str()].as_u64(), n.as_u64());
+                        if before.is_some_and(|b| after.is_some_and(|a| a < b)) {
+                            self.malformed = true;
+                        }
+                        if merged.is_null() || merged.is_object() {
+                            if !n.is_null() {
                                 merged[k] = n.clone()
-                            } else {
-                                self.malformed = true
                             }
+                        } else {
+                            self.malformed = true
                         }
                     }
                     if merged.get("output_tokens").is_some() {
@@ -251,6 +288,8 @@ impl Observer {
                             self.answer += weigh(&p["functionCall"]["args"].to_string())
                         } else if p["text"].is_string() {
                             self.output_text(&p["text"])
+                        } else if p["thoughtSignature"].is_string() {
+                            // Sent on its own at the end of a thought.
                         } else {
                             self.failed = true
                         }
@@ -314,6 +353,88 @@ mod tests {
         let t = o.evidence().unwrap().unwrap();
         assert_eq!((t.fresh_input, t.cache_read, t.output), (7, 4, 3));
         assert!(o.usable);
+    }
+    /// A stream converted from another protocol learns its input at the end.
+    #[test]
+    fn a_converted_messages_stream_reports_its_input_last() {
+        let stream = |start: Value, end: Value| {
+            let mut o = Observer::new(Api::Messages);
+            for v in [
+                json!({"type":"message_start","message":{"model":"m","usage":start}}),
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":end}),
+                json!({"type":"message_stop"}),
+            ] {
+                frame(&mut o, v)
+            }
+            o
+        };
+        let o = stream(
+            json!({"input_tokens":0,"output_tokens":0}),
+            json!({"input_tokens":2030,"output_tokens":9,"cache_read_input_tokens":8000}),
+        );
+        assert!(o.matches_execution("m") && o.observed_read);
+        let t = o.evidence().unwrap().unwrap();
+        assert_eq!((t.fresh_input, t.cache_read, t.output), (2030, 8000, 9));
+        // Nothing was known about the input while it ran.
+        assert!(o.measured().is_none());
+        let o = stream(
+            json!({"input_tokens":7,"cache_read_input_tokens":90,"output_tokens":1,
+                "cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}),
+            json!({"output_tokens":9,"cache_creation_input_tokens":40}),
+        );
+        let t = o.evidence().unwrap().unwrap();
+        assert_eq!((t.fresh_input, t.cache_write_unknown), (7, 40));
+        let partial = o.measured().unwrap();
+        assert_eq!((partial.fresh_input, partial.cache_read), (7, 90));
+        // A count that shrinks contradicts itself.
+        let o = stream(
+            json!({"input_tokens":50}),
+            json!({"input_tokens":7,"output_tokens":9}),
+        );
+        assert!(!o.matches_execution("m"));
+        // The whole field may be missing. That is not a zero we were told.
+        let o = stream(Value::Null, json!({"input_tokens":7,"output_tokens":9}));
+        assert!(o.matches_execution("m") && !o.observed_read);
+        assert_eq!(o.evidence().unwrap().unwrap().fresh_input, 7);
+    }
+    #[test]
+    fn chat_vendors_report_cache_and_reasoning_in_their_own_fields() {
+        let read = |usage: Value| tokens(Api::Chat, &usage);
+        for (usage, expected) in [
+            (
+                json!({"prompt_tokens":10,"completion_tokens":5,"cached_tokens":4}),
+                (6, 4, 5),
+            ),
+            (
+                json!({"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":4}),
+                (6, 4, 5),
+            ),
+            (
+                json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":18,"prompt_tokens_details":null,
+                    "completion_tokens_details":{"reasoning_tokens":3}}),
+                (10, 0, 8),
+            ),
+        ] {
+            let t = read(usage).unwrap();
+            assert_eq!((t.fresh_input, t.cache_read, t.output), expected);
+        }
+        assert!(
+            read(json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":18})).is_none()
+        );
+    }
+    #[test]
+    fn an_alias_may_answer_with_its_dated_snapshot_only() {
+        for (declared, same) in [
+            ("m", true),
+            ("m-20250929", true),
+            ("m-2024-08-06", true),
+            ("m-mini", false),
+            ("m-99999999", false),
+            ("m-2", false),
+        ] {
+            assert_eq!(same_model(declared, "m"), same, "{declared}");
+        }
     }
     #[test]
     fn gemini_counts_thoughts_and_rejects_inconsistent_totals() {

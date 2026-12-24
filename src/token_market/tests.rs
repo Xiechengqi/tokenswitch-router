@@ -996,7 +996,7 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
                 },
                 T,
             )?;
-            let input = vec![Value::Null; items];
+            let input = vec![String::from("same"); items];
             let session = Session {
                 key: "chat",
                 input: &input,
@@ -1880,14 +1880,18 @@ fn ceiling_applies_before_admission_and_cannot_be_relaxed_by_a_retry() {
 fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
     let c = memory(500);
     let t = terms(&c);
-    let dispatch = |pool: &str, input: &[Value]| {
+    let dispatch = |pool: &str, turns: &[i64]| {
+        let input: Vec<_> = turns.iter().map(|n| hash(n.to_string())).collect();
         atomic(&c, |c| {
             let order = pending(c, &t, T)?;
             allocate_tx(
                 c,
                 &order,
                 &[offer(pool, pool)],
-                Some(Session { key: "chat", input }),
+                Some(Session {
+                    key: "chat",
+                    input: &input,
+                }),
                 T,
                 &any,
             )
@@ -1906,9 +1910,9 @@ fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
         })
         .unwrap();
     };
-    let first = dispatch("a", &[json!(1)]);
+    let first = dispatch("a", &[1]);
     delivered(&first, T);
-    let rejected = dispatch("b", &[json!(1), json!(2)]);
+    let rejected = dispatch("b", &[1, 2]);
     finish_tx(
         &c,
         &rejected.id,
@@ -1920,9 +1924,9 @@ fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
     )
     .unwrap();
     confirm_session_tx(&c, &rejected, T).unwrap();
-    let later = dispatch("a", &[json!(1), json!(2), json!(3)]);
+    let later = dispatch("a", &[1, 2, 3]);
     assert_eq!(later.foreign_items, 1);
-    let last = dispatch("c", &[json!(1), json!(2), json!(3)]);
+    let last = dispatch("c", &[1, 2, 3]);
     delivered(&last, T + 1);
     delivered(&later, T + 2);
     let target: String = c
@@ -1935,14 +1939,8 @@ fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
     assert_eq!(target, "c");
     // Both branches share a prefix and differ in their account. Preserve
     // affinity, but do not assume the next ciphertext belongs to either.
-    assert_eq!(
-        dispatch("c", &[json!(1), json!(2), json!(3), json!(4)]).foreign_items,
-        4
-    );
-    assert_eq!(
-        dispatch("c", &[json!(5), json!(2), json!(3), json!(4)]).foreign_items,
-        4
-    );
+    assert_eq!(dispatch("c", &[1, 2, 3, 4]).foreign_items, 4);
+    assert_eq!(dispatch("c", &[5, 2, 3, 4]).foreign_items, 4);
 }
 
 #[test]
@@ -2302,7 +2300,9 @@ fn adapted_receipts_require_an_exact_model_and_real_counters() {
     for (idx, (change, expected)) in [
         (json!({"usageEstimated":true}), "missing"),
         (json!({"actualModel":""}), "missing"),
-        (json!({"marketObserved":3}), "missing"),
+        (json!({"marketObserved":1}), "missing"),
+        // No cached count is not a missing count.
+        (json!({"marketObserved":3}), "observed"),
         (json!({"actualModel":"substitute"}), "conflict"),
         (json!({"isStreaming":true}), "missing"),
         (json!({"statusCode":500}), "conflict"),
@@ -2940,60 +2940,156 @@ fn incomplete_terminal_cannot_override_a_different_observed_field() {
 }
 
 #[test]
-fn stops_require_current_replayable_references_and_use_the_lower_amount() {
-    let c = memory(500);
+fn a_stop_charges_the_input_and_the_delivered_output_up_to_the_ceiling() {
+    let c = memory(1000);
     let t = terms(&c);
-    let reference = strict_attempt(&c);
-    seal(&c, &reference);
-    evidence::settle(&c, &reference.order, T + 3000).unwrap();
-    review::check(&c, &reference.order, T + 3100).unwrap();
-    let stop = |at: i64, n: u64, cap: u64, invalid: bool| {
-        let a = start_bounded(
-            &c,
-            "web",
-            &t,
-            &[offer("pool", "share")],
-            at,
-            Bounds {
-                input_estimate: 100,
-                input_cap: cap,
-                ..BOUNDS
-            },
-        )
-        .unwrap();
+    let stop = |output: u64, measured: Option<&str>| {
+        let bounds = Bounds {
+            input_estimate: 100,
+            ..BOUNDS
+        };
+        let a = start_bounded(&c, "web", &t, &[offer("pool", "share")], T, bounds).unwrap();
         evidence::create(&c, &a.order, true).unwrap();
         c.execute(
             "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
-            params![a.id, at],
+            params![a.id, T],
         )
         .unwrap();
         c.execute(
             "UPDATE token_market_contracts SET output_estimate=?2,measured=?3 WHERE order_id=?1",
-            params![a.order, n, invalid.then_some("null")],
+            params![a.order, output, measured],
         )
         .unwrap();
-        assert!(cancel_tx(&c, "b", None, &a.order, at).unwrap());
+        assert!(cancel_tx(&c, "b", None, &a.order, T).unwrap());
         assert!(verified_tx(&c, &a.order).unwrap());
-        billed(&c, &a.order).0
+        (billed(&c, &a.order).0, reason(&c, &a.order).1)
     };
-    let ts = T + 4000;
-    assert_eq!(stop(ts, 1, 2000, false), 725);
-    assert_eq!(stop(ts, 10000, 2000, false), 51148);
-    assert_eq!(stop(ts, 10000, 400000, false), 0);
-    assert_eq!(stop(ts, 10000, 2000, true), 0);
-    claim_tx(&c, "b", &reference.order, "private", ts + 2).unwrap();
-    assert_eq!(stop(ts + 3, 10000, 2000, false), 0);
-    review::act(
-        &c,
-        &reference.order,
-        "owner",
-        "dismiss_claim",
-        "ok",
-        None,
-        ts + 4,
+    let price = |fresh_input: u64, cache_read: u64, output: u64| {
+        let tokens = ValueTokens {
+            fresh_input,
+            cache_read,
+            output,
+            ..Default::default()
+        };
+        t.units(&tokens, 0).unwrap().0
+    };
+    // The first purchase of a buyer pays like any other: no comparable
+    // order is needed, so stopping early is never a free generation.
+    assert_eq!(stop(1, None), (price(100, 0, 1), "stop_estimate".into()));
+    assert_eq!(stop(9000, None).0, price(100, 0, 9000));
+    assert_eq!(stop(1_000_000, None).0, evidence::STOP_LIMIT);
+    let known = encode(&ValueTokens {
+        fresh_input: 7,
+        cache_read: 900,
+        output: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        stop(20, Some(&known)),
+        (price(7, 900, 20), "stop_measured".into())
+    );
+    assert_eq!(stop(9000, Some("null")), (0, "stop_unverified".into()));
+}
+
+#[test]
+fn a_recorded_usage_without_cached_input_settles_when_the_client_confirms_it() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let deliver = |usage: Value| {
+        let a = strict_attempt(&c);
+        let mut obs = delivery::Observer::default();
+        let doc = json!({"status":"completed","model":MODEL,"usage":usage,
+            "output":[{"type":"message","content":[{"text":"ok"}]}]});
+        assert!(obs.document(doc.to_string().as_bytes()));
+        c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
+        assert!(evidence::deliver(&c, &a, &obs, T + 100).unwrap());
+        a
+    };
+    let price = |fresh_input: u64, cache_read: u64| {
+        let tokens = ValueTokens {
+            fresh_input,
+            cache_read,
+            output: 1000,
+            ..Default::default()
+        };
+        t.units(&tokens, 0).unwrap().0
+    };
+    let near = |a: i64, b: i64| (a - b).abs() <= 1;
+    // Nobody ever reports a cached count: none was used.
+    let a = deliver(json!({"input_tokens":10000,"output_tokens":1000}));
+    evidence::settle(&c, &a.order, T + 2100).unwrap();
+    assert_eq!(billed(&c, &a.order).0, 0);
+    evidence::settle(&c, &a.order, T + 300100).unwrap();
+    assert!(near(billed(&c, &a.order).0, price(10000, 0)));
+    assert!(verified_tx(&c, &a.order).unwrap());
+    // The Client knows better, and is heard as soon as it reports.
+    let a = deliver(json!({"input_tokens":10000,"output_tokens":1000}));
+    receipt(&c, &a, 1, 1000, T + 150);
+    evidence::settle(&c, &a.order, T + 2100).unwrap();
+    assert!(near(billed(&c, &a.order).0, price(2000, 8000)));
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+
+#[test]
+fn a_late_report_ends_the_wait_instead_of_the_full_window() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    let mut obs = delivery::Observer::default();
+    let doc = json!({"status":"completed","model":MODEL,"output":[{"type":"message","content":[{"text":"ok"}]}]});
+    assert!(obs.document(doc.to_string().as_bytes()));
+    let at = now();
+    c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,at]).unwrap();
+    assert!(evidence::deliver(&c, &a, &obs, at).unwrap());
+    let due = || {
+        c.query_row(
+            "SELECT due_ms FROM token_market_contracts WHERE order_id=?1",
+            params![a.order],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(due(), Some(at + 300_000));
+    let log = json!({"requestId":a.id,"operation":"responses","shareId":"share","shareName":"A",
+        "providerId":"p","providerName":"provider","appType":"codex","model":MODEL,"requestModel":MODEL,"requestAgent":"",
+        "requestedModel":MODEL,"actualModel":MODEL,"actualModelSource":"wire","statusCode":200,"latencyMs":5,
+        "inputTokens":2000,"outputTokens":1000,"cacheReadTokens":8000,"cacheCreationTokens":0,"marketObserved":7,
+        "userEmail":"token@test.net","usageState":"observed","usageRevision":1,"isStreaming":false,"createdAt":T});
+    evidence::record_receipt(&c, "i", &serde_json::from_value(log).unwrap()).unwrap();
+    let due = due().unwrap();
+    assert!((at + 2_000..at + 10_000).contains(&due));
+    evidence::settle(&c, &a.order, due).unwrap();
+    assert_eq!(billed(&c, &a.order).0, 51148);
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+
+#[test]
+fn an_upstream_without_usage_is_billed_by_the_routers_own_count() {
+    let c = memory(500);
+    let t = terms(&c);
+    let a = strict_attempt(&c);
+    c.execute(
+        "UPDATE token_market_attempts SET permit_source=?2 WHERE id=?1",
+        params![a.id, r#"{"requireReceipt":false,"metered":true}"#],
     )
     .unwrap();
-    assert_eq!(stop(ts + 8 * 86400000, 10000, 2000, false), 0);
+    let mut obs = delivery::Observer::new(Api::Chat);
+    let text = "word".repeat(500);
+    obs.push(format!("data: {}\n\n", json!({"model":MODEL,"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]})).as_bytes());
+    obs.push(b"data: [DONE]\n\n");
+    c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
+    assert!(evidence::deliver(&c, &a, &obs, T + 100).unwrap());
+    // The seller's own figure is not compared, and cannot raise the price.
+    let log = json!({"requestId":a.id,"operation":"responses","shareId":"share","shareName":"A",
+        "providerId":"p","providerName":"provider","appType":"codex","model":MODEL,"requestModel":MODEL,"requestAgent":"",
+        "requestedModel":MODEL,"actualModel":MODEL,"actualModelSource":"wire","statusCode":200,"latencyMs":5,
+        "inputTokens":900000,"outputTokens":900000,"cacheReadTokens":0,"cacheCreationTokens":0,"marketObserved":3,
+        "userEmail":"token@test.net","usageState":"observed","usageRevision":1,"isStreaming":false,"createdAt":T});
+    evidence::record_receipt(&c, "i", &serde_json::from_value(log).unwrap()).unwrap();
+    evidence::settle(&c, &a.order, T + 2100).unwrap();
+    let expected = t.units(&BOUNDS.estimate(500), 0).unwrap().0;
+    assert_eq!(billed(&c, &a.order).0, expected);
+    assert!(verified_tx(&c, &a.order).unwrap());
 }
 
 fn concurrent_writes<const N: usize, F>(c: &Connection, work: F) -> [Result<()>; N]

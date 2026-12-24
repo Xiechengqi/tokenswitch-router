@@ -88,6 +88,7 @@ for (const { familyId, label, surfaces } of registry.families) {
           protocol: rule.protocol,
           revision: rule.revision,
           ...(rule.blocked && { blocked: rule.blocked }),
+          ...(rule.metering && { metering: rule.metering }),
           legacyApis: variant === provider ? apis.filter((api) => rule.legacyApis?.includes(api)) : [],
           provider: variant,
           apis,

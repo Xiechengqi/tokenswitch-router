@@ -83,8 +83,8 @@ const BUSY_REST_MS: i64 = 15_000;
 #[derive(Clone, Copy)]
 pub(super) struct Session<'a> {
     pub key: &'a str,
-    /// Input items in this request.
-    pub input: &'a [Value],
+    /// A digest of every turn in this request.
+    pub input: &'a [String],
 }
 
 fn scopes(pool: &str, model: &str, api: Api) -> [String; 2] {
@@ -452,13 +452,13 @@ pub(super) fn select_tx(
     )?;
     let mut foreign_items = usize::MAX;
     let confirmation = if let Some(Session { key, input }) = session {
-        let digest = |slice: &[Value]| -> Result<String> { Ok(hash(encode(&slice)?)) };
+        let digest = |turns: &[String]| hash(turns.concat());
         foreign_items = input.len();
         if let Some((_, _, n, _, count, previous)) = &affinity
             && sticky
             && *count > 0
             && *count <= input.len()
-            && digest(&input[..*count])? == *previous
+            && digest(&input[..*count]) == *previous
         {
             foreign_items = (*n).min(input.len());
         }
@@ -466,7 +466,7 @@ pub(super) fn select_tx(
             key: key.to_owned(),
             seq,
             count: input.len(),
-            digest: digest(input)?,
+            digest: digest(input),
             base_seq: affinity.map_or(0, |a| a.3),
         })
     } else {

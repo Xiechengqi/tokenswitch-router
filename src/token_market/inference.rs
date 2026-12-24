@@ -21,7 +21,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_INPUT: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// How long to wait for EOF after a terminal. Some upstreams never close.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -29,6 +28,9 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 /// Stops arrive in memory. The database only covers a lost notification.
 const STOP_POLL_MS: i64 = 5_000;
+
+/// How often a running answer records what a stop would charge.
+const CHECKPOINT_MS: i64 = 1_000;
 
 /// Generations running in this process, by order.
 static RUNNING: LazyLock<Mutex<HashMap<String, CancellationToken>>> = LazyLock::new(Mutex::default);
@@ -136,14 +138,6 @@ pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
 
 async fn api(state: ServerState, req: Request) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    if parts.uri.query().is_some()
-        && !(parts.method == Method::POST
-            && parts.uri.path().starts_with("/v1beta/models/")
-            && parts.uri.path().ends_with(":streamGenerateContent")
-            && parts.uri.query() == Some("alt=sse"))
-    {
-        return Err(invalid("query parameters are not supported"));
-    }
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -245,11 +239,11 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
     }
     let raw = tokio::time::timeout(
         Duration::from_secs(30),
-        axum::body::to_bytes(body, MAX_INPUT),
+        axum::body::to_bytes(body, max_input(&state)),
     )
     .await
     .map_err(|_| invalid("input timeout"))?
-    .map_err(|_| invalid("maximum input is 2 MiB"))?;
+    .map_err(|_| too_large(&state))?;
     execute(state, b, peer, origin, &parts.headers, raw, None, endpoint).await
 }
 
@@ -272,6 +266,17 @@ pub(super) async fn preview(
     let origin = crate::client_meta::extract_client_metadata(&h, peer);
     let scope = supplier.map(keys::Scope::supplier);
     execute(state, b, peer, origin, &h, body, scope, endpoint).await
+}
+
+/// The proxy that carries the order applies the same limit.
+fn max_input(state: &ServerState) -> usize {
+    state.config.proxy_stream.request_body_limit_bytes()
+}
+fn too_large(state: &ServerState) -> AppError {
+    invalid(&format!(
+        "maximum input is {} MiB",
+        max_input(state) / 1024 / 1024
+    ))
 }
 
 fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>> {
@@ -365,8 +370,8 @@ async fn execute(
     scope: Option<keys::Scope>,
     endpoint: request::Endpoint,
 ) -> Result<Response> {
-    if raw.len() > MAX_INPUT {
-        return Err(invalid("maximum input is 2 MiB"));
+    if raw.len() > max_input(&state) {
+        return Err(too_large(&state));
     }
     let request = endpoint.parse(&raw)?;
     let api = request.api;
@@ -376,6 +381,7 @@ async fn execute(
         "session_id",
         "session-id",
         "x-session-id",
+        "x-claude-code-session-id",
         "conversation_id",
     ] {
         session = session.or(header_text(h, name)?);
@@ -383,6 +389,11 @@ async fn execute(
     let session = session
         .or(request.session.clone())
         .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
+    let marks = if session.is_some() {
+        request.marks()
+    } else {
+        Vec::new()
+    };
     // Two keys may serve unrelated programs that pick the same value.
     let idem = header_text(h, "idempotency-key")?.unwrap_or_else(|| Uuid::new_v4().to_string());
     let idem = hash(json!([b.key, idem]).to_string());
@@ -521,10 +532,7 @@ async fn execute(
                     c,
                     &id,
                     &projection.offers,
-                    session.as_deref().map(|key| Session {
-                        key,
-                        input: request.input(),
-                    }),
+                    session.as_deref().map(|key| Session { key, input: &marks }),
                     ts,
                     scheduler::Options {
                         may_wait: budget > 0,
@@ -581,7 +589,10 @@ async fn execute(
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
     let order = a.order.clone();
-    let removed = request.removed.join(",");
+    let removed = [
+        ("x-tokenswitch-removed-tools", request.removed.join(",")),
+        ("x-tokenswitch-removed-fields", request.dropped.join(",")),
+    ];
     let plan = Generation {
         // A cache key can be shared across conversations. Only an explicit
         // session can scope a pause, independently of supplier affinity.
@@ -589,6 +600,7 @@ async fn execute(
             .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string())),
         request,
         session,
+        marks,
         origin,
         deadline,
         scope,
@@ -610,12 +622,12 @@ async fn execute(
             .headers_mut()
             .insert("x-should-retry", header::HeaderValue::from_static("false"));
     }
-    if !removed.is_empty()
-        && let Ok(value) = removed.parse()
-    {
-        response
-            .headers_mut()
-            .insert("x-tokenswitch-removed-tools", value);
+    for (name, value) in removed {
+        if !value.is_empty()
+            && let Ok(value) = value.parse()
+        {
+            response.headers_mut().insert(name, value);
+        }
     }
     Ok(response)
 }
@@ -624,6 +636,7 @@ struct Generation {
     moderation_session: Option<String>,
     request: request::Request,
     session: Option<String>,
+    marks: Vec<String>,
     origin: ClientMetadata,
     deadline: i64,
     waited_ms: i64,
@@ -645,6 +658,7 @@ async fn forward(
         moderation_session,
         request: input,
         session,
+        marks,
         origin,
         deadline,
         scope: allowed,
@@ -864,10 +878,7 @@ async fn forward(
                                     c,
                                     &a.order,
                                     &eligible.offers,
-                                    session.as_deref().map(|key| Session {
-                                        key,
-                                        input: input.input(),
-                                    }),
+                                    session.as_deref().map(|key| Session { key, input: &marks }),
                                     ts,
                                     scheduler::Options {
                                         may_wait: budget > 0,
@@ -1347,7 +1358,7 @@ fn relay(
         tokio::pin!(draining);
         let mut cancelling = false;
         let mut checkpoint = 0;
-        let mut recorded_measurement = false;
+        let mut disproved = false;
         // Set once the buyer stopped reading.
         let mut gone: Option<&'static str> = None;
         let result = loop {
@@ -1422,24 +1433,23 @@ fn relay(
             let budget = Duration::from_millis((deadline - now()).clamp(0, 30_000) as u64);
             let failure = match tokio::time::timeout(budget, tx.send(bytes)).await {
                 Ok(Ok(())) => {
-                    if (grown
-                        || (recorded_measurement && obs.partial.is_none() && !obs.invalid_partial))
+                    // A stop charges what was recorded last. Being a second
+                    // behind favors the buyer and spares the one database.
+                    if grown
                         && !obs.terminal_seen()
                         && (answered == 0
-                            || recorded_measurement
-                            || obs.partial.is_some()
-                            || obs.invalid_partial
-                            || now() - checkpoint >= 200)
+                            || obs.invalid_partial != disproved
+                            || now() - checkpoint >= CHECKPOINT_MS)
                     {
                         let c = store.conn.lock().await;
                         checkpoint = now();
-                        recorded_measurement = obs.partial.is_some() || obs.invalid_partial;
+                        disproved = obs.invalid_partial;
                         if let Err(e) = atomic(&c, |c| {
                             if answered == 0 {
                                 c.execute("UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1 AND finished_ms IS NULL",params![a.id,checkpoint])?;
                             }
                             c.execute("UPDATE token_market_contracts SET output_estimate=?2,measured=?3 WHERE order_id=?1 AND stop_json IS NULL",
-                          params![a.order,obs.output_estimate(),if obs.invalid_partial{Some("null".to_owned())}else{obs.partial.as_ref().map(encode).transpose()?}])?;
+                          params![a.order,obs.output_estimate(),if obs.invalid_partial{Some("null".to_owned())}else{obs.measured().as_ref().map(encode).transpose()?}])?;
                             Ok(())
                         }) {
                             break Err(e);

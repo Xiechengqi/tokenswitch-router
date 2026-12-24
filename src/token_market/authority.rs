@@ -386,7 +386,7 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
             return Err(rejected("supply_changed"));
         }
         let permission = encode(
-            &json!({"requireReceipt":require_receipt,"execution":source.and_then(|v|v.execution.as_ref()),"model":m.model,"api":d.api,"supplier":supplier,"productRevision":p.revision,
+            &json!({"requireReceipt":require_receipt,"metered":d.api.metered(share),"execution":source.and_then(|v|v.execution.as_ref()),"model":m.model,"api":d.api,"supplier":supplier,"productRevision":p.revision,
             "profile":source.map(|v|&v.profile),"driver":source.map(|v|&v.driver),"providerType":m.provider_type,
             "grantRevision":m.grant_revision,"allowed":p.sources.keys().collect::<Vec<_>>(),"seller":offer.seller,
             "share":d.share,"installation":d.installation,"pool":m.pool,

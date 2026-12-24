@@ -81,6 +81,7 @@ export function names(w: Words): Record<string, string> {
     legacy: w("历史冻结", "legacy hold"),
     stop_reference: w("停止，按可比订单与估算取低", "Stopped at lower comparable rate"),
     stop_measured: w("停止，按实测计费", "Stopped with measured usage"),
+    stop_estimate: w("停止，按已用估算计费", "Stopped, usage so far estimated"),
     stop_no_reference: w("停止，无可比订单，免费", "Stopped without comparable usage, free"),
     stop_unverified: w("停止，用量无法核验，免费", "Unverified stop, free"),
     empty_output: w("未产生可用输出", "Empty response"),
@@ -608,8 +609,8 @@ export function OperationDialog({
         {op.action === "cancel"
           ? op.rule === 2
             ? w(
-                "未确认执行免费。停止费最多 $0.10，按已核实的部分用量或可比参考计算。",
-                "No charge before execution. Stops cost at most $0.10, based on measured or comparable usage.",
+                "按输入和已收到的输出收费，最多 $0.10。还没有输出时免费。",
+                "You pay for the input and the output received, up to $0.10. Before any output it is free.",
               )
             : w(
                 "停止后按已用内容估算，输入按未缓存价计算。同一 Key 或网页体验在相同供应商、模型和单价下的最近正常实付更高时，按该金额收费。",
@@ -697,7 +698,9 @@ export function Details({
               ]
             : o.stop.basis === "stop_measured"
               ? [[w("本次实测费用", "Measured cost"), money(o.stop.gross)]]
-              : []),
+              : o.stop.basis === "stop_estimate"
+                ? [[w("本次估算费用", "Estimated cost"), money(o.stop.gross)]]
+                : []),
           [w("停止费上限", "Stop cap"), money(o.stop.limit)],
           [w("政策减免", "Waived"), money(o.stop.waived)],
         ]

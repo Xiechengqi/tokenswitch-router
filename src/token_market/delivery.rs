@@ -33,7 +33,8 @@ pub(super) struct Observer {
     pub observed_read: bool,
     pub malformed: bool,
     pub usable: bool,
-    pub partial: Option<ValueTokens>,
+    /// Usage the upstream declared before the answer was complete.
+    partial: Option<ValueTokens>,
     pub reported: super::evidence::Fields,
     pub invalid_partial: bool,
 }
@@ -44,6 +45,26 @@ pub(super) fn weigh(s: &str) -> u64 {
     let ascii = s.bytes().filter(u8::is_ascii).count();
     let wide = s.chars().filter(|c| !c.is_ascii()).count();
     (ascii + 4 * wide) as u64
+}
+
+/// An alias answers with the dated snapshot it points to.
+pub(super) fn same_model(declared: &str, sold: &str) -> bool {
+    fn dated(name: &str, base: &str) -> bool {
+        name.strip_prefix(base)
+            .and_then(|s| s.strip_prefix('-'))
+            .is_some_and(|date| {
+                matches!(date.len(), 8 | 10)
+                    && date.starts_with("20")
+                    && date.bytes().enumerate().all(|(i, b)| {
+                        if date.len() == 10 && matches!(i, 4 | 7) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+            })
+    }
+    declared == sold || dated(declared, sold) || dated(sold, declared)
 }
 
 fn amounts(root: &Value) -> Option<ValueTokens> {
@@ -119,6 +140,14 @@ impl Observer {
     pub fn output_estimate(&self) -> u64 {
         (self.answer + self.reasoning).div_ceil(4)
     }
+    /// What a stop at this point can charge for: the declared input, and
+    /// the output that was sent.
+    pub fn measured(&self) -> Option<ValueTokens> {
+        self.partial.map(|t| ValueTokens {
+            output: t.output.max(self.output_estimate()),
+            ..t
+        })
+    }
     pub fn failure_effect(&self) -> scheduler::Effect {
         if self.refused {
             scheduler::Effect::Neutral
@@ -169,7 +198,7 @@ impl Observer {
         }
     }
     pub fn matches_execution(&self, model: &str) -> bool {
-        !self.malformed && self.model.as_deref().is_none_or(|s| s == model)
+        !self.malformed && self.model.as_deref().is_none_or(|s| same_model(s, model))
     }
     fn terminal(&mut self, v: &Value) {
         let truncated = v["status"] == "incomplete"
@@ -310,7 +339,6 @@ impl Observer {
             Some(kind) if kind.starts_with("response.reasoning") => {
                 if kind.ends_with(".delta") {
                     self.reasoning += delta();
-                    self.partial = None;
                 }
             }
             Some(kind) => {
@@ -434,13 +462,11 @@ impl Observer {
                     _ => 0,
                 };
                 self.answer += grown;
-                if grown > 0 {
-                    // Only a cumulative measurement on this exact generation event
-                    // can cover the observed stop boundary. Never use a later log.
-                    self.partial = v
-                        .pointer("/usage/input_tokens_details/cached_tokens")
-                        .and_then(|_| amounts(&v["usage"]));
-                    self.invalid_partial = !v["usage"].is_null() && self.partial.is_none();
+                if grown > 0 && !v["usage"].is_null() {
+                    match amounts(&v["usage"]) {
+                        Some(t) => self.partial = Some(t),
+                        None => self.invalid_partial = true,
+                    }
                 }
                 // More content after the terminal contradicts it. Unknown
                 // housekeeping events do not.

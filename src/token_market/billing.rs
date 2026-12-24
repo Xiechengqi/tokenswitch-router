@@ -23,6 +23,15 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
+    /// The Router's own count: the input fixed at admission, and the output
+    /// it forwarded.
+    pub(super) fn estimate(&self, output: u64) -> ValueTokens {
+        ValueTokens {
+            fresh_input: self.input_estimate,
+            output: output.min(self.output_cap),
+            ..Default::default()
+        }
+    }
     pub(super) fn admit(&self, t: &ValueTokens) -> bool {
         let input = [
             t.fresh_input,
@@ -372,11 +381,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
     .then(|| decode::<Terms>(&raw_terms))
     .transpose()?;
     let mut estimate = |output: u64| -> Result<i64> {
-        let tokens = ValueTokens {
-            fresh_input: bounds.input_estimate,
-            output: output.min(bounds.output_cap),
-            ..Default::default()
-        };
+        let tokens = bounds.estimate(output);
         usage = Some(encode(&tokens)?);
         Ok(estimate_units(
             terms.as_ref().ok_or_else(inactive)?,

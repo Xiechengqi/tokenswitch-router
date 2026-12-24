@@ -22,7 +22,7 @@
 
 「管理 → 设置 → 添加供应商」使用 Client 的可创建供应商目录。可以搜索名称、品牌或 API，已添加的条目自动隐藏。同一品牌的订阅、API Key 和地区版本分别定价。历史兼容条目仍能显示在订单中。
 
-每项直接显示买家可用的 API。Claude OAuth 可选择 Messages。OpenAI OAuth、Devin OAuth、CodeBuddy OAuth 和 WorkBuddy OAuth 可分别配置 Messages、Responses、Chat Completions。Muse OAuth 还可配置 Gemini。Muse Web 仅提供固定网页对话且没有上游 Token 回执，列表中说明原因并禁止新增。自定义来源仅接受逐张核验过的 Share、API 和指定模型。
+每项直接显示买家可用的 API。Claude OAuth 可选择 Messages。OpenAI OAuth、Devin OAuth、CodeBuddy OAuth 和 WorkBuddy OAuth 可分别配置 Messages、Responses、Chat Completions。Muse OAuth 还可配置 Gemini。Muse Web 仅提供固定网页对话，不支持工具。它的上游不返回 Token 用量，由 Router 按收到和转发的文字自行计量。自定义来源仅接受逐张核验过的 Share、API 和指定模型。
 
 - `providerTypes` 给出 Client 目录，`apiCapabilities` 给出各 API 的模型策略上限，`apiBlocks` 解释暂停原因。当前目录包括 38 类供应商，其中 37 类有可配置入口。实际供给还取决于绑定、授权和在线状态。
 - Client 的 `assets/contract/token-market-capabilities.json` 为 Provider Registry 的执行能力附表，固定驱动版本、上游协议、买家 API 和最后发送路径。生成脚本检查可创建 Profile、驱动转发支持、兼容类型及模型策略。新增或升级驱动时先检查实际出站路径、单次执行、实测回执和失败行为，再更新声明。未评审的组合默认拒绝。
@@ -43,7 +43,7 @@ npm --prefix frontend run test:token-market
 1. 在「管理 → 设置」为供应商开启买家 API，并分别设置仅固定、仅透传或两者皆可。新增模型沿用供应商设置，模型例外只能收窄。固定目标要逐字匹配，透传要通过请求模型过滤器。关闭最后一个 API 会暂停对应交易，价格记录保留。
 2. `POST /v1/admin/token-market/preview` 按来源、模型和 API 计算增减与可用池。`PUT /v1/admin/token-market/settings` 保存设置和核验草稿。除单独开关市场外，必须携带对应预览的 `priceStamp`。已开放来源失去最后一个 API 时还需要显式传入 `confirmPause: true`。发布新组合不会替任何卖家授权。不同 API 的可用池可能重合，不可相加。
 3. 自定义来源只通过 `router_verified` 出售。输入准确 Share ID 或本站 Share 卡片链接，按 ID 查询 `GET /v1/admin/token-market/verifications/{id}`，核对已安装的驱动、API、模型、许可和证据。填写公开说明和最多 90 天有效期。内部依据仅 Owner 可见。生效后仍需卖家挂售。撤销、授权或核验到期、身份变化和下架使旧核验失效，重新授权不能恢复旧核验。
-4. Key 仍按供应商、模型及最高倍率约束。允许全部来源会覆盖未来合规来源，指定清单不会自动加入新供应商。订单、重试、模型级冷却、停止费用参考与回执按 API 区分。共享账号在途与并发始终按真实池计数。
+4. Key 仍按供应商、模型及最高倍率约束。允许全部来源会覆盖未来合规来源，指定清单不会自动加入新供应商。订单、重试、模型级冷却与回执按 API 区分。共享账号在途与并发始终按真实池计数。
 5. `scripts/ops/token-market-audit.py` 的 `sourcePermit` 核对历史来源与授权快照，`listingPermit` 另验签发时的卖家操作、绑定、范围、API、模型和官验资料。检查使用订单当时的记录，保留下架后对账能力。可选 `--market-domain example.org` 汇总该 Router 已确认且未过期的挂售目标，不能据此推断实时可售状态。
 
 ## 卖家
@@ -134,7 +134,7 @@ Key 列表只提供末六位。仅所属买家的有效 Router 登录会话可�
 
 每次派单先选定实际可用的供应商，再在同一事务中检查「本周期已结算 + 其他在途预留 + 本次预留 ≤ 额度」。Key 预留取 $0.10 与该供应商未缓存输入估价中较高者。换池时替换本单的旧预留，其他订单的预留跨周期仍计入。已结算金额加本次预留超限返回 402 `token_market_key_limit`，`details.resetsAtMs` 为重置时间。仅因其他在途预留不足返回 429。初次准入被拒不建单。换池被拒时保留前一次尝试记录，免单并释放冻结。最终输出量无法预知，按实结算时最后几个请求仍可能超出 Key 额度。已用额度来自可重建的 `token_market_daily`（`audience='key'`），只用于准入，不参与结算。
 
-每把 Key 只能查询和停止自己的订单，幂等键、上游缓存、会话亲和与停止时的参考订单都按 Key 区分。登录后的网页可以看到账号下全部订单，并按 Key 筛选。创建、修改、换新和撤销需要当前设备的签名。请求体上传结束后和每次换池前再次核对凭证。暂停、过期、换新、撤销和买家风控暂停均会阻止新的派单，已执行的请求照常结算。换池必须同时满足初次授权和当前权限。网页体验的幂等校验包含所选供应商。
+每把 Key 只能查询和停止自己的订单，幂等键、上游缓存与会话亲和都按 Key 区分。登录后的网页可以看到账号下全部订单，并按 Key 筛选。创建、修改、换新和撤销需要当前设备的签名。请求体上传结束后和每次换池前再次核对凭证。暂停、过期、换新、撤销和买家风控暂停均会阻止新的派单，已执行的请求照常结算。换池必须同时满足初次授权和当前权限。网页体验的幂等校验包含所选供应商。
 
 ```bash
 # 把 MARKET_BASE 设为「API Key」页显示的地址，并在末尾加上 /v1。
@@ -148,7 +148,7 @@ curl -iN "$MARKET_BASE/responses" \
   -d '{"model":"gpt-6.3-astra","input":"Hello","stream":true}'
 ```
 
-示例为 Responses。其余入口见下表。仅支持标准档文本和调用方执行的本地工具。请求上限 2 MiB，非流式响应上限 16 MiB，单个 SSE 事件上限 8 MiB。请求必须使用一种凭据，支持 Bearer、`x-api-key` 或 `x-goog-api-key`。URL 中不可携带 Key。
+示例为 Responses。其余入口见下表。支持标准档文本、内联图片和调用方执行的本地工具。请求上限与普通代理相同，默认 10 MiB，非流式响应上限 16 MiB，单个 SSE 事件上限 8 MiB。请求必须使用一种凭据，支持 Bearer、`x-api-key` 或 `x-goog-api-key`。URL 中不可携带 Key。
 
 | 买家 API | POST 路径 | Client 绑定 |
 | --- | --- | --- |
@@ -157,13 +157,15 @@ curl -iN "$MARKET_BASE/responses" \
 | `messages` | `/v1/messages` | Claude |
 | `gemini` | `/v1beta/models/{model}:generateContent` 或 `:streamGenerateContent?alt=sse` | Gemini |
 
-`GET /v1/models` 的 `apis` 表示当前 Key 可访问的入口。Router 不转换协议。Client 继续使用既有驱动与适配器。压缩、计数、图片、视频、托管工具和其他动作不会因此开放。以下 Responses 处理规则仅适用于该入口。
+`GET /v1/models` 的 `apis` 表示当前 Key 可访问的入口。Router 不转换协议。Client 继续使用既有驱动与适配器。压缩、计数、图片与视频生成、托管工具和其他动作不会因此开放。地址中的 `?beta=true` 等参数不影响结果，携带 Key 时拒绝。四种 API 遵循同一套规则，实现在 `src/token_market/request.rs` 及 `request/` 下按 API 拆分的模块：
 
-- **工具**：支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`，Codex 可直接使用。联网搜索、图片生成、文件检索、代码解释器、远程 MCP 等托管工具会从请求中移除，响应头 `X-TokenSwitch-Removed-Tools` 列出名称。Client 再次核对，含托管工具的订单不执行。
-- **不支持**：图片和文件、资源引用、`previous_response_id`、`conversation`、后台任务和存储。调用者须发送完整历史。
-- **加密推理**：可用 `include=["reasoning.encrypted_content"]`。密文只能由生成它的上游账号解开，更换供给时 Router 会移除先前账号的推理项，其余历史不变。
-- **亲和**：`prompt_cache_key` 或 `session_id` 用于在同价时优先复用原供给。原值不会发给卖家。Router 按买家、Key、模型和实际供给生成上游会话与缓存范围。没有会话标识时，不同 Key 的缓存仍相互隔离。
-- **隐私**：`client_metadata`、条目 ID 和未知字段会被移除。买家的 IP 只在 Router 内用于封禁与限流，卖家可见国家或地区。市场请求不计入 Share 级客户端封禁。
+- **可选字段**：客户端会不断增加可选字段。已知字段保留，未知的顶层字段去掉后照常执行，响应头 `X-TokenSwitch-Removed-Fields` 列出名称。`metadata`、`user`、`client_metadata`、条目 ID 等可识别买家的内容直接去掉。`service_tier`、`speed` 等加速选项也会去掉，一律按标准档执行。
+- **明确拒绝**：去掉后会改变答案的内容返回 400 `token_market_unsupported`，并指出具体字段。包括 `previous_response_id`、`conversation`、后台任务、`mcp_servers`、`container`、`cachedContent`、一次生成多个答案，以及图片或音频输出。调用者须发送完整历史。
+- **图片输入**：用户消息和工具结果都可带图片，只接受内联 base64（PNG、JPEG、GIF、WebP），每次最多 100 张。图片链接和文件 ID 会被拒绝，避免卖家账号访问买家指定的地址。输入预估每张按 1,600 Token 计，结算仍以上游用量为准。PDF、音频和视频暂不支持。模型或供应商是否识图由上游决定。
+- **工具**：支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`，Codex、Claude Code 和 Gemini CLI 可直接使用。联网搜索、图片生成、文件检索、代码解释器、远程 MCP 等托管工具会从请求中移除，响应头 `X-TokenSwitch-Removed-Tools` 列出名称。延迟加载的工具改为直接加载。Client 再次核对，含托管工具的订单不执行。
+- **推理内容**：Responses 的加密推理、Messages 的 `thinking` 签名和 Gemini 的 `thoughtSignature` 只能由生成它的上游账号解开。更换供给时，Router 移除或替换先前账号写入的部分，其余历史不变。Messages 使用固定思考预算时，保留当前工具循环中的内容。Chat 的 `reasoning_content` 是明文，原样保留。
+- **亲和**：会话标识用于在同价时优先复用原供给，取自请求头 `session_id`、`x-session-id`、`x-claude-code-session-id`，或正文的 `prompt_cache_key` 与 Claude Code 写在 `metadata.user_id` 中的会话部分。原值不会发给卖家。Router 按买家、Key、模型和实际供给生成上游会话与缓存范围。没有会话标识时，不同 Key 的缓存仍相互隔离。
+- **隐私**：买家的 IP 只在 Router 内用于封禁与限流，卖家可见国家或地区。市场请求不计入 Share 级客户端封禁。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -232,7 +234,7 @@ Owner 在审计页展开「全站调度」时读取 `GET /v1/admin/token-market/
 | --- | --- |
 | 正常交付 | 按截止前可归属的计量事实结算。收到成功终帧后最多继续检查 5 秒，尾部出现矛盾或破损帧时免费。缺用量最多等 300 秒 |
 | 达到输出长度上限 | 视为正常交付，`reason=truncated`，按实际用量收费。因内容过滤中断免费 |
-| 买家明确停止已执行的请求 | 必须先有当前尝试的有效输出。可信部分实测优先，独立从零计算，最高 $0.10。缺实测时取最近 7 天可比正常实付、本次估算和 $0.10 的最低值。须同买家、Key、模型、供应商、价目、折扣、服务档和上下文档。排除截断、短收、退款、未决申诉、受限及有证据差错的订单。没有可靠依据免费。停止费不推进普通用量尾差，政策减免和钱包短收分开记录 |
+| 买家明确停止已执行的请求 | 按输入和停止前已转发的输出收费，最高 $0.10。上游已在流开头给出输入用量时按实测，否则按建单时的输入预估。还没有有效输出、或已知用量自相矛盾时免费。运行中的输出每秒记录一次，停止时取最近一次记录。停止费不推进普通用量尾差，政策减免和钱包短收分开记录 |
 | 买家断开连接 | 对已发送完整内容的连接，Router 最多再读 60 秒核实结尾和用量。仍有新内容未交付或未取得有效终帧时免费。24 小时内达到 10 次有输出的免费断线后，仅限制后续准入，并发上限 1，每分钟最多 6 单。查询、停止和申诉不受此限 |
 | 用量超出合理范围 | 高于由正文大小和输出上限得出的边界时不收费，`reason=usage_out_of_range`，自动暂停该 Share 并通知 Owner 人工复核 |
 | 服务故障、未确认执行、终态冲突 | 免费。仅有 HTTP 499、断开连接或 SSE 取消事件不足以判定买家主动停止 |
@@ -241,11 +243,11 @@ Owner 在审计页展开「全站调度」时读取 `GET /v1/admin/token-market/
 
 ### 计量核验与灰度
 
-新合同按 Router 接收时间判断。用量完整的终帧在交付后 2 秒截止，缺失关键用量或快速窗口内出现待修订报告时延长到 300 秒。恰好到达截止时间的记录算迟到。Client 普通日志覆盖前，后台按尝试、来源、用量修订和规范化计费字段追加证据。相同事实去重，有矛盾时免收并复查。用量来源包括终帧、Client 回执和两者合并。双源核对不能独立证明卖家的上游执行真实。
+新合同按 Router 接收时间判断。用量完整的终帧在交付后 2 秒截止。缺失关键用量、上游没有说明缓存读取，或快速窗口内出现待修订报告时，最多延长到 300 秒，收到 Client 的可用报告即结算。到期仍无人说明缓存读取时，按没有缓存读取计费。Messages 流的用量以最后一次累计值为准，转换得到的流可以在开头报 0，累计值变小才算矛盾。实际模型名允许比商品名多一个日期后缀。恰好到达截止时间的记录算迟到。Client 普通日志覆盖前，后台按尝试、来源、用量修订和规范化计费字段追加证据。相同事实去重，有矛盾时免收并复查。用量来源包括终帧、Client 回执和两者合并。双源核对不能独立证明卖家的上游执行真实。
 
 新增执行组合在首次核验通过前，同一账号池、模型和 API 同时只接受一次尝试。回执缺失或冲突导致无法计费时，按该模型和 API 单独冷却，连续失败按 1、10、30、60、180、360 分钟递增，不影响其他入口。
 
-Router 会将签名能力与 `requireReceipt` 固化到派单许可。适配产生的终帧可能包含默认值，正常结算还要取得最新的 Client 回执，核对实际模型、成功状态、非估算的输入、输出和缓存读取。快速窗口内没有收到回执时等到 300 秒截止。待修订、缺失、估算或互相矛盾的证据不能单凭终帧收费。离线对账用 `executionPermit` 和 `executionReceipt` 检查当次许可和回执，无需读取当前驱动目录。
+Router 会将签名能力与 `requireReceipt` 固化到派单许可。适配产生的终帧可能包含默认值，正常结算还要取得最新的 Client 回执，核对实际模型、成功状态、非估算的输入和输出。快速窗口内没有收到回执时等到 300 秒截止。待修订、缺失、估算或互相矛盾的证据不能单凭终帧收费。Muse Web 等上游不返回用量的来源在许可中记录 `metered`，按 Router 自己的输入预估和已转发输出计费，不采用卖家报告的数字。离线对账用 `executionPermit` 和 `executionReceipt` 检查当次许可和回执，无需读取当前驱动目录。
 
 `TOKENSWITCH_MARKET_EVIDENCE=shadow` 只改变所有候选都支持旧结算模式的新订单。旧算法记账，新算法使用本单原始尾差计算 `shadowDueUnits` 与 `deltaUnits` 供管理端核对，不二次扣款。停止规则仍为新版。未设置时新单使用新版核验。切换对在途合同不生效。已结算后的矛盾证据禁止追加扣款。未到账先保护性冻结，到账后登记独立差错，保留原订单与凭证。
 

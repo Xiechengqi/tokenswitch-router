@@ -854,8 +854,8 @@ function ModelDialog({
             </li>
             <li>
               {w(
-                "主动停止最多收 $0.10，优先按实测用量。缺少实测时取近 7 天同 Key、同模型、同供应商、同价同档的最近正常实付与本次估算的较低值。没有可靠依据免费。",
-                "Stops cost at most $0.10. We use measured usage or the lower of the estimate and the latest comparable payment on this key in seven days. No reliable basis means no charge.",
+                "主动停止按输入和已收到的输出收费，最多 $0.10。还没有输出时免费。",
+                "Stopping charges the input and the output you received, up to $0.10. Before any output it is free.",
               )}
             </li>
             <li>
@@ -1138,8 +1138,8 @@ function TryDialog({
       ) : !order ? (
         <p className={muted}>
           {w(
-            "按实际用量收费。主动停止最多 $0.10，无可靠计费依据免费。关闭窗口后仍可查询或停止。",
-            "Actual usage is billed. Stops cost at most $0.10 and are free without reliable evidence. You can check or stop after closing.",
+            "按实际用量收费，主动停止最多 $0.10。关闭窗口后仍可查询或停止。",
+            "You pay for actual usage. A stop costs at most $0.10. You can check or stop after closing.",
           )}
         </p>
       ) : null}

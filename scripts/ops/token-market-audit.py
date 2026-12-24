@@ -228,7 +228,7 @@ def audit(c, now):
                OR NOT EXISTS(SELECT 1 FROM token_market_evidence e
                    WHERE e.attempt=a.id AND e.source='client' AND e.revision=a.usage_revision
                    AND e.observed_ms<json_extract(t.decision_json,'$.cutoffMs')
-                   AND json_extract(e.facts,'$.state')='observed' AND json_extract(e.facts,'$.read')=1
+                   AND json_extract(e.facts,'$.state')='observed'
                    AND json_type(e.facts,'$.tokens')='object'))""")
         failures["listingPermit"] = scalar("""WITH issued AS (
             SELECT a.*,json_extract(a.binding,'$.api') AS api,
@@ -305,7 +305,7 @@ def audit(c, now):
             FROM token_market_orders o JOIN token_market_reviews r ON r.order_id=o.id WHERE r.valid IS NULL AND r.check_seq>0""") or now))
         counters["overdueEvidence"] = c.execute("SELECT count(*) FROM token_market_contracts WHERE due_ms<=?", (now,)).fetchone()[0]
     extra = """t.version,t.delivered_ms,t.decision_json,t.stop_json,t.stop_limit,
-        t.wait_ms,t.measured,
+        t.wait_ms,t.measured,t.output_estimate,
         (SELECT min(observed_ms) FROM token_market_evidence WHERE attempt=o.attempt_id AND source='client') AS receipt
         FROM token_market_orders o LEFT JOIN token_market_contracts t ON t.order_id=o.id""" if modern else (
         "NULL AS version,NULL AS delivered_ms,NULL AS decision_json,NULL AS stop_json FROM token_market_orders o")
@@ -358,8 +358,8 @@ def audit(c, now):
                     delivered = row["delivered_ms"]
                     failures["decision"] += int(
                         verdict.get("usage") != usage or verdict.get("reason") != row["reason"]
-                        or delivered is None or verdict.get("cutoffMs") not in
-                        (delivered + row["wait_ms"], delivered + 300000)
+                        or delivered is None or not
+                        delivered + row["wait_ms"] <= verdict.get("cutoffMs", 0) <= delivered + 300000
                         or verdict.get("source") not in ("terminal", "client", "both"))
             elif row["status"] == "buyer_cancelled":
                 estimate = price(terms, usage, 0)[0]
@@ -374,12 +374,18 @@ def audit(c, now):
                     if row["reference_id"]:
                         expected = min(expected, historical)
                     failures["stopLimit"] += int(not stop or due > row["stop_limit"] or due > 864000)
-                    basis = "stop_reference" if row["reference_id"] else "stop_measured"
+                    # Orders stopped under the earlier rule keep their reference.
+                    basis = ("stop_reference" if row["reference_id"]
+                             else "stop_measured" if row["measured"] else "stop_estimate")
+                    if basis != "stop_measured":
+                        failures["stopEstimate"] += int(usage != {
+                            **{key: 0 for key in usage}, "freshInput": row["input_estimate"],
+                            "output": min(row["output_estimate"], row["output_cap"])})
                     gross = historical if row["reference_id"] else estimate
                     failures["stopBasis"] += int(
                         not stop or stop["basis"] != basis or stop["tokens"] != usage
                         or not stop["executed"] or stop["gross"] != gross or stop["waived"] != gross - due
-                        or stop["reference"] != row["reference_id"] or stop["limit"] != row["stop_limit"]
+                        or stop.get("reference") != row["reference_id"] or stop["limit"] != row["stop_limit"]
                         or (basis == "stop_measured" and json.loads(row["measured"]) != usage))
                     if row["reference_id"]:
                         # Refunds and reviews can occur after acceptance. Use

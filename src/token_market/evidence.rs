@@ -6,6 +6,8 @@ use billing::Outcome;
 use scheduler::{Attempt, Effect};
 
 pub(super) const STOP_LIMIT: i64 = 864_000;
+/// The longest a finished answer waits for usage nobody has confirmed.
+const HARD_MS: i64 = 300_000;
 pub(super) fn create(c: &Connection, id: &str, strict: bool) -> Result<()> {
     c.execute("INSERT INTO token_market_contracts(order_id,version,wait_ms,stop_limit) VALUES(?1,?2,2000,?3)",params![id,if strict{2}else{1},STOP_LIMIT])?;
     Ok(())
@@ -102,15 +104,15 @@ pub(crate) fn record_receipt(
     {
         return Ok(());
     }
-    let row=c.query_row("SELECT o.id,a.model,o.status,t.version,coalesce(json_extract(a.permit_source,'$.requireReceipt'),0) FROM token_market_attempts a
+    let row=c.query_row("SELECT o.id,a.model,o.status,t.version,coalesce(json_extract(a.permit_source,'$.requireReceipt'),0),coalesce(json_extract(a.permit_source,'$.metered'),0) FROM token_market_attempts a
  JOIN token_market_orders o ON o.id=a.order_id AND o.attempt_id=a.id JOIN token_market_contracts t ON t.order_id=o.id
  WHERE a.id=?1 AND a.share_id=?2 AND json_extract(a.binding,'$.installation')=?3
  AND json_extract(a.binding,'$.provider')=?4 AND json_extract(a.binding,'$.email')=?5 AND a.model=?6
  AND json_extract(a.binding,'$.app')=?7 AND coalesce(json_extract(a.binding,'$.api'),'responses')=o.api
  AND (json_extract(a.binding,'$.api') IS NULL OR ?8=CASE o.api WHEN 'chat' THEN 'chat_completions' WHEN 'gemini' THEN 'gemini_generate_content' ELSE o.api END)",
  params![l.request_id,l.share_id,installation,l.provider_id,l.user_email,l.request_model,l.app_type,l.operation],
- |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?))).optional()?;
-    let Some((id, model, status, version, require_receipt)) = row else {
+ |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?))).optional()?;
+    let Some((id, model, status, version, require_receipt, metered)) = row else {
         // Never attach a mismatched report to someone else's order. Count it
         // separately only when it references a known market attempt.
         if c.query_row(
@@ -138,7 +140,7 @@ pub(crate) fn record_receipt(
     let end = l.service_terminal.as_ref().map(|e| e.outcome.as_str());
     let truncated = stream == Some("incomplete") || end == Some("interrupted");
     let wrong = !standard(l.effective_service_tier.as_deref())
-        || (!l.actual_model.is_empty() && l.actual_model != model)
+        || (!l.actual_model.is_empty() && !delivery::same_model(&l.actual_model, &model))
         || !(200..300).contains(&l.status_code)
         || end.is_some_and(|s| !matches!(s, "success" | "interrupted"))
         || (l.is_streaming
@@ -150,12 +152,14 @@ pub(crate) fn record_receipt(
             }));
     let state = if l.usage_state == "pending" {
         "pending"
+    } else if metered && !wrong {
+        // The Router's own count stands. There is no figure to compare.
+        "missing"
     } else if wrong || split.is_none() || (l.usage_state == "interrupted" && !truncated) {
         "conflict"
     } else if l.market_observed.is_none_or(|m| m & 3 != 3 || m & !15 != 0)
         || l.usage_estimated
-        || (require_receipt
-            && (l.actual_model.is_empty() || l.market_observed.is_none_or(|m| m & 4 == 0)))
+        || (require_receipt && l.actual_model.is_empty())
         || l.usage_state != "observed"
         || (l.is_streaming && stream.is_none())
     {
@@ -177,6 +181,7 @@ pub(crate) fn record_receipt(
     let mask = l.market_observed.unwrap_or_default();
     let read = mask & 4 != 0;
     let fields = if state == "missing"
+        && !metered
         && !l.usage_estimated
         && l.usage_state == "observed"
         && mask & !15 == 0
@@ -216,6 +221,14 @@ pub(crate) fn record_receipt(
         && version == 2
     {
         late(c, &id, ts)?;
+    } else if status == "awaiting_usage" && matches!(fact.state.as_str(), "observed" | "conflict") {
+        // Settle on arrival. Only an order still waiting for this has a
+        // later deadline; the cutoff is exclusive, so it follows the fact.
+        c.execute(
+            "UPDATE token_market_contracts SET due_ms=max(delivered_ms+wait_ms,?2+1)
+             WHERE order_id=?1 AND due_ms>max(delivered_ms+wait_ms,?2+1)",
+            params![id, ts],
+        )?;
     }
     Ok(())
 }
@@ -258,13 +271,26 @@ pub(super) fn deliver(
     else {
         return Ok(false);
     };
-    let fact = terminal(obs, &a.model)?;
+    let mut fact = terminal(obs, &a.model)?;
+    let metered: bool = c.query_row(
+        "SELECT coalesce(json_extract(permit_source,'$.metered'),0) FROM token_market_attempts WHERE id=?1",
+        params![a.id],
+        |r| r.get(0),
+    )?;
+    if metered {
+        let bounds = billing::bounds_tx(c, &a.order)?;
+        fact.fields = Fields::default();
+        fact.tokens = Some(bounds.estimate(obs.output_estimate()));
+        fact.read = true;
+    }
     append(c, &a.id, "terminal", 0, &fact, ts)?;
+    // The Client's record can arrive before the stream ends.
+    let known = decide(c, &a.order, i64::MAX)?.tokens.is_some();
     let deadline = ts
-        + if fact.tokens.is_some() && fact.read || fact.state != "observed" {
+        + if known || fact.state != "observed" {
             wait
         } else {
-            300000
+            HARD_MS
         };
     c.execute("UPDATE token_market_contracts SET delivered_ms=?2,due_ms=?3,session_json=?4 WHERE order_id=?1",params![a.order,ts,deadline,scheduler::pending_session(a)?])?;
     if version != 2 {
@@ -343,9 +369,10 @@ impl Decision {
     fn missing_receipt(&self) -> bool {
         self.requires_receipt && !self.receipt_observed
     }
+    /// An upstream that never mentions cached input had none to report, once
+    /// the Client's own record had its chance to say otherwise.
     fn ready(&self) -> bool {
-        self.read
-            && self.tokens.is_some()
+        self.tokens.is_some()
             && !self.conflict
             && !self.empty
             && !self.pending
@@ -385,7 +412,7 @@ fn decide(c: &Connection, id: &str, cutoff: i64) -> Result<Decision> {
             d.pending = f.state == "pending";
             // A converted response can contain synthetic counters. Only the
             // newest independent observation may confirm such a delivery.
-            if source == "client" && f.state == "observed" && f.read && f.tokens.is_some() {
+            if source == "client" && f.state == "observed" && f.tokens.is_some() {
                 d.receipt_observed = true;
             }
             d.revision = Some(rev)
@@ -435,7 +462,7 @@ pub(super) fn verify_usage(c: &Connection, id: &str, usage: &ValueTokens) -> Res
     let Some(cutoff) = stored["cutoffMs"].as_i64() else {
         return Ok(false);
     };
-    if ![start.checked_add(wait), start.checked_add(300000)].contains(&Some(cutoff)) {
+    if !(start.saturating_add(wait)..=start.saturating_add(HARD_MS)).contains(&cutoff) {
         return Ok(false);
     }
     let d = decide(c, id, cutoff)?;
@@ -500,23 +527,19 @@ fn late(c: &Connection, id: &str, ts: i64) -> Result<()> {
         });
     if all.conflict || all.missing_receipt() || changed {
         exception(c, id, "late_usage_conflict", ts)?;
-        let refs=c.prepare("SELECT id FROM token_market_orders WHERE reference_id=?1 AND paid_units>0 AND payout!='refunded'")?.query_map(params![id],|r|r.get::<_,String>(0))?.collect::<crate::db::Result<Vec<_>>>()?;
-        for dependent in refs {
-            exception(c, &dependent, "reference_conflict", ts)?;
-        }
     }
     Ok(())
 }
 
 pub(super) fn settle(c: &Connection, id: &str, ts: i64) -> Result<()> {
-    let row=c.query_row("SELECT o.attempt_id,t.due_ms,t.delivered_ms+300000,t.version,o.status FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id
- WHERE t.order_id=?1 AND t.due_ms<=?2",params![id,ts],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
+    let row=c.query_row("SELECT o.attempt_id,t.due_ms,t.delivered_ms+?3,t.version,o.status FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id
+ WHERE t.order_id=?1 AND t.due_ms<=?2",params![id,ts,HARD_MS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?))).optional()?;
     let Some((a, mut cutoff, hard, v, status)) = row else {
         return Ok(());
     };
     let mut d = decide(c, id, cutoff)?;
     if cutoff < hard
-        && (d.pending || (d.missing_receipt() && d.revision.is_none() && !d.empty))
+        && (d.pending || (d.revision.is_none() && !d.empty && (d.missing_receipt() || !d.read)))
         && !d.conflict
     {
         if ts < hard {
