@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 pub(crate) use zen::ZenQuery;
 
@@ -22,8 +23,8 @@ const APPS: [&str; 3] = ["codex", "claude", "gemini"];
 
 #[derive(Default)]
 pub(crate) struct Catalogs {
-    scopes: Mutex<HashMap<String, (String, String, Instant)>>,
-    slots: Mutex<HashMap<Key, Arc<Mutex<Slot>>>>,
+    scopes: RwLock<HashMap<String, (String, String, Instant)>>,
+    slots: RwLock<HashMap<Key, Arc<CatalogSlot>>>,
     zen_reads: zen::ReadLimit,
     zen_probe_reads: zen::ReadLimit,
 }
@@ -41,6 +42,15 @@ struct Key {
     policy: String,
     zen: bool,
 }
+/// A refresh can hold the async lock for 15s. Keep a read-only pointer to
+/// the last completed result so a concurrent refresh cannot turn a fresh
+/// explicit model denial into "unknown" and allow a first paid attempt.
+/// The index and snapshot locks are never held during network I/O.
+#[derive(Default)]
+struct CatalogSlot {
+    refresh: Mutex<Slot>,
+    current: RwLock<Option<Arc<Catalog>>>,
+}
 #[derive(Default)]
 struct Slot {
     value: Option<Arc<Catalog>>,
@@ -54,6 +64,7 @@ struct Slot {
 }
 struct Catalog {
     body: Bytes,
+    models: std::collections::HashSet<String>,
     filtered: Vec<String>,
     etag: String,
     updated: i64,
@@ -99,17 +110,17 @@ impl CatalogRead {
 impl Catalogs {
     pub(super) async fn retire_installation(&self, installation: &str) {
         self.scopes
-            .lock()
-            .await
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (id, _, _)| id != installation);
         self.slots
-            .lock()
-            .await
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|key, _| key.installation != installation);
     }
 
     pub(super) async fn observe(&self, id: &str, installation: &str, scope: Option<String>) {
-        let mut scopes = self.scopes.lock().await;
+        let mut scopes = self.scopes.write().unwrap_or_else(|e| e.into_inner());
 
         if let Some(scope) =
             scope.filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -119,8 +130,8 @@ impl Catalogs {
             scopes.remove(id);
         }
     }
-    async fn slot(&self, key: &Key, read: Read) -> Option<Arc<Mutex<Slot>>> {
-        let mut slots = self.slots.lock().await;
+    fn slot(&self, key: &Key, read: Read) -> Option<Arc<CatalogSlot>> {
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get(key) {
             return Some(slot.clone());
         }
@@ -132,7 +143,7 @@ impl Catalogs {
             let superseded = old.id == key.id
                 && (old.scope != key.scope || (old.app == key.app && old.version == key.version));
             !superseded
-                && slot.try_lock().map_or(true, |s| {
+                && slot.refresh.try_lock().map_or(true, |s| {
                     s.attempt.is_none_or(|at| at.elapsed().as_secs() < MAX_AGE)
                 })
         });
@@ -143,12 +154,17 @@ impl Catalogs {
             let victim = slots
                 .iter()
                 .filter(|(_, s)| Arc::strong_count(s) == 1)
-                .filter_map(|(k, s)| s.try_lock().ok().map(|s| (k.clone(), s.used.or(s.attempt))))
+                .filter_map(|(k, s)| {
+                    s.refresh
+                        .try_lock()
+                        .ok()
+                        .map(|s| (k.clone(), s.used.or(s.attempt)))
+                })
                 .min_by_key(|(_, time)| *time)?
                 .0;
             slots.remove(&victim);
         }
-        let slot = Arc::new(Mutex::new(Slot::default()));
+        let slot = Arc::new(CatalogSlot::default());
         slots.insert(key.clone(), slot.clone());
         Some(slot)
     }
@@ -191,7 +207,13 @@ impl Slot {
 
 impl AppStore {
     async fn catalog_key(&self, id: &str, app: &str, version: Option<&str>) -> Option<Key> {
-        let (installation, scope, seen) = self.catalogs.scopes.lock().await.get(id)?.clone();
+        let (installation, scope, seen) = self
+            .catalogs
+            .scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)?
+            .clone();
         if seen.elapsed().as_secs() > 660 {
             return None;
         }
@@ -249,11 +271,11 @@ impl AppStore {
     }
 
     async fn catalog_read(&self, config: &Config, key: &Key, read: Read) -> Option<Arc<Catalog>> {
-        let handle = self.catalogs.slot(key, read).await?;
+        let handle = self.catalogs.slot(key, read)?;
         let mut slot = if read == Read::Peek {
-            handle.try_lock().ok()?
+            handle.refresh.try_lock().ok()?
         } else {
-            handle.lock().await
+            handle.refresh.lock().await
         };
         if read == Read::User || read == Read::Manual {
             slot.used = Some(Instant::now());
@@ -290,6 +312,7 @@ impl AppStore {
                     }
                 }
             }
+            *handle.current.write().unwrap_or_else(|e| e.into_inner()) = slot.value.clone();
             tracing::debug!(share_id=%key.id,app=%key.app,elapsed_ms=start.elapsed().as_millis(),failures=slot.failures,"Share catalog refresh");
         }
         if read == Read::Maintain {
@@ -397,11 +420,17 @@ impl AppStore {
                     .is_none_or(|f| f.allows(id))
             })
         });
+        let models = rows
+            .iter()
+            .filter_map(model_id)
+            .map(str::to_owned)
+            .collect();
         if before != rows.len() {
             bytes = serde_json::to_vec(&doc).map_err(|_| false)?
         }
         let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
         Ok(Catalog {
+            models,
             body: bytes.into(),
             filtered,
             etag,
@@ -412,7 +441,11 @@ impl AppStore {
 
     pub(crate) async fn refresh_active_catalogs(&self, config: &Config, active: HashSet<String>) {
         let ids = {
-            let mut scopes = self.catalogs.scopes.lock().await;
+            let mut scopes = self
+                .catalogs
+                .scopes
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             scopes.retain(|_, (_, _, at)| at.elapsed().as_secs() < MAX_AGE);
             scopes.keys().cloned().collect::<Vec<_>>()
         };
@@ -438,8 +471,8 @@ impl AppStore {
         let active = self
             .catalogs
             .slots
-            .lock()
-            .await
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .filter(|k| k.id == id && k.app == "codex" && k.version.as_deref() != Some("0.177.0"))
             .cloned()
@@ -612,6 +645,23 @@ impl AppStore {
         Ok(active.contains(&domain))
     }
 
+    /// Only an authenticated Owner reviewing an authorized binding can
+    /// ask for a refresh. Use the existing manual throttling and slot lock.
+    pub(crate) async fn refresh_market_catalog(
+        &self,
+        config: &Config,
+        id: &str,
+        install: &str,
+        revision: u64,
+    ) -> Option<i64> {
+        let key = self.catalog_key(id, "codex", Some("0.177.0")).await?;
+        if key.installation != install || key.revision != revision as i64 {
+            return None;
+        }
+        self.catalog_read(config, &key, Read::Manual)
+            .await
+            .map(|v| v.updated * 1000)
+    }
     pub(crate) async fn browser_catalog(
         &self,
         config: &Config,
@@ -666,8 +716,8 @@ impl AppStore {
                 "models":rows
             });
             if owner
-                && let Some(handle) = self.catalogs.slot(&key, Read::Peek).await
-                && let Ok(slot) = handle.try_lock()
+                && let Some(handle) = self.catalogs.slot(&key, Read::Peek)
+                && let Ok(slot) = handle.refresh.try_lock()
             {
                 group["filtered"] = json!(value.filtered);
                 group["cache"] = json!({"reads":slot.reads,"hits":slot.hits,"refreshes":slot.refreshes,"errors":slot.errors});
@@ -675,7 +725,7 @@ impl AppStore {
             apps.push(group);
         }
         Ok(
-            json!({"shareId":id,"apps":apps,"supported":self.catalogs.scopes.lock().await.contains_key(id)}),
+            json!({"shareId":id,"apps":apps,"supported":self.catalogs.scopes.read().unwrap_or_else(|e|e.into_inner()).contains_key(id)}),
         )
     }
 }
@@ -750,6 +800,47 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn market_respects_a_fresh_denial_during_catalog_refresh() {
+        let cache = Catalogs::default();
+        let key = Key {
+            id: "share".into(),
+            installation: "install".into(),
+            domain: "test".into(),
+            scope: "a".repeat(64),
+            revision: 1,
+            provider: "provider".into(),
+            app: "codex".into(),
+            version: None,
+            blocks: 0,
+            policy: "null".into(),
+            zen: false,
+        };
+        cache
+            .observe("share", "install", Some(key.scope.clone()))
+            .await;
+        let handle = cache.slot(&key, Read::Manual).unwrap();
+        let _refresh = handle.refresh.lock().await;
+        let value = Arc::new(Catalog {
+            when: Instant::now(),
+            body: Bytes::new(),
+            filtered: vec![],
+            etag: String::new(),
+            models: ["allowed".to_owned()].into_iter().collect(),
+            updated: 100,
+        });
+        *handle.current.write().unwrap() = Some(value);
+        let status =
+            |rev, model: &str| cache.market_support("share", "install", rev, "provider", model);
+        assert_eq!(status(1, "allowed"), Some((true, 100)));
+        assert_eq!(status(1, "denied"), Some((false, 100)));
+        assert_eq!(status(2, "denied"), None);
+        cache
+            .observe("share", "install", Some("b".repeat(64)))
+            .await;
+        assert_eq!(status(1, "allowed"), None);
+    }
+
     #[test]
     fn idle_warmup_and_retry_limits() {
         let mut slot = Slot::default();
@@ -766,6 +857,7 @@ mod tests {
             body: Bytes::new(),
             filtered: vec![],
             etag: String::new(),
+            models: Default::default(),
             updated: 0,
         }));
         assert!(!slot.should_fetch(Read::User));
@@ -773,5 +865,75 @@ mod tests {
         Arc::get_mut(slot.value.as_mut().unwrap()).unwrap().when =
             Instant::now() - Duration::from_secs(MAX_AGE + 1);
         assert!(slot.should_fetch(Read::User));
+    }
+}
+
+// Read only the current binding's fresh signed catalog. Never load a
+// catalog from the network in a market allocation transaction.
+impl Catalogs {
+    pub(crate) fn market_models(
+        &self,
+        id: &str,
+        installation: &str,
+        revision: u64,
+        provider: &str,
+    ) -> Option<(Vec<String>, i64, bool)> {
+        self.with_market_catalog(id, installation, revision, provider, |models, updated| {
+            let mut ids: Vec<_> = models.iter().collect();
+            ids.sort_unstable();
+            (
+                ids.into_iter().take(256).cloned().collect(),
+                updated,
+                models.len() > 256,
+            )
+        })
+    }
+    pub(crate) fn market_support(
+        &self,
+        id: &str,
+        installation: &str,
+        revision: u64,
+        provider: &str,
+        model: &str,
+    ) -> Option<(bool, i64)> {
+        self.with_market_catalog(id, installation, revision, provider, |models, updated| {
+            (models.contains(model), updated)
+        })
+    }
+    fn with_market_catalog<T>(
+        &self,
+        id: &str,
+        installation: &str,
+        revision: u64,
+        provider: &str,
+        read: impl FnOnce(&std::collections::HashSet<String>, i64) -> T,
+    ) -> Option<T> {
+        let scopes = self.scopes.read().unwrap_or_else(|e| e.into_inner());
+        let (owner, scope, seen) = scopes.get(id)?;
+        if owner != installation || seen.elapsed().as_secs() > 660 {
+            return None;
+        }
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        let current = slots
+            .iter()
+            .filter(|(k, _)| {
+                k.id == id
+                    && k.installation == installation
+                    && k.scope == *scope
+                    && k.revision == revision as i64
+                    && k.app == "codex"
+                    && k.provider == provider
+            })
+            .filter_map(|(_, s)| {
+                let value = s.current.read().unwrap_or_else(|e| e.into_inner());
+                value
+                    .as_ref()
+                    .filter(|v| v.when.elapsed().as_secs() < TTL)
+                    .cloned()
+            })
+            .max_by_key(|v| v.when)?;
+        drop(slots);
+        drop(scopes);
+        Some(read(&current.models, current.updated))
     }
 }

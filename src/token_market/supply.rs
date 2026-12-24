@@ -1,0 +1,825 @@
+//! Construct the eligible set from authoritative grants. No second opt-in
+//! flag or persistent inventory to become stale on revocation.
+use super::*;
+use crate::models::{ShareAppProvider, ShareDescriptor, ShareProviderModelPolicy, ShareUserGrant};
+use crate::store::{self, AppStore, model_health, request_health};
+use scheduler::{Binding, Offer};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Product {
+    pub model: String,
+    pub price_key: String,
+    /// Accepted provider types. A value is this model's own coefficient;
+    /// `None` follows the supplier.
+    pub sources: BTreeMap<String, Option<i64>>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub revision: i64,
+    /// Supplier coefficients, for the sources without their own.
+    #[serde(skip)]
+    pub rates: BTreeMap<String, i64>,
+}
+
+impl Product {
+    /// What a buyer pays through this supplier, in millionths of list price.
+    pub fn coefficient(&self, supplier: &str) -> Option<i64> {
+        self.sources
+            .get(supplier)?
+            .or_else(|| self.rates.get(supplier).copied())
+    }
+    /// The same product, sold by one supplier at a time.
+    pub fn by_supplier(&self) -> impl Iterator<Item = (&str, Product)> {
+        self.sources.iter().map(|(id, own)| {
+            let mut one = self.clone();
+            one.sources = [(id.clone(), *own)].into();
+            (id.as_str(), one)
+        })
+    }
+}
+
+pub(super) fn suppliers(c: &Connection) -> Result<BTreeMap<String, i64>> {
+    Ok(
+        c.prepare("SELECT provider_type,coefficient_ppm FROM token_market_suppliers")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<crate::db::Result<_>>()?,
+    )
+}
+
+pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
+    let rates = suppliers(c)?;
+    let rows=c.prepare("SELECT model,price_key,sources_json,enabled,revision FROM token_market_products ORDER BY model")?
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?)))?
+        .collect::<crate::db::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(model, price_key, sources, enabled, revision)| {
+            Ok(Product {
+                model,
+                price_key,
+                sources: decode(&sources)?,
+                enabled,
+                revision,
+                rates: rates.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Terms at the product's lowest price. Allocation replaces the coefficient
+/// with the chosen supplier's.
+pub(super) fn terms(
+    c: &Connection,
+    store: &AppStore,
+    p: &Product,
+    now: i64,
+) -> Result<pricing::Terms> {
+    let coefficient = p
+        .sources
+        .keys()
+        .filter_map(|id| p.coefficient(id))
+        .min()
+        .ok_or_else(|| invalid("supplier price required"))?;
+    pricing::freeze(
+        &store.pricing_catalog(),
+        &p.price_key,
+        "standard",
+        now,
+        coefficient,
+        p.revision,
+        &crate::market_commission::terms_at_tx(c, &time(now)?)?,
+    )
+}
+
+pub(super) fn date(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|x| x.timestamp_millis())
+}
+
+/// Prefer the weekly account reset. Ignore short rolling windows and
+/// unknown labels rather than assuming a long sale is safe.
+fn cycle_rank(label: &str) -> u8 {
+    let label = label.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| label.contains(n));
+    if label == "1w" || has(&["week", "seven_day", "7_day", "7d", "7 day", "周", "7天"]) {
+        2
+    } else if has(&["month", "30_day", "30d", "30 day", "月", "30天"]) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Only fall back to a monthly reset when the weekly one is unknown.
+/// Limits on one model family only count when there is nothing else.
+fn cycle_end(tiers: &[crate::models::ShareUpstreamQuotaTier], now: i64) -> Option<i64> {
+    tiers
+        .iter()
+        .filter_map(|t| {
+            let reset = t.resets_at.as_deref().and_then(date).filter(|t| *t > now)?;
+            Some((cycle_rank(&t.label), t.model_family.is_none(), reset))
+        })
+        .filter(|(rank, _, _)| *rank > 0)
+        .max_by_key(|(rank, account, reset)| (*account, *rank, std::cmp::Reverse(*reset)))
+        .map(|(_, _, reset)| reset)
+}
+
+/// Only a fresh, successful, explicit observation can remove a model.
+/// Usage percentages in the Client descriptor are in the range 0..=100.
+fn quota_pause(q: &crate::models::ShareUpstreamQuota, model: &str, now: i64) -> Option<i64> {
+    if q.status != "ok"
+        || !q
+            .queried_at
+            .is_some_and(|at| (now - 900_000..=now).contains(&at))
+    {
+        return None;
+    }
+    q.tiers
+        .iter()
+        .filter(|t| {
+            if t.utilization != 100.0 {
+                return false;
+            }
+            match (t.scope.as_deref(), t.model_family.as_deref()) {
+                (Some("account") | None, None) => true,
+                (Some("model_family"), Some(family)) if !family.is_empty() => {
+                    model == family
+                        || model
+                            .strip_prefix(family)
+                            .is_some_and(|tail| tail.starts_with('-') || tail.starts_with(':'))
+                }
+                _ => false,
+            }
+        })
+        .filter_map(|t| t.resets_at.as_deref().and_then(date))
+        .filter(|&end| end > now)
+        .max()
+}
+
+fn healthy(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<bool> {
+    let id = &s.share_id;
+    let canonical =
+        model_health::current_status(c, id, &s.support, &s.app_runtimes, &s.bindings, now)?;
+    let live = model_health::live_status(
+        c,
+        id,
+        &s.support,
+        &s.app_runtimes,
+        &s.bindings,
+        now,
+        &canonical,
+    )?;
+    if live.stale_at.is_some_and(|x| x > now.timestamp())
+        && (live.state == "healthy"
+            || matches!(
+                live.reason_code.as_str(),
+                "manual_probe_verified" | "probe_recovering"
+            )
+            || (live.source.as_deref() == Some("periodic")
+                && live.recent_results.first().is_some_and(|v| v == "success")))
+    {
+        return Ok(true);
+    }
+    let Some(scope) = request_health::evidence_scope_key(c, id)? else {
+        return Ok(false);
+    };
+    Ok(
+        request_health::read_evidence(c, id, &scope, now.timestamp())?.is_some_and(|e| {
+            e.last_success_at > now.timestamp() - 3900
+                && e.last_success_at <= now.timestamp()
+                && (live.source.as_deref() == Some("request")
+                    || live.checked_at.is_none_or(|t| t < e.last_success_at))
+        }),
+    )
+}
+
+/// The Codex surface is the only Responses endpoint. Never combine a
+/// provider's identity on one App with a policy from another.
+pub(super) fn match_policy(
+    p: &Product,
+    bound: &str,
+    v: &ShareAppProvider,
+    supplier: Option<&str>,
+) -> bool {
+    v.id == bound
+        && v.app == "codex"
+        && v.enabled
+        && supplier.is_some_and(|t| p.sources.contains_key(t))
+        && allowed(&p.model, v)
+}
+pub(super) fn allowed(model: &str, v: &ShareAppProvider) -> bool {
+    match &v.model_policy {
+        Some(ShareProviderModelPolicy::Single { upstream_model }) => upstream_model == model,
+        Some(ShareProviderModelPolicy::Passthrough { request_filter }) => {
+            request_filter.as_ref().is_none_or(|f| f.allows(model))
+        }
+        None => false,
+    }
+}
+
+fn can_spend(
+    c: &Connection,
+    install: &str,
+    s: &ShareDescriptor,
+    g: &ShareUserGrant,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if g.policy
+        .expires_at
+        .is_some_and(|t| t <= now.timestamp_millis())
+        || (!g.policy.allowed_apps.is_empty()
+            && !g.policy.allowed_apps.iter().any(|a| a == "codex"))
+    {
+        return Ok(false);
+    }
+    if let Some(limit) = g.policy.token_limit {
+        let Ok((window, end)) = store::grant_quota_window(g, now) else {
+            return Ok(false);
+        };
+        if g.policy.token_period == crate::models::ShareTokenPeriod::AccountReset
+            && (window.is_none() || end.is_some_and(|t| t <= now))
+        {
+            return Ok(false);
+        }
+        let used = g
+            .usage_quota
+            .filter(|q| {
+                q.window_ends_at_ms
+                    .is_none_or(|end| end > now.timestamp_millis())
+            })
+            .map_or_else(
+                || store::authoritative_share_user_tokens(g, window.as_ref()),
+                |q| q.effective_tokens_used,
+            );
+        if used >= limit {
+            return Ok(false);
+        }
+    }
+    if let Some(q) = &g.policy.value_quota {
+        let mut stmt=c.prepare("SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3 LIMIT 4")?;
+        for row in stmt.query_map(params![install, s.share_id, g.email], |r| {
+            r.get::<_, String>(0)
+        })? {
+            let v: crate::share_value_pricing::ValueQuotaStatus = decode(&row?)?;
+            if store::share_value_quotas::current_projection(g, &v, now).is_ok() {
+                return Ok(
+                    matches!(v.metering_status.as_str(), "observed" | "conservative")
+                        && q.limit_picos().is_ok_and(|limit| {
+                            v.used_picos.parse::<i128>().is_ok_and(|used| used < limit)
+                        }),
+                );
+            }
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(super) struct Snapshot {
+    active: HashMap<String, usize>,
+    routes: HashMap<String, Option<String>>,
+    conflict: bool,
+    clock_critical: bool,
+    preview: bool,
+    // One projection may include many products on a passthrough Share.
+    // Health is per Share and is never reused across transactions.
+    health: std::cell::RefCell<HashMap<String, bool>>,
+    pub(super) sources: std::cell::RefCell<HashMap<String, admission::Source>>,
+    schedules: std::cell::RefCell<HashMap<String, (i64, schedule::StateView)>>,
+}
+
+impl Snapshot {
+    pub async fn new(state: &crate::ServerState) -> Self {
+        let email = &state.store.market_email;
+        let conflict = state.dynamic.read().await.is_admin(email)
+            || crate::api::is_finance_owner(&state.config, email);
+        Self {
+            active: state.proxy.inflight_by_share().await,
+            routes: state.proxy.active_route_connections().await,
+            conflict,
+            clock_critical: state.clock_health.snapshot().await.status == "critical",
+            preview: false,
+            health: Default::default(),
+            schedules: Default::default(),
+            sources: Default::default(),
+        }
+    }
+    pub(super) fn healthy(
+        &self,
+        c: &Connection,
+        s: &ShareDescriptor,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        if let Some(value) = self.health.borrow().get(&s.share_id) {
+            return Ok(*value);
+        }
+        let value = healthy(c, s, at)?;
+        self.health.borrow_mut().insert(s.share_id.clone(), value);
+        Ok(value)
+    }
+    pub fn schedule(
+        &self,
+        c: &Connection,
+        install: &str,
+        s: &ShareDescriptor,
+        market: &str,
+        ts: i64,
+    ) -> Result<schedule::StateView> {
+        if let Some((at, view)) = self.schedules.borrow().get(&s.share_id)
+            && *at == ts
+        {
+            return Ok(view.clone());
+        }
+        let mut view = schedule::read(c, install, s, market, ts)?;
+        if self.clock_critical && view.restricted() {
+            view.problem.get_or_insert("clock_skew");
+        }
+        self.schedules
+            .borrow_mut()
+            .insert(s.share_id.clone(), (ts, view.clone()));
+        Ok(view)
+    }
+    pub fn next_transition(&self) -> i64 {
+        self.schedules
+            .borrow()
+            .values()
+            .filter_map(|(ts, v)| v.transition(*ts))
+            .chain(self.sources.borrow().values().map(|v| v.boundary()))
+            .min()
+            .unwrap_or(i64::MAX)
+    }
+    pub fn fork_preview(&self) -> Self {
+        Self {
+            preview: true,
+            active: self.active.clone(),
+            routes: self.routes.clone(),
+            clock_critical: self.clock_critical,
+            conflict: self.conflict,
+            health: Default::default(),
+            schedules: Default::default(),
+            sources: Default::default(),
+        }
+    }
+    pub fn open(&self, c: &Connection, store: &AppStore) -> Result<bool> {
+        Ok(!self.conflict && c.query_row("SELECT (s.enabled OR ?2) AND NOT f.new_orders_paused AND NOT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)
+            AND NOT EXISTS(SELECT 1 FROM public_hosts WHERE label='token' AND lifecycle IN ('active','disabled'))
+            FROM token_market_settings s,market_finance_control f WHERE s.id=1 AND f.id=1",params![store.market_email.as_str(),self.preview],|r|r.get::<_,bool>(0))?)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Projection {
+    pub offers: Vec<Offer>,
+    pub rows: Vec<Value>,
+    pub pools: usize,
+    pub busy: usize,
+    pub potential: usize,
+    pub authorized: usize,
+    pub outside_schedule: usize,
+}
+
+fn pool_limit(n: i64) -> i64 {
+    if n <= 0 { i64::MAX } else { n }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Catalog,
+    Manage,
+    Dispatch,
+}
+
+pub(super) fn seller_finance_ready(c: &Connection, seller: &str) -> Result<bool> {
+    use crate::market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx, is_finance_hold};
+    match ensure_finance_scopes_safe_tx(
+        c,
+        &[FinanceScope::Provider(seller), FinanceScope::User(seller)],
+    ) {
+        Ok(()) => Ok(true),
+        Err(e) if is_finance_hold(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn evaluate(
+    c: &Connection,
+    store: &AppStore,
+    network: &Snapshot,
+    items: &[(String, ShareDescriptor)],
+    p: &Product,
+    now: i64,
+    view: View,
+) -> Result<Projection> {
+    let details = view == View::Manage;
+    let at = DateTime::from_timestamp_millis(now).ok_or_else(inactive)?;
+    let market = store.market_email.as_str();
+    let mut out = Projection::default();
+    let mut pools = BTreeSet::new();
+    let mut busy = BTreeSet::new();
+    // A single frozen seller must not win the cursor repeatedly and
+    // prevent a healthy seller from taking any orders. Skip the more
+    // expensive scoped checks altogether in the normal, clean state.
+    let review: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases WHERE status='open')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut finance = HashMap::new();
+    let mut sellers = HashMap::<String, Option<String>>::new();
+    let mut positions = Vec::new();
+    let mut identities = HashMap::new();
+    let open = network.open(c, store)?
+        && (p.enabled || network.preview)
+        && terms(c, store, p, now).is_ok();
+    for (installation, s) in items {
+        let id = &s.share_id;
+        let grant = s.user_grants.get(market);
+        let active = grant.filter(|g| g.active);
+        let bound = s.bindings.get("codex");
+        let providers: Vec<_> = s
+            .app_providers
+            .codex
+            .iter()
+            .filter(|v| Some(&v.id) == bound)
+            .collect();
+        let provider = providers.first().copied();
+        let mut deadline = date(&s.expires_at).unwrap_or(i64::MAX);
+        let source = network.source(c, installation, s, market)?;
+        let route = source.route(&p.model, now);
+        let policy_match = providers.len() == 1
+            && s.support.codex
+            && provider
+                .zip(bound)
+                .is_some_and(|(v, b)| match_policy(p, b, v, route))
+            && !store.is_requested_model_blocked(id, "codex", &p.model);
+        let opt_in = admission::grant(s, market).is_some();
+        if !policy_match && (!details || !opt_in) {
+            continue;
+        }
+        let stop = authority::state(
+            c,
+            installation,
+            id,
+            s.owner_email.as_deref().unwrap_or(""),
+            market,
+        )?;
+        let stopped = stop
+            .as_ref()
+            .is_some_and(|(_, step)| step != "removed" || opt_in);
+        let pending = store::get_active_share_edit(c, id)?;
+        let syncing = pending.as_ref().is_some_and(|edit| {
+            edit.patch
+                .user_grant_edits
+                .as_ref()
+                .is_some_and(|e| e.contains_key(market))
+        });
+        let schedule = opt_in
+            .then(|| network.schedule(c, installation, s, market, now))
+            .transpose()?;
+        let schedule_reason = schedule.as_ref().and_then(|v| v.reason(now));
+        let mut can_sell = false;
+        let mut until = 0;
+
+        let mut reset_ms = None;
+        let mut capacity_reason = None;
+
+        // A veto on running a request (offline, cooldown, hours) is not
+        // the same as declining the Share/model combination. Resolve policy
+        // and catalog once, even when a runtime blocker wins the status.
+        let passthrough = policy_match
+            && provider.is_some_and(|v| {
+                matches!(
+                    v.model_policy,
+                    Some(ShareProviderModelPolicy::Passthrough { .. })
+                )
+            });
+        let known = provider.filter(|_| passthrough).and_then(|v| {
+            store
+                .catalogs
+                .market_support(id, installation, s.config_revision, &v.id, &p.model)
+        });
+        let matched = details
+            && policy_match
+            && opt_in
+            && !stopped
+            && !syncing
+            && admission::issue(s, market, now).is_none()
+            && !matches!(known, Some((false, _)));
+        let mut candidate = None;
+        let mut check = || -> Result<&'static str> {
+            if stopped {
+                return Ok("stopped");
+            }
+            if syncing {
+                return Ok("syncing");
+            }
+            if !policy_match {
+                return Ok("model_mismatch");
+            }
+            if s.contract_version < 16 {
+                return Ok("upgrade_required");
+            }
+            if active.is_some() && !opt_in {
+                return Ok("identity_conflict");
+            }
+            if s.free_access {
+                return Ok("free_share");
+            }
+            if s.share_status != "active"
+                || deadline <= now
+                || s.capacity_pool_id.is_empty()
+                || s.subdomain == "-"
+            {
+                return Ok("inactive");
+            }
+            if opt_in && active.is_some_and(|g| g.role != "token_market") {
+                return Ok("reconfirm");
+            }
+            if let Some(reason) = schedule_reason
+                && (!(details || network.preview)
+                    || !matches!(reason, "schedule_waiting" | "schedule_ended"))
+            {
+                return Ok(reason);
+            }
+            if s.token_limit > 0 && s.tokens_used >= s.token_limit {
+                return Ok("quota");
+            }
+            let v = provider.ok_or_else(inactive)?;
+            if let Some(t) = v.subscription_expires_at.as_deref().and_then(date) {
+                deadline = deadline.min(t)
+            }
+            // Without a known cycle, offer one day at a time.
+            let quota = v.quota.as_ref();
+            reset_ms = quota.and_then(|q| cycle_end(&q.tiers, now));
+            let quota_until = quota.and_then(|q| quota_pause(q, &p.model, now));
+            if let Some(at) = quota_until {
+                capacity_reason = Some("window_exhausted");
+                until = at;
+                if !opt_in {
+                    return Ok("provider_unavailable");
+                }
+            }
+            deadline = deadline.min(reset_ms.unwrap_or(now + 86_400_000));
+            if let Some(t) = quota
+                .and_then(|q| q.subscription_period_end.as_deref().and_then(date))
+                .filter(|t| *t > now)
+            {
+                deadline = deadline.min(t)
+            }
+            if deadline <= now
+                || (quota_until.is_none()
+                    && (v.quota_blocked == Some(true) || v.available == Some(false)))
+                || crate::share_market::provider_auth_failed(v.health.as_ref())
+            {
+                return Ok("provider_unavailable");
+            }
+            let Some(owner) = s.owner_email.as_deref() else {
+                return Ok("owner_missing");
+            };
+            if !sellers.contains_key(owner) {
+                let id: Option<String> = c.query_row(
+                    "SELECT id FROM users WHERE email_normalized=?1 AND email_verified_at IS NOT NULL AND status='active'",
+                    params![owner],|r| r.get(0)).optional()?;
+                sellers.insert(owner.to_owned(), id);
+            }
+            let Some(seller) = sellers[owner].clone() else {
+                return Ok("owner_missing");
+            };
+            if !identities.contains_key(&seller) {
+                identities.insert(
+                    seller.clone(),
+                    crate::market_provider_identity::identity_ready_tx(c, &seller, owner)?,
+                );
+            }
+            if !identities[&seller] {
+                return Ok("seller_identity");
+            }
+            if review {
+                if !finance.contains_key(&seller) {
+                    finance.insert(seller.clone(), seller_finance_ready(c, &seller)?);
+                }
+                if !finance[&seller] {
+                    return Ok("suspended");
+                }
+            }
+            if c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_blocks WHERE (kind='seller' AND subject=?1) OR (kind='share' AND subject=?2))",
+                params![seller,id],|r|r.get::<_,bool>(0))?{return Ok("suspended")}
+            if c.query_row("SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=?1 AND status='active' AND deleted_at IS NULL)
+              OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=?1 AND status NOT IN ('released','grant_failed'))
+              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?{return Ok("rental")}
+            if !network.routes.contains_key(&s.subdomain) {
+                return Ok("offline");
+            }
+            if !network.healthy(c, s, at)? {
+                return Ok("health");
+            }
+            if matches!(known, Some((false, _))) {
+                return Ok("not_in_catalog");
+            }
+            if !open {
+                return Ok("paused");
+            }
+            can_sell = true;
+            let Some(g) = active else {
+                return Ok("eligible");
+            };
+            if g.role != "token_market" || g.manager != crate::models::ShareGrantManager::Manual {
+                return Ok("reconfirm");
+            }
+            if !can_spend(c, installation, s, g, at)? {
+                return Ok("grant_limit");
+            }
+            if let Some(reason) = schedule_reason {
+                return Ok(reason);
+            }
+            let window = schedule
+                .as_ref()
+                .and_then(|v| v.window(now))
+                .ok_or_else(inactive)?;
+            let supplier = route.ok_or_else(inactive)?;
+            let admission = source.proof(s, supplier);
+            if s.market_source.is_some() && admission.is_none() {
+                return Ok("source_mismatch");
+            }
+            let offer = Offer {
+                window,
+                coefficient_ppm: p.coefficient(supplier).ok_or_else(inactive)?,
+                pool: s.capacity_pool_id.clone(),
+                share: id.clone(),
+                seller,
+                binding: Binding {
+                    installation: installation.clone(),
+                    provider: v.id.clone(),
+                    provider_type: v.provider_type.clone().ok_or_else(inactive)?,
+                    admission,
+                    app: "codex".into(),
+                    revision: s.config_revision,
+                    grant_revision: g.revision,
+                    email: market.into(),
+                    subdomain: s.subdomain.clone(),
+                },
+                quota_until,
+                share_limit: pool_limit(s.parallel_limit),
+                router_active: network.active.get(id).copied().unwrap_or(0) as i64,
+                concurrency: g.policy.parallel_limit.map(i64::from).unwrap_or(i64::MAX),
+                unconfirmed: passthrough && known.is_none(),
+                confirmed_at_ms: known.map(|(_, at)| at.saturating_mul(1000)),
+            };
+            candidate = Some(offer);
+            Ok("eligible")
+        };
+        let reason = check()?;
+        let reason = match (reason, schedule_reason) {
+            (
+                "offline"
+                | "health"
+                | "provider_unavailable"
+                | "quota"
+                | "grant_limit"
+                | "cooldown",
+                Some(r @ ("schedule_waiting" | "schedule_ended")),
+            ) => r,
+            _ => reason,
+        };
+        if can_sell {
+            out.potential += 1
+        }
+        if policy_match && opt_in {
+            out.authorized += 1;
+            if matches!(reason, "schedule_waiting" | "schedule_ended") {
+                out.outside_schedule += 1;
+            }
+        }
+        if let Some(offer) = candidate {
+            if details {
+                // Every authorized candidate has a row, even when all its
+                // slots are taken. Fill in the live status in one batch.
+                positions.push(out.rows.len());
+            }
+            out.offers.push(offer);
+        }
+        if details
+            && (opt_in
+                || stopped
+                || syncing
+                || can_sell
+                || reason == "upgrade_required"
+                || matches!(
+                    reason,
+                    "identity_conflict" | "seller_identity" | "owner_missing"
+                ))
+        {
+            out.rows.push(json!({"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
+                "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
+                "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),"syncState":stop.as_ref().map(|s|if s.1=="removed" && opt_in && !syncing {"changed"}else{s.1.as_str()}),
+                "capacityReason":capacity_reason,"resetMs":reset_ms,"cooldownUntil":(until>0&&until<i64::MAX).then_some(until),"defaultExpiresAt":deadline,
+                "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision),
+                "passthrough":passthrough}));
+        }
+    }
+    if view == View::Dispatch {
+        return Ok(out);
+    }
+    let loads = scheduler::loads(c, &out.offers, &p.model, None, None, now)?;
+    for (i, (offer, load)) in out.offers.iter().zip(loads).enumerate() {
+        let reason = if load.until == i64::MAX {
+            "model_denied"
+        } else if load.until > 0 {
+            "cooldown"
+        } else if load.busy {
+            busy.insert(&offer.pool);
+            "busy"
+        } else {
+            pools.insert(&offer.pool);
+            "ready"
+        };
+        if details {
+            let row = &mut out.rows[positions[i]];
+            row["reason"] = json!(reason);
+            row["capacityReason"] = json!(load.reason);
+            row["cooldownUntil"] =
+                json!((0 < load.until && load.until < i64::MAX).then_some(load.until));
+        }
+    }
+    out.busy = busy.difference(&pools).count();
+    out.pools = pools.len();
+    Ok(out)
+}
+
+/// Claim the seller's payable identity. `false` means this seller cannot be
+/// paid now; the allocator moves on instead of failing the whole model.
+pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool> {
+    let email: String = c.query_row(
+        "SELECT email_normalized FROM users WHERE id=?1",
+        params![o.seller],
+        |r| r.get(0),
+    )?;
+    use crate::market_provider_identity::{
+        MarketProviderIdentityResolution, ensure_market_provider_identity_tx,
+    };
+    if !matches!(
+        ensure_market_provider_identity_tx(c, Some(&o.seller), &email, &time(now)?)?,
+        MarketProviderIdentityResolution::Resolved(_)
+    ) {
+        return Ok(false);
+    }
+    match crate::market_provider_finance::require_paid_offer_setup_tx(c, &o.seller) {
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        result => result?,
+    }
+    seller_finance_ready(c, &o.seller)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_recent_scoped_quota_evidence_can_pause_a_model() {
+        let ts = date("2026-12-23T00:00:00Z").unwrap();
+        let mut q:crate::models::ShareUpstreamQuota=serde_json::from_value(json!({
+            "queriedAt":ts,"status":"ok","tiers":[{"label":"5h","scope":"model_family","modelFamily":"gpt-6","utilization":100,"resetsAt":"2026-12-23T02:00:00Z"}]
+        })).unwrap();
+        assert_eq!(quota_pause(&q, "gpt-6-astra", ts), Some(ts + 7200000));
+        assert_eq!(quota_pause(&q, "gpt-60", ts), None);
+        assert_eq!(quota_pause(&q, "gpt-6", ts + 900001), None);
+        q.tiers[0].utilization = 1.0;
+        assert_eq!(quota_pause(&q, "gpt-6", ts), None);
+    }
+    #[test]
+    fn default_expiry_prefers_the_weekly_account_reset() {
+        let now = date("2026-12-23T00:00:00Z").unwrap();
+        let tier = |label: &str, reset: &str, family: Option<&str>| {
+            serde_json::from_value::<crate::models::ShareUpstreamQuotaTier>(json!({
+                "label":label,"utilization":0.1,"resetsAt":reset,"modelFamily":family}))
+            .unwrap()
+        };
+        assert_eq!(
+            cycle_end(&[tier("1w", "2026-12-26T00:00:00Z", None)], now),
+            date("2026-12-26T00:00:00Z")
+        );
+        let short = tier("five_hour", "2026-12-23T03:00:00Z", None);
+        let week = tier("seven_day", "2026-12-26T00:00:00Z", None);
+        let model = tier("Fable 7d", "2026-12-24T00:00:00Z", Some("fable"));
+        let end = |tiers: &[_]| cycle_end(tiers, now);
+        assert_eq!(
+            end(&[short.clone(), model, week]),
+            date("2026-12-26T00:00:00Z")
+        );
+        assert_eq!(end(&[short]), None);
+        assert_eq!(end(&[tier("unknown", "2027-01-02T00:00:00Z", None)]), None);
+        assert_eq!(
+            end(&[tier("monthly", "2027-01-02T00:00:00Z", None)]),
+            date("2027-01-02T00:00:00Z")
+        );
+        assert_eq!(end(&[tier("weekly", "2026-12-22T00:00:00Z", None)]), None);
+        assert_eq!(
+            end(&[
+                tier("weekly", "2026-12-25T00:00:00Z", None),
+                tier("30_day", "2027-01-02T00:00:00Z", None)
+            ]),
+            date("2026-12-25T00:00:00Z")
+        );
+    }
+}

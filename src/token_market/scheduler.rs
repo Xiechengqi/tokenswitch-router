@@ -1,0 +1,604 @@
+//! Shared allocation state, persisted along with the hold and attempt.
+//! Every decision here is made under the same IMMEDIATE transaction.
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Binding {
+    pub installation: String,
+    pub provider: String,
+    pub provider_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::ingress_context::MarketAdmission>,
+    pub app: String,
+    pub revision: u64,
+    pub grant_revision: u64,
+    pub email: String,
+    pub subdomain: String,
+}
+
+impl Binding {
+    pub fn supplier(&self) -> &str {
+        self.admission
+            .as_ref()
+            .map_or(&self.provider_type, |a| &a.supplier)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Offer {
+    pub window: schedule::Window,
+    pub pool: String,
+    pub share: String,
+    pub seller: String,
+    pub binding: Binding,
+    /// This supplier's price, in millionths of the list price.
+    pub coefficient_ppm: i64,
+    pub concurrency: i64,
+    pub share_limit: i64,
+    pub router_active: i64,
+    pub quota_until: Option<i64>,
+    pub unconfirmed: bool,
+    pub confirmed_at_ms: Option<i64>,
+}
+
+#[derive(Debug)]
+pub(super) struct Attempt {
+    pub id: String,
+    pub order: String,
+    pub model: String,
+    pub offer: Offer,
+    /// Input items written before this account took over the conversation.
+    pub foreign_items: usize,
+    confirmation: Option<Confirmation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Effect {
+    Neutral,
+    Success,
+    Model,
+    Account,
+    Denied,
+    /// The account is at capacity. Rest the pool briefly, without a strike.
+    Busy,
+    /// An untyped 429 does not prove that every model is blocked.
+    Throttled,
+    Client,
+    Binding,
+    Grant,
+    Share,
+    /// Nothing is proven about the seller. Only a run of these is a failure.
+    Suspect,
+}
+
+/// Consecutive unexplained outcomes that count as one model failure.
+const SUSPECT_LIMIT: i64 = 3;
+const BUSY_REST_MS: i64 = 15_000;
+
+/// The buyer's conversation, used to keep it on one account.
+#[derive(Clone, Copy)]
+pub(super) struct Session<'a> {
+    pub key: &'a str,
+    /// Input items in this request.
+    pub input: &'a [Value],
+}
+
+fn scopes(pool: &str, model: &str) -> [String; 2] {
+    [
+        format!("model/{}/{pool}/{model}/responses", pool.len()),
+        format!("account/{pool}"),
+    ]
+}
+#[derive(Clone, Default, Debug)]
+struct Circuit {
+    reason: String,
+    generation: i64,
+    failures: i64,
+    until: i64,
+    probe: Option<String>,
+    touched: i64,
+    suspects: i64,
+}
+fn circuit(c: &Connection, key: &str) -> Result<Circuit> {
+    Ok(c.query_row("SELECT generation,failures,until_ms,probe,touched_ms,suspects,reason FROM token_market_circuits WHERE scope=?1",
+        params![key],|r|Ok(Circuit{generation:r.get(0)?,failures:r.get(1)?,until:r.get(2)?,probe:r.get(3)?,touched:r.get(4)?,suspects:r.get(5)?,reason:r.get(6)?})).optional()?.unwrap_or_default())
+}
+
+use load::Load;
+pub(super) use load::{batch as loads, observe};
+mod load;
+
+#[cfg(test)]
+pub(super) fn load(c: &Connection, o: &Offer, model: &str, now: i64) -> Result<Load> {
+    load::batch(c, std::slice::from_ref(o), model, None, None, now)?
+        .pop()
+        .ok_or_else(inactive)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Confirmation {
+    key: String,
+    seq: i64,
+    base_seq: i64,
+    count: usize,
+    digest: String,
+}
+
+/// An uncommitted target must never change the decryption boundary. Only
+/// delivered terminal responses can claim a session. Keep just a prefix
+/// digest and discard all foreign reasoning on an edited/branched history.
+pub(super) fn confirm_session_tx(c: &Connection, a: &Attempt, now: i64) -> Result<()> {
+    confirm(
+        c,
+        a.confirmation.as_ref(),
+        &a.id,
+        &a.order,
+        &a.offer.share,
+        &encode(&a.offer.binding)?,
+        a.foreign_items,
+        now,
+    )
+}
+pub(super) fn pending_session(a: &Attempt) -> Result<Option<String>> {
+    a.confirmation
+        .as_ref()
+        .map(|s| encode(&(s, a.foreign_items)))
+        .transpose()
+}
+pub(super) fn verified_session_tx(c: &Connection, id: &str, at: i64) -> Result<()> {
+    let row = c
+        .query_row(
+            "SELECT a.id,a.share_id,a.binding,t.session_json FROM token_market_orders o
+ JOIN token_market_attempts a ON a.id=o.attempt_id JOIN token_market_contracts t ON t.order_id=o.id
+ WHERE o.id=?1 AND t.session_json IS NOT NULL AND ?2<t.delivered_ms+3600000",
+            params![id, at],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((attempt, share, binding, raw)) = row {
+        let (s, n): (Confirmation, usize) = decode(&raw)?;
+        if !c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_sessions WHERE session_key=?1 AND confirmed_seq>=?2)",params![s.key,s.seq],|r|r.get::<_,bool>(0))?{
+ confirm(c,Some(&s),&attempt,id,&share,&binding,n,at)?;
+ }
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+fn confirm(
+    c: &Connection,
+    s: Option<&Confirmation>,
+    attempt: &str,
+    order: &str,
+    share: &str,
+    binding: &str,
+    foreign: usize,
+    now: i64,
+) -> Result<()> {
+    let Some(s) = s else {
+        return Ok(());
+    };
+    c.execute("INSERT INTO token_market_sessions(session_key,share_id,binding,expires_ms,foreign_items,confirmed_seq,input_count,input_hash)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8
+        FROM token_market_attempts a JOIN token_market_orders o ON o.attempt_id=a.id AND a.order_id=o.id
+        WHERE a.seq=?6 AND a.id=?10 AND o.id=?11 AND a.dispatched_ms IS NOT NULL
+          AND a.effect='success' AND a.result IN ('completed','truncated') AND o.status IN ('awaiting_usage','success')
+        ON CONFLICT(session_key) DO UPDATE SET
+            share_id=CASE WHEN confirmed_seq<?6 THEN ?2 ELSE share_id END,
+            binding=CASE WHEN confirmed_seq<?6 THEN ?3 ELSE binding END,
+            expires_ms=CASE WHEN confirmed_seq<?6 THEN ?4 ELSE expires_ms END,
+            foreign_items=CASE WHEN confirmed_seq=?9 THEN ?5 ELSE ?7 END,
+            input_count=?7,input_hash=CASE WHEN confirmed_seq=?9 THEN ?8 ELSE '' END,
+            confirmed_seq=max(confirmed_seq,?6)
+        WHERE confirmed_seq<?6 OR (confirmed_seq>?6 AND (share_id<>?2 OR binding<>?3))",
+        params![s.key,share,binding,now+3_600_000,foreign,s.seq,s.count,s.digest,s.base_seq,attempt,order])?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Options {
+    pub may_wait: bool,
+    pub waited_ms: i64,
+    pub class: &'static str,
+}
+
+/// Internal rollback signal. It never crosses the HTTP boundary.
+pub(super) const WAIT: &str = "token_market_wait";
+
+#[cfg(test)]
+pub(super) fn allocate_tx(
+    c: &Connection,
+    order: &str,
+    offers: &[Offer],
+    session: Option<Session<'_>>,
+    now: i64,
+    confirm: &dyn Fn(&Offer) -> Result<bool>,
+) -> Result<Attempt> {
+    select_tx(c, order, offers, session, now, Options::default(), confirm)
+}
+
+struct Choice<'a> {
+    offer: &'a Offer,
+    binding: String,
+    sticky: bool,
+    load: Load,
+    rate: i64,
+}
+
+impl Choice<'_> {
+    fn rank(
+        &self,
+        pressure: bool,
+        quality: bool,
+        oldest: i64,
+    ) -> (i64, bool, bool, i64, bool, i64, i64, &str) {
+        let l = &self.load;
+        (
+            self.rate,
+            !self.sticky,
+            pressure && l.pressure,
+            l.in_flight,
+            quality && l.quality && l.turn > oldest,
+            l.turn,
+            l.share_turn,
+            &self.offer.share,
+        )
+    }
+}
+
+pub(super) fn select_tx(
+    c: &Connection,
+    order: &str,
+    offers: &[Offer],
+    session: Option<Session<'_>>,
+    now: i64,
+    options: Options,
+    confirm: &dyn Fn(&Offer) -> Result<bool>,
+) -> Result<Attempt> {
+    let (model,buyer):(String,String)=c.query_row("SELECT model,buyer FROM token_market_orders WHERE id=?1 AND status='active'
+      AND deadline_ms>?2 AND cancel_ms IS NULL AND NOT EXISTS (SELECT 1 FROM token_market_attempts WHERE order_id=?1 AND finished_ms IS NULL)",
+      params![order,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(inactive)?;
+    let used = c
+        .prepare("SELECT pool FROM token_market_attempts WHERE order_id=?1")?
+        .query_map(params![order], |r| r.get(0))?
+        .collect::<crate::db::Result<HashSet<String>>>()?;
+    if used.len() >= 3 {
+        return Err(inactive());
+    }
+    let affinity:Option<(String,String,usize,i64,usize,String)>=c.query_row(
+        "SELECT share_id,binding,foreign_items,confirmed_seq,input_count,input_hash FROM token_market_sessions
+         WHERE session_key=?1 AND expires_ms>?2 AND confirmed_seq>0",
+        params![session.map(|s|s.key),now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+    let rates = billing::Rates::read(c, order)?;
+    let loads = load::batch(c, offers, &model, Some(&buyer), Some(options.class), now)?;
+    let mut choices = Vec::new();
+    let mut rejected = std::collections::BTreeMap::<&str, usize>::new();
+    let mut retry = None;
+    let mut busy_rate = None;
+    let mut over = None;
+    // A failed first supplier can disappear before the replacement.
+    // Keep the earlier comparison price in the audit and buyer receipt.
+    let mut lowest = if used.is_empty() {
+        i64::MAX
+    } else {
+        c.query_row("SELECT min(json_extract(decision_json,'$.lowestPpm')) FROM token_market_attempts WHERE order_id=?1",params![order],|r|r.get::<_,Option<i64>>(0))?.unwrap_or(i64::MAX)
+    };
+    let mut available = HashSet::new();
+    for (o, load) in offers.iter().zip(loads) {
+        let rate = rates.effective(o.binding.supplier(), o.coefficient_ppm);
+        if load.blocked {
+            *rejected.entry("blocked").or_default() += 1;
+            continue;
+        }
+        lowest = lowest.min(rate);
+        if used.contains(&o.pool) {
+            *rejected.entry("tried").or_default() += 1;
+            continue;
+        }
+        if rates.cap.is_some_and(|cap| rate > cap) {
+            if load.until == 0 && !load.busy {
+                over = Some(rate)
+            }
+            *rejected.entry("price").or_default() += 1;
+            continue;
+        }
+        if load.until > 0 {
+            if load.until < i64::MAX {
+                retry = Some(retry.map_or(load.until, |x: i64| x.min(load.until)))
+            }
+            *rejected.entry("cooldown").or_default() += 1;
+            continue;
+        }
+        if load.busy {
+            if load.reason.as_deref() != Some("probing") {
+                busy_rate = Some(busy_rate.map_or(rate, |x: i64| x.min(rate)));
+            }
+            *rejected.entry("busy").or_default() += 1;
+            continue;
+        }
+        let binding = encode(&o.binding)?;
+        let sticky = affinity
+            .as_ref()
+            .is_some_and(|(share, b, ..)| share == &o.share && b == &binding);
+        available.insert(&o.pool);
+        choices.push(Choice {
+            rate,
+            offer: o,
+            load,
+            sticky,
+            binding,
+        });
+    }
+    let policy = std::env::var("TOKENSWITCH_TOKEN_MARKET_SCHEDULER").unwrap_or_default();
+    let enabled = std::env::var("TOKENSWITCH_TOKEN_MARKET_BALANCE_MODELS")
+        .ok()
+        .is_none_or(|list| list.split(',').any(|m| m.trim() == model));
+    let pressure = enabled && policy != "shadow";
+    let quality = pressure && policy == "quality";
+    // Even a degraded pool gets regular turns. No quality penalty for a
+    // pool without recent same-class samples.
+    let oldest =
+        choices.iter().map(|x| x.load.turn).max().unwrap_or(0) - 4 * available.len() as i64;
+    let best = |pressure, quality| {
+        choices
+            .iter()
+            .min_by(|a, b| {
+                a.rank(pressure, quality, oldest)
+                    .cmp(&b.rank(pressure, quality, oldest))
+            })
+            .map(|x| x.offer.share.clone())
+    };
+    let original = best(false, false);
+    let balanced = best(true, false);
+    let adjusted = best(true, true);
+    choices.sort_by(|a, b| {
+        a.rank(pressure, quality, oldest)
+            .cmp(&b.rank(pressure, quality, oldest))
+    });
+    let mut chosen = None;
+    for choice in choices {
+        if confirm(choice.offer)? {
+            chosen = Some(choice);
+            break;
+        }
+        *rejected.entry("seller").or_default() += 1;
+    }
+    if options.may_wait
+        && busy_rate.is_some_and(|rate| chosen.as_ref().is_none_or(|x| x.rate > rate))
+    {
+        return Err(AppError::Coded {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: WAIT,
+            message: "Capacity is temporarily busy".into(),
+            details: json!({}),
+        });
+    }
+    let Some(Choice {
+        offer,
+        load,
+        sticky,
+        binding,
+        rate,
+    }) = chosen
+    else {
+        if let Some(rate) = over {
+            rates.check(rate)?;
+        }
+        return Err(unavailable_until(
+            if busy_rate.is_some() {
+                Some(now + 1000)
+            } else {
+                retry
+            },
+            now,
+        ));
+    };
+    let decision = json!({
+        "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
+        "sticky":sticky,"coefficientPpm":rate,"lowestPpm":lowest,"waitedMs":options.waited_ms,
+        "pressure":load.pressure,"degraded":load.quality,"modelActive":load.in_flight,"poolActive":load.total,"capacity":load.capacity,
+        "policy":if quality{"quality"}else if pressure{"balanced"}else{"shadow"},
+        "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
+        "reason":if sticky{"session"}else if rate>lowest {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
+    });
+    let (terms, reserve) =
+        billing::quote_tx(c, order, &rates, offer.binding.supplier(), rate, now)?;
+    let id = Uuid::new_v4().to_string();
+    for (i, scope) in scopes(&offer.pool, &model).iter().enumerate() {
+        let gate = &load.circuits[i];
+        if gate.failures > 0 || (i == 0 && offer.unconfirmed && gate.generation == 0) {
+            let claimed = c.execute(
+                "INSERT INTO token_market_circuits(scope,probe,touched_ms) VALUES(?1,?2,?3)
+                ON CONFLICT(scope) DO UPDATE SET probe=?2,touched_ms=?3
+                WHERE probe IS NULL AND generation=?4 AND (until_ms<=?3 OR
+                  (reason='model_denied' AND ?5>touched_ms AND ?5<=?3))",
+                params![scope, id, now, gate.generation, offer.confirmed_at_ms],
+            )?;
+            if claimed != 1 {
+                return Err(inactive());
+            }
+        }
+    }
+    c.execute("INSERT INTO token_market_attempts(id,order_id,position,seller,share_id,model,pool,binding,generation,account_generation,started_ms,decision_json,schedule_revision,window_start_ms,window_end_ms,order_deadline_ms,admission_version)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,(SELECT deadline_ms FROM token_market_orders WHERE id=?2),1)",
+        params![id,order,(used.len()+1) as i64,offer.seller,offer.share,model,offer.pool,binding,load.circuits[0].generation,load.circuits[1].generation,now,encode(&decision)?,offer.window.revision,offer.window.start,offer.window.end])?;
+    let seq = c.last_insert_rowid();
+    c.execute("INSERT INTO token_market_turns VALUES(?1,?2,?3) ON CONFLICT(model,pool) DO UPDATE SET last_turn=?3",params![model,offer.pool,seq])?;
+    c.execute(
+        "UPDATE token_market_orders SET attempt_id=?2,seller=?3,share_id=?4,
+            supplier=?5,terms_json=?6,reserve_units=?7 WHERE id=?1",
+        params![
+            order,
+            id,
+            offer.seller,
+            offer.share,
+            offer.binding.supplier(),
+            terms,
+            reserve
+        ],
+    )?;
+    let mut foreign_items = usize::MAX;
+    let confirmation = if let Some(Session { key, input }) = session {
+        let digest = |slice: &[Value]| -> Result<String> { Ok(hash(encode(&slice)?)) };
+        foreign_items = input.len();
+        if let Some((_, _, n, _, count, previous)) = &affinity
+            && sticky
+            && *count > 0
+            && *count <= input.len()
+            && digest(&input[..*count])? == *previous
+        {
+            foreign_items = (*n).min(input.len());
+        }
+        Some(Confirmation {
+            key: key.to_owned(),
+            seq,
+            count: input.len(),
+            digest: digest(input)?,
+            base_seq: affinity.map_or(0, |a| a.3),
+        })
+    } else {
+        None
+    };
+    Ok(Attempt {
+        id,
+        order: order.into(),
+        model,
+        offer: offer.clone(),
+        foreign_items,
+        confirmation,
+    })
+}
+
+pub(super) fn finish_tx(
+    c: &Connection,
+    id: &str,
+    effect: Effect,
+    reason: &str,
+    http: Option<u16>,
+    retry_at: i64,
+    now: i64,
+) -> Result<()> {
+    let Some((pool, model, mg, ag,share,binding)) = c
+        .query_row(
+            "SELECT pool,model,generation,account_generation,share_id,binding FROM token_market_attempts
+        WHERE id=?1 AND (finished_ms IS NULL OR effect='verifying')",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut resume = load::rest(
+        c,
+        &share,
+        &decode(&binding)?,
+        &model,
+        effect,
+        reason,
+        now,
+        retry_at,
+    )?;
+    c.execute(
+        "UPDATE token_market_attempts SET finished_ms=coalesce(finished_ms,?2),result=?3,http_status=?4,effect=?5 WHERE id=?1",
+        params![id, now, reason, http.map(i64::from),effect.name()],
+    )?;
+    for (i, scope) in scopes(&pool, &model).iter().enumerate() {
+        let g = [mg, ag][i];
+        let gate = circuit(c, scope)?;
+        if gate.generation != g {
+            continue;
+        }
+        let probing = gate.probe.as_deref() == Some(id);
+        let fail = if i == 0 {
+            matches!(effect, Effect::Model | Effect::Denied)
+                || (effect == Effect::Suspect && (probing || gate.suspects + 1 >= SUSPECT_LIMIT))
+        } else {
+            effect == Effect::Account
+        };
+        if fail {
+            let n = gate.failures.min(5) as usize;
+            let until = if effect == Effect::Denied {
+                i64::MAX
+            } else {
+                retry_at.max(now + [1, 10, 30, 60, 180, 360][n] * 60_000)
+            };
+            resume = Some(until);
+            c.execute("INSERT INTO token_market_circuits(scope,generation,failures,until_ms,reason,touched_ms)
+                VALUES(?1,1,1,?2,?3,?4) ON CONFLICT(scope) DO UPDATE SET generation=generation+1,failures=failures+1,
+                suspects=0,until_ms=?2,probe=NULL,reason=?3,touched_ms=?4 WHERE generation=?5",params![scope,until,reason,now,g])?;
+            continue;
+        }
+        if i == 0 && effect == Effect::Suspect {
+            c.execute(
+                "INSERT INTO token_market_circuits(scope,suspects,touched_ms) VALUES(?1,1,?2)
+                ON CONFLICT(scope) DO UPDATE SET suspects=suspects+1",
+                params![scope, now],
+            )?;
+        } else if i == 0 && effect == Effect::Success && gate.suspects > 0 {
+            c.execute(
+                "UPDATE token_market_circuits SET suspects=0 WHERE scope=?1",
+                params![scope],
+            )?;
+        } else if (i == 1 && effect == Effect::Busy) || (i == 0 && effect == Effect::Throttled) {
+            let rest_until = if effect == Effect::Throttled {
+                retry_at.clamp(now + BUSY_REST_MS, now + 86_400_000)
+            } else {
+                retry_at.clamp(now + BUSY_REST_MS, now + 60_000)
+            };
+            resume = Some(rest_until);
+            c.execute("INSERT INTO token_market_circuits(scope,until_ms,reason,touched_ms) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(scope) DO UPDATE SET until_ms=?2,reason=?3,touched_ms=?4 WHERE until_ms<?2",
+                params![scope,rest_until,reason,now])?;
+        }
+        if probing {
+            if effect == Effect::Success {
+                c.execute("UPDATE token_market_circuits SET generation=generation+1,failures=0,until_ms=0,probe=NULL,reason='',touched_ms=?3
+                    WHERE scope=?1 AND probe=?2 AND generation=?4",params![scope,id,now,g])?;
+            } else {
+                c.execute("UPDATE token_market_circuits SET probe=NULL,touched_ms=?3 WHERE scope=?1 AND probe=?2 AND generation=?4",params![scope,id,now,g])?;
+            }
+        }
+    }
+    if let Some(until) = resume {
+        c.execute(
+            "UPDATE token_market_attempts SET retry_at_ms=?2 WHERE id=?1",
+            params![id, until],
+        )?;
+    }
+    Ok(())
+}
+
+impl Effect {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Neutral => "neutral",
+            Self::Denied => "denied",
+            Self::Account => "account",
+            Self::Model => "model",
+            Self::Busy => "account_busy",
+            Self::Throttled => "throttled",
+            Self::Grant => "grant",
+            Self::Share => "share",
+            Self::Binding => "binding",
+            Self::Client => "client",
+            Self::Suspect => "suspect",
+        }
+    }
+}

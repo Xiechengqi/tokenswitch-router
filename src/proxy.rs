@@ -4841,7 +4841,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if path.starts_with("/_ctl/") || path == "/_ctl" {
         return simple_response(StatusCode::NOT_FOUND, "not-found");
     }
-    let client_metadata = crate::client_meta::extract_client_metadata(&parts.headers, peer);
+    // A market request is rebuilt in process, without the buyer's headers.
+    let client_metadata = parts
+        .extensions
+        .get::<crate::token_market::Dispatch>()
+        .map(|d| d.origin.clone())
+        .unwrap_or_else(|| crate::client_meta::extract_client_metadata(&parts.headers, peer));
     let user_ip = client_metadata
         .ip
         .clone()
@@ -5554,7 +5559,29 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let mut api_user_email = None;
     let mut api_user_id: Option<String> = None;
     let mut history_scope = None;
-    if !skips_share_edge_auth {
+    // Only the in-process order allocator can construct this extension.
+    // Never accept an HTTP header as a replacement for buyer authorization.
+    let market = parts.extensions.get::<crate::token_market::Dispatch>();
+    if let Some(d) = market {
+        if skips_share_edge_auth
+            || route.is_free_share
+            || route.share_id() != Some(d.share.as_str())
+            || route.installation_id() != Some(d.installation.as_str())
+            || path_and_query != "/v1/responses"
+            || method != axum::http::Method::POST
+        {
+            return simple_response(StatusCode::CONFLICT, "market-binding-changed");
+        }
+        if let Err(err) = state
+            .store
+            .ensure_not_blocked(&d.share, &d.buyer_email)
+            .await
+        {
+            return err.into_response();
+        }
+        api_user_email = Some(d.email.clone());
+        api_user_id = Some(d.buyer.clone());
+    } else if !skips_share_edge_auth {
         if let Some(share_id) = route.share_id.as_deref() {
             let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
                 record_router_auth_failure(&state, &user_ip).await;
@@ -5713,6 +5740,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
     }
     if let Some(share_id) = route.share_id.as_deref()
+        && market.is_none()
         && is_abuse_tracked_api_path(&path)
         && let Some(remaining) = state.share_abuse.ban_remaining(share_id, &user_ip).await
     {
@@ -6019,7 +6047,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .map(mask_token)
         .unwrap_or_else(|| "-".to_string());
     let admission_request_id = (!skips_share_edge_auth && route.is_share()).then(|| {
-        if is_dashboard_test
+        if let Some(d) = market {
+            d.attempt.clone()
+        } else if is_dashboard_test
             && parts
                 .headers
                 .get("x-tokenswitch-image-test")
@@ -6231,6 +6261,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             proxy_request_body_limit(&signed_path_and_query, &state.config.proxy_stream);
         let signed = match crate::ingress_context::sign(
             crate::ingress_context::IngressContext {
+                token_market: market.map(|d| d.context.clone()),
                 protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
                 router_id: state.config.router_id(),
                 route_id,
@@ -6332,7 +6363,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
 
     let debug_capture = match (&live_request_id, &route.share_id, &api_user_email) {
         (Some(id), Some(share), Some(email))
-            if !is_health_check_request && is_text_metric_request(&method, &path) =>
+            if market.is_none()
+                && !is_health_check_request
+                && is_text_metric_request(&method, &path) =>
         {
             let capture = crate::debug_capture::begin(
                 &state.config.data_dir,
@@ -6360,7 +6393,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         _ => Default::default(),
     };
-    let persistent_candidate = share_permit.is_some()
+    let persistent_candidate = market.is_none()
+        && share_permit.is_some()
         && model_route_dispatch.is_none()
         && method == axum::http::Method::POST
         && path == "/v1/responses"
@@ -6373,7 +6407,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         )
         .await;
     let mut header_timeout = model_route_header_timeout(&state, model_route_dispatch.as_ref());
-    if persistent_candidate && let Some(permit) = &share_permit {
+    // A buyer pays per answer, so long reasoning gets the same patience.
+    let slow_market = market.is_some_and(|d| d.slow);
+    if (persistent_candidate || slow_market)
+        && let Some(permit) = &share_permit
+    {
         permit.persistent_reasoning(true);
         header_timeout = header_timeout
             .max(PERSISTENT_START)
@@ -6388,6 +6426,28 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         {
             guard.attempt = Some((dispatch.group, dispatch.number));
         }
+    }
+    if let Some(d) = market {
+        if let Err(e) = crate::token_market::authority::permit(&state, d).await {
+            let reason = e.code();
+            let mut response = e.into_response();
+            if let Some(
+                code @ ("schedule_closed" | "schedule_changed" | "supply_changed" | "clock_skew"),
+            ) = reason
+            {
+                response
+                    .extensions_mut()
+                    .insert(crate::token_market::ScheduleRejected(code));
+            }
+            return response;
+        }
+        if Utc::now().timestamp_millis() >= d.context.expires_at_ms {
+            let mut r = simple_response(StatusCode::CONFLICT, "market permit expired");
+            r.extensions_mut()
+                .insert(crate::token_market::ScheduleRejected("schedule_closed"));
+            return r;
+        }
+        d.sent.store(true, Ordering::Relaxed);
     }
     let upstream = match send_proxy_upstream_request(
         builder.body(body),
@@ -6435,6 +6495,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             return simple_response(StatusCode::SERVICE_UNAVAILABLE, "share-request-cancelled");
         }
         Err(ProxyUpstreamRequestError::Request(err)) => {
+            if let Some(d) = market
+                && err.is_connect()
+            {
+                d.sent.store(false, Ordering::Relaxed);
+            }
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -6501,7 +6566,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .is_some_and(|v| v == "1")
         && upstream_status.is_success()
         && persistent_candidate;
-    if persistent_candidate && let Some(permit) = &share_permit {
+    let confirmed = confirmed || slow_market;
+    if (persistent_candidate || slow_market)
+        && let Some(permit) = &share_permit
+    {
         permit.persistent_reasoning(confirmed);
     }
     let mut response_timeouts = ProxyResponseTimeouts::from(&state.config.proxy_stream);
@@ -6562,7 +6630,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .await;
         }
     }
+    // Share owners can read their ban list, addresses included. A market
+    // buyer must not appear there; the market has its own limits.
     if ingress_rejection.is_none()
+        && market.is_none()
         && is_abuse_tracked_api_path(&path)
         && let Some(share_id) = route.share_id.as_deref()
         && let Some(reason_code) = share_abuse_signal(upstream_status, &response_headers)
@@ -6597,7 +6668,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             }
         }
     }
-    if let Some(response) = ingress_rejection {
+    if let Some(mut response) = ingress_rejection {
+        if market.is_some() {
+            response
+                .extensions_mut()
+                .insert(crate::token_market::IngressRejected);
+        }
         return response;
     }
     let is_event_stream = is_event_stream_response(&response_headers);
@@ -6744,6 +6820,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             user_agent = %user_agent,
             "proxy request completed"
         );
+    }
+    if market.is_some() {
+        response
+            .extensions_mut()
+            .insert(crate::token_market::ClientSignals::read(&response_headers));
+        response
+            .extensions_mut()
+            .insert(crate::token_market::FromClient);
     }
     debug_capture.response(response)
 }
@@ -8785,6 +8869,11 @@ fn simple_response(status: StatusCode, reason: &str) -> Response {
     response
 }
 
+/// For callers outside the proxy that enforce the same address bans.
+pub(crate) fn router_banned_response(remaining: Duration) -> Response {
+    client_banned_response(remaining, "router", None)
+}
+
 fn client_banned_response(
     remaining: Duration,
     scope: &'static str,
@@ -9005,6 +9094,7 @@ async fn with_signed_ingress_context(
     let ingress_body_limit = proxy_request_body_limit(&path_and_query, &state.config.proxy_stream);
     let signed = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
             router_id: state.config.router_id(),
@@ -9282,7 +9372,7 @@ fn is_abuse_tracked_api_path(path: &str) -> bool {
     )
 }
 
-async fn record_router_auth_failure(state: &ServerState, client_ip: &str) {
+pub(crate) async fn record_router_auth_failure(state: &ServerState, client_ip: &str) {
     if let Some(decision) = state.abuse.record_invalid_auth(client_ip).await {
         warn!(
             client_ip,

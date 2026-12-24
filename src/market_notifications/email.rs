@@ -89,6 +89,21 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind.starts_with("token_") {
+        url.set_path("/token-market/");
+        url.query_pairs_mut().append_pair(
+            "view",
+            if field(&item.payload, "role") == Some("provider") {
+                "selling"
+            } else {
+                "usage"
+            },
+        );
+        if let Some(id) = field(&item.payload, "orderId") {
+            url.query_pairs_mut().append_pair("order", id);
+        }
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("client_termination_")
         && let Some(id) = field(&item.payload, "terminationId")
     {
@@ -306,6 +321,30 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "earnings_held" => (
             "Provider earnings on hold",
             "Affected earnings are held while the related issue is reviewed. Review your income records for details.",
+        ),
+        "token_restricted" => (
+            "Token Market earnings on hold",
+            "Open Token Market to review the current status.",
+        ),
+        "token_released" => (
+            "Token Market earnings hold released",
+            "Open Token Market to review the current status.",
+        ),
+        "token_dismissed" => (
+            "Token Market claim dismissed",
+            "Open Token Market to review the current status.",
+        ),
+        "token_refunded" => (
+            "Token Market order refunded",
+            "Open Token Market to review the current status.",
+        ),
+        "token_matured" => (
+            "Token Market claim closed at payout without a ruling",
+            "Open Token Market to review the current status.",
+        ),
+        "token_unlist_failed" => (
+            "New orders stopped, authorization removal needs attention",
+            "Open Token Market to review the current status.",
         ),
         "earnings_released" => (
             "Provider earnings hold released",

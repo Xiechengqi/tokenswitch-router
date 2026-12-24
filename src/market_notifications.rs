@@ -61,6 +61,42 @@ pub(crate) struct NotificationKind {
 
 pub(crate) const KINDS: &[NotificationKind] = &[
     NotificationKind {
+        kind: "token_restricted",
+        mandatory: true,
+        subject_en: "Token Market earnings on hold",
+        subject_zh: "Token 市场订单收益已冻结",
+    },
+    NotificationKind {
+        kind: "token_released",
+        mandatory: true,
+        subject_en: "Token Market earnings hold released",
+        subject_zh: "Token 市场订单收益已解冻",
+    },
+    NotificationKind {
+        kind: "token_dismissed",
+        mandatory: true,
+        subject_en: "Token Market claim dismissed",
+        subject_zh: "Token 市场申诉已驳回",
+    },
+    NotificationKind {
+        kind: "token_refunded",
+        mandatory: true,
+        subject_en: "Token Market order refunded",
+        subject_zh: "Token 市场订单已退款",
+    },
+    NotificationKind {
+        kind: "token_matured",
+        mandatory: true,
+        subject_en: "Token Market claim closed at payout without a ruling",
+        subject_zh: "Token 市场订单到期已到账，申诉未经裁决结案",
+    },
+    NotificationKind {
+        kind: "token_unlist_failed",
+        mandatory: true,
+        subject_en: "New orders stopped, authorization removal needs attention",
+        subject_zh: "Token 市场已停止接单，授权移除需处理",
+    },
+    NotificationKind {
         kind: "voucher_order_updated",
         mandatory: true,
         subject_en: "Voucher order updated",

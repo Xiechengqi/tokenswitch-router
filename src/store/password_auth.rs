@@ -409,6 +409,7 @@ impl AppStore {
         metadata: ClientMetadata,
     ) -> Result<VerifyEmailCodeResponse, AppError> {
         let email = normalize_email(&input.email)?;
+        self.check_non_market_email(&email)?;
         let password = input.password;
         if password.len() > MAX_PASSWORD_BYTES || input.auth_device_id.len() > 100 {
             return Err(invalid_password());

@@ -120,6 +120,11 @@ impl IntoResponse for AppError {
                 code: "client_web_busy",
                 ..
             } => Some(1),
+            AppError::Coded {
+                code: "model_temporarily_unavailable",
+                details,
+                ..
+            } => details["retryAfterSeconds"].as_u64(),
             AppError::RateLimited {
                 retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),

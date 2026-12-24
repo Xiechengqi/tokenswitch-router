@@ -27,6 +27,7 @@ use crate::ServerState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PublicPage {
     Home,
+    TokenMarket,
     ShareMarket,
     ClientMarket,
     Vouchers,
@@ -51,6 +52,11 @@ fn public_page_meta(page: PublicPage) -> PageMeta {
             title: "TokenSwitch — the live network for sharing idle AI token capacity",
             description: "Live view of a TokenSwitch regional router: providers sharing idle Claude, Codex and Gemini subscription capacity, active clients, real-time usage and market activity.",
             heading: "The live TokenSwitch network",
+        },
+        PublicPage::TokenMarket => PageMeta {
+            title: "Token Market | TokenSwitch",
+            description: "Compare metered model prices, current supply and success rates on TokenSwitch.",
+            heading: "Token Market",
         },
         PublicPage::ShareMarket => PageMeta {
             title: "Share Market — rent Claude, Codex and Gemini seats | TokenSwitch",
@@ -82,6 +88,7 @@ fn classify_route(path: &str) -> Option<RouteClass> {
     let trimmed = path.trim_matches('/');
     let class = match trimmed {
         "" => RouteClass::Public(PublicPage::Home),
+        "token-market" => RouteClass::Public(PublicPage::TokenMarket),
         "share-market" => RouteClass::Public(PublicPage::ShareMarket),
         "client-market" => RouteClass::Public(PublicPage::ClientMarket),
         "vouchers" => RouteClass::Public(PublicPage::Vouchers),
@@ -818,6 +825,8 @@ pub(super) async fn seo_document_response(
                     let ld = combined_json_ld(&[organization_json_ld(&origin), ld]);
                     (body, Some(ld))
                 }
+                PublicPage::TokenMarket => (
+                    render_static_body(meta.heading,&["Browse model prices and pay per request. Independent sellers process requests on their devices."]),None),
                 PublicPage::Vouchers => (
                     render_static_body(
                         meta.heading,
@@ -889,6 +898,7 @@ pub(super) fn sitemap_xml(state: &ServerState, host: &str) -> Response {
     let origin = canonical_origin(state, host);
     let pages = [
         "/",
+        "/token-market/",
         "/share-market/",
         "/client-market/",
         "/vouchers/",

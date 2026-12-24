@@ -337,6 +337,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(crate::market_trial_policy::router())
         .merge(crate::client_market_termination::router())
         .merge(crate::market_commission::router())
+        .merge(crate::token_market::control::router())
         .merge(crate::market_wallet_transfers::router())
         .merge(crate::market_earning_conversions::router())
         .merge(crate::market_vouchers::router())
@@ -902,6 +903,16 @@ async fn ip_blacklist_middleware(
     {
         return (StatusCode::NOT_FOUND, "not-found").into_response();
     }
+    if crate::proxy::subdomain_for_host(&request_host(&req), &state.config.tunnel_domain).as_deref()
+        == Some("token")
+    {
+        if let Some(ip) = source_ip_from_request(&req)
+            && state.dynamic.read().await.is_ip_blacklisted(ip)
+        {
+            return (StatusCode::FORBIDDEN, "IP blacklisted").into_response();
+        }
+        return crate::token_market::inference::handle(state, req).await;
+    }
     let is_user_model_api =
         is_user_model_api_host(request_host(&req).as_str(), &state.config.tunnel_domain);
     let is_direct_share_model_api = !is_user_model_api
@@ -996,6 +1007,7 @@ fn source_ip_from_request(req: &Request) -> Option<std::net::IpAddr> {
 
 fn private_control_plane_path(path: &str) -> bool {
     path.starts_with("/v1/admin/")
+        || path.starts_with("/v1/token-market/")
         || path.starts_with("/v1/client-lifecycle/")
         || (path.starts_with("/v1/installations/")
             && ["/shutdown", "/uninstall", "/delist", "/lifecycle/preview"]
@@ -1929,6 +1941,7 @@ async fn client_upgrade_target(
     let owner_email = session_email.trim().to_ascii_lowercase();
     let ingress = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
             router_id: state
@@ -6744,6 +6757,7 @@ mod tests {
             image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
+            market_observed: None,
             usage_estimated: false,
             quota_tokens: None,
             is_streaming: false,
@@ -8559,20 +8573,34 @@ fn validate_admin_model_key(raw: &str) -> Result<String, AppError> {
     Ok(model_key)
 }
 
-async fn update_share_settings_with_email(
+pub(crate) async fn update_share_settings_with_email(
     state: &ServerState,
     share_id: &str,
     current_user_email: &str,
     input: ShareSettingsUpdateRequest,
 ) -> Result<crate::models::ShareSettingsUpdateResponse, AppError> {
+    update_share_with_schedule(state, share_id, current_user_email, input, None).await
+}
+
+pub(crate) async fn update_share_with_schedule(
+    state: &ServerState,
+    share_id: &str,
+    current_user_email: &str,
+    input: ShareSettingsUpdateRequest,
+    schedule: Option<(
+        &crate::models::AuthSession,
+        crate::token_market::schedule::Edit,
+    )>,
+) -> Result<crate::models::ShareSettingsUpdateResponse, AppError> {
     let mut response = state
         .store
-        .create_share_settings_edit_at_revision(
+        .create_edit_with_schedule(
             share_id,
             current_user_email,
             input.patch,
             input.base_config_revision,
             input.operation_id,
+            schedule,
         )
         .await?;
 

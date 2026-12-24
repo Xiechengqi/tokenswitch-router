@@ -52,6 +52,39 @@ pub struct IngressContext {
     pub path_and_query: String,
     pub body_sha256: String,
     pub issued_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_market: Option<TokenMarketContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarketAdmission {
+    pub supplier: String,
+    pub binding: String,
+    pub consent: String,
+    pub verification: Option<i64>,
+    pub valid_until: Option<i64>,
+}
+
+/// Bound to the method, path, attempt, body digest, installation and Share
+/// by the enclosing ingress signature. No buyer email or payment credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TokenMarketContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<MarketAdmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_version: Option<u8>,
+    pub order_id: String,
+    pub buyer_scope: String,
+    pub model: String,
+    pub provider_id: String,
+    pub provider_type: String,
+    pub app: String,
+    pub pool: String,
+    pub config_revision: u64,
+    pub grant_revision: u64,
+    pub expires_at_ms: i64,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -167,6 +200,7 @@ mod tests {
 
     fn context() -> IngressContext {
         IngressContext {
+            token_market: None,
             signature_version: SIGNATURE_VERSION,
             protocol_epoch: PROTOCOL_EPOCH.into(),
             router_id: "router-jp".into(),

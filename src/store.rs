@@ -1047,6 +1047,11 @@ fn build_dashboard_country_aggregation(
 #[derive(Clone)]
 pub struct AppStore {
     pub(crate) catalogs: Arc<catalog::Catalogs>,
+    /// The public Token Market catalog, shared by every visitor for a moment.
+    pub(crate) token_market_catalog:
+        Arc<Mutex<Option<(std::time::Instant, i64, serde_json::Value)>>>,
+    pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
+    pub(crate) token_market_keys: crate::token_market::KeyVault,
     metrics_enabled: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
@@ -1064,6 +1069,7 @@ pub struct AppStore {
     database_health: DatabaseHealthHandle,
     database_sync: DatabaseSyncHandle,
     auth_email_send_locks: Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>,
+    pub(crate) market_email: Arc<String>,
     ip_hash_salt: Arc<String>,
     geo_lookup_base_url: Arc<String>,
     market_fx_rate: Arc<StdRwLock<crate::market_fx::MarketFxSnapshot>>,
@@ -1905,12 +1911,16 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            market_email: Arc::new(crate::token_market::email(&config.tunnel_domain)),
+            token_market_keys: crate::token_market::KeyVault::load(&conn, &config.data_dir)?,
             metrics_enabled: config.metrics.enabled,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            token_market_catalog: Default::default(),
+            token_market_estimates: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -2179,12 +2189,16 @@ impl AppStore {
         let database_health = conn.health_handle();
         let database_sync = conn.sync_handle();
         Ok(Self {
+            market_email: Arc::new("token@localhost".into()),
+            token_market_keys: crate::token_market::KeyVault::for_test(),
             metrics_enabled: true,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            token_market_catalog: Default::default(),
+            token_market_estimates: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -3818,6 +3832,9 @@ impl AppStore {
                 "quotaUnitConversionV1".into(),
                 "shareCapabilityPolicyV1".into(),
                 "shareGrantCapabilitiesV1".into(),
+                "tokenMarketV1".into(),
+                "tokenMarketV2".into(),
+                "tokenMarketSourceV1".into(),
                 "shareTerminationV1".into(),
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
@@ -6891,6 +6908,7 @@ impl AppStore {
         access_token: Option<&str>,
     ) -> Result<BindInstallationOwnerEmailResponse, AppError> {
         let email = normalize_email(&input.email)?;
+        self.check_non_market_email(&email)?;
         let now = Utc::now();
         let payload = BindOwnerEmailSignaturePayload {
             email: &email,
@@ -7060,6 +7078,7 @@ impl AppStore {
     ) -> Result<ChangeInstallationOwnerEmailResponse, AppError> {
         let old_email = normalize_email(&input.old_email)?;
         let new_email = normalize_email(&input.new_email)?;
+        self.check_non_market_email(&new_email)?;
         if old_email == new_email {
             return Err(AppError::BadRequest(
                 "new owner email must be different from current owner email".into(),
@@ -7252,6 +7271,12 @@ impl AppStore {
         Ok(count as usize)
     }
 
+    pub(crate) fn check_non_market_email(&self, email: &str) -> Result<(), AppError> {
+        if self.market_email.eq_ignore_ascii_case(email.trim()) {
+            return Err(AppError::Forbidden("reserved Token Market identity".into()));
+        }
+        Ok(())
+    }
     pub async fn request_email_code(
         &self,
         config: &Config,
@@ -7307,6 +7332,7 @@ impl AppStore {
         metadata: ClientMetadata,
     ) -> Result<RequestEmailCodeResponse, AppError> {
         let email = normalize_email(raw_email)?;
+        self.check_non_market_email(&email)?;
         let send_lock = self
             .auth_email_send_lock(&email, &format!("{source_kind}:{source_id}"))
             .await;
@@ -7497,6 +7523,7 @@ impl AppStore {
         complete: impl FnOnce(&Connection, &str, DateTime<Utc>) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let email = normalize_email(raw_email)?;
+        self.check_non_market_email(&email)?;
         let code = raw_code.trim();
         if code.len() != AUTH_CODE_DIGITS || !code.chars().all(|ch| ch.is_ascii_digit()) {
             log_email_verification_rejection(EmailVerificationRejectionReason::InvalidCode);
@@ -7596,6 +7623,7 @@ impl AppStore {
         current: &AuthSession,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        self.check_non_market_email(&current.email)?;
         if current.refresh_expires_at <= now {
             return Err(AppError::Unauthorized("refresh session expired".into()));
         }
@@ -7883,6 +7911,7 @@ impl AppStore {
         metadata: ClientMetadata,
     ) -> Result<ClientTunnelResponse, AppError> {
         let requested_owner = normalize_email(&tunnel.owner_email)?;
+        self.check_non_market_email(&requested_owner)?;
         let subdomain = normalize_subdomain(&tunnel.subdomain)?;
         ensure_subdomain_allowed(&subdomain)?;
         let now = Utc::now();
@@ -8080,7 +8109,10 @@ impl AppStore {
         let Some(session) = get_session_by_access_hash(&tx, &hash_token(access_token))? else {
             return Ok(None);
         };
-        if session.access_expires_at <= now || session.refresh_expires_at <= now {
+        if session.email == *self.market_email
+            || session.access_expires_at <= now
+            || session.refresh_expires_at <= now
+        {
             return Ok(None);
         }
         record_verified_email_user(&tx, &session.user_id, now)?;
@@ -8117,6 +8149,7 @@ impl AppStore {
         let Some((id, user_id, email, scopes)) = get_user_api_token_by_hash(&conn, hash)? else {
             return Ok(None);
         };
+        self.check_non_market_email(&email)?;
         if !scopes.iter().any(|scope| scope == required_scope) {
             return Err(AppError::Unauthorized(
                 "api token scope is not allowed".into(),
@@ -8139,6 +8172,7 @@ impl AppStore {
         current_user_email: &str,
     ) -> Result<UserApiTokenResponse, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let now = Utc::now();
         let conn = self.conn.lock().await;
         let user = upsert_user_by_email(&conn, &email, now)?;
@@ -8154,6 +8188,7 @@ impl AppStore {
         current_user_email: &str,
     ) -> Result<UserApiTokenResetResponse, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let now = Utc::now();
         let conn = self.conn.lock().await;
         let user = upsert_user_by_email(&conn, &email, now)?;
@@ -8169,6 +8204,7 @@ impl AppStore {
         current_user_email: &str,
     ) -> Result<AuthUser, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let now = Utc::now();
         let conn = self.conn.lock().await;
         upsert_user_by_email(&conn, &email, now)
@@ -8182,6 +8218,7 @@ impl AppStore {
         instance: Option<&str>,
     ) -> Result<crate::model_route_traffic::ModelRouteTrafficSnapshot, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let user = {
             let conn = self.conn.lock().await;
             get_user_by_email(&conn, &email)?
@@ -8204,6 +8241,7 @@ impl AppStore {
         active_subdomains: &HashSet<String>,
     ) -> Result<UserModelRoutingResponse, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let now = Utc::now();
         let conn = self.conn.lock().await;
         let user = upsert_user_by_email(&conn, &email, now)?;
@@ -8253,6 +8291,7 @@ impl AppStore {
         active_subdomains: &HashSet<String>,
     ) -> Result<UserModelRoutingResponse, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let expected_revision = i64::try_from(expected_revision)
             .map_err(|_| AppError::BadRequest("model routing revision is too large".into()))?;
         let routes = normalize_user_model_routes(routes)?;
@@ -9455,6 +9494,7 @@ impl AppStore {
         inflight_by_share: &HashMap<String, usize>,
     ) -> Result<UserSharesResponse, AppError> {
         let email = normalize_email(current_user_email)?;
+        self.check_non_market_email(&email)?;
         let conn = self.conn.lock().await;
         let active_edits = list_active_share_edits(&conn)?;
         let mut shares = Vec::new();
@@ -9572,7 +9612,7 @@ impl AppStore {
                 })
                 .unwrap_or_default()
         };
-        if !can_manage && share.contract_version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
+        if !can_manage && share.contract_version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
         {
             for grant in visible_user_grants.values_mut() {
                 grant
@@ -9600,9 +9640,16 @@ impl AppStore {
             &model_health_status,
         )?;
         let mut view = ShareView {
+            market_verification: crate::token_market::admission::badges(
+                &conn,
+                &self.market_email,
+                health_now.timestamp_millis(),
+            )?
+            .remove(share_id)
+            .filter(|_| !user_blocked),
             codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
-                == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
+                >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
             model_health_status,
             live_model_health_status,
             provider_identity: crate::provider_presentation::identity_for_share(&share),
@@ -9850,6 +9897,11 @@ impl AppStore {
             }
         }
 
+        for (key, g) in &user_grants {
+            if g.active && g.role.starts_with("token_market") {
+                roles.insert(key.clone(), g.role.clone());
+            }
+        }
         let start_dt = window.start_at;
         let start_ts = start_dt.timestamp();
         let start_rfc3339 = start_dt.to_rfc3339();
@@ -10190,7 +10242,9 @@ impl AppStore {
                         now,
                     ),
                     email: grant.email,
-                    role: if grant.role.eq_ignore_ascii_case("owner") {
+                    role: if grant.role.starts_with("token_market") {
+                        grant.role
+                    } else if grant.role.eq_ignore_ascii_case("owner") {
                         "owner".into()
                     } else {
                         "shareto".into()
@@ -12511,6 +12565,29 @@ impl AppStore {
         base_config_revision: Option<u64>,
         operation_id: Option<Uuid>,
     ) -> Result<ShareSettingsUpdateResponse, AppError> {
+        self.create_edit_with_schedule(
+            share_id,
+            current_user_email,
+            patch,
+            base_config_revision,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_edit_with_schedule(
+        &self,
+        share_id: &str,
+        current_user_email: &str,
+        patch: ShareSettingsPatch,
+        base_config_revision: Option<u64>,
+        operation_id: Option<Uuid>,
+        schedule: Option<(
+            &crate::models::AuthSession,
+            crate::token_market::schedule::Edit,
+        )>,
+    ) -> Result<ShareSettingsUpdateResponse, AppError> {
         let current_user_email = normalize_email(current_user_email)?;
         let now = Utc::now();
         let conn = self.conn.lock().await;
@@ -12579,6 +12656,9 @@ impl AppStore {
                 base_config_revision,
                 patch
             ]);
+            if let Some((user, edit)) = &schedule {
+                request = serde_json::json!([request, user.user_id, edit]);
+            }
             request.sort_all_objects();
             hex::encode(Sha256::digest(request.to_string()))
         });
@@ -12610,6 +12690,39 @@ impl AppStore {
             if share_settings_edit_abandoned(&conn, share_id, &id)? {
                 return Err(share_settings_edit_abandoned_error(share_id, &id));
             }
+            if conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM token_market_schedule_versions WHERE operation=?1)",
+                params![id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(AppError::Conflict(
+                    "operation already used for selling hours".into(),
+                ));
+            }
+        }
+        if schedule.is_some()
+            && !patch
+                .user_grant_edits
+                .as_ref()
+                .and_then(|edits| edits.get(self.market_email.as_str()))
+                .is_some_and(|e| e.policy.is_some())
+        {
+            return Err(AppError::BadRequest("market authorization required".into()));
+        }
+        if let Some(e) = patch
+            .user_grant_edits
+            .as_ref()
+            .and_then(|edits| edits.get(self.market_email.as_str()))
+            && e.policy.is_none()
+        {
+            crate::token_market::authority::stop(
+                &conn,
+                share_id,
+                &current_user_email,
+                &self.market_email,
+                e.expected_revision,
+                &id,
+            )?;
         }
         if base_config_revision.is_some_and(|base| base != current_config_revision.max(0) as u64) {
             return Err(AppError::Conflict(
@@ -12627,7 +12740,62 @@ impl AppStore {
             return Err(AppError::Conflict("CAPABILITY_UPGRADE_REQUIRED".into()));
         }
         let mut patch = patch;
-        let grant_policy = version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION;
+        let market = self.market_email.as_str();
+        if patch.user_grants.as_ref().is_some_and(|grants| {
+            grants.iter().any(|(key, g)| {
+                key.eq_ignore_ascii_case(market)
+                    || g.email.eq_ignore_ascii_case(market)
+                    || g.role.starts_with("token_market")
+            }) || existing_user_grants.get(market).is_some_and(|g| g.active)
+        }) || patch
+            .grant_capability_edits
+            .as_ref()
+            .is_some_and(|e| e.contains_key(market))
+        {
+            return Err(AppError::BadRequest(
+                "market authorization requires a text-only incremental grant".into(),
+            ));
+        }
+        if market != "token@localhost"
+            && patch
+                .user_grant_edits
+                .as_ref()
+                .is_some_and(|edits| edits.contains_key("token@localhost"))
+        {
+            return Err(AppError::BadRequest("invalid market address".into()));
+        }
+        let market_edit = patch
+            .user_grant_edits
+            .as_ref()
+            .and_then(|edits| edits.get(market));
+        let market_email = market_edit
+            .filter(|edit| edit.policy.is_some())
+            .map(|_| market.to_owned());
+        if market_email.is_some() {
+            if market_edit
+                .and_then(|e| e.policy.as_ref())
+                .and_then(|p| p.allowed_operations.as_ref())
+                .is_some_and(|ops| !ops.is_empty())
+            {
+                return Err(AppError::BadRequest("TOKEN_MARKET_TEXT_ONLY".into()));
+            }
+            if version < 15 {
+                return Err(AppError::Conflict("TOKEN_MARKET_UPGRADE_REQUIRED".into()));
+            }
+            if owner_email == market
+                || existing_user_grants
+                    .get(market)
+                    .is_some_and(|g| g.active && !g.role.starts_with("token_market"))
+                || conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)",
+                    params![market],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(AppError::Conflict("TOKEN_MARKET_IDENTITY_CONFLICT".into()));
+            }
+        }
+        let grant_policy = version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION;
         if grant_policy {
             if patch.capability_policy.is_some() || patch.grok_media_policy.is_some() {
                 return Err(AppError::Conflict("CAPABILITY_UPGRADE_REQUIRED".into()));
@@ -12703,6 +12871,59 @@ impl AppStore {
                 active.revision, active.status
             )));
         }
+        let consent_tx = if market_email.is_some() {
+            let tx = conn.transaction_with_behavior(crate::db::TransactionBehavior::Immediate)?;
+            crate::token_market::authority::consent(
+                &conn,
+                &installation_id,
+                share_id,
+                &current_user_email,
+                market,
+                &id,
+                existing_user_grants.get(market).is_some_and(|g| g.active),
+            )?;
+            let grant = patch
+                .user_grant_edits
+                .as_ref()
+                .and_then(|edits| edits.get(market))
+                .ok_or_else(|| AppError::BadRequest("missing grant".into()))?;
+            let expires = crate::token_market::schedule::Limits {
+                grant: grant.policy.as_ref().and_then(|p| p.expires_at),
+                share: patch
+                    .expires_at
+                    .as_deref()
+                    .map(|value| {
+                        DateTime::parse_from_rfc3339(value)
+                            .map(|expiry| expiry.timestamp_millis())
+                            .map_err(|_| AppError::BadRequest("invalid Share expiry".into()))
+                    })
+                    .transpose()?,
+            };
+            if let Some((user, draft)) = schedule {
+                let request = crate::token_market::schedule::Update::new(
+                    operation_id
+                        .ok_or_else(|| AppError::BadRequest("operationId required".into()))?,
+                    base_config_revision
+                        .ok_or_else(|| AppError::BadRequest("configRevision required".into()))?,
+                    grant.expected_revision,
+                    draft,
+                );
+                crate::token_market::schedule::stage_grant(
+                    &tx, user, share_id, market, request, expires,
+                )?;
+            } else if !existing_user_grants.get(market).is_some_and(|g| g.active) {
+                crate::token_market::schedule::check_preserved(
+                    &tx,
+                    share_id,
+                    &current_user_email,
+                    market,
+                    expires,
+                )?;
+            }
+            Some(tx)
+        } else {
+            None
+        };
         let revision = next_share_edit_revision(&conn, share_id)?;
         patch.edit_context = Some(crate::models::ShareSettingsEditContext {
             operation_id: id.clone(),
@@ -12713,6 +12934,7 @@ impl AppStore {
                 || patch.capability_consent.is_some())
             .then(|| current_user_email.clone()),
             requires_configured_support: patch.support.as_ref().map(|_| true),
+            token_market_email: market_email,
         });
         let patch_json = serde_json::to_string(&patch).map_err(|e| {
             AppError::Internal(format!("serialize share settings patch failed: {e}"))
@@ -12743,6 +12965,16 @@ impl AppStore {
         }
         let edit = get_share_edit_by_id(&conn, &id)?
             .ok_or_else(|| AppError::Internal("created share edit is missing".into()))?;
+        consent_tx.map(|tx| tx.commit()).transpose()?;
+        drop(conn);
+        if edit
+            .patch
+            .edit_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.token_market_email.is_some())
+        {
+            *self.token_market_catalog.lock().await = None;
+        }
         Ok(ShareSettingsUpdateResponse {
             ok: true,
             edit,
@@ -12941,6 +13173,7 @@ impl AppStore {
                 "share edit was no longer pending".into(),
             ));
         }
+        crate::token_market::schedule::acknowledge(&tx, &edit, &self.market_email)?;
         crate::share_market::handle_control_edit_ack_with_effect(
             &tx,
             edit_id,
@@ -12955,6 +13188,15 @@ impl AppStore {
             &now.to_rfc3339(),
         )?;
         tx.commit().map_err(map_share_constraint_error)?;
+        drop(conn);
+        if edit
+            .patch
+            .user_grant_edits
+            .as_ref()
+            .is_some_and(|edits| edits.contains_key(self.market_email.as_str()))
+        {
+            *self.token_market_catalog.lock().await = None;
+        }
         Ok(())
     }
 
@@ -13423,6 +13665,9 @@ impl AppStore {
                 ));
             }
         }
+        if changed == 1 && status == "applied" {
+            crate::token_market::schedule::acknowledge(&tx, &edit, &self.market_email)?;
+        }
         crate::share_market::handle_control_edit_ack_with_effect(
             &tx,
             &ack_edit_id,
@@ -13443,6 +13688,15 @@ impl AppStore {
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit share edit ack failed: {error}"))
         })?;
+        drop(conn);
+        if edit
+            .patch
+            .user_grant_edits
+            .as_ref()
+            .is_some_and(|edits| edits.contains_key(self.market_email.as_str()))
+        {
+            *self.token_market_catalog.lock().await = None;
+        }
         Ok(())
     }
 
@@ -13744,6 +13998,7 @@ impl AppStore {
             installations,
             shares,
             denied,
+            verification_badges,
             active_edits_by_share,
             health_by_share,
             health_timeline_by_share,
@@ -13803,6 +14058,11 @@ impl AppStore {
                 list_installations(&conn)?,
                 shares,
                 share_protection::denied_shares(&conn, viewer_email)?,
+                crate::token_market::admission::badges(
+                    &conn,
+                    &self.market_email,
+                    now.timestamp_millis(),
+                )?,
                 list_active_share_edits(&conn)?,
                 list_health_checks(&conn, 10)?,
                 list_share_health_timeline_24h(&conn, now)?,
@@ -14081,7 +14341,7 @@ impl AppStore {
                         .unwrap_or_default()
                 };
                 if !can_manage
-                    && share.contract_version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
+                    && share.contract_version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
                 {
                     for grant in visible_user_grants.values_mut() {
                         grant
@@ -14101,11 +14361,15 @@ impl AppStore {
                     _ => share.owner_email.clone(),
                 };
                 let mut view = ShareView {
+                    market_verification: verification_badges
+                        .get(&share.share_id)
+                        .filter(|_| !user_blocked)
+                        .cloned(),
                     codex_image_test_model: share
                         .app_providers
                         .codex_image_test_model(&share.bindings),
                     grant_capability_policy: share.contract_version
-                        == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
+                        >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
                     live_model_health_status: live_model_health_status_by_share
                         .get(&share.share_id)
                         .cloned()
@@ -17639,7 +17903,7 @@ fn normalize_share_descriptor_fields(share: &mut ShareDescriptor) -> Result<(), 
     share.token_limit = normalize_share_limit_value(share.token_limit);
     for grant in share.user_grants.values() {
         validate_share_user_policy(&grant.policy, Utc::now().timestamp_millis())?;
-        if share.contract_version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION {
+        if share.contract_version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION {
             let operations = grant.effective_operations.as_deref().ok_or_else(|| {
                 AppError::BadRequest("v14 grant must project effectiveOperations".into())
             })?;
@@ -19112,6 +19376,7 @@ fn upsert_share_tx(
     )
     .map_err(map_share_constraint_error)?;
     if share_changed > 0 {
+        crate::token_market::admission::publish(conn, installation_id, &share)?;
         model_filters::publish_descriptor(conn, &share)?;
         conn.execute(
             "UPDATE shares SET capability_policy_json=?2 WHERE share_id=?1",
@@ -19789,6 +20054,7 @@ fn upsert_share_request_log_tx(
     installation_id: &str,
     log: ShareRequestLogEntry,
 ) -> Result<bool, AppError> {
+    crate::token_market::record_receipt(conn, installation_id, &log)?;
     let (client_family, client_version) =
         crate::models::reported_client_identity(&log.client_family, &log.client_version);
     let (cache_creation_5m_tokens, cache_creation_1h_tokens) =
@@ -24078,6 +24344,7 @@ mod token_period_window_tests {
                 image_summary: None,
                 service_terminal: None,
                 cache_usage_observed: true,
+                market_observed: None,
                 usage_estimated: false,
                 quota_tokens: Some(quota_tokens),
                 is_streaming: false,
@@ -24153,7 +24420,7 @@ fn quota_window_key(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) ->
     }
 }
 
-fn grant_quota_window(
+pub(crate) fn grant_quota_window(
     grant: &ShareUserGrant,
     now: DateTime<Utc>,
 ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), AppError> {
@@ -24169,7 +24436,7 @@ fn grant_quota_window(
     ))
 }
 
-fn authoritative_share_user_tokens(
+pub(crate) fn authoritative_share_user_tokens(
     grant: &ShareUserGrant,
     window_start: Option<&DateTime<Utc>>,
 ) -> u64 {
@@ -24857,15 +25124,46 @@ fn authoritative_share_usage_by_app(
 }
 
 fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    matching_shares(conn, None, None)
+}
+
+pub(crate) fn matching_shares(
+    conn: &Connection,
+    owner: Option<&str>,
+    market: Option<&str>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    select_shares(conn, owner, market, None)
+}
+
+pub(crate) fn matching_share(
+    conn: &Connection,
+    share: &str,
+    market: &str,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    select_shares(conn, None, Some(market), Some(share))
+}
+
+pub(crate) fn select_shares(
+    conn: &Connection,
+    owner: Option<&str>,
+    market: Option<&str>,
+    share: Option<&str>,
+) -> Result<Vec<(String, ShareDescriptor)>, AppError> {
+    // A send permit must only deserialize the one selected Share.
+    let filter = if share.is_some() {
+        "s.share_id=?3"
+    } else {
+        "?3 IS NULL"
+    };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.installation_id, s.share_id, s.share_name, s.description,
                     COALESCE(s.subdomain, '-'), s.app_type, s.provider_id, s.owner_email,
                     s.enabled_claude, s.enabled_codex, s.enabled_gemini,
                     s.token_limit, s.parallel_limit, s.tokens_used, s.requests_count,
                     s.share_status, s.created_at, s.expires_at, s.upstream_provider_json,
                     s.app_runtimes_json, s.app_providers_json, s.bindings_json,
-                    s.config_revision, COALESCE(s.user_grants_json, '{}'),
+                    s.config_revision, COALESCE(s.user_grants_json, '{{}}'),
                     COALESCE(s.supported_user_token_periods_json, '[]'), s.capacity_pool_id,
                     s.descriptor_generation, s.descriptor_fingerprint,
                     COALESCE(s.auto_start, 0), COALESCE(s.allow_personal_credits, 0),
@@ -24876,19 +25174,26 @@ fn list_shares(conn: &Connection) -> Result<Vec<(String, ShareDescriptor)>, AppE
                     COALESCE(s.grok_image_edit_enabled, 0),
                     COALESCE(s.grok_video_generation_enabled, 0), s.market_entitlements_json,
                     s.termination_archive_since_ms, s.capability_policy_json, s.share_access_policy_version,
-                    s.configured_support_json, s.personal_only
+                    s.configured_support_json, s.personal_only, s.market_source_json
              FROM shares s
              INNER JOIN installations i ON i.id = s.installation_id
              WHERE i.lifecycle = 'active'
                AND i.client_activated_at IS NOT NULL
+               AND (?1 IS NULL OR s.owner_email=?1 COLLATE NOCASE)
+               AND (?2 IS NULL OR (s.share_access_policy_version>=15 AND s.enabled_codex=1
+                    AND instr(s.user_grants_json,?2)>0))
+               AND {filter}
              ORDER BY s.share_name ASC",
-        )
+        ))
         .map_err(|e| AppError::Internal(format!("prepare shares failed: {e}")))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![owner, market, share], |row| {
             Ok((
                 row.get(0)?,
                 ShareDescriptor {
+                    market_source: row
+                        .get::<_, Option<String>>(43)?
+                        .and_then(|v| serde_json::from_str(&v).ok()),
                     personal_only: row.get(42)?,
                     termination_archive_since_ms: row.get(38)?,
                     capability_policy: row
@@ -25048,7 +25353,7 @@ fn get_dashboard_active_share_edit(
     .map_err(|e| AppError::Internal(format!("query dashboard active share edit failed: {e}")))
 }
 
-fn get_active_share_edit(
+pub(crate) fn get_active_share_edit(
     conn: &Connection,
     share_id: &str,
 ) -> Result<Option<ShareEditView>, AppError> {
@@ -25065,7 +25370,10 @@ fn get_active_share_edit(
     .map_err(|e| AppError::Internal(format!("query active share edit failed: {e}")))
 }
 
-fn get_share_edit_by_id(conn: &Connection, id: &str) -> Result<Option<ShareEditView>, AppError> {
+pub(crate) fn get_share_edit_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<ShareEditView>, AppError> {
     conn.query_row(
         "SELECT id, share_id, installation_id, revision, status, patch_json, created_by_email, created_at, updated_at, applied_at, error_message
          FROM share_edit_requests
@@ -25219,7 +25527,7 @@ fn validate_settings_receipt(
 /// honored the whole patch. The server uses this to refuse writing a partial
 /// application (the historical client bug where an owner transfer dropped the demoted
 /// owner from `shareto`) instead of silently persisting it.
-fn validate_returned_share_against_patch(
+pub(crate) fn validate_returned_share_against_patch(
     patch: &ShareSettingsPatch,
     share: &ShareDescriptor,
 ) -> Result<(), &'static str> {
@@ -25230,7 +25538,7 @@ fn validate_returned_share_against_patch(
             .map(|pending| &pending.policy)
             .unwrap_or(&grant.policy)
             .clone();
-        if share.contract_version == crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
+        if share.contract_version >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
             && grant.manager != crate::models::ShareGrantManager::RouterShareMarket
         {
             policy.allowed_operations = None;
@@ -25244,6 +25552,12 @@ fn validate_returned_share_against_patch(
                 (None, None) => {}
                 (Some(policy), Some(grant))
                     if quota_terms(grant) == *policy
+                        && (patch
+                            .edit_context
+                            .as_ref()
+                            .and_then(|x| x.token_market_email.as_ref())
+                            != Some(email)
+                            || (grant.role == "token_market" && share.contract_version >= 15))
                         && grant.manager != crate::models::ShareGrantManager::RouterShareMarket
                         && grant.revision >= edit.expected_revision => {}
                 _ => return Err("userGrantEdits"),
@@ -25342,7 +25656,7 @@ fn validate_returned_share_against_patch(
         }
     }
     if let Some(edits) = &patch.grant_capability_edits {
-        if share.contract_version != crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
+        if share.contract_version < crate::models::GRANT_CAPABILITY_CONTRACT_VERSION
             || edits.iter().any(|(email, edit)| {
                 share.user_grants.get(email).is_none_or(|grant| {
                     !grant.active
@@ -25580,7 +25894,7 @@ fn normalize_share_settings_patch(
     }
     if let Some(edits) = patch.user_grant_edits.as_ref() {
         for (email, edit) in edits {
-            if normalize_email(email)? != *email {
+            if email != "token@localhost" && normalize_email(email)? != *email {
                 return Err(AppError::BadRequest(
                     "userGrantEdits keys must be normalized emails".into(),
                 ));
@@ -27768,6 +28082,7 @@ fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<Shar
         video_resolution: row.get(42)?,
         video_aspect_ratio: row.get(43)?,
         cache_usage_observed: row.get::<_, i64>(44)? != 0,
+        market_observed: None,
         cache_creation_5m_tokens: row.get::<_, Option<i64>>(50)?.map(|v| v as u32),
         cache_creation_1h_tokens: row.get::<_, Option<i64>>(51)?.map(|v| v as u32),
         service_terminal: row
@@ -28951,8 +29266,15 @@ fn rebind_share_user_grants_to_owner(
         } else {
             grant.email.as_str()
         };
-        let email = normalize_email(source_email)?;
+        let email = if source_email == "token@localhost" && grant.role.starts_with("token_market") {
+            source_email.to_owned()
+        } else {
+            normalize_email(source_email)?
+        };
         grant.email = email.clone();
+        if grant.role == "token_market" && previous_owner.is_some() {
+            grant.role = "token_market_paused".into();
+        }
         if email == new_owner {
             grant.role = "owner".to_string();
             grant.active = true;
@@ -30257,6 +30579,31 @@ fn verify_detached_signature(
     verifying_key
         .verify(payload, &signature)
         .map_err(|_| AppError::Unauthorized("signature verification failed".into()))
+}
+
+pub(crate) fn verify_market_supply(
+    c: &Connection,
+    input: &SharePendingEditsRequest,
+) -> Result<(), AppError> {
+    if input.share_ids.len() != 1 || input.configured_support.is_some() {
+        return Err(AppError::BadRequest("one Share required".into()));
+    }
+    let installation = get_installation(c, &input.installation_id)?
+        .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
+    let payload = SharePendingEditsPayload {
+        share_ids: input.share_ids.clone(),
+        configured_support: None,
+    };
+    verify_signed_share_request(
+        c,
+        &installation.public_key,
+        &input.installation_id,
+        "token_market_supply",
+        &payload,
+        input.timestamp_ms,
+        &input.nonce,
+        &input.signature,
+    )
 }
 
 fn verify_signed_share_request<T: Serialize>(
@@ -40007,6 +40354,7 @@ pub(crate) mod tests {
             test_share_host(subdomain)
         };
         ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -41221,6 +41569,7 @@ pub(crate) mod tests {
             image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
+            market_observed: None,
             usage_estimated: false,
             quota_tokens: None,
             is_streaming: false,
@@ -49254,6 +49603,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn token_market_reserves_the_canonical_email_even_for_existing_sessions() {
+        let (store, config) = setup_store("token-market-reserved-account").await;
+        let email = store.market_email.as_str();
+        assert!(
+            store
+                .ensure_user_by_email(&email.to_ascii_uppercase())
+                .await
+                .is_err()
+        );
+        assert!(store.get_default_api_token(email).await.is_err());
+        let now = Utc::now();
+        {
+            let c = store.conn.lock().await;
+            let user = upsert_user_by_email(&c, email, now).unwrap();
+            persist_session(
+                &c,
+                &AuthSession {
+                    financial_proof_id: None,
+                    session_id: "historical".into(),
+                    user_id: user.id,
+                    email: user.email,
+                    auth_source_kind: AUTH_SOURCE_AUTH_DEVICE.into(),
+                    auth_source_id: "old-browser".into(),
+                    access_token_hash: hash_token("old-access"),
+                    refresh_token_hash: hash_token("old-refresh"),
+                    access_expires_at: now + Duration::hours(1),
+                    refresh_expires_at: now + Duration::days(1),
+                    created_at: now,
+                    last_used_at: now,
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .resolve_session_by_access_token("old-access")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .refresh_session(
+                    &config,
+                    RefreshSessionRequest {
+                        refresh_token: "old-refresh".into()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
     async fn email_session_resolution_and_refresh_restore_verification_without_another_otp() {
         let (store, config) = setup_store("email-session-verification-repair").await;
         let now = Utc::now();
@@ -54974,6 +55378,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -55076,6 +55481,7 @@ pub(crate) mod tests {
         assert!(replay_err.to_string().contains("nonce already used"));
 
         let tampered_share = ShareDescriptor {
+            market_source: None,
             termination_archive_since_ms: None,
             subdomain: test_share_host("tampered"),
             ..share
@@ -55885,6 +56291,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -55989,6 +56396,7 @@ pub(crate) mod tests {
         let signing_key = insert_signed_installation(&store, "inst-mismatch").await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -56089,6 +56497,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -56226,6 +56635,7 @@ pub(crate) mod tests {
         }
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -56506,6 +56916,7 @@ pub(crate) mod tests {
         insert_share(&store, "inst-same", "share-old", &reused_host, "paused").await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -56625,6 +57036,7 @@ pub(crate) mod tests {
         .await;
 
         let share = ShareDescriptor {
+            market_source: None,
             personal_only: None,
             capability_policy: None,
             termination_archive_since_ms: None,
@@ -56736,6 +57148,7 @@ pub(crate) mod tests {
         let tampered_ops = vec![ShareSyncOperation {
             kind: "upsert".into(),
             share: Some(ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 share_name: "Batch Share Tampered".into(),
                 ..share
@@ -56755,6 +57168,7 @@ pub(crate) mod tests {
                         &vec![ShareSyncOperation {
                             kind: "upsert".into(),
                             share: Some(ShareDescriptor {
+                                market_source: None,
                                 termination_archive_since_ms: None,
                                 share_name: "Different".into(),
                                 ..tampered_ops[0].share.clone().expect("share")
@@ -58762,6 +59176,7 @@ pub(crate) mod tests {
                     image_summary: None,
                     service_terminal: None,
                     cache_usage_observed: true,
+                    market_observed: None,
                     usage_estimated: false,
                     quota_tokens: None,
                     is_streaming: false,
@@ -58958,6 +59373,7 @@ pub(crate) mod tests {
             image_summary: None,
             service_terminal: None,
             cache_usage_observed: true,
+            market_observed: None,
             usage_estimated: false,
             quota_tokens: Some(30),
             is_streaming: true,

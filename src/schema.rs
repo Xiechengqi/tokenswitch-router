@@ -589,6 +589,23 @@ const MIGRATIONS: &[(i64, &str)] = &[
         183,
         include_str!("../schema/0183_router_browser_accounts.sql"),
     ),
+    (184, include_str!("../schema/0184_token_market_reviews.sql")),
+    (
+        185,
+        include_str!("../schema/0185_token_market_evidence.sql"),
+    ),
+    (
+        186,
+        include_str!("../schema/0186_token_market_authority.sql"),
+    ),
+    (
+        187,
+        include_str!("../schema/0187_token_market_schedules.sql"),
+    ),
+    (
+        188,
+        include_str!("../schema/0188_token_market_admission.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1502,7 +1519,11 @@ mod tests {
     // Migration 181 stores Client capacity observations and anonymous refusal counts.
     // Migration 182 separates policy feedback from counted violations.
     // Migration 183 stores device-bound Router browser accounts.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 378;
+    // Migration 184 adds order review, restrictions and action receipts.
+    // Migration 185 adds contracts, immutable usage evidence and exceptions.
+    // Migration 186 adds cancellation intents, supply stops and stop operation receipts.
+    // Migration 188 adds private approvals, receipts and the source epoch.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 392;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -7097,6 +7118,67 @@ mod tests {
         // Migration 142 completes the cutover when C2C retires. The legacy
         // voucher switch columns stay 0; nothing reads them any more.
         assert_eq!(conn.query_row("SELECT cutover*10+issuing+trading+exporting+(SELECT COUNT(*) FROM market_voucher_cards) FROM market_voucher_policy",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    }
+
+    #[test]
+    fn migration_184_preserves_unknown_holds_and_queues_old_claims_without_posting() {
+        use crate::market_wallet as wallet;
+        let c = memory_connection();
+        install_schema_through(&c, 181);
+        let at = "2026-12-23T00:00:00Z";
+        wallet::credit_verified_topup_tx(&c, "b", "receipt", 100, "proof", at).unwrap();
+        // Deliberately incomplete historical evidence must never cause a
+        // payment or silently close a claim as part of a schema migration.
+        for (i, payout) in ["disputed", "credited", "refunded", "pending"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("legacy-{i}");
+            let h = wallet::reserve_wallet_tx(
+                &c,
+                "b",
+                "token_order",
+                &id,
+                "generation",
+                864000,
+                None,
+                at,
+            )
+            .unwrap();
+            wallet::release_hold_tx(&c, &h, at).unwrap();
+            c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
+                status,seller,input_estimate,input_cap,output_cap,reserve_units,settlement_seq,settled_ms,paid_units,due_units,unlock_ms,payout)
+                VALUES(?1,'b','web',?1,'req','m','{}',?2,1,10,'success','s',0,1,1,864000,?3,2,10,10,3,?4)",
+                params![id,h,i as i64+1,payout]).unwrap();
+            c.execute("INSERT INTO token_market_claims(order_id,buyer,reason,created_ms) VALUES(?1,'b','old claim',2)",params![id]).unwrap();
+        }
+        let before = wallet::wallet_snapshot_tx(&c, "b").unwrap();
+        apply(&c).unwrap();
+        apply(&c).unwrap();
+        let after = wallet::wallet_snapshot_tx(&c, "b").unwrap();
+        assert_eq!(
+            (before.available_units, before.held_units),
+            (after.available_units, after.held_units)
+        );
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            n(
+                "SELECT count(*) FROM token_market_restrictions WHERE kind='legacy' AND released_ms IS NULL AND order_id='legacy-0'"
+            ),
+            1
+        );
+        assert_eq!(
+            n(
+                "SELECT count(*) FROM token_market_reviews WHERE valid IS NULL AND order_id IN ('legacy-1','legacy-2')"
+            ),
+            2
+        );
+        assert_eq!(n("SELECT count(*) FROM token_market_review_queue"), 4);
+        assert_eq!(
+            n("SELECT count(*) FROM token_market_claims WHERE resolution IS NULL"),
+            4
+        );
+        assert_eq!(n("SELECT count(*) FROM token_market_contracts"), 0);
     }
 
     #[test]

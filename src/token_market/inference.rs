@@ -1,0 +1,1802 @@
+use super::*;
+use crate::{
+    ServerState, market_finance_auth as auth,
+    models::{AuthSession, ClientMetadata},
+};
+use axum::{
+    Json,
+    body::{Body, Bytes},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use billing::Outcome;
+use futures_util::StreamExt;
+use scheduler::{Attempt, Effect, Session};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, LazyLock, Mutex, atomic::AtomicBool, atomic::Ordering},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_INPUT: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+/// How long to wait for EOF after a terminal. Some upstreams never close.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// How long to look for the end of an answer its buyer already has.
+const DRAIN_LIMIT: Duration = Duration::from_secs(60);
+/// Stops arrive in memory. The database only covers a lost notification.
+const STOP_POLL_MS: i64 = 5_000;
+
+/// Generations running in this process, by order.
+static RUNNING: LazyLock<Mutex<HashMap<String, CancellationToken>>> = LazyLock::new(Mutex::default);
+
+/// Wake the generation after its cancellation has been committed.
+pub(super) fn notify_stop(order: &str) {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(token) = running.get(order) {
+        token.cancel()
+    }
+}
+#[derive(Clone)]
+pub(super) struct Buyer {
+    uid: String,
+    email: String,
+    pub(super) key: String,
+    /// Key IDs survive rotation. Recheck the presented secret after body
+    /// upload, and before any new attempt made on behalf of this request.
+    key_hash: Option<String>,
+    session: Option<AuthSession>,
+}
+
+fn unauthorized() -> AppError {
+    AppError::Unauthorized("A dedicated Token Market API key is required".into())
+}
+
+fn principal(c: &Connection, vault: &KeyVault, h: &HeaderMap) -> Result<Buyer> {
+    let raw = auth::bearer_token(h)
+        .filter(|v| v.starts_with("tm_live_") && v.len() <= 128)
+        .ok_or_else(unauthorized)?;
+    let digest = hash(raw);
+    let (uid, email, key, legacy) = c
+        .query_row(
+            "SELECT u.id,u.email_normalized,k.id,s.key_id IS NULL
+         FROM token_market_keys k JOIN users u ON u.id=k.buyer
+         LEFT JOIN token_market_key_secrets s ON s.key_id=k.id
+         WHERE k.key_hash=?1 AND k.revoked_ms IS NULL AND u.status='active'
+           AND u.auth_version=k.auth_version AND u.email_verified_at IS NOT NULL",
+            params![digest],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(unauthorized)?;
+    // A pre-0180 digest cannot be displayed until its owner next uses the
+    // original Key. Never disrupt an otherwise valid call on a storage error.
+    if legacy && vault.save(c, &uid, &key, raw).is_err() {
+        tracing::warn!("could not upgrade a legacy Token Market API key");
+    }
+    Ok(Buyer {
+        uid,
+        email,
+        key,
+        key_hash: Some(digest),
+        session: None,
+    })
+}
+
+pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
+    if let Some(s) = &b.session {
+        return auth::require_live_session_tx(c, s, &time(ts)?);
+    }
+    let live:bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_market_keys k JOIN users u ON u.id=k.buyer
+         WHERE k.id=?1 AND k.buyer=?2 AND k.key_hash=?3 AND k.revoked_ms IS NULL
+           AND k.auth_version=u.auth_version AND u.status='active' AND u.email_verified_at IS NOT NULL)",
+        params![b.key,b.uid,b.key_hash],
+        |r|r.get(0),
+    )?;
+    if !live {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
+    let mut r = match api(state, req).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    };
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    r
+}
+
+async fn api(state: ServerState, req: Request) -> Result<Response> {
+    let (parts, body) = req.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(invalid("query parameters are not supported"));
+    }
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|p| p.0)
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let origin = crate::client_meta::extract_client_metadata(&parts.headers, peer);
+    let ip = origin.ip.clone().unwrap_or_else(|| peer.ip().to_string());
+    if let Some(remaining) = state.abuse.ban_remaining(&ip).await {
+        return Ok(crate::proxy::router_banned_response(remaining));
+    }
+    let buyer = principal(
+        &*state.store.conn.lock().await,
+        &state.store.token_market_keys,
+        &parts.headers,
+    );
+    if matches!(buyer, Err(AppError::Unauthorized(_))) {
+        crate::proxy::record_router_auth_failure(&state, &ip).await;
+    }
+    let b = buyer?;
+    state.store.check_non_market_email(&b.email)?;
+    // SDKs disagree about whether a base URL ends in /v1. Accept both.
+    let path = parts.uri.path();
+    let path = path
+        .strip_prefix("/v1")
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(path);
+    if parts.method == Method::GET && path == "/models" {
+        let c = state.store.conn.lock().await;
+        verify(&c, &b, now())?;
+        let rules = keys::usable_tx(&c, &b.key, now())?;
+        let models = supply::products(&c)?
+            .into_iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| keys::Scope::narrow(rules.scope.as_ref(), p))
+            .filter(|p| {
+                supply::terms(&c, &state.store, p, now())
+                    .is_ok_and(|t| rules.cap().is_none_or(|m| t.coefficient_ppm <= m))
+            })
+            .map(|p| json!({"object":"model","id":p.model,"owned_by":"tokenswitch"}))
+            .collect::<Vec<_>>();
+        return Ok(Json(json!({"object":"list","data":models})).into_response());
+    }
+    if let Some(action) = path.strip_prefix("/intents/")
+        && parts.method == Method::POST
+    {
+        let c = state.store.conn.lock().await;
+        let data = atomic(&c, |c| {
+            let ts = now();
+            verify(c, &b, ts)?;
+            intent_tx(c, &parts.headers, &b.uid, &b.key, action, ts)
+        })?;
+        wake(&data);
+        return Ok(Json(data).into_response());
+    }
+    if let Some(rest) = path.strip_prefix("/orders/") {
+        let c = state.store.conn.lock().await;
+        if let Some(id) = rest.strip_suffix("/cancel")
+            && parts.method == Method::POST
+        {
+            let result = atomic(&c, |c| {
+                let ts = now();
+                verify(c, &b, ts)?;
+                cancel_report(c, &b.uid, Some(&b.key), id, ts)
+            })?;
+            wake(&result);
+            return Ok(Json(result).into_response());
+        }
+        if parts.method == Method::GET {
+            verify(&c, &b, now())?;
+            let v=c.query_row("SELECT id,status,reason,paid_units FROM token_market_orders WHERE buyer=?1 AND id=?2 AND key_id=?3",
+                params![b.uid,rest,b.key],|r|Ok(json!({"orderId":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"reason":r.get::<_,Option<String>>(2)?,"paidUnits":r.get::<_,i64>(3)?.to_string()})))
+                .optional()?.ok_or_else(||AppError::NotFound("order not found".into()))?;
+            return Ok(Json(v).into_response());
+        }
+    }
+    if parts.method != Method::POST || path != "/responses" {
+        return Err(AppError::NotFound(
+            "unsupported Token Market endpoint".into(),
+        ));
+    }
+    if parts.headers.contains_key(header::CONTENT_ENCODING) {
+        return Err(invalid("compressed inputs are not supported"));
+    }
+    let raw = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(body, MAX_INPUT),
+    )
+    .await
+    .map_err(|_| invalid("input timeout"))?
+    .map_err(|_| invalid("maximum input is 2 MiB"))?;
+    execute(state, b, peer, origin, &parts.headers, raw, None).await
+}
+
+pub(super) async fn preview(
+    state: ServerState,
+    session: AuthSession,
+    peer: SocketAddr,
+    h: HeaderMap,
+    body: Bytes,
+    supplier: Option<String>,
+) -> Result<Response> {
+    let b = Buyer {
+        uid: session.user_id.clone(),
+        email: session.email.clone(),
+        key: "web".into(),
+        key_hash: None,
+        session: Some(session),
+    };
+    let origin = crate::client_meta::extract_client_metadata(&h, peer);
+    let scope = supplier.map(keys::Scope::supplier);
+    execute(state, b, peer, origin, &h, body, scope).await
+}
+
+fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>> {
+    if h.get_all(name).iter().count() > 1 {
+        return Err(invalid("ambiguous request identifier"));
+    }
+    h.get(name)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|v| !v.trim().is_empty() && v.len() <= 200)
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("invalid request identifier"))
+        })
+        .transpose()
+}
+
+// A request may wait once. Take no SQL locks, probe or transaction across
+// this sleep. A full queue falls back immediately to normal price selection.
+static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+static QUEUED: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(Mutex::default);
+
+struct Waiter<'a> {
+    buyer: &'a str,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+impl<'a> Waiter<'a> {
+    fn acquire(buyer: &'a str) -> Option<Self> {
+        let permit = WAITERS.try_acquire().ok()?;
+        let mut counts = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = counts.entry(buyer.to_owned()).or_default();
+        if *n >= 4 {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            buyer,
+            _permit: permit,
+        })
+    }
+}
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut counts = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = counts.get_mut(self.buyer) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(self.buyer);
+            }
+        }
+    }
+}
+
+fn wait_budget(deadline: i64) -> i64 {
+    let ms = std::env::var("TOKENSWITCH_TOKEN_MARKET_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(200)
+        .clamp(0, 500);
+    if deadline - now() > ms + 1000 { ms } else { 0 }
+}
+fn traffic(request: &request::Request) -> &'static str {
+    if !request.stream {
+        "buffered"
+    } else if request.slow {
+        "reasoning"
+    } else {
+        "stream"
+    }
+}
+async fn capacity_wait(buyer: &str, ms: i64) -> i64 {
+    let Some(_waiter) = Waiter::acquire(buyer) else {
+        return 0;
+    };
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    start.elapsed().as_millis() as i64
+}
+enum Admission {
+    Replay(Value),
+    New(Box<Attempt>, String, Option<keys::Scope>),
+}
+async fn execute(
+    state: ServerState,
+    b: Buyer,
+    peer: SocketAddr,
+    origin: ClientMetadata,
+    h: &HeaderMap,
+    raw: Bytes,
+    scope: Option<keys::Scope>,
+) -> Result<Response> {
+    if raw.len() > MAX_INPUT {
+        return Err(invalid("maximum input is 2 MiB"));
+    }
+    let request = request::parse(&raw)?;
+    let model = request.model.clone();
+    let mut session = None;
+    for name in [
+        "session_id",
+        "session-id",
+        "x-session-id",
+        "conversation_id",
+    ] {
+        session = session.or(header_text(h, name)?);
+    }
+    let session = session
+        .or(request.session.clone())
+        .map(|s| hash(json!([b.uid, b.key, model, s]).to_string()));
+    // Two keys may serve unrelated programs that pick the same value.
+    let idem = header_text(h, "idempotency-key")?.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let idem = hash(json!([b.key, idem]).to_string());
+    let fingerprint = if let Some(selected) = &scope {
+        hash(json!([model, hash(&raw), session, selected]).to_string())
+    } else {
+        hash(json!([model, hash(&raw), session]).to_string())
+    };
+    let start = now();
+    let deadline = start
+        + 1000
+            * (state
+                .config
+                .proxy_stream
+                .max_request_lifetime_secs
+                .clamp(30, 1800) as i64);
+    let mut allowed = scope;
+    let mut ceiling = None;
+    let mut budget = wait_budget(deadline);
+    let mut waited_ms = 0;
+    let admitted = loop {
+        let snapshot = supply::Snapshot::new(&state).await;
+        let queued = std::time::Instant::now();
+        let result = {
+            let c = state.store.conn.lock().await;
+            let locked = std::time::Instant::now();
+            let mut candidates = 0;
+            let result = atomic(&c, |c| {
+                let ts = now();
+                verify(c, &b, ts)?;
+                if let Some(v) = billing::replay_tx(c, &b.uid, &idem, &fingerprint)? {
+                    return Ok(Admission::Replay(v));
+                }
+                if cancelled(c, &b.uid, &b.key, &idem)? {
+                    return Err(AppError::coded_conflict(
+                        "token_intent_stopped",
+                        "Purchase already stopped",
+                        json!({}),
+                    ));
+                }
+                let (active,count):(i64,i64)=c.query_row("SELECT (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL),
+                (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND started_ms>?2)",params![b.uid,start-60000],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                if active >= 16
+                    || count >= 120
+                    || ((active > 0 || count >= 6) && billing::free_drops_tx(c, &b.uid, ts)? >= 10)
+                {
+                    return Err(AppError::RateLimited {
+                        message: "Token Market request limit".into(),
+                        retry_after_secs: 1,
+                    });
+                }
+                let product = supply::products(c)?
+                    .into_iter()
+                    .find(|p| p.model == model && p.enabled)
+                    .ok_or_else(|| invalid("unknown or disabled Token Market model"))?;
+                // The signed-in preview spends the wallet directly.
+                let rules = match b.session {
+                    Some(_) => None,
+                    None => Some(keys::usable_tx(c, &b.key, ts)?),
+                };
+                let product =
+                    keys::Scope::narrow(allowed.as_ref(), product).ok_or_else(inactive)?;
+                let product = if let Some(rules) = &rules {
+                    ceiling = ceiling.into_iter().chain(rules.cap()).min();
+                    keys::product(rules, product)?
+                } else {
+                    product
+                };
+                allowed = Some(keys::Scope::selected(&product));
+                let terms = supply::terms(c, &state.store, &product, ts)?;
+                if b.session.is_some() && product.sources.len() != 1 {
+                    return Err(invalid("select one market supplier"));
+                }
+                if b.session.is_some()
+                    && header_text(h, "x-token-market-quote")?.as_deref()
+                        != Some(
+                            quote(
+                                &terms,
+                                &model,
+                                product.sources.keys().next().ok_or_else(inactive)?,
+                            )?
+                            .as_str(),
+                        )
+                {
+                    return Err(AppError::coded_conflict(
+                        "token_quote_changed",
+                        "Confirm the current price before buying",
+                        json!({}),
+                    ));
+                }
+                billing::require_price(ceiling, terms.coefficient_ppm)?;
+                // The price used for a Key limit must come from the actual
+                // supplier. Allocation verifies it before this transaction commits.
+                let items =
+                    crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
+                let projection = supply::evaluate(
+                    c,
+                    &state.store,
+                    &snapshot,
+                    &items,
+                    &product,
+                    ts,
+                    supply::View::Dispatch,
+                )?;
+                candidates = projection.offers.len();
+                if projection.offers.is_empty() {
+                    return Err(inactive());
+                }
+                let id = billing::begin_with_ceiling_tx(
+                    c,
+                    &billing::Purchase {
+                        buyer: &b.uid,
+                        key: &b.key,
+                        idem: &idem,
+                        hash: &fingerprint,
+                        model: &model,
+                        terms: &terms,
+                        deadline,
+                        bounds: request.bounds,
+                    },
+                    ts,
+                    ceiling,
+                )?;
+                evidence::create(
+                    c,
+                    &id,
+                    !matches!(
+                        std::env::var("TOKENSWITCH_MARKET_EVIDENCE").as_deref(),
+                        Ok("shadow")
+                    ),
+                )?;
+                let attempt = scheduler::select_tx(
+                    c,
+                    &id,
+                    &projection.offers,
+                    session.as_deref().map(|key| Session {
+                        key,
+                        input: request.input(),
+                    }),
+                    ts,
+                    scheduler::Options {
+                        may_wait: budget > 0,
+                        waited_ms,
+                        class: traffic(&request),
+                    },
+                    &|offer| supply::confirm_seller(c, offer, ts),
+                )?;
+                c.execute("UPDATE token_market_attempts SET initial_sources=?2 WHERE id=?1 AND position=1",params![attempt.id,encode(&product.sources.keys().collect::<Vec<_>>())?])?;
+                let secret: String = c.query_row(
+                    "SELECT scope_secret FROM token_market_settings WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
+            });
+            drop(c);
+            tracing::debug!(
+                lock_us = locked.duration_since(queued).as_micros() as u64,
+                transaction_us = locked.elapsed().as_micros() as u64,
+                candidates,
+                waited_ms,
+                admitted = result.is_ok(),
+                "token market admission"
+            );
+            result
+        };
+        if matches!(&result,Err(e) if e.code()==Some(scheduler::WAIT)) {
+            waited_ms = capacity_wait(&b.uid, budget).await;
+            budget = 0;
+            continue;
+        }
+        if let Err(e) = &result
+            && let Some(reason @ ("model_temporarily_unavailable" | "token_market_price_limit")) =
+                e.code()
+        {
+            let c = state.store.conn.lock().await;
+            if let Err(err)=c.execute("INSERT INTO token_market_refusals(minute,model,reason)
+                VALUES(?1,?2,?3) ON CONFLICT(minute,model,reason) DO UPDATE SET requests=requests+1",
+                params![now()/60000,model,reason]){
+                tracing::warn!(error=%err,"market refusal counter unavailable");
+            }
+        }
+        break result?;
+    };
+    let (a, secret, scope) = match admitted {
+        Admission::Replay(v) => {
+            let mut response = (StatusCode::ACCEPTED, Json(&v)).into_response();
+            if let Some(id) = v["orderId"].as_str().and_then(|s| s.parse().ok()) {
+                response.headers_mut().insert("x-tokenswitch-order-id", id);
+            }
+            return Ok(response);
+        }
+        Admission::New(a, secret, scope) => (*a, secret, scope),
+    };
+    let order = a.order.clone();
+    let removed = request.removed.join(",");
+    let plan = Generation {
+        // A cache key can be shared across conversations. Only an explicit
+        // session can scope a pause, independently of supplier affinity.
+        moderation_session: crate::request_moderation::feedback::session(h)
+            .map(|s| hash(json!([b.uid, b.key, model, s]).to_string())),
+        request,
+        session,
+        origin,
+        deadline,
+        scope,
+        waited_ms,
+        may_wait: budget > 0,
+    };
+    // Once admitted, even a failed request has a durable order the
+    // buyer can inspect. Pre-admission errors intentionally have no ID.
+    let mut response = forward(state, b, peer, a, secret, plan)
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+    response
+        .headers_mut()
+        .insert("x-tokenswitch-order-id", order.parse().unwrap());
+    if response.status().is_server_error() {
+        // SDKs may otherwise create a second order when the first one's
+        // execution is unknown. The buyer can inspect the original ID.
+        response
+            .headers_mut()
+            .insert("x-should-retry", header::HeaderValue::from_static("false"));
+    }
+    if !removed.is_empty()
+        && let Ok(value) = removed.parse()
+    {
+        response
+            .headers_mut()
+            .insert("x-tokenswitch-removed-tools", value);
+    }
+    Ok(response)
+}
+
+struct Generation {
+    moderation_session: Option<String>,
+    request: request::Request,
+    session: Option<String>,
+    origin: ClientMetadata,
+    deadline: i64,
+    waited_ms: i64,
+    may_wait: bool,
+    /// What the caller was allowed at admission. Another supplier may take
+    /// over only from this list.
+    scope: Option<keys::Scope>,
+}
+
+async fn forward(
+    state: ServerState,
+    b: Buyer,
+    peer: SocketAddr,
+    mut a: Attempt,
+    secret: String,
+    plan: Generation,
+) -> Result<Response> {
+    let Generation {
+        moderation_session,
+        request: input,
+        session,
+        origin,
+        deadline,
+        scope: allowed,
+        mut waited_ms,
+        mut may_wait,
+    } = plan;
+    let stream = input.stream;
+    let mut guard = Running::new(&state.store, &a.order);
+    // Audit one admitted order, after idempotency and before contacting any pool.
+    let moderated = if state.request_moderation.is_on() {
+        let body = encode(&input.for_account(0))?;
+        let result = crate::request_moderation::hook::prepare(
+            &state,
+            crate::request_moderation::hook::Ingested {
+                request_id: &a.order,
+                ingress: crate::request_moderation::Ingress::Unified,
+                app: "codex",
+                method: "POST",
+                path: "/v1/responses",
+                content_type: Some("application/json"),
+                body: body.as_bytes(),
+                model: Some(&a.model),
+                user_id: Some(&b.uid),
+                gateway_id: None,
+                share_id: None,
+                share_name: None,
+            },
+            moderation_session.as_deref(),
+        )
+        .await;
+        match result {
+            Ok(mut context) => {
+                if let Some(subject) = &mut context.0 {
+                    subject.ingress = "market";
+                }
+                context
+            }
+            Err(response) => {
+                finish(
+                    &state.store,
+                    &a,
+                    Effect::Neutral,
+                    Outcome::Failed("invalid_request"),
+                    "invalid_request",
+                    None,
+                )
+                .await?;
+                guard.settled();
+                return Ok(response);
+            }
+        }
+    } else {
+        crate::request_moderation::hook::Moderated::default()
+    };
+    loop {
+        let binding = &a.offer.binding;
+        let scope = hash(
+            json!([
+                secret,
+                b.uid,
+                b.key,
+                a.offer.share,
+                binding.installation,
+                a.offer.pool,
+                binding.provider,
+                binding.admission,
+                a.model,
+                session
+            ])
+            .to_string(),
+        );
+        let mut doc = input.for_account(a.foreign_items);
+        doc["prompt_cache_key"] = json!(scope);
+        let sent = Arc::new(AtomicBool::new(false));
+        let dispatch = Dispatch {
+            window: a.offer.window,
+            attempt: a.id.clone(),
+            share: a.offer.share.clone(),
+            installation: binding.installation.clone(),
+            email: binding.email.clone(),
+            buyer: b.uid.clone(),
+            buyer_email: b.email.clone(),
+            principal: b.clone(),
+            origin: origin.clone(),
+            slow: input.slow,
+            sent: sent.clone(),
+            context: crate::ingress_context::TokenMarketContext {
+                execution_version: Some(2),
+                admission: binding.admission.clone(),
+                order_id: a.order.clone(),
+                buyer_scope: scope.clone(),
+                model: a.model.clone(),
+                provider_id: binding.provider.clone(),
+                provider_type: binding.provider_type.clone(),
+                app: "codex".into(),
+                pool: a.offer.pool.clone(),
+                config_revision: binding.revision,
+                grant_revision: binding.grant_revision,
+                expires_at_ms: a.offer.window.deadline(deadline).min(
+                    binding
+                        .admission
+                        .as_ref()
+                        .and_then(|a| a.valid_until)
+                        .unwrap_or(i64::MAX),
+                ),
+            },
+        };
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header(
+                header::HOST,
+                format!("{}.{}", binding.subdomain, state.config.tunnel_domain),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("session_id", &scope)
+            .header(
+                header::ACCEPT,
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .extension(moderated.clone())
+            .extension(dispatch)
+            .body(Body::from(encode(&doc)?))
+            .map_err(|_| inactive())?;
+        let r = tokio::select! {
+            biased;
+            response=crate::proxy::proxy_handler(State(state.clone()),ConnectInfo(peer),request)=>response,
+            reason=stop(&state.store,&guard.token,&a.order,deadline)=>{
+                finish(&state.store,&a,Effect::Neutral,Outcome::Interrupted(reason),reason,None).await?;
+                return Err(inactive())
+            }
+        };
+        let status = r.status();
+        let http = status.as_u16();
+        let from_client = r.extensions().get::<FromClient>().is_some();
+        let capacity = r
+            .extensions()
+            .get::<ClientSignals>()
+            .and_then(|v| v.capacity);
+        if !status.is_success() || !from_client {
+            // Release the failed response and its proxy capacity before
+            // selecting another pool. A failure never leaks its body.
+            let Verdict {
+                effect,
+                reason,
+                retry,
+                after,
+            } = classify(r, from_client, sent.load(Ordering::Relaxed), deadline).await;
+            let mut first = true;
+            let (next, retry_error) = loop {
+                let network = supply::Snapshot::new(&state).await;
+                let budget = if may_wait { wait_budget(deadline) } else { 0 };
+                let result = {
+                    let c = state.store.conn.lock().await;
+                    let ts = now();
+                    atomic(&c, |c| {
+                        if first {
+                            if let Some((occupied, slots)) = capacity {
+                                scheduler::observe(c, &a.offer, occupied, slots, ts)?;
+                            }
+                            scheduler::finish_tx(
+                                c,
+                                &a.id,
+                                effect,
+                                reason,
+                                Some(http),
+                                ts + after * 1000,
+                                ts,
+                            )?;
+                            c.execute(
+                                "UPDATE token_market_attempts SET retry_safe=?2 WHERE id=?1",
+                                params![a.id, retry],
+                            )?;
+                        }
+                        let mut retry_error = None;
+                        if retry {
+                            // A replacement is a new dispatch. Both the original and
+                            // current permissions must cover it, even after an edit.
+                            let retry_tx = || {
+                                verify(c, &b, ts)?;
+                                billing::require_buyer_tx(c, &b.uid)?;
+                                let mut p = supply::products(c)?
+                                    .into_iter()
+                                    .find(|p| p.enabled && p.model == a.model)
+                                    .and_then(|p| keys::Scope::narrow(allowed.as_ref(), p))
+                                    .ok_or_else(inactive)?;
+                                if b.session.is_none() {
+                                    p = keys::product(&keys::usable_tx(c, &b.key, ts)?, p)?;
+                                }
+                                let items = crate::store::matching_shares(
+                                    c,
+                                    None,
+                                    Some(&state.store.market_email),
+                                )?;
+                                let eligible = supply::evaluate(
+                                    c,
+                                    &state.store,
+                                    &network,
+                                    &items,
+                                    &p,
+                                    ts,
+                                    supply::View::Dispatch,
+                                )?;
+                                scheduler::select_tx(
+                                    c,
+                                    &a.order,
+                                    &eligible.offers,
+                                    session.as_deref().map(|key| Session {
+                                        key,
+                                        input: input.input(),
+                                    }),
+                                    ts,
+                                    scheduler::Options {
+                                        may_wait: budget > 0,
+                                        waited_ms,
+                                        class: traffic(&input),
+                                    },
+                                    &|offer| supply::confirm_seller(c, offer, ts),
+                                )
+                            };
+                            // Keep the declined attempt, but never commit partial
+                            // changes from a refused replacement (including probes
+                            // and seller identity claims). Release the hold below.
+                            c.execute_batch("SAVEPOINT token_replacement")?;
+                            let replacement = retry_tx();
+                            if replacement.is_err() {
+                                c.execute_batch("ROLLBACK TO token_replacement")?;
+                            }
+                            c.execute_batch("RELEASE token_replacement")?;
+                            match replacement {
+                                Ok(attempt) => return Ok((Some(attempt), None)),
+                                Err(e) if e.code() == Some(scheduler::WAIT) => {
+                                    return Ok((None, Some(e)));
+                                }
+                                Err(e) => retry_error = Some(e),
+                            }
+                        }
+                        billing::settle_tx(c, &a.order, Outcome::Failed(reason), ts)?;
+                        let err = retry_error.unwrap_or_else(inactive);
+                        Ok((None, Some(with_recovery_tx(c, &a.order, err, ts)?)))
+                    })?
+                };
+                if result.1.as_ref().and_then(AppError::code) != Some(scheduler::WAIT) {
+                    break result;
+                }
+                first = false;
+                may_wait = false;
+                waited_ms = tokio::select! {
+                    _=guard.token.cancelled()=>0,
+                    ms=capacity_wait(&b.uid,budget)=>ms,
+                };
+            };
+            if let Some(next) = next {
+                a = next;
+                continue;
+            }
+            guard.settled();
+            return Err(if reason == "invalid_request" {
+                invalid("request parameters or content rejected")
+            } else {
+                retry_error.unwrap_or_else(inactive)
+            });
+        }
+        {
+            let c = state.store.conn.lock().await;
+            if let Some((occupied, slots)) = capacity {
+                scheduler::observe(&c, &a.offer, occupied, slots, now())?;
+            }
+            if c.execute("UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1 AND finished_ms IS NULL
+                AND EXISTS(SELECT 1 FROM token_market_orders WHERE id=?3 AND status='active' AND cancel_ms IS NULL)",params![a.id,now(),a.order])?!=1{return Err(inactive())}
+        }
+        let response = if stream {
+            if !r
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.starts_with("text/event-stream"))
+            {
+                finish(
+                    &state.store,
+                    &a,
+                    Effect::Model,
+                    Outcome::Failed("invalid_stream"),
+                    "invalid_stream",
+                    Some(http),
+                )
+                .await?;
+                return Err(inactive());
+            }
+            relay(state.store.clone(), a, r.into_body(), guard, deadline)
+        } else {
+            let bytes = tokio::select! {
+                biased;
+                data=axum::body::to_bytes(r.into_body(),MAX_RESPONSE)=>match data{
+                    Ok(data)=>data,
+                    Err(_)=>{
+                        interrupt(&state.store,&a,"invalid_response_body",0).await?;
+                        return Err(inactive())
+                    }
+                },
+                reason=stop(&state.store,&guard.token,&a.order,deadline)=>{
+                    interrupt(&state.store,&a,reason,0).await?;
+                    return Err(inactive())
+                }
+            };
+            let mut obs = delivery::Observer::default();
+            let readable = obs.document(&bytes);
+            delivered(&state.store, &a, &obs).await?;
+            guard.settled();
+            if !readable {
+                let c = state.store.conn.lock().await;
+                return Err(with_recovery_tx(&c, &a.order, inactive(), now())?);
+            }
+            ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+        };
+        return Ok(response);
+    }
+}
+
+// A replacement skips pools already used on this order. They can still
+// provide the earliest known recovery time for a future, distinct order.
+pub(super) fn with_recovery_tx(
+    c: &Connection,
+    order: &str,
+    err: AppError,
+    ts: i64,
+) -> Result<AppError> {
+    let AppError::Coded {
+        code: "model_temporarily_unavailable",
+        ref details,
+        ..
+    } = err
+    else {
+        return Ok(err);
+    };
+    let hint:Option<i64>=c.query_row("SELECT min(retry_at_ms) FROM token_market_attempts WHERE order_id=?1 AND retry_at_ms>?2 AND retry_at_ms<9223372036854775807",params![order,ts],|r|r.get(0))?;
+    if hint.is_some_and(|t| {
+        details["retryAfterSeconds"]
+            .as_i64()
+            .is_none_or(|s| t - ts < s.saturating_mul(1000))
+    }) {
+        return Ok(unavailable_until(hint, ts));
+    }
+    Ok(err)
+}
+
+struct Verdict {
+    effect: Effect,
+    reason: &'static str,
+    /// The request certainly did not run, so another pool may take it.
+    retry: bool,
+    /// Seconds until the seller expects to recover.
+    after: i64,
+}
+
+// A returned HTTP status alone does not prove that a generation was
+// never started. Only explicit refusals and pre-execution conflicts can
+// move the order to another pool. Never forward provider error text.
+async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdict {
+    let status = r.status().as_u16();
+    let [after, unsent, coded] = [
+        "retry-after",
+        "x-tokenswitch-upstream-sent",
+        "x-tokenswitch-error-code",
+    ]
+    .map(|name| {
+        r.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let local = r
+        .extensions()
+        .get::<ClientSignals>()
+        .and_then(|v| v.local_code.clone());
+    let scope = r
+        .headers()
+        .get("x-tokenswitch-error-scope")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let prefiltered = status == 403
+        && unsent == "0"
+        && scope == "provider"
+        && coded == "provider_requested_model_filtered";
+    let proven = !client || local.is_some() || r.extensions().get::<IngressRejected>().is_some();
+    let verdict = |effect, reason, retry, after| Verdict {
+        effect,
+        reason,
+        retry: retry && proven,
+        after,
+    };
+    if client
+        && r.extensions()
+            .get::<crate::request_moderation::feedback::Signal>()
+            .is_some()
+    {
+        return verdict(Effect::Neutral, "invalid_request", false, 0);
+    }
+    if r.extensions().get::<IngressRejected>().is_some() {
+        return verdict(Effect::Neutral, "binding_changed", true, 0);
+    }
+    if !sent
+        && !client
+        && let Some(reason) = r.extensions().get::<ScheduleRejected>()
+    {
+        return verdict(Effect::Neutral, reason.0, true, 0);
+    }
+    if !client {
+        return match status {
+            _ if sent => verdict(Effect::Suspect, "outcome_unknown", false, 0),
+            400 | 413 | 422 => verdict(Effect::Neutral, "invalid_request", false, 0),
+            403 | 409 => verdict(Effect::Neutral, "binding_changed", true, 0),
+            429 => verdict(Effect::Share, "share_busy", true, 0),
+            _ => verdict(Effect::Client, "supply_unreachable", true, 0),
+        };
+    }
+    // Some HTTP adapters relay the original 4xx JSON without a typed
+    // header. Accept exact codes only, never classify free-form messages.
+    let mut document = Value::Null;
+    if (400..500).contains(&status) || status == 503 {
+        let budget = Duration::from_millis((deadline - now()).clamp(0, 1000) as u64);
+        if let Ok(Ok(data)) =
+            tokio::time::timeout(budget, axum::body::to_bytes(r.into_body(), 65536)).await
+        {
+            document = serde_json::from_slice(&data).unwrap_or_default();
+        }
+    }
+    let after = failure::recovery_seconds(&document, &after);
+    if let Some(code) = local.as_deref()
+        && let Some((effect, reason)) = failure::local(code)
+    {
+        // Memory accounting and an upstream capacity shed may also fail
+        // after dispatch. They affect health but cannot authorize replay.
+        let safe = !matches!(
+            code,
+            "tokenswitch_request_memory_exhausted" | "tokenswitch_upstream_capacity_shed"
+        );
+        return verdict(effect, reason, safe, after);
+    }
+    if local.is_none() && prefiltered {
+        return verdict(Effect::Binding, "binding_filtered", true, 0);
+    }
+    // Compatibility with Clients predating the provenance extension. Their
+    // native concurrency refusals have both a typed header and a 409.
+    if local.is_none()
+        && status == 409
+        && coded.ends_with("_concurrency_limit_exceeded")
+        && let Some((effect, reason)) = failure::local(&coded)
+    {
+        return verdict(effect, reason, true, after);
+    }
+    if status == 400
+        && document["detail"].as_str().is_some_and(|s| {
+            s.ends_with("model is not supported when using Codex with a ChatGPT account.")
+        })
+    {
+        return verdict(Effect::Denied, "model_denied", true, 0);
+    }
+    let raw_code = failure::code(&document);
+    let code = local.as_deref().unwrap_or(if raw_code.is_empty() {
+        &coded
+    } else {
+        raw_code
+    });
+    // A generic Client 429 can represent throttling on an arbitrary
+    // surface. A body cannot assert that it was an internal admission.
+    if code.starts_with("tokenswitch_") && local.is_none() && coded != code {
+        return verdict(Effect::Suspect, "outcome_unknown", false, 0);
+    }
+    if let Some((effect, reason)) = failure::provider(code, &document, Some(status)) {
+        let retry = match effect {
+            Effect::Model => {
+                matches!(reason, "model_capacity" | "model_throttled")
+                    && matches!(status, 400 | 429)
+            }
+            Effect::Account | Effect::Denied => (400..500).contains(&status) && status != 408,
+            _ => false,
+        };
+        return verdict(effect, reason, retry, after);
+    }
+    match status {
+        401 | 402 => verdict(Effect::Account, "account_unavailable", true, after),
+        429 => verdict(Effect::Throttled, "model_throttled", false, after),
+        400 | 413 | 422 => verdict(Effect::Neutral, "invalid_request", false, 0),
+        403 | 404 | 409 => verdict(Effect::Suspect, "rejected", false, 0),
+        408 | 504 => verdict(Effect::Model, "upstream_timeout", false, 0),
+        500..=599 => verdict(Effect::Model, "upstream_error", false, 0),
+        _ => verdict(Effect::Suspect, "outcome_unknown", false, 0),
+    }
+}
+
+/// An admitted order in this process. Dropping it unsettled means the buyer
+/// left before anything was delivered.
+struct Running {
+    store: crate::store::AppStore,
+    id: String,
+    token: CancellationToken,
+    open: bool,
+}
+impl Running {
+    fn new(store: &crate::store::AppStore, id: &str) -> Self {
+        let token = CancellationToken::new();
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), token.clone());
+        Self {
+            store: store.clone(),
+            id: id.to_owned(),
+            token,
+            open: true,
+        }
+    }
+    fn settled(&mut self) {
+        self.open = false
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        if !self.open {
+            return;
+        }
+        let (s, id) = (self.store.clone(), self.id.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let c = s.conn.lock().await;
+                if let Err(e) = atomic(&c, |c| {
+                    if c.query_row(
+                        "SELECT status='active' FROM token_market_orders WHERE id=?1",
+                        params![id],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        billing::settle_tx(
+                            c,
+                            &id,
+                            Outcome::Interrupted("downstream_closed"),
+                            now(),
+                        )?;
+                    }
+                    Ok(())
+                }) {
+                    tracing::error!(order=%id,error=%e,"token order close failed")
+                }
+            });
+        }
+    }
+}
+
+async fn stop(
+    store: &crate::store::AppStore,
+    token: &CancellationToken,
+    id: &str,
+    deadline: i64,
+) -> &'static str {
+    loop {
+        let wait = Duration::from_millis((deadline - now()).clamp(0, STOP_POLL_MS) as u64);
+        if tokio::time::timeout(wait, token.cancelled()).await.is_ok() {
+            return "explicit_stop";
+        }
+        if now() >= deadline {
+            return "deadline";
+        }
+        let c = store.conn.lock().await;
+        match c.query_row(
+            "SELECT cancel_ms IS NOT NULL FROM token_market_orders WHERE id=?1 AND status='active'",
+            params![id],
+            |r| r.get::<_, bool>(0),
+        ) {
+            Ok(true) => return "explicit_stop",
+            Ok(false) => {}
+            Err(_) => return "unknown",
+        }
+    }
+}
+
+async fn finish(
+    store: &crate::store::AppStore,
+    a: &Attempt,
+    effect: Effect,
+    outcome: Outcome<'_>,
+    reason: &str,
+    http: Option<u16>,
+) -> Result<()> {
+    let c = store.conn.lock().await;
+    let ts = now();
+    atomic(&c, |c| {
+        scheduler::finish_tx(c, &a.id, effect, reason, http, 0, ts)?;
+        billing::settle_tx(c, &a.order, outcome, ts)
+    })
+}
+async fn interrupt(
+    store: &crate::store::AppStore,
+    a: &Attempt,
+    reason: &'static str,
+    output: u64,
+) -> Result<()> {
+    let (effect, outcome) = match reason {
+        "explicit_stop" => (Effect::Neutral, Outcome::Cancelled(output)),
+        "downstream_closed" | "downstream_stalled" => {
+            (Effect::Neutral, Outcome::Dropped(reason, output))
+        }
+        "stream_error" | "invalid_response_body" | "deadline" => {
+            (Effect::Model, Outcome::Interrupted(reason))
+        }
+        _ => (Effect::Neutral, Outcome::Interrupted(reason)),
+    };
+    finish(store, a, effect, outcome, reason, Some(200)).await
+}
+
+async fn delivered(
+    store: &crate::store::AppStore,
+    a: &Attempt,
+    obs: &delivery::Observer,
+) -> Result<()> {
+    let usage = match obs.evidence() {
+        Err(reason) => {
+            let c = store.conn.lock().await;
+            let ts = now();
+            return atomic(&c, |c| {
+                scheduler::finish_tx(
+                    c,
+                    &a.id,
+                    obs.failure_effect(),
+                    reason,
+                    Some(200),
+                    obs.retry_at_ms,
+                    ts,
+                )?;
+                billing::settle_tx(c, &a.order, Outcome::Interrupted(reason), ts)
+            });
+        }
+        Ok(usage) => usage,
+    };
+    let c = store.conn.lock().await;
+    let ts = now();
+    atomic(&c, |c| {
+        if billing::expire_tx(c, &a.order, ts)? {
+            return Ok(());
+        }
+        if c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000
+            WHERE id=?1 AND attempt_id=?3 AND status='active'",params![a.order,ts,a.id])?==0{return Ok(())}
+        if evidence::deliver(c, a, obs, ts)? {
+            return Ok(());
+        }
+        // Settlement and receipts read this result.
+        let result = if obs.truncated {
+            "truncated"
+        } else {
+            "completed"
+        };
+        scheduler::finish_tx(c, &a.id, Effect::Success, result, Some(200), 0, ts)?;
+        if !worker::receipt_tx(c, &a.order, ts)?
+            && let Some(usage) = usage
+        {
+            worker::complete_tx(c, &a.order, usage, ts)?;
+        }
+        scheduler::confirm_session_tx(c, a, ts)
+    })
+}
+
+/// Forward the stream and keep reading until the upstream has answered for
+/// it. A buyer who hangs up holding the complete text still pays for it.
+fn relay(
+    store: crate::store::AppStore,
+    a: Attempt,
+    body: Body,
+    guard: Running,
+    deadline: i64,
+) -> Response {
+    let mut input = body.into_data_stream();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+    tokio::spawn(async move {
+        let mut guard = guard;
+        let mut obs = delivery::Observer::default();
+        let token = guard.token.clone();
+        let stopping = stop(&store, &token, &a.order, deadline);
+        tokio::pin!(stopping);
+        let lifetime = tokio::time::sleep(Duration::from_millis((deadline - now()).max(0) as u64));
+        tokio::pin!(lifetime);
+        let closing = tokio::time::sleep(CLOSE_GRACE);
+        tokio::pin!(closing);
+        let draining = tokio::time::sleep(DRAIN_LIMIT);
+        tokio::pin!(draining);
+        let mut cancelling = false;
+        let mut checkpoint = 0;
+        let mut recorded_measurement = false;
+        // Set once the buyer stopped reading.
+        let mut gone: Option<&'static str> = None;
+        let result = loop {
+            let output = obs.output_estimate();
+            let item = tokio::select! {
+                biased;
+                _=&mut lifetime, if !obs.completed()=>break interrupt(&store,&a,"deadline",output).await,
+                _=&mut closing, if obs.terminal_seen()=>break delivered(&store,&a,&obs).await,
+                reason=&mut stopping, if !cancelling && !obs.terminal_seen()=>{
+                    if reason!="explicit_stop"{break interrupt(&store,&a,reason,output).await}
+                    // The upstream may already have a terminal, EOF or an
+                    // error queued when the stop arrives. Poll once without
+                    // waiting or starving cancellation on a hot stream.
+                    cancelling=true;
+                    continue
+                }
+                _=tx.closed(), if gone.is_none() && !cancelling && !obs.terminal_seen()=>{
+                    if obs.answer()==0{break interrupt(&store,&a,"downstream_closed",0).await}
+                    gone=Some("downstream_closed");
+                    draining.as_mut().reset(tokio::time::Instant::now()+DRAIN_LIMIT);
+                    continue
+                }
+                _=&mut draining, if gone.is_some() && !obs.terminal_seen()=>{
+                    break interrupt(&store,&a,gone.unwrap_or("downstream_closed"),output).await
+                }
+                data=input.next()=>data,
+                _=std::future::ready(()), if cancelling && !obs.terminal_seen()=>break interrupt(&store,&a,"explicit_stop",output).await,
+            };
+            let bytes = match item {
+                None => break delivered(&store, &a, &obs).await,
+                Some(Err(_)) => break interrupt(&store, &a, "stream_error", output).await,
+                Some(Ok(bytes)) => bytes,
+            };
+            let terminal_sent = obs.terminal_seen();
+            let answered = obs.answer();
+            obs.push(&bytes);
+            if !obs.terminal_seen() && !obs.matches_execution(&a.model) {
+                // A conflicting execution declaration also invalidates a
+                // prior partial measurement. Never use a comparable order.
+                break interrupt(&store, &a, "execution_mismatch", output).await;
+            }
+            if obs.terminal_seen() && !terminal_sent {
+                closing
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + CLOSE_GRACE);
+            }
+            if cancelling && !obs.terminal_seen() {
+                break interrupt(&store, &a, "explicit_stop", output).await;
+            }
+            let grown = obs.answer() > answered;
+            if !terminal_sent && obs.terminal_seen() {
+                let c = store.conn.lock().await;
+                match c.execute("UPDATE token_market_contracts SET candidate_ms=?2 WHERE order_id=?1 AND candidate_ms IS NULL AND stop_json IS NULL
+                 AND EXISTS(SELECT 1 FROM token_market_orders WHERE id=?1 AND status='active' AND attempt_id=?3 AND cancel_ms IS NULL)",params![a.order,now(),a.id]){
+                    Ok(1)=>{},
+                    Ok(_)=>break Ok(()),
+                    Err(e)=>break Err(e.into())
+                }
+            }
+            if let Some(reason) = gone {
+                // There was more to say, so the buyer did not get it all.
+                if grown {
+                    break interrupt(&store, &a, reason, output).await;
+                }
+                continue;
+            }
+            // Once a terminal is delivered, ignore a closed socket but keep
+            // reading to reject contradictory or broken frames.
+            if terminal_sent && tx.is_closed() {
+                continue;
+            }
+            let budget = Duration::from_millis((deadline - now()).clamp(0, 30_000) as u64);
+            let failure = match tokio::time::timeout(budget, tx.send(bytes)).await {
+                Ok(Ok(())) => {
+                    if (grown
+                        || (recorded_measurement && obs.partial.is_none() && !obs.invalid_partial))
+                        && !obs.terminal_seen()
+                        && (answered == 0
+                            || recorded_measurement
+                            || obs.partial.is_some()
+                            || obs.invalid_partial
+                            || now() - checkpoint >= 200)
+                    {
+                        let c = store.conn.lock().await;
+                        checkpoint = now();
+                        recorded_measurement = obs.partial.is_some() || obs.invalid_partial;
+                        if let Err(e) = atomic(&c, |c| {
+                            if answered == 0 {
+                                c.execute("UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1 AND finished_ms IS NULL",params![a.id,checkpoint])?;
+                            }
+                            c.execute("UPDATE token_market_contracts SET output_estimate=?2,measured=?3 WHERE order_id=?1 AND stop_json IS NULL",
+                          params![a.order,obs.output_estimate(),if obs.invalid_partial{Some("null".to_owned())}else{obs.partial.as_ref().map(encode).transpose()?}])?;
+                            Ok(())
+                        }) {
+                            break Err(e);
+                        }
+                    }
+                    continue;
+                }
+                Ok(Err(_)) => "downstream_closed",
+                Err(_) => "downstream_stalled",
+            };
+            if terminal_sent {
+                continue;
+            }
+            if grown || answered == 0 {
+                break interrupt(&store, &a, failure, if answered == 0 { 0 } else { output }).await;
+            }
+            // Only the ending was not taken. The text itself was.
+            gone = Some(failure);
+            draining
+                .as_mut()
+                .reset(tokio::time::Instant::now() + DRAIN_LIMIT);
+        };
+        match result {
+            Ok(()) => guard.settled(),
+            Err(e) => tracing::error!(order=%a.order,error=%e,"market stream settlement failed"),
+        }
+    });
+    ([(header::CONTENT_TYPE,"text/event-stream"),(header::CACHE_CONTROL,"no-store")],
+        Body::from_stream(async_stream::stream!{while let Some(chunk)=rx.recv().await{yield Ok::<_,std::io::Error>(chunk)}})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_fences_a_request_authenticated_before_upload() {
+        let c = crate::test_support::database().unwrap();
+        let ts = now();
+        c.execute(
+            "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+                    VALUES('b','buyer@example.org',?1,?1,?1)",
+            params![time(ts).unwrap()],
+        )
+        .unwrap();
+        let rules = serde_json::from_value(json!({"label":"test","limitPeriod":"day"})).unwrap();
+        let (id, raw) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules, ts).unwrap();
+        let authenticate = |key: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {key}").parse().unwrap(),
+            );
+            principal(&c, &KeyVault::for_test(), &h)
+        };
+        // Older keys retain their original value, with no plaintext available
+        // to the UI until an exact credential authenticates for the first time.
+        let vault = KeyVault::for_test();
+        c.execute(
+            "DELETE FROM token_market_key_secrets WHERE key_id=?1",
+            params![id],
+        )
+        .unwrap();
+        assert!(authenticate("tm_live_incorrect").is_err());
+        assert!(vault.reveal_tx(&c, "b", &id, ts).unwrap().is_none());
+        let before = authenticate(&raw).unwrap();
+        assert!(vault.reveal_tx(&c, "b", &id, ts).unwrap().unwrap().as_str() == raw);
+        let changes = || {
+            c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let initial = changes();
+        authenticate(&raw).unwrap();
+        assert_eq!(changes(), initial);
+        verify(&c, &before, ts).unwrap();
+        let new = keys::rotate_tx(&c, &KeyVault::for_test(), "b", &id, ts + 1).unwrap();
+        assert!(matches!(
+            verify(&c, &before, ts + 2),
+            Err(AppError::Unauthorized(_))
+        ));
+        assert!(authenticate(&raw).is_err());
+        verify(&c, &authenticate(&new).unwrap(), ts + 2).unwrap();
+    }
+
+    fn reply(status: u16, code: &str, body: Value) -> Response {
+        let mut r = Response::builder().status(status);
+        if !code.is_empty() {
+            r = r.header("x-tokenswitch-error-code", code);
+        }
+        r.body(Body::from(body.to_string())).unwrap()
+    }
+    async fn judge(r: Response, client: bool, sent: bool) -> (Effect, bool) {
+        let v = classify(r, client, sent, now() + 2000).await;
+        (v.effect, v.retry)
+    }
+
+    #[tokio::test]
+    async fn schedule_refusals_are_neutral_only_with_local_proof() {
+        let mut before = reply(409, "", json!({}));
+        before
+            .extensions_mut()
+            .insert(ScheduleRejected("schedule_changed"));
+        let local = classify(before, false, false, now() + 1000).await;
+        assert_eq!(
+            (local.effect, local.reason, local.retry),
+            (Effect::Neutral, "schedule_changed", true)
+        );
+        let code = "token_market_permit_expired";
+        let mut trusted = reply(409, "", json!({}));
+        trusted.extensions_mut().insert(ClientSignals {
+            local_code: Some(code.into()),
+            capacity: None,
+        });
+        let v = classify(trusted, true, true, now() + 1000).await;
+        assert_eq!(
+            (v.effect, v.reason, v.retry),
+            (Effect::Neutral, "schedule_closed", true)
+        );
+        let native = reply(409, code, json!({"error":{"code":code}}));
+        assert!(!judge(native, true, true).await.1);
+        let mut ambiguous = reply(503, "", json!({}));
+        ambiguous
+            .extensions_mut()
+            .insert(ScheduleRejected("schedule_closed"));
+        assert_eq!(
+            judge(ambiguous, false, true).await,
+            (Effect::Suspect, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn market_policy_feedback_never_schedules_a_second_pool() {
+        let mut r = reply(403, "", json!({"error":{"code":"model_access_denied"}}));
+        r.extensions_mut()
+            .insert(crate::request_moderation::feedback::Signal::code("cyber_policy").unwrap());
+        assert_eq!(judge(r, true, true).await, (Effect::Neutral, false));
+        for code in [
+            "cyber_policy",
+            "moderation_blocked",
+            "content_filter",
+            "safety_violation",
+        ] {
+            let r = reply(403, "", json!({"error":{"code":code}}));
+            assert_eq!(judge(r, true, true).await, (Effect::Neutral, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn market_legacy_policy_body_cannot_override_unrelated_http_status() {
+        for (status, expected) in [
+            (401, (Effect::Account, false)),
+            (429, (Effect::Throttled, false)),
+            (503, (Effect::Model, false)),
+        ] {
+            let r = reply(status, "", json!({"error":{"code":"cyber_policy"}}));
+            assert_eq!(judge(r, true, true).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_proven_refusals_move_to_another_pool() {
+        for (status, code, effect, retry) in [
+            (500, "", Effect::Model, false),
+            (502, "", Effect::Model, false),
+            (400, "context_length_exceeded", Effect::Neutral, false),
+            (404, "model_not_found", Effect::Denied, false),
+            (404, "", Effect::Suspect, false),
+            (403, "", Effect::Suspect, false),
+            (409, "", Effect::Suspect, false),
+            (
+                409,
+                "tokenswitch_user_concurrency_limit_exceeded",
+                Effect::Grant,
+                false,
+            ),
+            (503, "tokenswitch_timeout", Effect::Model, false),
+            // What the Client sends for a cooling account and a lost login.
+            (429, "tokenswitch_rate_limited", Effect::Account, false),
+            (401, "tokenswitch_auth_error", Effect::Account, false),
+            (429, "", Effect::Throttled, false),
+            (429, "rate_limit_exceeded", Effect::Model, false),
+            (503, "server_is_overloaded", Effect::Model, false),
+        ] {
+            assert_eq!(
+                judge(reply(status, code, json!({})), true, true).await,
+                (effect, retry),
+                "{status} {code}"
+            );
+        }
+        let v = classify(
+            reply(403, "", json!({"error":{"code":"model_access_denied"}})),
+            true,
+            true,
+            now() + 2000,
+        )
+        .await;
+        assert_eq!(
+            (v.effect, v.reason, v.retry),
+            (Effect::Denied, "model_denied", false)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_signals_cannot_be_supplied_in_a_body_or_malformed_header() {
+        let mut h = HeaderMap::new();
+        h.insert("x-tokenswitch-internal-market-load", "7/8".parse().unwrap());
+        h.insert(
+            "x-tokenswitch-internal-market-error",
+            "value_quota_busy".parse().unwrap(),
+        );
+        let signals = ClientSignals::read(&h);
+        assert_eq!(signals.capacity, Some((7, 8)));
+        assert_eq!(signals.local_code.as_deref(), Some("value_quota_busy"));
+        h.append("x-tokenswitch-internal-market-load", "1/1".parse().unwrap());
+        h.insert(
+            "x-tokenswitch-internal-market-error",
+            "not a code".parse().unwrap(),
+        );
+        assert!(ClientSignals::read(&h).capacity.is_none());
+        assert!(ClientSignals::read(&h).local_code.is_none());
+        for v in ["0/0", "-1/2", "not a ratio", "4294967296/4"] {
+            h.insert("x-tokenswitch-internal-market-load", v.parse().unwrap());
+            assert!(ClientSignals::read(&h).capacity.is_none());
+        }
+        for (code, effect, safe) in [
+            ("provider_requested_model_filtered", Effect::Binding, true),
+            ("tokenswitch_client_capacity", Effect::Client, true),
+            (
+                "tokenswitch_request_memory_exhausted",
+                Effect::Client,
+                false,
+            ),
+            ("tokenswitch_upstream_capacity_shed", Effect::Model, false),
+            ("value_quota_busy", Effect::Grant, true),
+        ] {
+            let mut r = reply(503, "", json!({"error":{"code":code}}));
+            assert!(
+                !judge(reply(503, "", json!({"error":{"code":code}})), true, true)
+                    .await
+                    .1
+            );
+            r.extensions_mut().insert(ClientSignals {
+                capacity: None,
+                local_code: Some(code.to_owned()),
+            });
+            assert_eq!(judge(r, true, true).await, (effect, safe));
+        }
+        let mut filtered = reply(403, "provider_requested_model_filtered", json!({}));
+        filtered
+            .headers_mut()
+            .insert("x-tokenswitch-upstream-sent", "0".parse().unwrap());
+        filtered
+            .headers_mut()
+            .insert("x-tokenswitch-error-scope", "provider".parse().unwrap());
+        assert_eq!(judge(filtered, true, true).await, (Effect::Binding, false));
+    }
+
+    #[tokio::test]
+    async fn the_original_usage_limit_body_sets_the_recovery_time() {
+        // The first refusal is relayed as is: a type, no code and no header.
+        let body =
+            json!({"error":{"type":"usage_limit_reached","message":"x","resets_in_seconds":7200}});
+        let v = classify(reply(429, "", body), true, true, now() + 2000).await;
+        assert_eq!((v.effect, v.retry, v.after), (Effect::Account, false, 7200));
+        let detail = json!({"detail":"The 'm' model is not supported when using Codex with a ChatGPT account."});
+        assert_eq!(
+            judge(reply(400, "", detail), true, true).await,
+            (Effect::Denied, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn router_failures_depend_on_whether_the_request_left() {
+        for status in [404, 502, 503] {
+            assert_eq!(
+                judge(reply(status, "", json!({})), false, false).await,
+                (Effect::Client, true)
+            );
+        }
+        for status in [503, 504] {
+            assert_eq!(
+                judge(reply(status, "", json!({})), false, true).await,
+                (Effect::Suspect, false)
+            );
+        }
+        let mut r = reply(502, "", json!({}));
+        r.extensions_mut().insert(IngressRejected);
+        assert_eq!(judge(r, false, true).await, (Effect::Neutral, true));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_wait_releases_its_per_buyer_slot() {
+        let held: Vec<_> = (0..3).map(|_| Waiter::acquire("one").unwrap()).collect();
+        let pending = tokio::spawn(capacity_wait("one", 500));
+        tokio::task::yield_now().await;
+        assert!(Waiter::acquire("one").is_none());
+        assert!(Waiter::acquire("two").is_some());
+        pending.abort();
+        let _ = pending.await;
+        assert!(Waiter::acquire("one").is_some());
+        drop(held);
+        assert!(!QUEUED.lock().unwrap().contains_key("one"));
+    }
+
+    #[test]
+    fn a_stop_reaches_only_its_running_order() {
+        let token = CancellationToken::new();
+        RUNNING
+            .lock()
+            .unwrap()
+            .insert("tm_stop_test".into(), token.clone());
+        notify_stop("tm_other");
+        assert!(!token.is_cancelled());
+        notify_stop("tm_stop_test");
+        assert!(token.is_cancelled());
+        RUNNING.lock().unwrap().remove("tm_stop_test");
+    }
+}
+
+pub(super) fn quote(t: &pricing::Terms, model: &str, supplier: &str) -> Result<String> {
+    Ok(hash(encode(&json!([
+        model,
+        supplier,
+        t.price_key,
+        t.product_revision,
+        t.coefficient_ppm,
+        t.tier,
+        t.price,
+        evidence::STOP_LIMIT
+    ]))?))
+}
+fn cancelled(c: &Connection, buyer: &str, key: &str, idem: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_stopped_intents WHERE buyer=?1 AND key_id=?2 AND idem=?3)",params![buyer,key,idem],|r|r.get(0))?)
+}
+pub(super) fn cancel_report(
+    c: &Connection,
+    buyer: &str,
+    key: Option<&str>,
+    id: &str,
+    ts: i64,
+) -> Result<Value> {
+    let accepted = billing::cancel_tx(c, buyer, key, id, ts)?;
+    let raw:String=c.query_row("SELECT json_object('orderId',o.id,'status',o.status,'reason',o.reason,
+     'paidUnits',cast(o.paid_units as text),'feePolicyVersion',CASE WHEN t.order_id IS NULL THEN 1 ELSE 2 END,
+     'revision',coalesce(r.revision,0),'stopCeilingUnits',cast(t.stop_limit as text),
+     'chargeSource',json_extract(t.stop_json,'$.basis'),'stopState',CASE
+       WHEN o.cancel_ms IS NOT NULL AND (o.status IN ('active','buyer_cancelled') OR t.stop_json IS NOT NULL) THEN 'accepted'
+       WHEN o.status='active' AND t.candidate_ms IS NULL THEN 'expired'
+       WHEN o.status IN ('active','awaiting_usage') THEN 'completing' ELSE 'finished' END)
+     FROM token_market_orders o LEFT JOIN token_market_contracts t ON t.order_id=o.id
+     LEFT JOIN token_market_reviews r ON r.order_id=o.id WHERE o.id=?1",params![id],|r|r.get(0))?;
+    let mut report: Value = decode(&raw)?;
+    report["accepted"] = json!(accepted);
+    Ok(report)
+}
+pub(super) fn intent_tx(
+    c: &Connection,
+    h: &HeaderMap,
+    buyer: &str,
+    key: &str,
+    action: &str,
+    ts: i64,
+) -> Result<Value> {
+    if !matches!(action, "lookup" | "cancel") {
+        return Err(invalid("unknown intent action"));
+    }
+    let nonce =
+        header_text(h, "idempotency-key")?.ok_or_else(|| invalid("Idempotency-Key required"))?;
+    let idem = hash(json!([key, nonce]).to_string());
+    let order = c
+        .query_row(
+            "SELECT id FROM token_market_orders WHERE buyer=?1 AND key_id=?2 AND idem=?3",
+            params![buyer, key, idem],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(id) = order {
+        if action == "cancel" {
+            return cancel_report(c, buyer, Some(key), &id, ts);
+        }
+        let accepted = false;
+        let (status, paid): (String, i64) = c.query_row(
+            "SELECT status,paid_units FROM token_market_orders WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        return Ok(
+            json!({"orderId":id,"status":status,"accepted":accepted,"paidUnits":paid.to_string()}),
+        );
+    }
+    let mut stopped = cancelled(c, buyer, key, &idem)?;
+    if !stopped && action == "cancel" {
+        if c.query_row("SELECT count(*)>=4096 OR count(*) FILTER(WHERE created_ms>?2)>=120 FROM token_market_stopped_intents WHERE buyer=?1",params![buyer,ts-60000],|r|r.get::<_,bool>(0))? {
+    return Err(AppError::RateLimited{message:"Too many pre-admission cancellations".into(),retry_after_secs:60})
+   }
+        c.execute(
+            "INSERT INTO token_market_stopped_intents VALUES(?1,?2,?3,?4)",
+            params![buyer, key, idem, ts],
+        )?;
+        stopped = true;
+    }
+    Ok(json!({"status":if stopped{"stopped"}else{"unknown"},"accepted":stopped}))
+}
+pub(super) fn wake(v: &Value) {
+    if v["accepted"] == true
+        && let Some(id) = v["orderId"].as_str()
+    {
+        notify_stop(id)
+    }
+}

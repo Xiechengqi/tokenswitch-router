@@ -157,6 +157,41 @@ fn profile_for_user_tx(tx: &Connection, user_id: &str) -> Result<Option<String>,
     .map_err(map_db("read Market Provider user identity"))
 }
 
+/// Read-only form of the checks in `ensure_market_provider_identity_tx`, for
+/// callers that only need to know whether this supplier can be paid.
+pub(crate) fn identity_ready_tx(
+    tx: &Connection,
+    user_id: &str,
+    raw_email: &str,
+) -> Result<bool, AppError> {
+    let Some(email) = normalize_email(raw_email) else {
+        return Ok(false);
+    };
+    let mut profiles = [
+        alias_profile_tx(tx, "user_id", user_id)?,
+        profile_for_user_tx(tx, user_id)?,
+        alias_profile_tx(tx, "email", &email)?,
+        profile_for_email_tx(tx, &email)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    profiles.sort();
+    profiles.dedup();
+    match profiles.as_slice() {
+        // Created on the first sale.
+        [] => Ok(true),
+        [profile] => Ok(profile_claim_tx(tx, profile)?.is_some_and(
+            |(owner, canonical, status)| {
+                status == "active"
+                    && canonical == email
+                    && owner.is_none_or(|owner| owner == user_id)
+            },
+        )),
+        _ => Ok(false),
+    }
+}
+
 fn profile_claim_tx(
     tx: &Connection,
     profile_id: &str,

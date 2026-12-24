@@ -19,6 +19,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 bs58 = { version = "0.5", features = ["check"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff-tzdb = "1"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"

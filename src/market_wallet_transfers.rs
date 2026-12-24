@@ -286,6 +286,7 @@ async fn create_quote(
             "transfer quote limit reached; try later".into(),
         ));
     }
+    state.store.check_non_market_email(&email)?;
     let sender_email = require_user_tx(&tx, &user.user_id)?;
     let recipient: String = tx.query_row("SELECT id FROM users WHERE email_normalized = ?1 AND status = 'active' AND email_verified_at IS NOT NULL",
         params![email], |row| row.get(0)).optional().map_err(db_error("find wallet recipient"))?

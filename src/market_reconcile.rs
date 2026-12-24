@@ -39,6 +39,8 @@ const CRITICAL_CODES: &[&str] = &[
     "wallet_projection_mismatch",
     "provider_liability_mismatch",
     "period_unfulfilled_mismatch",
+    "token_order_mismatch",
+    "token_order_orphan_journal",
     "share_addon_mismatch",
     "journal_unsealed",
     "credited_topup_missing_evidence",
@@ -167,7 +169,13 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
            JOIN (SELECT id AS contract_id,buyer_user_id,provider_user_id FROM market_platform_contracts) t ON t.contract_id=o.contract_id
            WHERE c.status='open' AND c.code='share_addon_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
         ),params![id],|r|r.get(0)).map_err(db_error("check add-on finance scope"))?;
-    if broken_share || broken_addon {
+    let broken_token = match scope {
+        FinanceScope::User(uid) | FinanceScope::Provider(uid) => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN token_market_orders o ON o.id=c.object_id
+            WHERE c.status='open' AND c.code='token_order_mismatch' AND (o.buyer=?1 OR o.seller=?1))",params![uid],|r|r.get::<_,bool>(0))?,
+        _=>false,
+    };
+    if broken_share || broken_addon || broken_token {
         return Ok(true);
     }
     let (sql, subject): (&str, Option<&str>) = match scope {
@@ -250,7 +258,7 @@ pub(crate) fn ensure_finance_scopes_safe_tx(
     let global: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases
-             WHERE status = 'open' AND code IN ('journal_unsealed', 'wallet_transfer_return_orphan_journal', 'wallet_transfer_orphan_journal', 'commission_orphan_journal', 'earning_conversion_orphan_journal', 'voucher_orphan_journal','client_termination_orphan_journal','share_termination_orphan_journal'))",
+             WHERE status = 'open' AND code IN ('journal_unsealed','token_order_orphan_journal', 'wallet_transfer_return_orphan_journal', 'wallet_transfer_orphan_journal', 'commission_orphan_journal', 'earning_conversion_orphan_journal', 'voucher_orphan_journal','client_termination_orphan_journal','share_termination_orphan_journal'))",
             [],
             |row| row.get(0),
         )
@@ -320,13 +328,17 @@ fn critical_case_still_failed_tx(
                 JOIN market_verified_earning_conversion_evidence e ON e.id = c.id WHERE c.journal_id = ?1)",
                 params![object_id], |r| r.get(0)).map_err(db_error("recheck orphan earning conversion")),
         ("commission_evidence_mismatch", "earning_lot") => Ok(!crate::market_commission::lot_evidence_valid_tx(conn, object_id)?),
+        ("token_order_mismatch","token_order")=>Ok(!crate::token_market::verified_tx(conn,object_id)?),
+        ("token_order_orphan_journal","journal")=>Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM market_journal_transactions j WHERE j.id=?1 AND j.source_kind='token_order'
+        AND NOT EXISTS(SELECT 1 FROM token_market_orders o WHERE o.id=j.source_id))",params![object_id],|r|r.get(0))?),
         ("commission_orphan_journal", "journal") => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_journal_transactions j
                 WHERE j.id = ?1 AND j.source_kind = 'earning_lot' AND j.action = 'commission'
                   AND NOT EXISTS(SELECT 1 FROM market_commission_splits WHERE allocation_journal_id = j.id))
               OR EXISTS(SELECT 1 FROM market_journal_postings p WHERE p.journal_id = ?1
                 AND p.account_kind IN ('platform_commission_pending', 'platform_commission_revenue')
-                AND NOT EXISTS(SELECT 1 FROM market_provider_earning_lots l WHERE l.id = p.subject_id))",
+                AND NOT EXISTS(SELECT 1 FROM market_provider_earning_lots l WHERE l.id = p.subject_id)
+                AND NOT EXISTS(SELECT 1 FROM token_market_commission_evidence e WHERE e.journal_id=p.journal_id AND e.subject_id=p.subject_id))",
             params![object_id], |r| r.get(0)).map_err(db_error("recheck orphan commission journal")),
         // A service-reconcile failure is a transient settlement error, not a
         // money mismatch; there is no invariant to recheck, so it is always
@@ -566,6 +578,12 @@ pub(crate) fn resolve_case_tx(
     if changed != 1 {
         return Err(AppError::Conflict("market finance case changed".into()));
     }
+    if code == "token_order_mismatch" && kind == "token_order" {
+        conn.execute(
+            "UPDATE token_market_reviews SET valid=NULL WHERE order_id=?1",
+            params![object_id],
+        )?;
+    }
     if code == "wallet_service_reconcile_failed" && kind == "platform_contract" {
         // Resolution mirrors the signal raised when the case was opened. The
         // identical fingerprint turns the alert into a single resolved event.
@@ -661,6 +679,17 @@ pub(crate) fn fair_ids_tx(
 
 pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, AppError> {
     let mut opened = crate::market_vouchers::audit_tx(conn, now)?;
+    for id in fair_ids_tx(
+        conn,
+        "token_orders",
+        "SELECT id FROM token_market_orders",
+        vec![],
+        now,
+    )? {
+        if !crate::token_market::verified_tx(conn, &id)? {
+            opened += case_tx(conn, "token_order_mismatch", "token_order", &id, now)?;
+        }
+    }
     let cursor: String = conn
         .query_row(
             "SELECT share_termination_audit_cursor FROM market_finance_control WHERE id=1",
@@ -947,6 +976,8 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
     )
     .map_err(db_error("advance conversion audit cursor"))?;
     for (sql, code, kind) in [
+        ("SELECT id FROM market_journal_transactions j WHERE source_kind='token_order'
+        AND NOT EXISTS(SELECT 1 FROM token_market_orders o WHERE o.id=j.source_id) LIMIT 100","token_order_orphan_journal","journal"),
         ("SELECT id FROM market_journal_transactions j WHERE source_kind = 'earning_conversion'
              AND NOT EXISTS(SELECT 1 FROM market_earning_wallet_conversions c WHERE c.journal_id = j.id) LIMIT 100",
             "earning_conversion_orphan_journal", "journal"),
@@ -954,7 +985,8 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
               AND NOT EXISTS(SELECT 1 FROM market_commission_splits s WHERE s.allocation_journal_id = j.id)
             UNION SELECT p.journal_id FROM market_journal_postings p
               WHERE p.account_kind IN ('platform_commission_pending', 'platform_commission_revenue')
-                AND NOT EXISTS(SELECT 1 FROM market_provider_earning_lots l WHERE l.id = p.subject_id) LIMIT 100",
+                AND NOT EXISTS(SELECT 1 FROM market_provider_earning_lots l WHERE l.id = p.subject_id)
+                AND NOT EXISTS(SELECT 1 FROM token_market_commission_evidence e WHERE e.journal_id=p.journal_id AND e.subject_id=p.subject_id) LIMIT 100",
             "commission_orphan_journal", "journal"),
         ("SELECT id FROM market_wallet_transfers t WHERE NOT EXISTS
             (SELECT 1 FROM market_verified_wallet_transfer_evidence e WHERE e.id = t.id) LIMIT 100",

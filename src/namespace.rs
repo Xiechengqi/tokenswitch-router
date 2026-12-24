@@ -3,7 +3,7 @@ pub const PUBLIC_SLUG_MIN_LEN: usize = 6;
 pub const PUBLIC_SLUG_MAX_LEN: usize = 30;
 pub const DNS_LABEL_MAX_LEN: usize = 63;
 
-const RESERVED_LABELS: &[&str] = &["admin", "api", "cdn-cgi", "router", "www"];
+const RESERVED_LABELS: &[&str] = &["admin", "api", "cdn-cgi", "router", "token", "www"];
 
 /// Names a Client may not take as its subdomain, on top of `RESERVED_LABELS`.
 /// Checked only when a name is newly chosen (setup or a subdomain change), so a
@@ -21,6 +21,7 @@ const RESERVED_CLIENT_SUBDOMAINS: &[&str] = &[
     "router",
     "status",
     "support",
+    "token",
     "tokenswitch",
     "www",
 ];

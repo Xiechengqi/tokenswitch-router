@@ -105,6 +105,7 @@ mod store;
 mod telegram;
 #[cfg(test)]
 mod test_support;
+mod token_market;
 mod usage_account;
 mod user_cli;
 mod user_notification_health;
@@ -373,6 +374,7 @@ async fn main() -> Result<()> {
         registration_admission: Arc::new(RegistrationAdmissionLimiter::from_env()),
         dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
     };
+    crate::token_market::worker::start(state.clone());
     let startup_reconnect_grace =
         crate::notifications::route_reconnect_grace(&config.client_notifications);
 

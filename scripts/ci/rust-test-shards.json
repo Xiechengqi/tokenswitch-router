@@ -6,6 +6,7 @@
     "share_listing_usage_rollup": []
   },
   "routing-market": {
+    "token_market::": [],
     "market_": ["schema::tests"],
     "share_market::": [],
     "fresh_client_market_": [],

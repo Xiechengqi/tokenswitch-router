@@ -89,6 +89,12 @@ async fn get_finance(
     let user = session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
     let summary = crate::market_finance::provider_summary_tx(&conn, &user.user_id)?;
+    // Market orders have independent escrow and journal evidence. Only
+    // combine their read projection here, outside rental reconciliation.
+    let (gross,fees,market_pending,market_frozen,credited):(i64,i64,i64,i64,i64)=conn.query_row(
+        "SELECT coalesce(sum(gross),0),coalesce(sum(fee),0),coalesce(sum(pending),0),coalesce(sum(disputed),0),coalesce(sum(credited),0)
+        FROM token_market_daily WHERE audience='seller' AND subject=?1",params![user.user_id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let (restricted,pending): (i64,i64) = conn.query_row("SELECT COALESCE(SUM(CASE WHEN disputed != 0
         THEN net_amount_units - reversed_units - paid_units - converted_units ELSE held_units END),0),
         COALESCE(SUM(CASE WHEN disputed = 0 THEN net_amount_units - reversed_units - unlocked_units ELSE 0 END),0)
@@ -97,7 +103,7 @@ async fn get_finance(
     let is_provider = can_manage_earnings_tx(&conn, &user.user_id)?;
     let has_finance_activity: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_provider_income_view WHERE provider_user_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM market_provider_display_income WHERE provider_user_id = ?1)",
             params![user.user_id],
             |r| r.get(0),
         )
@@ -110,13 +116,13 @@ async fn get_finance(
             "hasFinanceActivity": has_finance_activity,
             "automaticCredit": true,
             "summary": Summary {
-                gross_earned_units: summary.gross_earned_units,
-                commission_units: summary.commission_units,
-                net_earned_units: summary.net_earned_units,
-                pending_units: pending,
+                gross_earned_units: summary.gross_earned_units + gross,
+                commission_units: summary.commission_units + fees,
+                net_earned_units: summary.net_earned_units + (gross-fees),
+                pending_units: pending + market_pending,
                 ready_units: summary.withdrawable_units,
-                restricted_units: restricted,
-                credited_units: summary.converted_units,
+                restricted_units: restricted + market_frozen,
+                credited_units: summary.converted_units + credited,
             },
         })),
     ))
@@ -165,13 +171,13 @@ fn earnings_tx(
     user: &str,
     cursor: Option<&str>,
 ) -> Result<Page<Earning>, AppError> {
-    let cursor_at = cursor.map(|id| conn.query_row("SELECT created_at FROM market_provider_income_view WHERE id = ?1 AND provider_user_id = ?2",
+    let cursor_at = cursor.map(|id| conn.query_row("SELECT created_at FROM market_provider_display_income WHERE id = ?1 AND provider_user_id = ?2",
         params![id,user], |r| r.get::<_,String>(0)).optional().map_err(db_error("read earnings cursor"))?
         .ok_or_else(|| AppError::BadRequest("invalid earnings cursor".into()))).transpose()?;
     let mut stmt = conn.prepare("SELECT l.id,l.net_amount_units,l.amount_units,l.commission_units,l.commission_reversed_units,
         l.commission_rate_bps,l.commission_policy_version,l.reversed_units,l.unlocked_units,l.held_units,l.converted_units,
         l.fulfilled_at,l.unlock_at,l.disputed,l.income_kind
-        FROM market_provider_income_view l
+        FROM market_provider_display_income l
         WHERE l.provider_user_id = ?1 AND (?2 IS NULL OR l.created_at < ?2 OR (l.created_at = ?2 AND l.id < ?3))
         ORDER BY l.created_at DESC,l.id DESC LIMIT 51").map_err(db_error("prepare earnings"))?;
     let mut items = stmt

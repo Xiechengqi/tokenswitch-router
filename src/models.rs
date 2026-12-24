@@ -12,7 +12,7 @@ pub const MIN_SHARE_CONTRACT_VERSION: u16 = 2;
 /// v7 only add quota presentation metadata, so v5 market records remain valid
 /// during a rolling Server/Router deployment.
 pub const MIN_SHARE_MARKET_CONTRACT_VERSION: u16 = 5;
-pub const SHARE_CONTRACT_VERSION: u16 = 14;
+pub const SHARE_CONTRACT_VERSION: u16 = 16;
 pub const GRANT_CAPABILITY_CONTRACT_VERSION: u16 = 14;
 pub const SHARE_TRIAL_CONTRACT_VERSION: u16 = 9;
 
@@ -1641,6 +1641,8 @@ pub struct ShareSettingsEditContext {
     /// Older Clients would write these App switches back to the Provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_configured_support: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_market_email: Option<String>,
 }
 
 /// One-shot opening balance, never a replacement for observed usage.
@@ -2585,6 +2587,10 @@ pub struct ShareRequestLogEntry {
     /// Missing legacy evidence cannot establish a zero-cache streak.
     #[serde(default)]
     pub cache_usage_observed: bool,
+    /// V2 market presence bits before converting missing counters to legacy zeros.
+    /// 1 input, 2 output, 4 cache read, 8 cache creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_observed: Option<u8>,
     /// True when token counts were estimated locally rather than reported upstream.
     #[serde(default)]
     pub usage_estimated: bool,
@@ -4186,9 +4192,23 @@ pub struct ShareManualModelHealthObservation {
     pub checked_at: i64,
 }
 
+/// Only sent on the signed static descriptor after tokenMarketSourceV1 negotiation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarketSource {
+    pub profile: String,
+    pub driver: String,
+    pub protocol: String,
+    pub provider: String,
+    pub binding: String,
+    pub consent: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareDescriptor {
+    #[serde(default, skip_serializing)]
+    pub market_source: Option<MarketSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
     /// Specific capability; absent on legacy/non-authoritative Servers.
@@ -5015,6 +5035,8 @@ impl Default for ShareModelHealthStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_verification: Option<serde_json::Value>,
     #[serde(default)]
     pub grant_capability_policy: bool,
     pub provider_identity: crate::provider_presentation::PublicProviderIdentity,

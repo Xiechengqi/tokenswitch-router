@@ -63,6 +63,9 @@ pub(crate) fn financial_write(method: &Method, path: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && (path.starts_with("/v1/market-wallet/")
             || path.starts_with("/v1/admin/market-")
+            || (path.starts_with("/v1/admin/token-market/")
+                && path != "/v1/admin/token-market/preview")
+            || path.starts_with("/v1/token-market/me/keys")
             || path.starts_with("/v1/market-provider-finance/"))
 }
 fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, AppError> {
@@ -209,7 +212,7 @@ pub(crate) fn risk_tx(
             Risk::Immediate
         });
     }
-    if path.starts_with("/v1/admin/market-") {
+    if path.starts_with("/v1/admin/market-") || path.starts_with("/v1/admin/token-market/") {
         return Ok(Risk::Immediate);
     }
     let large = crate::market_wallet::units_from_minor(LARGE_AMOUNT_MINOR)?;

@@ -1,0 +1,3177 @@
+use super::*;
+use crate::{market_wallet as wallet, share_value_pricing::ValueTokens};
+use billing::*;
+use scheduler::*;
+
+const T: i64 = 1_800_000_000_000;
+const MODEL: &str = "gpt-6.3-astra";
+fn memory(cents: i64) -> Connection {
+    let c = crate::test_support::database().unwrap();
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    let at = time(T).unwrap();
+    c.execute("INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at) VALUES('s','seller@example.org',?1,?1,?1)",params![at]).unwrap();
+    crate::market_provider_identity::ensure_market_provider_identity_tx(
+        &c,
+        Some("s"),
+        "seller@example.org",
+        &at,
+    )
+    .unwrap();
+    wallet::credit_verified_topup_tx(&c, "b", "topup", cents, "proof", &at).unwrap();
+    c
+}
+fn terms(c: &Connection) -> pricing::Terms {
+    let catalog = crate::model_price_catalog::load(c, T / 1000).unwrap();
+    pricing::freeze(
+        &catalog,
+        MODEL,
+        "standard",
+        T,
+        100_000,
+        1,
+        &crate::market_commission::Terms {
+            rate_bps: 1000,
+            policy_version: 1,
+            effective_at: time(T).unwrap(),
+        },
+    )
+    .unwrap()
+}
+fn offer(pool: &str, share: &str) -> Offer {
+    Offer {
+        window: Default::default(),
+        pool: pool.into(),
+        share: share.into(),
+        seller: "s".into(),
+        coefficient_ppm: 100_000,
+        binding: Binding {
+            admission: None,
+            installation: "i".into(),
+            provider: "p".into(),
+            provider_type: "codex_oauth".into(),
+            app: "codex".into(),
+            revision: 1,
+            grant_revision: 1,
+            email: "token@test.net".into(),
+            subdomain: "sample".into(),
+        },
+        concurrency: 100,
+        share_limit: 100,
+        router_active: 0,
+        quota_until: None,
+        unconfirmed: false,
+        confirmed_at_ms: None,
+    }
+}
+const BOUNDS: Bounds = Bounds {
+    input_estimate: 1000,
+    input_cap: 400_000,
+    output_cap: 131_072,
+};
+fn any(_: &Offer) -> Result<bool> {
+    Ok(true)
+}
+fn start(c: &Connection, t: &pricing::Terms, offers: &[Offer], now: i64) -> Result<Attempt> {
+    start_as(c, "web", t, offers, now)
+}
+fn start_as(
+    c: &Connection,
+    key: &str,
+    t: &pricing::Terms,
+    offers: &[Offer],
+    now: i64,
+) -> Result<Attempt> {
+    start_bounded(c, key, t, offers, now, BOUNDS)
+}
+fn start_bounded(
+    c: &Connection,
+    key: &str,
+    t: &pricing::Terms,
+    offers: &[Offer],
+    now: i64,
+    bounds: Bounds,
+) -> Result<Attempt> {
+    atomic(c, |c| {
+        let id = begin_tx(
+            c,
+            &Purchase {
+                buyer: "b",
+                key,
+                idem: &Uuid::new_v4().to_string(),
+                hash: "hash",
+                model: MODEL,
+                terms: t,
+                deadline: now + 600000,
+                bounds,
+            },
+            now,
+        )?;
+        let a = allocate_tx(c, &id, offers, None, now, &any)?;
+        c.execute(
+            "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+            params![a.id, now],
+        )?;
+        Ok(a)
+    })
+}
+fn billed(c: &Connection, id: &str) -> (i64, i64, i64) {
+    c.query_row(
+        "SELECT due_units,paid_units,fee_units FROM token_market_orders WHERE id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+fn complete(n: u64) -> Outcome<'static> {
+    Outcome::Complete(ValueTokens {
+        output: n,
+        ..Default::default()
+    })
+}
+#[test]
+fn incomplete_cache_tariff_cannot_be_published_even_for_short_input() {
+    let c = memory(100);
+    c.execute(
+        "INSERT INTO model_price_catalog(price_key,effective_from,display_name,source,updated_at)
+        VALUES ('partial-test',100,'Partial','admin',100)",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO model_price_rates(price_key,effective_from,service_tier,context_tier,
+        input_micros_per_1m,output_micros_per_1m,cache_read_micros_per_1m,cache_write_5m_micros_per_1m)
+        VALUES ('partial-test',100,'standard','base',1000000,2000000,0,0)", []).unwrap();
+    let freeze = || {
+        let catalog = crate::model_price_catalog::load(&c, T / 1000).unwrap();
+        assert!(catalog.price_at("partial-test", T / 1000).is_some());
+        pricing::freeze(
+            &catalog,
+            "partial-test",
+            "standard",
+            T,
+            100_000,
+            1,
+            &crate::market_commission::Terms {
+                rate_bps: 1000,
+                policy_version: 1,
+                effective_at: time(T).unwrap(),
+            },
+        )
+    };
+    assert_eq!(
+        freeze().unwrap_err().code(),
+        Some("market_price_unavailable")
+    );
+    c.execute("UPDATE model_price_rates SET cache_read_micros_per_1m=100000 WHERE price_key='partial-test'", []).unwrap();
+    freeze().unwrap();
+}
+
+#[test]
+fn a_finance_hold_excludes_only_affected_sellers_until_resolved() {
+    let c = memory(100);
+    assert!(supply::seller_finance_ready(&c, "s").unwrap());
+    let now = time(T).unwrap();
+    for code in ["provider_liability_mismatch", "wallet_projection_mismatch"] {
+        crate::market_reconcile::case_tx(&c, code, "provider", "s", &now).unwrap();
+        assert!(!supply::seller_finance_ready(&c, "s").unwrap());
+        assert!(supply::seller_finance_ready(&c, "different").unwrap());
+        c.execute(
+            "UPDATE market_finance_reconciliation_cases SET status='resolved' WHERE status='open'",
+            [],
+        )
+        .unwrap();
+        assert!(supply::seller_finance_ready(&c, "s").unwrap());
+    }
+}
+
+#[test]
+fn exact_price_shortfall_maturity_and_audit() {
+    let c = memory(12);
+    let t = terms(&c);
+    let usage = ValueTokens {
+        fresh_input: 2000,
+        cache_read: 8000,
+        output: 1000,
+        ..Default::default()
+    };
+    let (paid, carry) = t.units(&usage, 0).unwrap();
+    assert_eq!(paid, 51_148);
+    assert_eq!(t.units(&usage, carry).unwrap().0, 51_149);
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    assert!(start(&c, &t, &[offer("p", "a")], T).is_err());
+    atomic(&c, |c| settle_tx(c, &a.order, complete(45000), T)).unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(80000), T)).unwrap();
+    assert_eq!(billed(&c, &a.order), (1_555_200, 1_036_800, 103_680));
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().posted_units, 0);
+    assert!(verified_tx(&c, &a.order).unwrap());
+    let later = T + 7 * 86400000;
+    let update = |state, ts| atomic(&c, |c| payout_tx(c, &a.order, "router", state, "test", ts));
+    assert!(update("credited", later - 1).is_err());
+    update("disputed", T).unwrap();
+    assert!(update("credited", later).is_err());
+    update("pending", later).unwrap();
+    update("credited", later).unwrap();
+    update("credited", later).unwrap();
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units,
+        933120
+    );
+    for id in ["b", "s"] {
+        wallet::reconcile_wallet_tx(&c, id).unwrap()
+    }
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(&c, &time(later).unwrap()).unwrap(),
+        0
+    );
+}
+#[test]
+fn threshold_concurrent_holds_and_timeout() {
+    let c = memory(25);
+    let t = terms(&c);
+    let offers = [offer("p", "a")];
+    let first = start(&c, &t, &offers, T).unwrap();
+    let second = start(&c, &t, &offers, T).unwrap();
+    atomic(&c, |c| settle_tx(c, &first.order, complete(45000), T)).unwrap();
+    assert_eq!(billed(&c, &first.order).1, 1296000);
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        MINIMUM
+    );
+    assert!(atomic(&c, |c| expire_tx(c, &second.order, T + 600000)).unwrap());
+    assert_eq!(billed(&c, &second.order).1, 0);
+    let a = start(&c, &t, &offers, T + 600001).unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(250), T + 600002)).unwrap();
+    assert!(matches!(
+        start(&c, &t, &offers, T + 600003),
+        Err(AppError::Coded {
+            status: axum::http::StatusCode::PAYMENT_REQUIRED,
+            ..
+        })
+    ));
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units,
+        855360
+    );
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+#[test]
+fn explicit_cancel_charges_the_higher_of_estimate_and_reference() {
+    let c = memory(100);
+    let t = terms(&c);
+    // The input was sent, so a stop is never free, even without history.
+    let estimate = |output| {
+        t.units(
+            &ValueTokens {
+                fresh_input: BOUNDS.input_estimate,
+                output,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap()
+        .0
+    };
+    let floor = estimate(10);
+    assert!(floor > 0 && floor < 172800);
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    let cancel = |ts| {
+        let next = start(&c, &t, &[offer("q", "b")], ts).unwrap();
+        assert!(cancel_tx(&c, "other", None, &next.order, ts).is_err());
+        atomic(&c, |c| {
+            assert!(cancel_tx(c, "b", None, &next.order, ts)?);
+            settle_tx(c, &next.order, Outcome::Cancelled(10), ts)
+        })
+        .unwrap();
+        billed(&c, &next.order).1
+    };
+    assert_eq!(cancel(T), floor);
+    atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T)).unwrap();
+    assert!(!cancel_tx(&c, "b", None, &a.order, T + 1).unwrap());
+    assert_eq!(cancel(T + 1), 172800);
+    assert_eq!(cancel(T + 2), 172800);
+    atomic(&c, |c| {
+        payout_tx(c, &a.order, "owner", "refunded", "refund", T + 3)
+    })
+    .unwrap();
+    assert_eq!(cancel(T + 4), floor);
+    // A small earlier order cannot make a large stopped one cheap.
+    let large = start(&c, &t, &[offer("q", "b")], T + 5).unwrap();
+    atomic(&c, |c| {
+        cancel_tx(c, "b", None, &large.order, T + 5)?;
+        settle_tx(c, &large.order, Outcome::Cancelled(20_000), T + 5)
+    })
+    .unwrap();
+    assert_eq!(billed(&c, &large.order).0, estimate(20_000));
+    assert!(verified_tx(&c, &large.order).unwrap());
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+#[test]
+fn independent_pool_fairness_and_probe_generations() {
+    let c = memory(300);
+    let t = terms(&c);
+    let offers = [
+        offer("0", "a"),
+        offer("0", "d"),
+        offer("1", "b"),
+        offer("2", "c"),
+    ];
+    let mut counts = [0; 3];
+    for _ in 0..90 {
+        let a = start(&c, &t, &offers, T).unwrap();
+        counts[a.offer.pool.parse::<usize>().unwrap()] += 1;
+        atomic(&c, |c| {
+            settle_tx(c, &a.order, Outcome::Interrupted("network"), T)
+        })
+        .unwrap();
+    }
+    assert_eq!(counts, [30, 30, 30]);
+    let os = &offers[..1];
+    let group = (0..11)
+        .map(|_| start(&c, &t, os, T).unwrap())
+        .collect::<Vec<_>>();
+    let end = |a: &Attempt, e, at| {
+        atomic(&c, |c| {
+            finish_tx(c, &a.id, e, "failure", Some(500), 0, at)?;
+            settle_tx(c, &a.order, Outcome::Failed("failure"), at)
+        })
+        .unwrap()
+    };
+    for a in &group[..10] {
+        end(a, Effect::Model, T)
+    }
+    assert_eq!(load(&c, &os[0], MODEL, T).unwrap().until, T + 60000);
+    assert!(start(&c, &t, os, T + 59999).is_err());
+    let a = start(&c, &t, os, T + 60000).unwrap();
+    assert!(start(&c, &t, os, T + 60000).is_err());
+    end(&a, Effect::Model, T + 60001);
+    end(&group[10], Effect::Success, T + 60002);
+    assert_eq!(
+        load(&c, &os[0], MODEL, T + 60003).unwrap().until,
+        T + 660001
+    );
+    assert_eq!(load(&c, &os[0], "other", T + 60003).unwrap().until, 0);
+    let b = start(&c, &t, os, T + 660001).unwrap();
+    end(&b, Effect::Success, T + 660002);
+    let d = start(&c, &t, os, T + 660003).unwrap();
+    end(&d, Effect::Account, T + 660004);
+    assert_eq!(
+        load(&c, &os[0], "other", T + 660005).unwrap().until,
+        T + 720004
+    );
+}
+
+#[test]
+fn same_binding_exact_model_and_passthrough_filters() {
+    use crate::models::{ShareAppProvider, ShareProviderModelPolicy::*};
+    use crate::request_model_filter::{FilterMode::*, RequestModelFilter};
+    let p = supply::Product {
+        model: MODEL.into(),
+        price_key: "alias".into(),
+        enabled: true,
+        revision: 1,
+        sources: [("codex_oauth".into(), None)].into(),
+        rates: Default::default(),
+    };
+    let mut v = ShareAppProvider {
+        id: "a".into(),
+        app: "codex".into(),
+        enabled: true,
+        provider_type: Some("codex_oauth".into()),
+        ..Default::default()
+    };
+    let allowed =
+        |v: &ShareAppProvider| supply::match_policy(&p, "a", v, v.provider_type.as_deref());
+    assert!(!allowed(&v));
+    for id in [
+        MODEL,
+        "gpt-6.3-astra-law",
+        "gpt-6.3-astra-healthcare",
+        "alias",
+        "GPT-6.3-ASTRA",
+    ] {
+        v.model_policy = Some(Single {
+            upstream_model: id.into(),
+        });
+        assert_eq!(allowed(&v), id == MODEL);
+    }
+    for (mode, id, pass) in [
+        (Allowlist, MODEL, true),
+        (Allowlist, "other", false),
+        (Denylist, MODEL, false),
+        (Denylist, "other", true),
+    ] {
+        v.model_policy = Some(Passthrough {
+            request_filter: Some(RequestModelFilter {
+                mode,
+                models: vec![id.into()],
+            }),
+        });
+        assert_eq!(allowed(&v), pass);
+    }
+    v.model_policy = Some(Passthrough {
+        request_filter: None,
+    });
+    assert!(allowed(&v));
+    assert!(!supply::match_policy(
+        &p,
+        "b",
+        &v,
+        v.provider_type.as_deref()
+    ));
+    for wrong in [
+        ShareAppProvider {
+            app: "claude".into(),
+            ..v.clone()
+        },
+        ShareAppProvider {
+            enabled: false,
+            ..v.clone()
+        },
+        ShareAppProvider {
+            provider_type: Some("codex".into()),
+            ..v
+        },
+    ] {
+        assert!(!allowed(&wrong));
+    }
+    assert_eq!(
+        email("https://SGPTokenswitch.CC.:4100/path"),
+        "token@sgptokenswitch.cc"
+    );
+}
+
+#[test]
+fn retries_keep_one_hold_and_cross_model_limits() {
+    let c = memory(100);
+    let t = terms(&c);
+    let mut offers = [
+        offer("1", "a"),
+        offer("2", "b"),
+        offer("3", "c"),
+        offer("4", "d"),
+    ];
+    offers[0].concurrency = 1;
+    let mut a = start(&c, &t, &offers, T).unwrap();
+    assert!(load(&c, &offers[0], "other", T).unwrap().busy);
+    let mut dupe = offer("1", "another");
+    dupe.share_limit = 1;
+    assert!(load(&c, &dupe, "other", T).unwrap().busy);
+    for i in 1..=3 {
+        assert_eq!(a.offer.pool, i.to_string());
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+            MINIMUM
+        );
+        atomic(&c, |c| {
+            finish_tx(c, &a.id, Effect::Neutral, "capacity", Some(429), 0, T + i)
+        })
+        .unwrap();
+        let next = atomic(&c, |c| allocate_tx(c, &a.order, &offers, None, T + i, &any));
+        if i == 3 {
+            assert!(next.is_err());
+            break;
+        }
+        a = next.unwrap();
+    }
+    atomic(&c, |c| {
+        settle_tx(c, &a.order, Outcome::Failed("capacity"), T + 4)
+    })
+    .unwrap();
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+
+#[test]
+fn only_new_model_catalog_can_restore_denial_and_probes_expire() {
+    let c = memory(100);
+    let t = terms(&c);
+    let mut os = [offer("1", "a")];
+    os[0].unconfirmed = true;
+    let a = start(&c, &t, &os, T).unwrap();
+    assert!(start(&c, &t, &os, T).is_err());
+    atomic(&c, |c| {
+        finish_tx(
+            c,
+            &a.id,
+            Effect::Denied,
+            "model_denied",
+            Some(404),
+            0,
+            T + 1,
+        )?;
+        settle_tx(c, &a.order, Outcome::Failed("model_denied"), T + 1)
+    })
+    .unwrap();
+    for at in [None, Some(T), Some(T + 1), Some(T + 10)] {
+        os[0].confirmed_at_ms = at;
+        assert!(start(&c, &t, &os, T + 3).is_err());
+    }
+    os[0].confirmed_at_ms = Some(T + 2);
+    os[0].unconfirmed = false;
+    let b = start(&c, &t, &os, T + 3).unwrap();
+    assert!(start(&c, &t, &os, T + 4).is_err());
+    atomic(&c, |c| expire_tx(c, &b.order, T + 600004)).unwrap();
+    assert!(verified_tx(&c, &b.order).unwrap());
+    os[0].confirmed_at_ms = Some(T + 600005);
+    let r = start(&c, &t, &os, T + 600006).unwrap();
+    atomic(&c, |c| {
+        finish_tx(
+            c,
+            &r.id,
+            Effect::Success,
+            "completed",
+            Some(200),
+            0,
+            T + 600007,
+        )?;
+        settle_tx(c, &r.order, complete(1), T + 600007)
+    })
+    .unwrap();
+    assert_eq!(load(&c, &os[0], MODEL, T + 600008).unwrap().until, 0);
+}
+
+#[test]
+fn price_snapshot_long_context_tiny_charges_and_restart_boundaries() {
+    let c = memory(200);
+    let t = terms(&c);
+    let tokens = |n| ValueTokens {
+        fresh_input: n,
+        cache_read: 1,
+        ..Default::default()
+    };
+    let base = t.units(&tokens(271999), 0).unwrap().0;
+    let long = t.units(&tokens(272000), 0).unwrap().0;
+    assert_eq!((base, long), (1_880_057, 3_760_128));
+    let tiny = ValueTokens {
+        cache_read: 1,
+        ..Default::default()
+    };
+    let mut fraction = 0;
+    let sum: i64 = (0..1000)
+        .map(|_| {
+            let (charge, left) = t.units(&tiny, fraction).unwrap();
+            fraction = left;
+            charge
+        })
+        .sum();
+    assert_eq!(sum, 345);
+    let os = [offer("1", "a")];
+    let pre = atomic(&c, |c| {
+        begin_tx(
+            c,
+            &Purchase {
+                buyer: "b",
+                key: "k",
+                idem: "x",
+                hash: "h",
+                model: MODEL,
+                terms: &t,
+                deadline: T + 1,
+                bounds: BOUNDS,
+            },
+            T,
+        )
+    })
+    .unwrap();
+    assert!(atomic(&c, |c| replay_tx(c, "b", "x", "different")).is_err());
+    let a = start(&c, &t, &os, T).unwrap();
+    c.execute("UPDATE token_market_settings SET enabled=0", [])
+        .unwrap();
+    c.execute(
+        "UPDATE token_market_suppliers SET coefficient_ppm=200000",
+        [],
+    )
+    .unwrap();
+    let rollback = atomic(&c, |c| {
+        settle_tx(c, &a.order, complete(5000), T)?;
+        Err::<(), _>(inactive())
+    });
+    assert!(rollback.is_err());
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        2 * MINIMUM
+    );
+    atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T + 1)).unwrap();
+    assert_eq!(billed(&c, &a.order).1, 172800);
+    assert!(
+        c.execute(
+            "UPDATE token_market_orders SET paid_units=0 WHERE id=?1",
+            params![a.order]
+        )
+        .is_err()
+    );
+    atomic(&c, |c| expire_tx(c, &pre, T + 2)).unwrap();
+    assert!(verified_tx(&c, &pre).unwrap());
+    assert!(verified_tx(&c, &a.order).unwrap());
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+}
+
+#[test]
+fn conflict_completion_and_receipt_expiry_have_one_terminal() {
+    let c = memory(200);
+    let t = terms(&c);
+    let offers = [offer("p", "a")];
+    let historical = start(&c, &t, &offers, T).unwrap();
+    atomic(&c, |c| settle_tx(c, &historical.order, complete(5000), T)).unwrap();
+    let waiting = || {
+        let a = start(&c, &t, &offers, T).unwrap();
+        atomic(&c,|c|{
+            assert!(cancel_tx(c,"b",None,&a.order,T+1)?);
+            c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+2])?;
+            finish_tx(c,&a.id,Effect::Success,"completed",Some(200),0,T+2)?;
+            c.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,app_type,
+                model,request_model,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                is_streaming,user_email,usage_state,usage_estimated,created_at)
+                VALUES(?1,'i','a','a','p','p','codex',?2,?2,200,1,0,1000,0,0,0,'token@test.net','pending',0,?3)",
+                params![a.id,MODEL,T])?;
+            assert!(!worker::receipt_tx(c,&a.order,T+3)?);
+            assert!(!cancel_tx(c,"b",None,&a.order,T+3)?);
+            assert!(!expire_tx(c,&a.order,T+3)?);
+            Ok(())
+        }).unwrap();
+        a
+    };
+    let done = waiting();
+    let conflict = waiting();
+    let late = waiting();
+    let timeout = waiting();
+    let receipt = |a: &Attempt, at| atomic(&c, |c| worker::receipt_tx(c, &a.order, at)).unwrap();
+    c.execute(
+        "UPDATE share_request_logs SET usage_state='observed',usage_revision=2,usage_estimated=1",
+        [],
+    )
+    .unwrap();
+    assert!(!receipt(&done, T + 50));
+    c.execute(
+        "UPDATE share_request_logs SET usage_estimated=0,usage_revision=3",
+        [],
+    )
+    .unwrap();
+    c.execute("UPDATE share_request_logs SET service_terminal_json='{\"outcome\":\"failure\"}' WHERE request_id=?1",params![conflict.id]).unwrap();
+    assert!(receipt(&done, T + 60));
+    assert!(!receipt(&done, T + 61));
+    assert!(receipt(&conflict, T + 60));
+    assert!(!receipt(&late, T + 300002));
+    atomic(&c, |c| {
+        settle_tx(c, &late.order, complete(1000), T + 300003)?;
+        assert!(expire_tx(c, &timeout.order, T + 300002)?);
+        settle_tx(c, &timeout.order, complete(1000), T + 300004)
+    })
+    .unwrap();
+    for (a, reason, paid) in [
+        (&done, "completed", 34560),
+        (&conflict, "conflicting_receipt", 0),
+        (&late, "missing_usage", 0),
+        (&timeout, "missing_usage", 0),
+    ] {
+        assert_eq!(billed(&c, &a.order).1, paid);
+        assert_eq!(
+            c.query_row(
+                "SELECT reason FROM token_market_orders WHERE id=?1",
+                params![a.order],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            reason
+        );
+        assert!(verified_tx(&c, &a.order).unwrap());
+        assert!(!cancel_tx(&c, "b", None, &a.order, T + 600000).unwrap());
+    }
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn daily_summaries_match_immutable_orders_across_midnight_refunds_and_disputes() {
+    let c = memory(500);
+    let t = terms(&c);
+    let day = T / 86400000 + 1;
+    let midnight = day * 86400000;
+    let seller = || {
+        control::summary_tx(&c, "seller", "s", day, day)
+            .unwrap()
+            .remove(0)
+    };
+    let aggregate = || {
+        for (lhs, rhs) in [
+            ("token_market_daily", "token_market_daily_rebuilt"),
+            ("token_market_daily_rebuilt", "token_market_daily"),
+        ] {
+            let sql =
+                format!("SELECT count(*) FROM (SELECT * FROM {lhs} EXCEPT SELECT * FROM {rhs})");
+            assert_eq!(c.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    };
+    let a = start(&c, &t, &[offer("p", "sh")], midnight - 5).unwrap();
+    assert_eq!(seller()["heldUnits"], "864000");
+    assert!(
+        control::summary_tx(&c, "buyer", "other", day, day)
+            .unwrap()
+            .is_empty()
+    );
+    let second = start(&c, &t, &[offer("p", "sh")], midnight).unwrap();
+    for current in [&a, &second] {
+        atomic(&c, |c| {
+            settle_tx(c, &current.order, complete(5000), midnight + 1)
+        })
+        .unwrap();
+    }
+    let row = seller();
+    assert_eq!(row["requests"], 2);
+    assert_eq!(row["todayRequests"], 1);
+    assert_eq!(row["todayUnits"], "311040");
+    assert_eq!(row["pendingUnits"], "311040");
+    assert_eq!(row["heldUnits"], "0");
+    assert_eq!(
+        control::summary_tx(&c, "admin", "owner", day, day).unwrap()[0]["todayUnits"],
+        "345600"
+    );
+    aggregate();
+    for action in ["disputed", "pending", "disputed", "refunded"] {
+        atomic(&c, |c| {
+            payout_tx(c, &a.order, "owner", action, "test", midnight + 2)
+        })
+        .unwrap();
+        let row = seller();
+        assert_eq!(
+            row["disputedUnits"],
+            if action == "disputed" { "155520" } else { "0" }
+        );
+        aggregate();
+    }
+    assert_eq!(seller()["todayUnits"], "155520");
+    assert_eq!(
+        control::summary_tx(&c, "buyer", "b", day, day).unwrap()[0]["monthUnits"],
+        "172800"
+    );
+    atomic(&c, |c| {
+        payout_tx(
+            c,
+            &second.order,
+            "router",
+            "credited",
+            "matured",
+            midnight + 7 * 86400000 + 1,
+        )
+    })
+    .unwrap();
+    aggregate();
+    assert_eq!(seller()["pendingUnits"], "0");
+    let (net,credited,fee):(i64,i64,i64)=c.query_row("SELECT sum(net_amount_units-reversed_units),sum(converted_units),
+        sum(commission_units-commission_reversed_units) FROM market_provider_display_income WHERE provider_user_id='s'
+        AND income_kind='token_order'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!((net, credited, fee), (155520, 155520, 17280));
+}
+
+fn reason(c: &Connection, id: &str) -> (String, String) {
+    c.query_row(
+        "SELECT status,reason FROM token_market_orders WHERE id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn impossible_usage_costs_nothing_and_stops_the_share() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let cases = [
+        ValueTokens {
+            fresh_input: BOUNDS.input_cap,
+            cache_read: 1,
+            ..Default::default()
+        },
+        ValueTokens {
+            output: BOUNDS.output_cap + 1,
+            ..Default::default()
+        },
+        ValueTokens {
+            fresh_input: u64::MAX,
+            cache_read: 1,
+            ..Default::default()
+        },
+    ];
+    for (i, usage) in cases.into_iter().enumerate() {
+        let share = format!("share-{i}");
+        let a = start(&c, &t, &[offer("p", &share)], T).unwrap();
+        atomic(&c, |c| {
+            settle_tx(c, &a.order, Outcome::Complete(usage), T + 1)
+        })
+        .unwrap();
+        assert_eq!(billed(&c, &a.order), (0, 0, 0));
+        assert_eq!(
+            reason(&c, &a.order),
+            ("interrupted".into(), "usage_out_of_range".into())
+        );
+        assert!(verified_tx(&c, &a.order).unwrap());
+        for sql in [
+            "SELECT count(*) FROM token_market_blocks WHERE kind='share' AND subject=?1",
+            "SELECT count(*) FROM token_market_audit WHERE action='usage_rejected'
+                AND json_extract(details_json,'$.shareId')=?1",
+        ] {
+            assert_eq!(
+                c.query_row(sql, params![share], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+    // The exact bound is still a normal order.
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    atomic(&c, |c| {
+        settle_tx(c, &a.order, complete(BOUNDS.output_cap), T + 1)
+    })
+    .unwrap();
+    assert_eq!(reason(&c, &a.order).0, "success");
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn free_disconnects_run_out_and_unread_requests_never_count() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let offers = [offer("p", "a")];
+    let drop_after = |output: u64, ts: i64| {
+        let a = start(&c, &t, &offers, ts).unwrap();
+        if output > 0 {
+            c.execute(
+                "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
+                params![a.id, ts],
+            )
+            .unwrap();
+        }
+        atomic(&c, |c| {
+            settle_tx(
+                c,
+                &a.order,
+                Outcome::Dropped("downstream_closed", output),
+                ts,
+            )
+        })
+        .unwrap();
+        assert!(verified_tx(&c, &a.order).unwrap());
+        (billed(&c, &a.order).1, reason(&c, &a.order).1)
+    };
+    for _ in 0..20 {
+        assert_eq!(drop_after(0, T), (0, "downstream_closed".into()));
+    }
+    for _ in 0..10 {
+        assert_eq!(drop_after(500, T), (0, "downstream_closed".into()));
+    }
+    let (paid, reason) = drop_after(500, T + 1);
+    assert!(paid > 0);
+    assert_eq!(reason, "interruption_limit");
+    assert_eq!(drop_after(0, T + 1).0, 0);
+    assert_eq!(drop_after(500, T + 86_400_001).0, 0);
+}
+
+#[test]
+fn a_claim_informs_the_owner_without_moving_money() {
+    let c = memory(100);
+    let t = terms(&c);
+    let paid = |ts| {
+        let a = start(&c, &t, &[offer("p", "a")], ts).unwrap();
+        atomic(&c, |c| settle_tx(c, &a.order, complete(100), ts)).unwrap();
+        a.order
+    };
+    let claim =
+        |buyer: &str, id: &str, ts| atomic(&c, |c| claim_tx(c, buyer, id, "wrong answer", ts));
+    let payout = |id: &str| {
+        c.query_row(
+            "SELECT payout FROM token_market_orders WHERE id=?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let id = paid(T);
+    assert!(claim("other", &id, T).is_err());
+    claim("b", &id, T).unwrap();
+    claim("b", &id, T).unwrap();
+    assert_eq!(payout(&id), "pending");
+    assert!(verified_tx(&c, &id).unwrap());
+    atomic(&c, |c| payout_tx(c, &id, "owner", "disputed", "look", T)).unwrap();
+    let resolution = || {
+        c.query_row(
+            "SELECT resolution FROM token_market_claims WHERE order_id=?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(resolution(), None);
+    atomic(&c, |c| payout_tx(c, &id, "owner", "refunded", "agreed", T)).unwrap();
+    assert_eq!(resolution().as_deref(), Some("refunded"));
+    let late = paid(T);
+    assert!(claim("b", &late, T + 7 * 86_400_000).is_err());
+    for _ in 0..5 {
+        claim("b", &paid(T), T).unwrap();
+    }
+    assert!(claim("b", &late, T).is_err());
+    let open: String = c
+        .query_row(
+            "SELECT order_id FROM token_market_claims WHERE resolved_ms IS NULL LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(atomic(&c, |c| resolve_claim_tx(c, &open, "dismissed", T)).unwrap());
+    assert!(!atomic(&c, |c| resolve_claim_tx(c, &open, "dismissed", T)).unwrap());
+    claim("b", &late, T).unwrap();
+}
+
+#[test]
+fn unexplained_outcomes_cool_down_only_as_a_run() {
+    let c = memory(300);
+    let t = terms(&c);
+    let os = [offer("p", "a")];
+    let end = |effect, ts| {
+        let a = start(&c, &t, &os, ts).unwrap();
+        atomic(&c, |c| {
+            finish_tx(c, &a.id, effect, "outcome_unknown", Some(503), 0, ts)?;
+            settle_tx(c, &a.order, Outcome::Failed("outcome_unknown"), ts)
+        })
+        .unwrap();
+        load(&c, &os[0], MODEL, ts).unwrap().until
+    };
+    assert_eq!(end(Effect::Suspect, T), 0);
+    assert_eq!(end(Effect::Suspect, T), 0);
+    assert_eq!(end(Effect::Success, T), 0);
+    assert_eq!(end(Effect::Suspect, T), 0);
+    assert_eq!(end(Effect::Suspect, T), 0);
+    assert_eq!(end(Effect::Suspect, T), T + 60_000);
+    // A failed probe needs no further proof.
+    assert_eq!(end(Effect::Suspect, T + 60_000), T + 660_000);
+    // Capacity rests the pool without a strike or a probe.
+    let later = T + 660_000;
+    assert_eq!(end(Effect::Success, later), 0);
+    assert_eq!(end(Effect::Busy, later), later + 15_000);
+    start(&c, &t, &os, later + 15_000).unwrap();
+    start(&c, &t, &os, later + 15_000).unwrap();
+}
+
+#[test]
+fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
+    let c = memory(300);
+    let t = terms(&c);
+    let mut bad = offer("0", "bad");
+    bad.seller = "conflicted".into();
+    let offers = [bad, offer("1", "b"), offer("2", "c")];
+    let turn = |items: usize, os: &[Offer]| {
+        atomic(&c, |c| {
+            let id = begin_tx(
+                c,
+                &Purchase {
+                    buyer: "b",
+                    key: "web",
+                    idem: &Uuid::new_v4().to_string(),
+                    hash: "hash",
+                    model: MODEL,
+                    terms: &t,
+                    deadline: T + 600000,
+                    bounds: BOUNDS,
+                },
+                T,
+            )?;
+            let input = vec![Value::Null; items];
+            let session = Session {
+                key: "chat",
+                input: &input,
+            };
+            let a = allocate_tx(c, &id, os, Some(session), T, &|o| {
+                Ok(o.seller != "conflicted")
+            })?;
+            c.execute(
+                "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+                params![a.id, T],
+            )?;
+            finish_tx(c, &a.id, Effect::Success, "completed", Some(200), 0, T)?;
+            settle_tx(c, &a.order, complete(100), T)?;
+            confirm_session_tx(c, &a, T)?;
+            Ok(a)
+        })
+    };
+    let first = turn(1, &offers).unwrap();
+    assert_ne!(first.offer.share, "bad");
+    // Everything before the first turn came from somewhere else.
+    assert_eq!(first.foreign_items, 1);
+    let second = turn(5, &offers).unwrap();
+    assert_eq!(second.offer.share, first.offer.share);
+    assert_eq!(second.foreign_items, 1);
+    let others = offers
+        .iter()
+        .filter(|o| o.share != first.offer.share)
+        .cloned()
+        .collect::<Vec<_>>();
+    let moved = turn(7, &others).unwrap();
+    assert_ne!(moved.offer.share, first.offer.share);
+    assert_eq!(moved.foreign_items, 7);
+    assert_eq!(turn(9, &others).unwrap().foreign_items, 7);
+    // A compacted history is shorter and entirely of unknown origin.
+    assert_eq!(turn(3, &others).unwrap().foreign_items, 3);
+    assert!(turn(3, &offers[..1]).is_err());
+    let mut cheaper = offer("4", "discount");
+    cheaper.binding.provider_type = "codex".into();
+    cheaper.coefficient_ppm = 50_000;
+    let moved = turn(12, &[moved.offer, cheaper]).unwrap();
+    assert_eq!(moved.offer.share, "discount");
+    assert_eq!(moved.foreign_items, 12);
+}
+
+#[test]
+fn an_output_limit_accepts_its_interrupted_receipt() {
+    let c = memory(300);
+    let t = terms(&c);
+    for (result, accepted) in [("truncated", true), ("completed", false)] {
+        let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+        atomic(&c, |c| {
+            c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+1])?;
+            finish_tx(c, &a.id, Effect::Success, result, Some(200), 0, T + 1)?;
+            c.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,app_type,
+                model,request_model,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                is_streaming,stream_status,service_terminal_json,user_email,usage_state,usage_estimated,created_at)
+                VALUES(?1,'i','a','a','p','p','codex',?2,?2,200,1,0,1000,0,0,1,'incomplete','{\"outcome\":\"interrupted\"}','token@test.net','observed',0,?3)",
+                params![a.id,MODEL,T])?;
+            assert!(worker::receipt_tx(c, &a.order, T + 2)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(billed(&c, &a.order).1 > 0, accepted);
+        assert_eq!(
+            reason(&c, &a.order).1,
+            if accepted {
+                "truncated"
+            } else {
+                "conflicting_receipt"
+            }
+        );
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+
+fn rules(limit: Option<i64>, period: &str) -> keys::Rules {
+    serde_json::from_value(
+        json!({"label":" CI ","scope":{"codex_oauth":[MODEL]},"limitUnits":limit,
+        "limitPeriod":period,"expiresMs":null}),
+    )
+    .unwrap()
+}
+fn refusal(result: Result<()>) -> String {
+    match result.unwrap_err() {
+        AppError::RateLimited { .. } => "busy".into(),
+        e => e.code().unwrap_or("other").into(),
+    }
+}
+/// A published model, and a buyer who may create keys for it.
+fn catalog(c: &Connection) {
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+        VALUES('b','buyer@example.org',?1,?1,?1)",
+        params![time(T).unwrap()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO token_market_products VALUES(?1,?1,1,'{\"codex_oauth\":null}',1)",
+        params![MODEL],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_key_spends_only_its_limit_and_only_on_its_models() {
+    let c = memory(1000);
+    catalog(&c);
+    let t = terms(&c);
+    let (id, _) = keys::create_tx(
+        &c,
+        &KeyVault::for_test(),
+        "b",
+        rules(Some(2 * MINIMUM), "day"),
+        T,
+    )
+    .unwrap();
+    let sold = |model: &str| supply::Product {
+        model: model.into(),
+        ..supply::products(&c).unwrap().remove(0)
+    };
+    let admit = |model: &str, now| {
+        let rules = keys::usable_tx(&c, &id, now)?;
+        keys::product(&rules, sold(model))?;
+        keys::admit_tx(&c, "b", &id, &rules, MINIMUM, now, None)
+    };
+    assert_eq!(
+        refusal(admit("gpt-other", T)),
+        "token_market_model_not_allowed"
+    );
+    admit(MODEL, T).unwrap();
+
+    // Running requests count before their price is known.
+    let a = start_as(&c, &id, &t, &[offer("p", "s")], T).unwrap();
+    admit(MODEL, T).unwrap();
+    let b = start_as(&c, &id, &t, &[offer("p", "s")], T).unwrap();
+    assert_eq!(refusal(admit(MODEL, T)), "busy");
+    for order in [&a.order, &b.order] {
+        atomic(&c, |c| settle_tx(c, order, complete(50_000), T + 1)).unwrap();
+    }
+    let paid = billed(&c, &a.order).1;
+    // A request that started is charged in full, past the limit if needed.
+    assert!(paid > MINIMUM && billed(&c, &b.order).1 == paid);
+    assert_eq!(refusal(admit(MODEL, T + 2)), "token_market_key_limit");
+    let row = |now| keys::rows(&c, "b", now).unwrap().remove(0);
+    assert_eq!(row(T + 2)["state"], "exhausted");
+    assert_eq!(row(T + 2)["spentUnits"], (2 * paid).to_string());
+    assert_eq!(row(T + 2)["label"], "CI");
+
+    // Another key of the same buyer is unaffected, and so is the next day.
+    let (other, _) =
+        keys::create_tx(&c, &KeyVault::for_test(), "b", rules(None, "total"), T).unwrap();
+    keys::admit_tx(&c, "b", &other, &rules(None, "total"), MINIMUM, T + 2, None).unwrap();
+    admit(MODEL, T + 86_400_000).unwrap();
+
+    // A refund gives the limit back.
+    atomic(&c, |c| {
+        payout_tx(c, &a.order, "owner", "refunded", "test", T + 3)?;
+        payout_tx(c, &b.order, "owner", "refunded", "test", T + 3)
+    })
+    .unwrap();
+    admit(MODEL, T + 4).unwrap();
+    let drift: i64 = c
+        .query_row(
+            "SELECT count(*) FROM (SELECT * FROM token_market_daily EXCEPT SELECT * FROM token_market_daily_rebuilt)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(drift, 0);
+}
+
+#[test]
+fn limit_periods_follow_utc_days_and_months() {
+    let c = memory(1000);
+    catalog(&c);
+    let t = terms(&c);
+    // T is 2027-01-15, so the month started 14 days earlier.
+    let day = 86_400_000;
+    for (period, later, fits) in [
+        ("day", day, true),
+        ("month", day, false),
+        ("month", 17 * day, true),
+        ("total", 400 * day, false),
+    ] {
+        let (id, _) = keys::create_tx(
+            &c,
+            &KeyVault::for_test(),
+            "b",
+            rules(Some(MINIMUM), period),
+            T,
+        )
+        .unwrap();
+        let a = start_as(&c, &id, &t, &[offer("p", "s")], T).unwrap();
+        atomic(&c, |c| settle_tx(c, &a.order, complete(50_000), T + 1)).unwrap();
+        let rules = keys::usable_tx(&c, &id, T).unwrap();
+        let next = keys::admit_tx(&c, "b", &id, &rules, MINIMUM, T + later, None);
+        assert_eq!(next.is_ok(), fits, "{period} after {later}");
+    }
+}
+
+#[test]
+fn key_list_reports_the_current_billing_window_even_for_new_keys() {
+    let c = memory(1000);
+    catalog(&c);
+    let vault = KeyVault::for_test();
+    let utc = |date: &str| {
+        DateTime::parse_from_rfc3339(&format!("{date}T00:00:00Z"))
+            .unwrap()
+            .timestamp_millis()
+    };
+    let day = 86_400_000;
+    let dec = utc("2027-12-01");
+    let jan = utc("2028-01-01");
+    let feb = utc("2028-02-01");
+    let mar = utc("2028-03-01");
+    let noon = jan - day / 2;
+    for period in ["day", "month", "total"] {
+        keys::create_tx(&c, &vault, "b", rules(Some(MINIMUM), period), noon).unwrap();
+    }
+    for (at, today, month, next_month) in [
+        (noon, jan - day, dec, jan),
+        (jan, jan, jan, feb),
+        (mar - day, mar - day, feb, mar),
+    ] {
+        let rows = keys::rows(&c, "b", at).unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let expected = match row["limitPeriod"].as_str().unwrap() {
+                "day" => json!([today, today + day]),
+                "month" => json!([month, next_month]),
+                "total" => json!([null, null]),
+                _ => unreachable!(),
+            };
+            assert_eq!(json!([row["periodStartMs"], row["resetsMs"]]), expected);
+        }
+    }
+}
+
+#[test]
+fn keys_of_one_buyer_cannot_touch_or_price_each_others_orders() {
+    let c = memory(1000);
+    let t = terms(&c);
+    catalog(&c);
+    let (k1, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules(None, "total"), T).unwrap();
+    let (k2, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules(None, "total"), T).unwrap();
+    let large = start_as(&c, &k1, &t, &[offer("p", "s")], T).unwrap();
+    atomic(&c, |c| settle_tx(c, &large.order, complete(50_000), T + 1)).unwrap();
+    let small = start_as(&c, &k2, &t, &[offer("p", "s")], T + 2).unwrap();
+    assert!(cancel_tx(&c, "b", Some(&k1), &small.order, T + 3).is_err());
+    assert!(cancel_tx(&c, "b", Some(&k2), &small.order, T + 3).unwrap());
+    atomic(&c, |c| {
+        settle_tx(c, &small.order, Outcome::Cancelled(10), T + 4)
+    })
+    .unwrap();
+    // The large order of the other key is not the reference.
+    assert!(billed(&c, &small.order).1 < billed(&c, &large.order).1);
+    let reference: Option<String> = c
+        .query_row(
+            "SELECT reference_id FROM token_market_orders WHERE id=?1",
+            params![small.order],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reference, None);
+}
+
+#[test]
+fn editing_pausing_and_replacing_a_key() {
+    let c = memory(1000);
+    catalog(&c);
+    let (id, first) =
+        keys::create_tx(&c, &KeyVault::for_test(), "b", rules(None, "month"), T).unwrap();
+    let edit = |limit, paused, revision| keys::Edit {
+        rules: rules(limit, "month"),
+        paused,
+        revision,
+    };
+    let state = |now| keys::rows(&c, "b", now).unwrap()[0]["state"].clone();
+    keys::update_tx(&c, "b", &id, edit(None, true, 1), T).unwrap();
+    assert_eq!(state(T), "paused");
+    assert_eq!(
+        refusal(keys::usable_tx(&c, &id, T).map(|_| ())),
+        "token_market_key_paused"
+    );
+    // A stale form, another buyer and invalid values change nothing.
+    assert!(keys::update_tx(&c, "b", &id, edit(None, false, 1), T).is_err());
+    assert!(keys::update_tx(&c, "s", &id, edit(None, false, 2), T).is_err());
+    assert!(keys::update_tx(&c, "b", &id, edit(Some(1), false, 2), T).is_err());
+    let mut unknown = edit(None, false, 2);
+    unknown.rules.scope = serde_json::from_value(json!({"codex_oauth":["gpt-other"]})).unwrap();
+    assert!(keys::update_tx(&c, "b", &id, unknown, T).is_err());
+    let mut dated = edit(None, false, 2);
+    dated.rules.expires_ms = Some(T + 10);
+    keys::update_tx(&c, "b", &id, dated, T).unwrap();
+    keys::usable_tx(&c, &id, T).unwrap();
+    assert_eq!(state(T + 10), "expired");
+
+    // A password change stops the key until its secret is replaced.
+    c.execute(
+        "UPDATE users SET auth_version=auth_version+1 WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(state(T), "invalid");
+    let second = keys::rotate_tx(&c, &KeyVault::for_test(), "b", &id, T).unwrap();
+    assert_eq!(state(T), "active");
+    let stored: String = c
+        .query_row(
+            "SELECT key_hash FROM token_market_keys WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(first != second && stored == hash(&second));
+    assert!(keys::rotate_tx(&c, &KeyVault::for_test(), "s", &id, T).is_err());
+}
+
+#[test]
+fn only_the_owner_can_reveal_the_current_key_and_audits_stay_redacted() {
+    let c = memory(1000);
+    catalog(&c);
+    let vault = KeyVault::for_test();
+    let (id, first) = keys::create_tx(&c, &vault, "b", rules(None, "month"), T).unwrap();
+    let get = |user| vault.reveal_tx(&c, user, &id, T);
+    assert!(matches!(get("s"), Err(AppError::NotFound(_))));
+    assert!(get("b").unwrap().unwrap().as_str() == first);
+    assert!(
+        !encode(&keys::rows(&c, "b", T).unwrap())
+            .unwrap()
+            .contains("tm_live_")
+    );
+    let encrypted: String = c
+        .query_row(
+            "SELECT ciphertext FROM token_market_key_secrets WHERE key_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!encrypted.contains(&first));
+    c.execute(
+        "UPDATE users SET auth_version=auth_version+1 WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    assert!(get("b").is_err());
+    let rotated = keys::rotate_tx(&c, &vault, "b", &id, T + 1).unwrap();
+    assert!(rotated != first && get("b").unwrap().unwrap().as_str() == rotated);
+    assert!(vault.save(&c, "b", &id, &first).is_err());
+    let leaked: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM token_market_audit WHERE details_json LIKE '%tm_live_%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!leaked);
+    c.execute(
+        "UPDATE token_market_key_secrets SET ciphertext=?2 WHERE key_id=?1",
+        params![id, encrypted],
+    )
+    .unwrap();
+    assert!(get("b").is_err());
+    c.execute(
+        "UPDATE token_market_keys SET revoked_ms=?2 WHERE id=?1",
+        params![id, T + 2],
+    )
+    .unwrap();
+    assert!(get("b").is_err());
+    assert!(vault.save(&c, "b", &id, &rotated).is_err());
+    assert!(
+        !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM token_market_key_secrets)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_model_follows_its_supplier_unless_it_has_its_own_price() {
+    let c = memory(100);
+    c.execute_batch(
+        "INSERT INTO token_market_suppliers VALUES('codex',300000);
+         INSERT INTO token_market_products VALUES('a','a',1,'{\"codex\":null,\"codex_oauth\":50000}',1),
+            ('b','b',1,'{\"codex_oauth\":null}',1),('c','c',1,'{\"unpriced\":null}',1)",
+    )
+    .unwrap();
+    let all = supply::products(&c).unwrap();
+    let price = |i: usize, id: &str| all[i].coefficient(id);
+    assert_eq!(price(0, "codex"), Some(300_000));
+    assert_eq!(price(0, "codex_oauth"), Some(50_000));
+    assert_eq!(price(1, "codex_oauth"), Some(100_000));
+    assert_eq!(price(1, "codex"), None);
+    assert_eq!(price(2, "unpriced"), None);
+    let split = all[0].by_supplier().collect::<Vec<_>>();
+    assert_eq!(split.len(), 2);
+    assert!(
+        split
+            .iter()
+            .all(|(id, p)| p.sources.len() == 1 && p.coefficient(id) == all[0].coefficient(id))
+    );
+}
+
+#[test]
+fn the_cheapest_supplier_goes_first_and_the_serving_one_sets_the_price() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let mut cheap = offer("1", "a");
+    let mut dear = offer("2", "b");
+    dear.coefficient_ppm = 300_000;
+    dear.binding.provider_type = "codex".into();
+    // The dearer supplier would win on every other criterion.
+    cheap.pool = "9".into();
+    let offers = [dear.clone(), cheap.clone()];
+    let row = |id: &str| -> (String, i64, i64) {
+        c.query_row(
+            "SELECT supplier,json_extract(terms_json,'$.coefficientPpm'),reserve_units FROM token_market_orders WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    for i in 0..3 {
+        let a = start(&c, &t, &offers, T + i).unwrap();
+        assert_eq!(a.offer.pool, "9");
+        assert_eq!(row(&a.order).0, "codex_oauth");
+        atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T + i)).unwrap();
+        assert_eq!(billed(&c, &a.order).1, 172_800);
+    }
+    let a = start(&c, &t, &offers, T + 10).unwrap();
+    let before = row(&a.order);
+    atomic(&c, |c| {
+        finish_tx(c, &a.id, Effect::Neutral, "capacity", Some(429), 0, T + 11)
+    })
+    .unwrap();
+    let b = atomic(&c, |c| {
+        allocate_tx(c, &a.order, &offers, None, T + 11, &any)
+    })
+    .unwrap();
+    assert_eq!(b.offer.pool, "2");
+    let after = row(&a.order);
+    assert_eq!((after.0.as_str(), after.1), ("codex", 300_000));
+    assert!(after.2 >= before.2);
+    // Nothing but the coefficient may move, and only together with the supplier.
+    for change in [
+        "terms_json=json_set(terms_json,'$.coefficientPpm',1)",
+        "supplier='x',terms_json=json_set(terms_json,'$.commissionBps',1)",
+        "model='other'",
+    ] {
+        let sql = format!("UPDATE token_market_orders SET {change} WHERE id=?1");
+        assert!(c.execute(&sql, params![a.order]).is_err(), "{change}");
+    }
+    c.execute(
+        "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+        params![b.id, T + 11],
+    )
+    .unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T + 12)).unwrap();
+    assert_eq!(billed(&c, &a.order).1, 3 * 172_800);
+    assert!(verified_tx(&c, &a.order).unwrap());
+    assert!(
+        c.execute(
+            "UPDATE token_market_orders SET supplier='x' WHERE id=?1",
+            params![a.order]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_key_buys_only_from_its_suppliers() {
+    let c = memory(1000);
+    catalog(&c);
+    c.execute_batch(
+        "INSERT INTO token_market_suppliers VALUES('codex',300000);
+         UPDATE token_market_products SET sources_json='{\"codex\":null,\"codex_oauth\":null}';
+         INSERT INTO token_market_products VALUES('later','later',1,'{\"codex\":null}',1)",
+    )
+    .unwrap();
+    let make = |scope: Value| {
+        let mut r = rules(None, "month");
+        r.scope = serde_json::from_value(scope).unwrap();
+        keys::create_tx(&c, &KeyVault::for_test(), "b", r, T)
+            .map(|(id, _)| keys::usable_tx(&c, &id, T).unwrap())
+    };
+    let all = supply::products(&c).unwrap();
+    // Every (model, supplier) the key reaches, with the price it starts at.
+    let reach = |rules: &keys::Rules| {
+        all.iter()
+            .filter_map(|p| keys::product(rules, p.clone()).ok())
+            .map(|p| {
+                let ids = p.sources.keys().cloned().collect::<Vec<_>>().join("+");
+                (p.model == MODEL, ids)
+            })
+            .collect::<Vec<_>>()
+    };
+    let both = || "codex+codex_oauth".to_string();
+    let one = || "codex".to_string();
+    assert_eq!(
+        reach(&make(Value::Null).unwrap()),
+        [(true, both()), (false, one())]
+    );
+    // A whole supplier includes models it adds later.
+    let rules = make(json!({"codex":null})).unwrap();
+    assert_eq!(reach(&rules), [(true, one()), (false, one())]);
+    let rules = make(json!({"codex":[MODEL]})).unwrap();
+    assert_eq!(reach(&rules), [(true, one())]);
+    assert_eq!(
+        refusal(keys::product(&rules, all[1].clone()).map(|_| ())),
+        "token_market_model_not_allowed"
+    );
+    let rules = make(json!({"codex":["later"],"codex_oauth":null})).unwrap();
+    assert_eq!(
+        reach(&rules),
+        [(true, "codex_oauth".to_string()), (false, one())]
+    );
+    for bad in [
+        json!({}),
+        json!({"codex":[]}),
+        json!({"nobody":null}),
+        json!({"codex_oauth":["later"]}),
+    ] {
+        assert!(make(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn actual_supplier_reservation_replaces_only_this_orders_hold() {
+    let c = memory(1000);
+    catalog(&c);
+    let t = terms(&c);
+    let cheap = offer("a", "a");
+    let mut dear = offer("b", "b");
+    dear.coefficient_ppm = 300_000;
+    dear.binding.provider_type = "codex".into();
+    let bounds = Bounds {
+        input_estimate: 125_000,
+        ..BOUNDS
+    };
+    assert_eq!(reserve(&t, &bounds).unwrap(), MINIMUM);
+    let create = |limit| {
+        let mut r = rules(Some(limit), "total");
+        r.scope = None;
+        keys::create_tx(&c, &KeyVault::for_test(), "b", r, T)
+            .unwrap()
+            .0
+    };
+    let start_with = |key: &str, offers: &[Offer]| {
+        atomic(&c, |c| {
+            let id = begin_tx(
+                c,
+                &Purchase {
+                    buyer: "b",
+                    key,
+                    idem: &Uuid::new_v4().to_string(),
+                    hash: "input",
+                    model: MODEL,
+                    terms: &t,
+                    deadline: T + 60000,
+                    bounds,
+                },
+                T,
+            )?;
+            allocate_tx(c, &id, offers, None, T, &any)
+        })
+    };
+    // Even if the catalog advertised a cheap supply, it may be sold out.
+    let low = create(MINIMUM);
+    assert_eq!(
+        refusal(start_with(&low, std::slice::from_ref(&dear)).map(drop)),
+        "token_market_key_limit"
+    );
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+
+    let retry = |a: &Attempt| {
+        atomic(&c, |c| {
+            allocate_tx(c, &a.order, std::slice::from_ref(&dear), None, T + 2, &any)
+        })
+    };
+    for (limit, expected) in [
+        (MINIMUM, Some("token_market_key_limit")),
+        (3 * MINIMUM, Some("busy")),
+        (4 * MINIMUM, None),
+    ] {
+        let key = create(limit);
+        let a = start_with(&key, std::slice::from_ref(&cheap)).unwrap();
+        let other =
+            (limit > MINIMUM).then(|| start_with(&key, std::slice::from_ref(&cheap)).unwrap());
+        atomic(&c, |c| {
+            finish_tx(c, &a.id, Effect::Neutral, "capacity", Some(429), 0, T + 1)
+        })
+        .unwrap();
+        let result = retry(&a);
+        if let Some(code) = expected {
+            assert_eq!(refusal(result.map(drop)), code);
+        } else {
+            assert_eq!(result.unwrap().offer.pool, "b");
+        }
+        let (held, attempts):(i64,i64)=c.query_row(
+            "SELECT reserve_units,(SELECT count(*) FROM token_market_attempts WHERE order_id=?1) FROM token_market_orders WHERE id=?1",
+            params![a.order],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(
+            (held, attempts),
+            if expected.is_some() {
+                (MINIMUM, 1)
+            } else {
+                (3 * MINIMUM, 2)
+            }
+        );
+        for order in std::iter::once(a).chain(other) {
+            atomic(&c, |c| {
+                settle_tx(c, &order.order, Outcome::Failed("capacity"), T + 3)
+            })
+            .unwrap();
+            assert!(verified_tx(&c, &order.order).unwrap());
+        }
+    }
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn stops_do_not_inherit_another_suppliers_price_or_an_old_tariff() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let mut original = offer("a", "a");
+    original.coefficient_ppm = 300_000;
+    let a = start(&c, &t, &[original.clone()], T).unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(5000), T + 1)).unwrap();
+    let mut other = original.clone();
+    other.binding.provider_type = "codex".into();
+    let discounted = offer("a", "a");
+    for o in [other, discounted, original.clone()] {
+        let b = start(&c, &t, std::slice::from_ref(&o), T + 2).unwrap();
+        atomic(&c, |c| {
+            cancel_tx(c, "b", None, &b.order, T + 3)?;
+            settle_tx(c, &b.order, Outcome::Cancelled(1), T + 4)
+        })
+        .unwrap();
+        let reference: Option<String> = c
+            .query_row(
+                "SELECT reference_id FROM token_market_orders WHERE id=?1",
+                params![b.order],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if o.binding == original.binding && o.coefficient_ppm == original.coefficient_ppm {
+            assert_eq!(reference.as_ref(), Some(&a.order));
+            assert_eq!(billed(&c, &b.order).1, billed(&c, &a.order).1);
+        } else {
+            assert_eq!(reference, None);
+            assert!(billed(&c, &b.order).1 < billed(&c, &a.order).1);
+        }
+        assert!(verified_tx(&c, &b.order).unwrap());
+    }
+}
+
+#[test]
+fn a_local_rejection_only_pauses_the_relevant_resource() {
+    for effect in [
+        Effect::Grant,
+        Effect::Share,
+        Effect::Client,
+        Effect::Binding,
+        Effect::Busy,
+    ] {
+        let c = memory(500);
+        let t = terms(&c);
+        let first = offer("P", "a");
+        let other = offer("P", "b");
+        let sibling = offer("Q", "c");
+        let a = start(&c, &t, std::slice::from_ref(&first), T).unwrap();
+        atomic(&c, |c| {
+            finish_tx(c, &a.id, effect, "capacity", Some(409), 0, T)?;
+            settle_tx(c, &a.order, Outcome::Failed("capacity"), T)
+        })
+        .unwrap();
+        assert!(load(&c, &first, MODEL, T).unwrap().until > T);
+        assert_eq!(
+            load(&c, &other, MODEL, T).unwrap().until > T,
+            matches!(effect, Effect::Busy | Effect::Client)
+        );
+        assert_eq!(
+            load(&c, &sibling, MODEL, T).unwrap().until > T,
+            effect == Effect::Client
+        );
+        assert_eq!(
+            load(&c, &first, "other", T).unwrap().until > T,
+            effect != Effect::Binding
+        );
+        let mut changed = first.clone();
+        changed.binding.grant_revision += 1;
+        changed.binding.revision += 1;
+        assert_eq!(
+            load(&c, &changed, MODEL, T).unwrap().until > T,
+            !matches!(effect, Effect::Binding | Effect::Grant)
+        );
+        assert_eq!(load(&c, &first, MODEL, T + 60001).unwrap().until, 0);
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM token_market_circuits WHERE failures>0",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn capacity_samples_expire_and_pressure_only_breaks_price_ties() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut one = offer("a", "a");
+    one.share_limit = 4;
+    let two = offer("b", "b");
+    observe(&c, &one, 7, 8, T).unwrap();
+    let load_a = load(&c, &one, MODEL, T).unwrap();
+    assert!(load_a.pressure && !load_a.busy);
+    assert_eq!(load_a.capacity, Some(8));
+    assert!(!load(&c, &one, MODEL, T + 3001).unwrap().pressure);
+    assert_eq!(load(&c, &one, MODEL, T + 60001).unwrap().capacity, Some(4));
+    let a = start(&c, &t, &[one.clone(), two.clone()], T).unwrap();
+    assert_eq!(a.offer.pool, "b");
+    one.coefficient_ppm = 50_000;
+    assert_eq!(
+        start(&c, &t, &[one.clone(), two], T).unwrap().offer.pool,
+        "a"
+    );
+    one.router_active = 4;
+    assert!(load(&c, &one, MODEL, T).unwrap().busy);
+    let solo = offer("single", "only");
+    observe(&c, &solo, 0, 1, T).unwrap();
+    assert!(!load(&c, &solo, MODEL, T).unwrap().pressure);
+    observe(&c, &solo, 1, 1, T + 1).unwrap();
+    assert!(load(&c, &solo, MODEL, T + 1).unwrap().pressure);
+}
+
+#[test]
+fn cross_model_occupancy_protects_the_last_slot() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut one = offer("a", "a");
+    let mut two = offer("b", "b");
+    one.share_limit = 8;
+    two.share_limit = 8;
+    for _ in 0..7 {
+        let a = start(&c, &t, std::slice::from_ref(&one), T).unwrap();
+        c.execute(
+            "UPDATE token_market_attempts SET model='other' WHERE id=?1",
+            params![a.id],
+        )
+        .unwrap();
+    }
+    start(&c, &t, std::slice::from_ref(&two), T).unwrap();
+    let a = start(&c, &t, &[one, two], T).unwrap();
+    assert_eq!(a.offer.pool, "b");
+    let summary = control::scheduling_summary(&c, T).unwrap();
+    assert_eq!(summary["different"], 1);
+    assert_eq!(summary["attempts"], 9);
+}
+
+fn pending(c: &Connection, t: &pricing::Terms, now: i64) -> Result<String> {
+    begin_tx(
+        c,
+        &Purchase {
+            buyer: "b",
+            key: "web",
+            idem: &Uuid::new_v4().to_string(),
+            hash: "hash",
+            model: MODEL,
+            terms: t,
+            deadline: now + 600000,
+            bounds: BOUNDS,
+        },
+        now,
+    )
+}
+
+#[test]
+fn a_wait_rolls_back_the_hold_and_a_requote_ranks_by_the_frozen_rate() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut one = offer("a", "a");
+    let mut two = offer("b", "b");
+    two.binding.provider_type = "codex".into();
+    two.coefficient_ppm = 300_000;
+    one.router_active = one.share_limit;
+    let e = atomic(&c, |c| {
+        let id = pending(c, &t, T)?;
+        select_tx(
+            c,
+            &id,
+            &[one.clone(), two.clone()],
+            None,
+            T,
+            Options {
+                may_wait: true,
+                ..Default::default()
+            },
+            &any,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), Some(WAIT));
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    let count = c
+        .query_row("SELECT count(*) FROM token_market_orders", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    one.router_active = 0;
+    let a = start(&c, &t, &[one], T).unwrap();
+    let mut next = offer("c", "c");
+    next.coefficient_ppm = 400_000;
+    let b = atomic(&c, |c| {
+        finish_tx(c, &a.id, Effect::Share, "share_busy", Some(409), 0, T)?;
+        allocate_tx(c, &a.order, &[two, next], None, T + 1, &any)
+    })
+    .unwrap();
+    assert_eq!(b.offer.pool, "c");
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        MINIMUM
+    );
+    let rate:i64=c.query_row("SELECT json_extract(decision_json,'$.coefficientPpm') FROM token_market_attempts WHERE id=?1",params![b.id],|r|r.get(0)).unwrap();
+    assert_eq!(rate, 100_000);
+}
+
+#[test]
+fn ceiling_applies_before_admission_and_cannot_be_relaxed_by_a_retry() {
+    let c = memory(500);
+    catalog(&c);
+    let t = terms(&c);
+    let mut r = rules(None, "total");
+    r.scope = None;
+    r.max_coefficient_ppm = Some(Some(100_000));
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", r, T).unwrap();
+    assert_eq!(
+        keys::rows(&c, "b", T).unwrap()[0]["maxCoefficientPpm"],
+        100_000
+    );
+    let mut high = offer("b", "b");
+    high.coefficient_ppm = 300_000;
+    high.binding.provider_type = "codex".into();
+    let err = start_as(&c, &key, &t, std::slice::from_ref(&high), T).unwrap_err();
+    assert_eq!(err.code(), Some("token_market_price_limit"));
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    let a = start_as(&c, &key, &t, &[offer("a", "a")], T).unwrap();
+    c.execute(
+        "UPDATE token_market_keys SET max_coefficient_ppm=NULL WHERE id=?1",
+        params![key],
+    )
+    .unwrap();
+    finish_tx(&c, &a.id, Effect::Share, "share_busy", Some(409), 0, T).unwrap();
+    let err = atomic(&c, |c| allocate_tx(c, &a.order, &[high], None, T + 1, &any)).unwrap_err();
+    assert_eq!(err.code(), Some("token_market_price_limit"));
+    c.execute(
+        "UPDATE token_market_keys SET max_coefficient_ppm=50000 WHERE id=?1",
+        params![key],
+    )
+    .unwrap();
+    let err = atomic(&c, |c| {
+        allocate_tx(c, &a.order, &[offer("c", "c")], None, T + 2, &any)
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), Some("token_market_price_limit"));
+    atomic(&c, |c| {
+        settle_tx(c, &a.order, Outcome::Failed("capacity"), T + 3)
+    })
+    .unwrap();
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+}
+
+#[test]
+fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
+    let c = memory(500);
+    let t = terms(&c);
+    let dispatch = |pool: &str, input: &[Value]| {
+        atomic(&c, |c| {
+            let order = pending(c, &t, T)?;
+            allocate_tx(
+                c,
+                &order,
+                &[offer(pool, pool)],
+                Some(Session { key: "chat", input }),
+                T,
+                &any,
+            )
+        })
+        .unwrap()
+    };
+    let delivered = |a: &Attempt, ts| {
+        atomic(&c, |c| {
+            c.execute(
+                "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+                params![a.id, T],
+            )?;
+            finish_tx(c, &a.id, Effect::Success, "completed", Some(200), 0, ts)?;
+            settle_tx(c, &a.order, complete(100), ts)?;
+            confirm_session_tx(c, a, ts)
+        })
+        .unwrap();
+    };
+    let first = dispatch("a", &[json!(1)]);
+    delivered(&first, T);
+    let rejected = dispatch("b", &[json!(1), json!(2)]);
+    finish_tx(
+        &c,
+        &rejected.id,
+        Effect::Neutral,
+        "binding_changed",
+        None,
+        0,
+        T,
+    )
+    .unwrap();
+    confirm_session_tx(&c, &rejected, T).unwrap();
+    let later = dispatch("a", &[json!(1), json!(2), json!(3)]);
+    assert_eq!(later.foreign_items, 1);
+    let last = dispatch("c", &[json!(1), json!(2), json!(3)]);
+    delivered(&last, T + 1);
+    delivered(&later, T + 2);
+    let target: String = c
+        .query_row(
+            "SELECT share_id FROM token_market_sessions WHERE session_key='chat'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(target, "c");
+    // Both branches share a prefix and differ in their account. Preserve
+    // affinity, but do not assume the next ciphertext belongs to either.
+    assert_eq!(
+        dispatch("c", &[json!(1), json!(2), json!(3), json!(4)]).foreign_items,
+        4
+    );
+    assert_eq!(
+        dispatch("c", &[json!(5), json!(2), json!(3), json!(4)]).foreign_items,
+        4
+    );
+}
+
+#[test]
+fn an_older_editor_cannot_accidentally_clear_a_key_price_cap() {
+    let c = memory(500);
+    catalog(&c);
+    let mut r = rules(None, "total");
+    r.max_coefficient_ppm = Some(Some(100_000));
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", r, T).unwrap();
+    let mut edit = json!({"rules":{"label":"rename","scope":{"codex_oauth":[MODEL]},"limitPeriod":"total"},"paused":false,"revision":1});
+    keys::update_tx(
+        &c,
+        "b",
+        &key,
+        serde_json::from_value(edit.clone()).unwrap(),
+        T,
+    )
+    .unwrap();
+    assert_eq!(keys::usable_tx(&c, &key, T).unwrap().cap(), Some(100_000));
+    edit["rules"]["maxCoefficientPpm"] = Value::Null;
+    edit["revision"] = json!(2);
+    keys::update_tx(&c, "b", &key, serde_json::from_value(edit).unwrap(), T).unwrap();
+    assert_eq!(keys::usable_tx(&c, &key, T).unwrap().cap(), None);
+}
+
+#[test]
+fn capacity_is_shared_only_across_matching_installations_and_current_bindings() {
+    let c = memory(500);
+    let a = offer("same", "a");
+    let b = offer("same", "b");
+    let mut unrelated = offer("same", "c");
+    unrelated.binding.installation = "other".into();
+    observe(&c, &a, 7, 8, T).unwrap();
+    let mut offers = [a, b, unrelated];
+    let status = loads(&c, &offers, MODEL, None, None, T).unwrap();
+    assert_eq!(
+        status.iter().map(|l| l.pressure).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    observe(&c, &offers[1], 0, 12, T).unwrap();
+    let status = loads(&c, &offers, MODEL, None, None, T).unwrap();
+    assert!(status.iter().all(|l| !l.pressure));
+    assert_eq!(status[1].capacity, Some(8));
+    offers[0].binding.revision += 1;
+    let status = loads(&c, &offers, MODEL, None, None, T).unwrap();
+    assert_eq!(status[0].capacity, Some(12));
+    assert_eq!(status[2].capacity, Some(100));
+}
+
+#[test]
+fn an_exhausted_window_reports_its_reset_and_never_queues() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut o = offer("p", "a");
+    o.quota_until = Some(T + 7_200_000);
+    let e = atomic(&c, |c| {
+        let id = pending(c, &t, T)?;
+        select_tx(
+            c,
+            &id,
+            std::slice::from_ref(&o),
+            None,
+            T,
+            Options {
+                may_wait: true,
+                ..Default::default()
+            },
+            &any,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), Some("model_temporarily_unavailable"));
+    let AppError::Coded { details, .. } = e else {
+        panic!("expected timed refusal")
+    };
+    assert_eq!(details["retryAfterSeconds"], 7200);
+    assert_eq!(load(&c, &o, MODEL, T + 7_200_000).unwrap().until, 0);
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+}
+
+#[test]
+fn quality_requires_recent_comparable_output_and_a_minimum_sample() {
+    let c = memory(500);
+    let t = terms(&c);
+    let offers = [offer("p", "a")];
+    let degraded = |class, ts| loads(&c, &offers, MODEL, None, Some(class), ts).unwrap()[0].quality;
+    for n in 1..=12 {
+        let a = start(&c, &t, &offers, T).unwrap();
+        atomic(&c,|c| {
+            c.execute("UPDATE token_market_attempts SET output_ms=started_ms+16000,decision_json=json_set(decision_json,'$.class','stream') WHERE id=?1",params![a.id])?;
+            finish_tx(c,&a.id,Effect::Success,"completed",Some(200),0,T+17000)?;
+            settle_tx(c,&a.order,complete(100),T+17000)
+        }).unwrap();
+        assert_eq!(degraded("stream", T + 20000), n >= 12);
+    }
+    assert!(!degraded("reasoning", T + 20000));
+    assert!(!degraded("stream", T + 900001));
+    let summary = control::scheduling_summary(&c, T + 20000).unwrap();
+    assert_eq!(summary["firstOutputP95"], 16000);
+    assert_eq!(summary["firstSuccess"], 12);
+    assert_eq!(summary["failures"], json!([]));
+}
+
+#[test]
+fn scheduling_summary_attributes_recovery_to_the_actual_failed_supplier() {
+    let c = memory(500);
+    let t = terms(&c);
+    let a = start(&c, &t, &[offer("first", "one")], T).unwrap();
+    let mut other = offer("second", "two");
+    other.binding.provider_type = "codex".into();
+    other.coefficient_ppm = 300000;
+    atomic(&c, |c| {
+        finish_tx(c, &a.id, Effect::Share, "share_busy", Some(409), 0, T + 1)?;
+        let b = allocate_tx(c, &a.order, &[other], None, T + 2, &any)?;
+        c.execute(
+            "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+            params![b.id, T + 2],
+        )?;
+        finish_tx(c, &b.id, Effect::Success, "completed", Some(200), 0, T + 3)?;
+        settle_tx(c, &a.order, complete(100), T + 3)
+    })
+    .unwrap();
+    let summary = control::scheduling_summary(&c, T + 4).unwrap();
+    assert_eq!(summary["failures"][0]["supplier"], "codex_oauth");
+    assert_eq!(summary["firstSuccess"], 0);
+    assert_eq!(summary["rescued"], 1);
+    assert_eq!(summary["higher"], 1);
+}
+
+#[test]
+fn batched_load_preserves_candidate_positions_at_scale() {
+    let c = memory(500);
+    for n in [10, 100, 1000] {
+        let offers: Vec<_> = (0..n)
+            .map(|i| offer(&format!("p{}", i / 2), &format!("s{i}")))
+            .collect();
+        let before = std::time::Instant::now();
+        let states = loads(&c, &offers, MODEL, Some("b"), Some("stream"), T).unwrap();
+        eprintln!(
+            "market load projection: {n} offers in {:?}",
+            before.elapsed()
+        );
+        assert_eq!(states.len(), n);
+        assert!(states.iter().all(|l| !l.busy
+            && l.until == 0
+            && !l.pressure
+            && !l.quality
+            && !l.blocked));
+    }
+}
+
+#[test]
+fn a_declined_order_preserves_an_earlier_pools_known_retry_window() {
+    let c = memory(500);
+    let t = terms(&c);
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    finish_tx(
+        &c,
+        &a.id,
+        Effect::Throttled,
+        "model_throttled",
+        Some(429),
+        T + 7200000,
+        T,
+    )
+    .unwrap();
+    assert_eq!(load(&c, &a.offer, MODEL, T).unwrap().until, T + 7200000);
+    assert_eq!(load(&c, &a.offer, "another-model", T).unwrap().until, 0);
+    let retry = |err| {
+        let AppError::Coded { details, .. } =
+            inference::with_recovery_tx(&c, &a.order, err, T).unwrap()
+        else {
+            panic!("missing rejection")
+        };
+        details["retryAfterSeconds"].as_i64()
+    };
+    assert_eq!(retry(inactive()), Some(7200));
+    assert_eq!(retry(unavailable_until(Some(T + 2001), T)), Some(3));
+    assert_eq!(retry(billing::require_price(Some(1), 2).unwrap_err()), None);
+}
+
+#[test]
+fn a_stop_during_replacement_wait_never_reserves_a_probe_or_second_hold() {
+    let c = memory(500);
+    let t = terms(&c);
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    let mut b = offer("q", "b");
+    b.router_active = b.share_limit;
+    b.unconfirmed = true;
+    finish_tx(&c, &a.id, Effect::Share, "share_busy", Some(409), 0, T).unwrap();
+    let e = atomic(&c, |c| {
+        select_tx(
+            c,
+            &a.order,
+            std::slice::from_ref(&b),
+            None,
+            T,
+            Options {
+                may_wait: true,
+                ..Default::default()
+            },
+            &any,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), Some(WAIT));
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        MINIMUM
+    );
+    assert!(cancel_tx(&c, "b", None, &a.order, T + 1).unwrap());
+    b.router_active = 0;
+    assert!(atomic(&c, |c| allocate_tx(c, &a.order, &[b], None, T + 2, &any)).is_err());
+    atomic(&c, |c| {
+        settle_tx(c, &a.order, Outcome::Interrupted("explicit_stop"), T + 3)
+    })
+    .unwrap();
+    assert_eq!(wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units, 0);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_attempts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_circuits WHERE probe IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn maturity_closes_pending_claim_even_after_a_retry() {
+    let c = memory(100);
+    let t = terms(&c);
+    let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+    let id = &a.order;
+    let due = T + 7 * 86400000;
+    atomic(&c, |c| {
+        settle_tx(c, id, complete(100), T)?;
+        claim_tx(c, "b", id, "review", due - 1)
+    })
+    .unwrap();
+    for _ in 0..2 {
+        atomic(&c, |c| {
+            payout_tx(c, id, "router", "credited", "matured", due)
+        })
+        .unwrap();
+    }
+    assert!(verified_tx(&c, id).unwrap());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_claims WHERE resolved_ms IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn independent_review_and_dismissal_are_atomic_and_replayable() {
+    let c = memory(100);
+    let t = terms(&c);
+    for independent in [false, true] {
+        let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
+        let id = &a.order;
+        let op = Uuid::new_v4();
+        atomic(&c, |c| {
+            settle_tx(c, id, complete(100), T)?;
+            claim_tx(c, "b", id, "incorrect", T + 1)?;
+            payout_tx(c, id, "owner", "disputed", "review", T + 2)?;
+            if independent {
+                review::act(c, id, "owner", "risk_hold", "manual", None, T + 3)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ver = review::revision(&c, id).unwrap();
+        let decide = |key, action| {
+            atomic(&c, |c| {
+                review::operate(
+                    c,
+                    "owner",
+                    id,
+                    action,
+                    "checked",
+                    None,
+                    Some(key),
+                    Some(ver),
+                    T + 4,
+                )
+            })
+        };
+        decide(op, "dismiss_claim").unwrap();
+        assert_eq!(decide(op, "dismiss_claim").unwrap()["replayed"], true);
+        assert!(decide(op, "refunded").is_err());
+        assert!(decide(Uuid::new_v4(), "refunded").is_err());
+        let outcome=c.query_row("SELECT payout,resolution FROM token_market_orders o JOIN token_market_claims k ON k.order_id=o.id WHERE o.id=?1",params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap();
+        assert_eq!(outcome.0, if independent { "disputed" } else { "pending" });
+        assert_eq!(outcome.1, "dismissed");
+        assert!(verified_tx(&c, id).unwrap());
+        if independent {
+            assert!(
+                atomic(&c, |c| payout_tx(
+                    c,
+                    id,
+                    "router",
+                    "credited",
+                    "matured",
+                    T + 8 * 86400000
+                ))
+                .is_err()
+            );
+        }
+    }
+}
+
+fn strict_attempt(c: &Connection) -> Attempt {
+    let a = start(c, &terms(c), &[offer("pool", "share")], T).unwrap();
+    evidence::create(c, &a.order, true).unwrap();
+    a
+}
+fn seal(c: &Connection, a: &Attempt) {
+    let mut obs = delivery::Observer::default();
+    assert!(obs.document(&serde_json::to_vec(&json!({"status":"completed","model":MODEL,"output":[{"type":"message","content":[{"text":"ok"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}})).unwrap()));
+    c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
+    assert!(evidence::deliver(c, a, &obs, T + 100).unwrap());
+}
+fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
+    let f = json!({"state":"observed","truncated":false,"read":true,"tokens":ValueTokens{fresh_input:2000,cache_read:8000,output:n as u64,..Default::default()}});
+    c.execute(
+        "INSERT INTO token_market_evidence VALUES(?1,'client',?2,?3,?4) ON CONFLICT DO NOTHING",
+        params![a.id, rev, at, f.to_string()],
+    )
+    .unwrap();
+}
+#[test]
+fn strict_usage_is_order_independent_and_survives_sweeper_lag() {
+    let c = memory(500);
+    for (i, expected) in [51148, 51149].into_iter().enumerate() {
+        let a = strict_attempt(&c);
+        if i == 0 {
+            receipt(&c, &a, 1, 1000, T + 90)
+        }
+        seal(&c, &a);
+        receipt(&c, &a, 1, 1000, T + 110);
+        evidence::settle(&c, &a.order, T + 2099).unwrap();
+        assert_eq!(billed(&c, &a.order).0, 0);
+        evidence::settle(&c, &a.order, T + 900000).unwrap();
+        assert_eq!(billed(&c, &a.order).0, expected);
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+#[test]
+fn strict_revision_conflict_and_late_evidence_never_rebill() {
+    let c = memory(500);
+    for (at, paid) in [(2099, 0), (2100, 51148)] {
+        let a = strict_attempt(&c);
+        seal(&c, &a);
+        receipt(&c, &a, 2, 1000, T + 100);
+        receipt(&c, &a, 2, 1001, T + at);
+        evidence::settle(&c, &a.order, T + 450000).unwrap();
+        evidence::settle(&c, &a.order, T + 460000).unwrap();
+        assert_eq!(billed(&c, &a.order).0, paid);
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM token_market_exceptions WHERE order_id=?1",
+                params![a.order],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        if paid > 0 {
+            assert!(payout_tx(&c, &a.order, "router", "credited", "", T + 8 * 86400000).is_err());
+        }
+    }
+}
+#[test]
+fn strict_stop_is_atomic_capped_and_passive_closes_remain_free() {
+    let c = memory(500);
+    for (n, expected) in [
+        (None, 0),
+        (Some(0), 0),
+        (Some(1000), 34560),
+        (Some(100000), 864000),
+    ] {
+        let a = strict_attempt(&c);
+        if let Some(n) = n {
+            c.execute(
+                "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
+                params![a.id, T + 1],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE token_market_contracts SET measured=?2 WHERE order_id=?1",
+                params![
+                    a.order,
+                    encode(&ValueTokens {
+                        output: n,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        assert!(cancel_tx(&c, "b", None, &a.order, T + 2).unwrap());
+        settle_tx(&c, &a.order, complete(2000), T + 3).unwrap();
+        assert_eq!(billed(&c, &a.order).0, expected);
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+    for _ in 0..12 {
+        let a = strict_attempt(&c);
+        c.execute(
+            "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
+            params![a.id, T + 1],
+        )
+        .unwrap();
+        settle_tx(
+            &c,
+            &a.order,
+            Outcome::Dropped("downstream_closed", 1000),
+            T + 2,
+        )
+        .unwrap();
+        assert_eq!(billed(&c, &a.order).0, 0);
+    }
+}
+
+#[test]
+fn hard_cutoff_is_exclusive_even_when_the_worker_runs_late() {
+    let c = memory(500);
+    for (lag, paid) in [(299999, 51148), (300000, 0)] {
+        let a = strict_attempt(&c);
+        let mut obs = delivery::Observer::default();
+        assert!(obs.document(
+            br#"{"status":"completed","output":[{"type":"message","content":[{"text":"ok"}]}]}"#
+        ));
+        c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
+        assert!(evidence::deliver(&c, &a, &obs, T + 100).unwrap());
+        receipt(&c, &a, 1, 1000, T + 100 + lag);
+        assert!(!expire_tx(&c, &a.order, T + 900000).unwrap());
+        evidence::settle(&c, &a.order, T + 900000).unwrap();
+        assert_eq!(billed(&c, &a.order).0, paid);
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+#[test]
+fn stop_receipt_is_replayable_and_prevention_is_principal_scoped() {
+    let c = memory(100);
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("idempotency-key", "one-intent".parse().unwrap());
+    for (buyer, key, action, status) in [
+        ("b", "k", "cancel", "stopped"),
+        ("b", "k", "cancel", "stopped"),
+        ("b", "web", "lookup", "unknown"),
+        ("b", "k2", "lookup", "unknown"),
+        ("another", "k", "lookup", "unknown"),
+        ("b", "k", "lookup", "stopped"),
+    ] {
+        let result = inference::intent_tx(&c, &h, buyer, key, action, T).unwrap();
+        assert_eq!(result["status"], status)
+    }
+    let a = strict_attempt(&c);
+    for _ in 0..2 {
+        let report = inference::cancel_report(&c, "b", Some("web"), &a.order, T + 1).unwrap();
+        assert_eq!(report["accepted"], true);
+        assert_eq!(report["stopCeilingUnits"], "864000");
+        assert_eq!(report["chargeSource"], "no_confirmed_execution");
+        assert_eq!(report["paidUnits"], "0");
+    }
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_audit WHERE action='settle'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+#[test]
+fn evidence_after_credit_is_a_separate_case_and_never_a_second_refund() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    let ts = T + 8 * 86400000;
+    payout_tx(&c, &a.order, "router", "credited", "", ts).unwrap();
+    let before = billed(&c, &a.order);
+    evidence::exception(&c, &a.order, "late_usage_conflict", ts + 1).unwrap();
+    assert!(payout_tx(&c, &a.order, "owner", "refunded", "", ts + 2).is_err());
+    let ver = review::revision(&c, &a.order).unwrap();
+    review::operate(
+        &c,
+        "owner",
+        &a.order,
+        "resolve_exception",
+        "verified external remedy",
+        None,
+        Some(Uuid::new_v4()),
+        Some(ver),
+        ts + 3,
+    )
+    .unwrap();
+    assert_eq!(before, billed(&c, &a.order));
+    assert!(verified_tx(&c, &a.order).unwrap());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_review_queue", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+}
+#[test]
+fn payment_hold_requires_exact_id_and_receipt_failure_rolls_back() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    let id = &a.order;
+    let ver = review::revision(&c, id).unwrap();
+    let op = Uuid::new_v4();
+    let apply = || {
+        atomic(&c, |c| {
+            review::operate(
+                c,
+                "owner",
+                id,
+                "risk_hold",
+                "audit",
+                None,
+                Some(op),
+                Some(ver),
+                T + 4000,
+            )
+        })
+    };
+    c.execute_batch("CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON token_market_action_receipts BEGIN SELECT RAISE(ABORT,'fixture: interrupted'); END;").unwrap();
+    assert!(apply().is_err());
+    assert_eq!(review::revision(&c, id).unwrap(), ver);
+    c.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    let changed = apply().unwrap();
+    let ver = changed["revision"].as_i64().unwrap();
+    let release = |hold| {
+        atomic(&c, |c| {
+            review::operate(
+                c,
+                "owner",
+                id,
+                "pending",
+                "reviewed",
+                hold,
+                Some(Uuid::new_v4()),
+                Some(ver),
+                T + 4000,
+            )
+        })
+    };
+    let hold: String = c
+        .query_row(
+            "SELECT id FROM token_market_restrictions WHERE released_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(release(None).is_err());
+    assert!(release(Some("unrelated")).is_err());
+    release(Some(&hold)).unwrap();
+    assert!(verified_tx(&c, id).unwrap());
+}
+#[test]
+fn shadow_uses_original_carry_and_never_moves_money() {
+    let c = memory(500);
+    let t = terms(&c);
+    let a = start(&c, &t, &[offer("p", "s")], T).unwrap();
+    evidence::create(&c, &a.order, false).unwrap();
+    let mut obs = delivery::Observer::default();
+    assert!(obs.document(br#"{"status":"completed","output":[{"type":"message","content":[{"text":"answer"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}}"#));
+    assert!(!evidence::deliver(&c, &a, &obs, T + 1).unwrap());
+    settle_tx(
+        &c,
+        &a.order,
+        Outcome::Complete(obs.evidence().unwrap().unwrap()),
+        T + 2,
+    )
+    .unwrap();
+    let before = billed(&c, &a.order);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    assert_eq!(c.query_row("SELECT json_extract(decision_json,'$.deltaUnits') FROM token_market_contracts WHERE order_id=?1",params![a.order],|r|r.get::<_,String>(0)).unwrap(),"0");
+    assert_eq!(before, billed(&c, &a.order));
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+
+#[test]
+fn maturity_drains_more_than_one_batch_and_preserves_claim_capacity() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut ids = Vec::new();
+    let maturity = T + 7 * 86400000;
+    for i in 0..53 {
+        let a = start(&c, &t, &[offer("p", "s")], T).unwrap();
+        let id = &a.order;
+        settle_tx(&c, id, complete(100), T).unwrap();
+        if i < 5 {
+            claim_tx(&c, "b", id, "claim", maturity - 1).unwrap();
+            claim_tx(&c, "b", id, "do not overwrite", maturity - 1).unwrap();
+        } else if i == 5 {
+            assert!(claim_tx(&c, "b", id, "six", maturity - 1).is_err());
+            assert!(claim_tx(&c, "b", id, "late", maturity).is_err());
+        }
+        ids.push(a.order);
+    }
+    assert_eq!(worker::mature_one_batch(&c, maturity - 1).unwrap(), 0);
+    review::reminders(&c, maturity - 1).unwrap();
+    review::reminders(&c, maturity - 1).unwrap();
+    assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 50);
+    assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 3);
+    assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 0);
+    assert_eq!(c.query_row("SELECT count(*) FROM token_market_claims WHERE reason='claim' AND close_reason='matured_without_decision' AND resolved_ms IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),5);
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_orders WHERE payout='credited'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        53
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_review_queue", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    for id in ids {
+        assert!(verified_tx(&c, &id).unwrap());
+    }
+}
+
+#[test]
+fn wrong_model_or_tier_never_confirms_the_dispatch() {
+    let c = memory(500);
+    for (model, tier) in [("different-model", "default"), (MODEL, "priority")] {
+        let a = strict_attempt(&c);
+        let mut obs = delivery::Observer::default();
+        let doc = json!({"model":model,"service_tier":tier,"status":"completed","output":[{"type":"message","content":[{"text":"x"}]}],
+     "usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000}});
+        assert!(obs.document(&serde_json::to_vec(&doc).unwrap()));
+        c.execute(
+            "UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2 WHERE id=?1",
+            params![a.order, T + 100],
+        )
+        .unwrap();
+        evidence::deliver(&c, &a, &obs, T + 100).unwrap();
+        receipt(&c, &a, 1, 1000, T + 120);
+        evidence::settle(&c, &a.order, T + 4000).unwrap();
+        assert_eq!(billed(&c, &a.order), (0, 0, 0));
+        assert_eq!(reason(&c, &a.order).1, "conflicting_receipt");
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+#[test]
+fn first_terminal_prevents_late_stop_and_pending_receipt_uses_hard_window() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    c.execute(
+        "UPDATE token_market_contracts SET candidate_ms=?2 WHERE order_id=?1",
+        params![a.order, T + 10],
+    )
+    .unwrap();
+    assert!(!cancel_tx(&c, "b", None, &a.order, T + 10).unwrap());
+    seal(&c, &a);
+    let pending = json!({"state":"pending","truncated":false,"read":false,"tokens":null});
+    c.execute(
+        "INSERT INTO token_market_evidence VALUES(?1,'client',1,?2,?3)",
+        params![a.id, T + 200, pending.to_string()],
+    )
+    .unwrap();
+    evidence::settle(&c, &a.order, T + 2100).unwrap();
+    assert_eq!(billed(&c, &a.order).0, 0);
+    receipt(&c, &a, 2, 1000, T + 300099);
+    evidence::settle(&c, &a.order, T + 400000).unwrap();
+    assert_eq!(billed(&c, &a.order).0, 51148);
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+#[test]
+fn strict_billed_receipt_and_price_must_both_verify_before_payout() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 2500).unwrap();
+    assert!(verified_tx(&c, &a.order).unwrap());
+    assert!(
+        c.execute(
+            "DELETE FROM token_market_evidence WHERE attempt=?1",
+            params![a.id]
+        )
+        .is_err()
+    );
+    // Simulate a restored database with a missing evidence row.
+    c.execute_batch("DROP TRIGGER token_market_preserve_fact")
+        .unwrap();
+    c.execute(
+        "DELETE FROM token_market_evidence WHERE attempt=?1",
+        params![a.id],
+    )
+    .unwrap();
+    assert!(!verified_tx(&c, &a.order).unwrap());
+    assert!(
+        atomic(&c, |c| payout_tx(
+            c,
+            &a.order,
+            "router",
+            "credited",
+            "",
+            T + 8 * 86400000
+        ))
+        .is_err()
+    );
+    review::restrict(
+        &c,
+        &a.order,
+        "owner",
+        "risk",
+        "check the missing receipt",
+        T + 5000,
+    )
+    .unwrap();
+}
+
+#[test]
+fn review_categories_count_each_liability_once_and_redact_private_fields() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    let ts = T + 3000;
+    evidence::settle(&c, &a.order, ts).unwrap();
+    let inspect = |uid: &str, role: &str, kind: &str| {
+        control::inspect_ledger(
+            &c,
+            uid,
+            role,
+            json!({"review":true,"reviewKind":kind}),
+            ts + 50,
+        )
+        .unwrap()
+    };
+    let admin = |kind: &str| inspect("owner", "admin", kind);
+    assert_eq!(
+        inspect("b", "buyer", "all")["items"][0]["allowedActions"],
+        json!(["claim"])
+    );
+    assert_eq!(inspect("s", "buyer", "all")["items"], json!([]));
+    assert_eq!(admin("all")["review"]["count"], 0);
+    claim_tx(&c, "b", &a.order, "private claim text", ts + 1).unwrap();
+    review::act(
+        &c,
+        &a.order,
+        "owner",
+        "risk_hold",
+        "specific internal note",
+        None,
+        ts + 2,
+    )
+    .unwrap();
+    evidence::exception(&c, &a.order, "late_usage_conflict", ts + 3).unwrap();
+    for k in ["all", "claim", "evidence", "frozen"] {
+        let response = admin(k);
+        assert_eq!(response["review"]["count"], 1);
+        assert_eq!(response["review"]["units"], "51148");
+        let item = &response["items"][0];
+        assert_eq!(item["verified"], 1);
+        assert_eq!(item["reviewHistory"].as_array().unwrap().len(), 4);
+        assert_eq!(item["restrictions"].as_array().unwrap().len(), 2);
+        assert!(
+            item["allowedActions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("dismiss_claim"))
+        );
+    }
+    for k in ["finance", "blocked", "resolved"] {
+        assert_eq!(admin(k)["items"], json!([]))
+    }
+    let seller = inspect("s", "seller", "claim");
+    let sold = &seller["items"][0];
+    assert_eq!(sold["id"], a.order);
+    for key in [
+        "claim",
+        "reviewHistory",
+        "buyer",
+        "keyId",
+        "restrictions",
+        "allowedActions",
+        "exception",
+    ] {
+        assert!(sold.get(key).is_none(), "{key}");
+    }
+    assert!(!seller.to_string().contains("private claim text"));
+    let bought = inspect("b", "buyer", "all");
+    assert_eq!(bought["claimSlots"], 4);
+    assert_eq!(bought["items"][0]["allowedActions"], json!([]));
+    assert!(!bought.to_string().contains("specific internal note"));
+    review::act(&c, &a.order, "owner", "refunded", "refund", None, ts + 4).unwrap();
+    let ver = review::revision(&c, &a.order).unwrap();
+    review::operate(
+        &c,
+        "owner",
+        &a.order,
+        "resolve_exception",
+        "refunded",
+        None,
+        Some(Uuid::new_v4()),
+        Some(ver),
+        ts + 5,
+    )
+    .unwrap();
+    assert_eq!(admin("resolved")["items"][0]["id"], a.order);
+    assert_eq!(admin("all")["review"]["count"], 0);
+    crate::market_reconcile::case_tx(
+        &c,
+        "token_order_mismatch",
+        "token_order",
+        &a.order,
+        &time(ts + 6).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(admin("finance")["items"][0]["id"], a.order);
+    assert_eq!(admin("all")["review"]["count"], 1);
+    assert_eq!(admin("resolved")["items"], json!([]));
+    assert!(
+        control::inspect_ledger(
+            &c,
+            "owner",
+            "admin",
+            json!({"review":true,"cursorMs":ts}),
+            ts
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_disabled_seller_blocks_only_its_credit_and_recovers_without_a_second_payment() {
+    let c = memory(100);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    claim_tx(&c, "b", &a.order, "case", T + 3001).unwrap();
+    let ts = T + 8 * 86400000;
+    c.execute("UPDATE users SET status='disabled' WHERE id='s'", [])
+        .unwrap();
+    assert_eq!(worker::mature_one_batch(&c, ts).unwrap(), 1);
+    let blocked = review::admin_state(&c, &a.order).unwrap();
+    assert_eq!(blocked["blocked"], "identity");
+    assert_eq!(blocked["claimStatus"], "open");
+    assert_eq!(blocked["blockedSince"], ts);
+    assert_eq!(worker::mature_one_batch(&c, ts + 59999).unwrap(), 0);
+    c.execute("UPDATE users SET status='active' WHERE id='s'", [])
+        .unwrap();
+    assert_eq!(worker::mature_one_batch(&c, ts + 60000).unwrap(), 1);
+    assert_eq!(worker::mature_one_batch(&c, ts + 60001).unwrap(), 0);
+    let paid = review::admin_state(&c, &a.order).unwrap();
+    assert_eq!(paid["payout"], "credited");
+    assert_eq!(paid["closeReason"], "matured_without_decision");
+    assert!(paid["blocked"].is_null());
+    assert!(verified_tx(&c, &a.order).unwrap());
+}
+
+#[test]
+fn incomplete_terminal_cannot_override_a_different_observed_field() {
+    let c = memory(500);
+    for (n, expected) in [(1000, 51148), (3, 0)] {
+        let a = strict_attempt(&c);
+        let mut obs = delivery::Observer::default();
+        let doc = json!({"status":"completed","output":[{"type":"message","content":[{"text":"ok"}]}],
+            "usage":{"output_tokens":n}});
+        assert!(obs.document(&serde_json::to_vec(&doc).unwrap()));
+        c.execute(
+            "UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2 WHERE id=?1",
+            params![a.order, T + 100],
+        )
+        .unwrap();
+        evidence::deliver(&c, &a, &obs, T + 100).unwrap();
+        receipt(&c, &a, 1, 1000, T + 200);
+        evidence::settle(&c, &a.order, T + 301000).unwrap();
+        assert_eq!(billed(&c, &a.order).0, expected);
+        if expected == 0 {
+            assert_eq!(reason(&c, &a.order).1, "conflicting_receipt");
+        }
+        assert!(verified_tx(&c, &a.order).unwrap());
+    }
+}
+
+#[test]
+fn stops_require_current_replayable_references_and_use_the_lower_amount() {
+    let c = memory(500);
+    let t = terms(&c);
+    let reference = strict_attempt(&c);
+    seal(&c, &reference);
+    evidence::settle(&c, &reference.order, T + 3000).unwrap();
+    review::check(&c, &reference.order, T + 3100).unwrap();
+    let stop = |at: i64, n: u64, cap: u64, invalid: bool| {
+        let a = start_bounded(
+            &c,
+            "web",
+            &t,
+            &[offer("pool", "share")],
+            at,
+            Bounds {
+                input_estimate: 100,
+                input_cap: cap,
+                ..BOUNDS
+            },
+        )
+        .unwrap();
+        evidence::create(&c, &a.order, true).unwrap();
+        c.execute(
+            "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
+            params![a.id, at],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE token_market_contracts SET output_estimate=?2,measured=?3 WHERE order_id=?1",
+            params![a.order, n, invalid.then_some("null")],
+        )
+        .unwrap();
+        assert!(cancel_tx(&c, "b", None, &a.order, at).unwrap());
+        assert!(verified_tx(&c, &a.order).unwrap());
+        billed(&c, &a.order).0
+    };
+    let ts = T + 4000;
+    assert_eq!(stop(ts, 1, 2000, false), 725);
+    assert_eq!(stop(ts, 10000, 2000, false), 51148);
+    assert_eq!(stop(ts, 10000, 400000, false), 0);
+    assert_eq!(stop(ts, 10000, 2000, true), 0);
+    claim_tx(&c, "b", &reference.order, "private", ts + 2).unwrap();
+    assert_eq!(stop(ts + 3, 10000, 2000, false), 0);
+    review::act(
+        &c,
+        &reference.order,
+        "owner",
+        "dismiss_claim",
+        "ok",
+        None,
+        ts + 4,
+    )
+    .unwrap();
+    assert_eq!(stop(ts + 8 * 86400000, 10000, 2000, false), 0);
+}
+
+fn concurrent_writes<const N: usize, F>(c: &Connection, work: F) -> [Result<()>; N]
+where
+    F: Fn(&Connection, usize) -> Result<()> + Sync,
+{
+    use std::sync::Barrier;
+    c.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let path: String = c
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name='main'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let writers: [Connection; N] = std::array::from_fn(|_| {
+        let w = Connection::open(&path).unwrap();
+        w.pragma_update(None, "busy_timeout", 10000_i64).unwrap();
+        w
+    });
+    let gate = Barrier::new(N);
+    std::thread::scope(|scope| {
+        let start = &gate;
+        let run = &work;
+        let mut i = 0;
+        let jobs = writers.map(|w| {
+            let slot = i;
+            i += 1;
+            scope.spawn(move || {
+                start.wait();
+                atomic(&w, |conn| run(conn, slot))
+            })
+        });
+        jobs.map(|j| j.join().unwrap())
+    })
+}
+
+#[test]
+fn concurrent_claim_and_maturity_decisions_serialize_across_connections() {
+    let c = memory(500);
+    let t = terms(&c);
+    let orders: Vec<_> = (0..6)
+        .map(|_| {
+            let a = start(&c, &t, &[offer("pool", "share")], T).unwrap();
+            atomic(&c, |c| settle_tx(c, &a.order, complete(1000), T)).unwrap();
+            a.order
+        })
+        .collect();
+    let now = T + 7 * 86400000;
+    for id in &orders[..4] {
+        atomic(&c, |c| claim_tx(c, "b", id, "first", now - 1)).unwrap();
+    }
+    let pair = concurrent_writes::<2, _>(&c, |w, i| {
+        claim_tx(w, "b", &orders[4 + i], "fifth", now - 1)
+    });
+    assert_eq!(pair.iter().filter(|r| r.is_ok()).count(), 1, "{pair:?}");
+    assert!(pair.iter().any(|x| matches!(
+        x,
+        Err(AppError::Coded {
+            code: "token_claim_limit",
+            ..
+        })
+    )));
+    let duplicates = concurrent_writes::<2, _>(&c, |w, _| {
+        claim_tx(w, "b", &orders[0], "different", now - 1)
+    });
+    assert!(duplicates.iter().all(|r| r.is_ok()));
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_audit WHERE action='claim'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        5
+    );
+    let id = &orders[0];
+    let rev = review::revision(&c, id).unwrap();
+    let outcomes = concurrent_writes::<4, _>(&c, |w, i| {
+        if i == 3 {
+            return payout_tx(w, id, "router", "credited", "matured", now);
+        }
+        review::operate(
+            w,
+            "owner",
+            id,
+            ["refunded", "disputed", "dismiss_claim"][i],
+            "checked",
+            None,
+            Some(Uuid::new_v4()),
+            Some(rev),
+            now,
+        )
+        .map(|_| ())
+    });
+    assert!(outcomes.iter().any(|r| r.is_ok()), "{outcomes:?}");
+    assert!(outcomes[..3].iter().filter(|r| r.is_ok()).count() <= 1);
+    assert!(!(outcomes[0].is_ok() && outcomes[3].is_ok()));
+    let current = review::admin_state(&c, id).unwrap();
+    if current["payout"] == "disputed" {
+        assert_eq!(current["claimStatus"], "open");
+        assert_eq!(current["holdSummary"][0]["kind"], "claim");
+    } else {
+        assert_ne!(current["claimStatus"], "open");
+        assert_eq!(current["holdSummary"], json!([]));
+    }
+    assert!(verified_tx(&c, id).unwrap());
+    for user in ["b", "s"] {
+        wallet::reconcile_wallet_tx(&c, user).unwrap();
+    }
+    assert_eq!(c.query_row("SELECT count(*) FROM (SELECT * FROM token_market_daily EXCEPT SELECT * FROM token_market_daily_rebuilt)",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+}
+
+#[test]
+fn exact_minimum_and_one_unit_either_side_preserve_other_holds() {
+    for delta in [-1i64, 0, 1] {
+        let c = memory(20);
+        let at = time(T).unwrap();
+        wallet::reserve_wallet_tx(
+            &c,
+            "b",
+            "test",
+            "other",
+            "other",
+            MINIMUM - delta,
+            None,
+            &at,
+        )
+        .unwrap();
+        let first = start(&c, &terms(&c), &[offer("p", "s")], T);
+        if delta < 0 {
+            assert!(matches!(
+                first,
+                Err(AppError::Coded {
+                    code: "token_market_balance_low",
+                    ..
+                })
+            ));
+        } else {
+            let a = first.unwrap();
+            assert!(matches!(
+                start(&c, &terms(&c), &[offer("p", "s")], T),
+                Err(AppError::RateLimited { .. })
+            ));
+            atomic(&c, |c| settle_tx(c, &a.order, complete(45000), T)).unwrap();
+            assert_eq!(billed(&c, &a.order).1, MINIMUM + delta);
+            assert_eq!(
+                wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units,
+                0
+            );
+            assert!(verified_tx(&c, &a.order).unwrap());
+        }
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+            MINIMUM - delta
+        );
+        wallet::reconcile_wallet_tx(&c, "b").unwrap();
+    }
+}
+
+#[test]
+fn zero_and_full_commission_never_require_zero_wallet_postings() {
+    let c = memory(500);
+    let mut t = terms(&c);
+    for bps in [0, 10000] {
+        t.commission_bps = bps;
+        let a = start(&c, &t, &[offer("p", "s")], T).unwrap();
+        let id = &a.order;
+        atomic(&c, |c| settle_tx(c, id, complete(1), T)).unwrap();
+        let (_, paid, fee) = billed(&c, id);
+        assert_eq!(fee, if bps == 0 { 0 } else { paid });
+        let prior = wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units;
+        atomic(&c, |c| {
+            payout_tx(c, id, "router", "credited", "matured", T + 7 * 86400000)
+        })
+        .unwrap();
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units,
+            prior + paid - fee
+        );
+        assert!(verified_tx(&c, id).unwrap());
+        assert_eq!(c.query_row("SELECT count(*) FROM market_journal_transactions j JOIN market_journal_postings p ON p.journal_id=j.id WHERE j.source_kind='token_order' AND j.source_id=?1 AND signed_units=0",params![id],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+}
+
+#[test]
+fn legacy_final_claims_repair_without_reposting_money_or_inventing_a_ruling() {
+    let c = memory(500);
+    let t = terms(&c);
+    let ts = T + 8 * 86400000;
+    for (movement, explanation, actor) in [
+        ("credited", "historical_credit", "router"),
+        ("refunded", "historical_refund", "owner"),
+    ] {
+        let id = start(&c, &t, &[offer("pool", "share")], T).unwrap().order;
+        atomic(&c, |c| {
+            settle_tx(c, &id, complete(1000), T)?;
+            claim_tx(c, "b", &id, "old claim", T + 1)?;
+            post_payout_tx(c, &id, actor, movement, "old flow", ts)
+        })
+        .unwrap();
+        let balances =
+            || ["b", "s"].map(|u| wallet::wallet_snapshot_tx(&c, u).unwrap().available_units);
+        let before = balances();
+        for _ in 0..2 {
+            atomic(&c, |c| review::check(c, &id, ts + 100)).unwrap();
+        }
+        assert_eq!(balances(), before);
+        assert_eq!(
+            review::admin_state(&c, &id).unwrap()["closeReason"],
+            explanation
+        );
+        assert_eq!(c.query_row("SELECT count(*) FROM token_market_audit WHERE subject=?1 AND action='repair_claim'",params![id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert!(verified_tx(&c, &id).unwrap());
+    }
+}
+
+#[test]
+fn review_alert_tracks_all_live_causes_and_recovers_once() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    let id = &a.order;
+    seal(&c, &a);
+    evidence::settle(&c, id, T + 3000).unwrap();
+    let alerts = || {
+        c.prepare(
+            "SELECT transition FROM operator_alert_signal_outbox
+            WHERE kind='market_token_review_due' AND entity_id=?1 ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map(params![id], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<crate::db::Result<Vec<_>>>()
+        .unwrap()
+    };
+    claim_tx(&c, "b", id, "check", T + 4000).unwrap();
+    let ts = T + 8 * 86400000;
+    review::blocked(&c, id, "identity", ts).unwrap();
+    review::act(&c, id, "owner", "dismiss_claim", "seen", None, ts + 1).unwrap();
+    assert_eq!(alerts(), ["firing"]);
+    for _ in 0..2 {
+        review::reminders(&c, ts + 86400000).unwrap();
+    }
+    assert_eq!(alerts(), ["firing", "firing"]);
+    payout_tx(&c, id, "router", "credited", "matured", ts + 86400001).unwrap();
+    assert_eq!(alerts(), ["firing", "firing", "resolved"]);
+    assert!(verified_tx(&c, id).unwrap());
+}
+
+#[test]
+fn changing_an_exception_fences_old_actions_until_the_last_hold_is_released() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    let id = &a.order;
+    seal(&c, &a);
+    evidence::settle(&c, id, T + 3000).unwrap();
+    evidence::exception(&c, id, "reconciliation_required", T + 4000).unwrap();
+    let old = review::revision(&c, id).unwrap();
+    evidence::exception(&c, id, "late_usage_conflict", T + 4000).unwrap();
+    let current = review::revision(&c, id).unwrap();
+    assert!(current > old);
+    let decide = |v| {
+        atomic(&c, |c| {
+            review::operate(
+                c,
+                "owner",
+                id,
+                "resolve_exception",
+                "verified",
+                None,
+                Some(Uuid::new_v4()),
+                Some(v),
+                T + 5000,
+            )
+        })
+    };
+    assert!(decide(old).is_err());
+    decide(current).unwrap();
+    let cleared = || {
+        c.query_row(
+            "SELECT count(*) FROM operator_alert_signal_outbox
+        WHERE kind='market_token_review_due' AND entity_id=?1 AND transition='resolved'",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(cleared(), 0);
+    let r = review::admin_state(&c, id).unwrap();
+    let hold = r["holdSummary"][0]["id"].as_str().unwrap();
+    review::act(&c, id, "owner", "pending", "verified", Some(hold), T + 5001).unwrap();
+    assert_eq!(cleared(), 1);
+    payout_tx(&c, id, "router", "credited", "matured", T + 8 * 86400000).unwrap();
+    assert_eq!(cleared(), 1);
+    assert!(verified_tx(&c, id).unwrap());
+}

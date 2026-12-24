@@ -1,0 +1,1373 @@
+//! Browser/control plane. The paid host is intercepted before this router.
+use super::*;
+use crate::{
+    ServerState, market_finance_auth as auth,
+    models::{
+        AuthSession, ShareSettingsPatch, ShareSettingsUpdateRequest, ShareUserGrantEdit,
+        ShareUserPolicy,
+    },
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{HeaderMap, header},
+    response::Response,
+    routing::{get, post, put},
+};
+use chrono::Datelike;
+use std::{collections::BTreeMap, net::SocketAddr};
+use supply::{Product, Snapshot};
+
+const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(crate) fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/v1/token-market/models", get(models))
+        .route("/v1/token-market/me/supply", get(supply_rows))
+        .route(
+            "/v1/token-market/me/supply/:share/schedule",
+            put(schedule::update),
+        )
+        .route(
+            "/v1/token-market/me/supply/:share/schedule/preview",
+            post(schedule::preview),
+        )
+        .route(
+            "/v1/token-market/me/supply/:share/schedule/grant",
+            put(schedule::grant),
+        )
+        .route(
+            "/v1/token-market/me/supply/:share",
+            put(enroll).delete(leave),
+        )
+        .route(
+            "/v1/token-market/me/keys",
+            get(keys::list).post(keys::create),
+        )
+        .route(
+            "/v1/token-market/me/keys/:key",
+            put(keys::update).delete(keys::revoke),
+        )
+        .route("/v1/token-market/me/keys/:key/rotate", post(keys::rotate))
+        .route("/v1/token-market/me/keys/:key/reveal", get(keys::reveal))
+        .route("/v1/token-market/me/try", post(experience))
+        .route("/v1/token-market/me/intents/:action", post(intent))
+        .route("/v1/token-market/me/orders", get(orders))
+        .route("/v1/token-market/me/orders/:id/cancel", post(cancel))
+        .route("/v1/token-market/me/orders/:id/dispute", post(dispute))
+        .route("/v1/token-market/me/earnings", get(earnings))
+        .route(
+            "/v1/token-market/installation/supply",
+            post(installation_supply),
+        )
+        .route("/v1/admin/token-market/admissions", get(admission::list))
+        .route(
+            "/v1/admin/token-market/admissions/:id/refresh",
+            post(admission::refresh),
+        )
+        .route(
+            "/v1/admin/token-market/admissions/:id",
+            get(admission::detail),
+        )
+        .route("/v1/admin/token-market/verifications/revoke", post(revoke))
+        .route("/v1/admin/token-market/settings", get(settings).put(update))
+        .route("/v1/admin/token-market/preview", post(preview))
+        .route("/v1/admin/token-market/orders", get(history))
+        .route("/v1/admin/token-market/scheduling", get(scheduling))
+        .route("/v1/admin/token-market/actions", post(action))
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+                response
+            },
+        ))
+}
+pub(super) async fn reader(state: &ServerState, h: &HeaderMap, admin: bool) -> Result<AuthSession> {
+    let s = crate::api::resolve_router_session(state, h)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("login required".into()))?;
+    if admin && !crate::api::is_finance_owner(&state.config, &s.email) {
+        return Err(AppError::Forbidden("Router owner required".into()));
+    }
+    state.store.check_non_market_email(&s.email)?;
+    Ok(s)
+}
+fn list(c: &Connection, sql: &str, values: impl crate::db::Params) -> Result<Vec<Value>> {
+    let mut stmt = c.prepare(sql)?;
+    let rows = stmt
+        .query_map(values, |r| r.get::<_, String>(0))?
+        .collect::<crate::db::Result<Vec<_>>>()?;
+    rows.into_iter().map(|s| decode(&s)).collect()
+}
+fn policy(c: &Connection, state: &ServerState, network: &Snapshot, ts: i64) -> Result<Value> {
+    let (enabled, revision): (bool, i64) = c.query_row(
+        "SELECT enabled,revision FROM token_market_settings",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let commission = crate::market_commission::terms_at_tx(c, &time(ts)?)?;
+    Ok(
+        json!({"enabled":enabled,"open":network.open(c,&state.store)?,"revision":revision,
+        "commissionBps":commission.rate_bps,"email":state.store.market_email.as_str(),
+        "baseUrl":state.config.tunnel_url("token"),"stopLimitUnits":evidence::STOP_LIMIT,"minimumUnits":billing::MINIMUM}),
+    )
+}
+
+/// Anonymous and expensive, so visitors share one projection. Holding the
+/// slot while it is rebuilt also makes concurrent misses wait for one read.
+async fn models(State(state): State<ServerState>) -> Result<Json<Value>> {
+    let mut cached = state.store.token_market_catalog.lock().await;
+    if let Some((at, until, value)) = cached.as_ref()
+        && now() < *until
+        && at.elapsed() < CATALOG_TTL
+    {
+        return Ok(Json(value.clone()));
+    }
+    let (value, until) = catalog(&state).await?;
+    *cached = Some((std::time::Instant::now(), until, value.clone()));
+    Ok(Json(value))
+}
+
+async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
+    let network = Snapshot::new(state).await;
+    let c = state.store.conn.lock().await;
+    let ts = now();
+    let mut data = policy(&c, state, &network, ts)?;
+    let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
+    let mut rows = Vec::new();
+    let products = supply::products(&c)?;
+    // Pin one sample generation across all suppliers for this response.
+    let estimates = state
+        .store
+        .token_market_estimates
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    // One row for each supplier of a model, because each has its own price.
+    for (supplier, p) in products
+        .iter()
+        .filter(|p| p.enabled)
+        .flat_map(|p| p.by_supplier())
+    {
+        let terms = supply::terms(&c, &state.store, &p, ts).ok();
+        let view = supply::evaluate(
+            &c,
+            &state.store,
+            &network,
+            &items,
+            &p,
+            ts,
+            supply::View::Catalog,
+        )?;
+        let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
+            WHERE model=?1 AND started_ms>=?2 AND (supplier<>'codex' OR started_ms>=(SELECT started_ms FROM token_market_source_epoch)) AND supplier=?3 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let windows = hours(&c, &p.model, supplier, ts)?;
+        let Hour {
+            samples,
+            ready,
+            busy,
+        } = windows
+            .iter()
+            .flatten()
+            .fold(Hour::default(), |sum, h| Hour {
+                ready: sum.ready + h.ready,
+                busy: sum.busy + h.busy,
+                samples: sum.samples + h.samples,
+            });
+        let up = ready + busy;
+        // Keep the original supply-online ratio for older readers.
+        let online: Vec<_> = windows
+            .iter()
+            .map(|h| {
+                h.as_ref()
+                    .map(|x| (x.ready + x.busy) as f64 / x.samples as f64)
+            })
+            .collect();
+        let mix = terms
+            .as_ref()
+            .and_then(|terms| estimates.get(&p.model, terms, ts));
+        rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+            "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
+            "protocol":"responses","stream":true,"textOnly":true,"tools":"local"}));
+    }
+    data["models"] = json!(rows);
+    Ok((data, network.next_transition()))
+}
+
+#[derive(Serialize, Clone, Default)]
+struct Hour {
+    samples: i64,
+    ready: i64,
+    busy: i64,
+}
+/// Missing samples never count as a successful or a failed minute.
+fn hours(c: &Connection, model: &str, supplier: &str, ts: i64) -> Result<Vec<Option<Hour>>> {
+    let first = ts / 60000 - 1439;
+    let mut all = vec![None; 24];
+    let mut stmt=c.prepare("SELECT (minute-?2)/60,count(*),sum(pools>0),sum(pools=0 AND busy>0)
+      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND (supplier<>'codex' OR minute>(SELECT started_ms/60000 FROM token_market_source_epoch)) AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
+    for row in stmt.query_map(params![model, first, supplier], |r| {
+        Ok((
+            r.get::<_, usize>(0)?,
+            Hour {
+                samples: r.get(1)?,
+                ready: r.get(2)?,
+                busy: r.get(3)?,
+            },
+        ))
+    })? {
+        let (hour, window) = row?;
+        all[hour] = Some(window);
+    }
+    Ok(all)
+}
+
+// This is a separate, on-demand read. Order pages, polling and risk
+// checks should never compute percentiles over the entire trading day.
+async fn scheduling(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    reader(&state, &h, true).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(scheduling_summary(&c, now())?))
+}
+
+pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
+    let from = ts - 86_400_000;
+    let row:String=c.query_row("WITH attempts AS (
+          SELECT a.id,a.order_id,a.position,a.result,a.effect,a.output_ms,a.started_ms,a.seller,a.pool,
+            a.model,coalesce(a.binding->'admission'->>'supplier',a.binding->>'providerType') AS source,a.decision_json,o.status,o.attempt_id
+            FROM token_market_attempts a JOIN token_market_orders o ON o.id=a.order_id
+           WHERE a.started_ms>=?1 AND a.decision_json IS NOT NULL
+        ), delays AS (SELECT output_ms-started_ms AS ms FROM attempts WHERE output_ms>=started_ms AND effect='success'),
+        failures AS (
+            SELECT model,source,effect,result,count(*) AS n FROM attempts WHERE effect IS NOT NULL
+            AND effect NOT IN ('neutral','success') GROUP BY model,source,effect,result
+            ORDER BY n DESC,model,source,effect,result LIMIT 12
+        ), waits AS (
+            SELECT max(decision_json->>'waitedMs') AS ms FROM attempts
+            WHERE decision_json->>'waitedMs'>0 GROUP BY order_id
+        )
+        SELECT json_object('attempts',count(*),
+          'orders',count(*) FILTER(WHERE position=1),
+          'finished',count(*) FILTER(WHERE position=1 AND status NOT IN ('active','awaiting_usage')),
+          'retried',count(*) FILTER(WHERE position=2 AND status NOT IN ('active','awaiting_usage')),
+          'successful',count(*) FILTER(WHERE position=1 AND status='success'),
+          'firstSuccess',count(*) FILTER(WHERE position=1 AND status='success' AND attempt_id=id),
+          'rescued',count(*) FILTER(WHERE position>1 AND status='success' AND attempt_id=id),
+          'higher',count(*) FILTER(WHERE status='success' AND attempt_id=id AND
+            (decision_json->>'coefficientPpm')>(decision_json->>'lowestPpm')),
+          'sticky',count(*) FILTER(WHERE decision_json->>'sticky'=1),
+          'different',count(*) FILTER(WHERE decision_json->>'shadowDiffers'=1),
+          'qualityDifferent',count(*) FILTER(WHERE decision_json->>'qualityDiffers'=1),
+          'failures',(SELECT json_group_array(json_object('model',model,'supplier',source,'effect',effect,'reason',result,'count',n)) FROM failures),
+          'streamErrors',count(*) FILTER(WHERE result IN ('stream_error','incomplete_response','invalid_stream') AND decision_json->>'class' IN ('stream','reasoning')),
+          'streams',count(*) FILTER(WHERE decision_json->>'class' IN ('stream','reasoning') AND result IS NOT NULL),
+          'topSeller',(SELECT count(*) FROM attempts GROUP BY seller ORDER BY count(*) DESC LIMIT 1),
+          'topPool',(SELECT count(*) FROM attempts GROUP BY pool ORDER BY count(*) DESC LIMIT 1),
+          'busy',count(*) FILTER(WHERE result IN ('account_busy','share_busy','client_busy','grant_busy')),
+          'waited',(SELECT count(*) FROM waits),
+          'meanWaitMs',(SELECT cast(round(avg(ms)) AS INTEGER) FROM waits),
+          'firstOutputP95',(SELECT ms FROM delays ORDER BY ms LIMIT 1 OFFSET (SELECT max(0,(count(*)*95+99)/100-1) FROM delays)),
+          'unavailable',(SELECT coalesce(sum(requests),0) FROM token_market_refusals WHERE minute>?1/60000 AND reason='model_temporarily_unavailable'),
+          'capped',(SELECT coalesce(sum(requests),0) FROM token_market_refusals WHERE minute>?1/60000 AND reason='token_market_price_limit')
+        ) FROM attempts",params![from],|r|r.get(0))?;
+    decode(&row)
+}
+
+/// Authenticated machine query. Return only this installation's matching
+/// tariffs, never any other Share or private Owner review material.
+async fn installation_supply(
+    State(s): State<ServerState>,
+    Json(input): Json<crate::models::SharePendingEditsRequest>,
+) -> Result<Json<Value>> {
+    let net = Snapshot::new(&s).await;
+    let c = s.store.conn.lock().await;
+    crate::store::verify_market_supply(&c, &input)?;
+    let items = crate::store::select_shares(&c, None, None, Some(&input.share_ids[0]))?;
+    let (i, share) = items
+        .first()
+        .filter(|(i, _)| *i == input.installation_id)
+        .ok_or_else(|| AppError::NotFound("Share not found".into()))?;
+    let ts = now();
+    let mut result = policy(&c, &s, &net, ts)?;
+    let source = net.source(&c, i, share, &s.store.market_email)?;
+    let mut models = vec![];
+    let mut reason = admission::issue(share, &s.store.market_email, ts)
+        .unwrap_or_else(|| source.waiting(share, ts))
+        .to_owned();
+    for p in supply::products(&c)? {
+        let Some(supplier) = source
+            .route(&p.model, ts)
+            .filter(|id| p.sources.contains_key(*id))
+        else {
+            continue;
+        };
+        let view = supply::evaluate(&c, &s.store, &net, &items, &p, ts, supply::View::Manage)?;
+        if let Some(row) = view.rows.first().filter(|r| r["policyMatch"] == true) {
+            if reason != "ready" {
+                reason = row["reason"]
+                    .as_str()
+                    .unwrap_or("market_waiting")
+                    .to_owned()
+            }
+            if p.enabled && row["reason"] != "not_in_catalog" {
+                models.push(json!({"model":p.model,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"price":supply::terms(&c,&s.store,&p,ts).ok().map(|t|t.price)}))
+            }
+        }
+    }
+    result["models"] = json!(models);
+    result["admissionReason"] = json!(reason);
+    result["source"] = json!(share.market_source);
+    result["configRevision"] = json!(share.config_revision);
+    Ok(Json(result))
+}
+
+async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    let user = reader(&state, &h, false).await?;
+    let network = Snapshot::new(&state).await;
+    let c = state.store.conn.lock().await;
+    let ts = now();
+    auth::require_live_session_tx(&c, &user, &time(ts)?)?;
+    let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
+    let mut rows = Vec::new();
+    for p in supply::products(&c)? {
+        let view = supply::evaluate(
+            &c,
+            &state.store,
+            &network,
+            &items,
+            &p,
+            ts,
+            supply::View::Manage,
+        )?;
+        rows.extend(view.rows.into_iter().filter(|r| {
+            r["authorized"] == true
+                || r["stopped"] == true
+                || (p.enabled
+                    && (r["available"] == true
+                        || r["reason"] == "syncing"
+                        || r["reason"] == "upgrade_required"))
+        }));
+    }
+    let mut schedules = serde_json::Map::new();
+    let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
+    for (_, s) in &items {
+        if !s.capacity_pool_id.is_empty()
+            && s.user_grants
+                .get(state.store.market_email.as_str())
+                .is_some_and(|g| g.active && g.role == "token_market")
+        {
+            pools
+                .entry(&s.capacity_pool_id)
+                .or_default()
+                .push(s.share_id.as_str());
+        }
+    }
+    let inflight=c.prepare("SELECT share_id,count(*) FROM token_market_attempts WHERE seller=?1 AND finished_ms IS NULL GROUP BY share_id")?
+        .query_map(params![user.user_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<crate::db::Result<std::collections::HashMap<_,_>>>()?;
+    for (installation, s) in &items {
+        let view = network.schedule(&c, installation, s, &state.store.market_email, ts)?;
+        let mut summary = view.summary(ts);
+        if view.problem == Some("schedule_unconfirmed") {
+            summary["previousPlan"] = json!(schedule::previous_plan(
+                &c,
+                installation,
+                s,
+                &user,
+                &state.store.market_email
+            )?);
+        }
+        summary["inFlight"] = json!(inflight.get(&s.share_id).copied().unwrap_or_default());
+        summary["siblings"] = json!(
+            pools
+                .get(&s.capacity_pool_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| *id != s.share_id)
+                .collect::<Vec<_>>()
+        );
+        schedules.insert(s.share_id.clone(), summary);
+        if rows.iter().any(|r| r["shareId"] == s.share_id) {
+            continue;
+        }
+        // Removing the last product or changing the binding must not remove
+        // the seller's means to monitor or retry an outstanding withdrawal.
+        let email = state.store.market_email.as_str();
+        let grant = s.user_grants.get(email);
+        let active = admission::grant(s, email);
+        let stop = authority::state(&c, installation, &s.share_id, &user.email, email)?;
+        let stopped = stop
+            .as_ref()
+            .is_some_and(|(_, step)| step != "removed" || active.is_some());
+        let source = network.source(&c, installation, s, email)?;
+        let may_request = source.requestable(s) && !grant.is_some_and(|g| g.active) && !stopped;
+        let upgrade =
+            s.contract_version < 16 && s.support.codex && s.bindings.contains_key("codex");
+        if active.is_some() || stopped || may_request || upgrade {
+            rows.push(json!({"shareId":s.share_id,"name":s.share_name,"subdomain":s.subdomain,"authorized":active.is_some(),
+                "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),
+                "syncState":stop.as_ref().map(|s|if s.1=="removed" && active.is_some(){"changed"}else{s.1.as_str()}),
+                "defaultExpiresAt":supply::date(&s.expires_at).unwrap_or(i64::MAX).min(ts+86_400_000),
+                "verification":source.badge(ts),
+                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.waiting(s,ts))},"requestReview":may_request,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
+                "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision)}));
+        }
+    }
+    // Prefer real matches. When every product is unrelated, show just
+    // the Share and its highest-priority status (including stop/sync).
+    let matching = rows
+        .iter()
+        .filter(|r| r["policyMatch"] == true)
+        .filter_map(|r| r["shareId"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    let mut unmatched = std::collections::HashSet::new();
+    rows.retain_mut(|r| {
+        if r["policyMatch"] != false {
+            return true;
+        }
+        let id = r["shareId"].as_str().unwrap_or_default().to_owned();
+        r["model"] = Value::Null;
+        !matching.contains(&id) && unmatched.insert(id)
+    });
+    for row in &mut rows {
+        if row["reason"] == "model_mismatch"
+            && let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id)
+        {
+            let source = network.source(&c, install, s, &state.store.market_email)?;
+            row["reason"] = json!(
+                admission::issue(s, &state.store.market_email, ts)
+                    .unwrap_or_else(|| source.waiting(s, ts))
+            );
+            row["verification"] = json!(source.badge(ts));
+        }
+    }
+    Ok(Json(
+        json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,"admissionVersion":1}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Edit {
+    operation_id: Uuid,
+    config_revision: u64,
+    grant_revision: u64,
+    #[serde(default)]
+    policy: Option<ShareUserPolicy>,
+    #[serde(default, deserialize_with = "schedule::present")]
+    schedule_edit: Option<schedule::Edit>,
+}
+async fn enroll(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(edit): Json<Edit>,
+) -> Result<Json<Value>> {
+    change(&s, &h, &id, edit, true).await
+}
+async fn leave(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(edit): Json<Edit>,
+) -> Result<Json<Value>> {
+    change(&s, &h, &id, edit, false).await
+}
+async fn change(
+    state: &ServerState,
+    h: &HeaderMap,
+    id: &str,
+    edit: Edit,
+    active: bool,
+) -> Result<Json<Value>> {
+    let u = auth::write_session(state, h).await?;
+    let email = state.store.market_email.as_str();
+    if !active && (edit.policy.is_some() || edit.schedule_edit.is_some()) {
+        return Err(invalid("a revocation cannot include a replacement policy"));
+    }
+    if !active {
+        let c = state.store.conn.lock().await;
+        auth::require_live_session_tx(&c, &u, &time(now())?)?;
+        let result = authority::stop(
+            &c,
+            id,
+            &u.email,
+            email,
+            edit.grant_revision,
+            &edit.operation_id.to_string(),
+        )?;
+        drop(c);
+        *state.store.token_market_catalog.lock().await = None;
+        return Ok(Json(result));
+    }
+    let mut requested = edit.policy;
+    if active && requested.is_none() {
+        let net = Snapshot::new(state).await;
+        let c = state.store.conn.lock().await;
+        // An operation retried after a lost reply must use the exact
+        // original deadline, not another 24 hours from the retry.
+        if let Some(saved) = crate::store::get_share_edit_by_id(&c, &edit.operation_id.to_string())?
+        {
+            requested = saved
+                .patch
+                .user_grant_edits
+                .as_ref()
+                .and_then(|edits| edits.get(email))
+                .and_then(|e| e.policy.clone());
+            if requested.is_none() || saved.share_id != id || saved.created_by_email != u.email {
+                return Err(AppError::Conflict(
+                    "different operation already recorded".into(),
+                ));
+            }
+        } else {
+            let items = crate::store::matching_shares(&c, Some(&u.email), None)?;
+            let mut expiry = None;
+            let ts = now();
+            for p in supply::products(&c)?.into_iter().filter(|p| p.enabled) {
+                for row in
+                    supply::evaluate(&c, &state.store, &net, &items, &p, ts, supply::View::Manage)?
+                        .rows
+                {
+                    if row["shareId"] == id && row["reason"] == "eligible" {
+                        expiry = row["defaultExpiresAt"].as_i64();
+                        break;
+                    }
+                }
+            }
+            if expiry.is_none()
+                && let Some((i, s)) = items.iter().find(|(_, s)| s.share_id == id)
+                && net.source(&c, i, s, email)?.requestable(s)
+            {
+                expiry = Some(
+                    supply::date(&s.expires_at)
+                        .unwrap_or(i64::MAX)
+                        .min(ts + 86_400_000),
+                );
+            }
+            requested = Some(ShareUserPolicy {
+                parallel_limit: Some(1),
+                expires_at: Some(expiry.ok_or_else(inactive)?),
+                ..Default::default()
+            });
+        }
+    }
+    let patch = ShareSettingsPatch {
+        user_grant_edits: Some(BTreeMap::from([(
+            email.to_string(),
+            ShareUserGrantEdit {
+                expected_revision: edit.grant_revision,
+                policy: if active { requested } else { None },
+            },
+        )])),
+        ..Default::default()
+    };
+    let saved = crate::api::update_share_with_schedule(
+        state,
+        id,
+        &u.email,
+        ShareSettingsUpdateRequest {
+            patch,
+            base_config_revision: Some(edit.config_revision),
+            operation_id: Some(edit.operation_id),
+        },
+        edit.schedule_edit.map(|draft| (&u, draft)),
+    )
+    .await?;
+    Ok(Json(
+        json!({"status":saved.edit.status,"operationId":saved.edit.id}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Experience {
+    /// The card the visitor opened, which also set the price they saw.
+    supplier: Option<String>,
+}
+async fn experience(
+    State(s): State<ServerState>,
+    Query(q): Query<Experience>,
+    h: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    raw: Bytes,
+) -> Result<Response> {
+    let u = auth::write_session(&s, &h).await?;
+    if h.get("x-token-market-consent")
+        .and_then(|h| h.to_str().ok())
+        != Some("paid")
+    {
+        return Err(invalid("paid request confirmation required"));
+    }
+    inference::preview(s, u, peer, h, raw, q.supplier).await
+}
+async fn intent(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(action): Path<String>,
+) -> Result<Json<Value>> {
+    let u = auth::write_session(&s, &h).await?;
+    let c = s.store.conn.lock().await;
+    let data = atomic(&c, |c| {
+        auth::require_live_session_tx(c, &u, &time(now())?)?;
+        inference::intent_tx(c, &h, &u.user_id, "web", &action, now())
+    })?;
+    inference::wake(&data);
+    Ok(Json(data))
+}
+async fn cancel(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let u = auth::write_session(&s, &h).await?;
+    let c = s.store.conn.lock().await;
+    let report = atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &u, &time(ts)?)?;
+        inference::cancel_report(c, &u.user_id, None, &id, ts)
+    })?;
+    inference::wake(&report);
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    reason: String,
+}
+async fn dispute(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(claim): Json<Claim>,
+) -> Result<Json<Value>> {
+    let u = auth::write_session(&s, &h).await?;
+    let reason = claim.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 {
+        return Err(invalid("a reason of at most 500 characters is required"));
+    }
+    let c = s.store.conn.lock().await;
+    let result = atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &u, &time(ts)?)?;
+        billing::claim_tx(c, &u.user_id, &id, reason, ts)?;
+        let response:String=c.query_row("SELECT json_object('ok',json('true'),'orderId',o.id,'payout',o.payout,
+          'allowedActions',json_array(),'revision',coalesce((SELECT revision FROM token_market_reviews WHERE order_id=o.id),0),
+          'unlockMs',o.unlock_ms,'paidOutMs',o.paid_out_ms,'claimStatus',coalesce(k.resolution,'open'),'closeReason',k.close_reason,
+          'claim',json_object('reason',k.reason,'createdMs',k.created_ms,'resolution',k.resolution,'closeReason',k.close_reason))
+          FROM token_market_orders o JOIN token_market_claims k ON k.order_id=o.id WHERE o.id=?1 AND o.buyer=?2",
+          params![id,u.user_id],|r|r.get(0))?;
+        decode::<Value>(&response)
+    })?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Filter {
+    id: Option<String>,
+    model: Option<String>,
+    seller: Option<String>,
+    status: Option<String>,
+    reason: Option<String>,
+    key: Option<String>,
+    shortfall: Option<bool>,
+    mismatch: Option<bool>,
+    claimed: Option<bool>,
+    review: Option<bool>,
+    review_kind: Option<String>,
+    cursor_ms: Option<i64>,
+    cursor_id: Option<String>,
+    offset: Option<i64>,
+    summary_only: Option<bool>,
+}
+async fn orders(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(f): Query<Filter>,
+) -> Result<Json<Value>> {
+    ledger(&s, &h, f, "buyer").await
+}
+async fn earnings(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(f): Query<Filter>,
+) -> Result<Json<Value>> {
+    ledger(&s, &h, f, "seller").await
+}
+async fn history(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(f): Query<Filter>,
+) -> Result<Json<Value>> {
+    ledger(&s, &h, f, "admin").await
+}
+
+// Settlement and payout maintain daily counters transactionally. Only
+// in-flight orders are read live, including their current seller on retry.
+pub(super) fn summary_tx(
+    c: &Connection,
+    role: &str,
+    uid: &str,
+    day: i64,
+    month: i64,
+) -> Result<Vec<Value>> {
+    let subject = if role == "admin" { "" } else { uid };
+    let active = match role {
+        "buyer" => "buyer=?1",
+        "seller" => "seller=?1",
+        _ => "1",
+    };
+    let share = if role == "seller" { "share_id" } else { "''" };
+    list(c,&format!("WITH totals AS (
+        SELECT model,share_id,requests,(start_day>=?2)*requests AS today,
+           (settlement_day>=?2)*(gross-(?4='seller')*fee) AS today_units,
+           (settlement_day>=?3)*(gross-(?4='seller')*fee) AS month_units,
+           pending,disputed,0 AS held,successes,shortfalls,first_sale_ms,cache_reads,inputs,
+           shortfall_units,cancelled,dropped,NULL AS started_ms
+        FROM token_market_daily WHERE audience=?4 AND subject=?1
+        UNION ALL SELECT model,{share},1,started_ms/86400000>=?2,0,0,0,0,864000,0,0,NULL,0,0,0,0,0,started_ms
+        FROM token_market_orders WHERE settlement_seq IS NULL AND {active})
+        SELECT json_object('model',model,'shareId',nullif(share_id,''),'requests',sum(requests),'todayRequests',sum(today),
+        'todayUnits',cast(sum(today_units) AS TEXT),'monthUnits',cast(sum(month_units) AS TEXT),
+        'pendingUnits',cast(sum(pending) AS TEXT),'disputedUnits',cast(sum(disputed) AS TEXT),'heldUnits',cast(sum(held) AS TEXT),
+        'successes',sum(successes),'shortfalls',sum(shortfalls),'firstSaleMs',min(first_sale_ms),
+        'cacheReads',sum(cache_reads),'inputs',sum(inputs),'shortfallUnits',cast(sum(shortfall_units) AS TEXT),
+        'cancelled',sum(cancelled),'dropped',sum(dropped),'unsettledSince',min(started_ms))
+        FROM totals GROUP BY model,share_id"),params![subject,day,month,role])
+}
+
+async fn ledger(s: &ServerState, h: &HeaderMap, f: Filter, role: &str) -> Result<Json<Value>> {
+    let admin = role == "admin";
+    let u = reader(s, h, admin).await?;
+    let c = s.store.conn.lock().await;
+    auth::require_live_session_tx(&c, &u, &time(now())?)?;
+    ledger_tx(&c, &u.user_id, f, role, Utc::now()).map(Json)
+}
+
+// Include cases opened independently by wallet reconciliation before the
+// incremental verifier has run. Deduplicate both counts and unpaid amounts.
+const REVIEW_QUEUE: &str = "WITH finance(id) AS (
+        SELECT order_id FROM token_market_reviews WHERE valid=0
+        UNION SELECT object_id FROM market_finance_reconciliation_cases
+            WHERE code='token_order_mismatch' AND status='open'
+    ), queue AS (
+        SELECT id,frozen,stuck,units FROM token_market_review_queue
+        UNION SELECT o.id,coalesce(o.payout='disputed',0),r.blocked IS NOT NULL,
+            CASE WHEN o.payout IN ('pending','disputed') THEN o.paid_units ELSE 0 END
+        FROM finance f JOIN token_market_orders o ON o.id=f.id LEFT JOIN token_market_reviews r ON r.order_id=o.id
+    )";
+
+#[cfg(test)]
+pub(super) fn inspect_ledger(
+    c: &Connection,
+    uid: &str,
+    role: &str,
+    filter: Value,
+    ts: i64,
+) -> Result<Value> {
+    ledger_tx(
+        c,
+        uid,
+        decode(&filter.to_string())?,
+        role,
+        DateTime::from_timestamp_millis(ts).unwrap(),
+    )
+}
+
+fn ledger_tx(
+    c: &Connection,
+    uid: &str,
+    f: Filter,
+    role: &str,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    let admin = role == "admin";
+    let reviewing = admin && f.review == Some(true);
+    let category = if reviewing {
+        f.review_kind.as_deref().unwrap_or("all")
+    } else {
+        "all"
+    };
+    if !matches!(
+        category,
+        "all" | "claim" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
+    ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
+    {
+        return Err(invalid("invalid review category or cursor"));
+    }
+    let day = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let month = now
+        .date_naive()
+        .with_day(1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let scope = match role {
+        "buyer" => "o.buyer=?1",
+        "seller" => "o.seller=?1",
+        _ => "?1 IS NOT NULL",
+    };
+    let projection = match role {
+        "admin" => {
+            ",'referenceId',o.reference_id,'buyer',o.buyer,'seller',o.seller,'shareId',o.share_id,'keyId',o.key_id,'attemptId',o.attempt_id,
+            'restrictions',(SELECT json_group_array(json_object('id',h.id,'kind',h.kind,'reason',h.reason,'actor',h.actor,'createdMs',h.created_ms,'reviewMs',h.review_ms)) FROM token_market_restrictions h WHERE h.order_id=o.id AND released_ms IS NULL),
+            'exception',(SELECT json_object('reason',reason,'createdMs',created_ms,'closedMs',closed_ms,'disposition',disposition) FROM token_market_exceptions WHERE order_id=o.id),
+            'claim',(SELECT json_object('reason',k.reason,'createdMs',k.created_ms,'resolution',k.resolution,'closeReason',k.close_reason) FROM token_market_claims k WHERE k.order_id=o.id)"
+        }
+        "seller" => ",'shareId',o.share_id,'payoutRestricted',o.payout='disputed','nextReviewMs',(SELECT min(review_ms) FROM token_market_restrictions WHERE order_id=o.id AND released_ms IS NULL)",
+        _ => {
+            ",'canStop',o.status='active' AND o.cancel_ms IS NULL AND o.deadline_ms>?16 AND NOT EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id AND candidate_ms IS NOT NULL),
+            'referenceId',o.reference_id,'keyId',o.key_id,'keyLabel',(SELECT k.label FROM token_market_keys k WHERE k.id=o.key_id),
+            'claim',(SELECT json_object('reason',k.reason,'createdMs',k.created_ms,'resolution',k.resolution,'closeReason',k.close_reason) FROM token_market_claims k WHERE k.order_id=o.id)"
+        }
+    };
+    let buyer_prices = if role == "seller" {
+        ""
+    } else {
+        ",'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
+           'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
+    };
+    let query=format!("{REVIEW_QUEUE} SELECT json_object('id',o.id,'model',o.model,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
+      'reason',o.reason,'supplier',o.supplier,'legacySource',o.started_ms<(SELECT started_ms FROM token_market_source_epoch),'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
+      'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
+      'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
+      'stopRule',CASE WHEN EXISTS(SELECT 1 FROM token_market_contracts WHERE order_id=o.id) THEN 2 ELSE 1 END,
+      'evidence',(SELECT json(decision_json) FROM token_market_contracts WHERE order_id=o.id),
+      'evidenceDueMs',(SELECT due_ms FROM token_market_contracts WHERE order_id=o.id),
+      'attempts',(SELECT count(*) FROM token_market_attempts a WHERE a.order_id=o.id){buyer_prices}{projection})
+      FROM token_market_orders o WHERE {scope} AND (?2 IS NULL OR o.id=?2) AND (?3 IS NULL OR o.model=?3) AND (?4 IS NULL OR o.seller=?4)
+      AND (?5 IS NULL OR o.status=?5 OR o.payout=?5) AND (?6 IS NULL OR o.reason=?6 OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND a.result=?6))
+      AND (NOT ?7 OR o.due_units>o.paid_units) AND (NOT ?8 OR (o.settlement_seq IS NOT NULL AND (NOT EXISTS(SELECT 1 FROM token_market_verified_orders v WHERE v.id=o.id) OR EXISTS(SELECT 1 FROM token_market_reviews WHERE order_id=o.id AND valid=0) OR
+         EXISTS(SELECT 1 FROM market_finance_reconciliation_cases x WHERE x.code='token_order_mismatch' AND x.object_id=o.id AND x.status='open'))))
+      AND (NOT ?10 OR EXISTS(SELECT 1 FROM token_market_claims k WHERE k.order_id=o.id AND k.resolved_ms IS NULL))
+      AND (?11 IS NULL OR o.key_id=?11)
+      AND ?16 IS NOT NULL
+      AND (NOT ?12 OR CASE ?15
+       WHEN 'claim' THEN o.id IN (SELECT order_id FROM token_market_claims WHERE resolved_ms IS NULL)
+       WHEN 'frozen' THEN o.payout='disputed'
+       WHEN 'blocked' THEN o.id IN (SELECT order_id FROM token_market_reviews WHERE blocked IS NOT NULL)
+       WHEN 'evidence' THEN o.id IN (SELECT order_id FROM token_market_exceptions WHERE closed_ms IS NULL)
+       WHEN 'finance' THEN o.id IN (SELECT id FROM finance)
+       WHEN 'resolved' THEN o.id IN (SELECT order_id FROM token_market_claims WHERE resolved_ms IS NOT NULL
+          UNION SELECT order_id FROM token_market_exceptions WHERE closed_ms IS NOT NULL
+          UNION SELECT order_id FROM token_market_restrictions WHERE released_ms IS NOT NULL)
+          AND o.id NOT IN (SELECT id FROM queue)
+       ELSE o.id IN (SELECT id FROM queue) END)
+      AND (?13 IS NULL OR (coalesce(o.unlock_ms,o.started_ms),o.id)>(?13,?14))
+      ORDER BY CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id LIMIT 51 OFFSET ?9");
+    let mut rows = if f.summary_only == Some(true) {
+        Vec::new()
+    } else {
+        list(
+            c,
+            &query,
+            params![
+                uid,
+                f.id,
+                f.model,
+                f.seller.filter(|_| admin),
+                f.status,
+                f.reason,
+                f.shortfall.unwrap_or(false),
+                admin && f.mismatch.unwrap_or(false),
+                f.offset.unwrap_or(0).clamp(0, 1_000_000),
+                f.claimed.unwrap_or(false),
+                // A seller never learns which key bought the request.
+                f.key.filter(|_| role != "seller"),
+                reviewing,
+                f.cursor_ms.filter(|_| reviewing),
+                f.cursor_id,
+                category,
+                now.timestamp_millis()
+            ],
+        )?
+    };
+    let more = rows.len() > 50;
+    rows.truncate(50);
+    let mut slots = None;
+    if role == "buyer" {
+        let pending: i64 = c.query_row(
+            "SELECT count(*) FROM token_market_claims WHERE buyer=?1 AND resolved_ms IS NULL",
+            params![uid],
+            |r| r.get(0),
+        )?;
+        let remaining = (billing::OPEN_CLAIMS - pending).max(0);
+        slots = Some(remaining);
+        for r in &mut rows {
+            r["allowedActions"] = review::buyer_actions(r, now.timestamp_millis(), remaining);
+        }
+    }
+    if admin {
+        for r in &mut rows {
+            if let Some(id) = r["id"].as_str() {
+                let state = review::admin_state(c, id)?;
+                let events=list(c,"SELECT json_object('action',action,'at',created_ms,'actor',actor,'details',json(details_json))
+                    FROM token_market_audit WHERE subject=?1 AND action IN
+                    ('restrict','claim','review','repair_claim','usage_exception','resolve_exception','credited','refunded')
+                    ORDER BY seq DESC LIMIT 30",params![id])?;
+                if let (Some(row), Value::Object(fields)) = (r.as_object_mut(), state) {
+                    row.extend(fields)
+                }
+                r["reviewHistory"] = json!(events);
+            }
+            r["trace"]=json!(list(c,"SELECT json_object('id',id,'seller',seller,'shareId',share_id,'result',result,'http',http_status,
+                'scheduleRevision',schedule_revision,'windowStartMs',window_start_ms,'windowEndMs',window_end_ms,'permitDeadlineMs',permit_deadline_ms,'orderDeadlineMs',order_deadline_ms,
+                'startedMs',started_ms,'permitMs',permit_ms,'dispatchedMs',dispatched_ms,'outputMs',output_ms,'finishedMs',finished_ms,'revision',usage_revision,
+                'supplier',coalesce(json_extract(binding,'$.admission.supplier'),json_extract(binding,'$.providerType')),'verification',json_extract(binding,'$.admission.verification'),'admissionVersion',admission_version,'decision',json(decision_json),
+                'effect',effect,'retrySafe',retry_safe,'retryAtMs',nullif(retry_at_ms,9223372036854775807))
+                FROM token_market_attempts WHERE order_id=?1 ORDER BY position",params![r["id"].as_str()])?)
+        }
+    }
+    let summary = summary_tx(c, role, uid, day / 86400000, month / 86400000)?;
+    let mut data = json!({"items":rows,"hasMore":more,"summary":summary});
+    if role == "buyer" {
+        data["claimSlots"] = json!(slots);
+        data["wallet"] = json!(crate::market_wallet::wallet_snapshot_tx(c, uid)?)
+    }
+    if admin {
+        data["events"]=json!(list(c,"SELECT json_object('at',created_ms,'actor',actor,'action',action,'subject',subject,'details',json(details_json))
+            FROM token_market_audit WHERE action!='settle' AND action!='credited' ORDER BY seq DESC LIMIT 50",[])?);
+        data["blocks"] = json!(list(
+            c,
+            "SELECT json_object('kind',kind,'subject',subject,'reason',reason) FROM token_market_blocks",
+            []
+        )?);
+        data["circuits"] = json!(list(
+            c,
+            "SELECT json_object('scope',scope,'until',until_ms,'reason',reason,'failures',failures)
+            FROM token_market_circuits WHERE failures>0 ORDER BY touched_ms DESC LIMIT 100",
+            []
+        )?);
+        data["alerts"]=json!(list(c,"SELECT json_object('code',code,'subject',object_id) FROM market_finance_reconciliation_cases
+            WHERE status='open' AND code LIKE 'token_order_%' LIMIT 100",[])?);
+        if f.review == Some(true) {
+            let stats:String=c.query_row(&format!("{REVIEW_QUEUE} SELECT json_object('count',count(*),'restricted',coalesce(sum(frozen),0),'blocked',coalesce(sum(stuck),0),
+               'evidence',(SELECT count(*) FROM token_market_exceptions WHERE closed_ms IS NULL),
+               'overdue',(SELECT count(DISTINCT order_id) FROM token_market_restrictions WHERE released_ms IS NULL AND review_ms<=?1),
+               'finance',(SELECT count(*) FROM finance),
+               'units',cast(coalesce(sum(units),0) as text)) FROM queue"),params![now.timestamp_millis()],|r|r.get(0))?;
+            data["review"] = decode(&stats)?;
+        }
+        data["openClaims"] = c.query_row(
+            "SELECT count(*) FROM token_market_claims WHERE resolved_ms IS NULL",
+            [],
+            |r| Ok(json!(r.get::<_, i64>(0)?)),
+        )?;
+    }
+    Ok(data)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Settings {
+    enabled: bool,
+    /// Coefficient of each provider type, in millionths of the list price.
+    suppliers: BTreeMap<String, i64>,
+    revision: i64,
+    products: Vec<Product>,
+    rights_confirmed: bool,
+    #[serde(default)]
+    operation_id: Option<Uuid>,
+    #[serde(default)]
+    verifications: Vec<admission::Decision>,
+    #[serde(default)]
+    price_stamp: Option<String>,
+}
+
+async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    reader(&s, &h, true).await?;
+    let network = Snapshot::new(&s).await;
+    let c = s.store.conn.lock().await;
+    let ts = now();
+    let mut value = policy(&c, &s, &network, ts)?;
+    value["products"] = json!(supply::products(&c)?);
+    value["suppliers"] = json!(supply::suppliers(&c)?);
+    value["priceKeys"] = json!(
+        s.store
+            .pricing_catalog()
+            .effective_models(ts / 1000)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+    );
+    value["providerTypes"] = json!(admission::suppliers());
+    Ok(Json(value))
+}
+fn validate(config: &Settings) -> Result<()> {
+    let mut unique = std::collections::HashSet::new();
+    let priced = |ppm: &i64| (1..=100_000_000).contains(ppm);
+    if config.products.len() > 100
+        || config.suppliers.len() > 50
+        || config.suppliers.iter().any(|(id, ppm)| {
+            id.is_empty()
+                || id.len() > 100
+                || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || !priced(ppm)
+        })
+    {
+        return Err(invalid("invalid supplier price or product count"));
+    }
+    for p in &config.products {
+        if p.model.len() > 200
+            || p.model.contains(char::is_whitespace)
+            || p.sources.is_empty()
+            || p.sources.iter().any(|(id, own)| {
+                !config.suppliers.contains_key(id) || own.as_ref().is_some_and(|v| !priced(v))
+            })
+            || !crate::share_value_pricing::valid_model_key(&p.model)
+            || !unique.insert(&p.model)
+            || !crate::share_value_pricing::valid_model_key(&p.price_key)
+        {
+            return Err(invalid(
+                "unique product, exact price key and priced suppliers required",
+            ));
+        }
+    }
+    Ok(())
+}
+/// Compare the actual relevant tariffs, including scheduled price changes.
+/// Busy pools and ordinary heartbeat updates cannot invalidate a draft.
+fn price_stamp(
+    c: &Connection,
+    store: &crate::store::AppStore,
+    cfg: &Settings,
+    ts: i64,
+) -> Result<String> {
+    let mut entries = BTreeMap::new();
+    for p in &cfg.products {
+        let mut p = p.clone();
+        p.rates = cfg.suppliers.clone();
+        let value = supply::terms(c, store, &p, ts)
+            .ok()
+            .map(|v| json!([v.price, v.commission_bps, v.commission_version]));
+        entries.insert(p.model, json!([p.price_key, p.sources, value]));
+    }
+    Ok(hash(encode(&(&cfg.suppliers, entries))?))
+}
+async fn preview(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(mut cfg): Json<Settings>,
+) -> Result<Json<Value>> {
+    reader(&s, &h, true).await?;
+    validate(&cfg)?;
+    let before = Snapshot::new(&s).await;
+    let network = before.fork_preview();
+    let c = s.store.conn.lock().await;
+    let ts = now();
+    let data = crate::store::matching_shares(&c, None, None)?;
+    let live = supply::products(&c)?;
+    let stamp = price_stamp(&c, &s.store, &cfg, ts)?;
+    for p in &mut cfg.products {
+        p.rates = cfg.suppliers.clone();
+    }
+    admission::Batch {
+        store: &s.store,
+        products: &cfg.products,
+        decisions: &cfg.verifications,
+        ts,
+    }
+    .apply(&c, &network, None)?;
+    let mut rows = Vec::new();
+    let mut removed = Vec::new();
+    for product in cfg.products {
+        let previous = live.iter().find(|p| p.model == product.model);
+        // Source removal is an impact too, including the case where a
+        // different supplier still serves this model at the same price.
+        if let Some(old) = previous {
+            for (id, one) in old
+                .by_supplier()
+                .filter(|(id, _)| !product.sources.contains_key(*id))
+            {
+                let prior =
+                    supply::evaluate(&c, &s.store, &before, &data, &one, ts, supply::View::Manage)?;
+                let lost = prior.rows.iter().filter(|r| r["matched"] == true).count();
+                removed.push(json!({"model":product.model,"supplier":id,"removed":true,"actualReady":0,"ready":0,
+                "impact":{"added":0,"sellers":0,"pools":0,"lost":lost,"beforeReady":prior.pools,"afterReady":0}}));
+            }
+        }
+        for (supplier, product) in product.by_supplier() {
+            let projection = supply::evaluate(
+                &c,
+                &s.store,
+                &network,
+                &data,
+                &product,
+                ts,
+                supply::View::Manage,
+            )?;
+            let old = previous
+                .and_then(|p| {
+                    p.by_supplier()
+                        .find(|(id, _)| *id == supplier)
+                        .map(|(_, p)| p)
+                })
+                .unwrap_or_else(|| {
+                    let mut p = product.clone();
+                    p.sources.clear();
+                    p.enabled = false;
+                    p
+                });
+            let prior =
+                supply::evaluate(&c, &s.store, &before, &data, &old, ts, supply::View::Manage)?;
+            rows.push(json!({"priceStamp":stamp,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
+            "authorized":projection.authorized,"outsideSchedule":projection.outside_schedule,"ready":projection.pools}));
+        }
+    }
+    Ok(Json(json!({"items":rows,"removed":removed})))
+}
+
+async fn update(
+    State(state): State<ServerState>,
+    h: HeaderMap,
+    Json(mut config): Json<Settings>,
+) -> Result<Json<Value>> {
+    let actor = auth::write_owner_session(&state, &h).await?;
+    validate(&config)?;
+    let network = Snapshot::new(&state).await;
+    let c = state.store.conn.lock().await;
+    let ts = now();
+    let operation = config.operation_id.map(|op| op.to_string());
+    let digest = hash(encode(&config)?);
+    let revision = atomic(&c, |c| {
+        auth::require_live_session_tx(c, &actor, &time(ts)?)?;
+        if let Some(op) = &operation
+            && let Some(revision) = receipt(c, op, &actor.user_id, &digest)?
+        {
+            return Ok(revision);
+        }
+        if !config.verifications.is_empty() && (operation.is_none() || !config.rights_confirmed) {
+            return Err(invalid(
+                "verification requires operation and explicit rights confirmation",
+            ));
+        }
+        if (!config.verifications.is_empty() || config.price_stamp.is_some())
+            && config.price_stamp.as_ref() != Some(&price_stamp(c, &state.store, &config, ts)?)
+        {
+            return Err(AppError::Conflict(
+                "preview current market prices before publishing".into(),
+            ));
+        }
+        let current = supply::products(c)?;
+        let old = supply::suppliers(c)?;
+        if config
+            .suppliers
+            .keys()
+            .any(|k| !old.contains_key(k) && !admission::suppliers().contains(&k.as_str()))
+        {
+            return Err(invalid("unsupported supplier"));
+        }
+        if current
+            .iter()
+            .any(|old| !config.products.iter().any(|p| p.model == old.model))
+        {
+            return Err(invalid(
+                "disable old products before introducing new model IDs; history must be retained",
+            ));
+        }
+        let rev = config
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("invalid revision"))?;
+        if c.execute(
+            "UPDATE token_market_settings SET enabled=?1,revision=?2 WHERE id=1 AND revision=?3",
+            params![config.enabled, rev, config.revision],
+        )? != 1
+        {
+            return Err(AppError::Conflict(
+                "settings changed, refresh required".into(),
+            ));
+        }
+        if config.enabled && (!config.rights_confirmed || !network.open(c, &state.store)?) {
+            return Err(AppError::Conflict(
+                "market identity conflict, financial pause or supply permission not confirmed"
+                    .into(),
+            ));
+        }
+        c.execute("DELETE FROM token_market_suppliers", [])?;
+        for (id, ppm) in &config.suppliers {
+            c.execute(
+                "INSERT INTO token_market_suppliers VALUES(?1,?2)",
+                params![id, ppm],
+            )?;
+        }
+        for p in &mut config.products {
+            p.rates = config.suppliers.clone();
+            if (p.enabled
+                || !current.iter().any(|old| {
+                    old.model == p.model && old.sources == p.sources && old.price_key == p.price_key
+                }))
+                && (config.enabled
+                    || !current.iter().any(|old| {
+                        old.enabled
+                            && old.model == p.model
+                            && old.price_key == p.price_key
+                            && old.sources == p.sources
+                    }))
+            {
+                supply::terms(c, &state.store, p, ts)?;
+            }
+            c.execute("INSERT INTO token_market_products(model,price_key,enabled,sources_json,revision) VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(model) DO UPDATE SET price_key=?2,enabled=?3,sources_json=?4,revision=?5",
+                params![p.model,p.price_key,p.enabled,encode(&p.sources)?,rev])?;
+        }
+        if let Some(op) = &operation {
+            admission::Batch {
+                store: &state.store,
+                products: &config.products,
+                decisions: &config.verifications,
+                ts,
+            }
+            .apply(c, &network, Some((&actor.user_id, op)))?;
+            record(c, op, &actor.user_id, &digest, rev, ts)?;
+        }
+        // Private evidence and notes belong only in the restricted history.
+        config.verifications.clear();
+        audit(c, &actor.user_id, "settings", "market", json!(config), ts)?;
+        Ok(rev)
+    })?;
+    drop(c);
+    *state.store.token_market_catalog.lock().await = None;
+    Ok(Json(json!({"ok":true,"revision":revision})))
+}
+
+fn receipt(c: &Connection, op: &str, actor: &str, digest: &str) -> Result<Option<i64>> {
+    let old=c.query_row("SELECT revision,actor=?2 AND digest=?3 FROM token_market_admission_changes WHERE operation=?1",params![op,actor,digest],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?))).optional()?;
+    match old {
+        Some((_, false)) => Err(AppError::Conflict("operation already used".into())),
+        _ => Ok(old.map(|v| v.0)),
+    }
+}
+fn record(c: &Connection, op: &str, actor: &str, digest: &str, rev: i64, ts: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO token_market_admission_changes VALUES(?1,?2,?3,?4,?5)",
+        params![op, actor, digest, rev, ts],
+    )?;
+    Ok(())
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Revoke {
+    share_id: String,
+    expected_version: i64,
+    operation_id: Uuid,
+}
+async fn revoke(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(d): Json<Revoke>,
+) -> Result<Json<Value>> {
+    let actor = auth::write_owner_session(&s, &h).await?;
+    let op = d.operation_id.to_string();
+    let digest = hash(encode(&d)?);
+    let c = s.store.conn.lock().await;
+    let ts = now();
+    let revision = atomic(&c, |c| {
+        auth::require_live_session_tx(c, &actor, &time(ts)?)?;
+        if let Some(rev) = receipt(c, &op, &actor.user_id, &digest)? {
+            return Ok(rev);
+        }
+        if c.execute("UPDATE token_market_verifications SET retired_ms=?3,reason='revoked' WHERE share_id=?1 AND id=?2 AND retired_ms IS NULL",params![d.share_id,d.expected_version,ts])?!=1{return Err(AppError::Conflict("verification changed".into()))}
+        let rev = c.query_row(
+            "UPDATE token_market_settings SET revision=revision+1 WHERE id=1 RETURNING revision",
+            [],
+            |r| r.get(0),
+        )?;
+        record(c, &op, &actor.user_id, &digest, rev, ts)?;
+        audit(
+            c,
+            &actor.user_id,
+            "revoke_source",
+            &d.share_id,
+            json!({"version":d.expected_version,"operation":op}),
+            ts,
+        )?;
+        Ok(rev)
+    })?;
+    drop(c);
+    *s.store.token_market_catalog.lock().await = None;
+    Ok(Json(json!({"ok":true,"revision":revision})))
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    #[serde(rename = "operationId")]
+    operation: Option<Uuid>,
+    #[serde(rename = "expectedRevision")]
+    revision: Option<i64>,
+    #[serde(rename = "holdId")]
+    hold: Option<String>,
+    action: String,
+    subject: String,
+    kind: Option<String>,
+    reason: String,
+}
+async fn action(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(a): Json<Action>,
+) -> Result<Json<Value>> {
+    let u = auth::write_owner_session(&s, &h).await?;
+    if a.subject.is_empty()
+        || a.subject.len() > 512
+        || a.reason.trim().is_empty()
+        || a.reason.chars().count() > 500
+    {
+        return Err(invalid("subject and reason required"));
+    }
+    let c = s.store.conn.lock().await;
+    let response = atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &u, &time(ts)?)?;
+        match a.action.as_str(){
+            "disputed"|"refunded"|"pending"|"risk_hold"|"dismiss_claim"|"resolve_exception"=>return review::operate(c,&u.user_id,&a.subject,&a.action,&a.reason,a.hold.as_deref(),a.operation,a.revision,ts),
+            "block"|"unblock" if matches!(a.kind.as_deref(),Some("seller"|"buyer"|"share"))=>{
+                if a.action=="block"{c.execute("INSERT INTO token_market_blocks VALUES(?1,?2,?3) ON CONFLICT(kind,subject) DO UPDATE SET reason=?3",params![a.kind,a.subject,a.reason])?;}
+                else{c.execute("DELETE FROM token_market_blocks WHERE kind=?1 AND subject=?2",params![a.kind,a.subject])?;}
+            }
+            "restore_model"=>{
+                if c.execute("UPDATE token_market_circuits SET until_ms=?2,touched_ms=?2 WHERE scope=?1 AND reason='model_denied' AND probe IS NULL",params![a.subject,ts])?==0{return Err(invalid("not a denied model"))}
+            }
+            _=>return Err(invalid("unknown market operation"))
+        }
+        audit(c, &u.user_id, &a.action, &a.subject, json!(a), ts)?;
+        Ok(json!({"ok":true}))
+    })?;
+    Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hourly_windows_keep_busy_and_missing_samples_separate() {
+        let c = crate::test_support::database().unwrap();
+        let ts = now();
+        let m = ts / 60000;
+        c.execute("INSERT INTO token_market_availability VALUES(?1,'m','s',0,1),(?2,'m','s',1,1),(?3,'m','s',0,0),(?4,'m','s',0,1)",params![m,m-1,m-2,m-60]).unwrap();
+        let h = hours(&c, "m", "s", ts).unwrap();
+        assert!(h[0].is_none());
+        let busy = h[22].as_ref().unwrap();
+        assert_eq!((busy.ready, busy.busy, busy.samples), (0, 1, 1));
+        let mixed = h[23].as_ref().unwrap();
+        assert_eq!((mixed.ready, mixed.busy, mixed.samples), (1, 1, 3));
+        c.execute("WITH RECURSIVE minutes(t) AS (SELECT ?1-1439 UNION ALL SELECT t+1 FROM minutes WHERE t<?1)
+            INSERT INTO token_market_availability SELECT t,'m','busy',0,1 FROM minutes",params![m]).unwrap();
+        let full = hours(&c, "m", "busy", ts).unwrap();
+        assert_eq!(full.len(), 24);
+        assert!(full.iter().all(|h| {
+            h.as_ref()
+                .is_some_and(|h| h.samples == 60 && h.busy == 60 && h.ready == 0)
+        }));
+    }
+}
