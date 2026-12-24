@@ -72,7 +72,7 @@ impl StateView {
     }
     pub(super) fn reason(&self, ts: i64) -> Option<&'static str> {
         if self.expiry <= ts {
-            return Some("grant_limit");
+            return Some("grant_expired");
         }
         if let Some(reason) = self.problem {
             return Some(reason);
@@ -618,6 +618,10 @@ mod tests {
             read_at(&share, AT + 1000).reason(AT + 1000),
             Some("schedule_ended")
         );
+        // A listing past its end says so, whatever its hours are.
+        let end = std::mem::replace(&mut share.expires_at, time(AT).unwrap());
+        assert_eq!(read_at(&share, AT).reason(AT), Some("grant_expired"));
+        share.expires_at = end;
         share.config_revision += 1;
         assert_eq!(read_at(&share, AT).window(AT), Some(w));
         share.capacity_pool_id = "changed".into();

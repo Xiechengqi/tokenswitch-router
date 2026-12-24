@@ -168,6 +168,7 @@ try {
     windows: Array.from({ length: 24 }, () => ({ ready: 30, busy: 30, samples: 60 })),
   });
   const expiry = Date.now() + 86_400_000;
+  let ended = false;
   await page.route("**/*", async (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const json = (value) => route.fulfill({ json: value });
@@ -378,8 +379,8 @@ try {
             name: "Fixture",
             model: "fixture",api:"responses",supplier:"codex_oauth",quote:"fixture",eligible:true,selected:scheduled,coefficientPpm:100000,
             providerType: "codex_oauth",
-            reason: scheduled ? "schedule_waiting" : listed ? "syncing" : "eligible",
-            policy: scheduled ? listed.policy : undefined,
+            reason: ended ? "grant_expired" : scheduled ? "schedule_waiting" : listed ? "syncing" : "eligible",
+            policy: ended ? { ...listed.policy, expiresAt: Date.now() - 60000 } : scheduled ? listed.policy : undefined,
             available: true,
             authorized: scheduled,
             defaultExpiresAt: expiry,
@@ -691,9 +692,20 @@ try {
   await page.getByLabel("并发", { exact: true }).fill("3");
   await page.keyboard.press("Escape");
   await connection.getByText(/额度\s*不限 · 并发\s*3/).waitFor();
+  // The end of a listing is spelled out, and never blocks on a hidden rule.
+  const ends = connection.getByRole("group", { name: "自动下架", exact: true });
+  await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
+  await connection.getByText(/ 自动下架$/).waitFor();
+  await ends.getByRole("button", { name: "不自动下架" }).click();
+  await connection.getByText("一直接单，直到你手动下架").waitFor();
+  await ends.getByRole("button", { name: "指定时间" }).click();
+  await connection.getByLabel("自动下架时间").fill("2001-01-01T00:00");
+  await connection.getByText("请选择晚于现在的时间").waitFor();
+  assert.equal(await connection.getByRole("button", { name: "一键挂售" }).isDisabled(), true);
+  await ends.getByRole("button", { name: "24 小时后" }).click();
   await connection.getByRole("button", { name: /每天夜间/ }).click();
   await connection.getByText("结束 · 次日").waitFor();
-  await connection.getByText(/本次授权仅覆盖/).waitFor();
+  await connection.getByText(/自动下架前只有 1 个时段/).waitFor();
   await connection.getByRole("button", { name: "按时段挂售" }).click();
   await page.getByText("同步中", { exact: true }).waitFor();
   assert.deepEqual(listed.policy, { parallelLimit: 3, tokenPeriod: "lifetime", expiresAt: expiry });
@@ -712,6 +724,20 @@ try {
   await connection.waitFor({ state: "hidden" });
   assert.deepEqual(hours.scheduleEdit, { expectedScheduleRevision: 2, plan: { mode: "always" } });
   assert.equal(hours.policy, undefined);
+  // An ended listing says why, and can be listed again without other edits.
+  const first = listed;
+  ended = true;
+  await page.reload();
+  await page.getByText("已自动下架", { exact: true }).waitFor();
+  await button("重新挂售").click();
+  await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
+  await connection.getByRole("button", { name: "重新挂售", exact: true }).click();
+  await connection.waitFor({ state: "hidden" });
+  assert.equal(listed.policy.expiresAt, expiry);
+  assert.equal(listed.selected.length, 1);
+  ended = false;
+  listed = first;
+  await page.reload();
   await button("收益明细").click();
   assert.equal(await button("收益明细").getAttribute("aria-pressed"), "true");
   assert.equal(new URL(page.url()).searchParams.get("view"), "selling");

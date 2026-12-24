@@ -11,9 +11,10 @@ import {
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
+import { CalendarClock, Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleEditor, ScheduleLine, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
+import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
@@ -113,13 +114,16 @@ export function supplyState(w: Words, reason: string): State {
     },
     grant_expired: {
       tone: "warn",
-      label: w("授权已到期", "Grant expired"),
-      fix: w("请更新授权期限或下架。", "Renew the grant or unlist."),
+      label: w("已自动下架", "Ended"),
+      fix: w(
+        "到了设定的下架时间，重新挂售即可继续接单。",
+        "The listing reached its end time. List it again to resume.",
+      ),
     },
     grant_limit: {
       tone: "warn",
-      label: w("额度用尽或到期", "Used up or expired"),
-      fix: w("提高额度或延长期限后继续接单。", "Raise the limit or extend the expiry to resume."),
+      label: w("挂售额度用完", "Limit used up"),
+      fix: w("提高额度，或等额度周期重置后自动恢复。", "Raise the limit, or wait for its window to reset."),
     },
     quota: { tone: "warn", label: w("账号额度用尽", "Account quota used up") },
     provider_unavailable: {
@@ -251,15 +255,10 @@ function lead(list: Supply[]) {
     return at < 0 ? ORDER.length : at;
   };
   const first = [...list].sort((a, b) => Number(!!b.selected) - Number(!!a.selected) || rank(a) - rank(b))[0];
-  const waiting = [
-    "eligible",
-    "market_waiting",
-    "model_mismatch",
-    "binding_missing",
-    "verification_required",
-  ];
+  const waiting = ["eligible", "market_waiting", "model_mismatch", "binding_missing", "verification_required"];
   if (first.authorized && !first.selected && waiting.includes(first.reason)) {
-    if (first.schedule?.ended) return { ...first, reason: "listing_ended" };
+    const ended = first.schedule?.ended;
+    if (ended) return { ...first, reason: ended.reason === "expired" ? "grant_expired" : "listing_ended" };
     if (first.schedule?.confirmed) return { ...first, reason: "no_selected_offer" };
   }
   return first;
@@ -288,7 +287,6 @@ function limitText(w: Words, p?: ShareUserPolicy) {
   const period = p?.tokenPeriod ?? "lifetime";
   return amount + (period === "lifetime" ? "" : " · " + periodNames(w)[period]);
 }
-const untilText = (w: Words, ms?: number) => (ms ? date(ms) : w("跟随 Share", "With the Share"));
 
 type Draft = {
   usd: boolean;
@@ -297,13 +295,11 @@ type Draft = {
   amount: string;
   period: ShareTokenPeriod;
   parallel: string;
-  expires: string;
+  end: End;
 };
-const localInput = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
 function draftOf(s: Supply): Draft {
   const p = s.policy;
-  const expires = p ? p.expiresAt : s.defaultExpiresAt;
   return {
     usd: !!p?.valueQuota,
     used: "",
@@ -311,7 +307,7 @@ function draftOf(s: Supply): Draft {
     amount: p?.valueQuota ? microsToUsdInput(p.valueQuota.limitUsdMicros) : tokensToMillionsInput(p?.tokenLimit),
     period: p?.tokenPeriod ?? "lifetime",
     parallel: p ? String(p.parallelLimit ?? "") : "1",
-    expires: expires ? localInput(expires) : "",
+    end: endOf(s),
   };
 }
 
@@ -322,17 +318,8 @@ function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
   const parallel = d.parallel ? Number(d.parallel) : undefined;
   if (value ? !value.ok : d.amount && !validTokenMillionsInput(d.amount)) return null;
   if (parallel !== undefined && (!Number.isInteger(parallel) || parallel < 1 || parallel > 10000)) return null;
-  const initial = draftOf(s);
-  // An untouched time keeps its seconds.
-  const expiresAt =
-    d.expires === initial.expires
-      ? s.policy
-        ? s.policy.expiresAt
-        : s.defaultExpiresAt
-      : d.expires
-        ? Date.parse(d.expires)
-        : undefined;
-  if (expiresAt != null && !(expiresAt > (s.serverNowMs ?? Date.now()))) return null;
+  const expiresAt = endMs(s, d.end);
+  if (expiresAt === null) return null;
   return {
     ...s.policy,
     valueQuota:
@@ -443,7 +430,7 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
           {w("请输入大于零的数字，最多六位小数。", "Enter a number above zero with up to six decimals.")}
         </p>
       ) : null}
-      <div className="grid min-w-0 grid-cols-[minmax(0,5rem)_minmax(0,1fr)] gap-2">
+      <div className="grid min-w-0">
         <label className={label}>
           {w("并发", "Parallel")}
           <input
@@ -456,17 +443,73 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
             onChange={(e) => set({ ...draft, parallel: e.target.value })}
           />
         </label>
-        <label className={label}>
-          {w("到期，留空跟随 Share", "Expiry, blank follows the Share")}
-          <input
-            type="datetime-local"
-            className={field + " w-full"}
-            value={draft.expires}
-            onChange={(e) => set({ ...draft, expires: e.target.value })}
-          />
-        </label>
       </div>
     </div>
+  );
+}
+
+/** When the listing ends by itself, with the result spelled out. */
+function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void }) {
+  const w = useWords();
+  const at = endMs(s, end);
+  const reason = suggestionText(w, s);
+  const last = s.shareExpiresAt;
+  // Far-off Share dates stand for "permanent".
+  const shareEnd = last && last < Date.now() + 5 * 365 * 86400000 ? date(last) : "";
+  const modes = [
+    ...(reason ? [["auto", reason] as const] : []),
+    ["never", w("不自动下架", "Keep listed")] as const,
+    ["at", w("指定时间", "Pick a time")] as const,
+  ];
+  return (
+    <DetailRow
+      icon={CalendarClock}
+      title={
+        at
+          ? date(at) + w(" 自动下架", " · ends automatically")
+          : at === null
+            ? w("选择自动下架时间", "Pick an end time")
+            : w("不自动下架", "Stays listed")
+      }
+      hint={
+        at
+          ? inText(w, at - (s.serverNowMs ?? Date.now())) +
+            w("停止接新单，进行中的请求照常完成", " new orders stop. Running requests finish")
+          : at === null
+            ? w("请选择晚于现在的时间", "It must be in the future")
+            : shareEnd
+              ? w("一直接单，直到你下架或 Share 到期（", "Until you unlist or the Share expires (") +
+                shareEnd +
+                w("）", ")")
+              : w("一直接单，直到你手动下架", "Until you unlist it")
+      }
+    >
+      <div className="grid min-w-0 gap-2">
+        <div role="group" aria-label={w("自动下架", "Listing end")} className="flex min-w-0 flex-wrap gap-1">
+          {modes.map(([mode, text]) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={end.mode === mode}
+              className={tab(end.mode === mode) + " grow justify-center !px-2"}
+              onClick={() => set({ ...end, mode })}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+        {end.mode === "at" ? (
+          <input
+            type="datetime-local"
+            aria-label={w("自动下架时间", "End time")}
+            aria-invalid={at === null}
+            className={field + " w-full"}
+            value={end.at}
+            onChange={(e) => set({ mode: "at", at: e.target.value })}
+          />
+        ) : null}
+      </div>
+    </DetailRow>
   );
 }
 
@@ -534,7 +577,8 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
   for (const x of list) {
     if (!x.model) continue;
     const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason).label : "");
-    const until = x.cooldownUntil && list.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : "";
+    const until =
+      x.cooldownUntil && list.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : "";
     const note = why ? why + until : "";
     const id = JSON.stringify([x.model, note]);
     const chip = chips.get(id) ?? { model: x.model, apis: [], note };
@@ -595,8 +639,8 @@ function Remaining({ s, email, version }: { s: Supply; email: string; version: n
       {left > 0 && remainingMs > 0 && remainingMs <= 86400000 ? (
         <p className="text-xs text-amber-800">
           {w(
-            "当前授权或额度窗口将在 24 小时内结束，仍有剩余额度。",
-            "The grant or quota window ends within 24 hours with unused quota.",
+            "24 小时内将下架或重置额度，仍有额度没卖完。",
+            "The listing ends or its quota resets within 24 hours, with quota unsold.",
           )}
         </p>
       ) : null}
@@ -672,7 +716,7 @@ function ListedCard({
           [w("待到账", "Pending"), totals ? money(sum(totals, "pendingUnits")) : "—"],
           [w("额度", "Limit"), limitText(w, s.policy)],
           [w("并发", "Parallel"), s.policy?.parallelLimit ?? w("不限", "No limit")],
-          [w("到期", "Until"), untilText(w, s.policy?.expiresAt)],
+          [w("自动下架", "Ends"), s.policy?.expiresAt ? date(s.policy.expiresAt) : w("不自动", "Never")],
         ].map(([k, v]) => (
           <React.Fragment key={k}>
             <dt className="text-slate-600">{k}</dt>
@@ -704,9 +748,11 @@ function ListedCard({
         >
           {s.needsConsent
             ? w("重新授权", "Confirm again")
-            : s.reason === "schedule_ended"
-              ? w("重新设置", "Reschedule")
-              : w("挂售设置", "Listing settings")}
+            : s.reason === "grant_expired"
+              ? w("重新挂售", "List again")
+              : s.reason === "schedule_ended"
+                ? w("重新设置", "Reschedule")
+                : w("挂售设置", "Listing settings")}
         </Button>
         <Button
           className="h-9"
@@ -954,7 +1000,10 @@ export function Selling({
         if (e instanceof Error && e.message.includes("schedule_no_coverage")) {
           reload();
           throw Error(
-            w("到期前没有可用时段，请调整时间或到期日。", "No window before expiry. Change the hours or expiry."),
+            w(
+              "自动下架前没有可用时段，请调整时段或下架时间。",
+              "No window before the listing ends. Change the hours or the end.",
+            ),
           );
         }
         throw e;
@@ -1143,8 +1192,8 @@ export function Selling({
             </li>
             <li>
               {w(
-                "默认挂售到上游额度重置，最晚到订阅或 Share 到期。",
-                "Listings default to the upstream quota reset, and end by the subscription or Share expiry.",
+                "默认只卖本期额度，上游额度重置时自动下架。想一直卖，可在挂售设置中选「不自动下架」。",
+                "By default a listing sells this quota period and ends at the upstream reset. Choose “Keep listed” to go on.",
               )}
             </li>
           </ul>
@@ -1196,6 +1245,8 @@ function Limits({
   const [confirmed, confirm] = React.useState(false);
   const [draft, set] = React.useState(() => draftOf(s));
   const policy = policyOf(s, draft);
+  // The end has its own row, so a bad date never hides the limits.
+  const terms = policyOf(s, { ...draft, end: { mode: "never", at: "" } });
   const schedule = useSchedule(s.shareId, s.schedule, s.serverNowMs ?? Date.now(), policy?.expiresAt, !remove);
   const different = JSON.stringify(draft) !== JSON.stringify(draftOf(s));
   // Keep the exact displayed quotes until the seller closes or confirms.
@@ -1204,7 +1255,7 @@ function Limits({
   const initial = offers.filter((r) => !s.authorized || r.selected).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
-  const [terms, openTerms] = React.useState(false);
+  const [editing, edit] = React.useState(false);
   const choices = offers
     .filter((r) => chosen.includes(targetId(r)))
     .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
@@ -1216,7 +1267,9 @@ function Limits({
     s.schedule?.listedScope?.filter(
       (t) => !offers.some((r) => r.selected && t.api === r.api && t.model === r.model && t.supplier === r.supplier),
     ) ?? [];
-  const combined = !s.authorized || !!s.needsConsent || different || changed;
+  // An ended listing is confirmed again even when nothing was edited.
+  const expired = s.authorized && !!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now());
+  const combined = !s.authorized || !!s.needsConsent || expired || different || changed;
   const disabled =
     (combined && ((!choices.length && !preserve) || !policy)) ||
     !schedule.valid ||
@@ -1231,7 +1284,9 @@ function Limits({
             : w("下架这个 Share？", "Unlist this Share?")
           : s.needsConsent
             ? w("重新授权", "Confirm again")
-            : w("挂售设置", "Listing settings")
+            : expired
+              ? w("重新挂售", "List again")
+              : w("挂售设置", "Listing settings")
       }
       subtitle={s.subdomain}
       dirty={!remove && (different || changed || confirmed || schedule.changed)}
@@ -1261,11 +1316,13 @@ function Limits({
             ? !s.authorized && !s.stopped
               ? w("确认取消挂售", "Cancel listing")
               : w("确认下架", "Unlist")
-            : s.authorized
-              ? w("保存", "Save")
-              : schedule.mode === "always"
-                ? w("一键挂售", "List now")
-                : w("按时段挂售", "List with hours")}
+            : expired
+              ? w("重新挂售", "List again")
+              : s.authorized
+                ? w("保存", "Save")
+                : schedule.mode === "always"
+                  ? w("一键挂售", "List now")
+                  : w("按时段挂售", "List with hours")}
         </Button>
       }
     >
@@ -1294,7 +1351,8 @@ function Limits({
           ) : null}
           {!!omitted.length && (
             <Alert status="warning">
-              {w("暂不可售", "Unavailable")} · {omitted.map((t) => modelName(t.model) + " / " + apiNames[t.api]).join(", ")}。
+              {w("暂不可售", "Unavailable")} ·{" "}
+              {omitted.map((t) => modelName(t.model) + " / " + apiNames[t.api]).join(", ")}。
               {preserve
                 ? w("仅调整额度或时段会保留。", "Kept if you only change limits or hours.")
                 : w("保存后会移除。", "Saving removes them.")}
@@ -1357,7 +1415,10 @@ function Limits({
           })}
           {offers.length ? (
             <p className={"-mt-2 " + muted}>
-              {w("× 后为到手价，按官方价倍数，已扣服务费。", "× is what you receive, as a multiple of list price after the fee.")}
+              {w(
+                "× 后为到手价，按官方价倍数，已扣服务费。",
+                "× is what you receive, as a multiple of list price after the fee.",
+              )}
             </p>
           ) : null}
           <DetailRows>
@@ -1365,14 +1426,13 @@ function Limits({
               icon={Gauge}
               title={
                 w("额度 ", "Limit ") +
-                limitText(w, policy ?? undefined) +
+                (terms ? limitText(w, terms) : "—") +
                 " · " +
                 w("并发 ", "Parallel ") +
-                (policy?.parallelLimit ?? w("不限", "unlimited"))
+                (terms ? (terms.parallelLimit ?? w("不限", "unlimited")) : "—")
               }
               hint={
-                w("所有买家共用，到期 ", "Shared by all buyers. Until ") +
-                untilText(w, policy?.expiresAt) +
+                w("所有买家共用", "Shared by all buyers") +
                 (s.resetMs ? w(" · 上游重置 ", " · Upstream resets ") + date(s.resetMs) : "")
               }
               action={
@@ -1380,15 +1440,16 @@ function Limits({
                   size="sm"
                   className="h-9"
                   variant="outline"
-                  aria-expanded={terms || !policy}
-                  onPress={() => openTerms(!terms)}
+                  aria-expanded={editing || !terms}
+                  onPress={() => edit(!editing)}
                 >
-                  {terms ? w("收起", "Hide") : w("调整", "Adjust")}
+                  {editing ? w("收起", "Hide") : w("调整", "Adjust")}
                 </Button>
               }
             >
-              {terms || !policy ? <TermFields s={s} draft={draft} set={set} /> : null}
+              {editing || !terms ? <TermFields s={s} draft={draft} set={set} /> : null}
             </DetailRow>
+            <EndRow s={s} end={draft.end} set={(end) => set({ ...draft, end })} />
           </DetailRows>
           <ScheduleEditor draft={schedule} />
         </>

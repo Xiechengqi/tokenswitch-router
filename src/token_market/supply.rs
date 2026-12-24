@@ -581,7 +581,10 @@ pub(super) fn evaluate(
 
             if let Some(reason) = schedule_reason
                 && (!(details || network.preview)
-                    || !matches!(reason, "schedule_waiting" | "schedule_ended"))
+                    || !matches!(
+                        reason,
+                        "schedule_waiting" | "schedule_ended" | "grant_expired"
+                    ))
             {
                 return Ok(reason);
             }
@@ -673,6 +676,9 @@ pub(super) fn evaluate(
             if g.role != "token_market" || g.manager != crate::models::ShareGrantManager::Manual {
                 return Ok("reconfirm");
             }
+            if g.policy.expires_at.is_some_and(|end| end <= now) {
+                return Ok("grant_expired");
+            }
             if !selected {
                 return Ok(if source.listing.current {
                     "eligible"
@@ -749,6 +755,7 @@ pub(super) fn evaluate(
                 | "offline"
                 | "quota"
                 | "grant_limit"
+                | "grant_expired"
                 | "schedule_waiting"
                 | "schedule_ended"
                 | "provider_unavailable" => Some("temporary"),
@@ -792,7 +799,7 @@ pub(super) fn evaluate(
             out.rows.push(json!({"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
                 "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),"syncState":stop.as_ref().map(|s|if s.1=="removed" && opt_in && !syncing {"changed"}else{s.1.as_str()}),
-                "capacityReason":capacity_reason,"resetMs":reset_ms,"cooldownUntil":(until>0&&until<i64::MAX).then_some(until),"defaultExpiresAt":deadline,
+                "capacityReason":capacity_reason,"resetMs":reset_ms,"cooldownUntil":(until>0&&until<i64::MAX).then_some(until),"defaultExpiresAt":deadline,"shareExpiresAt":date(&s.expires_at),
                 "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision),
                 "passthrough":passthrough}));
         }

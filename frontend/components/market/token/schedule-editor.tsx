@@ -392,10 +392,7 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
       )}
       {mode === "always" && base.plan?.mode !== "always" && (
         <p className="text-amber-800">
-          {w(
-            "保存后将解除时段限制，授权有效期内可全天接单。",
-            "Saving allows orders at any time while the grant is valid.",
-          )}
+          {w("保存后不再限制时段，下架前全天接单。", "Saving allows orders at any time until the listing ends.")}
         </p>
       )}
       <div role="group" aria-label={w("接单时段", "Selling hours")} className="flex flex-wrap gap-1">
@@ -507,7 +504,7 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
                   </strong>
                   {preview.expiresAt && (
                     <span>
-                      {w("有效至 ", "Valid until ")}
+                      {w("自动停止 ", "Stops at ")}
                       {dateText(preview.expiresAt, zone)}
                     </span>
                   )}
@@ -521,8 +518,8 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
                   {!preview.windows.length ? (
                     <p className="text-rose-700">
                       {w(
-                        "到期前没有可用时段，请调整时间或到期日。",
-                        "No window before expiry. Change the hours or expiry.",
+                        "自动下架前没有可用时段，请调整时段或下架时间。",
+                        "No window before the listing ends. Change the hours or the end.",
                       )}
                     </p>
                   ) : (
@@ -530,10 +527,7 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
                     preview.windows.length === 1 &&
                     preview.windows[0].startMs > 0 && (
                       <p className="text-amber-800">
-                        {w(
-                          "本次授权仅覆盖 1 个时段，下次不会自动接单。",
-                          "This grant covers one window only. It will not renew.",
-                        )}
+                        {w("自动下架前只有 1 个时段，之后不再接单。", "The listing ends after this one window.")}
                       </p>
                     )
                   )}

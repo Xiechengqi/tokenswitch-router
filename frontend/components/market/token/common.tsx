@@ -115,6 +115,7 @@ export type Supply = {
   reason: string;
   available: boolean;
   defaultExpiresAt: number;
+  shareExpiresAt?: number | null;
   cooldownUntil?: number;
   capacityReason?: string | null;
   resetMs?: number | null;
