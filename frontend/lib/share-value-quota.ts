@@ -1,6 +1,6 @@
 import { authFetch, readAuthState } from "./auth";
 import { parseJson } from "./api";
-import type { ShareUserPolicy, ShareUserGrant, ShareUserValueUsageInitializationMap } from "./types";
+import type { ShareUserPolicy, ShareUserGrant, ShareUserLimitStatusRow, ShareUserValueUsageInitializationMap } from "./types";
 import type { valueQuotaMessagesEn } from "./share-value-quota-messages";
 import { sharePolicyFingerprint } from "./share-settings";
 import { sameLoginContext } from "./password-auth";
@@ -325,7 +325,7 @@ export function compatibleValueStatus(items: ValueQuotaStatus[] | undefined, gra
 }
 export type ValueQuotaView = {
   /** The USD limit enforced now, with its authoritative status when synced. */
-  enforced?: {limitMicros: string; status?: ValueQuotaStatus};
+  enforced?: {limitMicros: string; status?: ValueQuotaStatus; summary?: ShareUserLimitStatusRow["valueQuota"]};
   /** A USD policy that starts later; the current policy stays enforced until then. */
   scheduled?: {limitMicros: string; effectiveFromMs: number};
 };
@@ -389,6 +389,28 @@ export function valueQuotaView(grant: ShareUserGrant | undefined, email: string,
   if (!grant) return undefined;
   return viewFromGrant(grant, statuses);
 }
+/** Keep public amounts on the row: different users can have identical masked emails. */
+export function readOnlyValueQuota(row: ShareUserLimitStatusRow, personal?: ValueQuotaView): ValueQuotaView | undefined {
+  const summary = row.valueQuota;
+  if (!summary) {
+    // A fresh Token policy can arrive before the private poll catches up.
+    if (row.tokenLimit != null && personal?.enforced) return {scheduled: personal.scheduled};
+    return personal;
+  }
+  const status = personal?.enforced?.status;
+  // The public and personal polls can straddle a reset or a policy change.
+  // Never fill a missing public amount with an earlier private snapshot.
+  const matches = status && status.usedPicos === summary.usedPicos
+    && status.limitUsdMicros === summary.limitUsdMicros
+    && (!status.tokenPeriod || status.tokenPeriod === row.tokenPeriod)
+    && status.windowStartsAtMs === (row.windowStartsAt ? Date.parse(row.windowStartsAt) : 0)
+    && (status.resetsAtMs ?? null) === (row.resetsAt ? Date.parse(row.resetsAt) : null);
+  return {
+    enforced: {limitMicros: summary.limitUsdMicros, summary, status: matches ? status : undefined},
+    scheduled: personal?.scheduled,
+  };
+}
+
 export function mergeValueStatuses(previous: ValueQuotaStatus[], incoming: ValueQuotaStatus[]) {
   return incoming.map(item => {
     const old = previous.find(p => p.email === item.email && p.policyEpoch === item.policyEpoch);

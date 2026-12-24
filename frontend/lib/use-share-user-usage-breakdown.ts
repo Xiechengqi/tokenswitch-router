@@ -13,19 +13,14 @@ function priceCapabilities(response: ShareUserUsageBreakdownResponse): SharePric
   return { canSetPrice: response.canSetPrice, canSetGlobalPrice: response.canSetGlobalPrice };
 }
 
-/** The breakdown needs a session; signed out there is simply no USD to show. */
+/** Only the detailed breakdown needs a session. */
 const signedOut = (error: unknown) => error instanceof ApiError && error.status === 401;
 
 /**
- * Loads per-email usage equivalents for a Share as soon as the table is shown,
- * so the TOKEN column can render USD without waiting for a row expand.
- *
- * `onExpand` still exists for retrying a failed email after the nested panel
- * is opened. A failed fetch is not cached: `errors[email]` is set so the row
- * can retry. A 401 is not a failure: the email is marked loaded without a row,
- * so the USD parts stay hidden. Everything resets when the sign-in changes.
+ * The editor preloads all managed rows. Read-only views fetch just the
+ * viewer's own breakdown on expansion. Null denotes an anonymous viewer.
  */
-export function useShareUserUsageBreakdown(shareId?: string) {
+export function useShareUserUsageBreakdown(shareId?: string, viewerEmail?: string | null) {
   const [breakdown, setBreakdown] = React.useState<ShareUserUsageBreakdownMap>(
     {},
   );
@@ -51,7 +46,7 @@ export function useShareUserUsageBreakdown(shareId?: string) {
     // Also fences per-email responses still in flight for the previous
     // Share or sign-in.
     const requestId = ++shareRequestId.current;
-    if (!shareId) return;
+    if (!shareId || viewerEmail !== undefined) return;
     inflight.current.add("*");
     void getShareUserUsageBreakdown(shareId)
       .then((response) => {
@@ -83,13 +78,13 @@ export function useShareUserUsageBreakdown(shareId?: string) {
       .finally(() => {
         if (shareRequestId.current === requestId) inflight.current.delete("*");
       });
-  }, [shareId, loginContext]);
+  }, [shareId, loginContext, viewerEmail]);
 
   const load = React.useCallback(
     (email: string, force = false) => {
       if (!shareId) return;
       const key = email.trim().toLowerCase();
-      if (!key) return;
+      if (!key || (viewerEmail !== undefined && key !== viewerEmail)) return;
       if ((!force && loadedKeys.current.has(key)) || inflight.current.has(key)) return;
       // Another user's email arrives masked (`a***e@example.com`) unless the
       // viewer manages the Share, and the Router would refuse it anyway.
@@ -146,7 +141,7 @@ export function useShareUserUsageBreakdown(shareId?: string) {
           if (shareRequestId.current === requestId) inflight.current.delete(key);
         });
     },
-    [shareId],
+    [shareId, viewerEmail],
   );
 
   const onExpand = React.useCallback((email: string) => load(email), [load]);

@@ -61,20 +61,23 @@ export function EnforcedValueQuotaCell({enforced, periodLabel, nowMs, stale, onR
   onReconcile?: () => void; t: TFn;
 }) {
   const {locale} = useLocaleText();
-  const status = enforced.status;
+  const {status, summary} = enforced;
+  const usedPicos = summary ? summary.usedPicos : status?.usedPicos;
   const reason = valueStatusReason(status);
-  const availability = valueQuotaAvailability(status?.usedPicos, enforced.limitMicros);
+  const availability = valueQuotaAvailability(usedPicos, enforced.limitMicros);
   const blocked = !!status && valueMeteringState(status) === "blocked";
-  const delayed = !!status && (stale || nowMs - status.syncedAtMs > VALUE_STATUS_STALE_MS);
+  const delayed = !!availability && (stale || (summary
+    ? summary.stale
+    : status && nowMs - status.syncedAtMs > VALUE_STATUS_STALE_MS));
   const risk = status?.pendingRiskPicos && /^[1-9]\d*$/.test(status.pendingRiskPicos) ? status.pendingRiskPicos : undefined;
   const unpriced = valueStatusUnpriced(status);
   return <>
     <div className="flex min-w-0 items-center gap-0.5 font-mono leading-4">
-      <span className="min-w-0">
-        <strong>{preciseRequestAmount(status?.usedPicos) ?? "—"}{" / "}{formatUsdLimit(enforced.limitMicros)}</strong>
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        <strong>{preciseRequestAmount(usedPicos) ?? "—"}{" / "}{formatUsdLimit(enforced.limitMicros)}</strong>
         <span className="text-muted-foreground">{" · "}{periodLabel}</span>
       </span>
-      <InfoHint label={t("dashboard.userLimit.value.details")}>
+      {!summary || status ? <InfoHint label={t("dashboard.userLimit.value.details")}>
         <span className="grid gap-1">
           <span className="font-medium">{t(valueStatusTextKey(status, nowMs))}</span>
           {status ? <>
@@ -85,7 +88,7 @@ export function EnforcedValueQuotaCell({enforced, periodLabel, nowMs, stale, onR
           </> : null}
           <span className="text-muted-foreground">{t("dashboard.userLimit.value.hint")}</span>
         </span>
-      </InfoHint>
+      </InfoHint> : null}
     </div>
     {availability ? <ValueBar basisPoints={availability.basisPoints} t={t} /> : null}
     {blocked ? <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[10px] font-medium text-danger">
@@ -93,7 +96,7 @@ export function EnforcedValueQuotaCell({enforced, periodLabel, nowMs, stale, onR
       {onReconcile ? <button type="button" onClick={onReconcile}
         className="rounded px-0.5 underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary">
         {t("dashboard.userLimit.value.reconcile")}</button> : null}
-    </div> : !status ? <div className="mt-0.5 text-[10px] text-muted-foreground">{t("dashboard.userLimit.value.unsynced")}</div>
+    </div> : !availability ? <div className="mt-0.5 text-[10px] text-muted-foreground">{t("dashboard.userLimit.value.unsynced")}</div>
       : availability?.exhausted ? <div className="mt-0.5 text-[10px] text-danger">{t("dashboard.userLimit.atLimit")}</div>
         : availability?.nearLimit ? <div className="mt-0.5 text-[10px] text-warning">{t("dashboard.userLimit.nearLimit")}</div> : null}
     {reason ? <div className="mt-0.5 break-words text-[10px] text-muted-foreground">{renderValueQuotaMessage(reason, t)}</div> : null}

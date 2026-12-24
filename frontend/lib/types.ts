@@ -1292,6 +1292,8 @@ export type ShareUserLimitStatusRow = {
   tokenPeriodAnchorAtMs?: number;
   expiresAt?: number;
   tokensUsed: number | null;
+  /** Enforced USD quota. Missing usage means no matching report for this window. */
+  valueQuota?: { limitUsdMicros: string; usedPicos?: string; stale: boolean };
   quotaStatus?: string;
   percent?: number;
   windowStartsAt?: string | null;

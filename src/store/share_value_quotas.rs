@@ -125,6 +125,7 @@ pub(crate) enum ValueQuotaRow {
     Projected(ValueQuotaView),
     Scheduled(ScheduledValueQuotaView),
 }
+#[cfg(test)]
 impl ValueQuotaRow {
     pub(crate) fn email(&self) -> &str {
         match self {
@@ -133,7 +134,6 @@ impl ValueQuotaRow {
         }
     }
     /// The Server-confirmed projection, absent for a not-yet-synced schedule.
-    #[cfg(test)]
     pub(crate) fn projected(&self) -> Option<&ValueQuotaStatus> {
         match self {
             Self::Projected(view) => Some(&view.status),
@@ -918,57 +918,87 @@ impl AppStore {
         };
         let grants = parse_share_user_grants(grants).map_err(db_error)?;
         let now = Utc::now();
-        let visible = |key: &str, g: &ShareUserGrant| g.active && email.is_none_or(|e| e == key);
-        // Only the current window of each bound grant is ever read or parsed.
-        let current: HashMap<&str, String> = grants
+        let mut projections =
+            current_value_projections(&conn, &installation_id, share_id, &grants, email, now)?;
+        // Grants are already in email order. A scheduled USD policy can be
+        // shown from the descriptor even before the first Server report.
+        Ok(grants
             .iter()
-            .filter(|(key, g)| visible(key, g) && g.value_metering.is_some())
-            .filter_map(|(key, g)| Some((key.as_str(), expected_window(g, now).ok()?.id)))
-            .collect();
-        let mut rows = Vec::new();
-        if !current.is_empty() {
-            let mut query = conn
-                .prepare(
-                    "SELECT email,window_id,payload_json FROM share_value_quota_projections
-                     WHERE installation_id=?1 AND share_id=?2 AND (?3 IS NULL OR email=?3)",
-                )
-                .map_err(db_error)?;
-            for row in query
-                .query_map(params![installation_id, share_id, email], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(db_error)?
-            {
-                let (row_email, window_id, json) = row.map_err(db_error)?;
-                if current.get(row_email.as_str()) != Some(&window_id) {
-                    continue;
+            .filter(|(key, g)| g.active && email.is_none_or(|e| e == *key))
+            .filter_map(|(key, grant)| {
+                if let Some(status) = projections.remove(key) {
+                    return Some(ValueQuotaRow::Projected(ValueQuotaView::new(grant, status)));
                 }
-                let status: ValueQuotaStatus = serde_json::from_str(&json).map_err(db_error)?;
-                if let Some(grant) = grants
-                    .get(&status.email)
-                    .filter(|g| current_projection(g, &status, now).is_ok())
-                {
-                    rows.push(ValueQuotaRow::Projected(ValueQuotaView::new(grant, status)));
-                }
-            }
-        }
-        // A scheduled USD policy is visible before its first Server watermark,
-        // from the stored descriptor only; usage is never fabricated.
-        let projected: HashSet<String> = rows.iter().map(|r| r.email().to_string()).collect();
-        rows.extend(
-            grants
-                .iter()
-                .filter(|(key, g)| visible(key, g) && !projected.contains(key.as_str()))
-                .filter_map(|(key, g)| ScheduledValueQuotaView::new(key, g))
-                .map(ValueQuotaRow::Scheduled),
-        );
-        rows.sort_by(|a, b| a.email().cmp(b.email()));
-        Ok(rows)
+                ScheduledValueQuotaView::new(key, grant).map(ValueQuotaRow::Scheduled)
+            })
+            .collect())
     }
+}
+
+/// Read one Share's current reports in one query. Match identities before any
+/// public email masking, and validate the same policy and window for both views.
+pub(super) fn current_value_projections(
+    conn: &Connection,
+    installation_id: &str,
+    share_id: &str,
+    grants: &BTreeMap<String, ShareUserGrant>,
+    email: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<HashMap<String, ValueQuotaStatus>, AppError> {
+    let current: HashMap<&str, String> = grants
+        .iter()
+        .filter(|(key, g)| {
+            g.active && g.value_metering.is_some() && email.is_none_or(|e| e == *key)
+        })
+        .filter_map(|(key, g)| Some((key.as_str(), expected_window(g, now).ok()?.id)))
+        .collect();
+    let mut projections = HashMap::new();
+    if current.is_empty() {
+        return Ok(projections);
+    }
+    let mut query = conn
+        .prepare(
+            "SELECT email,window_id,payload_json FROM share_value_quota_projections
+             WHERE installation_id=?1 AND share_id=?2 AND (?3 IS NULL OR email=?3)",
+        )
+        .map_err(db_error)?;
+    for row in query
+        .query_map(params![installation_id, share_id, email], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(db_error)?
+    {
+        let (key, window_id, json) = row.map_err(db_error)?;
+        if current.get(key.as_str()) != Some(&window_id) {
+            continue;
+        }
+        let Ok(status) = serde_json::from_str::<ValueQuotaStatus>(&json) else {
+            continue;
+        };
+        if status.email == key && current_projection(&grants[&key], &status, now).is_ok() {
+            projections.insert(key, status);
+        }
+    }
+    Ok(projections)
+}
+
+pub(super) fn public_value_quota(
+    grant: &ShareUserGrant,
+    status: Option<&ValueQuotaStatus>,
+    now: DateTime<Utc>,
+) -> Option<crate::models::ShareUserValueQuotaSummary> {
+    let quota = grant.policy.value_quota.as_ref()?;
+    Some(crate::models::ShareUserValueQuotaSummary {
+        limit_usd_micros: quota.limit_usd_micros.clone(),
+        used_picos: status.map(|s| s.used_picos.clone()),
+        stale: status.is_some_and(|s| {
+            now.timestamp_millis().saturating_sub(s.synced_at_ms) > PROJECTION_FRESH_MS
+        }),
+    })
 }
 
 fn revision_acknowledged(

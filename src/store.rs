@@ -10093,13 +10093,13 @@ impl AppStore {
         share_id: &str,
     ) -> Result<ShareUserLimitStatusResponse, AppError> {
         let conn = self.conn.lock().await;
-        let Some(user_grants_json): Option<String> = conn
+        let Some((installation_id, user_grants_json)): Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT COALESCE(user_grants_json, '{}')
+                "SELECT installation_id, user_grants_json
                  FROM shares
                  WHERE share_id = ?1",
                 params![share_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| {
@@ -10109,8 +10109,17 @@ impl AppStore {
             return Err(AppError::NotFound("share not found".into()));
         };
 
-        let user_grants = parse_share_user_grants(Some(user_grants_json))
+        let user_grants = parse_share_user_grants(user_grants_json)
             .map_err(|e| AppError::Internal(format!("parse share user grants failed: {e}")))?;
+        let now = Utc::now();
+        let projections = share_value_quotas::current_value_projections(
+            &conn,
+            &installation_id,
+            share_id,
+            &user_grants,
+            None,
+            now,
+        )?;
 
         let mut grants: Vec<ShareUserGrant> = user_grants
             .into_values()
@@ -10129,7 +10138,6 @@ impl AppStore {
             }
         });
 
-        let now = Utc::now();
         let mut grant_windows = Vec::with_capacity(grants.len());
         let mut unique_windows = BTreeMap::<String, UserQuotaWindow>::new();
         for grant in &grants {
@@ -10175,6 +10183,11 @@ impl AppStore {
                     .map(|(limit, used)| ((used as f64 / limit as f64) * 100.0).clamp(0.0, 9999.0));
                 ShareUserLimitStatusRow {
                     violations_30d: None,
+                    value_quota: share_value_quotas::public_value_quota(
+                        &grant,
+                        projections.get(&email),
+                        now,
+                    ),
                     email: grant.email,
                     role: if grant.role.eq_ignore_ascii_case("owner") {
                         "owner".into()

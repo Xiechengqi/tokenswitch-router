@@ -16,7 +16,7 @@ import { ChevronDown, ChevronRight, Eye, Link2, Maximize2, Pencil } from "lucide
 import { Button, Card, Chip, Modal, ProgressBar, Tabs } from "@heroui/react";
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
-import { useShareValueQuotaSnapshot } from "@/lib/use-share-value-quota";
+import { useShareValueQuota } from "@/lib/use-share-value-quota";
 import { EmptyBlock } from "./empty-block";
 import {
   ShareProviderLogo,
@@ -58,7 +58,7 @@ import {
   formatRelativeTime,
 } from "@/lib/utils";
 import { formatTokenAmount, formatTokenMillions, formatTokenMillionsFixed } from "@/lib/token-units";
-import { valueQuotaView, type ValueQuotaStatus } from "@/lib/share-value-quota";
+import { readOnlyValueQuota, valueQuotaView, type ValueQuotaStatus } from "@/lib/share-value-quota";
 import { EnforcedValueQuotaCell, ScheduledValueQuotaLine } from "@/components/dashboard/share-value-quota-cell";
 import { isPermanentUserPolicyExpiry } from "@/lib/share-settings";
 import { ReportedClient } from "@/components/dashboard/share-market/verified-clients";
@@ -599,7 +599,7 @@ const SHARE_USAGE_VIEW_MODES: readonly ShareUsageViewMode[] = [
   "trend",
 ];
 
-function activeUserLimitGrants(
+export function activeUserLimitGrants(
   share: ShareView,
 ): ShareUserGrant[] {
   return Object.values(share.userGrants || {})
@@ -609,6 +609,75 @@ function activeUserLimitGrants(
       if (right.role === "owner") return 1;
       return left.email.localeCompare(right.email);
     });
+}
+
+type ShareUserLimitsViewProps = { share: ShareView; grants: ShareUserGrant[]; t: TFn };
+
+function isOwnLimitRow(email: string, viewerEmail: string | null) {
+  return !!viewerEmail && !email.includes("***") && email.trim().toLowerCase() === viewerEmail;
+}
+
+export function ShareUserLimitsView(props: ShareUserLimitsViewProps) {
+  // Even the public rows have viewer-specific email masking. Discard them and
+  // any open detail panels immediately on logout or an account switch.
+  const login = useLoginContextKey();
+  return <ViewerLimits key={JSON.stringify([props.share.shareId, login])} {...props} />;
+}
+
+function ViewerLimits({ share, grants, t }: ShareUserLimitsViewProps) {
+  const { session } = useAuth();
+  const viewerEmail = session?.authenticated ? session.user?.email.trim().toLowerCase() || null : null;
+  const [rows, setRows] = React.useState<ShareUserLimitStatusRow[] | null>(null);
+  const [error, setError] = React.useState("");
+  const hasOwnRow = !!rows?.some((row) => isOwnLimitRow(row.email, viewerEmail));
+  const personalQuota = useShareValueQuota(share.shareId, false, hasOwnRow);
+  const details = useShareUserUsageBreakdown(share.shareId, viewerEmail);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const data = await getShareUserLimitStatus(share.shareId);
+        if (cancelled) return;
+        setRows(data.rows || []);
+        setError("");
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [share.shareId, share.configRevision]);
+
+  if (!rows?.length) {
+    return <EmptyBlock>{error || t(rows ? "dashboard.userLimit.empty" : "dashboard.userLimit.loading")}</EmptyBlock>;
+  }
+  return (
+    <ShareUserLimitsTable
+      rows={rows}
+      grants={grants}
+      viewerEmail={viewerEmail}
+      valueQuotaStatuses={personalQuota}
+      valueQuotaStale={!!error}
+      t={t}
+      breakdown={details.breakdown}
+      breakdownRevision={details.breakdownRevision}
+      breakdownErrors={details.errors}
+      breakdownLoaded={details.loaded}
+      onExpand={details.onExpand}
+      onPriceSaved={details.refresh}
+      modelPricing={{ shareId: share.shareId, capabilities: details.priceCapabilities, canManage: !!share.canManage }}
+    />
+  );
 }
 
 export function ShareEmailUsagePanel({
@@ -622,31 +691,14 @@ export function ShareEmailUsagePanel({
   const [usage, setUsage] = React.useState<ShareUsageByEmailResponse | null>(
     null,
   );
-  const [limitRows, setLimitRows] = React.useState<
-    ShareUserLimitStatusRow[] | null
-  >(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const showUsage = mode === "table" || mode === "trend";
   const showLimits = mode === "limits";
-  const {session}=useAuth();
-  const manageValueQuota=!!share.canManage || !!session?.isAdmin;
-  // Owners join status to grants; a grantee's private rows are self-contained.
-  const {items:privateValueStatuses,stale:valueStatusesStale}=useShareValueQuotaSnapshot(share.shareId,manageValueQuota,showLimits);
   const limitGrants = React.useMemo(
     () => activeUserLimitGrants(share),
     [share],
   );
-  const {
-    breakdown,
-    breakdownRevision,
-    onExpand,
-    refresh: refreshBreakdown,
-    errors: breakdownErrors,
-    loaded: breakdownLoaded,
-    priceCapabilities,
-  } = useShareUserUsageBreakdown(share.shareId);
-
   React.useEffect(() => {
     if (!showUsage) return;
     let cancelled = false;
@@ -669,44 +721,6 @@ export function ShareEmailUsagePanel({
       cancelled = true;
     };
   }, [share.shareId, period, showUsage]);
-
-  const hasLimitRowsRef = React.useRef(false);
-
-  React.useEffect(() => {
-    hasLimitRowsRef.current = false;
-    setLimitRows(null);
-  }, [share.shareId]);
-
-  React.useEffect(() => {
-    if (!showLimits) return;
-    let cancelled = false;
-    const load = async () => {
-      const silent = hasLimitRowsRef.current;
-      if (!silent) setLoading(true);
-      try {
-        const data = await getShareUserLimitStatus(share.shareId);
-        if (cancelled) return;
-        setLimitRows(data.rows || []);
-        setError("");
-        hasLimitRowsRef.current = true;
-      } catch (err) {
-        if (cancelled) return;
-        if (!silent) {
-          setLimitRows(null);
-          setError(err instanceof Error ? err.message : String(err));
-          hasLimitRowsRef.current = false;
-        }
-      } finally {
-        if (!cancelled && !silent) setLoading(false);
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 15_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [share.shareId, showLimits]);
 
   const displayedUsage = showUsage
     ? visibleShareEmailUsage(usage, share.shareId, period, loading, error)
@@ -768,32 +782,7 @@ export function ShareEmailUsagePanel({
           ) : null}
         </div>
       </div>
-      {showLimits && (limitRows?.length || limitGrants.length) ? (
-        <ShareUserLimitsTable
-          rows={limitRows || undefined}
-          grants={limitGrants}
-          valueQuotaStatuses={privateValueStatuses}
-          valueQuotaStale={valueStatusesStale}
-          selfContainedValueQuota={!share.canManage}
-          t={t}
-          breakdown={breakdown}
-          breakdownRevision={breakdownRevision}
-          breakdownErrors={breakdownErrors}
-          breakdownLoaded={breakdownLoaded}
-          onExpand={onExpand}
-          onPriceSaved={refreshBreakdown}
-          modelPricing={{ shareId: share.shareId, capabilities: priceCapabilities, canManage: !!share.canManage }}
-        />
-      ) : null}
-      {showLimits && !(limitRows?.length || limitGrants.length) && loading ? (
-        <EmptyBlock>{t("dashboard.userLimit.loading")}</EmptyBlock>
-      ) : null}
-      {showLimits && !(limitRows?.length || limitGrants.length) && error ? (
-        <EmptyBlock>{error}</EmptyBlock>
-      ) : null}
-      {showLimits && !(limitRows?.length || limitGrants.length) && !loading && !error ? (
-        <EmptyBlock>{t("dashboard.userLimit.empty")}</EmptyBlock>
-      ) : null}
+      {showLimits ? <ShareUserLimitsView share={share} grants={limitGrants} t={t} /> : null}
       {showUsage && loading ? (
         <EmptyBlock>{t("dashboard.usageEmail.loading")}</EmptyBlock>
       ) : null}
@@ -1316,7 +1305,7 @@ export function ShareUserLimitsTable({
   modelPricing,
   valueQuotaStatuses,
   valueQuotaStale,
-  selfContainedValueQuota,
+  viewerEmail,
   onValueReconcile,
 }: {
   rows?: ShareUserLimitStatusRow[];
@@ -1324,8 +1313,8 @@ export function ShareUserLimitsTable({
   valueQuotaStatuses?: ValueQuotaStatus[];
   /** The last status poll failed; rows show their last good values. */
   valueQuotaStale?: boolean;
-  /** Read USD rows from `valueQuotaStatuses` alone (grantee view). */
-  selfContainedValueQuota?: boolean;
+  /** Read-only views pass a normalized email or null. Only the editor omits it. */
+  viewerEmail?: string | null;
   /** Opens the owner's reconcile control for a blocked USD window. */
   onValueReconcile?: (email: string) => void;
   t: TFn;
@@ -1395,28 +1384,23 @@ export function ShareUserLimitsTable({
     || !!valueQuotaStatuses?.some((status) => status.resetsAtMs != null);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  const expandable =
-    Boolean(onExpand) || Object.keys(breakdown || {}).length > 0;
+  const readOnly = viewerEmail !== undefined;
+  const canReadDetails = (email: string) => !readOnly || isOwnLimitRow(email, viewerEmail);
+  const expandable = (Boolean(onExpand) || Object.keys(breakdown || {}).length > 0)
+    && displayRows.some((row) => canReadDetails(row.email));
   const locale = useLocaleText().locale;
   const columnCount =
     3 + (leading ? 1 : 0) + (trailing ? 1 : 0) + (expandable ? 1 : 0);
 
-  const toggleExpanded = React.useCallback(
-    (email: string) => {
-      const key = email.trim().toLowerCase();
-      setExpanded((current) => {
-        const next = new Set(current);
-        if (next.has(key)) {
-          next.delete(key);
-        } else {
-          next.add(key);
-          onExpand?.(key);
-        }
-        return next;
-      });
-    },
-    [onExpand],
-  );
+  function toggleExpanded(key: string) {
+    if (!canReadDetails(key)) return;
+    const next = new Set(expanded);
+    if (!next.delete(key)) {
+      next.add(key);
+      onExpand?.(key);
+    }
+    setExpanded(next);
+  }
 
   React.useEffect(() => {
     if (!hasCountdown) return;
@@ -1424,7 +1408,7 @@ export function ShareUserLimitsTable({
     return () => window.clearInterval(timer);
   }, [hasCountdown]);
 
-  const unpricedUsers = selfContainedValueQuota ? 0 : usersWithUnpricedUsage(valueQuotaStatuses);
+  const unpricedUsers = readOnly ? 0 : usersWithUnpricedUsage(valueQuotaStatuses);
   return (
     <>
     {unpricedUsers ? (
@@ -1465,27 +1449,28 @@ export function ShareUserLimitsTable({
             const quotaPending = period === "accountReset" && row.tokensUsed == null;
             const limited = limit != null && !isUnlimited(limit);
             const pct = limited && limit > 0 ? (used / limit) * 100 : 0;
-            const grant = grantByEmail.get(row.email.trim().toLowerCase());
-            const valueView = valueQuotaView(grant, row.email, valueQuotaStatuses, selfContainedValueQuota);
-            const usd = valueView?.enforced;
-            // Public rows omit USD policy. An absent token cap alone cannot
-            // establish that another user's quota is unlimited.
-            const privateLimit = selfContainedValueQuota && !grant && limit == null && !valueView;
-            const usdResetsAt = usd?.status?.resetsAtMs;
-            const countdown = formatResetCountdown(usd ? (usdResetsAt != null ? new Date(usdResetsAt).toISOString() : null) : row.resetsAt, nowMs);
-            const roleTag = userLimitRoleTag(row, grant);
             const emailKey = row.email.trim().toLowerCase();
-            const isExpanded = expanded.has(emailKey);
+            const grant = grantByEmail.get(emailKey);
+            const inspect = canReadDetails(row.email);
+            const privateView = inspect ? valueQuotaView(grant, row.email, valueQuotaStatuses, readOnly) : undefined;
+            const valueView = readOnly ? readOnlyValueQuota(row, privateView) : privateView;
+            const usd = valueView?.enforced;
+            // Older Routers can omit a USD policy on a masked row.
+            const privateLimit = readOnly && !grant && limit == null && !valueView;
+            const usdResetsAt = usd?.status?.resetsAtMs;
+            const countdown = formatResetCountdown(usdResetsAt != null ? new Date(usdResetsAt).toISOString() : row.resetsAt, nowMs);
+            const roleTag = userLimitRoleTag(row, grant);
+            const isExpanded = expandable && inspect && expanded.has(emailKey);
             const breakdownRow = breakdown?.[emailKey];
             const resetLine = countdown ? t("dashboard.userLimit.resetIn", { time: countdown }) : null;
-            const requestUsage = breakdownRow ? (
+            const requestUsage = !isExpanded ? null : breakdownRow ? (
               <ShareUserUsageBreakdownPanel
                 row={breakdownRow}
                 locale={locale}
                 t={t}
                 pricing={modelPricing}
                 onPriceSaved={onPriceSaved}
-                valueQuotaStatuses={selfContainedValueQuota ? undefined : valueQuotaStatuses}
+                valueQuotaStatuses={readOnly ? undefined : valueQuotaStatuses}
               />
             ) : breakdownErrors?.[emailKey] ? (
               <div className="flex flex-wrap items-center gap-2 px-2 py-2 text-[11px] text-danger">
@@ -1517,23 +1502,25 @@ export function ShareUserLimitsTable({
                 ) : null}
                 {expandable ? (
                   <td className="w-7 px-0 py-2.5 align-top">
-                    <button
-                      type="button"
-                      className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1"
-                      aria-expanded={isExpanded}
-                      aria-label={t(
-                        isExpanded
-                          ? "dashboard.userLimit.byModel.collapse"
-                          : usd ? "dashboard.userLimit.ledger.title" : "dashboard.userLimit.byModel.expand",
-                      )}
-                      onClick={() => toggleExpanded(row.email)}
-                    >
-                      {isExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5" aria-hidden />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5" aria-hidden />
-                      )}
-                    </button>
+                    {inspect ? (
+                      <button
+                        type="button"
+                        className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
+                        aria-expanded={isExpanded}
+                        aria-label={t(
+                          isExpanded
+                            ? "dashboard.userLimit.byModel.collapse"
+                            : usd ? "dashboard.userLimit.ledger.title" : "dashboard.userLimit.byModel.expand",
+                        )}
+                        onClick={() => toggleExpanded(emailKey)}
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+                        )}
+                      </button>
+                    ) : null}
                   </td>
                 ) : null}
                 <td className="px-2 py-2.5 align-top">

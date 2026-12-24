@@ -3026,6 +3026,16 @@ pub struct TelegramBindLinkResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShareUserValueQuotaSummary {
+    pub limit_usd_micros: String,
+    /// Absent until a Server report matches the enforced policy and window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_picos: Option<String>,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShareUserLimitStatusRow {
     pub email: String,
     pub role: String,
@@ -3039,6 +3049,8 @@ pub struct ShareUserLimitStatusRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub tokens_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_quota: Option<ShareUserValueQuotaSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

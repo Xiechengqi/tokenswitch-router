@@ -1361,7 +1361,11 @@ Server 在真正发上游前以 IMMEDIATE SQLite 事务校验并写入风险占�
 
 Gemini 的金额模式仅覆盖 `generateContent`／`streamGenerateContent`；辅助 `countTokens` 不生成金额 attempt；embedding、batch 等未覆盖动作在金额预占和发网前返回 `quota_unavailable`，不改变旧 Token 模式的可用动作。
 
-### 13.3 私有读取与校准
+### 13.3 公开额度摘要、私有明细与校准
+
+`GET /v1/shares/:share_id/user-limit-status` 允许匿名读取有效授权的用量、限额和周期。美元额度行在原字段之外返回 `valueQuota.limitUsdMicros`、`valueQuota.usedPicos` 和 `valueQuota.stale`，金额均为十进制整数字符串。进度按 `usedPicos / (limitUsdMicros × 10^6)` 计算，周期与重置时间沿用行上的 `tokenPeriod`、`windowStartsAt` 和 `resetsAt`。Router 只采用 Server 上报且匹配当前授权、计量起点和周期的已用额度。缺少匹配记录时省略 `usedPicos`，界面显示待同步。超过 180 秒未更新的当前周期用量标记为 `stale: true`。仅有待生效美元策略的 Token 行继续显示当前 Token 额度。
+
+金额在邮箱脱敏前逐行匹配。访客看到全部脱敏邮箱，登录用户可见自己的邮箱，Share 所有者和管理员沿用原有邮箱可见范围。响应使用 `Cache-Control: private, no-store`。Share 查看弹窗仅允许登录者展开自己的明细。模型用量、人工调整分项、在途风险和计价修订仍由鉴权接口提供。
 
 以下浏览器接口都要求登录并返回 `Cache-Control: private, no-store`：
 

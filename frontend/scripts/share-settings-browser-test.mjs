@@ -89,7 +89,7 @@ const bundle = await build({ stdin: { contents: source, loader: "tsx", resolveDi
   absWorkingDir: root, bundle: true, write: false, format: "iife", platform: "browser",
   plugins: [{ name:"anonymous-share-viewer", setup(b){
     b.onResolve({filter:/\/auth-provider$/},()=>({path:"auth",namespace:"fixture"}));
-    b.onLoad({filter:/.*/,namespace:"fixture"},()=>({contents:"export function useAuth(){return {session:null,loading:false}}" }));
+    b.onLoad({filter:/.*/,namespace:"fixture"},()=>({contents:"export function useAuth(){return {session:window.viewerSession ?? null,loading:false}}" }));
   }}],
   define: { "process.env.NODE_ENV": '"production"' }, tsconfig: root + "tsconfig.json" });
 const server = createServer((request, response) => {
@@ -549,6 +549,69 @@ try {
   await protectionButton("Cancel").click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
   console.log("PASS permanent Free Share blocks, rule preview and read-only public email disclosure");
+
+  // Two different grants have the same masked email. Their amounts must stay
+  // attached to their own row, including when nobody is signed in.
+  const detailReads = [];
+  const windowEnd = new Date(Date.now() + 36_000_000).toISOString();
+  const usd = (email, usedPicos, limitUsdMicros = "2000000") => ({
+    email, role: "shareto", tokensUsed: 987654321, tokenPeriod: "accountReset", resetsAt: windowEnd,
+    valueQuota: { usedPicos, limitUsdMicros, stale: false },
+  });
+  await page.route("**/v1/shares/limits-*/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/user-limit-status")) {
+      return route.fulfill({json:{rows:[
+        usd("a***e@example.org", "1250000000000"),
+        usd("a***e@example.org", "0", "3000000"),
+        usd("p***g@example.org", undefined, "4000000"),
+        {email:"t***s@example.org", role:"owner", tokenPeriod:"week", tokensUsed:500000, tokenLimit:1000000},
+        ...(url.pathname.includes("limits-self") ? [usd("me@example.org", "1")] : []),
+      ]}});
+    }
+    if (/\/(user-usage-breakdown|value-quota-breakdown|value-quota-status)$/.test(url.pathname)) {
+      detailReads.push([url.pathname.split("/").at(-1), url.searchParams.get("email")]);
+      return route.fulfill({json:{rows:[], status:{email:"me@example.org", usedPicos:"1", manualOffsetPicos:"0", pendingRiskPicos:"0"}}});
+    }
+    return route.fallback();
+  });
+  await page.evaluate(() => window.errorDialog("limits-guest", false));
+  const limitsTable = page.locator("table").filter({hasText:"a***e@example.org"});
+  await limitsTable.waitFor();
+  const limitRows = limitsTable.locator("tbody > tr");
+  assert.equal(await limitsTable.locator("button[aria-expanded]").count(), 0);
+  assert.match(await limitRows.nth(0).innerText(), /\$1\.25 \/ US\$2.*Account reset cycle/);
+  assert.match(await limitRows.nth(0).innerText(), /Resets in/);
+  assert.equal(await limitRows.nth(0).getByRole("progressbar").getAttribute("aria-valuenow"), "62.5");
+  assert.match(await limitRows.nth(1).innerText(), /\$0\.00 \/ US\$3/);
+  assert.equal(await limitRows.nth(1).getByRole("progressbar").getAttribute("aria-valuenow"), "0");
+  assert.match(await limitRows.nth(2).innerText(), /— \/ US\$4/);
+  assert.equal(await limitRows.nth(2).getByRole("progressbar").count(), 0);
+  assert.match(await limitRows.nth(3).innerText(), /Calendar week/);
+  assert.equal(await limitRows.nth(3).getByRole("progressbar").getAttribute("aria-valuenow"), "50");
+  assert.deepEqual(detailReads, []);
+  await page.evaluate(() => {
+    window.viewerSession = {authenticated:true, user:{email:"ME@example.org"}};
+    window.errorDialog("limits-self", false);
+  });
+  const own = limitsTable.getByRole("row").filter({hasText:"me@example.org"});
+  await own.waitFor();
+  assert.match(await own.innerText(), /\$0\.000000000001 \/ US\$2/);
+  assert.equal(await limitsTable.locator("button[aria-expanded]").count(), 1);
+  await own.getByRole("button", {name:"Quota breakdown"}).click();
+  await limitsTable.getByRole("heading", {name:"Quota breakdown"}).waitFor();
+  await runUntil(() => detailReads.length === 2, "own quota details");
+  assert.deepEqual(detailReads.sort(), [["user-usage-breakdown","me@example.org"],["value-quota-breakdown","me@example.org"]]);
+  await page.evaluate(() => {
+    window.viewerSession = null;
+    window.errorDialog("limits-guest", false);
+  });
+  await own.waitFor({state:"detached"});
+  await limitsTable.waitFor();
+  assert.equal(await limitsTable.locator("button[aria-expanded]").count(), 0);
+  assert.equal(await limitsTable.getByRole("heading", {name:"Quota breakdown"}).count(), 0);
+  console.log("PASS public USD quotas, masked rows, unknown usage and self-only details");
+
   let lostRental = false;
   let releaseSlowError;
   const errorReads = [];

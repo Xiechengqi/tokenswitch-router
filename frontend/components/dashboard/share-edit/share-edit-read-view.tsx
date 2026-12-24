@@ -2,10 +2,8 @@
 import { ShareCatalogPanel } from "../share-catalog-panel";
 import {ShareProtection} from "./share-protection";
 
-import { useAuth } from "@/components/auth/auth-provider";
-import { useShareValueQuotaSnapshot } from "@/lib/use-share-value-quota";
 import * as React from "react";
-import { EmptyBlock, ShareUserLimitsTable } from "@/components/dashboard/drawer-panels";
+import { activeUserLimitGrants, EmptyBlock, ShareUserLimitsView } from "@/components/dashboard/drawer-panels";
 import {
   expiryTitle,
   isUnlimitedParallelLimit,
@@ -17,14 +15,8 @@ import {
   formatShareCeilingToken,
   ShareCeilingBar,
 } from "./share-ceiling-bar";
-import { getShareUserLimitStatus } from "@/lib/api";
-import { useShareUserUsageBreakdown } from "@/lib/use-share-user-usage-breakdown";
 import { shareProviderSupportedApps, resolveShareCoreApp } from "@/lib/share-app";
-import type {
-  ShareUserGrant,
-  ShareUserLimitStatusRow,
-  ShareView,
-} from "@/lib/types";
+import type { ShareView } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
 import {
   ShareEditSection,
@@ -37,16 +29,6 @@ import { ShareRecentErrorsPanel } from "./share-recent-errors-panel";
 import { ShareProviderPolicies } from "./share-provider-policies";
 import { ShareRequestedModelBlocksPanel } from "./share-requested-model-blocks-panel";
 
-function activeUserLimitGrants(share: ShareView): ShareUserGrant[] {
-  return Object.values(share.userGrants || {})
-    .filter((grant) => grant.active !== false)
-    .sort((left, right) => {
-      if (left.role === "owner") return -1;
-      if (right.role === "owner") return 1;
-      return left.email.localeCompare(right.email);
-    });
-}
-
 export function ShareEditReadView({
   share,
   t,
@@ -55,9 +37,6 @@ export function ShareEditReadView({
   t: TFn;
 }) {
   const { locale } = useLocaleText();
-  const { session } = useAuth();
-  const manageQuota = !!share.canManage || !!session?.isAdmin;
-  const quota = useShareValueQuotaSnapshot(share.shareId, manageQuota);
   const boundApps = shareProviderSupportedApps(share);
   const shareApp = resolveShareCoreApp(share) ?? boundApps[0];
 
@@ -68,64 +47,6 @@ export function ShareEditReadView({
   const tokenUnlimited = isUnlimitedTokenLimit(tokenLimit);
   const parallelUnlimited = isUnlimitedParallelLimit(parallelLimit);
   const limitGrants = React.useMemo(() => activeUserLimitGrants(share), [share]);
-  const {
-    breakdown,
-    breakdownRevision,
-    onExpand,
-    refresh: refreshBreakdown,
-    errors: breakdownErrors,
-    loaded: breakdownLoaded,
-    priceCapabilities,
-  } = useShareUserUsageBreakdown(share.shareId);
-  const [limitRows, setLimitRows] = React.useState<ShareUserLimitStatusRow[] | null>(null);
-  const [limitLoading, setLimitLoading] = React.useState(false);
-  const [limitError, setLimitError] = React.useState("");
-  const hasLimitRowsRef = React.useRef(false);
-
-  React.useEffect(() => {
-    hasLimitRowsRef.current = false;
-    setLimitRows(null);
-    setLimitError("");
-    setLimitLoading(false);
-  }, [share.shareId]);
-
-  React.useEffect(() => {
-    if (!shareApp) {
-      setLimitRows(null);
-      setLimitError("");
-      setLimitLoading(false);
-      hasLimitRowsRef.current = false;
-      return;
-    }
-    let cancelled = false;
-    const load = async () => {
-      const silent = hasLimitRowsRef.current;
-      if (!silent) setLimitLoading(true);
-      try {
-        const data = await getShareUserLimitStatus(share.shareId);
-        if (cancelled) return;
-        setLimitRows(data.rows || []);
-        setLimitError("");
-        hasLimitRowsRef.current = true;
-      } catch (err) {
-        if (cancelled) return;
-        if (!silent) {
-          setLimitRows(null);
-          setLimitError(err instanceof Error ? err.message : String(err));
-          hasLimitRowsRef.current = false;
-        }
-      } finally {
-        if (!cancelled && !silent) setLimitLoading(false);
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 15_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [share.shareId, share.configRevision, shareApp]);
-
   const description = share.description?.trim() || "";
 
   return (
@@ -173,29 +94,7 @@ export function ShareEditReadView({
                   cycle={limitGrants.find((grant) => grant.accountQuotaCycle)?.accountQuotaCycle}
                 />
               ) : null}
-              {limitRows?.length || limitGrants.length ? (
-                <ShareUserLimitsTable
-                  rows={limitRows || undefined}
-                  grants={limitGrants}
-                  valueQuotaStatuses={quota.items}
-                  valueQuotaStale={quota.stale}
-                  selfContainedValueQuota={!share.canManage}
-                  t={t}
-                  breakdown={breakdown}
-                  breakdownRevision={breakdownRevision}
-                  breakdownErrors={breakdownErrors}
-                  breakdownLoaded={breakdownLoaded}
-                  onExpand={onExpand}
-                  onPriceSaved={refreshBreakdown}
-                  modelPricing={{ shareId: share.shareId, capabilities: priceCapabilities, canManage: !!share.canManage }}
-                />
-              ) : limitLoading ? (
-                <EmptyBlock>{t("dashboard.userLimit.loading")}</EmptyBlock>
-              ) : limitError ? (
-                <EmptyBlock>{limitError}</EmptyBlock>
-              ) : (
-                <EmptyBlock>{t("dashboard.userLimit.empty")}</EmptyBlock>
-              )}
+              <ShareUserLimitsView share={share} grants={limitGrants} t={t} />
             </div>
             </ShareProtection>
           }

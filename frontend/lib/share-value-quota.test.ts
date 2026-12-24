@@ -6,7 +6,7 @@ import {
   mergeValueStatuses, compatibleValueStatus, valueStatusTextKey, valueQuotaAvailability, type ValueQuotaStatus,
   valueCapabilityReady,valueReadinessError,type ValueQuotaPreview,
   previewValueQuota, parseUsdLimit, formatUsdLimit, valuePreviewRowOutcome, valuePreviewNeedsAcknowledgement,
-  valuePreviewBlocker, valueQuotaErrorMessage, valueQuotaView, normalizeValueStatuses, ValueQuotaClientError,
+  valuePreviewBlocker, valueQuotaErrorMessage, valueQuotaView, readOnlyValueQuota, normalizeValueStatuses, ValueQuotaClientError,
   splitValueStatusRows, upsertValueStatuses, valueStatusReason, formatQuotaTime, VALUE_STATUS_STALE_MS,
   valueReadinessItems, valueReadinessRoots, valueReadinessSummary, type ValueReadinessCheck,
   parseMarketValueReadiness, getMarketValueQuotaReadiness,
@@ -15,7 +15,7 @@ import {
 import { valueQuotaMessagesEn, valueQuotaMessagesZh } from "./share-value-quota-messages";
 import { applyShareUserPolicyBatch } from "../components/dashboard/share-edit/share-user-policy-batch";
 import { buildShareSettingsPatch, draftFromShare, stageUserPolicy } from "./share-settings";
-import type { ShareUserGrant, ShareView } from "./types";
+import type { ShareUserGrant, ShareUserLimitStatusRow, ShareView } from "./types";
 
 test("market readiness keeps actionable binding/model evidence without trusting malformed success or arbitrary messages",async()=>{
   const check={code:"model_price_coverage",ready:false,app:"claude",providerId:"provider-a",profileId:"claude.workbuddy_oauth",
@@ -319,6 +319,33 @@ test("grantee rows are self-contained and scheduled policies keep the enforced v
   assert.deepEqual(valueQuotaView(scheduled, grant.email, []), {scheduled: {limitMicros: "1000000", effectiveFromMs: 5000}});
   assert.equal(valueQuotaView(grant, grant.email, [status])?.enforced?.status, status);
   assert.equal(valueQuotaView({...grant, policy: {tokenPeriod: "day", tokenLimit: 1}}, grant.email, [status]), undefined);
+});
+
+test("the public quota drives the row while private details follow the same policy and window", () => {
+  const row: ShareUserLimitStatusRow = {
+    email: status.email, role: "shareto", tokensUsed: 987654, tokenPeriod: "day",
+    windowStartsAt: new Date(1).toISOString(), resetsAt: new Date(2).toISOString(),
+    valueQuota: {limitUsdMicros: "1000000", usedPicos: "100", stale: false},
+  };
+  const personal = valueQuotaView(undefined, row.email, [status], true);
+  assert.equal(readOnlyValueQuota(row)?.enforced?.summary?.usedPicos, "100");
+  assert.equal(readOnlyValueQuota(row, personal)?.enforced?.status, status);
+  const changed = [
+    {...row, resetsAt: new Date(3).toISOString()},
+    {...row, windowStartsAt: new Date(0).toISOString()},
+    {...row, valueQuota: {limitUsdMicros: "2000000", usedPicos: "100", stale: false}},
+    {...row, valueQuota: {limitUsdMicros: "1000000", usedPicos: "0", stale: true}},
+    {...row, valueQuota: {limitUsdMicros: "1000000", stale: false}},
+  ];
+  for (const current of changed) {
+    const enforced = readOnlyValueQuota(current, personal)?.enforced;
+    assert.equal(enforced?.summary, current.valueQuota);
+    assert.equal(enforced?.status, undefined);
+  }
+  const tokenRow = {...row, valueQuota: undefined, tokenLimit: 5000};
+  assert.equal(readOnlyValueQuota(tokenRow, personal)?.enforced, undefined);
+  const scheduled = {scheduled: {limitMicros: "2000000", effectiveFromMs: 5000}};
+  assert.deepEqual(readOnlyValueQuota(tokenRow, scheduled), scheduled);
 });
 
 test("a USD to USD change keeps showing the enforced limit and its live window", () => {

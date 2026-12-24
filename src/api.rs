@@ -8223,19 +8223,13 @@ async fn share_usage_by_email(
     Ok(Json(usage))
 }
 
-/// Per-user quota status for a Share.
-///
-/// Public like its neighbours, but note what it publishes beyond usage: the
-/// row carries the *terms* as well as the consumption — `role`,
-/// `parallel_limit`, `token_limit`, `token_period` and `expires_at` are the
-/// seller's per-buyer arrangement, not a number the buyer spent. If the
-/// market should ever publish spend without publishing the contract behind
-/// it, this is the endpoint to split, not `user-usage-breakdown`.
+/// Current limits, periods and usage are public in both Token and USD units.
+/// The Server's full metering report and per-model charges remain private.
 async fn share_user_limit_status(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(share_id): Path<String>,
-) -> Result<Json<crate::models::ShareUserLimitStatusResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let visibility = share_email_visibility(&state, &headers, &share_id).await?;
     let mut status = state.store.share_user_limit_status(&share_id).await?;
     // Authorized-user labels are for the Share's managers (owner, admin)
@@ -8254,7 +8248,8 @@ async fn share_user_limit_status(
     for row in &mut status.rows {
         visibility.mask_string(&mut row.email);
     }
-    Ok(Json(status))
+    // The same URL serves different email visibility for each viewer.
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(status)))
 }
 
 /// The per-user equivalent-USD breakdown (§9.1), priced with the Share
@@ -8262,10 +8257,8 @@ async fn share_user_limit_status(
 ///
 /// Session required. A Share manager (owner or Router owner) reads any user;
 /// any other signed-in user reads only their own row: an omitted `email` means
-/// "mine", another email is forbidden. Anonymous callers get 401. The only
-/// browser caller is the dashboard Share drawer, whose grants are already
-/// redacted to the viewer's own for non-managers; logged out, the drawer keeps
-/// its token table and simply omits the USD column.
+/// "mine", another email is forbidden. Anonymous callers get 401 and use
+/// the public quota summaries in `user-limit-status`.
 async fn share_user_usage_breakdown(
     State(state): State<ServerState>,
     headers: HeaderMap,
