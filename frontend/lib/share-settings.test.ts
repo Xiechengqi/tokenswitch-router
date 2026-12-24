@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  changedUserGrants,
   buildOrdinaryUserGrantsPatch,
   buildShareSettingsPatch,
   draftFromShare,
@@ -26,6 +27,19 @@ function grant(
     ...overrides,
   };
 }
+
+test("saving unrelated settings preserves paused supply and explicit renewal is an incremental edit", () => {
+  const email = "token@example.com";
+  const previous = grant(email, { role: "token_market_paused", revision: 7 });
+  const base = { [email]: previous };
+  assert.deepEqual(changedUserGrants(base, base, true), {});
+  const next = ordinaryShareUserGrant(email, "owner@example.com", previous, previous.policy);
+  assert.equal(next.role, "token_market_paused");
+  next.role = "token_market";
+  const edit = changedUserGrants({[email]:next}, base, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(edit)), { [email]: {expectedRevision:7, policy:{tokenPeriod:"lifetime"}} });
+  assert.deepEqual(changedUserGrants({}, base, true), { [email]: {expectedRevision:7, policy:null} });
+});
 
 test("active Share Market grants stay read-only", () => {
   const active = grant("renter@example.com", { manager: "routerShareMarket" });

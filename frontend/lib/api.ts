@@ -452,11 +452,13 @@ export async function updateShareSettings(
   operationId?: string,
   started?: AuthState,
 ) {
+  const {marketSchedule,...clientPatch}=patch;
+  const url=marketSchedule ? `/v1/token-market/me/supply/${encodeURIComponent(shareId)}/schedule/grant` : `/v1/shares/${encodeURIComponent(shareId)}/settings`;
   const result = await parseJson<{ ok: boolean; edit: ShareEditView; appliedSynchronously: boolean; quotaConversions?: unknown[]; valueQuotaStatuses?: import("./share-value-quota").ValueQuotaStatus[] }>(
-    await authFetch(`/v1/shares/${encodeURIComponent(shareId)}/settings`, {
-      method: "PATCH",
+    await authFetch(url, {
+      method: marketSchedule ? "PUT" : "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ patch, baseConfigRevision, operationId }),
+      body: JSON.stringify({ patch:clientPatch, baseConfigRevision, operationId, scheduleEdit:marketSchedule?.edit }),
     }, started),
   );
   if (started) assertCurrentLoginContext(started);

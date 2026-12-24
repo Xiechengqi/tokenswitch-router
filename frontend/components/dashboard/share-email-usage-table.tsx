@@ -61,6 +61,7 @@ export function ShareUsageTable({
   locale: AppLocale;
 }) {
   const roleLabel = (role: string) => {
+    if (role?.startsWith("token_market")) return t("nav.tokenMarketTab");
     if (role === "owner") return t("dashboard.usageEmail.role.owner");
     if (role === "shareto") return t("dashboard.usageEmail.role.shareto");
     if (role === "gateway") return t("dashboard.usageEmail.role.gateway");

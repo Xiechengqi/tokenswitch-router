@@ -1,0 +1,413 @@
+"use client";
+/* Everything the Router owner does for this market. Regular settings pages only
+ * keep what other markets share, such as the platform fee. */
+import * as React from "react";
+import { Alert, Button } from "@heroui/react";
+import { ChevronRight } from "lucide-react";
+import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
+import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
+import { replaceCurrentSearch } from "@/lib/url-search";
+import { date, Empty, field, heading, modelName, money, muted, tab, useData, useWords, type Ledger } from "./common";
+import { Details, names, OperationDialog, Orders, type Operation } from "./orders";
+import { TokenMarketSettings, type SettingsDraft } from "./settings";
+
+const SECTIONS = ["audit", "admission", "risk", "settings"] as const;
+type Section = (typeof SECTIONS)[number];
+
+export function Manage({
+  initial,
+  draft,
+  setDraft,
+  version,
+  refresh,
+}: {
+  initial: string | null;
+  draft?: SettingsDraft;
+  setDraft: (draft?: SettingsDraft) => void;
+  version: number;
+  refresh: () => void;
+}) {
+  const w = useWords();
+  const [section, setSection] = React.useState<Section>(() => SECTIONS.find((s) => s === initial) ?? "audit");
+  const [pages, setPages] = React.useState<string[]>([]);
+  const [category, setCategory] = React.useState("all");
+  const risk = useData<Ledger>(
+    "admin/orders?review=true&reviewKind=" +
+      category +
+      (section === "risk" ? (pages.at(-1) ?? "") : "&summaryOnly=true"),
+    version,
+    30000,
+  );
+  const waiting = risk.data?.review?.count ?? 0;
+  const admission = useData<{ counts: { pending?: number } }>("admin/admissions?summary=true", version, 30000);
+  const pending = admission.data?.counts.pending ?? 0;
+  const labels = {
+    admission: w("供给准入", "Supply admission"),
+    audit: w("审计", "Audit"),
+    risk: w("风控", "Risk"),
+    settings: w("设置", "Settings"),
+  };
+  const list = React.useRef<HTMLDivElement>(null);
+  const choose = (next: Section) => {
+    setSection(next);
+    replaceCurrentSearch((query) => query.set("tab", next));
+  };
+  return (
+    <div className="grid min-w-0 gap-4">
+      <div
+        ref={list}
+        role="tablist"
+        aria-label={w("市场管理", "Market management")}
+        className="flex min-w-0 items-center gap-1 overflow-x-auto"
+        onKeyDown={(e) => {
+          const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+          if (!step) return;
+          e.preventDefault();
+          const at = (SECTIONS.indexOf(section) + step + SECTIONS.length) % SECTIONS.length;
+          choose(SECTIONS[at]);
+          (list.current?.children[at] as HTMLElement | undefined)?.focus();
+        }}
+      >
+        {SECTIONS.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={id === section}
+            tabIndex={id === section ? 0 : -1}
+            className={tab(id === section)}
+            onClick={() => choose(id)}
+          >
+            {labels[id]}
+            {id === "admission" && pending > 0 ? (
+              <span className="font-semibold tabular-nums text-amber-800">{pending}</span>
+            ) : null}
+            {id === "risk" && waiting ? (
+              <span className="font-semibold tabular-nums text-amber-700">{waiting}</span>
+            ) : null}
+          </button>
+        ))}
+      </div>
+      {section === "audit" ? (
+        <Orders mode="audit" keyId="" receipt="" dismissReceipt={() => {}} version={version} refresh={refresh} />
+      ) : section === "risk" ? (
+        <RiskControl
+          category={category}
+          changeCategory={(v) => {
+            setPages([]);
+            setCategory(v);
+          }}
+          previous={pages.length ? () => setPages((p) => p.slice(0, -1)) : undefined}
+          next={() => {
+            const last = risk.data?.items.at(-1);
+            if (last)
+              setPages((p) => [
+                ...p,
+                "&cursorMs=" + (last.unlockMs ?? last.startedMs) + "&cursorId=" + encodeURIComponent(last.id),
+              ]);
+          }}
+          data={risk.data}
+          error={risk.error}
+          busy={risk.loading}
+          refresh={refresh}
+        />
+      ) : (
+        <TokenMarketSettings
+          draft={draft}
+          setDraft={setDraft}
+          admission={section === "admission"}
+          onChanged={refresh}
+        />
+      )}
+    </div>
+  );
+}
+
+function RiskControl({
+  category,
+  changeCategory,
+  previous,
+  next,
+  data,
+  error,
+  busy,
+  refresh,
+}: {
+  category: string;
+  changeCategory: (v: string) => void;
+  previous?: () => void;
+  next: () => void;
+  data?: Ledger;
+  error?: string;
+  busy: boolean;
+  refresh: () => void;
+}) {
+  const w = useWords(),
+    labels = names(w);
+  const [selected, select] = React.useState("");
+  const [op, act] = React.useState<Operation>();
+  // Filled in after the page rendered; the list itself reloads every 30 seconds.
+  const [openedAt] = React.useState(() => Date.now());
+  const claims = data?.items ?? [];
+  const order = claims.find((o) => o.id === selected);
+  const alerts = data?.alerts ?? [];
+  const blocks = data?.blocks ?? [];
+  const circuits = data?.circuits ?? [];
+  const kinds: Record<string, string> = {
+    seller: w("卖家", "Seller"),
+    buyer: w("买家", "Buyer"),
+    share: w("供给", "Share"),
+  };
+  const lane = "divide-y divide-slate-200 overflow-hidden rounded-xl border bg-white text-sm ";
+  return (
+    <div className="grid min-w-0 gap-5">
+      {error ? <Alert status="danger">{error}</Alert> : null}
+      <section aria-labelledby="tm-claims" className="grid min-w-0 gap-2">
+        <div className="flex items-center gap-2">
+          <h3 id="tm-claims" className={claims.length ? heading.replace("text-slate-500", "text-amber-700") : heading}>
+            {w("待复核订单", "Orders for review")}
+            {data?.review?.count ? (
+              <span className="ml-1.5 tabular-nums text-amber-600">{data.review.count}</span>
+            ) : null}
+          </h3>
+          <select
+            className={field + " ml-auto min-w-0 max-w-[45%]"}
+            value={category}
+            aria-label={w("复核分类", "Review category")}
+            onChange={(e) => {
+              select("");
+              changeCategory(e.target.value);
+            }}
+          >
+            {Object.entries({
+              all: w("全部待复核", "All pending"),
+              claim: w("待裁决", "Open disputes"),
+              frozen: w("有效冻结", "Active holds"),
+              blocked: w("处理受阻", "Blocked"),
+              evidence: w("证据冲突", "Evidence conflicts"),
+              finance: w("财务差异", "Ledger mismatches"),
+              resolved: w("已处理", "Resolved"),
+            }).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <MarketRefreshButton busy={busy} onRefresh={refresh} />
+        </div>
+        {data?.review ? (
+          <p className={muted}>
+            {w("待裁决", "Disputes")} {data.openClaims ?? 0} · {w("已冻结", "Restricted")} {data.review.restricted} ·{" "}
+            {w("处理受阻", "Blocked")} {data.review.blocked} · {w("证据冲突", "Evidence conflicts")}{" "}
+            {data.review.evidence ?? 0} · {w("财务差异", "Ledger mismatches")} {data.review.finance ?? 0} ·{" "}
+            {w("待付总额", "Pending")} {money(data.review.units)}
+            {data.review.overdue ? (
+              <strong className="ml-2 text-rose-700">
+                {w("复核逾期", "Overdue")} {data.review.overdue}
+              </strong>
+            ) : null}
+          </p>
+        ) : null}
+        {claims.length ? (
+          <ul className={lane + (category === "resolved" ? "border-slate-300" : "border-amber-300")}>
+            {claims.map((o) => (
+              <li key={o.id}>
+                <button
+                  className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  onClick={() => select(o.id)}
+                >
+                  <span className="grid min-w-0 flex-1 gap-0.5">
+                    <span className="line-clamp-2 break-words font-medium">
+                      {[
+                        category === "resolved" &&
+                          (o.exception?.disposition || labels[o.payout ?? ""] || w("已处理", "Resolved")),
+                        o.blocked && (labels[o.blocked] ?? o.blocked),
+                        o.exception && !o.exception.closedMs && (labels[o.exception.reason] ?? o.exception.reason),
+                        o.claim && !o.claim.resolution && o.claim.reason,
+                        ...(o.restrictions ?? []).map((h) => h.reason),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || w("财务复核", "Financial review")}
+                    </span>
+                    <span className={muted}>
+                      {o.model} · {date(o.claim?.createdMs ?? o.startedMs)}{" "}
+                      {o.nextReviewMs ? (
+                        <>
+                          · {w("复核期限", "Review by")} {date(o.nextReviewMs)}
+                        </>
+                      ) : o.unlockMs && !o.paidOutMs ? (
+                        <>
+                          · {w("成熟时间", "Matures")} {date(o.unlockMs)}
+                        </>
+                      ) : null}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-medium tabular-nums">{money(o.paidUnits)}</span>
+                  <ChevronRight className="size-4 shrink-0 text-slate-500" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : data ? (
+          <Empty>
+            {category === "resolved"
+              ? w("没有已处理的订单", "No resolved orders")
+              : w("没有待复核订单", "No orders awaiting review")}
+          </Empty>
+        ) : null}
+        {data?.hasMore || previous ? (
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" className="h-9" isDisabled={busy || !previous} onPress={previous}>
+              {w("上一页", "Previous")}
+            </Button>
+            <Button variant="outline" size="sm" className="h-9" isDisabled={busy || !data?.hasMore} onPress={next}>
+              {w("下一页", "Next")}
+            </Button>
+          </div>
+        ) : null}
+      </section>
+      {alerts.length ? (
+        <section aria-labelledby="tm-alerts" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+          <h3 id="tm-alerts" className={heading.replace("text-slate-500", "text-rose-700")}>
+            {w("账务异常", "Ledger mismatches")}
+            <span className="ml-1.5 tabular-nums">{alerts.length}</span>
+          </h3>
+          <ul className={lane + "border-rose-300"}>
+            {alerts.map((a) => (
+              <li key={a.code + a.subject} className="grid gap-0.5 break-all px-4 py-3">
+                <span className="font-medium">{a.subject}</span>
+                <span className={muted}>{a.code}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {data ? (
+        <section aria-labelledby="tm-blocks" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+          <h3 id="tm-blocks" className={heading}>
+            {w("已暂停", "Blocked")}
+            {blocks.length ? <span className="ml-1.5 tabular-nums text-slate-400">{blocks.length}</span> : null}
+          </h3>
+          {blocks.length ? (
+            <ul className={lane + "border-slate-200"}>
+              {blocks.map((b) => {
+                const [code, orderId] = b.reason.split(":");
+                return (
+                  <li key={b.kind + b.subject} className="flex items-center gap-3 px-4 py-3">
+                    <StatusChip tone="warn">{kinds[b.kind] ?? b.kind}</StatusChip>
+                    <span className="grid min-w-0 flex-1 gap-0.5">
+                      <span className="truncate font-medium" title={b.subject}>
+                        {b.subject}
+                      </span>
+                      <span className={"break-all " + muted}>
+                        {code === "usage_out_of_range" ? labels[code] + " · " + orderId : b.reason}
+                      </span>
+                    </span>
+                    <Button
+                      size="sm"
+                      className="h-9 shrink-0"
+                      variant="outline"
+                      onPress={() =>
+                        act({
+                          action: "unblock",
+                          subject: b.subject,
+                          kind: b.kind,
+                          label: w("解除暂停", "Unblock"),
+                        })
+                      }
+                    >
+                      {w("恢复", "Resume")}
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <Empty>
+              {w("没有暂停的买家、卖家或供给", "No blocked buyers, sellers or Shares")}
+              <span className="mt-1 block text-xs text-slate-400">
+                {w("在审计的订单详情里可以暂停", "Block one from an order in the audit")}
+              </span>
+            </Empty>
+          )}
+        </section>
+      ) : null}
+      {circuits.length ? (
+        <section aria-labelledby="tm-circuits" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+          <h3 id="tm-circuits" className={heading}>
+            {w("自动冷却", "Cooldowns")}
+            <span className="ml-1.5 tabular-nums text-slate-400">{circuits.length}</span>
+          </h3>
+          <ul className={lane + "border-slate-200"}>
+            {circuits.map((c) => {
+              const { name, pool } = scopeText(c.scope);
+              const denied = c.until > 8640000000000000;
+              const waits = c.until > openedAt;
+              return (
+                <li key={c.scope} className="flex items-center gap-3 px-4 py-3">
+                  <span className="grid min-w-0 flex-1 gap-0.5">
+                    <span className="truncate font-medium">{name ?? w("整个账号", "Whole account")}</span>
+                    <span className={"break-all " + muted}>
+                      {labels[c.reason] ?? c.reason} · {w("连续", "failed")} {c.failures} {w("次", "times")}
+                      {waits && !denied ? " · " + w("至", "until") + " " + date(c.until) : ""}
+                    </span>
+                    <span className={"truncate " + muted} title={c.scope}>
+                      {pool}
+                    </span>
+                  </span>
+                  <StatusChip tone={denied ? "danger" : waits ? "warn" : "idle"}>
+                    {denied
+                      ? w("无模型权限", "No access")
+                      : waits
+                        ? w("冷却中", "Cooling down")
+                        : w("等待复测", "Awaiting retry")}
+                  </StatusChip>
+                  {c.reason === "model_denied" ? (
+                    <Button
+                      size="sm"
+                      className="h-9 shrink-0"
+                      variant="outline"
+                      onPress={() =>
+                        act({
+                          action: "restore_model",
+                          subject: c.scope,
+                          label: w("允许一次恢复尝试", "Enable recovery probe"),
+                        })
+                      }
+                    >
+                      {w("恢复探测", "Probe")}
+                    </Button>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
+      {op ? (
+        <OperationDialog
+          op={op}
+          close={() => act(undefined)}
+          stale={refresh}
+          done={() => {
+            act(undefined);
+            select("");
+            refresh();
+          }}
+        />
+      ) : order ? (
+        <Details o={order} seller={false} admin prompt={act} close={() => select("")} />
+      ) : null}
+    </div>
+  );
+}
+
+/** Scopes are `account/{pool}` or `model/{pool length}/{pool}/{model}/responses`. */
+function scopeText(scope: string): { name?: string; pool: string } {
+  const [, size, rest] = /^model\/(\d+)\/(.*)$/.exec(scope) ?? [];
+  if (!rest) return { pool: scope.replace(/^account\//, "") };
+  return {
+    pool: rest.slice(0, Number(size)),
+    name: modelName(rest.slice(Number(size) + 1).replace(/\/responses$/, "")),
+  };
+}

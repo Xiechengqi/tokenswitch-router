@@ -1,4 +1,5 @@
 export const DASHBOARD_CLIENTS_PATH = "/";
+export const DASHBOARD_TOKEN_MARKET_PATH = "/token-market/";
 export const DASHBOARD_SHARE_MARKET_PATH = "/share-market/";
 export const DASHBOARD_CLIENT_MARKET_PATH = "/client-market/";
 /** Prepaid balance cards: the market where Router balance is bought and sold. */
@@ -83,6 +84,7 @@ export function legacyAccountHref(pathname: string, search = ""): string | null 
 
 export type DashboardRoute =
   | typeof DASHBOARD_CLIENTS_PATH
+  | typeof DASHBOARD_TOKEN_MARKET_PATH
   | typeof DASHBOARD_SHARE_MARKET_PATH
   | typeof DASHBOARD_CLIENT_MARKET_PATH
   | typeof DASHBOARD_VOUCHERS_PATH
@@ -95,7 +97,7 @@ export type DashboardRoute =
   | typeof DASHBOARD_ACCOUNT_SECURITY_PATH
   | typeof DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH;
 export type DashboardShellActive =
-  | "clients" | "share-market" | "client-market" | "vouchers" | "providers" | "gateway" | "account"
+  | "clients" | "token-market" | "share-market" | "client-market" | "vouchers" | "providers" | "gateway" | "account"
   | "settings" | "operations" | "metrics";
 
 export function normalizeDashboardPath(pathname: string): DashboardRoute | null {
@@ -112,6 +114,7 @@ export function normalizeDashboardPath(pathname: string): DashboardRoute | null 
   if (pathname.startsWith("/vouchers")) return DASHBOARD_VOUCHERS_PATH;
   if (pathname.startsWith("/providers")) return DASHBOARD_PROVIDERS_PATH;
   if (pathname.startsWith("/gateway")) return DASHBOARD_GATEWAY_PATH;
+  if (pathname.startsWith("/token-market")) return DASHBOARD_TOKEN_MARKET_PATH;
   if (pathname.startsWith("/share-market")) return DASHBOARD_SHARE_MARKET_PATH;
   // Keep old Token Market bookmarks safe, but land them on the built-in
   // Share Market rather than exposing a retired registry state.
@@ -154,6 +157,7 @@ export function pathnameForDashboardShell(pathname: string): DashboardShellActiv
   if (pathname.startsWith("/vouchers")) return "vouchers";
   if (pathname.startsWith("/providers")) return "providers";
   if (pathname.startsWith("/gateway")) return "gateway";
+  if (pathname.startsWith("/token-market")) return "token-market";
   if (pathname.startsWith("/share-market")) return "share-market";
   if (pathname.startsWith("/markets")) return "share-market";
   if (pathname.startsWith("/clients")) return "clients";

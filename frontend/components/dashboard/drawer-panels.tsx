@@ -847,7 +847,7 @@ function grantsToLimitStatusRows(
   }));
 }
 
-type UserLimitRoleTag = "owner" | "shareto" | "sharemarket";
+type UserLimitRoleTag = "owner" | "shareto" | "sharemarket" | "token_market";
 
 function userLimitRoleTag(
   row: ShareUserLimitStatusRow,
@@ -855,6 +855,7 @@ function userLimitRoleTag(
 ): UserLimitRoleTag {
   const manager = grant?.manager ?? row.manager;
   if (manager === "routerShareMarket") return "sharemarket";
+  if ((grant?.role || row.role)?.startsWith("token_market")) return "token_market";
   if ((grant?.role || row.role) === "owner") return "owner";
   return "shareto";
 }
@@ -1349,6 +1350,7 @@ export function ShareUserLimitsTable({
     owner: t("dashboard.usageEmail.role.owner"),
     shareto: t("dashboard.usageEmail.role.shareto"),
     sharemarket: t("dashboard.usageEmail.role.sharemarket"),
+    token_market: t("nav.tokenMarketTab"),
   };
   const periodLabels: Record<ShareTokenPeriod, string> = {
     accountReset: t("dashboard.userLimit.periodAccountReset"),

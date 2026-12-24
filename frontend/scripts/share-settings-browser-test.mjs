@@ -55,6 +55,13 @@ function Harness() {
   window.protectionDialog = owner => { setShare({...structuredClone(initial),shareId:owner?"free-owner":"free-visitor",freeAccess:true,canManage:owner}); setFull(true); };
   window.fullDialog = () => { setShare(structuredClone(initial)); setFull(true); };
   window.capabilityDialog = () => { setShare({...structuredClone(initial), grantCapabilityPolicy:true}); setFull(true); };
+  window.hoursDialog = () => {
+    const market = grant("token@example.com", 0, 8);
+    market.role = "token_market";
+    market.policy.expiresAt = 2073744023456;
+    setShare({...structuredClone(initial), grantCapabilityPolicy:true, userGrants:{...initial.userGrants,[market.email]:market}});
+    setFull(true);
+  };
   window.appDialog = () => { setShare({
     ...structuredClone(initial),
     bindings: { claude: "claude-provider", codex: "codex-provider" },
@@ -722,6 +729,45 @@ try {
   await protectionButton("Cancel").click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
   console.log("PASS Share error previews, history in both dialogs, status filters, paging and rental expiry");
+
+  const hourWrites = [];
+  const beforeHours = receiptReads;
+  await page.route("**/v1/token-market/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/models")) return route.fulfill({json:{email:"token@example.com",models:[]}});
+    if (path.endsWith("/me/supply")) return route.fulfill({json:{
+      scheduleVersion:1, serverNowMs:Date.now(), items:[],
+      schedules:{"share-1":{scheduleRevision:4,plan:{mode:"always"},windows:[],open:true}},
+    }});
+    const input = route.request().postDataJSON();
+    if (path.endsWith("/schedule/preview")) {
+      assert.equal(input.expiresAt,2073744023456);
+      return route.fulfill({json:{open:false,windows:[{startMs:Date.now()+5000,endMs:Date.now()+8000}]}});
+    }
+    assert.ok(path.endsWith("/share-1/schedule"));
+    hourWrites.push(input);
+    if (hourWrites.length === 1) return route.abort("connectionreset");
+    return route.fulfill({json:{operationId:input.operationId,status:"applied"}});
+  });
+  await page.evaluate(() => window.hoursDialog());
+  await page.clock.runFor(1000);
+  await page.getByRole("row").filter({hasText:"token@example.com"}).getByRole("button",{name:"Edit",exact:true}).click();
+  await page.getByRole("button",{name:/Every night/}).click();
+  await runUntil(() => page.getByText("Outside hours now").count(), "hours preview");
+  await page.getByRole("dialog").last().getByRole("button",{name:"Apply",exact:true}).click();
+  assert.equal(hourWrites.length,0);
+  const saveHours = page.getByRole("button",{name:"Save",exact:true});
+  await saveHours.click();
+  await page.getByText(/Selling hours are unconfirmed/).waitFor();
+  await saveHours.click();
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.equal(receiptReads,beforeHours);
+  assert.equal(hourWrites.length,2);
+  assert.deepEqual(hourWrites[0],hourWrites[1]);
+  assert.equal(hourWrites[1].grantRevision,8);
+  assert.equal(hourWrites[1].scheduleEdit.expectedScheduleRevision,4);
+  assert.equal(hourWrites[1].scheduleEdit.plan.mode,"weekly");
+  console.log("PASS Router Share stages hours without changing the grant and safely retries a lost response");
 
   // Pass a built tokenswitch-client web-dist to exercise both Web applications together.
   if (process.argv[2]) {

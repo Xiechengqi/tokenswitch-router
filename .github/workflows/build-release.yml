@@ -71,6 +71,7 @@ jobs:
         run: |
           bash ../scripts/ci/timed.sh 'Flags' npm run test:flags
           npm run test:token-units
+          npm run test:token-market
           npm run test:usd-micros
           npm run test:auth-password
           npm run test:market-wallet

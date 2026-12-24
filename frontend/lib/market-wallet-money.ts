@@ -144,6 +144,8 @@ export function safeMarketReturnPath(raw: string | null): string | null {
         const values = url.searchParams.getAll(key);
         if (values.length !== 1 || !/^[A-Za-z0-9_-]{1,256}$/.test(values[0])) return null;
       }
+    } else if (url.pathname === "/token-market/") {
+      if (url.search && !/^\?view=(catalog|keys|usage)$/.test(url.search)) return null;
     } else if (url.pathname !== "/share-market/" && url.pathname !== "/client-market/") return null;
     return `${url.pathname}${url.search}`;
   } catch {

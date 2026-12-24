@@ -24,6 +24,7 @@ import { AnnouncementDialog } from "@/components/announcement/announcement-dialo
 import {
   DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH,
   DASHBOARD_CLIENTS_PATH,
+  DASHBOARD_TOKEN_MARKET_PATH,
   DASHBOARD_SHARE_MARKET_PATH,
   DASHBOARD_CLIENT_MARKET_PATH,
   DASHBOARD_VOUCHERS_PATH,
@@ -50,15 +51,16 @@ function sameRouterDomainClientRedirect(raw: string | null) {
   }
 }
 
-type DashboardNavKey = "clients" | "share-market" | "client-market" | "vouchers" | "providers" | "gateway";
+type DashboardNavKey = "clients" | "token-market" | "share-market" | "client-market" | "vouchers" | "providers" | "gateway";
 
 /** Pages that show the section tabs. Account pages keep them, with none selected. */
-const DASHBOARD_NAV_PAGES: readonly DashboardShellActive[] = ["clients", "share-market", "client-market", "vouchers", "providers", "gateway", "account"];
+const DASHBOARD_NAV_PAGES: readonly DashboardShellActive[] = ["clients", "token-market", "share-market", "client-market", "vouchers", "providers", "gateway", "account"];
 
 function DashboardNav({ active, authed }: { active: DashboardShellActive; authed: boolean }) {
   const { t } = useLocaleText();
   const items: { id: DashboardNavKey; href: string; icon: typeof House; label: string }[] = [
     { id: "clients", href: DASHBOARD_CLIENTS_PATH, icon: House, label: t("nav.clientsTab") },
+    { id: "token-market", href: DASHBOARD_TOKEN_MARKET_PATH, icon: Coins, label: t("nav.tokenMarketTab") },
     { id: "share-market", href: DASHBOARD_SHARE_MARKET_PATH, icon: Share2, label: t("nav.shareMarketTab") },
     { id: "client-market", href: DASHBOARD_CLIENT_MARKET_PATH, icon: Network, label: t("nav.clientMarketTab") },
     { id: "vouchers", href: DASHBOARD_VOUCHERS_PATH, icon: Ticket, label: t("nav.vouchersTab") },

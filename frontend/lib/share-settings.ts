@@ -67,7 +67,7 @@ export function ordinaryShareUserGrant(
   return {
     ...(isRevokedRouterShareMarketGrant(previous) ? undefined : previous),
     email: normalizedEmail,
-    role: isOwner ? "owner" : "shareto",
+    role: isOwner ? "owner" : previous?.role?.startsWith("token_market") ? previous.role : "shareto",
     active: true,
     manager: isOwner ? "owner" : "manual",
     entitlementId: undefined,
@@ -92,7 +92,7 @@ export function buildOrdinaryUserGrantsPatch(
     [
       owner,
       ...Object.values(grants ?? {})
-        .filter((grant) => grant.active !== false && grant.role === "shareto")
+        .filter((grant) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")))
         .map((grant) => (grant.email || "").trim().toLowerCase()),
     ].filter(Boolean),
   );
@@ -154,7 +154,7 @@ export function draftFromShare(share: ShareView): ShareSettingsDraft {
     userGrants[email] = {
       ...grant,
       email,
-      role: email === ownerEmail ? "owner" : "shareto",
+      role: email === ownerEmail ? "owner" : grant.role?.startsWith("token_market") ? grant.role : "shareto",
       policy: share.grantCapabilityPolicy ? grant.policy : grant.pendingValueQuota?.policy ?? grant.policy,
     };
   }
@@ -249,7 +249,9 @@ export function changedUserGrants(next: ShareUserGrantMap, baseline: ShareUserGr
     if (isRouterShareMarketManagedGrant(before) || isRouterShareMarketManagedGrant(after)) continue;
     const wasActive = !!before && before.active !== false;
     const isActive = !!after && after.active !== false;
-    if (wasActive === isActive && (!isActive || grantPolicyFingerprint(before, grantCapabilities) === grantPolicyFingerprint(after, grantCapabilities))) continue;
+    // An explicit re-confirmation can keep all quota values unchanged.
+    const renewed = before?.role === "token_market_paused" && after?.role === "token_market";
+    if (!renewed && wasActive === isActive && (!isActive || grantPolicyFingerprint(before, grantCapabilities) === grantPolicyFingerprint(after, grantCapabilities))) continue;
     edits[email] = { expectedRevision: before?.revision ?? 0, policy: isActive ? (grantCapabilities ? grantQuotaTerms(after.policy) : after.policy) : null };
   }
   return edits;

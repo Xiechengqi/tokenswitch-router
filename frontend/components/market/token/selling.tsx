@@ -1,0 +1,1137 @@
+"use client";
+
+import { VerificationBadge } from "@/components/common/market-verification";
+import * as React from "react";
+import { Alert, Button } from "@heroui/react";
+import { ChevronRight, Coins, Hourglass, Mail, ReceiptText, Tag, Wallet } from "lucide-react";
+import { ScheduleEditor, ScheduleLine, useSchedule } from "./schedule-editor";
+import type { ScheduleEdit, ScheduleFeed } from "./schedule";
+import { replaceCurrentSearch } from "@/lib/url-search";
+import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
+import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
+import { QuotaMeter, RentalStat, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
+import { ApiError, getShareUserLimitStatus } from "@/lib/api";
+import {
+  formatTokenMillions,
+  millionsInputToTokens,
+  tokensToMillionsInput,
+  validTokenMillionsInput,
+} from "@/lib/token-units";
+import { formatUsdLimit, microsToUsdInput, parseUsdLimit } from "@/lib/share-value-quota";
+import type { ShareTokenPeriod, ShareUserLimitStatusRow, ShareUserPolicy } from "@/lib/types";
+import {
+  api,
+  cards,
+  CopyValue,
+  date,
+  Dialog,
+  Empty,
+  multiple,
+  Provider,
+  field,
+  heading,
+  money,
+  muted,
+  panel,
+  sum,
+  Tariff,
+  useAction,
+  useData,
+  useWords,
+  type Catalog,
+  type Ledger,
+  type Summary,
+  type Supply,
+  type Words,
+} from "./common";
+
+type State = { tone: RentalTone; label: string; fix?: string };
+
+/** What a Share is doing now and, if the seller can change that, how. */
+export function supplyState(w: Words, reason: string): State {
+  const states: Record<string, State> = {
+    ready: { tone: "ok", label: w("接单中", "Selling") },
+    schedule_waiting: { tone: "idle", label: w("等待时段", "Outside hours") },
+    schedule_ended: {
+      tone: "idle",
+      label: w("时段已结束", "Window ended"),
+      fix: w("请重新设置接单时段或下架。", "Choose new hours or unlist."),
+    },
+    schedule_unconfirmed: {
+      tone: "warn",
+      label: w("时段未确认", "Unconfirmed"),
+      fix: w("新单已暂停，请核对并重新保存挂售设置。", "Orders paused. Review and save the listing again."),
+    },
+    schedule_identity: {
+      tone: "warn",
+      label: w("需确认时段", "Review hours"),
+      fix: w("账号已变更，请重新选择时段。", "The account changed. Choose selling hours again."),
+    },
+    schedule_invalid: {
+      tone: "warn",
+      label: w("时段异常", "Invalid hours"),
+      fix: w("无法读取原时段，已暂停接单。请重新设置。", "Unable to read hours. Orders paused until reset."),
+    },
+    clock_skew: {
+      tone: "warn",
+      label: w("时钟异常", "Clock skew"),
+      fix: w("请联系管理员校准 Router 时间。", "Ask the administrator to sync the Router clock."),
+    },
+    busy: { tone: "info", label: w("并发已满", "Busy") },
+    stopped: { tone: "warn", label: w("已停止接单", "Orders stopped") },
+    syncing: { tone: "info", label: w("同步中", "Syncing") },
+    eligible: { tone: "idle", label: w("未挂售", "Not listed") },
+    cooldown: { tone: "warn", label: w("冷却中", "Cooling down") },
+    paused: { tone: "idle", label: w("市场暂停", "Market paused") },
+    health: { tone: "info", label: w("健康检查中", "Checking health") },
+    offline: {
+      tone: "danger",
+      label: w("离线", "Offline"),
+      fix: w("启动 Client 后自动恢复接单。", "Selling resumes once the Client is running."),
+    },
+    inactive: {
+      tone: "idle",
+      label: w("未启用", "Inactive"),
+      fix: w("Share 已停用或到期，请先启用。", "Enable or renew the Share first."),
+    },
+    binding_missing: { tone: "warn", label: w("请核对 Codex 绑定和授权", "Check Codex binding and access") },
+    grant_expired: {
+      tone: "warn",
+      label: w("授权已到期", "Grant expired"),
+      fix: w("请更新授权期限或下架。", "Renew the grant or unlist."),
+    },
+    grant_limit: {
+      tone: "warn",
+      label: w("额度用尽或到期", "Used up or expired"),
+      fix: w("提高额度或延长期限后继续接单。", "Raise the limit or extend the expiry to resume."),
+    },
+    quota: { tone: "warn", label: w("账号额度用尽", "Account quota used up") },
+    provider_unavailable: {
+      tone: "danger",
+      label: w("供应商不可用", "Provider unavailable"),
+      fix: w("在 Client 中检查供应商账号。", "Check the provider account in the Client."),
+    },
+    model_denied: {
+      tone: "danger",
+      label: w("模型访问受限", "Model denied"),
+      fix: w("上游账号无权使用此模型。", "The upstream account cannot use this model."),
+    },
+    reconfirm: {
+      tone: "warn",
+      label: w("需重新授权", "Consent needed"),
+      fix: w("账号、设备或所有者已变更，确认后恢复接单。", "The account, device or owner changed. Confirm to resume."),
+    },
+    seller_identity: {
+      tone: "danger",
+      label: w("账号信息冲突", "Account conflict"),
+      fix: w(
+        "收款账号与此 Share 的所有者记录不一致，无法结算。请联系平台处理。",
+        "The payout account does not match this Share's owner record, so orders cannot settle. Contact support.",
+      ),
+    },
+    owner_missing: {
+      tone: "danger",
+      label: w("所有者未注册", "Owner not registered"),
+      fix: w("请用 Share 所有者邮箱在本站注册并验证。", "Sign up here and verify the email that owns this Share."),
+    },
+    identity_conflict: {
+      tone: "danger",
+      label: w("上游账号重复", "Duplicate account"),
+      fix: w("同一上游账号被多个 Share 使用，请只保留一个。", "Several Shares use one upstream account. Keep one."),
+    },
+    upgrade_required: {
+      tone: "warn",
+      label: w("请升级 Client", "Upgrade Client"),
+      fix: w("升级到最新版 Client 后即可挂售。", "Install the latest Client to list this Share."),
+    },
+    rental: {
+      tone: "idle",
+      label: w("出租中", "Rented"),
+      fix: w("租约结束并下架拼车后可接单。", "Available after the rental ends and its listing closes."),
+    },
+    free_share: {
+      tone: "idle",
+      label: w("免费 Share", "Free Share"),
+      fix: w("关闭公开免费后可接单。", "Turn off free access to sell."),
+    },
+    suspended: {
+      tone: "danger",
+      label: w("平台已暂停", "Suspended"),
+      fix: w("请联系平台了解原因。", "Contact support for the reason."),
+    },
+    not_in_catalog: { tone: "idle", label: w("账号不支持", "Not supported") },
+    market_waiting: { tone: "idle", label: w("等待市场开放", "Awaiting publication") },
+    verification_required: { tone: "idle", label: w("等待本站核验", "Awaiting review") },
+    verification_expired: { tone: "warn", label: w("官验已到期", "Review expired") },
+    verification_revoked: { tone: "warn", label: w("官验已撤销", "Review revoked") },
+    source_required: {
+      tone: "warn",
+      label: w("等待来源信息", "Awaiting source"),
+      fix: w("请更新 Client 并同步 Share。", "Update the Client and sync the Share."),
+    },
+    source_mismatch: { tone: "warn", label: w("请核对上游绑定", "Check upstream binding") },
+    model_mismatch: {
+      tone: "idle",
+      label: w("等待匹配模型", "No matching model"),
+      fix: w("市场开放此账号的模型后自动接单。", "Selling starts when the market opens a model it serves."),
+    },
+  };
+  return states[reason] ?? { tone: "idle", label: reason };
+}
+
+/** Shows the best thing any of the Share's models is doing. */
+const ORDER = ["ready", "busy", "syncing", "schedule_waiting", "eligible", "cooldown", "health", "paused"];
+function lead(list: Supply[]) {
+  const rank = (s: Supply) => {
+    const at = ORDER.indexOf(s.reason);
+    return at < 0 ? ORDER.length : at;
+  };
+  return [...list].sort((a, b) => rank(a) - rank(b))[0];
+}
+
+function periodNames(w: Words): Record<ShareTokenPeriod, string> {
+  return {
+    lifetime: w("累计", "In total"),
+    day: w("每天", "Per day"),
+    week: w("每周", "Per week"),
+    calendarMonth: w("每月", "Per month"),
+    billingMonth: w("每个账期", "Per billing month"),
+    sevenDays: w("每 7 天", "Every 7 days"),
+    thirtyDays: w("每 30 天", "Every 30 days"),
+    accountReset: w("随账号重置", "Account reset"),
+  } as Record<ShareTokenPeriod, string>;
+}
+
+function limitText(w: Words, p?: ShareUserPolicy) {
+  const amount = p?.valueQuota
+    ? formatUsdLimit(p.valueQuota.limitUsdMicros)
+    : p?.tokenLimit
+      ? formatTokenMillions(p.tokenLimit) + " Token"
+      : "";
+  if (!amount) return w("不限", "Unlimited");
+  const period = p?.tokenPeriod ?? "lifetime";
+  return amount + (period === "lifetime" ? "" : " · " + periodNames(w)[period]);
+}
+const untilText = (w: Words, ms?: number) => (ms ? date(ms) : w("跟随 Share", "With the Share"));
+
+type Draft = { amount: string; period: ShareTokenPeriod; parallel: string; expires: string };
+const localInput = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+
+function draftOf(s: Supply): Draft {
+  const p = s.policy;
+  const expires = p ? p.expiresAt : s.defaultExpiresAt;
+  return {
+    amount: p?.valueQuota ? microsToUsdInput(p.valueQuota.limitUsdMicros) : tokensToMillionsInput(p?.tokenLimit),
+    period: p?.tokenPeriod ?? "lifetime",
+    parallel: p ? String(p.parallelLimit ?? "") : "1",
+    expires: expires ? localInput(expires) : "",
+  };
+}
+
+/** The policy a draft stands for, or null while a field is invalid. */
+function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
+  const usd = s.policy?.valueQuota;
+  const value = usd ? parseUsdLimit(d.amount) : undefined;
+  const parallel = d.parallel ? Number(d.parallel) : undefined;
+  if (value ? !value.ok : d.amount && !validTokenMillionsInput(d.amount)) return null;
+  if (parallel !== undefined && (!Number.isInteger(parallel) || parallel < 1 || parallel > 10000)) return null;
+  const initial = draftOf(s);
+  // An untouched time keeps its seconds.
+  const expiresAt =
+    d.expires === initial.expires
+      ? s.policy
+        ? s.policy.expiresAt
+        : s.defaultExpiresAt
+      : d.expires
+        ? Date.parse(d.expires)
+        : undefined;
+  if (expiresAt != null && !(expiresAt > (s.serverNowMs ?? Date.now()))) return null;
+  return {
+    ...s.policy,
+    ...(usd && value?.ok ? { valueQuota: { ...usd, limitUsdMicros: value.micros } } : {}),
+    parallelLimit: parallel,
+    tokenLimit: usd ? undefined : (millionsInputToTokens(d.amount) ?? undefined),
+    tokenPeriod: d.amount ? d.period : "lifetime",
+    expiresAt,
+    tokenPeriodAnchorAtMs: s.policy?.tokenPeriod === d.period ? s.policy.tokenPeriodAnchorAtMs : undefined,
+  };
+}
+
+function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft) => void }) {
+  const w = useWords();
+  const usd = !!s.policy?.valueQuota;
+  const names = periodNames(w);
+  const fixed = usd || ["accountReset", "sevenDays", "thirtyDays", "billingMonth"].includes(draft.period);
+  const badAmount = usd ? !parseUsdLimit(draft.amount).ok : !!draft.amount && !validTokenMillionsInput(draft.amount);
+  const label = "grid min-w-0 gap-1 text-xs text-slate-600";
+  return (
+    <div className="grid min-w-0 gap-3">
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,6.5rem)] gap-2">
+        <label className={label}>
+          {usd ? w("额度上限（$）", "Limit ($)") : w("额度上限（百万 Token）", "Limit (M tokens)")}
+          <input
+            className={field + " w-full"}
+            inputMode="decimal"
+            value={draft.amount}
+            placeholder={w("不限", "Unlimited")}
+            aria-invalid={badAmount}
+            onChange={(e) => set({ ...draft, amount: e.target.value.trim() })}
+          />
+        </label>
+        <label className={label}>
+          {w("周期", "Window")}
+          <select
+            className={field + " w-full disabled:bg-slate-50 disabled:text-slate-500"}
+            value={draft.amount ? draft.period : "lifetime"}
+            disabled={fixed || !draft.amount}
+            onChange={(e) => set({ ...draft, period: e.target.value as ShareTokenPeriod })}
+          >
+            {(Object.keys(names) as ShareTokenPeriod[])
+              .filter((id) => id === draft.period || ["lifetime", "day", "week", "calendarMonth"].includes(id))
+              .map((id) => (
+                <option key={id} value={id}>
+                  {names[id]}
+                </option>
+              ))}
+          </select>
+        </label>
+      </div>
+      {badAmount ? (
+        <p className="text-xs text-rose-700">
+          {w("请输入大于零的数字，最多六位小数。", "Enter a number above zero with up to six decimals.")}
+        </p>
+      ) : null}
+      <div className="grid min-w-0 grid-cols-[minmax(0,5rem)_minmax(0,1fr)] gap-2">
+        <label className={label}>
+          {w("并发", "Parallel")}
+          <input
+            type="number"
+            min="1"
+            max="10000"
+            className={field + " w-full"}
+            value={draft.parallel}
+            placeholder={w("不限", "No limit")}
+            onChange={(e) => set({ ...draft, parallel: e.target.value })}
+          />
+        </label>
+        <label className={label}>
+          {w("到期，留空跟随 Share", "Expiry, blank follows the Share")}
+          <input
+            type="datetime-local"
+            className={field + " w-full"}
+            value={draft.expires}
+            onChange={(e) => set({ ...draft, expires: e.target.value })}
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+type Send = (s: Supply, remove: boolean, policy?: ShareUserPolicy, scheduleEdit?: ScheduleEdit) => void;
+
+function Title({ s, children }: { s: Supply; children?: React.ReactNode }) {
+  return (
+    <header className="flex min-w-0 items-start gap-2">
+      <div className="min-w-0 flex-1">
+        <h4 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-slate-900">
+          <a
+            className="truncate hover:underline"
+            title={s.subdomain}
+            href={"/?focusKind=share&focusId=" + encodeURIComponent(s.shareId)}
+          >
+            {s.subdomain}
+          </a>
+          <VerificationBadge value={s.verification} />
+        </h4>
+        {/* An unnamed Share reports its owner's email, which the seller knows. */}
+        {s.name && !s.name.includes("@") ? (
+          <p className="truncate text-xs text-slate-600" title={s.name}>
+            {s.name}
+          </p>
+        ) : null}
+      </div>
+      {children}
+    </header>
+  );
+}
+
+function capacityLabel(w: Words, s: Supply) {
+  const causes: Record<string, string> = {
+    window_exhausted: w("上游额度已用完", "Upstream quota exhausted"),
+    grant_busy: w("市场授权并发已满", "Market grant full"),
+    share_busy: w("Share 并发已满", "Share full"),
+    account_busy: w("账号池并发已满", "Account full"),
+    model_throttled: w("上游模型暂时限流", "Model throttled"),
+    client_busy: w("Client 资源不足", "Client at capacity"),
+    grant_unavailable: w("授权额度同步中", "Checking grant quota"),
+    grant_exhausted: w("授权额度耗尽", "Grant exhausted"),
+    probing: w("正在试用恢复名额", "Recovery probe in progress"),
+    binding_filtered: w("请检查供应商模型过滤设置", "Check the provider model filter"),
+    supply_unreachable: w("Client 暂时无法连接", "Client unreachable"),
+    model_capacity: w("上游模型繁忙", "Upstream model busy"),
+    account_unavailable: w("上游账号暂不可用", "Upstream account unavailable"),
+  };
+  return s.capacityReason && causes[s.capacityReason];
+}
+
+function Models({ list, main }: { list: Supply[]; main: string }) {
+  const w = useWords();
+  const rows = list.filter((x) => x.model);
+  if (!rows.length) return null;
+  return (
+    <ul className="flex min-w-0 flex-wrap gap-1">
+      {rows.map((x) => (
+        <li
+          key={x.model}
+          className="max-w-full break-all rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4 text-slate-700"
+        >
+          {x.model}
+          {x.reason !== main || x.cooldownUntil || capacityLabel(w, x) ? (
+            <span className="text-amber-800">
+              {" · "}
+              {capacityLabel(w, x) || supplyState(w, x.reason).label}
+              {x.cooldownUntil && rows.length > 1 ? " · " + w("最早复查 ", "Check from ") + date(x.cooldownUntil) : ""}
+            </span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Quota left in the current window. Only Token limits report usage here. */
+function Remaining({ s, email, version }: { s: Supply; email: string; version: number }) {
+  const w = useWords();
+  const [row, set] = React.useState<ShareUserLimitStatusRow>();
+  const limit = s.policy?.valueQuota ? undefined : s.policy?.tokenLimit;
+  React.useEffect(() => {
+    if (!limit) return;
+    let live = true;
+    getShareUserLimitStatus(s.shareId)
+      .then((r) => live && set(r.rows.find((x) => x.email.toLowerCase() === email.toLowerCase())))
+      // The limit itself is still shown.
+      .catch(() => live && set(undefined));
+    return () => {
+      live = false;
+    };
+  }, [s.shareId, limit, email, version]);
+  if (!limit || row?.tokensUsed == null) return null;
+  const left = Math.max(0, limit - row.tokensUsed);
+  const percent = (100 * left) / limit;
+  const end = Math.min(s.policy?.expiresAt ?? Infinity, row.resetsAt ? Date.parse(row.resetsAt) : Infinity);
+  const remainingMs = end - Date.now();
+  return (
+    <div className="grid gap-1.5">
+      <p className="flex items-baseline justify-between gap-2 text-xs text-slate-600">
+        <span>
+          {w("剩余", "Left")} <b className="font-semibold tabular-nums text-slate-900">{formatTokenMillions(left)}</b>
+        </span>
+        {row.resetsAt ? (
+          <span className="truncate tabular-nums">
+            {date(Date.parse(row.resetsAt))} {w("重置", "reset")}
+          </span>
+        ) : null}
+      </p>
+      {left > 0 && remainingMs > 0 && remainingMs <= 86400000 ? (
+        <p className="text-xs text-amber-800">
+          {w(
+            "当前授权或额度窗口将在 24 小时内结束，仍有剩余额度。",
+            "The grant or quota window ends within 24 hours with unused quota.",
+          )}
+        </p>
+      ) : null}
+      <QuotaMeter
+        label={w("剩余额度", "Quota left")}
+        percent={percent}
+        parts={[{ percent, tone: percent <= 10 ? "danger" : percent <= 30 ? "warn" : "ok" }]}
+      />
+    </div>
+  );
+}
+
+function ListedCard({
+  list,
+  totals,
+  email,
+  version,
+  busy,
+  edit,
+}: {
+  list: Supply[];
+  totals?: Summary[];
+  email: string;
+  version: number;
+  busy: boolean;
+  edit: (s: Supply, remove: boolean) => void;
+}) {
+  const w = useWords();
+  const s = lead(list);
+  const state = supplyState(w, s.reason);
+  const syncing = s.reason === "syncing" || !!s.stopped;
+  const disputed = totals ? sum(totals, "disputedUnits") : 0n;
+  return (
+    <article className={panel + " flex flex-col gap-3"}>
+      <Title s={s}>
+        <StatusChip tone={state.tone}>{state.label}</StatusChip>
+      </Title>
+      <div>
+        <p className="text-xl font-semibold tabular-nums tracking-tight text-slate-900">
+          {totals ? money(sum(totals, "todayUnits")) : "—"}
+        </p>
+        <p className={muted}>
+          {w("今日净收益", "Net today")} · {totals?.reduce((n, t) => n + t.todayRequests, 0) ?? "—"}{" "}
+          {w("次请求", "requests")}
+        </p>
+      </div>
+      {s.stopped ? (
+        <p className="text-xs text-amber-800">
+          {s.syncState === "changed"
+            ? w(
+                "授权已变化，仍暂停接单。请确认要移除当前授权。",
+                "Grant changed. Orders remain stopped. Confirm removal of this grant.",
+              )
+            : s.syncState === "failed"
+              ? w("移除授权失败，系统将继续重试。", "Removal failed. Retrying automatically.")
+              : w("已停止新单，正在同步移除授权。", "New orders stopped. Removing the grant.")}
+        </p>
+      ) : null}
+      {!s.stopped && <ScheduleLine value={s.schedule} listed />}
+      {s.reason === "schedule_waiting" && (
+        <p className={muted}>{w("到时请保持 Client 在线。", "Keep the Client online during selling hours.")}</p>
+      )}
+      {email ? <Remaining s={s} email={email} version={version} /> : null}
+      {s.resetMs ? (
+        <p className={muted}>
+          {w("上游额度重置", "Upstream quota resets")} {date(s.resetMs)}
+        </p>
+      ) : null}
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+        {[
+          [w("待到账", "Pending"), totals ? money(sum(totals, "pendingUnits")) : "—"],
+          [w("额度", "Limit"), limitText(w, s.policy)],
+          [w("并发", "Parallel"), s.policy?.parallelLimit ?? w("不限", "No limit")],
+          [w("到期", "Until"), untilText(w, s.policy?.expiresAt)],
+        ].map(([k, v]) => (
+          <React.Fragment key={k}>
+            <dt className="text-slate-600">{k}</dt>
+            <dd className="truncate text-right font-medium tabular-nums text-slate-900">{v}</dd>
+          </React.Fragment>
+        ))}
+        {disputed > 0n ? (
+          <>
+            <dt className="text-amber-800">{w("争议冻结", "On hold")}</dt>
+            <dd className="text-right font-medium tabular-nums text-amber-800">{money(disputed)}</dd>
+          </>
+        ) : null}
+      </dl>
+      <Models list={list} main={s.reason} />
+      {s.cooldownUntil && list.length === 1 ? (
+        <p className="text-xs leading-5 text-amber-800">
+          {w("最早重新检查", "Next check from")} {date(s.cooldownUntil)}
+        </p>
+      ) : state.fix ? (
+        <p className="text-xs leading-5 text-amber-800">{state.fix}</p>
+      ) : null}
+      <div className="mt-auto flex gap-2">
+        <Button
+          className="h-9 flex-1"
+          size="sm"
+          variant={s.needsConsent ? "primary" : "outline"}
+          isDisabled={busy || syncing}
+          onPress={() => edit(s, false)}
+        >
+          {s.needsConsent
+            ? w("重新授权", "Confirm again")
+            : s.reason === "schedule_ended"
+              ? w("重新设置", "Reschedule")
+              : w("挂售设置", "Listing settings")}
+        </Button>
+        <Button
+          className="h-9"
+          size="sm"
+          variant="outline"
+          isDisabled={busy || (s.stopped && s.syncState !== "failed" && s.syncState !== "changed")}
+          onPress={() => edit(s, true)}
+        >
+          {s.stopped
+            ? w("重试移除", "Retry removal")
+            : !s.authorized
+              ? w("取消挂售", "Cancel listing")
+              : w("下架", "Unlist")}
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+function EligibleCard({
+  list,
+  busy,
+  send,
+  edit,
+}: {
+  list: Supply[];
+  busy: boolean;
+  send: Send;
+  edit: (s: Supply) => void;
+}) {
+  const w = useWords();
+  const s = list.find((x) => x.available) ?? list[0];
+  const policy = policyOf(s, draftOf(s));
+  const limited = s.schedule?.plan?.mode !== "always" || !!s.schedule?.problem;
+  return (
+    <article className={panel + " flex flex-col gap-3"}>
+      <Title s={s} />
+      {s.requestReview ? (
+        <p className={muted}>
+          {w(
+            "自定义来源需逐张核验。授权后，本站核验通过且开放对应模型时会自动参与接单。",
+            "Custom sources need review. After authorization, selling starts automatically when verified and published.",
+          )}
+        </p>
+      ) : (
+        <Models list={list} main={s.reason} />
+      )}
+      <div className="mt-auto grid min-w-0 gap-2">
+        <ScheduleLine value={s.schedule} />
+        <button
+          type="button"
+          className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg bg-slate-100 px-2.5 py-2 text-left text-xs leading-5 text-slate-700 hover:bg-slate-200 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={() => edit(s)}
+        >
+          <span className="min-w-0 flex-1">
+            {w("额度不限 · 并发 1", "No cap · Parallel 1")} · {untilText(w, s.defaultExpiresAt)}
+            <span className="block font-semibold">
+              {w("接单时段", "Selling hours")} · {limited ? w("查看设置", "Review") : w("全天", "All day")}
+            </span>
+          </span>
+          <ChevronRight className="size-4 shrink-0" aria-hidden />
+        </button>
+        <Button
+          className="h-9 w-full"
+          size="sm"
+          variant="primary"
+          isDisabled={busy || !s.schedule}
+          onPress={() => (limited || !policy ? edit(s) : send(s, false, policy))}
+        >
+          {s.requestReview
+            ? w("授权并申请核验", "Authorize for review")
+            : limited
+              ? w("设置并挂售", "Review and list")
+              : w("一键挂售", "List now")}
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+function Section({
+  id,
+  title,
+  count,
+  tone = "slate",
+  first,
+  children,
+}: {
+  id: string;
+  title: string;
+  count: number;
+  tone?: "slate" | "amber";
+  first: boolean;
+  children: React.ReactNode;
+}) {
+  const amber = tone === "amber";
+  return (
+    <section aria-labelledby={id} className={"grid gap-2 " + (first ? "" : "border-t border-slate-200 pt-5")}>
+      <div className="flex min-h-9 flex-wrap items-center gap-2">
+        <h3 id={id} className={amber ? heading.replace("text-slate-500", "text-amber-700") : heading}>
+          {title}
+          {count ? (
+            <span className={"ml-1.5 tabular-nums " + (amber ? "text-amber-600" : "text-slate-400")}>{count}</span>
+          ) : null}
+        </h3>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function Selling({
+  catalog,
+  version,
+  refresh,
+  openEarnings,
+}: {
+  catalog: Catalog;
+  version: number;
+  refresh: () => void;
+  openEarnings: () => void;
+}) {
+  const w = useWords();
+  const [tick, reload] = React.useReducer((n) => n + 1, 0);
+  const supply = useData<ScheduleFeed & { items: Supply[] }>("me/supply", version + tick, 15000);
+  const feed = supply.data;
+  React.useEffect(() => {
+    if (!feed?.serverNowMs) return;
+    const next = Math.min(...Object.values(feed.schedules ?? {}).map((s) => s.nextTransitionMs ?? Infinity));
+    const delay = next - feed.serverNowMs;
+    const timer = delay > 0 && delay <= 15000 ? setTimeout(reload, delay + 50) : undefined;
+    const visible = () => {
+      if (!document.hidden) reload();
+    };
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [feed]);
+  const earnings = useData<Ledger>("me/earnings?summaryOnly=true", version, 30000);
+  const [selected, select] = React.useState<{ s: Supply; remove: boolean }>();
+  const pendingId = React.useRef<{ request: string; id: string } | null>(null);
+  const submit = useAction();
+  const groups = new Map<string, Supply[]>();
+  for (const row of feed?.items ?? []) {
+    const s = {
+      ...row,
+      serverNowMs: feed?.serverNowMs,
+      schedule: feed?.scheduleVersion === 1 ? feed.schedules?.[row.shareId] : undefined,
+    };
+    if (
+      !s.authorized &&
+      !s.stopped &&
+      s.available &&
+      s.syncState !== "removed" &&
+      s.schedule?.problem === "schedule_unconfirmed"
+    )
+      s.reason = "schedule_unconfirmed";
+    groups.set(s.shareId, [...(groups.get(s.shareId) ?? []), s]);
+  }
+  const all = [...groups.values()];
+  const [notice, setNotice] = React.useState("");
+  const focused = React.useRef(false);
+  React.useEffect(() => {
+    if (!feed || focused.current) return;
+    focused.current = true;
+    const id = new URLSearchParams(location.search).get("share");
+    if (!id) return;
+    const list = groups.get(id);
+    const s = list && lead(list);
+    if (s && !s.stopped && s.reason !== "syncing" && (s.authorized || s.available || s.requestReview))
+      select({ s, remove: false });
+    else
+      setNotice(
+        w("暂时无法设置这张 Share，请核对登录账号和挂售条件。", "Check the seller login and Share eligibility."),
+      );
+    replaceCurrentSearch((q) => q.delete("share"));
+  }, [feed, groups, w]);
+  const isListed = (list: Supply[]) =>
+    list.some((x) => x.stopped || x.authorized || x.reason === "syncing" || x.reason === "schedule_unconfirmed");
+  const mine = all.filter(isListed);
+  const stuck = mine.filter((g) => {
+    const s = lead(g);
+    return s.reason !== "model_mismatch" && !!supplyState(w, s.reason).fix;
+  });
+  const healthy = mine.filter((g) => !stuck.includes(g));
+  const rest = all.filter((g) => !isListed(g));
+  const eligible = rest.filter((g) => g.some((x) => x.available || x.requestReview));
+  const blocked = rest.filter((g) => !eligible.includes(g));
+  const totals = earnings.data?.summary;
+  const today = totals?.reduce((n, t) => n + t.todayRequests, 0);
+  // What this seller can sell, at the price of the supplier behind it.
+  const sold = all.flat().filter((s) => s.reason !== "model_mismatch" && (s.authorized || s.available));
+  const priced = catalog.models.filter(
+    (m) => m.price && sold.some((s) => s.model === m.model && s.providerType === m.supplier),
+  );
+  const net = (priced.length ? priced : catalog.models)
+    .map((m) => (m.coefficientPpm * (10000 - catalog.commissionBps)) / 10000)
+    .sort((a, b) => a - b);
+  const range = [...new Set([net[0], net[net.length - 1]])];
+  const send: Send = (s, remove, policy, scheduleEdit) =>
+    submit.run(async () => {
+      if (!remove && !catalog.email) throw Error(w("请先刷新市场报价。", "Refresh the catalog first."));
+      if (!remove && (!s.schedule || (!policy && !scheduleEdit)))
+        throw Error(w("请刷新后核对时段。", "Refresh to verify hours."));
+      const scheduleOnly = !remove && !policy && !!scheduleEdit;
+      const request = JSON.stringify([s.shareId, remove, s.configRevision, s.grantRevision, policy, scheduleEdit]);
+      if (pendingId.current?.request !== request) pendingId.current = { request, id: crypto.randomUUID() };
+      setNotice("");
+      const reply = await api<{ status: string }>(
+        "me/supply/" + encodeURIComponent(s.shareId) + (scheduleOnly ? "/schedule" : ""),
+        remove ? "DELETE" : "PUT",
+        {
+          configRevision: s.configRevision,
+          grantRevision: s.grantRevision,
+          operationId: pendingId.current.id,
+          policy,
+          scheduleEdit,
+        },
+      ).catch((e) => {
+        if (e instanceof ApiError && e.status === 422) {
+          // A rejected Client edit has a permanent receipt. Reopen with
+          // the pending calendar revision and a fresh operation id.
+          pendingId.current = null;
+          reload();
+          throw Error(
+            w(
+              "Client 未确认挂售。请核对提示，重新打开设置后再保存。",
+              "Client rejected the edit. Review the message and reopen settings before saving.",
+            ) +
+              " " +
+              e.message,
+          );
+        }
+        if (e instanceof Error && e.message.includes("schedule_changed")) {
+          reload();
+          throw Error(
+            w(
+              "时段或授权已更新。已保留本次草稿，请核对后重新打开设置。",
+              "Hours or grant changed. Your draft is here for review. Reopen settings to reload.",
+            ),
+          );
+        }
+        if (e instanceof Error && e.message.includes("schedule_no_coverage")) {
+          reload();
+          throw Error(
+            w("到期前没有可用时段，请调整时间或到期日。", "No window before expiry. Change the hours or expiry."),
+          );
+        }
+        throw e;
+      });
+      if (reply.status === "stopped")
+        setNotice(w("已停止接单，授权移除进度见卡片。", "New orders stopped. See the card for removal status."));
+      else if (reply.status === "pending")
+        setNotice(w("等待 Client 确认，确认前不会接单。", "Awaiting Client approval before accepting orders."));
+      else if (reply.status !== "applied") {
+        pendingId.current = null;
+        reload();
+        throw Error(w("授权未完成，请核对后重试。", "Check the listing and retry the grant."));
+      }
+      pendingId.current = null;
+      select(undefined);
+      refresh();
+    });
+  const listedCards = (rows: Supply[][]) => (
+    <div className={cards}>
+      {rows.map((list) => (
+        <ListedCard
+          key={list[0].shareId}
+          list={list}
+          totals={totals?.filter((x) => x.shareId === list[0].shareId)}
+          email={catalog.email}
+          version={version}
+          busy={submit.busy}
+          edit={(s, remove) => {
+            submit.clear();
+            select({ s, remove });
+          }}
+        />
+      ))}
+    </div>
+  );
+  const error = supply.error || earnings.error || (!selected && submit.error);
+  return (
+    <div className="grid min-w-0 gap-5">
+      {notice ? <Alert status="accent">{notice}</Alert> : null}
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h3 className={heading}>{w("收益概览", "Earnings")} · UTC</h3>
+        <Button size="sm" className="ml-auto h-9" variant="outline" onPress={openEarnings}>
+          <ReceiptText className="size-4" />
+          {w("收益明细", "View earnings")}
+        </Button>
+        <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
+      </div>
+      <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
+        <RentalStat
+          icon={Tag}
+          label={w("到手价", "You receive")}
+          value={net.length ? range.map(multiple).join("–") + "×" : "—"}
+          unit={w("官方价", "list price")}
+          hint={
+            catalog.email
+              ? w("已扣服务费", "After the fee of") + " " + catalog.commissionBps / 100 + "%"
+              : w("报价暂不可用", "Pricing unavailable")
+          }
+        />
+        <RentalStat
+          icon={Coins}
+          label={w("今日净收益", "Net today")}
+          value={totals ? money(sum(totals, "todayUnits")) : "—"}
+          hint={today === undefined ? undefined : today + " " + w("次请求", "requests")}
+        />
+        <RentalStat
+          icon={Wallet}
+          label={w("本月净收益", "Net this month")}
+          value={totals ? money(sum(totals, "monthUnits")) : "—"}
+        />
+        <RentalStat
+          icon={Hourglass}
+          label={w("待到账", "Pending")}
+          value={totals ? money(sum(totals, "pendingUnits")) : "—"}
+          hint={w("成交 7 天后入钱包", "Paid after 7 days")}
+        />
+      </dl>
+      {error ? <Alert status="danger">{error}</Alert> : null}
+      {feed && feed.scheduleVersion !== 1 && (
+        <Alert status="warning">
+          {w(
+            "请升级 Router 并刷新页面，确认接单时段后再挂售。",
+            "Upgrade the Router and refresh to verify selling hours.",
+          )}
+        </Alert>
+      )}
+      {stuck.length ? (
+        <Section id="tm-stuck" title={w("需要处理", "Needs attention")} count={stuck.length} tone="amber" first>
+          {listedCards(stuck)}
+        </Section>
+      ) : null}
+      {healthy.length ? (
+        <Section id="tm-listed" title={w("挂售中", "Listed")} count={healthy.length} first={!stuck.length}>
+          {listedCards(healthy)}
+        </Section>
+      ) : null}
+      <Section id="tm-eligible" title={w("可挂售", "Ready to list")} count={eligible.length} first={!mine.length}>
+        {eligible.length ? (
+          <>
+            <p className={muted}>
+              {w("挂售前请确认上游账号允许转售。", "Make sure the upstream account permits resale before listing.")}
+            </p>
+            <div className={cards}>
+              {eligible.map((list) => (
+                <EligibleCard
+                  key={list[0].shareId}
+                  edit={(s) => {
+                    submit.clear();
+                    select({ s, remove: false });
+                  }}
+                  list={list}
+                  busy={submit.busy || !catalog.email}
+                  send={send}
+                />
+              ))}
+            </div>
+          </>
+        ) : supply.data ? (
+          <Empty>
+            {mine.length
+              ? w("没有更多可挂售的 Share", "No other Shares to list")
+              : w("还没有可挂售的 Share", "No Shares to list yet")}
+            <p className="mt-1 text-xs text-slate-500">
+              {w(
+                "需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
+                "A Share must be online, healthy, not rented or free, and of an accepted account type.",
+              )}
+            </p>
+          </Empty>
+        ) : null}
+      </Section>
+      {blocked.length ? (
+        <Section id="tm-blocked" title={w("暂不可挂售", "Not available")} count={blocked.length} first={false}>
+          <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+            {blocked.map((list) => {
+              const s = lead(list);
+              const state = supplyState(w, s.reason);
+              return (
+                <li key={s.shareId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
+                  <span className="min-w-0 max-w-full truncate text-sm font-medium text-slate-900">{s.subdomain}</span>
+                  <StatusChip tone={state.tone}>{state.label}</StatusChip>
+                  {state.fix ? (
+                    <span className="min-w-0 basis-full text-xs text-slate-600 sm:basis-auto">{state.fix}</span>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </Section>
+      ) : null}
+      <DetailRows>
+        {priced.length ? (
+          <DetailDisclosure
+            icon={Tag}
+            title={w("各模型到手单价", "What you receive per model")}
+            hint={w("已扣服务费", "After the platform fee")}
+          >
+            <div className="grid min-w-0 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {priced.map((m) => (
+                <div key={m.supplier + "/" + m.model} className="min-w-0">
+                  <h4 className="break-all text-sm font-medium">{m.model}</h4>
+                  <p className={"mb-1 flex min-w-0 items-center gap-1.5 " + muted}>
+                    <Provider id={m.supplier} />
+                  </p>
+                  <Tariff price={m.price} ppm={m.coefficientPpm} netBps={10000 - catalog.commissionBps} />
+                </div>
+              ))}
+            </div>
+          </DetailDisclosure>
+        ) : null}
+        <DetailDisclosure
+          icon={ReceiptText}
+          title={w("额度与收益怎么算", "How limits and income work")}
+          hint={w("所有买家共用你设定的额度", "All buyers share the limits you set")}
+        >
+          <ul className={"grid list-disc gap-1 pl-4 " + muted}>
+            <li>
+              {w(
+                "授权覆盖该 Share 现在和以后匹配的所有模型，共用同一份额度和并发。",
+                "A listing covers every model the Share matches now or later. They share one limit.",
+              )}
+            </li>
+            <li>
+              {w(
+                "美元额度按官方价扣减，收益按买家实付金额减去服务费计算。",
+                "Dollar limits count list price. Income is what the buyer paid minus the fee.",
+              )}
+            </li>
+            <li>
+              {w(
+                "买家余额不足以支付整笔时，差额不补付。上游失败的请求不收费，也没有收益。",
+                "Amounts a buyer cannot cover are not made up. Failed requests are free and earn nothing.",
+              )}
+            </li>
+            <li>
+              {w(
+                "只转发文本和买家自己执行的工具，不会用你的账号联网搜索或生成图片。",
+                "Only text and tools the buyer runs are forwarded. Your account never searches the web or creates images.",
+              )}
+            </li>
+            <li>
+              {w(
+                "默认挂售至周额度重置。没有周额度时取月额度重置时间，两者都未知时挂售 24 小时。最晚在订阅或 Share 到期时结束。",
+                "Listings default to the weekly reset, then the monthly reset, or 24 hours if neither is known. Earlier subscription and Share expiries apply.",
+              )}
+            </li>
+          </ul>
+        </DetailDisclosure>
+        <DetailDisclosure
+          icon={Mail}
+          title={w("在 Share 授权用户中手动添加", "Add the market as a Share user")}
+          hint={w("与一键挂售效果相同", "Same as listing it here")}
+        >
+          {catalog.email ? <CopyValue label={w("授权邮箱", "Grant email")} value={catalog.email} /> : null}
+        </DetailDisclosure>
+      </DetailRows>
+      {selected ? (
+        <Limits
+          key={selected.s.shareId + selected.remove}
+          s={selected.s}
+          remove={selected.remove}
+          busy={submit.busy}
+          error={submit.error}
+          close={() => {
+            submit.clear();
+            select(undefined);
+          }}
+          send={send}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function Limits({
+  s,
+  remove,
+  busy,
+  error,
+  close,
+  send,
+}: {
+  s: Supply;
+  remove: boolean;
+  busy: boolean;
+  error: string;
+  close: () => void;
+  send: Send;
+}) {
+  const w = useWords();
+  const [confirmed, confirm] = React.useState(false);
+  const [draft, set] = React.useState(() => draftOf(s));
+  const policy = policyOf(s, draft);
+  const schedule = useSchedule(s.shareId, s.schedule, s.serverNowMs ?? Date.now(), policy?.expiresAt, !remove);
+  const different = JSON.stringify(draft) !== JSON.stringify(draftOf(s));
+  const combined = !s.authorized || !!s.needsConsent || different;
+  const disabled = !policy || !schedule.valid || (!combined && !schedule.changed) || (!!s.needsConsent && !confirmed);
+  return (
+    <Dialog
+      title={
+        remove
+          ? !s.authorized && !s.stopped
+            ? w("取消这次挂售？", "Cancel this listing?")
+            : w("下架这个 Share？", "Unlist this Share?")
+          : s.needsConsent
+            ? w("重新授权", "Confirm again")
+            : w("挂售设置", "Listing settings")
+      }
+      subtitle={s.subdomain}
+      close={() => {
+        if (!busy) close();
+      }}
+      footer={
+        <Button
+          className="h-11"
+          isDisabled={busy || (!remove && disabled)}
+          variant="primary"
+          onPress={() =>
+            send(
+              s,
+              remove,
+              remove || !combined ? undefined : (policy ?? undefined),
+              !remove && (schedule.changed || (schedule.edit?.plan.mode !== "always" && !s.authorized))
+                ? schedule.edit
+                : undefined,
+            )
+          }
+        >
+          {remove
+            ? !s.authorized && !s.stopped
+              ? w("确认取消挂售", "Cancel listing")
+              : w("确认下架", "Unlist")
+            : s.authorized
+              ? w("保存", "Save")
+              : schedule.mode === "always"
+                ? w("一键挂售", "List now")
+                : w("按时段挂售", "List with hours")}
+        </Button>
+      }
+    >
+      {remove ? (
+        <p>
+          {!s.authorized && !s.stopped
+            ? w(
+                "未确认的授权即使稍后到达也不会接单。下次挂售时可核对并沿用时段。",
+                "A late confirmation cannot start sales. Review the saved hours next time you list.",
+              )
+            : w(
+                "立即停止接单。进行中的请求照常完成并结算。",
+                "New orders stop now. Running requests finish and settle as usual.",
+              )}
+        </p>
+      ) : (
+        <>
+          {s.needsConsent ? (
+            <label className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-900">
+              <input type="checkbox" checked={confirmed} onChange={(e) => confirm(e.target.checked)} className="mt-1" />
+              {w(
+                "账号、设备或所有者已变更。我确认当前账号允许转售。",
+                "The account, device or owner changed. I confirm the current account permits resale.",
+              )}
+            </label>
+          ) : null}
+          <ScheduleEditor draft={schedule} />
+          <TermFields s={s} draft={draft} set={set} />
+          <p className={muted}>
+            {w("到期输入按本设备时区。", "Expiry uses this device’s time zone.")}{" "}
+            {s.resetMs ? w("上游额度重置 ", "Quota resets ") + date(s.resetMs) : null}
+          </p>
+          <a
+            className="justify-self-start text-xs text-sky-800 underline"
+            href={"/?focusKind=share&focusId=" + encodeURIComponent(s.shareId)}
+          >
+            {w("在 Share 卡片中设置更多限制", "More limits on the Share card")}
+          </a>
+        </>
+      )}
+      {error ? <Alert status="danger">{error}</Alert> : null}
+    </Dialog>
+  );
+}

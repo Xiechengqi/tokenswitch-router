@@ -18,9 +18,11 @@ function supportsPopover(element: HTMLElement) {
  * is the trigger's accessible description even while closed, and it renders
  * in the top layer so modal `<dialog>`s and scrolling lists do not clip it.
  */
-export function InfoHint({ label, children, className }: {
+export function InfoHint({ label, children, className, trigger: customTrigger }: {
   /** Accessible name of the trigger, e.g. "About vouchers". */
   label?: string;
+  /** Use an existing inline label in place of the info icon. */
+  trigger?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
 }) {
@@ -31,8 +33,7 @@ export function InfoHint({ label, children, className }: {
   const [open, setOpen] = React.useState(false);
   const [position, setPosition] = React.useState<{ top: number; left: number } | null>(null);
   const pinned = React.useRef(false);
-  // Only a pinned bubble takes pointer events; a hover or focus preview must
-  // never cover the control underneath it.
+  // Icon previews leave the controls underneath clickable until pinned.
   const [pinnedOpen, setPinnedOpen] = React.useState(false);
   const pressInside = React.useRef(false);
   const timer = React.useRef<number | undefined>(undefined);
@@ -110,7 +111,9 @@ export function InfoHint({ label, children, className }: {
         aria-label={label ?? t("common.moreInfo")}
         aria-describedby={id}
         data-open={open || undefined}
-        className="-m-2.5 inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors duration-200 hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-[-8px] focus-visible:outline-ring data-[open]:text-accent"
+        className={customTrigger != null
+          ? "group inline-flex min-w-0 max-w-full cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+          : "-m-2.5 inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors duration-200 hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-[-8px] focus-visible:outline-ring data-[open]:text-accent"}
         onPointerEnter={(event) => { if (event.pointerType === "mouse") schedule(true, 120); }}
         onPointerLeave={leave}
         onFocus={(event) => {
@@ -136,7 +139,7 @@ export function InfoHint({ label, children, className }: {
           if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); close(); }
         }}
       >
-        <Info className="size-3.5" aria-hidden="true" />
+        {customTrigger ?? <Info className="size-3.5" aria-hidden="true" />}
       </button>
       <span
         ref={bubble}
@@ -153,7 +156,7 @@ export function InfoHint({ label, children, className }: {
         className={cn(
           "fixed z-[1000] m-0 block w-max max-w-[min(20rem,calc(100vw-1rem))] overflow-visible rounded-xl border border-border bg-card p-3 text-left text-xs font-normal leading-5 text-foreground shadow-lg",
           !open && "hidden",
-          !pinnedOpen && "pointer-events-none",
+          !pinnedOpen && customTrigger == null && "pointer-events-none",
         )}
       >
         {children}

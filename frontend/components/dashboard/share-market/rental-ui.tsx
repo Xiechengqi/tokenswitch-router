@@ -18,9 +18,9 @@ const FILL: Record<RentalTone, string> = {
   ok: "bg-emerald-500", info: "bg-sky-500", warn: "bg-amber-500", danger: "bg-rose-500", idle: "bg-slate-400",
 };
 
-export function StatusChip({ tone, children }: { tone: RentalTone; children: React.ReactNode }) {
+export function StatusChip({ tone, children, className }: { tone: RentalTone; children: React.ReactNode; className?: string }) {
   return (
-    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4", CHIP[tone])}>
+    <span role="status" className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4", CHIP[tone], className)}>
       <span aria-hidden className={cn("size-1.5 rounded-full", DOT[tone])} />
       {children}
     </span>

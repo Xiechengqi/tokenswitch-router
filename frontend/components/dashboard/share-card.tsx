@@ -1,4 +1,5 @@
 "use client";
+import { VerificationBadge } from "@/components/common/market-verification";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
@@ -277,6 +278,7 @@ export const ShareCard = React.memo(function ShareCard({
               >
                 {title}
               </strong>
+              <VerificationBadge value={share.marketVerification} />
               <ShareCardLinkButton shareId={share.shareId} />
               {providerLogos.length > 0 ? (
                 <span className="inline-flex shrink-0 items-center gap-1">

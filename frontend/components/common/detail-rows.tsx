@@ -5,7 +5,8 @@ import { cn } from "@/lib/utils";
 /** One bordered list of settings and drill-downs. Disappears when every row is absent. */
 export function DetailRows({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("min-w-0 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-300 bg-white empty:hidden", className)}>
+    // Clipping lets a grid shrink this to nothing in a tall dialog, hence the minimum.
+    <div className={cn("min-h-max min-w-0 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-300 bg-white empty:hidden", className)}>
       {children}
     </div>
   );

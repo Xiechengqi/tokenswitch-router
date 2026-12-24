@@ -178,6 +178,12 @@ test("wallet recharge links preserve only local Market context", () => {
   assert.equal(safeMarketReturnPath("//evil.example/share-market/"), null);
   assert.equal(safeMarketReturnPath("https://evil.example/client-market/"), null);
   assert.equal(safeMarketReturnPath("/admin/"), null);
+  assert.equal(safeMarketReturnPath("/token-market/"), "/token-market/");
+  assert.equal(safeMarketReturnPath("/token-market/?view=usage"), "/token-market/?view=usage");
+  assert.equal(safeMarketReturnPath("/token-market/?view=keys"), "/token-market/?view=keys");
+  for (const query of ["returnTo=other", "view=usage&view=usage", "view=audit", "key=abc"]) {
+    assert.equal(safeMarketReturnPath("/token-market/?" + query), null);
+  }
   assert.equal(safeMarketReturnPath("/client-market/?focusHost=host-1"), "/client-market/?focusHost=host-1");
 });
 

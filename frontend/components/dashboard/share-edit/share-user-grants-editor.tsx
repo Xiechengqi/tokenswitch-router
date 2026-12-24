@@ -1,4 +1,7 @@
 "use client";
+import { GrantSchedule, type GrantHours } from "@/components/market/token/schedule-editor";
+import type { ScheduleFeed } from "@/components/market/token/schedule";
+import { rate, useData, useWords, type Catalog, type Supply } from "@/components/market/token/common";
 import { preservesCapabilitySchedule, type ShareOperation } from "@/lib/share-capabilities";
 import { GrantCapabilityFields } from "./grant-capability-fields";
 import type { GrantCapabilityRequest } from "@/lib/share-grant-capabilities";
@@ -264,6 +267,7 @@ function makeBatchDraft(grant: ShareUserGrant): BatchGrantDraft {
 }
 
 function validEmail(value: string) {
+  if (value === "token@localhost") return true;
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
@@ -316,6 +320,8 @@ export function ShareUserGrantsEditor({
   t,
   disabled,
   grantCapabilities,
+  allowMarketSchedule = false,
+  proposedShareExpiry,
   shareTokenLimit = -1,
   grantCapabilityRequest = previewShareGrantCapabilities,
   shareId,
@@ -337,6 +343,8 @@ export function ShareUserGrantsEditor({
   t: TFn;
   disabled?: boolean;
   grantCapabilities?: boolean;
+  allowMarketSchedule?: boolean;
+  proposedShareExpiry?: number;
   shareTokenLimit?: number;
   grantCapabilityRequest?: GrantCapabilityRequest;
   shareId?: string;
@@ -401,6 +409,7 @@ export function ShareUserGrantsEditor({
   const [editingEmail, setEditingEmail] = React.useState<string | null>(null);
   const [grantDraft, setGrantDraft] = React.useState<GrantDraft | null>(null);
   const currentGrantDraft = React.useRef(grantDraft);
+  const initialGrantDraft = React.useRef<GrantDraft | null>(null);
   currentGrantDraft.current = grantDraft;
   const [selecting, setSelecting] = React.useState(false);
   const [selectedEmails, setSelectedEmails] = React.useState<Set<string>>(new Set());
@@ -665,7 +674,22 @@ export function ShareUserGrantsEditor({
   const usdSectionRef = React.useRef<HTMLDetailsElement>(null);
   const fieldId = React.useId();
   const editedEmail = grantDraft?.email.trim().toLowerCase() ?? "";
+  const w = useWords();
+  const lookupMarket = editedEmail.startsWith("token@");
+  const catalog = useData<Catalog>(lookupMarket ? "models" : null);
+  const marketGrant = !!editedEmail && catalog.data?.email === editedEmail;
+  const marketSupply = useData<ScheduleFeed & {items: Supply[]}>(allowMarketSchedule && marketGrant && shareId ? "me/supply" : null);
+  const hours = React.useRef<GrantHours>(null);
+  const schedule = shareId && marketSupply.data?.scheduleVersion===1 ? marketSupply.data.schedules?.[shareId] : undefined;
+  const feeBps = catalog.data?.commissionBps ?? 0;
+  const marketStatus=marketSupply.data?.items.find(r=>r.shareId===shareId);
+  const salePrices = catalog.data?.models.filter((m) => marketSupply.data?.items.some((r) =>
+    r.shareId === shareId && r.reason !== "model_mismatch" && r.model === m.model && r.providerType === m.supplier
+  ));
   const savedGrant = savedGrants[editedEmail];
+  const marketExpiry = (value[editedEmail]?.pendingValueQuota?.policy ?? value[editedEmail]?.policy)?.expiresAt;
+  const draftExpiry = editingEmail && grantDraft?.expiresAt === toLocalDateTime(marketExpiry)
+    ? marketExpiry : grantDraft?.expiresAt ? Date.parse(grantDraft.expiresAt) : undefined;
   const editingValueStatus = valueQuotaView(savedGrant, editedEmail, valueStatuses)?.enforced?.status;
   const initialPreviewRow = singlePreview.preview?.rows.find(row => row.email === editedEmail);
   const initializationSupported = singlePreview.preview?.checks?.some(check => check.code === "value_usage_initialization" && check.ready);
@@ -699,13 +723,15 @@ export function ShareUserGrantsEditor({
     setEditingEmail(grant.email);
     setError("");
     // Edit the policy the owner asked for; a scheduled one is that intent.
-    setGrantDraft({
+    const next = {
       ...makeDraft(grant.email, grant.pendingValueQuota?.policy ?? grant.policy),
       ...(grantCapabilities ? { allowedOperations: grant.policy.allowedOperations, reconfirmOperations: grant.reconfirmOperations } : {}),
       ...usageEditForGrant(grant, usageEdits),
       consumedValue: picosToUsdInput(valueUsageInitializations[grant.email]?.targetPicos),
       valueReason: valueUsageInitializations[grant.email]?.reason ?? "",
-    });
+    };
+    initialGrantDraft.current = next;
+    setGrantDraft(next);
   };
 
   const exitSelecting = () => {
@@ -748,6 +774,26 @@ export function ShareUserGrantsEditor({
 
   const save = async () => {
     if (!grantDraft) return;
+    if (marketGrant && !allowMarketSchedule) {
+      setError(w("请在 Router 的 Token 市场中设置挂售和接单时段。", "Manage this listing and its hours in the Router Token Market."));
+      return;
+    }
+    if (marketGrant && (!schedule || !hours.current?.valid)) {
+      setError(w("请先确认接单时段和授权到期时间。", "Check selling hours and expiry before saving."));
+      return;
+    }
+    if (lookupMarket && (!catalog.data || (marketGrant && !grantCapabilities))) {
+      setError(w("无法确认市场身份或 Client 版本，请检查连接和升级状态。", "Check the Router connection and Client version before granting market access."));
+      return;
+    }
+    // A calendar edit alone must retain the exact live and pending USD
+    // terms, including anchors and expiries below the form's minute precision.
+    if (marketGrant && editingEmail === editedEmail && value[editedEmail]?.role === "token_market"
+        && grantDraft === initialGrantDraft.current) {
+      applyGrants({ ...value, [editedEmail]: { ...value[editedEmail], marketSchedule: hours.current?.edit } });
+      setGrantDraft(null);
+      return;
+    }
     const parallelLimit = parseUserParallelLimit(grantDraft.parallel);
     if (Number.isNaN(parallelLimit)) {
       setError(t("dashboard.userLimit.parallelInvalid"));
@@ -846,10 +892,18 @@ export function ShareUserGrantsEditor({
       tokenPeriodAnchorAtMs,
       expiresAt,
     };
+    if (marketGrant) {
+      target.allowedOperations = [];
+      target.expiresAt = draftExpiry;
+    }
     const next: ShareUserGrant = stageUserPolicy(ordinaryShareUserGrant(email, normalizedOwner, previous, target), target,
       previous && !reuseMarketTombstone ? previous.policy : target);
     if (grantCapabilities) {
-      next.reconfirmOperations = grantDraft.reconfirmOperations;
+      if (marketGrant) {
+        next.role = "token_market";
+        next.marketSchedule = hours.current?.edit;
+      }
+      next.reconfirmOperations = marketGrant ? undefined : grantDraft.reconfirmOperations;
       if (previous?.pendingValueQuota && preservesCapabilitySchedule(previous, target)) {
         next.policy = { ...previous.policy, allowedOperations: target.allowedOperations };
         next.pendingValueQuota = previous.pendingValueQuota;
@@ -1329,6 +1383,36 @@ export function ShareUserGrantsEditor({
                 <div className="grid gap-1.5 sm:col-span-2">
                   <label htmlFor={`${fieldId}-email`} className={FIELD_LABEL_CLASS}>{t("dashboard.usageEmail.email")}</label>
                   <Input id={`${fieldId}-email`} type="email" value={grantDraft?.email || ""} disabled={!!editingEmail} onChange={(event) => grantDraft && setGrantDraft({ ...grantDraft, email: event.target.value })} />
+                  {lookupMarket && catalog.error ? <p role="alert" className="text-xs text-danger">{catalog.error}</p> : null}
+                  {lookupMarket && !allowMarketSchedule && <p className="text-xs text-amber-800">{w("请在 Router 的 Token 市场中设置挂售和接单时段。", "Manage this listing and its hours in the Router Token Market.")}</p>}
+                  {allowMarketSchedule && marketGrant && catalog.data ? <div role="status" className="grid gap-1 rounded-lg bg-sky-50 p-3 text-xs leading-5 text-sky-950">
+                    <strong>{w("Token 市场", "Token Market")} · {w("服务费", "Fee")} {feeBps / 100}%</strong>
+                    <span>{marketStatus?.reason?.startsWith("verification_") ? w("等待本站核验。核验通过且市场开放后自动参与接单。","Awaiting site review. Selling starts automatically when approved and published.") :marketStatus?.reason==="schedule_waiting"?w("已接收，等待接单时段。","Accepted, outside selling hours."):marketStatus?.reason==="ready"?w("已接收，可接单。","Accepted and ready."): w("授权后，符合接收规则的模型会自动参与接单。可随时撤销。","Eligible models are listed automatically after authorization. You can withdraw anytime.")}</span>
+                    {savedGrant?.role === "token_market_paused" ? <strong>{w("原授权因身份变更已暂停。保存此行会重新授权当前账号。","Grant paused after an identity change. Saving this row authorizes the current account again.")}</strong> : null}
+                    {!grantCapabilities ? w("请升级 Client 后授权", "Upgrade Client to grant access") : salePrices?.length ? (
+                      <>
+                        <span>{w("每 $1 官方用量的预计售价与到手金额", "Estimated sale and net per $1 at list price")}</span>
+                        <dl className="grid min-w-0 gap-1 tabular-nums">
+                          {salePrices.map((m) => (
+                            <div key={m.supplier + "/" + m.model} className="flex flex-wrap justify-between gap-x-2">
+                              <dt className="min-w-0 break-all">{m.model}</dt>
+                              <dd>{m.price ? (
+                                <>
+                                  {rate("1000000", m.coefficientPpm)}
+                                  <b> · {w("到手", "Net")} {rate("1000000", m.coefficientPpm, 10000 - feeBps)}</b>
+                                </>
+                              ) : w("暂无定价", "Unpriced")}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </>
+                    ) : <span>{marketSupply.error || w("等待供给匹配", "Awaiting eligibility")}</span>}
+                    <span>{w("保存即挂售，请先确认上游允许转售。现在和以后符合的模型共用下面的额度与并发。", "Saving lists this Share. Verify resale rights first. All eligible models, now and later, share the limits below.")}</span>
+                  </div> : null}
+                  {allowMarketSchedule && marketGrant && shareId && grantCapabilities && (schedule && marketSupply.data?.serverNowMs ?
+                    <GrantSchedule key={shareId} shareId={shareId} saved={schedule} staged={value[editedEmail]?.marketSchedule}
+                      now={marketSupply.data.serverNowMs} expiresAt={draftExpiry} shareExpiresAtMs={proposedShareExpiry} output={hours} />
+                    : <span className="text-xs text-amber-800">{marketSupply.loading ? w("读取接单时段…","Loading hours…") : w("无法核对时段，请刷新并检查 Router 版本。","Unable to verify hours. Refresh and check the Router version.")}</span>)}
                   {!editingEmail ? <p className="text-xs text-muted-foreground">{t("dashboard.userLimit.defaultsHint")}</p> : null}
                 </div>
                 <div className="grid content-start gap-1.5">
@@ -1366,7 +1450,7 @@ export function ShareUserGrantsEditor({
                     onChange={(tokenLimit) => grantDraft && setGrantDraft({ ...grantDraft, tokenLimit })} />
                   {singleUsdPolicies ? <ValuePreviewLine state={singlePreview} t={t} calibrations={grantDraft ? {[editedEmail]:{amount: grantDraft.quotaUnit === "usdEquivalent" ? grantDraft.consumedValue : grantDraft.consumedTokens, reason: grantDraft.valueReason}} : undefined} /> : null}
                 </div>
-                {grantCapabilities && grantDraft ? <GrantCapabilityFields
+                {grantCapabilities && !marketGrant && grantDraft ? <GrantCapabilityFields
                   activePricingRevision={readiness.preview?.activePricingRevision}
                   shareId={shareId} revision={configRevision} email={grantDraft.email.trim().toLowerCase()}
                   request={grantCapabilityRequest} selected={grantDraft.allowedOperations ?? []} reconfirm={grantDraft.reconfirmOperations ?? []}

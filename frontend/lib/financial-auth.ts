@@ -12,7 +12,7 @@ export function isFinancialWrite(input: RequestInfo | URL, init: RequestInit = {
   const method = (init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
   const url = requestUrl(input);
   if (typeof location !== "undefined" && url.origin !== location.origin) return false;
-  return !["GET", "HEAD", "OPTIONS"].includes(method) && (url.pathname.startsWith("/v1/market-wallet/") || url.pathname.startsWith("/v1/admin/market-") || url.pathname.startsWith("/v1/market-provider-finance/"));
+  return !["GET", "HEAD", "OPTIONS"].includes(method) && (url.pathname.startsWith("/v1/market-wallet/") || url.pathname.startsWith("/v1/admin/market-") || (url.pathname.startsWith("/v1/admin/token-market/") && url.pathname !== "/v1/admin/token-market/preview") || url.pathname.startsWith("/v1/token-market/me/keys") || url.pathname.startsWith("/v1/market-provider-finance/"));
 }
 export async function signedFinancialFetch(input: RequestInfo | URL, init: RequestInit, token: string, device: FinancialDevice, guard: () => void): Promise<Response> {
   const url = requestUrl(input);

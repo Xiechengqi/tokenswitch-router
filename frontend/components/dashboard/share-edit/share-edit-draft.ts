@@ -123,7 +123,16 @@ export function buildShareEditDraft(share: ShareView): ShareEditDraft {
 export function buildShareEditPatch(draft: ShareEditDraft, share: ShareView): ShareSettingsPatch {
   const baseline = fullShareEditPatch(buildShareEditDraft(share), share);
   baseline.userGrants = { ...share.userGrants, ...baseline.userGrants };
-  return changedShareSettings(fullShareEditPatch(draft, share), baseline, draft.userUsageEdits, draft.userValueUsageInitializations, share.grantCapabilityPolicy);
+  const patch=changedShareSettings(fullShareEditPatch(draft, share), baseline, draft.userUsageEdits, draft.userValueUsageInitializations, share.grantCapabilityPolicy);
+  const market=Object.values(draft.userGrants).find(g=>g.active && g.role==="token_market" && g.marketSchedule);
+  if (market?.marketSchedule) {
+    const grantRevision=baseline.userGrants?.[market.email]?.revision??0;
+    if (Object.keys(patch).length && !patch.userGrantEdits?.[market.email]) {
+      patch.userGrantEdits={...patch.userGrantEdits,[market.email]:{expectedRevision:grantRevision,policy:market.pendingValueQuota?.policy??market.policy}};
+    }
+    patch.marketSchedule={edit:market.marketSchedule,grantRevision};
+  }
+  return patch;
 }
 
 function fullShareEditPatch(draft: ShareEditDraft, share: ShareView): ShareSettingsPatch {

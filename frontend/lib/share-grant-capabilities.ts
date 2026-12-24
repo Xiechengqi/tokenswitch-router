@@ -67,7 +67,7 @@ export function parseGrantCapabilityPreview(value: unknown, shareId: string, inp
 export function changedGrantCapabilities(next: ShareUserGrantMap, saved: ShareUserGrantMap) {
   const edits: Record<string, GrantCapabilityEdit> = {};
   for (const [email, grant] of Object.entries(next)) {
-    if (!grant.active || grant.manager === "routerShareMarket") continue;
+    if (!grant.active || grant.role?.startsWith("token_market") || grant.manager === "routerShareMarket") continue;
     const previous = saved[email];
     const before = previous?.active && previous.manager !== "routerShareMarket" ? previous.policy.allowedOperations ?? [] : [];
     const operations = [...(grant.policy.allowedOperations ?? [])].sort();
