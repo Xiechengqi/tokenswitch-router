@@ -314,3 +314,12 @@ separate and is not versioned here.
 | 0180 | `0180_token_market_key_secrets.sql` | Encrypted API key copies for the signed-in buyer, removed on revocation or replacement |
 | 0181 | `0181_token_market_scheduling.sql` | Paid Key price ceilings, delivery-confirmed sessions, scoped decisions and expiring account load |
 | 0182 | `0182_moderation_feedback.sql` | Upstream policy feedback, review and appeals, with optional session cooldowns and media checks |
+| 0183 | `0183_router_browser_accounts.sql` | Several saved logins per browser, one active, without plaintext tokens |
+| 0184 | `0184_token_market_reviews.sql` | Token Market dispute reviews beside the immutable settlement |
+| 0185 | `0185_token_market_evidence.sql` | Per-order settlement contracts, delivery evidence and stop charges |
+| 0186 | `0186_token_market_authority.sql` | Intents stopped before an order exists |
+| 0187 | `0187_token_market_schedules.sql` | Seller selling hours, versioned and private |
+| 0188 | `0188_token_market_admission.sql` | Signed Share source evidence and Owner verifications |
+| 0189 | `0189_token_market_listing.sql` | Per-API receiving rules and explicit seller listings |
+| 0190 | `0190_token_market_listing_edits.sql` | A replacement listing waits beside the live one until the Client answers |
+| 0191 | `0191_token_market_api_lists.sql` | Supplier rules become plain API lists. The fixed/passthrough choice is gone |

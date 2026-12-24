@@ -1599,13 +1599,13 @@ def file_search_key(share_id, email, store_id, transport="http"):
 
 Client 在已签名静态描述中提供 `marketSource.version=2`。首个 App 和 `interfaces` 中的其他 App 分别声明实际 profile、driver、protocol、provider 和绑定摘要。`listing` 识别本次市场操作，`consent` 对应这次安装上的授权生命周期。运行时展示更新不能覆盖静态来源。摘要不包含原始凭据。身份、安装、所有权或账号池变化需要重新确认。
 
-订单使用签名 IngressContext v2，`tokenMarket.executionVersion=3`。外层 `requestId` 为尝试 ID，`userEmail` 为市场授权邮箱。签名绑定 Share、安装、方法、路径、正文摘要、时间和完整市场上下文。`tokenMarket` 记录 `orderId`、`buyerScope`、`model`、`providerId`、`providerType`、`app`、`pool`、`configRevision`、`grantRevision` 和 `expiresAtMs`。`tokenMarket.admission` 指定供应商、绑定、授权及适用的官验编号和截止时间。Client 根据签名路径确定买家 API，普通调用省略市场对象。
+订单使用签名 IngressContext v2，`tokenMarket.executionVersion=3`。外层 `requestId` 为尝试 ID，`userEmail` 为市场授权邮箱。签名绑定 Share、安装、方法、路径、正文摘要、时间和完整市场上下文。`tokenMarket` 记录 `orderId`、`buyerScope`、`model`、`providerId`、`providerType`、`app`、`pool`、`configRevision`、`grantRevision` 和 `expiresAtMs`。`tokenMarket.admission` 指定供应商、绑定、授权及适用的核验编号和截止时间。Client 根据签名路径确定买家 API，普通调用省略市场对象。
 
 Responses 和 Chat Completions 各自使用 Codex 绑定，Messages 使用 Claude，Gemini 使用 Gemini。Router 保持请求协议，Client 可以复用现有适配。Client 在入口和出站前分别核对 API、绑定、授权范围、模型和截止时间。只支持已验收的文本生成、内联图片输入及调用方执行的函数工具。计量回执按原尝试、App、API 和模型核对。具体限制见[站内 Token 市场](token-market.md)。
 
 时段挂售复用 v16 的签名字段。Router 保存私有时区和规则，Client 只收到每次尝试的 `tokenMarket.expiresAtMs`，取原订单截止与本次连续有效窗口结束的较早者。Router 在发送许可事务中复核版本和窗口。Client 在入口和实际向上游发送前都检查，等于截止点即拒绝。签发时刻加本次接收后经过的单调时间构成校时下界。该期限不改变响应读取、用量核验、审核和入账期限。
 
-Client 只有能确认尚未发往上游时，才可用内部错误头报告 `token_market_permit_expired` 或 `token_market_clock_skew`。Router 在本地拒绝或得到可信未执行证明时可在原订单预算内重新选池，不记卖家故障。普通 HTTP 错误、上游同名头、正文或结果不明都不能单独证明未执行。已经开始的请求继续走原订单合同。
+Client 只有能确认尚未发往上游时，才可用内部错误头报告 `token_market_permit_expired` 或 `token_market_clock_skew`。Router 在本地拒绝或得到可信未执行证明时可在原订单预算内重新选池，不记卖家故障。普通 HTTP 错误、上游同名头、正文或结果不明都不能单独证明未执行。Client 在发送前发现绑定、授权或执行能力已变化时报告 `token_market_refused`，按绑定变化处理。已经开始的请求继续走原订单合同。
 
 协商新版的市场日志增加 `marketObserved`。位 0 至 3 分别表示普通输入、输出、缓存读和缓存写的计数是否由本次计量明确提供，区分实际零值和旧数字字段的缺省值。普通 Share 和旧协议省略该字段。核验范围仅限匹配实际尝试、安装、Share、供应商、市场角色和模型的报告。
 

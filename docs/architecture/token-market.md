@@ -1,8 +1,8 @@
 # 站内 Token 市场
 
-适用单个 Router 与其直接绑定的 Client。买家按模型消费，卖家授权 Share 的闲置容量。独立市场集成已退役，旧路径保持 410。代码入口在 `src/token_market/`、`schema/0179_token_market.sql`、`schema/0180_token_market_key_secrets.sql`、`schema/0181_token_market_scheduling.sql`、`schema/0184_token_market_reviews.sql` 至 `schema/0189_token_market_listing.sql` 和 Client 的 `src/state/token_market.rs`。
+适用单个 Router 与其直接绑定的 Client。买家按模型消费，卖家授权 Share 的闲置容量。独立市场集成已退役，旧路径保持 410。代码入口在 `src/token_market/`、`schema/0179_token_market.sql`、`schema/0180_token_market_key_secrets.sql`、`schema/0181_token_market_scheduling.sql`、`schema/0184_token_market_reviews.sql` 至 `schema/0190_token_market_listing_edits.sql` 和 Client 的 `src/state/token_market.rs`。
 
-用户指南可按任务查阅[选模型与付费体验](https://docs.tokenswitch.org/token-market/quickstart/)、[API 接入](https://docs.tokenswitch.org/token-market/api/)、[挂售与时段](https://docs.tokenswitch.org/token-market/selling/)、[接收规则与官验](https://docs.tokenswitch.org/token-market/admission/)及[计费与争议](https://docs.tokenswitch.org/token-market/billing/)。
+用户指南可按任务查阅[选模型与付费体验](https://docs.tokenswitch.org/token-market/quickstart/)、[API 接入](https://docs.tokenswitch.org/token-market/api/)、[挂售与时段](https://docs.tokenswitch.org/token-market/selling/)、[接收规则与核验](https://docs.tokenswitch.org/token-market/admission/)及[计费与争议](https://docs.tokenswitch.org/token-market/billing/)。
 
 ## 首次开放
 
@@ -26,7 +26,7 @@
 
 - `providerTypes` 给出 Client 目录，`apiCapabilities` 给出各 API 的模型策略上限，`apiBlocks` 解释暂停原因。当前目录包括 38 类供应商，其中 37 类有可配置入口。实际供给还取决于绑定、授权和在线状态。
 - Client 的 `assets/contract/token-market-capabilities.json` 为 Provider Registry 的执行能力附表，固定驱动版本、上游协议、买家 API 和最后发送路径。生成脚本检查可创建 Profile、驱动转发支持、兼容类型及模型策略。新增或升级驱动时先检查实际出站路径、单次执行、实测回执和失败行为，再更新声明。未评审的组合默认拒绝。
-- `tokenMarketExecutionV1` 在每个 App 的签名来源中增加 `execution.revision` 和 `execution.apis`。旧声明只允许原来已支持的 API。新增能力不改变现有商品、官验或授权范围。若启用新入口，需在管理端发布并由卖家勾选。Router 不做协议转换，继续复用 Client 原有适配。
+- `tokenMarketExecutionV1` 在每个 App 的签名来源中增加 `execution.revision` 和 `execution.apis`。没有执行声明的来源不能派单，Client 的驱动版本须不低于 Router 目录的要求。新增能力不改变现有商品、核验或授权范围。若启用新入口，需在管理端发布并由卖家勾选。Router 不做协议转换，继续复用 Client 原有适配。
 
 Client 供应商变动后，将 `TOKENSWITCH_CLIENT_ROOT` 设为 Client 仓库的绝对路径。先同步供应商展示资产，再在 Router 仓库运行以下命令。生成的目录由前后端共用，日常构建无需 Client 源码。
 
@@ -36,15 +36,19 @@ node scripts/ops/sync-token-market-suppliers.mjs --check
 npm --prefix frontend run test:token-market
 ```
 
-## 接收规则与定向官验
+## 接收规则与来源核验
 
 迁移 0189 新增 `token_market_api_rules` 和 `token_market_listings`。旧订单按 Responses 保留，旧核验归档，历史授权不会导入新挂售。升级后由卖家自行确认，禁止用脚本批量替卖家挂售。
 
-1. 在「管理 → 设置」为供应商开启买家 API，并分别设置仅固定、仅透传或两者皆可。新增模型沿用供应商设置，模型例外只能收窄。固定目标要逐字匹配，透传要通过请求模型过滤器。关闭最后一个 API 会暂停对应交易，价格记录保留。
+迁移 0190 让新挂售与生效中的挂售并存。Client 确认后替换旧挂售，拒绝时旧挂售恢复接单。每次结束都记录原因，挂售页据此提示卖家。
+
+迁移 0191 把每个供应商的接收规则从「API 加模型策略」改成 API 列表（`{"codex_oauth":["responses","chat"]}`）。原来的仅固定、仅透传都转为接收该 API，因此原先被挡住的 Share 会恢复匹配。
+
+1. 在「管理 → 设置」为供应商勾选接收的买家 API。模型默认跟随供应商，也可单独选择其中一部分。模型策略不是站点设置：固定模型的 Share 只匹配逐字相同的模型，透传的 Share 匹配过滤器允许的全部商品（`supply::allowed`）。界面按供应商编辑商品，状态与计价模型由各供应商共用，折扣和 API 各自保存。关闭最后一个 API 会暂停对应交易，价格记录保留。
 2. `POST /v1/admin/token-market/preview` 按来源、模型和 API 计算增减与可用池。`PUT /v1/admin/token-market/settings` 保存设置和核验草稿。除单独开关市场外，必须携带对应预览的 `priceStamp`。已开放来源失去最后一个 API 时还需要显式传入 `confirmPause: true`。发布新组合不会替任何卖家授权。不同 API 的可用池可能重合，不可相加。
-3. 自定义来源只通过 `router_verified` 出售。输入准确 Share ID 或本站 Share 卡片链接，按 ID 查询 `GET /v1/admin/token-market/verifications/{id}`，核对已安装的驱动、API、模型、许可和证据。填写公开说明和最多 90 天有效期。内部依据仅 Owner 可见。生效后仍需卖家挂售。撤销、授权或核验到期、身份变化和下架使旧核验失效，重新授权不能恢复旧核验。
+3. 自定义来源只通过 `router_verified` 出售，在设置的「自定义来源」单独管理，不出现在供应商选择器。`GET /v1/admin/token-market/verifications` 按 Share 返回最近一次核验及挂售状态，失效后保留 30 天便于续期。核验时输入准确 Share ID 或本站 Share 卡片链接，按 ID 查询 `GET /v1/admin/token-market/verifications/{id}`，核对已安装的驱动、API、模型、许可和证据。尚未定价的模型可在同一草稿中填写折扣。填写公开说明和最多 90 天有效期。内部依据仅 Owner 可见。生效后仍需卖家挂售。撤销、核验到期，以及 Share、安装、所有者、容量池、上游或模型映射变化会使核验失效，重新授权不能恢复旧核验。授权到期、下架和重新挂售不影响核验。Client 升级、代理和过滤设置不改变来源身份。
 4. Key 仍按供应商、模型及最高倍率约束。允许全部来源会覆盖未来合规来源，指定清单不会自动加入新供应商。订单、重试、模型级冷却与回执按 API 区分。共享账号在途与并发始终按真实池计数。
-5. `scripts/ops/token-market-audit.py` 的 `sourcePermit` 核对历史来源与授权快照，`listingPermit` 另验签发时的卖家操作、绑定、范围、API、模型和官验资料。检查使用订单当时的记录，保留下架后对账能力。可选 `--market-domain example.org` 汇总该 Router 已确认且未过期的挂售目标，不能据此推断实时可售状态。
+5. `scripts/ops/token-market-audit.py` 的 `sourcePermit` 核对历史来源与授权快照，`listingPermit` 另验签发时的卖家操作、绑定、范围、API、模型和核验资料。检查使用订单当时的记录，保留下架后对账能力。可选 `--market-domain example.org` 汇总该 Router 已确认且未过期的挂售目标，不能据此推断实时可售状态。
 
 ## 卖家
 
@@ -98,7 +102,7 @@ Share 所有者须在本站注册并验证邮箱，收款身份与 Share 所有�
 
 星期一为 1，星期日为 7。一次性时段为 `{"mode":"once","timeZone":"Asia/Shanghai","startMs":1800000000000,"endMs":1800036000000}`。省略编辑保留当前计划，显式 `{"mode":"always"}` 才解除限制。版本冲突后核对草稿，同一操作重试须保持编号和内容相同。
 
-联合编辑在确认前暂停新单。仅匹配当前安装、市场、Share、所有者、容量池与本次操作的成功回执可启用。身份变化或计划读取失败时需要重新确认。保存失败后可重新提交、填入先前已确认的时段再保存，或停止挂售。下架优先，旧确认不能恢复派单。自然开关不写授权和账本。
+联合编辑在确认前暂停新单。Client 拒绝后回到原挂售。仅匹配当前安装、市场、Share、所有者、容量池与本次操作的成功回执可启用。身份变化或计划读取失败时需要重新确认。保存失败后可重新提交、填入先前已确认的时段再保存，或停止挂售。下架优先，旧确认不能恢复派单。自然开关不写授权和账本。
 
 ## 买家与接口
 
@@ -241,7 +245,7 @@ Owner 在审计页展开「全站调度」时读取 `GET /v1/admin/token-market/
 | 崩溃恢复 | 每 500 毫秒扫描已交付核验、过期释放、到账与复核任务，按事务处理单笔订单。处理延迟不延长证据窗口。保留失败重试和阻塞原因，不重发结果未知的生成 |
 | 到账与争议 | 按实收计算服务费，7 天成熟。到期前买家对每笔实付订单可申诉一次，同时最多 5 笔。独立风控冻结不剥夺申诉资格。申诉不自动冻结。成熟且无付款限制时，放款事务将未裁决案件同步标记为「到期未裁决，已到账」并释放名额 |
 
-### 计量核验与灰度
+### 计量核验
 
 新合同按 Router 接收时间判断。用量完整的终帧在交付后 2 秒截止。缺失关键用量、上游没有说明缓存读取，或快速窗口内出现待修订报告时，最多延长到 300 秒，收到 Client 的可用报告即结算。到期仍无人说明缓存读取时，按没有缓存读取计费。Messages 流的用量以最后一次累计值为准，转换得到的流可以在开头报 0，累计值变小才算矛盾。实际模型名允许比商品名多一个日期后缀。恰好到达截止时间的记录算迟到。Client 普通日志覆盖前，后台按尝试、来源、用量修订和规范化计费字段追加证据。相同事实去重，有矛盾时免收并复查。用量来源包括终帧、Client 回执和两者合并。双源核对不能独立证明卖家的上游执行真实。
 
@@ -249,7 +253,7 @@ Owner 在审计页展开「全站调度」时读取 `GET /v1/admin/token-market/
 
 Router 会将签名能力与 `requireReceipt` 固化到派单许可。适配产生的终帧可能包含默认值，正常结算还要取得最新的 Client 回执，核对实际模型、成功状态、非估算的输入和输出。快速窗口内没有收到回执时等到 300 秒截止。待修订、缺失、估算或互相矛盾的证据不能单凭终帧收费。Muse Web 等上游不返回用量的来源在许可中记录 `metered`，按 Router 自己的输入预估和已转发输出计费，不采用卖家报告的数字。离线对账用 `executionPermit` 和 `executionReceipt` 检查当次许可和回执，无需读取当前驱动目录。
 
-`TOKENSWITCH_MARKET_EVIDENCE=shadow` 只改变所有候选都支持旧结算模式的新订单。旧算法记账，新算法使用本单原始尾差计算 `shadowDueUnits` 与 `deltaUnits` 供管理端核对，不二次扣款。停止规则仍为新版。未设置时新单使用新版核验。切换对在途合同不生效。已结算后的矛盾证据禁止追加扣款。未到账先保护性冻结，到账后登记独立差错，保留原订单与凭证。
+Router 重启时，上一进程仍在传输的订单立即按 `router_restarted` 免费结束，并释放冻结与并发。已交付的订单继续等待用量核验。没有对应尝试的回执每个请求只记录一次。已结算后的矛盾证据禁止追加扣款。未到账先保护性冻结，到账后登记独立差错，保留原订单与凭证。
 
 ### 争议和资金复核
 
@@ -289,7 +293,7 @@ python3 -B scripts/ops/token-market-audit.py "$ROUTER_DB_SNAPSHOT"
 
 - 返回码 0 表示 `failures` 中的检查均通过。出现差异时返回 1。先保留原快照，在受控后台定位原单。得到修复批准后再处理，不直接改动历史分录或尾差。
 - `counts` 另列未决申诉、未核验、到期未放款、停单同步、异常及积压。快照中可能有在途订单，需持续观察最长等待时间和积压是否回落。出现未结财务案件、无法解释的差异、异常授权或无法追平的积压时停止放量。
-- `groups` 按模型、供应商和用量版本聚合，金额单位为钱包整数。回执延迟相对交付记录，负数表示回执先到。影子差异需要逐类解释。卖家净额包含未到账部分，实际到账另见 `creditedUnits`。
+- `groups` 按模型、供应商和用量版本聚合，金额单位为钱包整数。回执延迟相对交付记录，负数表示回执先到。卖家净额包含未到账部分，实际到账另见 `creditedUnits`。
 
 ## 巡检和回退
 
@@ -330,8 +334,8 @@ python3 -B scripts/smoke/share-market-golden-path.py --token-market \
 | `--token-market-api chat`、`--token-market-api messages`、`--token-market-api gemini` | 普通及流式交付、计量、幂等和订单 API |
 | `--token-market-api chat-bridge` | Client 的 Chat 至 Responses 适配。同一 Codex 绑定分别授权、撤销一个 API 后的 Key 影响以及账号池去重 |
 | `--token-market-api responses-bridge` | Client 的 Responses 至 Chat 适配。检查实际执行模型、Client 回执、交付计量和幂等扣款 |
+| `--token-market-api messages-bridge` | Client 的 Messages 至 Chat 适配。上游在结束标记之后才发送用量。需经 Client 仓库的 `token-market-multi-supplier.sh` 运行 |
 | `--token-market-recovery` | 在交付待核阶段终止临时 Router，再启动并检查一次执行和扣款、角色隔离、签名裁决及退款重试、Client 离线停单与恢复。准入及恢复场景均需 Python `cryptography` 与系统 `libargon2`，临时账号的设备签名和密码确认走实际 HTTP 接口 |
-| `--token-market-shadow` | 用同一初始尾差比较 12 笔交付的新旧算法及实际钱包变化 |
 | `--token-market-legacy-client` | 配合不支持执行许可的旧 Client，确认普通 Share 可用且不派新市场单 |
 | `--token-market-soak-seconds 3600` | 每分钟 45 笔持续 1 小时，再以每分钟 90 笔运行 1 分钟。核对上游次数、首字节、结算、增量核验积压、冻结、尾差和日汇总 |
 

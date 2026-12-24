@@ -20,7 +20,7 @@
 | [agent-routing.md](architecture/agent-routing.md) | 权威 | 网关 Agent 专门路由、客户端指纹和配置兼容性 |
 | [request-debug.md](architecture/request-debug.md) | 权威 | Owner 联动调试、协议采集与离线重放 |
 | [protocol.md](architecture/protocol.md) | 权威 | Router 与 Client 线协议契约：SSH 隧道、ctl 方法、IngressContext v2、统一入口 |
-| [token-market.md](architecture/token-market.md) | 权威 | 站内 Token 市场、API 接收规则与定向官验、挂售时段、专用 Key、调度、计费、争议、升级和回退 |
+| [token-market.md](architecture/token-market.md) | 权威 | 站内 Token 市场、API 接收规则与逐张核验、挂售时段、专用 Key、调度、计费、争议、升级和回退 |
 | [migration-history.md](architecture/migration-history.md) | 权威 | 迁移 1–0182 逐条说明 |
 | [password-authentication.md](architecture/password-authentication.md) | 权威 | 密码登录、CLI 改密与限流 |
 

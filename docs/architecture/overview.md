@@ -4,7 +4,7 @@
 
 > 最后核对：2026-12-07，对应提交 `d59b56d`（迁移至 0155）。2026-12-17 按 `91abf9c` 补核了迁移范围（至 0168）、§5 表分组和 §7 后台任务，其余章节未重新核对。代码引用使用符号名而非行号，以免随代码漂移。
 
-> 2026-12-24 补核站内 Token 市场的入口、API 接收规则和表分组，覆盖迁移 0179 至 0189 的相关变更。
+> 2026-12-24 补核站内 Token 市场的入口、API 接收规则和表分组，覆盖迁移 0179 至 0191 的相关变更。
 
 > 本文替换了 2026-04 的同名设计提案。那份文档写于项目立项期,描述的是「建议改成…」的目标形态,且以 `tokenswitch` Tauri 桌面版为客户端。实现已大幅偏离该提案,客户端也已换为 `tokenswitch-client`。
 
@@ -105,7 +105,7 @@ Direct Share:
 
 `/token-market/` 为本站市场。主站 `GET /v1/token-market/models` 公开模型、API 与报价。`token.<本站规范域名>` 使用专用 Key，提供 `/v1/models`、Responses、Chat Completions、Messages 和 Gemini 生成接口。网页体验按选定报价收费。每笔订单要求至少 $0.10 可用余额，最终按可核实用量结算。
 
-Router Owner 在管理设置中发布供应商、模型、API、模型策略和价格。自定义来源由 Owner 逐张核验，最长 90 天。只有 Share Owner 能在挂售页选择具体组合并确认额度、并发、时段和期限，市场邮箱在普通授权表中只读。派单时检查已生效的挂售、Client 授权、实际绑定和可用状态。不同 API 共用真实账号池，协议适配保留在 Client。迁移 0189 和升级检查见[站内 Token 市场](token-market.md)。
+Router Owner 在管理设置中发布供应商、模型、API 和价格。自定义来源由 Owner 逐张核验，最长 90 天。只有 Share Owner 能在挂售页选择具体组合并确认额度、并发、时段和期限，市场邮箱在普通授权表中只读。派单时检查已生效的挂售、Client 授权、实际绑定和可用状态。不同 API 共用真实账号池，协议适配保留在 Client。迁移 0189 至 0191 和升级检查见[站内 Token 市场](token-market.md)。
 
 ### ① Share Market —— 固定拼车位租用
 
@@ -346,7 +346,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 卡密市场与 Binance Pay | `market_voucher_*`（policy／batches／listings／orders／cards／events／receipts 等，迁移 140 起）、`market_binance_pay_accounts`／`_orders`／`_slots`／`_transfers`／`_payers`（迁移 151）；C2C 表由迁移 142 只读归档 |
 | 请求审核 | `request_moderation_*`（迁移 154：设置、规则、事件、申诉与公开违规计数）；`moderation_hits_v2` 记录每次命中的规则及其正式或试运行修订（迁移 161） |
 | Client Market | `online_client_listings`、`online_client_leases`、`online_client_operations`、`online_client_probes` |
-| 站内 Token 市场 | `token_market_*`，含商品、API 规则、卖家挂售、专用 Key、订单、用量证据、时段和官验。钱包凭证仍由本站统一账本保管 |
+| 站内 Token 市场 | `token_market_*`，含商品、API 规则、卖家挂售、专用 Key、订单、用量证据、时段和核验。钱包凭证仍由本站统一账本保管 |
 | 联邦与市场 | `router_gateways`、`share_market_listings`、`share_market_seats`、`share_market_subscriptions`、`share_plan_changes`、`share_addon_orders`、`share_rental_alerts`。旧 registry/live/archive 表均已由 migration 21 物理删除 |
 | 租用接入引导 | `share_rental_onboarding`、`client_rental_onboarding`（迁移 163、164：买家首次接入的里程碑事件） |
 | Share 保存围栏 | `share_free_access_intents`、`share_subdomain_intents`、`share_model_filter_intents`、`share_settings_edit_tombstones`（迁移 158、159：开启公开免费和改地址前的十分钟预留；模型名单发布或对账完成前暂停报价与下单；已放弃的设置编辑） |
