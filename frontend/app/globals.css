@@ -1114,3 +1114,24 @@ textarea:-webkit-autofill:focus {
     animation: none;
   }
 }
+
+/* Server snapshot in RootPage. Empty on private routes and tenant hosts. */
+#router-preview:not(:empty) {
+  max-width: 80rem;
+  margin-inline: auto;
+  padding: 1rem;
+  color: var(--color-slate-600);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#router-preview:not(:empty) + div { display: none; }
+#router-preview nav { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
+#router-preview a { display: inline-flex; align-items: center; min-height: 2.75rem; font-weight: 500; }
+#router-preview a:hover { text-decoration: underline; }
+#router-preview :is(h1, h2, a) { color: var(--color-slate-900); }
+#router-preview h1 { margin-top: 1rem; font-size: 1.25rem; font-weight: 600; }
+#router-preview h2 { font-weight: 600; }
+#router-preview p { margin-block: 0.25rem 0.75rem; }
+#router-preview > ul { display: grid; gap: 0.75rem; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); }
+#router-preview > ul > li { border: 1px solid var(--color-slate-200); border-radius: 0.75rem; padding: 1rem; background: white; }

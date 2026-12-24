@@ -166,7 +166,12 @@ test("artifact verification rejects stale build identity and missing or stale em
   const exportRoot = join(directory, "export");
   const outDir = join(directory, "out");
   mkdirSync(join(outDir, "ui_gzip"), { recursive: true });
-  const files = ["index.html", "account/wallet/index.html", "settings/index.html", "providers/index.html", "router-logo.svg", "_next/static/chunks/a.js", "_next/static/chunks/a.css"];
+  const files = [
+    "index.html", "login/index.html", "token-market/index.html", "share-market/index.html",
+    "client-market/index.html", "vouchers/index.html", "providers/index.html",
+    "account/wallet/index.html", "settings/index.html", "router-logo.svg",
+    "_next/static/chunks/a.js", "_next/static/chunks/a.css",
+  ];
   const chunks = [Buffer.from("7f454c46", "hex")];
   for (const [index, name] of files.entries()) {
     const path = join(exportRoot, name);
@@ -199,6 +204,8 @@ test("artifact verification rejects stale build identity and missing or stale em
   assert.throws(() => verifyEmbeddedCatalog(binary, catalog, outDir), /differs from source/);
   writeFileSync(join(exportRoot, "_next/static/chunks/a.js"), "a new chunk not in the old binary");
   assert.throws(() => verifyEmbeddedAssets(binary, exportRoot, outDir), /does not embed/);
+  rmSync(join(exportRoot, "login/index.html"));
+  assert.throws(() => verifyEmbeddedAssets(binary, exportRoot, outDir), /missing required export: login\/index.html/);
 });
 
 function publication(t, options = {}) {

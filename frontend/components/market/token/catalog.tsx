@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicItemList } from "@/components/market/public-item-list";
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
@@ -150,6 +151,7 @@ export function Models({
   };
   return (
     <>
+      {!user && <PublicItemList names={rows.map(row => row.model)} />}
       {recovery}
       <h3 className="sr-only">{w("模型", "Models")}</h3>
       <div className="flex min-w-0 flex-wrap items-center gap-2">

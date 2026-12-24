@@ -27,3 +27,24 @@ function walk(dir) {
 }
 
 walk(outDir);
+
+// The Rust binary embeds this export. Reject a broken document contract at
+// build time, before it can turn public URLs into generic shells in production.
+const pages = JSON.parse(fs.readFileSync("lib/public-pages.json", "utf8"));
+const titles = new Set();
+for (const [route, { title, description }] of Object.entries(pages)) {
+  const html = fs.readFileSync(path.join(outDir, route, "index.html"), "utf8");
+  const head = html.slice(0, html.indexOf("</head>"));
+  const escape = (value) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  if (titles.has(title) || !head.includes(`<title>${escape(title)}</title>`) ||
+      !head.includes(`name="description" content="${escape(description)}"`) ||
+      head.match(/<title>/g)?.length !== 1 || head.match(/name="description"/g)?.length !== 1 ||
+      /name="robots"[^>]*noindex|rel="canonical"|property="og:url"/.test(head)) {
+    throw new Error(`Invalid static metadata for ${route}`);
+  }
+  titles.add(title);
+  if (route === "/login/" ? !html.includes("<h1") : !html.includes('<div id="router-preview"></div>')) {
+    throw new Error(`Missing public content or Router preview slot for ${route}`);
+  }
+}

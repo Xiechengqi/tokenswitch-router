@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -20,7 +21,7 @@ type Usage = { mode: "usage"; receipt?: string; keyId?: string } | { mode: "earn
 export function TokenMarket() {
   const { session, loading } = useAuth();
   const actor = useLoginContextKey();
-  if (loading) return <div aria-busy className="min-h-48" />;
+  if (loading) return <main aria-busy className="mx-auto min-h-48 w-full max-w-7xl px-4 sm:px-6"><PublicIntro path="/token-market/" /></main>;
   return <Workspace key={actor} authed={!!session?.authenticated} owner={!!session?.canManageFinance} />;
 }
 
@@ -104,6 +105,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const low = balance !== undefined && BigInt(balance) < 864000n;
   return (
     <main className="mx-auto grid w-full min-w-0 max-w-7xl gap-4 px-4 pb-12 sm:px-6">
+      <PublicIntro path="/token-market/" />
       {!authed && requested === "selling" && params.has("share") && (
         <Alert status="accent">
           <div className="flex w-full flex-wrap items-center justify-between gap-2">

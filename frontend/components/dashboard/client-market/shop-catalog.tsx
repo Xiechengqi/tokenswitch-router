@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicItemList } from "@/components/market/public-item-list";
 import * as React from "react";
 import Link from "next/link";
 import { Button, Drawer } from "@heroui/react";
@@ -159,6 +160,7 @@ export function ShopCatalog({
   if (!loaded) return <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
+      {!authenticated && !mine?.selected && <PublicItemList names={shown.map(row => row.title?.trim() || row.label)} />}
       {!mine?.selected && providerNotice}
       <ClientShopFilters
         refreshButton={refreshButton}

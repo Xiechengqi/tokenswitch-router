@@ -1,112 +1,58 @@
-//! SEO serving layer for the statically exported UI shell.
-//!
-//! The console is a static export whose every document is the same loading
-//! shell: correct for an authenticated app, invisible to crawlers. This
-//! module rewrites document responses at serve time — never the bytes of
-//! hashed static assets — so that:
-//!
-//! - public pages (`/`, `/share-market/`, `/client-market/`, `/vouchers/`,
-//!   `/providers/`) carry unique titles, descriptions, canonical links,
-//!   JSON-LD and a semantic HTML rendering of the live public catalog, the
-//!   same facts the anonymous JSON APIs already publish;
-//! - console documents carry `noindex` and a correct shell title;
-//! - documents served on non-apex hosts (share subdomains) carry `noindex`;
-//! - unknown document paths return a real 404 status while still serving
-//!   the shell, so the SPA renders its own not-found view for people.
-//!
-//! Nothing here user-agent sniffs: every client receives the same bytes.
+//! Next exports the same per-route metadata it uses after hydration. At
+//! request time we add the serving origin, indexing policy and an anonymous
+//! snapshot. No user-agent sniffing or rewriting Next's flight data.
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::ServerState;
 
-/// One public, indexable page of the router UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PublicPage {
-    Home,
-    TokenMarket,
-    ShareMarket,
-    ClientMarket,
-    Vouchers,
-    Providers,
+#[derive(Deserialize)]
+struct PublicPage {
+    name: String,
+    description: String,
 }
 
+static PAGES: LazyLock<BTreeMap<String, PublicPage>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../frontend/lib/public-pages.json"))
+        .expect("invalid public page registry")
+});
+
+#[derive(Deserialize)]
+struct PrivateViews {
+    parameters: Vec<String>,
+    views: Vec<String>,
+}
+
+static PRIVATE: LazyLock<PrivateViews> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../frontend/lib/private-views.json"))
+        .expect("invalid private view rules")
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RouteClass {
-    Public(PublicPage),
+enum RouteClass {
+    Public,
     Console,
 }
 
-struct PageMeta {
-    title: &'static str,
-    description: &'static str,
-    heading: &'static str,
-}
-
-fn public_page_meta(page: PublicPage) -> PageMeta {
-    match page {
-        PublicPage::Home => PageMeta {
-            title: "TokenSwitch — the live network for sharing idle AI token capacity",
-            description: "Live view of a TokenSwitch regional router: providers sharing idle Claude, Codex and Gemini subscription capacity, active clients, real-time usage and market activity.",
-            heading: "The live TokenSwitch network",
-        },
-        PublicPage::TokenMarket => PageMeta {
-            title: "Token Market | TokenSwitch",
-            description: "Compare metered model prices, current supply and success rates on TokenSwitch.",
-            heading: "Token Market",
-        },
-        PublicPage::ShareMarket => PageMeta {
-            title: "Share Market — rent Claude, Codex and Gemini seats | TokenSwitch",
-            description: "Browse seats on the TokenSwitch Share Market: rent verified Claude, Codex and Gemini subscription capacity by the month, with free trials, uptime history and metered quotas.",
-            heading: "Share Market — find a seat",
-        },
-        PublicPage::ClientMarket => PageMeta {
-            title: "Client Market — rent a dedicated TokenSwitch client | TokenSwitch",
-            description: "Rent a whole verified TokenSwitch client by the month: dedicated Linux host, your own providers, shares and workspace, billed per healthy service hour.",
-            heading: "Client Market — rent a dedicated client",
-        },
-        PublicPage::Vouchers => PageMeta {
-            title: "Vouchers — TokenSwitch",
-            description: "TokenSwitch voucher marketplace: buy and redeem balance vouchers and card keys for router platform credit.",
-            heading: "Vouchers",
-        },
-        PublicPage::Providers => PageMeta {
-            title: "Become a provider — earn from idle AI capacity | TokenSwitch",
-            description: "Run tokenswitch-client on your Linux node, keep your API keys on your own machine, and earn when buyers use your Claude, Codex or Gemini capacity through the router.",
-            heading: "Earn as a provider",
-        },
-    }
-}
-
-/// Map a request path to its route class. Only exact static-export routes
-/// are valid; everything else is a real 404. Paths arrive trailing-slash
-/// normalized by the caller.
 fn classify_route(path: &str) -> Option<RouteClass> {
-    let trimmed = path.trim_matches('/');
-    let class = match trimmed {
-        "" => RouteClass::Public(PublicPage::Home),
-        "token-market" => RouteClass::Public(PublicPage::TokenMarket),
-        "share-market" => RouteClass::Public(PublicPage::ShareMarket),
-        "client-market" => RouteClass::Public(PublicPage::ClientMarket),
-        "vouchers" => RouteClass::Public(PublicPage::Vouchers),
-        "providers" => RouteClass::Public(PublicPage::Providers),
+    if PAGES.contains_key(path) {
+        return Some(RouteClass::Public);
+    }
+    match path.trim_matches('/') {
         "client-activation" | "client-login" | "clients" | "gateway" | "logs" | "markets"
         | "rentals" | "metrics" | "operations" | "settings" | "wallet-checkout" => {
-            RouteClass::Console
+            Some(RouteClass::Console)
         }
-        rest if rest == "account" || rest.starts_with("account/") => RouteClass::Console,
-        _ => return None,
-    };
-    Some(class)
+        rest if rest == "account" || rest.starts_with("account/") => Some(RouteClass::Console),
+        _ => None,
+    }
 }
-
-/// The fixed shell strings the injection relies on. Both come from the
-/// exported `index.html`; a build that changes them fails the unit tests.
-const SHELL_TITLE: &str = "<title>TokenSwitch Router</title>";
-const SHELL_DESCRIPTION: &str = "<meta name=\"description\" content=\"tokenswitch-router dashboard and administration console\"/>";
 
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
@@ -156,13 +102,6 @@ fn document_response(html: String, status: StatusCode, method: &Method) -> Respo
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// One normalized document request: how the route classifies and the
-/// canonical path it belongs to.
-pub(super) struct DocumentTarget {
-    pub class: RouteClass,
-    pub route_path: String,
-}
-
 /// Owned copy of everything the document layer needs from a request.
 /// `Request<Body>` is not `Sync` (the body is only `Send`), so a `&Request`
 /// must never be held across an `.await` — handlers build this upfront and
@@ -200,24 +139,34 @@ fn is_document_path(path: &str) -> bool {
     super::ui_document_fallback_path(path) && !path.ends_with(".txt")
 }
 
+fn normalized_route(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".into()
+    } else {
+        format!("/{trimmed}/")
+    }
+}
+
 /// Document-aware serving for GET/HEAD requests. Returns:
 /// - `None` when the path is not document-like, so the caller falls through
 ///   to static assets and the tunnel proxy;
-/// - a 301 to the canonical trailing-slash path for valid routes requested
+/// - a 308 to the canonical trailing-slash path for valid routes requested
 ///   in a non-canonical form;
 /// - an injected document for valid routes;
 /// - a real 404 (with the shell, for the SPA not-found view) otherwise.
 pub(super) async fn serve_document(state: &ServerState, doc: DocumentRequest) -> Option<Response> {
     let path = doc.path.as_str();
-    if !is_document_path(path) {
+    // Requests for the underlying export must not bypass canonicalization
+    // and private robots headers through the raw asset handler.
+    let document = path
+        .strip_suffix("index.html")
+        .filter(|base| base.ends_with('/'))
+        .unwrap_or(path);
+    if !is_document_path(document) {
         return None;
     }
-    let trimmed = path.trim_matches('/');
-    let route_path = if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{trimmed}/")
-    };
+    let route_path = normalized_route(document);
     let Some(class) = classify_route(&route_path) else {
         return Some(not_found_document_response(&doc.method));
     };
@@ -231,34 +180,40 @@ pub(super) async fn serve_document(state: &ServerState, doc: DocumentRequest) ->
             .into_response()
             .into();
     }
-    let target = DocumentTarget { class, route_path };
-    seo_document_response(state, &doc, &target)
-        .await
-        .or_else(|| Some(StatusCode::NOT_FOUND.into_response()))
+    let apex = is_apex_host(state, &doc.host);
+    if !apex && route_path == "/login/" {
+        return Some(not_found_document_response(&doc.method));
+    }
+    let robots = robots_meta_for(apex, class, &route_path, doc.query.as_deref());
+    Some(seo_document_response(state, &doc, &route_path, robots).await)
 }
 
-/// `www.` requests duplicate the apex site; fold them into one canonical
-/// host before any routing decision. Only the exact `www.<tunnel-domain>`
-/// owner console host is affected — tenant and share subdomains pass through.
+// Cloudflare preserves the visitor scheme even when the origin connection
+// uses HTTP. Never infer it from the local socket, which may sit behind TLS.
+fn http_visitor(headers: &HeaderMap) -> bool {
+    headers
+        .get("cf-visitor")
+        .and_then(|value| serde_json::from_slice::<Value>(value.as_bytes()).ok())
+        .is_some_and(|v| v["scheme"] == "http")
+}
+
 pub(super) fn host_redirect(state: &ServerState, req: &Request) -> Option<Response> {
     let apex = &state.config.tunnel_domain;
-    if apex.is_empty() {
+    let host = super::request_host(req);
+    let domain = crate::config::tunnel_domain_host(apex)?;
+    let name = crate::config::tunnel_domain_host(&host)?;
+    let path = req.uri().path();
+    // Keep the HTTPS rule confined to known Router UI documents. API clients,
+    // asset requests, tenants and tunnel traffic must retain their own scheme.
+    let upgrade = name == domain
+        && !state.config.use_localhost
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && http_visitor(req.headers())
+        && classify_route(&normalized_route(path)).is_some();
+    if name != format!("www.{domain}") && !upgrade {
         return None;
     }
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let www = format!("www.{apex}");
-    if !host.eq_ignore_ascii_case(&www) {
-        return None;
-    }
-    let mut location = format!("https://{apex}{}", req.uri().path());
+    let mut location = format!("https://{apex}{path}");
     if let Some(query) = req.uri().query() {
         location.push('?');
         location.push_str(query);
@@ -267,109 +222,106 @@ pub(super) fn host_redirect(state: &ServerState, req: &Request) -> Option<Respon
 }
 
 fn canonical_origin(state: &ServerState, host: &str) -> String {
-    let apex = state
-        .config
-        .tunnel_domain
-        .trim_matches(|c| c == '/')
-        .to_string();
-    let host_only = host.split(':').next().unwrap_or_default();
-    if host_only.eq_ignore_ascii_case(&apex) || apex.is_empty() {
-        format!("https://{host_only}")
+    if state.config.tunnel_domain.is_empty() {
+        format!("https://{host}")
     } else {
-        format!("https://{apex}")
+        state.config.web_origin()
     }
 }
 
-/// True when the UI document is served on the apex site itself. Documents on
-/// share subdomains and tunnel hosts are operator conveniences and must not
-/// enter the index.
 fn is_apex_host(state: &ServerState, host: &str) -> bool {
-    let apex = &state.config.tunnel_domain;
-    if apex.is_empty() {
+    let Some(apex) = crate::config::tunnel_domain_host(&state.config.tunnel_domain) else {
         return true;
-    }
-    let host_only = host.split(':').next().unwrap_or_default();
-    host_only.eq_ignore_ascii_case(apex) || host_only.eq_ignore_ascii_case(&format!("www.{apex}"))
+    };
+    crate::config::tunnel_domain_host(host)
+        .is_some_and(|name| name == apex || name == format!("www.{apex}"))
 }
 
-fn head_injection(
-    meta_title: &str,
-    description: &str,
-    canonical: &str,
-    robots: Option<&str>,
-    json_ld: Option<&str>,
-) -> String {
-    let mut out = String::with_capacity(1024);
-    out.push_str("<link rel=\"canonical\" href=\"");
-    out.push_str(&escape_html(canonical));
-    out.push_str("\"/>");
-    out.push_str("<meta property=\"og:type\" content=\"website\"/>");
-    out.push_str("<meta property=\"og:site_name\" content=\"TokenSwitch\"/>");
-    out.push_str("<meta property=\"og:title\" content=\"");
-    out.push_str(&escape_html(meta_title));
-    out.push_str("\"/>");
-    out.push_str("<meta property=\"og:description\" content=\"");
-    out.push_str(&escape_html(description));
-    out.push_str("\"/>");
-    out.push_str("<meta property=\"og:url\" content=\"");
-    out.push_str(&escape_html(canonical));
-    out.push_str("\"/>");
-    out.push_str("<meta name=\"twitter:card\" content=\"summary\"/>");
-    if let Some(robots) = robots {
-        out.push_str("<meta name=\"robots\" content=\"");
-        out.push_str(robots);
-        out.push_str("\"/>");
+fn robots_meta_for(
+    apex: bool,
+    class: RouteClass,
+    path: &str,
+    query: Option<&str>,
+) -> Option<&'static str> {
+    if !apex {
+        return Some("noindex, nofollow");
     }
-    if let Some(json_ld) = json_ld {
-        out.push_str("<script type=\"application/ld+json\">");
-        out.push_str(&escape_json_for_html(json_ld));
-        out.push_str("</script>");
+    let private_view =
+        url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).any(|(key, value)| {
+            path == "/login/"
+                || PRIVATE.parameters.iter().any(|k| k == &key)
+                || (matches!(key.as_ref(), "view" | "tab")
+                    && PRIVATE.views.iter().any(|v| v == &value))
+                || (key == "scope" && value == "mine")
+        });
+    (class == RouteClass::Console || private_view).then_some("noindex")
+}
+
+fn head_injection(origin: &str, path: &str, robots: Option<&str>) -> String {
+    let url = escape_html(&format!("{origin}{path}"));
+    let mut out =
+        format!(r#"<link rel="canonical" href="{url}"/><meta property="og:url" content="{url}"/>"#);
+    if let Some(robots) = robots {
+        out.push_str(&format!(
+            r#"<meta data-router="" name="robots" content="{robots}"/>"#
+        ));
+    } else if let Some(page) = PAGES.get(path) {
+        let graph = if path == "/" {
+            vec![
+                json!({"@type":"WebSite","name":"TokenSwitch","alternateName":"TokenSwitch Router","url":format!("{origin}/")}),
+                json!({"@type":"Organization","name":"TokenSwitch","url":"https://tokenswitch.org/","logo":format!("{origin}/router-logo.svg")}),
+            ]
+        } else {
+            vec![json!({"@type":"BreadcrumbList","itemListElement":[
+                {"@type":"ListItem","position":1,"name":"TokenSwitch Router","item":format!("{origin}/")},
+                {"@type":"ListItem","position":2,"name":page.name,"item":format!("{origin}{path}")},
+            ]})]
+        };
+        let ld = json!({"@context":"https://schema.org","@graph":graph});
+        out.push_str(&format!(r#"<script type="application/ld+json" id="router-schema" data-path="{path}">{}</script>"#,escape_json_for_html(&ld.to_string())));
     }
     out
 }
 
-/// Rewrite the exported shell for one document request. The shell's loading
-/// view stays untouched, so people only ever see "Loading…" before the app
-/// mounts. The semantic rendering goes in a `hidden` block appended to
-/// `<body>`: crawlers that read raw HTML still get the text, it never paints,
-/// and React 19 hydration skips unexpected direct children of `<body>`.
-fn inject_shell(
-    shell: &str,
-    title: &str,
-    description: &str,
-    head_extra: &str,
-    body_html: &str,
-) -> Option<String> {
-    let mut out = shell.to_string();
-    if !out.contains(SHELL_TITLE) || !out.contains("</body>") {
-        return None;
+const PREVIEW: &str = r#"<div id="router-preview">"#;
+
+// Frontend builds verify this slot. Never fall back to a bare shell when the
+// head is missing: that could silently drop a private document's noindex.
+fn inject_shell(mut shell: String, head: &str, preview: &str) -> Option<String> {
+    if !preview.is_empty() {
+        let start = shell.find(PREVIEW)? + PREVIEW.len();
+        shell.insert_str(start, preview);
     }
-    out = out.replacen(
-        SHELL_TITLE,
-        &format!("<title>{}</title>", escape_html(title)),
-        1,
-    );
-    let description_tag = format!(
-        "<meta name=\"description\" content=\"{}\"/>",
-        escape_html(description)
-    );
-    if out.contains(SHELL_DESCRIPTION) {
-        out = out.replacen(SHELL_DESCRIPTION, &description_tag, 1);
-    } else {
-        // A build that drops the placeholder description still gets one.
-        out = out.replacen("</head>", &format!("{description_tag}</head>"), 1);
-    }
-    out = out.replacen("</head>", &format!("{head_extra}</head>"), 1);
-    let body_end = out.rfind("</body>")?;
-    out.insert_str(body_end, &format!("<div hidden>{body_html}</div>"));
-    Some(out)
+    let end = shell.find("</head>")?;
+    shell.insert_str(end, head);
+    Some(shell)
 }
 
-// ---------------------------------------------------------------------------
-// Live public data, reused from the same assembly the JSON APIs serve.
-// ---------------------------------------------------------------------------
-
-use serde_json::{Value, json};
+fn preview_intro(page: &PublicPage) -> String {
+    let mut out = String::from(r#"<nav aria-label="TokenSwitch">"#);
+    for path in [
+        "/",
+        "/token-market/",
+        "/share-market/",
+        "/client-market/",
+        "/vouchers/",
+        "/providers/",
+        "/login/",
+    ] {
+        let label = if path == "/" {
+            "Home"
+        } else {
+            &PAGES[path].name
+        };
+        out.push_str(&format!(r#"<a href="{path}">{}</a>"#, escape_html(label)));
+    }
+    out.push_str(&format!(
+        "</nav><h1>{}</h1><p>{}</p>",
+        escape_html(&page.name),
+        escape_html(&page.description)
+    ));
+    out
+}
 
 fn money_minor_to_usd(minor: i64) -> String {
     format!("{:.2}", minor as f64 / 100.0)
@@ -429,16 +381,40 @@ fn seat_price_line(seat: &Value) -> String {
     "Free".to_string()
 }
 
-fn render_share_market_body(catalog: &Value, heading: &str) -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(&format!("<h1>{}</h1>", escape_html(heading)));
-    out.push_str("<p>Seats listed by independent providers on this regional TokenSwitch router. ");
-    out.push_str("Renting a seat gives you metered access to the provider's Claude, Codex or Gemini subscription capacity through the router; provider API keys never leave the provider's own node.</p>");
-    let listings = catalog
-        .get("listings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+fn render_token_market_body(models: &[Value]) -> String {
+    if models.is_empty() {
+        return "<p>No models published yet.</p>".into();
+    }
+    let mut out = String::from("<ul>");
+    for row in models {
+        let name = escape_html(row["model"].as_str().unwrap_or("Model"));
+        let mut facts = Vec::new();
+        if let Some(supplier) = row["supplier"].as_str() {
+            facts.push(escape_html(supplier));
+        }
+        // Display the published multiplier only when the UI has a base tariff.
+        // Never copy a quote, account address or the raw JSON into a document.
+        if row["price"]["rates"]["standard/base"].is_object()
+            && let Some(ppm) = row["coefficientPpm"].as_u64()
+        {
+            facts.push(format!("{}× list price", ppm as f64 / 1_000_000.0));
+        }
+        if let (Some(ok), Some(total)) = (row["successes"].as_u64(), row["requests"].as_u64())
+            && total > 0
+        {
+            facts.push(format!("{ok} of {total} requests succeeded in 24h"));
+        }
+        out.push_str(&format!(
+            "<li><article><h2>{name}</h2><p>{}</p></article></li>",
+            facts.join(" · ")
+        ));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
+    let mut out = String::new();
     let trial_hours = catalog
         .get("trialHours")
         .and_then(Value::as_i64)
@@ -455,7 +431,7 @@ fn render_share_market_body(catalog: &Value, heading: &str) -> String {
         );
     }
     out.push_str("<ul>");
-    for listing in &listings {
+    for listing in listings {
         let name = listing
             .get("shareName")
             .and_then(Value::as_str)
@@ -533,71 +509,48 @@ fn render_share_market_body(catalog: &Value, heading: &str) -> String {
     out
 }
 
-fn render_client_market_body(catalog: &Value, heading: &str) -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(&format!("<h1>{}</h1>", escape_html(heading)));
-    out.push_str("<p>Whole TokenSwitch clients rented by the month. A rented client is your dedicated Linux host: you sign in to an independent workspace, connect your own provider accounts and run your own shares. Billing follows healthy service time, metered hour by hour.</p>");
-    let listings = catalog
-        .get("listings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+fn client_title(listing: &Value) -> &str {
+    listing["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| listing["label"].as_str())
+        .unwrap_or("TokenSwitch client")
+}
+
+fn render_client_market_body(listings: &[Value]) -> String {
     if listings.is_empty() {
-        out.push_str("<p>No clients are listed for rent right now.</p>");
+        return "<p>No clients are listed for rent right now.</p>".into();
     }
-    out.push_str("<ul>");
-    for listing in &listings {
-        let title = listing
-            .get("publicTitle")
-            .or_else(|| listing.get("title"))
-            .or_else(|| listing.get("label"))
-            .and_then(Value::as_str)
-            .unwrap_or("TokenSwitch client");
-        out.push_str("<li><article>");
-        out.push_str(&format!("<h2>{}</h2>", escape_html(title)));
+    let mut out = String::from("<ul>");
+    for listing in listings {
+        let title = escape_html(client_title(listing));
         let mut facts = Vec::new();
-        for (key, label) in [
-            ("region", "Region"),
-            ("cpuCores", "CPU cores"),
-            ("memoryMb", "Memory (MB)"),
-            ("arch", "Architecture"),
-        ] {
-            if let Some(value) = listing.get(key) {
-                let text = match value {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                if !text.is_empty() && text != "null" {
-                    facts.push(format!("{}: {}", label, escape_html(&text)));
-                }
-            }
+        if let Some(country) = listing["country"].as_str() {
+            facts.push(escape_html(country));
         }
-        if let Some(price) = listing
-            .get("monthlyPriceMinor")
-            .or_else(|| listing.get("rentPriceMinor"))
-            .or_else(|| listing.get("priceMinor"))
-            .and_then(Value::as_i64)
-        {
+        let hardware = &listing["hardware"];
+        if let Some(cpu) = hardware["cpu"].as_u64() {
+            facts.push(format!("{cpu} CPU cores"));
+        }
+        if let Some(memory) = hardware["memoryBytes"].as_u64() {
+            facts.push(format!("{:.1} GiB RAM", memory as f64 / 1073741824.0));
+        }
+        if let Some(price) = listing["cyclePriceMinor"].as_i64() {
             facts.push(format!("US${}/month", money_minor_to_usd(price)));
         }
-        if let Some(uptime) = listing
-            .get("uptime24h")
-            .or_else(|| listing.get("onlineRatio24h"))
-            .and_then(Value::as_f64)
-        {
-            facts.push(format!("24h uptime {:.0}%", uptime * 100.0));
+        if let Some(uptime) = listing["onlineRate24h"].as_f64() {
+            facts.push(format!("24h uptime {:.0}%", uptime));
         }
-        if !facts.is_empty() {
-            out.push_str(&format!("<p>{}</p>", facts.join(" · ")));
-        }
-        out.push_str("</article></li>");
+        out.push_str(&format!(
+            "<li><article><h2>{title}</h2><p>{}</p></article></li>",
+            facts.join(" · ")
+        ));
     }
     out.push_str("</ul>");
-    out.push_str("<p><a href=\"https://tokenswitch.org\">What is TokenSwitch?</a> · <a href=\"https://docs.tokenswitch.org\">Documentation</a></p>");
     out
 }
 
-fn render_home_body(stats: &Value, usage: Option<&Value>, heading: &str) -> String {
+fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
     let active_shares = stats
         .get("activeShares")
         .and_then(Value::as_u64)
@@ -607,8 +560,6 @@ fn render_home_body(stats: &Value, usage: Option<&Value>, heading: &str) -> Stri
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mut out = String::with_capacity(4096);
-    out.push_str(&format!("<h1>{}</h1>", escape_html(heading)));
-    out.push_str("<p>TokenSwitch is an open network for sharing idle AI token capacity. Providers run the free, open-source tokenswitch-client on their own Linux nodes; regional routers verify, route, meter and settle. Buyer traffic reaches providers through reverse SSH tunnels, and provider API keys never leave the provider's machine.</p>");
     out.push_str(&format!(
         "<p>This regional router currently shows <strong>{} active clients</strong> and <strong>{} active shares</strong>.",
         active_clients, active_shares
@@ -637,90 +588,53 @@ fn render_home_body(stats: &Value, usage: Option<&Value>, heading: &str) -> Stri
         }
     }
     out.push_str("</p>");
-    out.push_str("<ul><li><a href=\"/share-market/\">Share Market — rent Claude, Codex and Gemini seats</a></li><li><a href=\"/client-market/\">Client Market — rent a dedicated client</a></li><li><a href=\"/vouchers/\">Vouchers</a></li><li><a href=\"/providers/\">Become a provider</a></li></ul>");
-    out.push_str("<p><a href=\"https://tokenswitch.org\">What is TokenSwitch?</a> · <a href=\"https://docs.tokenswitch.org\">Documentation</a> · <a href=\"https://github.com/Xiechengqi/tokenswitch-router\">Source code</a></p>");
     out
 }
 
-fn render_static_body(heading: &str, paragraphs: &[&str]) -> String {
-    let mut out = String::with_capacity(2048);
-    out.push_str(&format!("<h1>{}</h1>", escape_html(heading)));
-    for paragraph in paragraphs {
-        out.push_str(&format!("<p>{}</p>", escape_html(paragraph)));
-    }
-    out.push_str("<ul><li><a href=\"/share-market/\">Share Market</a></li><li><a href=\"/client-market/\">Client Market</a></li><li><a href=\"/\">Network home</a></li></ul>");
-    out.push_str("<p><a href=\"https://tokenswitch.org\">What is TokenSwitch?</a> · <a href=\"https://docs.tokenswitch.org\">Documentation</a></p>");
-    out
+#[derive(Clone, Copy)]
+enum Market {
+    Token,
+    Share,
+    Client,
 }
 
-fn organization_json_ld(origin: &str) -> String {
-    json!({
-        "@context": "https://schema.org",
-        "@type": "Organization",
-        "name": "TokenSwitch",
-        "url": "https://tokenswitch.org/",
-        "logo": format!("{}/router-logo.svg", origin),
-    })
-    .to_string()
-}
-
-fn website_json_ld(origin: &str) -> String {
-    json!({
-        "@context": "https://schema.org",
-        "@type": "WebSite",
-        "name": "TokenSwitch",
-        "url": format!("{}/", origin),
-    })
-    .to_string()
-}
-
-fn item_list_json_ld(
-    catalog: &Value,
-    origin: &str,
-    path: &str,
-    item_name: impl Fn(&Value) -> String,
-) -> String {
-    let listings = catalog
-        .get("listings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let items: Vec<Value> = listings
-        .iter()
-        .take(50)
-        .enumerate()
-        .map(|(index, listing)| {
-            json!({
-                "@type": "ListItem",
-                "position": index + 1,
-                "name": item_name(listing),
-                "url": format!("{}{}", origin, path),
+// Use only the public fields also shown on the cards. The preview, including
+// its list markup, is replaced together when the interactive catalog mounts.
+fn render_catalog(catalog: &Value, market: Market) -> String {
+    let key = match market {
+        Market::Token => "models",
+        Market::Share | Market::Client => "listings",
+    };
+    let Some(listings) = catalog[key].as_array() else {
+        return String::new();
+    };
+    let rows = &listings[..listings.len().min(50)];
+    let mut body = match market {
+        Market::Token => render_token_market_body(rows),
+        Market::Share => render_share_market_body(catalog, rows),
+        Market::Client => render_client_market_body(rows),
+    };
+    if !rows.is_empty() {
+        let items: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let name = match market {
+                    Market::Token => row["model"].as_str().unwrap_or("Model"),
+                    Market::Share => row["shareName"].as_str().unwrap_or("Share"),
+                    Market::Client => client_title(row),
+                };
+                json!({"@type":"ListItem","position":i+1,"name":name})
             })
-        })
-        .collect();
-    json!({
-        "@context": "https://schema.org",
-        "@type": "ItemList",
-        "numberOfItems": listings.len(),
-        "itemListElement": items,
-    })
-    .to_string()
-}
-
-fn combined_json_ld(parts: &[String]) -> String {
-    if parts.len() == 1 {
-        return parts[0].clone();
+            .collect();
+        let list = json!({"@context":"https://schema.org","@type":"ItemList","numberOfItems":rows.len(),"itemListElement":items});
+        body.push_str(&format!(
+            r#"<script type="application/ld+json">{}</script>"#,
+            escape_json_for_html(&list.to_string())
+        ));
     }
-    let values: Vec<Value> = parts
-        .iter()
-        .filter_map(|part| serde_json::from_str(part).ok())
-        .collect();
-    json!({ "@context": "https://schema.org", "@graph": values }).to_string()
+    body
 }
-
-// ---------------------------------------------------------------------------
-// Serving entry points.
-// ---------------------------------------------------------------------------
 
 /// Decode one embedded HTML document. Each static-export route ships its
 /// own shell carrying that route's RSC flight payload — serving the wrong
@@ -745,122 +659,74 @@ fn shell_asset_path(route_path: &str) -> String {
     }
 }
 
-fn robots_meta_for(apex: bool, class: RouteClass) -> Option<&'static str> {
-    if !apex {
-        return Some("noindex, nofollow");
-    }
-    match class {
-        RouteClass::Console => Some("noindex"),
-        RouteClass::Public(_) => None,
+async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
+    match path {
+        "/" => {
+            let stats =
+                serde_json::to_value(state.store.public_network_stats().await.ok()?).ok()?;
+            let usage = state
+                .store
+                .usage_global("24h")
+                .await
+                .ok()
+                .and_then(|v| serde_json::to_value(v).ok());
+            Some(render_home_body(&stats, usage.as_ref()))
+        }
+        "/token-market/" => {
+            let axum::Json(catalog) =
+                crate::token_market::control::models(axum::extract::State(state.clone()))
+                    .await
+                    .ok()?;
+            Some(render_catalog(&catalog, Market::Token))
+        }
+        "/share-market/" => {
+            let catalog = crate::share_market::public_catalog_value(state)
+                .await
+                .ok()?;
+            Some(render_catalog(&catalog, Market::Share))
+        }
+        "/client-market/" => {
+            let catalog = crate::online_client_market::public_listings_value(state)
+                .await
+                .ok()?;
+            Some(render_catalog(&catalog, Market::Client))
+        }
+        _ => None,
     }
 }
 
-async fn fetch_usage_value(state: &ServerState) -> Option<Value> {
-    let data = state.store.usage_global("24h").await.ok()?;
-    serde_json::to_value(data).ok()
-}
-
-/// Render the document for one valid route. Never `None` for a shell that
-/// matches the expected markers — a mismatched build falls back to the
-/// untouched shell rather than failing the request.
-pub(super) async fn seo_document_response(
+async fn seo_document_response(
     state: &ServerState,
     doc: &DocumentRequest,
-    target: &DocumentTarget,
-) -> Option<Response> {
-    let shell =
-        shell_html(&shell_asset_path(&target.route_path)).or_else(|| shell_html("index.html"))?;
-    let host = doc.host.clone();
-    let apex = is_apex_host(state, &host);
-    let origin = canonical_origin(state, &host);
-    let canonical = format!("{}{}", origin, target.route_path);
-    let robots = robots_meta_for(apex, target.class);
-
-    let (title, description, body_html, json_ld) = match target.class {
-        RouteClass::Public(page) => {
-            let meta = public_page_meta(page);
-            let (body, ld) = match page {
-                PublicPage::Home => {
-                    let stats = match state.store.public_network_stats().await {
-                        Ok(stats) => serde_json::to_value(stats).unwrap_or_else(|_| json!({})),
-                        Err(_) => json!({}),
-                    };
-                    let usage = fetch_usage_value(state).await;
-                    let body = render_home_body(&stats, usage.as_ref(), meta.heading);
-                    let ld = combined_json_ld(&[
-                        organization_json_ld(&origin),
-                        website_json_ld(&origin),
-                    ]);
-                    (body, Some(ld))
-                }
-                PublicPage::ShareMarket => {
-                    let catalog = crate::share_market::public_catalog_value(state)
-                        .await
-                        .unwrap_or_else(|_| json!({"listings": []}));
-                    let body = render_share_market_body(&catalog, meta.heading);
-                    let ld = item_list_json_ld(&catalog, &origin, "/share-market/", |listing| {
-                        listing
-                            .get("shareName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Share")
-                            .to_string()
-                    });
-                    let ld = combined_json_ld(&[organization_json_ld(&origin), ld]);
-                    (body, Some(ld))
-                }
-                PublicPage::ClientMarket => {
-                    let catalog = crate::online_client_market::public_listings_value(state)
-                        .await
-                        .unwrap_or_else(|_| json!({"listings": []}));
-                    let body = render_client_market_body(&catalog, meta.heading);
-                    let ld = item_list_json_ld(&catalog, &origin, "/client-market/", |listing| {
-                        listing
-                            .get("publicTitle")
-                            .or_else(|| listing.get("title"))
-                            .or_else(|| listing.get("label"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("TokenSwitch client")
-                            .to_string()
-                    });
-                    let ld = combined_json_ld(&[organization_json_ld(&origin), ld]);
-                    (body, Some(ld))
-                }
-                PublicPage::TokenMarket => (
-                    render_static_body(meta.heading,&["Browse model prices and pay per request. Independent sellers process requests on their devices."]),None),
-                PublicPage::Vouchers => (
-                    render_static_body(
-                        meta.heading,
-                        &[
-                            "TokenSwitch vouchers are prepaid balance card keys: redeem one to top up your router platform balance, or transfer balance to another user by email.",
-                            "The platform balance is a closed loop — it can be spent on market rentals, transferred by email or issued as vouchers; external withdrawal is not supported.",
-                        ],
-                    ),
-                    None,
-                ),
-                PublicPage::Providers => (
-                    render_static_body(
-                        meta.heading,
-                        &[
-                            "Run the free, open-source tokenswitch-client on a Linux machine, connect your Claude, Codex or Gemini subscription, and list seats or the whole client on the markets.",
-                            "Your API keys stay on your own node: routers forward buyer traffic through reverse SSH tunnels that your client dials. Only confirmed delivery becomes earnings, which settle into your platform balance after a seven-day hold.",
-                        ],
-                    ),
-                    None,
-                ),
-            };
-            (meta.title.to_string(), meta.description.to_string(), body, ld)
-        }
-        RouteClass::Console => (
-            "TokenSwitch Router".to_string(),
-            "TokenSwitch router console. Sign in to manage clients, shares, markets and your platform balance.".to_string(),
-            "<h1>TokenSwitch Router</h1><p>Sign in to manage clients, shares, markets and your platform balance. This part of the console requires an account.</p>".to_string(),
-            None,
-        ),
+    path: &str,
+    robots: Option<&'static str>,
+) -> Response {
+    let Some(shell) = shell_html(&shell_asset_path(path)) else {
+        return not_found_document_response(&doc.method);
     };
-
-    let head_extra = head_injection(&title, &description, &canonical, robots, json_ld.as_deref());
-    let html = inject_shell(&shell, &title, &description, &head_extra, &body_html).unwrap_or(shell);
-    Some(document_response(html, StatusCode::OK, &doc.method))
+    let origin = canonical_origin(state, &doc.host);
+    let head = head_injection(&origin, path, robots);
+    let mut preview = String::new();
+    // /login/ has its own statically rendered introduction. Only the public
+    // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
+    if robots.is_none() && path != "/login/" && doc.method == Method::GET {
+        preview = preview_intro(&PAGES[path]);
+        if let Ok(Some(body)) =
+            tokio::time::timeout(std::time::Duration::from_millis(750), snapshot(state, path)).await
+        {
+            preview.push_str(&body);
+        }
+    }
+    let Some(html) = inject_shell(shell, &head, &preview) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut response = document_response(html, StatusCode::OK, &doc.method);
+    if let Some(value) = robots {
+        response
+            .headers_mut()
+            .insert("x-robots-tag", header::HeaderValue::from_static(value));
+    }
+    response
 }
 
 /// A document path that matches no static route: serve the shell so people
@@ -869,19 +735,26 @@ pub(super) fn not_found_document_response(method: &Method) -> Response {
     let shell = shell_html("_not-found/index.html")
         .or_else(|| shell_html("index.html"))
         .unwrap_or_else(|| "Not found".to_string());
-    let head_extra = "<meta name=\"robots\" content=\"noindex\"/>".to_string();
-    let html = if shell.contains("</head>") {
-        shell.replacen("</head>", &format!("{head_extra}</head>"), 1)
-    } else {
+    let html = if shell.contains(r#"<meta name="robots" content="noindex""#) {
         shell
+    } else {
+        shell.replacen(
+            "</head>",
+            r#"<meta name="robots" content="noindex"/></head>"#,
+            1,
+        )
     };
-    document_response(html, StatusCode::NOT_FOUND, method)
+    let mut response = document_response(html, StatusCode::NOT_FOUND, method);
+    response
+        .headers_mut()
+        .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
+    response
 }
 
 pub(super) fn robots_txt(state: &ServerState, host: &str) -> Response {
-    let apex = host.split(':').next().unwrap_or_default();
+    let origin = canonical_origin(state, host);
     let body = if is_apex_host(state, host) {
-        format!("User-agent: *\nAllow: /\n\nSitemap: https://{apex}/sitemap.xml\n")
+        format!("User-agent: *\nAllow: /\n\nSitemap: {origin}/sitemap.xml\n")
     } else {
         // Share and tunnel subdomain hosts exist for API traffic and owner
         // convenience; nothing here should enter a search index.
@@ -895,20 +768,15 @@ pub(super) fn robots_txt(state: &ServerState, host: &str) -> Response {
 }
 
 pub(super) fn sitemap_xml(state: &ServerState, host: &str) -> Response {
+    if !is_apex_host(state, host) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let origin = canonical_origin(state, host);
-    let pages = [
-        "/",
-        "/token-market/",
-        "/share-market/",
-        "/client-market/",
-        "/vouchers/",
-        "/providers/",
-    ];
     let mut xml = String::with_capacity(1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
-    for page in pages {
+    for page in PAGES.keys() {
         xml.push_str(&format!(
-            "  <url><loc>{}</loc><changefreq>hourly</changefreq></url>\n",
+            "  <url><loc>{}</loc></url>\n",
             escape_html(&format!("{}{}", origin, page))
         ));
     }
@@ -926,21 +794,15 @@ mod tests {
 
     #[test]
     fn route_classification() {
-        assert_eq!(
-            classify_route("/"),
-            Some(RouteClass::Public(PublicPage::Home))
-        );
-        assert_eq!(
-            classify_route("/share-market/"),
-            Some(RouteClass::Public(PublicPage::ShareMarket))
-        );
+        assert_eq!(classify_route("/"), Some(RouteClass::Public));
+        assert_eq!(classify_route("/share-market/"), Some(RouteClass::Public));
         assert_eq!(classify_route("/settings/"), Some(RouteClass::Console));
         assert_eq!(
             classify_route("/account/wallet/"),
             Some(RouteClass::Console)
         );
         assert_eq!(classify_route("/about/"), None);
-        assert_eq!(classify_route("/login/"), None);
+        assert_eq!(classify_route("/login/"), Some(RouteClass::Public));
         assert_eq!(classify_route("/no-such-page/"), None);
     }
 
@@ -949,36 +811,106 @@ mod tests {
         let path = "/client-activation/";
         let class = classify_route(path).expect("activation link must resolve");
         assert_eq!(class, RouteClass::Console);
-        assert_eq!(robots_meta_for(true, class), Some("noindex"));
+        assert_eq!(robots_meta_for(true, class, path, None), Some("noindex"));
         assert_eq!(shell_asset_path(path), "client-activation/index.html");
         assert_eq!(classify_route("/client-activation/other/"), None);
         let path = "/client-login/";
         let class = classify_route(path).expect("Client login link must resolve");
         assert_eq!(class, RouteClass::Console);
-        assert_eq!(robots_meta_for(true, class), Some("noindex"));
+        assert_eq!(robots_meta_for(true, class, path, None), Some("noindex"));
         assert_eq!(shell_asset_path(path), "client-login/index.html");
     }
 
     #[test]
-    fn injection_rewrites_shell() {
+    fn preview_and_route_head_are_independent_of_exported_title() {
         let shell = format!(
-            "<html><head>{}{}</head><body><main><div>loading</div></main></body></html>",
-            SHELL_TITLE, SHELL_DESCRIPTION
+            "<html><head><title>Any title</title></head><body>{PREVIEW}</div></body></html>"
         );
-        let out = inject_shell(
-            &shell,
-            "Test title",
-            "Test description",
-            "<link rel=\"canonical\" href=\"https://x/\"/>",
-            "<h1>Hello</h1>",
-        )
-        .expect("shell matches markers");
-        assert!(out.contains("<title>Test title</title>"));
-        assert!(out.contains("content=\"Test description\""));
-        assert!(out.contains("<link rel=\"canonical\""));
-        // The loading view stays as the only visible content.
-        assert!(out.contains("<main><div>loading</div></main>"));
-        assert!(out.contains("<div hidden><h1>Hello</h1></div></body>"));
+        let head = head_injection("https://example.test", "/", None);
+        let out = inject_shell(shell, &head, &preview_intro(&PAGES["/"])).unwrap();
+        assert!(out.contains("<title>Any title</title>"));
+        assert!(out.contains(r#"<link rel="canonical" href="https://example.test/"/>"#));
+        assert!(out.contains("<h1>TokenSwitch Router</h1>"));
+        assert!(!out.contains("hidden"));
+        for path in PAGES.keys() {
+            assert!(out.contains(&format!(r#"href="{path}""#)));
+        }
+        assert!(inject_shell("unusable".into(), &head, "").is_none());
+    }
+
+    #[test]
+    fn only_public_documents_advertise_their_content() {
+        for path in PAGES.keys() {
+            let class = classify_route(path).unwrap();
+            assert_eq!(robots_meta_for(true, class, path, None), None);
+            assert_eq!(
+                robots_meta_for(false, class, path, None),
+                Some("noindex, nofollow")
+            );
+            let head = head_injection("https://example.test", path, None);
+            assert!(head.contains(if path == "/" {
+                "WebSite"
+            } else {
+                "BreadcrumbList"
+            }));
+            assert!(!head.contains("noindex"));
+        }
+        for (path, query) in [
+            ("/login/", "email=x"),
+            ("/client-market/", "openLease=x"),
+            ("/share-market/", "scope=mine"),
+            ("/", "clientRedirect=x"),
+            ("/", "tab=mine"),
+            ("/token-market/", "view=catalog&view=%6Beys"),
+            ("/share-market/", "subscriptionId=s"),
+            ("/client-market/", "view=selling"),
+            ("/vouchers/", "cardOrder=o"),
+        ] {
+            let robots = robots_meta_for(true, classify_route(path).unwrap(), path, Some(query));
+            assert_eq!(robots, Some("noindex"));
+            let head = head_injection("https://example.test", path, robots);
+            assert!(!head.contains("application/ld+json"));
+            assert!(!head.contains(query));
+        }
+        for query in [
+            "",
+            "provider=mp_1&view=catalog",
+            "scope=all",
+            "utm_source=search",
+        ] {
+            assert_eq!(
+                robots_meta_for(true, RouteClass::Public, "/share-market/", Some(query)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn public_snapshots_escape_user_text_and_omit_identities() {
+        let value = json!({"listings":[{"title":null,"label":"</script><script>alert(1)","cyclePriceMinor":1200,"sellerEmail":"private@example.test","hardware":{"cpu":2},"onlineRate24h":98.0}]});
+        let out = render_catalog(&value, Market::Client);
+        assert!(out.contains("US$12.00/month"));
+        assert!(out.contains("2 CPU cores"));
+        assert!(out.contains("98%"));
+        assert!(!out.contains("private@example.test"));
+        assert!(!out.contains("</script><script>"));
+        assert!(out.contains("&lt;/script&gt;"));
+        assert!(out.contains(r#"\u003c/script>"#));
+    }
+
+    #[test]
+    fn token_snapshot_only_uses_public_card_fields() {
+        let row = json!({"model":"model</script>", "supplier":"test", "quote":"private-quote",
+            "price":{"rates":{"standard/base":{}}},"coefficientPpm":125000,
+            "requests":44,"successes":43});
+        let value = json!({"models":vec![row; 51],"email":"private@example.test"});
+        let out = render_catalog(&value, Market::Token);
+        assert_eq!(out.matches("<article>").count(), 50);
+        assert!(out.contains("model&lt;/script&gt;"));
+        assert!(out.contains("0.125× list price"));
+        assert!(out.contains("43 of 44 requests succeeded"));
+        assert!(out.contains(r#""numberOfItems":50"#));
+        assert!(!out.contains("private"));
     }
 
     #[test]

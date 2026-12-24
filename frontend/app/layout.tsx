@@ -14,7 +14,7 @@ const notoSansSC = Noto_Sans_SC({
 
 export const metadata: Metadata = {
   title: "TokenSwitch Router",
-  description: "tokenswitch-router dashboard and administration console",
+  description: "Sign in to manage your TokenSwitch clients, shares, markets and balance.",
   icons: {
     icon: "/router-logo.svg",
     shortcut: "/router-logo.svg",

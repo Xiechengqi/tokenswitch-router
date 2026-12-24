@@ -1,0 +1,11 @@
+{
+  "parameters": [
+    "clientRedirect", "openLease", "embeddedLease", "rentalId", "recordId",
+    "subscriptionId", "terminationId", "order", "cardOrder", "returnTo",
+    "topup", "amount", "ticket", "token", "email"
+  ],
+  "views": [
+    "mine", "keys", "usage", "earnings", "selling", "audit", "manage",
+    "rentals", "rented", "terminal"
+  ]
+}

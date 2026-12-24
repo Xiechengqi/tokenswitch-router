@@ -1,0 +1,51 @@
+{
+  "/": {
+    "name": "TokenSwitch Router",
+    "title": "TokenSwitch Router — AI Token, Share & Client Markets",
+    "description": "Compare AI model prices, rent shared subscription seats or run a dedicated client on TokenSwitch. Follow live network activity below.",
+    "zhName": "TokenSwitch Router",
+    "zhDescription": "按用量调用 AI 模型、租用共享订阅席位，或使用独立的 Client。下方可查看实时网络动态。"
+  },
+  "/token-market/": {
+    "name": "Token Market",
+    "title": "Token Market | TokenSwitch",
+    "description": "Compare AI model prices, availability and success rates. Use one API and pay for actual usage.",
+    "zhName": "Token 市场",
+    "zhDescription": "比较模型价格、可用供应和调用成功率。通过统一 API 调用，按实际用量付费。"
+  },
+  "/share-market/": {
+    "name": "Share Market",
+    "title": "Share Market | TokenSwitch",
+    "description": "Rent a shared Claude, Codex or Gemini subscription seat. Compare prices, quotas, billing periods and uptime.",
+    "zhName": "Share 市场",
+    "zhDescription": "租用 Claude、Codex 或 Gemini 共享订阅席位，比较价格、额度、计费周期和服务可用率。"
+  },
+  "/client-market/": {
+    "name": "Client Market",
+    "title": "Client Market | TokenSwitch",
+    "description": "Rent a dedicated TokenSwitch client. Choose a region and hardware, connect your AI subscriptions and manage your own workspace.",
+    "zhName": "Client 市场",
+    "zhDescription": "按地区和硬件配置租用独立 Client，接入自己的 AI 订阅并管理工作区。"
+  },
+  "/login/": {
+    "name": "Login",
+    "title": "Login | TokenSwitch",
+    "description": "Sign in with an email code or password to manage your clients, shares, API keys and balance.",
+    "zhName": "登录",
+    "zhDescription": "使用邮箱验证码或密码登录，管理你的 Client、Share、API Key 和账户余额。"
+  },
+  "/providers/": {
+    "name": "Providers",
+    "title": "Providers | TokenSwitch",
+    "description": "Compare providers by service history, availability and the Share seats and clients they offer.",
+    "zhName": "供应商",
+    "zhDescription": "查看供应商的服务记录、可用率、共享席位和可租 Client。"
+  },
+  "/vouchers/": {
+    "name": "Vouchers",
+    "title": "Vouchers | TokenSwitch",
+    "description": "Browse prepaid vouchers from other users and redeem them for TokenSwitch Router balance.",
+    "zhName": "卡密市场",
+    "zhDescription": "浏览其他用户出售的预付卡密，兑换为 TokenSwitch Router 账户余额。"
+  }
+}

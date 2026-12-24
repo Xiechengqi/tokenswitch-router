@@ -133,6 +133,7 @@ try {
   });
   await context.route("**/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === "/v1/dashboard") return json(route, { clients: [], shares: [] });
     if (path === "/v1/ui/context") return json(route, { mode: "router" });
     if (path === "/v1/auth/accounts") {
       proof(route, "list");
@@ -315,14 +316,14 @@ try {
     await page.getByRole("button", { name: user.email }).click();
     await page.getByRole("menuitem", { name: label, exact: true }).click();
   };
-  const verifyOtp = async () => {
-    await dialog()
+  const verifyOtp = async (form = dialog()) => {
+    await form
       .getByRole("textbox", { name: "Email", exact: true })
       .fill(user.email);
-    await dialog()
+    await form
       .getByRole("button", { name: "Send Code", exact: true })
       .click();
-    await dialog()
+    await form
       .getByRole("textbox", { name: "Code", exact: true })
       .fill("123456");
   };
@@ -337,7 +338,7 @@ try {
   };
 
   await page.goto(`${base}/account/security/`);
-  await page.getByRole("button", { name: "Login", exact: true }).click();
+  await page.getByRole("link", { name: "Login", exact: true }).click();
   assert.equal(
     await dialog()
       .getByRole("button", { name: "Email code", exact: true })
@@ -387,7 +388,7 @@ try {
 
   // Dismissing setup does not suppress the next distinct OTP login.
   await changeMenu("Logout");
-  await page.getByRole("button", { name: "Login", exact: true }).click();
+  await page.getByRole("link", { name: "Login", exact: true }).click();
   await verifyOtp();
   await page
     .getByRole("heading", { name: "Set login password", exact: true })
@@ -415,7 +416,7 @@ try {
     .click();
   await dialog().waitFor({ state: "hidden" });
   await changeMenu("Logout");
-  await page.getByRole("button", { name: "Login", exact: true }).click();
+  await page.getByRole("link", { name: "Login", exact: true }).click();
   await dialog().getByRole("button", { name: "Password", exact: true }).click();
   await dialog()
     .getByRole("textbox", { name: "Email", exact: true })
@@ -459,7 +460,7 @@ try {
   );
 
   await changeMenu("Logout");
-  await page.getByRole("button", { name: "Login", exact: true }).click();
+  await page.getByRole("link", { name: "Login", exact: true }).click();
   await dialog().getByRole("button", { name: "Password", exact: true }).click();
   await dialog()
     .getByRole("button", { name: "Forgot password?", exact: true })
@@ -540,7 +541,7 @@ try {
   // A completed password response also cannot overwrite a newer cross-tab login.
   await page.getByRole("button", { name: actor.email }).click();
   await page.getByRole("menuitem", { name: "Logout", exact: true }).click();
-  await page.getByRole("button", { name: "Login", exact: true }).click();
+  await page.getByRole("link", { name: "Login", exact: true }).click();
   await dialog().getByRole("button", { name: "Password", exact: true }).click();
   await dialog()
     .getByRole("textbox", { name: "Email", exact: true })
@@ -631,6 +632,7 @@ try {
   const tab = await context.newPage();
   tab.on("pageerror", (error) => errors.push(error.message));
   await tab.goto(`${base}/account/security/`);
+  await page.bringToFront();
   const avatar = (target, current) => target.getByRole("button", { name: current.email });
   const menu = async (current, name) => {
     await avatar(page, current).click();
@@ -671,18 +673,48 @@ try {
   assert.deepEqual(saved, [other]);
   await addUser();
   await menu(user, "Sign out of current account");
-  await tab.getByRole("button", { name: "Login", exact: true }).waitFor();
+  await tab.getByRole("link", { name: "Login", exact: true }).waitFor();
   await dialog().getByRole("button", { name: other.email, exact: true }).click();
   await dialog().waitFor({ state: "hidden" });
   await avatar(tab, other).waitFor();
   await addUser();
   await menu(user, "Sign out of all accounts");
   await dialog().getByRole("button", { name: "Sign out of all accounts", exact: true }).click();
-  await tab.getByRole("button", { name: "Login", exact: true }).waitFor();
+  await tab.getByRole("link", { name: "Login", exact: true }).waitFor();
   assert.deepEqual(saved, []);
   await tab.close();
   assert.deepEqual(errors, []);
   console.log("PASS signed account add, switch, expiry, removal and both logout scopes across tabs");
+
+  // A bookmarked public login page must not trust account or redirect hints.
+  await page.goto(`${base}/login/?email=unknown&returnTo=https://example.invalid`);
+  const address = page.getByRole("textbox", { name: "Email", exact: true });
+  await address.waitFor();
+  assert.equal(await address.inputValue(), "");
+  await page.getByRole("button", { name: "Password", exact: true }).click();
+  await address.fill(user.email);
+  await page.getByLabel("Password", { exact: true }).fill(credential);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.waitForURL(base + "/");
+  await avatar(page, user).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("PASS independent password login ignores URL hints and returns to the Router");
+
+  await page.goto(base + "/login/");
+  await page.waitForURL(base + "/");
+  await avatar(page, user).waitFor();
+  await changeMenu("Logout");
+  await page.locator('header a[href="/login/"]').waitFor();
+  state = { hasPassword: false, version: 0, loginEventId: null };
+  await page.goto(base + "/login/");
+  await verifyOtp(page.getByRole("main"));
+  await dialog().getByRole("heading", { name: "Set login password", exact: true }).waitFor();
+  assert.equal(page.url(), base + "/login/");
+  await dialog().getByRole("button", { name: "Not now", exact: true }).click();
+  await page.waitForURL(base + "/");
+  await avatar(page, user).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("PASS existing session and first email sign-in on the standalone login page");
 } finally {
   await browser?.close();
   await new Promise((done) => server.close(done));

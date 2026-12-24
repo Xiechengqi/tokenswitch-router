@@ -9,6 +9,7 @@
  * row; clicking it opens the detail dialog, and the ranking rules open the same way.
  */
 
+import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -749,7 +750,7 @@ export function ProvidersPage() {
 
   return (
     <main className="mx-auto grid w-[calc(100%-2rem)] min-w-0 max-w-7xl gap-4 pb-12">
-      <h1 className="sr-only">{t("providers.title")}</h1>
+      <PublicIntro path="/providers/" />
 
       {generation?.stale ? (
         <div className="flex min-w-0 items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">

@@ -11,6 +11,7 @@
  *     and dispute handlers.
  * `?order=` opens one order and `?cardOrder=` narrows the cards to one order.
  * Old links (`orders`, `cards`, `redeem`) map onto these in voucherMarketView. */
+import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
@@ -130,7 +131,7 @@ export function VoucherMarketPage() {
 
   return (
     <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
-      <h1 className="sr-only">{t("Voucher market", "卡密市场")}</h1>
+      <PublicIntro path="/vouchers/" />
       {authLoading || (actor && !hydrated) ? (
         <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-slate-500">
           <Loader2

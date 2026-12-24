@@ -411,15 +411,20 @@ function Topbar({ active }: { active: DashboardShellActive }) {
             ) : (
               <>
                 <LanguageToggle />
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-11 shrink-0 px-2.5 text-sm font-medium text-slate-500 hover:text-slate-700 active:bg-slate-100"
-                  onClick={() => controls.list.accounts.length ? manage() : signIn()}
-                  isDisabled={loading}
+                <a
+                  href="/login/"
+                  aria-disabled={loading}
+                  className="inline-flex h-11 shrink-0 items-center rounded-lg px-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+                  onClick={(event) => {
+                    if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                    event.preventDefault();
+                    if (loading) return;
+                    if (controls.list.accounts.length) manage();
+                    else signIn();
+                  }}
                 >
                   {t("nav.login")}
-                </Button>
+                </a>
               </>
             )}
           </div>

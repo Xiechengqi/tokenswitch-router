@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicItemList } from "@/components/market/public-item-list";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
 import { canConnectShare } from "@/lib/share-onboarding";
@@ -442,6 +443,7 @@ export function ShareMarketBuyerCatalog({
   if (!mine && waitingForCatalog) return <p role="status" className="py-12 text-center text-sm text-slate-600">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
+      {!authed && !mine && <PublicItemList names={paged.items.map(row => row.shareName)} />}
       {!mine && marketProviderId ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-100 px-3 py-1 text-sm">
           <span className="min-w-0 text-slate-700">{t("providers.marketFilter.share")}</span>

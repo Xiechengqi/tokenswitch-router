@@ -1,5 +1,6 @@
 "use client";
 
+import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
 import { MarketRefreshButton } from "../market-refresh-button";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -31,7 +32,7 @@ export function ShareMarketWorkspace() {
   const { remembered, remember, hydrated } = useMarketTabPreference("share");
   const authed = !!session?.authenticated;
   const actor = JSON.stringify([authed, session?.user?.id ?? session?.user?.email, loginContext]);
-  if (loading || !hydrated) return <MarketLoading />;
+  if (loading || !hydrated) return <main className="mx-auto w-full max-w-7xl px-1"><PublicIntro path="/share-market/" /><MarketLoading /></main>;
   return (
     <ShareMarketView
       key={actor}
@@ -233,7 +234,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
 
   return (
     <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
-      <h1 className="sr-only">{t("shareMarket.title")}</h1>
+      <PublicIntro path="/share-market/" />
       {items.length > 1 && (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <SegmentedControl value={workspace} onChange={setWorkspace} ariaLabel={t("shareMarket.workspace.label")} size="sm" items={items} />

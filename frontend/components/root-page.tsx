@@ -31,10 +31,15 @@ export function RootPage({ children }: { children: React.ReactNode }) {
     if (destination) router.replace(destination + window.location.hash);
   }, [context, pathname, router]);
   if (!context) return (
-    <main className="grid min-h-dvh place-items-center px-4" aria-busy={!error}>
-      <div className="grid justify-items-center gap-3 text-center" role={error ? "alert" : "status"}>
-        <Image src="/router-logo.svg" alt="" width={40} height={40} priority />
-        {error ? <><p>{t("home.loadError")}</p><Button onPress={() => setAttempt(v => v + 1)}>{t("common.retry")}</Button></> : <><Loader2 className="h-4 w-4 animate-spin" aria-hidden /><span>{t("common.loading")}</span></>}
+    <main>
+      {/* The Router can fill this slot on the apex host only. React leaves
+          the snapshot intact until the matching interactive view is ready. */}
+      {!error && <div id="router-preview" suppressHydrationWarning dangerouslySetInnerHTML={{ __html: "" }} />}
+      <div className="grid min-h-dvh place-items-center px-4" aria-busy={!error}>
+        <div className="grid justify-items-center gap-3 text-center" role={error ? "alert" : "status"}>
+          <Image src="/router-logo.svg" alt="" width={40} height={40} priority />
+          {error ? <><p>{t("home.loadError")}</p><Button onPress={() => setAttempt(v => v + 1)}>{t("common.retry")}</Button></> : <><Loader2 className="h-4 w-4 animate-spin" aria-hidden /><span>{t("common.loading")}</span></>}
+        </div>
       </div>
     </main>
   );

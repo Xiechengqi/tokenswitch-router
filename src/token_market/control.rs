@@ -118,7 +118,7 @@ fn policy(c: &Connection, state: &ServerState, network: &Snapshot, ts: i64) -> R
 
 /// Anonymous and expensive, so visitors share one projection. Holding the
 /// slot while it is rebuilt also makes concurrent misses wait for one read.
-async fn models(State(state): State<ServerState>) -> Result<Json<Value>> {
+pub(crate) async fn models(State(state): State<ServerState>) -> Result<Json<Value>> {
     let mut cached = state.store.token_market_catalog.lock().await;
     if let Some((at, until, value)) = cached.as_ref()
         && now() < *until

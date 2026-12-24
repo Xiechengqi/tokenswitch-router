@@ -106,7 +106,7 @@ try {
 
   await installFinancialBrowserIdentity(page);
   await page.goto(`${baseUrl}/account/security/`);
-  await page.getByRole("button", { name: "Login", exact: true }).waitFor();
+  await page.getByRole("link", { name: "Login", exact: true }).waitFor();
   assert.equal(await balance.count(), 0);
   assert.equal(walletCalls, 0);
   actor = "buyer";
@@ -175,11 +175,11 @@ try {
   await expectAmount("$17.00");
   // Currency and language live in the footer's site preferences.
   const preferences = page.getByRole("group", { name: "Site preferences", exact: true });
-  await preferences.getByRole("button", { name: "CNY", exact: true }).click();
+  await preferences.getByRole("button", { name: "Currency: USD. Switch to CNY", exact: true }).click();
   await expectAmount("≈¥119.00");
-  await preferences.getByRole("button", { name: "USD", exact: true }).click();
+  await preferences.getByRole("button", { name: "Currency: CNY. Switch to USD", exact: true }).click();
   await expectAmount("$17.00");
-  await preferences.getByRole("button", { name: "中文", exact: true }).click();
+  await preferences.getByRole("button", { name: "Language: English. Switch to 中文", exact: true }).click();
   assert.match(await balance.getAttribute("aria-label"), /平台余额/);
   console.log("PASS failed/malformed response recovery, USD/CNY conversion, and bilingual labels");
 
@@ -222,7 +222,7 @@ try {
   await expectAmount("$1.00");
   actor = null;
   await page.evaluate(() => window.dispatchEvent(new Event("router-auth-changed")));
-  await page.getByRole("button", { name: "登录", exact: true }).waitFor();
+  await page.getByRole("link", { name: "登录", exact: true }).waitFor();
   assert.equal(await balance.count(), 0);
   const beforeLoggedOut = walletCalls;
   await page.clock.fastForward(30_000);

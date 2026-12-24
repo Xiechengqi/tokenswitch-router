@@ -1,4 +1,5 @@
 "use client";
+import { PublicIntro } from "@/components/layout/public-intro";
 import { canEnter } from "@/lib/client-workspace";
 
 import * as React from "react";
@@ -44,7 +45,7 @@ export function ClientMarketPage() {
     );
   return (
     <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-10">
-      <h1 className="sr-only">{t("clientMarket.title")}</h1>
+      <PublicIntro path="/client-market/" />
       <OnlineClientMarket />
     </main>
   );

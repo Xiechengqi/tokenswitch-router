@@ -36,7 +36,11 @@ export function verifyEmbeddedAssets(binary, exportRoot, outDir) {
     }
   };
   walk("");
-  const requiredFiles = new Set(["index.html", "account/wallet/index.html", "settings/index.html", "providers/index.html", "router-logo.svg"]);
+  const pages = JSON.parse(readFileSync(new URL("../../frontend/lib/public-pages.json", import.meta.url), "utf8"));
+  const requiredFiles = new Set([
+    ...Object.keys(pages).map(path => path.slice(1) + "index.html"),
+    "account/wallet/index.html", "settings/index.html", "router-logo.svg",
+  ]);
   for (const required of requiredFiles) {
     assert.ok(files.has(required), `missing required export: ${required}`);
   }

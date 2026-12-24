@@ -58,6 +58,7 @@
     "test:auth-password": "tsx --test lib/password-auth.test.ts lib/password-auth-transport.test.ts",
     "test:market-notifications": "tsx --test lib/market-notification-diagnostics.test.ts lib/user-notifications.test.ts",
     "test:market-notifications-browser": "node scripts/market-notification-browser-test.mjs",
+    "test:public-pages-browser": "node scripts/public-pages-browser-test.mjs",
     "test:auth-password-browser": "node scripts/auth-password-browser-test.mjs",
     "test:share-capabilities": "tsx --test lib/share-capabilities.test.ts",
     "test:share-capabilities-browser": "node scripts/share-capabilities-browser-test.mjs",

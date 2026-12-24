@@ -20,7 +20,21 @@ function fallbackMask(email: string) {
   return `${local[0]}${"*".repeat(Math.max(3, local.length - 1))}${domain}`;
 }
 
-export function LoginDialog({ open, onOpenChange, resetPassword = false, initialEmail = "", adding = false }: { initialEmail?: string; adding?: boolean; open: boolean; onOpenChange: (open: boolean) => void; resetPassword?: boolean }) {
+type LoginProps = {
+  initialEmail?: string;
+  adding?: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  resetPassword?: boolean;
+};
+
+export function LoginDialog(props: LoginProps) {
+  return <LoginForm {...props} />;
+}
+
+export function LoginForm({
+  open = true, onOpenChange, resetPassword = false, initialEmail = "", adding = false, inline = false,
+}: (LoginProps & { inline?: false }) | ({ inline: true } & Partial<LoginProps>)) {
   const { refresh, emailLoginCompleted } = useAuth();
   const { t } = useLocaleText();
   const [step, setStep] = React.useState<"email" | "code">("email");
@@ -92,7 +106,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false, initial
     try {
       const result = await verifyEmailCode(email.trim().toLowerCase(), submittedCode, challengeIdentity);
       await refresh();
-      onOpenChange(false);
+      onOpenChange?.(false);
       emailLoginCompleted(result, resetIntent);
     } catch (err) {
       setError(loginError(err));
@@ -112,7 +126,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false, initial
     try {
       await loginWithPassword(email.trim().toLowerCase(), password);
       setPassword("");
-      await refresh(); onOpenChange(false);
+      await refresh(); onOpenChange?.(false);
     } catch (err) {
       const key = passwordErrorKey(err instanceof AuthError ? err.code : undefined);
       setUnavailable(err instanceof AuthError && err.code === "password_unavailable");
@@ -121,8 +135,128 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false, initial
     } finally { verifyingRef.current = false; setBusy(false); }
   }
 
+  const submitClass = inline ? "min-h-11 w-full" : "min-h-11";
+  const Body = inline ? "div" : Modal.Body;
+  const Footer = inline ? "div" : Modal.Footer;
+  const form = (
+    <Form
+      className="grid gap-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (mode === "password") {
+          if (!busy) void passwordLogin();
+        } else if (!isCodeStep) {
+          if (!busy && email.trim()) sendCode().catch(console.error);
+        } else if (!busy && code.trim().length >= 6) {
+          verify(code).catch(console.error);
+        }
+      }}
+    >
+      <Body className="grid gap-4 !text-slate-900">
+        {adding && !isCodeStep && <p className="text-sm text-slate-600">{t("accounts.trust")}</p>}
+        {!isCodeStep ? <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label={t("auth.title")}>
+          {(["email", "password"] as const).map((item) => <button key={item} type="button" disabled={busy}
+            aria-pressed={mode === item} className={`flex-1 rounded-md px-3 py-2 text-sm ${mode === item ? "bg-white font-medium shadow-sm" : "text-slate-500"}`}
+            onClick={() => { if (item === mode) return; if (item === "email") switchToEmail(); else { setMode(item); setError(""); setPassword(""); setResetIntent(false); } }}>
+            {t(item === "email" ? "auth.password.emailTab" : "auth.password.passwordTab")}
+          </button>)}
+        </div> : null}
+        {isCodeStep ? (
+          <div className="grid justify-items-center gap-3 pt-6">
+            <InputOTP
+              value={code}
+              onChange={(value) => {
+                setCode(value);
+                if (value.length === 6 && !busy) verify(value).catch(console.error);
+              }}
+              maxLength={6}
+              pattern={REGEXP_ONLY_DIGITS}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              aria-label={t("auth.code")}
+              autoFocus
+            >
+              <InputOTP.Group>
+                {Array.from({ length: 6 }).map((_, index) => <InputOTP.Slot key={index} index={index} />)}
+              </InputOTP.Group>
+            </InputOTP>
+            <p className="text-xs text-muted-foreground">
+              {t("auth.noCode")}{" "}
+              <button
+                type="button"
+                onClick={() => sendCode({ resend: true }).catch(console.error)}
+                disabled={busy || resending}
+                className="font-medium text-foreground underline decoration-dotted underline-offset-4 transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {resending ? t("auth.resending") : t("auth.resend")}
+              </button>
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setStep("email");
+                setCode("");
+                setChallengeIdentity(null);
+                setError("");
+              }}
+              disabled={busy || resending}
+              className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {t("auth.useDifferentEmail")}
+            </button>
+          </div>
+        ) : (
+          <Input
+            className={inline ? "h-11 w-full" : "mt-3"}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            placeholder="email@example.com"
+            aria-label={t("auth.email")}
+            type="email"
+            name="email"
+            autoComplete="email"
+            disabled={busy || resending}
+            autoCapitalize="none"
+            spellCheck={false}
+            autoFocus
+          />
+        )}
+        {mode === "password" ? <>
+          <PasswordField label={t("auth.password.label")} value={password} onChange={setPassword} autoComplete="current-password" disabled={busy} />
+          <button type="button" disabled={busy} className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail(true)}>{t("auth.password.forgot")}</button>
+        </> : null}
+        {error ? <Alert status="danger" className="!text-slate-900" role="alert">{error}</Alert> : null}
+        {unavailable ? <button type="button" className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail()}>{t("auth.password.useEmail")}</button> : null}
+      </Body>
+      <Footer className={inline ? "grid" : undefined}>
+        {mode === "password" ? <Button type="submit" variant="primary" className={submitClass} isDisabled={busy || !email.trim() || !password}>
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("auth.password.signIn")}
+        </Button> : isCodeStep ? (
+          <Button type="submit" variant="primary" className={submitClass} isDisabled={busy || code.trim().length < 6}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            {t("common.verify")}
+          </Button>
+        ) : (
+          <Button type="submit" variant="primary" className={submitClass} isDisabled={busy || !email.trim()}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+            {t("auth.sendCode")}
+          </Button>
+        )}
+      </Footer>
+    </Form>
+  );
+
+  if (inline) return (
+    <>
+      {isCodeStep && <p role="status" className="text-sm text-slate-600">
+        {t("auth.verifySubtitle", { destination: maskedDestination || fallbackMask(email) })}
+      </p>}
+      {form}
+    </>
+  );
+
   return (
-    <Modal.Backdrop isOpen={open} onOpenChange={(next) => { if (!busy && !resending) onOpenChange(next); }}>
+    <Modal.Backdrop isOpen={open} onOpenChange={(next) => { if (!busy && !resending) onOpenChange?.(next); }}>
         <Modal.Container placement="center">
           <Modal.Dialog className="light !bg-white !text-slate-900">
             {!busy && !resending ? <Modal.CloseTrigger /> : null}
@@ -136,111 +270,7 @@ export function LoginDialog({ open, onOpenChange, resetPassword = false, initial
                 ) : null}
               </div>
             </Modal.Header>
-            <Form
-              className="grid gap-4"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (mode === "password") {
-                  if (!busy) void passwordLogin();
-                } else if (!isCodeStep) {
-                  if (!busy && email.trim()) sendCode().catch(console.error);
-                } else if (!busy && code.trim().length >= 6) {
-                  verify(code).catch(console.error);
-                }
-              }}
-            >
-              <Modal.Body className="grid gap-4 !text-slate-900">
-                {adding && !isCodeStep && <p className="text-sm text-slate-600">{t("accounts.trust")}</p>}
-                {!isCodeStep ? <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label={t("auth.title")}>
-                  {(["email", "password"] as const).map((item) => <button key={item} type="button" disabled={busy}
-                    aria-pressed={mode === item} className={`flex-1 rounded-md px-3 py-2 text-sm ${mode === item ? "bg-white font-medium shadow-sm" : "text-slate-500"}`}
-                    onClick={() => { if (item === mode) return; if (item === "email") switchToEmail(); else { setMode(item); setError(""); setPassword(""); setResetIntent(false); } }}>
-                    {t(item === "email" ? "auth.password.emailTab" : "auth.password.passwordTab")}
-                  </button>)}
-                </div> : null}
-                {isCodeStep ? (
-                  <div className="grid justify-items-center gap-3 pt-6">
-                    <InputOTP
-                      value={code}
-                      onChange={(value) => {
-                        setCode(value);
-                        if (value.length === 6 && !busy) verify(value).catch(console.error);
-                      }}
-                      maxLength={6}
-                      pattern={REGEXP_ONLY_DIGITS}
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      aria-label={t("auth.code")}
-                      autoFocus
-                    >
-                      <InputOTP.Group>
-                        {Array.from({ length: 6 }).map((_, index) => <InputOTP.Slot key={index} index={index} />)}
-                      </InputOTP.Group>
-                    </InputOTP>
-                    <p className="text-xs text-muted-foreground">
-                      {t("auth.noCode")}{" "}
-                      <button
-                        type="button"
-                        onClick={() => sendCode({ resend: true }).catch(console.error)}
-                        disabled={busy || resending}
-                        className="font-medium text-foreground underline decoration-dotted underline-offset-4 transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {resending ? t("auth.resending") : t("auth.resend")}
-                      </button>
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStep("email");
-                        setCode("");
-                        setChallengeIdentity(null);
-                        setError("");
-                      }}
-                      disabled={busy || resending}
-                      className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t("auth.useDifferentEmail")}
-                    </button>
-                  </div>
-                ) : (
-                  <Input
-                    className="mt-3"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                    placeholder="email@example.com"
-                    aria-label={t("auth.email")}
-                    type="email"
-                    name="email"
-                    autoComplete="email"
-                    disabled={busy || resending}
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    autoFocus
-                  />
-                )}
-                {mode === "password" ? <>
-                  <PasswordField label={t("auth.password.label")} value={password} onChange={setPassword} autoComplete="current-password" disabled={busy} />
-                  <button type="button" disabled={busy} className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail(true)}>{t("auth.password.forgot")}</button>
-                </> : null}
-                {error ? <Alert status="danger" className="!text-slate-900" role="alert">{error}</Alert> : null}
-                {unavailable ? <button type="button" className="justify-self-start text-sm text-accent hover:underline" onClick={() => switchToEmail()}>{t("auth.password.useEmail")}</button> : null}
-              </Modal.Body>
-              <Modal.Footer>
-                {mode === "password" ? <Button type="submit" variant="primary" isDisabled={busy || !email.trim() || !password}>
-                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("auth.password.signIn")}
-                </Button> : isCodeStep ? (
-                  <Button type="submit" variant="primary" isDisabled={busy || code.trim().length < 6}>
-                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                    {t("common.verify")}
-                  </Button>
-                ) : (
-                  <Button type="submit" variant="primary" isDisabled={busy || !email.trim()}>
-                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                    {t("auth.sendCode")}
-                  </Button>
-                )}
-              </Modal.Footer>
-            </Form>
+            {form}
           </Modal.Dialog>
         </Modal.Container>
     </Modal.Backdrop>
