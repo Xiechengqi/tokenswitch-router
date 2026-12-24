@@ -85,9 +85,9 @@ test("Claude reset details wrap on the account line without moving into the iden
     quota: { status: "ok", plan: "Claude Pro", tiers: [{label: "7d", utilization: 99}],
       claudeLimitResets: [{ kind: "full", remaining: 1, state: "ready", freshUntilMs: Date.now()+60000 }] },
   }, "zh-CN");
-  assert.equal(view.primaryLine, "Claude Pro · 7d 99% · Full reset ×1 可用");
+  assert.equal(view.primaryLine, "Claude Pro · 7d 99% · Limit Reset 1 次");
   assert.doesNotMatch(view.identityLine, /reset/);
   const html = renderToStaticMarkup(<ShareProviderStatusPanel view={{...view, modelsLine: "-", toneClassName: ""}} wrapPrimaryLine />);
   assert.doesNotMatch(html, /line-clamp-2/);
-  assert.match(html, /Full reset ×1 可用/);
+  assert.match(html, /Limit Reset 1 次/);
 });

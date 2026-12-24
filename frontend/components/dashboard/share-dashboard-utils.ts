@@ -834,9 +834,9 @@ export function providerApiEndpoint(runtime?: ShareUpstreamProvider) {
   return runtimeEndpointSummary(runtime) || "-";
 }
 
-export function countdownStr(resetsAt?: string) {
+export function countdownStr(resetsAt?: string, now = Date.now()) {
   if (!resetsAt) return "";
-  const diffMs = new Date(resetsAt).getTime() - Date.now();
+  const diffMs = new Date(resetsAt).getTime() - now;
   if (!Number.isFinite(diffMs) || diffMs <= 0) return "";
   const hours = Math.floor(diffMs / (1000 * 60 * 60));
   const minutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
@@ -1126,43 +1126,46 @@ function claudeLimitResetSummary(
   locale: AppLocale,
   now: number,
 ) {
-  const zh = locale.startsWith("zh");
-  const labels = { full: "Full reset", fiveHour: "5h reset", weekly: "Weekly reset", fable: "Fable reset", other: zh ? "重置" : "Reset" };
-  const states = {
-    ready: zh ? "可用" : "available", needsLimit: zh ? "达限后可用" : "at limit only",
-    cooldown: zh ? "冷却中" : "cooldown", blocked: zh ? "暂不可用" : "unavailable",
-    stale: zh ? "缓存" : "cached",
-  };
-  return (resets ?? []).filter(g => Number.isInteger(g.remaining) && g.remaining > 0
-    && (g.expiresAtMs == null || (g.expiresAtMs > now && g.expiresAtMs <= 253402300799999)))
-    .sort((a, b) => (a.expiresAtMs ?? Infinity) - (b.expiresAtMs ?? Infinity))
-    .map(g => {
-      const state = states[g.freshUntilMs > now ? g.state : "stale"];
-      const end = g.expiresAtMs && new Date(g.expiresAtMs).toISOString().slice(5, 16).replace("T", " ");
-      const expiry = end ? (zh ? end + " UTC 到期" : "expires " + end + " UTC") : "";
-      return [labels[g.kind] + " ×" + g.remaining, state, expiry].filter(Boolean).join(" ");
-    }).join(" · ");
+  const grants = (resets ?? []).filter(g =>
+    Number.isInteger(g.remaining) && g.remaining > 0 &&
+    (g.expiresAtMs == null || (g.expiresAtMs > now && g.expiresAtMs <= 253402300799999)));
+  if (!grants.length) return "";
+  const count = grants.reduce((total, grant) => total + grant.remaining, 0);
+  const text = resetSummary("Limit Reset", count,
+    grants.flatMap(grant => grant.expiresAtMs == null ? [] : [grant.expiresAtMs]), locale, now);
+  return grants.some(g => g.state === "stale" || !(g.freshUntilMs > now))
+    ? `${text} · ${locale.startsWith("zh") ? "缓存" : "cached"}`
+    : text;
 }
 
 function bankedResetSummary(
   reset: NonNullable<ShareUpstreamProvider["quota"]>["bankedReset"],
   locale: AppLocale,
+  now: number,
 ) {
   const count = reset?.availableCount;
   if (typeof count !== "number" || !Number.isInteger(count) || count <= 0)
     return "";
-  const chinese = locale.startsWith("zh");
-  const countText = chinese ? `Banked Reset ${count} 次` : `Banked Reset ${count}`;
-  if (!reset?.detailsAvailable)
-    return `${countText} · ${chinese ? "明细暂不可用" : "details unavailable"}`;
+  return resetSummary("Banked Reset", count,
+    reset?.detailsAvailable ? (reset.expiresAt ?? []).map(value => Date.parse(value)) : null,
+    locale, now);
+}
 
-  const now = Date.now();
-  const expiries = [...new Set((reset.expiresAt || [])
-    .map((value) => Date.parse(value))
-    .filter((timestamp) => Number.isFinite(timestamp) && timestamp > now))]
+function resetSummary(
+  label: "Limit Reset" | "Banked Reset",
+  count: number,
+  dates: number[] | null,
+  locale: AppLocale,
+  now: number,
+) {
+  const chinese = locale.startsWith("zh");
+  const countText = `${label} ${count}${chinese ? " 次" : ""}`;
+  if (!dates)
+    return `${countText} · ${chinese ? "明细暂不可用" : "details unavailable"}`;
+  const expiries = [...new Set(dates.filter(timestamp => Number.isFinite(timestamp) && timestamp > now))]
     .sort((left, right) => left - right)
     .slice(0, 3)
-    .map((timestamp) => countdownStr(new Date(timestamp).toISOString()))
+    .map(timestamp => countdownStr(new Date(timestamp).toISOString(), now))
     .filter(Boolean);
   return expiries.length
     ? `${countText} · ${expiries.join(" / ")} ${chinese ? "后到期" : "until expiry"}`
@@ -1235,7 +1238,7 @@ export function quotaSummary(
     ? ollamaActivityCost(quota.activityCost, locale)
     : "";
   const resetText = runtime.providerType === "codex_oauth"
-    ? bankedResetSummary(quota.bankedReset, locale)
+    ? bankedResetSummary(quota.bankedReset, locale, now)
     : runtime.providerType === "claude_oauth"
       ? claudeLimitResetSummary(quota.claudeLimitResets, locale, now)
       : "";

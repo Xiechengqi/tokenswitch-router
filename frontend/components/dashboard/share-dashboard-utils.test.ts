@@ -653,18 +653,22 @@ test("Claude reset opportunities follow the existing subscription windows on the
   const line = () => providerQuotaStatusLine(runtime, "zh-CN", now);
   const original = line();
   assert.match(original, /Claude Pro · 5h 0% · 7d 99%/);
-  const grants = runtime.quota!.claudeLimitResets = [
-    {kind:"full", remaining:1, state:"needsLimit", freshUntilMs:now+1000, expiresAtMs:expiry},
+  runtime.quota!.claudeLimitResets = [
+    {kind:"other", remaining:1, state:"blocked", freshUntilMs:now+1000, expiresAtMs:expiry},
   ];
-  assert.equal(line(), original + " · Full reset ×1 达限后可用 12-25 07:59 UTC 到期");
+  const grants = runtime.quota!.claudeLimitResets;
+  assert.equal(line(), original + " · Limit Reset 1 次 · 1d7h 后到期");
   runtime.quota!.status = "failed";
-  assert.equal(line(), "Full reset ×1 达限后可用 12-25 07:59 UTC 到期");
+  assert.equal(line(), "Limit Reset 1 次 · 1d7h 后到期");
   runtime.quota!.status = "ok";
-  assert.match(providerQuotaStatusLine(runtime, "en", now+1000), /Full reset ×1 cached/);
+  assert.match(providerQuotaStatusLine(runtime, "en", now+1000), /Limit Reset 1 · 1d7h until expiry · cached/);
   assert.equal(providerQuotaStatusLine(runtime,"zh-CN",expiry),original);
   grants[0].remaining = 0;
   assert.equal(line(),original);
   grants[0].remaining = 1;
+  grants.push({ ...grants[0], state: "ready", remaining: 2 },
+    { ...grants[0], state: "needsLimit", expiresAtMs: now + 5400000 });
+  assert.equal(line(), original + " · Limit Reset 4 次 · 1h30m / 1d7h 后到期");
   runtime.providerType = "codex_oauth";
-  assert.doesNotMatch(line(), /Full reset/);
+  assert.doesNotMatch(line(), /Limit Reset/);
 });
