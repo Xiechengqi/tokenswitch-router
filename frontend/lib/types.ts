@@ -1708,6 +1708,13 @@ export type ShareUpstreamProvider = {
       expiresAt?: string;
     }>;
     unobservedTiers?: ShareUpstreamQuotaTierHint[];
+    claudeLimitResets?: Array<{
+      kind: "full" | "fiveHour" | "weekly" | "fable" | "other";
+      remaining: number;
+      state: "ready" | "needsLimit" | "cooldown" | "blocked" | "stale";
+      freshUntilMs: number;
+      expiresAtMs?: number;
+    }>;
     bankedReset?: {
       availableCount: number;
       detailsAvailable: boolean;

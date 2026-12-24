@@ -1121,6 +1121,29 @@ function ollamaActivityCost(value?: string, locale: AppLocale = "en") {
   return `${label} $${parsed.toFixed(1)}`;
 }
 
+function claudeLimitResetSummary(
+  resets: NonNullable<ShareUpstreamProvider["quota"]>["claudeLimitResets"],
+  locale: AppLocale,
+  now: number,
+) {
+  const zh = locale.startsWith("zh");
+  const labels = { full: "Full reset", fiveHour: "5h reset", weekly: "Weekly reset", fable: "Fable reset", other: zh ? "重置" : "Reset" };
+  const states = {
+    ready: zh ? "可用" : "available", needsLimit: zh ? "达限后可用" : "at limit only",
+    cooldown: zh ? "冷却中" : "cooldown", blocked: zh ? "暂不可用" : "unavailable",
+    stale: zh ? "缓存" : "cached",
+  };
+  return (resets ?? []).filter(g => Number.isInteger(g.remaining) && g.remaining > 0
+    && (g.expiresAtMs == null || (g.expiresAtMs > now && g.expiresAtMs <= 253402300799999)))
+    .sort((a, b) => (a.expiresAtMs ?? Infinity) - (b.expiresAtMs ?? Infinity))
+    .map(g => {
+      const state = states[g.freshUntilMs > now ? g.state : "stale"];
+      const end = g.expiresAtMs && new Date(g.expiresAtMs).toISOString().slice(5, 16).replace("T", " ");
+      const expiry = end ? (zh ? end + " UTC 到期" : "expires " + end + " UTC") : "";
+      return [labels[g.kind] + " ×" + g.remaining, state, expiry].filter(Boolean).join(" ");
+    }).join(" · ");
+}
+
 function bankedResetSummary(
   reset: NonNullable<ShareUpstreamProvider["quota"]>["bankedReset"],
   locale: AppLocale,
@@ -1158,6 +1181,10 @@ export function quotaSummary(
   const buddy = isBuddyOAuthRuntime(runtime);
   if (!quota) return "";
   if (status && !["ok", "success", "valid"].includes(status)) {
+    if (runtime.providerType === "claude_oauth") {
+      // A manual entitlement read can succeed independently of regular usage.
+      return claudeLimitResetSummary(quota.claudeLimitResets, locale, now);
+    }
     if (!buddy) return "";
     return [messages[locale]["quota.buddy.packagesUnavailable"],
       buddyOfficialUsageText(quota.providerUsage, locale),
@@ -1209,7 +1236,9 @@ export function quotaSummary(
     : "";
   const resetText = runtime.providerType === "codex_oauth"
     ? bankedResetSummary(quota.bankedReset, locale)
-    : "";
+    : runtime.providerType === "claude_oauth"
+      ? claudeLimitResetSummary(quota.claudeLimitResets, locale, now)
+      : "";
   return [
     quotaPlanLabel(runtime, quota.plan || quota.credentialMessage),
     expireText,

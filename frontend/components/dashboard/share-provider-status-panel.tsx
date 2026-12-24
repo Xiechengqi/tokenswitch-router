@@ -10,6 +10,7 @@ export type ShareProviderStatusPanelView = {
   modelsTitle?: string;
   panelTitle?: string;
   primaryMonospace?: boolean;
+  showFullQuota?: boolean;
   toneClassName: string;
   /** Machine-readable tone for compact renderers that show a dot, not the panel. */
   healthState?: "healthy" | "degraded" | "unavailable" | "unknown";
@@ -54,7 +55,8 @@ export function ShareProviderStatusPanel({
       <span
         className={cn(
           "min-w-0 font-semibold leading-4",
-          wrapPrimaryLine ? "line-clamp-2 whitespace-pre-line break-words" : "truncate",
+          view.showFullQuota ? "whitespace-pre-line text-balance break-words [word-break:keep-all]"
+            : wrapPrimaryLine ? "line-clamp-2 whitespace-pre-line break-words" : "truncate",
           view.primaryMonospace && "font-mono text-[10px]",
         )}
         title={view.primaryTitle || view.primaryLine}

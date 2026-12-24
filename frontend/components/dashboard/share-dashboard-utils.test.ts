@@ -642,3 +642,29 @@ test("CodeBuddy Intl selects actual evidence before estimates and keeps other gr
   assert.equal(quotaSummary(runtime, "zh-CN"), "已用 1/250 credits（部分数据） · 最近已知到期 3d10h · 本期已结束，等待额度刷新");
   assert.equal(providerQuotaExpiry(runtime), "3d10h");
 });
+
+test("Claude reset opportunities follow the existing subscription windows on the first line", () => {
+  const now = Date.parse("2026-12-24T00:00:00Z");
+  const expiry = Date.parse("2026-12-25T07:59:00Z");
+  const runtime: ShareUpstreamProvider = {
+    app: "claude", providerType: "claude_oauth", kind: "official_oauth",
+    quota: { status: "ok", plan: "Claude Pro", tiers: [{label:"5h",utilization:0}, {label:"7d",utilization:99}] },
+  };
+  const line = () => providerQuotaStatusLine(runtime, "zh-CN", now);
+  const original = line();
+  assert.match(original, /Claude Pro · 5h 0% · 7d 99%/);
+  const grants = runtime.quota!.claudeLimitResets = [
+    {kind:"full", remaining:1, state:"needsLimit", freshUntilMs:now+1000, expiresAtMs:expiry},
+  ];
+  assert.equal(line(), original + " · Full reset ×1 达限后可用 12-25 07:59 UTC 到期");
+  runtime.quota!.status = "failed";
+  assert.equal(line(), "Full reset ×1 达限后可用 12-25 07:59 UTC 到期");
+  runtime.quota!.status = "ok";
+  assert.match(providerQuotaStatusLine(runtime, "en", now+1000), /Full reset ×1 cached/);
+  assert.equal(providerQuotaStatusLine(runtime,"zh-CN",expiry),original);
+  grants[0].remaining = 0;
+  assert.equal(line(),original);
+  grants[0].remaining = 1;
+  runtime.providerType = "codex_oauth";
+  assert.doesNotMatch(line(), /Full reset/);
+});

@@ -355,6 +355,7 @@ mod tests {
             }],
             unobserved_tiers: Vec::new(),
             banked_reset: None,
+            claude_limit_resets: Vec::new(),
             provider_usage: None,
         };
         // Only short window → fall back to neutral.
@@ -396,6 +397,7 @@ mod tests {
             ],
             unobserved_tiers: Vec::new(),
             banked_reset: None,
+            claude_limit_resets: Vec::new(),
             provider_usage: None,
         };
         let v = compute_quota_health(Some(&quota), Utc::now());
@@ -439,6 +441,7 @@ mod tests {
             ],
             unobserved_tiers: Vec::new(),
             banked_reset: None,
+            claude_limit_resets: Vec::new(),
             provider_usage: None,
         };
 
@@ -479,6 +482,7 @@ mod tests {
             }],
             unobserved_tiers: Vec::new(),
             banked_reset: None,
+            claude_limit_resets: Vec::new(),
             provider_usage: None,
         };
         let generic_before = compute_quota_health(Some(&quota), now);

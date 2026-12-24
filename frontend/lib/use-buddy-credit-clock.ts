@@ -5,7 +5,7 @@ import type { ShareUpstreamProvider } from "./types";
 
 type Quota = ShareUpstreamProvider["quota"];
 
-// One visible-tab timer for all mounted Buddy credit summaries.
+// One visible-tab timer for all mounted credit and limit reset summaries.
 // No quota fetch or balance mutation on a clock tick.
 const listeners = new Map<() => void, number>();
 let timer: number | undefined;
@@ -46,6 +46,11 @@ export function useBuddyCreditClock(quotas: Quota[]) {
   const now = Date.now();
   let next = Infinity;
   for (const quota of quotas) {
+    for (const grant of quota?.claudeLimitResets ?? []) {
+      for (const at of [grant.freshUntilMs, grant.expiresAtMs]) {
+        if (at && at > now) next = Math.min(next, at);
+      }
+    }
     for (const tier of quota?.tiers ?? []) {
       if (!tier.buddyCreditBoundary && !/^credits?$/i.test(tier.unit?.trim() ?? "")) continue;
       for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt]) {

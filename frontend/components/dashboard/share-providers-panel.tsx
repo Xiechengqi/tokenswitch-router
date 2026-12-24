@@ -157,6 +157,7 @@ function shareProviderStatusView({
     : { className: "bg-slate-50 text-muted-foreground", label: "" };
   return {
     primaryLine: isApiProvider ? apiEndpoint : quotaStatusLine,
+    showFullQuota: !isApiProvider && runtime?.providerType === "claude_oauth" && !!runtime.quota?.claudeLimitResets?.length,
     identityLine: isApiProvider ? "-" : accountLine,
     modelsLine,
     primaryTitle: isApiProvider

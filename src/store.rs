@@ -3831,6 +3831,7 @@ impl AppStore {
                 "buddyQuotaPresentationV1".into(),
                 "buddyCreditBoundaryV1".into(),
                 "devinPlanPeriodV1".into(),
+                "claudeLimitResetsV1".into(),
                 // Unpriced owner-managed usage is metered at $0 and reported
                 // through the optional `unpriced*` value quota status fields.
                 "valueQuotaUnpricedV1".into(),
@@ -17775,6 +17776,25 @@ fn validate_share_quota_projections(
         let Some(quota) = quota else {
             return Ok(());
         };
+        if !quota.claude_limit_resets.is_empty()
+            && (contract_version < 7
+                || provider_type != Some("claude_oauth")
+                || quota.claude_limit_resets.len() > 32
+                || quota.claude_limit_resets.iter().any(|g| {
+                    !matches!(
+                        g.kind.as_str(),
+                        "full" | "fiveHour" | "weekly" | "fable" | "other"
+                    ) || !matches!(
+                        g.state.as_str(),
+                        "ready" | "needsLimit" | "cooldown" | "blocked" | "stale"
+                    ) || !(1..=10000).contains(&g.remaining)
+                        || !(1..=253402300799999).contains(&g.fresh_until_ms)
+                        || g.expires_at_ms
+                            .is_some_and(|ms| !(1..=253402300799999).contains(&ms))
+                }))
+        {
+            return Err(AppError::BadRequest("invalid Claude reset summary".into()));
+        }
         if quota.plan_period_end_at.as_ref().is_some_and(|end| {
             contract_version < 7
                 || provider_type != Some("devin_oauth")
@@ -27292,6 +27312,7 @@ mod quota_runtime_filter_tests {
                 tiers: Vec::new(),
                 unobserved_tiers: Vec::new(),
                 banked_reset: None,
+                claude_limit_resets: Vec::new(),
                 provider_usage: None,
             }),
             models: Vec::new(),
@@ -27329,6 +27350,7 @@ mod quota_runtime_filter_tests {
                 }],
                 unobserved_tiers: Vec::new(),
                 banked_reset: None,
+                claude_limit_resets: Vec::new(),
                 provider_usage: None,
             }),
             models: Vec::new(),
@@ -27369,6 +27391,7 @@ mod quota_runtime_filter_tests {
                     .collect(),
                 unobserved_tiers: Vec::new(),
                 banked_reset: None,
+                claude_limit_resets: Vec::new(),
                 provider_usage: None,
             }),
             models: Vec::new(),
@@ -46981,6 +47004,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn claude_limit_resets_are_strict_display_only_and_provider_scoped() {
+        let mut d = test_share_descriptor("claude-share", "claude-sub");
+        d.contract_version = 7;
+        let mut value = serde_json::json!({"status":"ok","claudeLimitResets":[
+            {"kind":"full","remaining":1,"state":"needsLimit","freshUntilMs":1798160000000_i64,"expiresAtMs":1798185540000_i64}
+        ]});
+        let mut quota =
+            serde_json::from_value::<crate::models::ShareUpstreamQuota>(value.clone()).unwrap();
+        let now = chrono::Utc::now();
+        let health = crate::scheduling_signals::compute_quota_health(Some(&quota), now);
+        let grants = std::mem::take(&mut quota.claude_limit_resets);
+        assert_eq!(
+            health,
+            crate::scheduling_signals::compute_quota_health(Some(&quota), now)
+        );
+        quota.claude_limit_resets = grants;
+        d.upstream_provider = Some(ShareUpstreamProvider {
+            provider_type: Some("claude_oauth".into()),
+            app: "claude".into(),
+            kind: "official_oauth".into(),
+            quota: Some(quota),
+            ..Default::default()
+        });
+        assert!(normalize_share_descriptor_fields(&mut d).is_ok());
+        d.contract_version = 6;
+        assert!(normalize_share_descriptor_fields(&mut d).is_err());
+        d.contract_version = 7;
+        d.upstream_provider.as_mut().unwrap().provider_type = Some("codex_oauth".into());
+        assert!(normalize_share_descriptor_fields(&mut d).is_err());
+        value["claudeLimitResets"][0]["grantId"] = serde_json::json!("private");
+        assert!(serde_json::from_value::<crate::models::ShareUpstreamQuota>(value).is_err());
+    }
+
+    #[test]
     fn buddy_credit_boundary_is_consistent_strict_and_display_only() {
         use crate::models::ShareUpstreamQuota;
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -47340,6 +47397,7 @@ pub(crate) mod tests {
                 tiers: vec![],
                 unobserved_tiers: Vec::new(),
                 banked_reset: None,
+                claude_limit_resets: Vec::new(),
                 provider_usage: None,
             }),
             api_url: Some("https://example.com".into()),

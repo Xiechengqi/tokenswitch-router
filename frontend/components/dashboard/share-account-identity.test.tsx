@@ -3,6 +3,7 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ClientProvidersPanel, ShareProvidersPanel } from "./share-providers-panel";
+import { shareAccountPresentation } from "./share-account-presentation";
 import { ShareProviderStatusPanel } from "./share-provider-status-panel";
 import { modelRoutingShareAccountView } from "@/lib/model-routing";
 import type { ShareView, UserModelRoutingShare } from "@/lib/types";
@@ -76,4 +77,17 @@ test("routing display follows the server account permission independently of acc
     assert.equal(modelRoutingShareAccountView(legacy, "codex", "en", labels).identityLine, "Legacy account");
     assert.equal(modelRoutingShareAccountView({ ...legacy, access: "owner", canViewAccountIdentity: false }, "codex", "en", labels).identityLine, "-", "an explicit permission overrides legacy owner fallbacks");
   }
+});
+
+test("Claude reset details wrap on the account line without moving into the identity line", () => {
+  const view = shareAccountPresentation({
+    app: "claude", providerType: "claude_oauth", kind: "official_oauth",
+    quota: { status: "ok", plan: "Claude Pro", tiers: [{label: "7d", utilization: 99}],
+      claudeLimitResets: [{ kind: "full", remaining: 1, state: "ready", freshUntilMs: Date.now()+60000 }] },
+  }, "zh-CN");
+  assert.equal(view.primaryLine, "Claude Pro · 7d 99% · Full reset ×1 可用");
+  assert.doesNotMatch(view.identityLine, /reset/);
+  const html = renderToStaticMarkup(<ShareProviderStatusPanel view={{...view, modelsLine: "-", toneClassName: ""}} wrapPrimaryLine />);
+  assert.doesNotMatch(html, /line-clamp-2/);
+  assert.match(html, /Full reset ×1 可用/);
 });

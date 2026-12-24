@@ -3713,8 +3713,22 @@ pub struct ShareUpstreamQuota {
     pub unobserved_tiers: Vec<ShareUpstreamQuotaTierHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banked_reset: Option<ShareBankedResetSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_limit_resets: Vec<ClaudeLimitResetSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_usage: Option<BuddyOfficialUsageSummary>,
+}
+
+/// Display-only grants. No upstream identifiers or redemption authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClaudeLimitResetSummary {
+    pub kind: String,
+    pub remaining: u32,
+    pub state: String,
+    pub fresh_until_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Account-wide, display-only request-credit aggregates. Never scheduling input.
