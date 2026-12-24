@@ -219,6 +219,8 @@ pub(crate) struct DailyShare {
     pub adopted: bool,
     pub grants: BTreeMap<String, ShareUserGrant>,
     pub capability: Option<ShareMarketAppCapability>,
+    /// Brand and logo as any visitor may see them.
+    pub identity: crate::provider_presentation::PublicProviderIdentity,
 }
 
 pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<DailyShare>, AppError> {
@@ -272,6 +274,12 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
         adopted,
         grants: serde_json::from_str(&grants).unwrap_or_default(),
         capability,
+        identity: provider_identity_for_viewer(
+            &bindings,
+            runtimes.as_deref(),
+            providers.as_deref(),
+            false,
+        ),
     }))
 }
 

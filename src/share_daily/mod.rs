@@ -372,16 +372,23 @@ impl Lot {
 /// Dollars a day already promised to someone: what running subscriptions hold
 /// and what is being bought right now. A cancelled period still counts until
 /// the Client has confirmed that the access is gone.
-fn sold(c: &Connection, share: &str) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT COALESCE((SELECT SUM(CASE WHEN s.status IN ('renewal_due') THEN max(COALESCE(s.next_daily_usd,s.current_daily_usd),0)
-                ELSE s.current_daily_usd END) FROM share_daily_subscriptions s
-             WHERE s.share_id=?1 AND s.kind='paid' AND s.status!='ended'),0)
-          + COALESCE((SELECT SUM(l.daily_usd) FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
-             WHERE s.share_id=?1 AND s.status IN ('pending','active') AND l.status IN ('scheduled','pending')),0)",
+/// What each buyer holds or is about to hold, in the order they came.
+fn sold_parts(c: &Connection, share: &str) -> Result<Vec<i64>> {
+    rows(
+        c,
+        "SELECT CASE WHEN s.status='renewing' THEN max(COALESCE(s.next_daily_usd,s.current_daily_usd),0)
+                ELSE s.current_daily_usd END
+              + CASE WHEN s.status IN ('pending','active') THEN COALESCE((SELECT SUM(l.daily_usd) FROM share_daily_lots l
+                  WHERE l.subscription_id=s.id AND l.status IN ('scheduled','pending')),0) ELSE 0 END
+         FROM share_daily_subscriptions s
+         WHERE s.share_id=?1 AND s.kind='paid' AND s.status!='ended' ORDER BY s.created_ms,s.id",
         params![share],
         |r| r.get(0),
-    )?)
+    )
+}
+
+fn sold(c: &Connection, share: &str) -> Result<i64> {
+    Ok(sold_parts(c, share)?.iter().sum())
 }
 
 fn buyers(c: &Connection, share: &str) -> Result<i64> {
@@ -409,7 +416,7 @@ fn notify(
             |r| r.get(0),
         )
         .optional()?;
-    let mut payload = json!({"share": name, "subscriptionId": s.id});
+    let mut payload = json!({"share": name, "subscriptionId": s.id, "role": audience});
     if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {
         to.extend(from.clone());
     }
@@ -441,6 +448,19 @@ pub(crate) fn occupies_share_tx(c: &Connection, share: &str) -> Result<bool> {
              OR EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE share_id=?1 AND status!='ended')",
         params![share],
     )
+}
+
+/// Daily quota replaces seats: while it is on sale nobody lists new seats.
+/// Rentals that already run keep their own rules to the end.
+pub(crate) fn ensure_seats_open_tx(c: &Connection) -> Result<()> {
+    if policy(c)?.sales_enabled {
+        return Err(conflict(
+            "SHARE_SEATS_RETIRED",
+            "Shares are now sold as daily quota; new seats cannot be listed",
+            json!({}),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn occupied_error() -> AppError {

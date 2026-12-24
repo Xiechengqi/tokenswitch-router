@@ -139,6 +139,19 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    // Daily quota: sellers land on their offers, buyers on the subscription itself.
+    if item.event_kind.starts_with("share_daily_") {
+        url.set_path("/share-market/");
+        if field(&item.payload, "role") == Some("provider") {
+            url.query_pairs_mut().append_pair("view", "selling");
+        } else {
+            url.query_pairs_mut().append_pair("view", "mine");
+            if let Some(id) = field(&item.payload, "subscriptionId") {
+                url.query_pairs_mut().append_pair("daily", id);
+            }
+        }
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("share_quota_") {
         url.set_path("/share-market/");
         url.query_pairs_mut().append_pair("scope", "mine");

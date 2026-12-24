@@ -7605,6 +7605,7 @@ impl AppStore {
             ));
         }
         ensure_share_market_app_scope_supported_tx(&tx, share_id)?;
+        crate::share_daily::ensure_seats_open_tx(&tx)?;
         if crate::share_daily::occupies_share_tx(&tx, share_id)? {
             return Err(crate::share_daily::occupied_error());
         }
@@ -7779,6 +7780,7 @@ impl AppStore {
             return Err(AppError::Conflict("listing seat limit reached".into()));
         }
         validate_publish_seats_tx(&tx, session, &context, std::slice::from_ref(&seat))?;
+        crate::share_daily::ensure_seats_open_tx(&tx)?;
         close_reclaimable_stale_listings_tx(&tx, &context.share_id, &session.email, &now)?;
         if let Some(active_listing_id) =
             other_active_listing_tx(&tx, &context.share_id, listing_id)?
@@ -7905,6 +7907,7 @@ impl AppStore {
             ));
         }
         validate_publish_seats_tx(&tx, session, &context, &all_seats)?;
+        crate::share_daily::ensure_seats_open_tx(&tx)?;
         if crate::share_daily::occupies_share_tx(&tx, &context.share_id)? {
             return Err(crate::share_daily::occupied_error());
         }

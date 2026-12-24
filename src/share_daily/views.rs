@@ -12,6 +12,7 @@ fn number(units: Option<i64>) -> String {
 struct Shown {
     name: Option<String>,
     provider: Value,
+    identity: Value,
     models: Vec<String>,
     subscription_level: Option<String>,
 }
@@ -24,7 +25,9 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
             |r| r.get(0),
         )
         .optional()?;
-    let capability = daily::share_tx(c, share)?.and_then(|share| share.capability);
+    let (identity, capability) = daily::share_tx(c, share)?.map_or((Value::Null, None), |share| {
+        (json!(share.identity), share.capability)
+    });
     let mut models: Vec<String> = capability
         .iter()
         .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
@@ -36,6 +39,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
         provider: capability.as_ref().map_or(Value::Null, |capability| {
             json!({"family": capability.provider_family, "name": capability.provider_name})
         }),
+        identity,
         models,
         subscription_level: capability.and_then(|capability| capability.subscription_level),
     })
@@ -92,7 +96,8 @@ pub(super) fn catalog(
         if provider.is_some_and(|provider| provider != o.provider_type) {
             continue;
         }
-        let left = (o.total - sold(c, &o.share)?).max(0);
+        let parts = sold_parts(c, &o.share)?;
+        let left = (o.total - parts.iter().sum::<i64>()).max(0);
         let taken = buyers(c, &o.share)?;
         let since: i64 = c.query_row(
             "SELECT created_ms FROM share_daily_offers WHERE id=?1",
@@ -152,6 +157,7 @@ pub(super) fn catalog(
                 None => true,
             };
         let shown = shown(c, &o.share)?;
+        let limit = daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit);
         items.push(json!({
             "id": o.id,
             "revision": o.revision,
@@ -159,17 +165,22 @@ pub(super) fn catalog(
             "appType": o.app,
             "providerType": o.provider_type,
             "provider": shown.provider,
+            "providerIdentity": shown.identity,
             "subscriptionLevel": shown.subscription_level,
             "models": shown.models,
             "totalDailyUsd": o.total,
             "availableDailyUsd": left,
+            "soldParts": parts,
             "minDailyUsd": o.min.max(policy.min_daily_usd),
             "rateMilli": o.rate,
             "buyers": taken,
             "maxBuyers": policy.max_buyers,
             "monthlyUnits": units(day_fee(wanted, o.rate) * PERIOD_DAYS),
-            "parallelLimit": parallel(wanted, policy.max_parallel, daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit)),
+            // At any size: the smaller of the platform's and the Share's limit.
+            "maxParallel": parallel(i64::MAX, policy.max_parallel, limit),
+            "parallelLimit": parallel(wanted, policy.max_parallel, limit),
             "uptimeMilli": uptime,
+            "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
             "steady": uptime.is_none_or(|uptime| uptime >= STEADY),
             "blockedReason": blocked,
             "nearestDailyUsd": blocked.as_ref().and_then(|_| nearest(&o, &policy, left, wanted)),
@@ -199,17 +210,28 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
     let rate = s.renewal_rate.unwrap_or(o.rate);
     let limit = daily::share_tx(c, &s.share)?.and_then(|share| share.parallel_limit);
     let policy = policy(c)?;
+    let left = (o.total - sold(c, &s.share)?).max(0);
+    let refunded: Option<i64> = c.query_row(
+        "SELECT SUM(refund_units+CASE WHEN payout='refunded' THEN fee_units-refund_units ELSE 0 END)
+         FROM share_daily_settlements WHERE subscription_id=?1 AND day>=?2",
+        params![s.id, s.first_day.unwrap_or(0)],
+        |r| r.get(0),
+    )?;
     let mut view = json!({
         "id": s.id,
         "kind": if s.trial { "trial" } else { "paid" },
         "status": s.status,
         "revision": s.revision,
         "offerId": s.offer,
+        "shareId": s.share,
         "shareName": shown.name,
         "appType": o.app,
         "providerType": o.provider_type,
         "provider": shown.provider,
+        "providerIdentity": shown.identity,
+        "subscriptionLevel": shown.subscription_level,
         "models": shown.models,
+        "refundedUnits": number(refunded),
         "currentDailyUsd": s.current,
         "nextDailyUsd": s.next(),
         "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
@@ -237,6 +259,12 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
             "firstDay": lot.first_day,
             "amountUnits": units(lot.amount),
             "deadlineMs": lot.deadline,
+        })),
+        // What growing right away would cost, and how far it can go.
+        "expansion": (s.status == "active" && !s.trial && o.status == "active" && policy.sales_enabled).then(|| json!({
+            "availableDailyUsd": left,
+            "rateMilli": s.locked_rate.unwrap_or(o.rate).min(o.rate),
+            "days": s.period_end().map_or(0, |end| end - today),
         })),
         "outage": outage::open(c, &s.share)?,
         "exit": clock.map(|clock| json!({
@@ -385,7 +413,9 @@ pub(super) fn candidates(
                 "shareId": id,
                 "shareName": shown.name,
                 "appType": share.app,
+                "providerType": offers::provider_type(share.capability.as_ref()),
                 "provider": shown.provider,
+                "providerIdentity": shown.identity,
                 "subscriptionLevel": shown.subscription_level,
                 "parallelLimit": share.parallel_limit,
                 "offerId": listed,
@@ -438,7 +468,8 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         params![o.id],
         |r| r.get(0),
     )?;
-    let sold = sold(c, &o.share)?;
+    let parts = sold_parts(c, &o.share)?;
+    let sold: i64 = parts.iter().sum();
     Ok(json!({
         "id": o.id,
         "shareId": o.share,
@@ -446,6 +477,8 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "appType": o.app,
         "providerType": o.provider_type,
         "provider": shown.provider,
+        "providerIdentity": shown.identity,
+        "subscriptionLevel": shown.subscription_level,
         "models": shown.models,
         "status": o.status,
         "revision": o.revision,
@@ -454,9 +487,11 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "rateMilli": o.rate,
         "trialEnabled": o.trial,
         "soldDailyUsd": sold,
+        "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),
         "buyers": buyers(c, &o.share)?,
         "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
+        "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
         "outage": outage::open(c, &o.share)?,
         "settledUnits": number(fees),
         "refundedUnits": number(refunds),

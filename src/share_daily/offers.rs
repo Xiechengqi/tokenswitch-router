@@ -92,6 +92,20 @@ fn own_share(c: &Connection, seller: &Seller, share: &str) -> Result<DailyShare>
         .ok_or_else(|| missing("Share"))
 }
 
+pub(super) fn provider_type(
+    capability: Option<&crate::share_market::ShareMarketAppCapability>,
+) -> String {
+    capability.map_or_else(
+        || "other".into(),
+        |capability| {
+            capability
+                .provider_type
+                .clone()
+                .unwrap_or_else(|| capability.provider_family.clone())
+        },
+    )
+}
+
 pub(super) fn create(
     c: &Connection,
     seller: &Seller,
@@ -132,16 +146,7 @@ pub(super) fn create(
     }
     crate::market_provider_finance::require_paid_offer_setup_tx(c, &seller.id)?;
     let new = id("sdo");
-    let provider = share
-        .capability
-        .as_ref()
-        .map(|capability| {
-            capability
-                .provider_type
-                .clone()
-                .unwrap_or_else(|| capability.provider_family.clone())
-        })
-        .unwrap_or_else(|| "other".into());
+    let provider = provider_type(share.capability.as_ref());
     c.execute(
         "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
          total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms)

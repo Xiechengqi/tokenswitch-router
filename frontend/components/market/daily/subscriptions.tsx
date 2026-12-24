@@ -1,0 +1,425 @@
+"use client";
+
+import * as React from "react";
+import { Alert, Button } from "@heroui/react";
+import { KeyRound } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
+import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ShareConnectCredentials } from "@/components/dashboard/share-connect-dialog";
+import { Dialog, Empty, field, heading } from "@/components/market/token/common";
+import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
+import { walletTopupHref } from "@/lib/market-wallet-money";
+import { cn } from "@/lib/utils";
+import { Adjust } from "./adjust";
+import { card, daily, discountText, Facts, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { endReason } from "./messages";
+import { cost, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, used, type Detail, type Policy, type Subscription } from "./model";
+
+export function Subscriptions({
+  items,
+  loading,
+  error,
+  policy,
+  focus,
+  changed,
+  shop,
+  buy,
+}: {
+  items?: Subscription[];
+  loading: boolean;
+  error?: string;
+  policy?: Policy;
+  focus?: string;
+  changed: () => void;
+  shop: () => void;
+  buy: (offerId: string) => void;
+}) {
+  const w = useWords();
+  const clock = useClock();
+  const [ended, showEnded] = React.useState(false);
+  const running = (items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial"));
+  const past = (items ?? []).filter((s) => !running.includes(s));
+  React.useEffect(() => {
+    if (focus && past.some((s) => s.id === focus)) showEnded(true);
+    // Only when the page was opened for one subscription.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus, items]);
+  return (
+    <div className="grid min-w-0 gap-4">
+      {error ? <Alert status="danger">{error}</Alert> : null}
+      {!items && loading ? (
+        <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>
+      ) : items && !running.length ? (
+        <Empty>
+          <p>{w("还没有订阅。", "No subscriptions yet.")}</p>
+          <Button variant="outline" size="sm" className="mt-3 h-9" onPress={shop}>{w("去选购", "Go to the shop")}</Button>
+        </Empty>
+      ) : null}
+      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} />))}
+      {past.length ? (
+        <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-past">
+          <div className="flex items-center gap-2">
+            <h3 id="daily-past" className={heading}>{w("已结束", "Ended")}<span className="ml-1.5 tabular-nums text-slate-400">{past.length}</span></h3>
+            <Button size="sm" variant="ghost" className="h-9" aria-expanded={ended} onPress={() => showEnded(!ended)}>{ended ? w("收起", "Hide") : w("展开", "Show")}</Button>
+          </div>
+          {ended ? (
+            <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
+              {past.map((s) => (
+                <li key={s.id} className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0", s.id === focus && "bg-sky-50")}>
+                  <Who offered={s} tag={s.kind === "trial" ? <Tag tone="idle">{w("试用", "Trial")}</Tag> : null}>
+                    {s.shareName} · {endReason(s.endReason, w)}
+                  </Who>
+                  <span className={cn(sub, "tabular-nums")}>
+                    {clock.day(s.createdMs)}
+                    {BigInt(s.refundedUnits) > 0n ? w(` · 共退 ${money(s.refundedUnits)}`, ` · ${money(s.refundedUnits)} refunded`) : null}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+function Connect({ s }: { s: Subscription }) {
+  const w = useWords();
+  const [open, setOpen] = React.useState(false);
+  if (!s.shareName || s.status !== "active") return null;
+  return (
+    <>
+      <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}><KeyRound aria-hidden className="size-4" />{w("连接", "Connect")}</Button>
+      {open ? (
+        <Dialog title={w("连接到你的 Agent", "Connect your agent")} subtitle={`${planName(s)} · ${s.shareName}`} close={() => setOpen(false)}>
+          <ShareConnectCredentials shareId={s.shareId} subdomain={s.shareName} apps={[s.appType]} />
+        </Dialog>
+      ) : null}
+    </>
+  );
+}
+
+function TrialCard({ s, policy, buy }: { s: Subscription; policy?: Policy; buy: () => void }) {
+  const w = useWords();
+  const now = useNow();
+  const total = (policy?.trialUsdMicros ?? 1_000_000) / 1_000_000;
+  const spent = used(s.usedTodayPicos);
+  return (
+    <article className={card}>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <Who offered={s} tag={<Tag tone={s.status === "pending" ? "idle" : "ok"}>{s.status === "pending" ? w("正在开通", "Starting") : w("试用中", "Trial")}</Tag>} />
+        <div className="flex gap-2">
+          <Connect s={s} />
+          <Button size="sm" variant="primary" className="h-9" onPress={buy}>{w("正式购买", "Buy it")}</Button>
+        </div>
+      </header>
+      <div className="mt-4 grid max-w-xl gap-2">
+        <Meter spent={spent} quota={total} caption={w("试用额度", "trial quota")} />
+        <p className={sub}>
+          {s.trialEndsMs
+            ? w(`还剩 ${duration(s.trialEndsMs - now, w)}，到时间自动停止，不扣款。`, `${duration(s.trialEndsMs - now, w)} left. It stops by itself; nothing is charged.`)
+            : w("等待车主的 Client 确认，一般几秒钟。", "Waiting for the seller's Client, usually seconds.")}
+        </p>
+      </div>
+    </article>
+  );
+}
+
+function Meter({ spent, quota, caption }: { spent: number; quota: number; caption: string }) {
+  const w = useWords();
+  const part = quota ? Math.min(100, (spent / quota) * 100) : 0;
+  return (
+    <>
+      <p className="flex items-baseline gap-1.5 tabular-nums">
+        <b className="text-3xl font-semibold text-slate-900">${spent.toFixed(2)}</b>
+        <span className="text-sm text-slate-600">/ ${quota} {caption}</span>
+      </p>
+      <div role="progressbar" aria-label={w("已用", "Used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part)} className="h-2.5 overflow-hidden rounded-full bg-slate-200">
+        <span className={cn("block h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none", part > 90 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
+      </div>
+    </>
+  );
+}
+
+function Notice({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
+  return (
+    <div role="status" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
+      <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
+      {action}
+    </div>
+  );
+}
+
+function Card({ s, focused, changed }: { s: Subscription; focused: boolean; changed: () => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const now = useNow();
+  const { session } = useAuth();
+  const [version, bump] = React.useReducer((n: number) => n + 1, 0);
+  const { data: detail } = useDaily<Detail>("me/subscriptions/" + s.id, version + s.revision, 60_000);
+  const [adjusting, adjust] = React.useState(false);
+  const [leaving, leave] = React.useState(false);
+  const task = useTask();
+  const place = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    if (focused) place.current?.scrollIntoView({ block: "start" });
+  }, [focused]);
+  const refresh = () => {
+    bump();
+    changed();
+    if (session?.user?.id) notifyMarketBalanceChanged(session.user.id);
+  };
+  const act = (path: string, body: unknown) =>
+    task.run(async () => {
+      await daily(`me/subscriptions/${s.id}/${path}`, "POST", body);
+      leave(false);
+      refresh();
+    });
+  const active = s.status === "active";
+  const next = s.nextDailyUsd;
+  const renewal = s.renewal;
+  // The price is fixed three days before the end. Until then the seller may
+  // still change it, and a higher one is never charged without consent.
+  const dearer = !!renewal && !renewal.confirmed && renewal.rateMilli > (s.lockedRateMilli ?? renewal.rateMilli);
+  const end = s.periodEndMs ?? 0;
+  const lets = renewal?.declined ? w("车主不再续订，到期结束", "The seller will not renew; it ends") : null;
+  const state = s.pending?.scheduled
+    ? { tone: "sky" as const, text: w(`${clock.at(s.pending.firstDay * DAY)} 开始`, `Starts ${clock.at(s.pending.firstDay * DAY)}`) }
+    : s.status === "pending"
+      ? { tone: "idle" as const, text: w("正在开通", "Starting") }
+      : s.status === "renewing"
+        ? { tone: "warn" as const, text: w("已暂停", "Paused") }
+        : s.status === "closing"
+          ? { tone: "idle" as const, text: w("正在结束", "Ending") }
+          : s.outage
+            ? { tone: "danger" as const, text: s.exit?.continuousMs ? w(`已中断 ${duration(s.exit.continuousMs, w)}`, `Down for ${duration(s.exit.continuousMs, w)}`) : w("中断中", "Down") }
+            : { tone: "ok" as const, text: w("正常", "Working") };
+  // What leaving gives back: the days that have not begun. Today is settled
+  // on top, for the part that could not be used.
+  const daysLeft = Math.max(0, Math.round((end - (Math.floor(now / DAY) + 1) * DAY) / DAY));
+  return (
+    <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <Who offered={s} tag={<Tag tone={state.tone}>{state.text}</Tag>} />
+        <div className="flex flex-wrap gap-2">
+          <Connect s={s} />
+          {active || s.status === "renewing" ? (
+            <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => adjust(true)}>{w("调整额度", "Change quota")}</Button>
+          ) : null}
+        </div>
+      </header>
+
+      {active && s.exit?.allowed ? (
+        <Notice
+          title={w(
+            `${s.exit.continuousMs >= s.exit.requiredMs ? `已连续 ${duration(s.exit.continuousMs, w)}` : `最近 7 天有 ${duration(s.exit.weekMs, w)}`}用不了，你可以提前退出`,
+            `${duration(Math.max(s.exit.continuousMs, s.exit.weekMs), w)} of downtime: you can leave early`,
+          )}
+          action={<Button size="sm" variant="primary" className="h-9" onPress={() => leave(true)}>{w("退出并退款", "Leave and get a refund")}</Button>}
+        >
+          {w("用不了的那些天已经按规则退款。也可以继续用，额度照常。", "Those days are refunded already. You can also stay; nothing changes.")}
+        </Notice>
+      ) : null}
+      {active && next > 0 && renewal?.needsConfirmation && !renewal.declined ? (
+        <Notice
+          title={w(
+            `下期涨价：${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))} 变为 ${money(renewal.amountUnits)}`,
+            `The next period costs ${money(renewal.amountUnits)} instead of ${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))}`,
+          )}
+          action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli })}>{w("同意新价格", "Accept the price")}</Button>}
+        >
+          {w(
+            `车主把折扣从 ${discountText(s.lockedRateMilli ?? 0, w)} 调到 ${discountText(renewal.rateMilli, w)}。不确认的话，${clock.at(end)} 到期后结束，不会扣款。`,
+            `If you do not accept, it ends ${clock.at(end)} and nothing is charged.`,
+          )}
+        </Notice>
+      ) : null}
+      {s.status === "renewing" ? (
+        <Notice
+          title={s.outage ? w("到期时正好中断，恢复后自动续上", "It was down when the period ended; it renews once it works again") : w(`续订需要 ${money(renewal?.amountUnits ?? 0)}，余额不够`, `The renewal needs ${money(renewal?.amountUnits ?? 0)}; your balance is too low`)}
+          action={s.outage ? null : <a className="button button--primary h-9 text-sm" href={walletTopupHref(renewal?.amountUnits ?? "0", "/share-market/?view=mine")}>{w("去充值", "Top up")}</a>}
+        >
+          {w(
+            `额度先替你留着，${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""} 前${s.outage ? "没恢复" : "没充够"}就结束，不扣款。暂停期间不能用，也不收钱。`,
+            `Your quota is kept until ${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""}. The pause is not charged.`,
+          )}
+        </Notice>
+      ) : null}
+      {s.pending && !s.pending.scheduled && s.status !== "renewing" ? (
+        <p role="status" className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
+          {s.pending.expand
+            ? w(`正在增加 $${s.pending.dailyUsd}/天，等待车主的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Adding $${s.pending.dailyUsd} a day. ${money(s.pending.amountUnits)} is reserved until the seller's Client confirms.`)
+            : w(`等待车主的 Client 确认。${money(s.pending.amountUnits)} 已冻结，确认后才扣款。`, `Waiting for the seller's Client. ${money(s.pending.amountUnits)} is reserved until it confirms.`)}
+        </p>
+      ) : null}
+      {s.pending?.scheduled ? (
+        <p className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
+          {w(`每天 $${s.pending.dailyUsd}，共 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `$${s.pending.dailyUsd} a day for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`)}
+        </p>
+      ) : null}
+
+      {s.periodStartMs ? (
+        <div className="mt-5 grid min-w-0 gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
+          <div className="grid min-w-0 content-start gap-2">
+            {active ? (
+              <>
+                <Meter spent={used(s.usedTodayPicos)} quota={s.currentDailyUsd} caption={w("今日额度", "today")} />
+                <p className={cn(sub, "tabular-nums")}>
+                  {w(
+                    `还剩 $${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)}，${duration(s.resetsAtMs - now, w)}后重置`,
+                    `$${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)} left, resets in ${duration(s.resetsAtMs - now, w)}`,
+                  )}
+                </p>
+              </>
+            ) : null}
+            <div className="mt-2">
+              <Facts
+                rows={[
+                  [w("同时请求", "At once"), w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
+                  [w("本期到", "Period ends"), clock.at(end)],
+                  [
+                    w("下期", "Next period"),
+                    next === 0
+                      ? w("不续订，到期结束", "Cancelled; it ends")
+                      : (lets ??
+                        (renewal?.needsConfirmation
+                          ? w("等你确认新价格", "Waiting for you to accept the price")
+                          : dearer
+                            ? w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
+                          : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`))),
+                  ],
+                  [w("近 7 天中断", "Downtime, 7 days"), s.exit?.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")],
+                ]}
+              />
+            </div>
+          </div>
+          {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}
+        </div>
+      ) : null}
+      {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
+      {adjusting ? <Adjust sub={s} close={() => adjust(false)} done={() => { adjust(false); refresh(); }} /> : null}
+      <ConfirmAlertDialog
+        open={leaving}
+        busy={task.busy}
+        title={w("现在退出？", "Leave now?")}
+        description={
+          <>
+            {w(
+              `马上停止使用。剩余 ${daysLeft} 个整天全额退款，约 ${money(dayFee(s.currentDailyUsd, s.lockedRateMilli ?? 0) * BigInt(daysLeft))}；今天按用不了的部分退。退款直接进钱包。`,
+              `It stops at once. The ${daysLeft} full days left are refunded, about ${money(dayFee(s.currentDailyUsd, s.lockedRateMilli ?? 0) * BigInt(daysLeft))}, plus today's unusable part. The money goes to your wallet.`,
+            )}
+            {task.error ? <span role="alert" className="mt-2 block text-rose-700">{task.error}</span> : null}
+          </>
+        }
+        confirmLabel={w("退出并退款", "Leave")}
+        cancelLabel={w("继续用", "Stay")}
+        onConfirm={() => void act("exit", {})}
+        onOpenChange={leave}
+      />
+    </article>
+  );
+}
+
+/** Thirty days: how full each was, when it was down, and what came back. */
+function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const first = Math.floor(s.periodStartMs! / DAY);
+  const today = Math.floor(now / DAY);
+  const settled = new Map(s.days.map((day) => [day.day, day]));
+  const usage = new Map(s.usage.map((day) => [day.day, used(day.usedPicos)]));
+  const days = Array.from({ length: PERIOD }, (_, index) => {
+    const day = first + index;
+    const bill = settled.get(day);
+    return { day, bill, future: day > today, used: usage.get(day) ?? 0, quota: bill?.quotaUsd || s.currentDailyUsd, down: bill ? bill.downSeconds * 1000 : downOn(s.outages, day, now) };
+  });
+  const seen = days.filter((day) => !day.future);
+  const [chosenDay, choose] = React.useState<number>();
+  const shown = seen.find((day) => day.day === chosenDay) ?? seen.findLast((day) => day.down > 60_000) ?? seen.at(-1);
+  const [claiming, claim] = React.useState(false);
+  if (!shown) return null;
+  const bill = shown.bill;
+  const claimed = s.claims.find((c) => c.day === shown.day);
+  const text = claimed && !claimed.resolvedMs
+    ? w("已申诉，等待处理。", "Disputed; waiting for a decision.")
+    : claimed
+      ? claimed.resolution === "refund" ? w("申诉成立，已全额退款。", "The claim was accepted; the day is refunded.") : w("申诉未成立。", "The claim was not accepted.") + (claimed.note ? " " + claimed.note : "")
+      : shown.down < 60_000
+        ? w("没有中断。", "No downtime.")
+        : w(`中断 ${duration(shown.down, w)}，`, `Down for ${duration(shown.down, w)}; `) +
+          (bill ? w(`已退 ${money(bill.refundUnits)}。`, `${money(bill.refundUnits)} refunded.`)
+            : shown.day === today ? w("当天结束后结算退款。", "the refund is settled after the day.")
+            : w("等 Client 报上用量就结算退款，最多等 3 天。", "the refund follows once the Client reports the usage, within 3 days."));
+  return (
+    <div className="grid min-w-0 content-start gap-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4">
+        <h3 className="text-sm font-semibold text-slate-900">{w(`本期 30 天，今天是第 ${Math.min(PERIOD, today - first + 1)} 天`, `Day ${Math.min(PERIOD, today - first + 1)} of 30`)}</h3>
+        <span className={cn(sub, "tabular-nums")}>{w(`本期已退 ${money(s.refundedUnits)}`, `${money(s.refundedUnits)} refunded`)}</span>
+      </div>
+      <div role="group" aria-label={w("每日用量", "Usage by day")} className="grid grid-cols-10 gap-1 sm:grid-cols-[repeat(15,minmax(0,1fr))]">
+        {days.map((day) =>
+          day.future ? (
+            <span key={day.day} aria-hidden className="h-9 rounded-md border border-slate-200 bg-white" />
+          ) : (
+            <button
+              key={day.day}
+              type="button"
+              aria-pressed={shown.day === day.day}
+              aria-label={`${clock.day(day.day * DAY)}: $${day.used.toFixed(2)} / $${day.quota}` + (day.down >= 60_000 ? w(`，中断 ${duration(day.down, w)}`, `, down ${duration(day.down, w)}`) : "")}
+              onClick={() => choose(day.day)}
+              className={cn(
+                "relative h-9 overflow-hidden rounded-md bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                day.day === shown.day ? "ring-2 ring-inset ring-slate-700" : day.day === today ? "ring-2 ring-inset ring-accent" : "hover:bg-slate-200",
+              )}
+            >
+              <span aria-hidden className={cn("absolute inset-x-0 bottom-0 -z-0", day.day === today ? "bg-accent" : "bg-[#93b4ff]")} style={{ height: `${Math.min(100, (day.used / day.quota) * 100)}%` }} />
+              {day.down >= 60_000 ? <span aria-hidden className="absolute inset-x-0 top-0 h-1.5 bg-rose-600" /> : null}
+              {day.day === shown.day ? <span aria-hidden className="absolute inset-0 rounded-md ring-2 ring-inset ring-slate-700" /> : null}
+            </button>
+          ),
+        )}
+      </div>
+      <p aria-live="polite" className={cn(sub, "tabular-nums")}>
+        <b className="font-semibold text-slate-900">{clock.day(shown.day * DAY)}</b>{" "}
+        {w(`用了 $${shown.used.toFixed(2)} / $${shown.quota}。`, `$${shown.used.toFixed(2)} of $${shown.quota} used.`)} {text}{" "}
+        {bill?.claimable && !claimed && bill.claimableUntilMs > now ? (
+          <button type="button" className="rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => claim(true)}>
+            {w("这天有问题", "Something was wrong")}
+          </button>
+        ) : null}
+      </p>
+      <div aria-hidden className={cn(sub, "flex flex-wrap gap-x-4")}>
+        {([["bg-[#93b4ff]", w("已用额度", "Used")], ["bg-rose-600", w("当天有中断", "Down that day")], ["border border-slate-300 bg-white", w("还没到", "To come")]] as const).map(([color, name]) => (
+          <span key={name} className="inline-flex items-center gap-1.5"><i className={cn("size-2.5 rounded-sm", color)} />{name}</span>
+        ))}
+      </div>
+      {claiming ? <Claim s={s} day={shown.day} close={() => claim(false)} done={() => { claim(false); changed(); }} /> : null}
+    </div>
+  );
+}
+
+function Claim({ s, day, close, done }: { s: Detail; day: number; close: () => void; done: () => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const task = useTask();
+  const [reason, setReason] = React.useState("");
+  return (
+    <Dialog
+      title={w(`${clock.day(day * DAY)} 有什么问题？`, `What was wrong on ${clock.day(day * DAY)}?`)}
+      subtitle={`${planName(s)} · ${s.shareName ?? ""}`}
+      close={close}
+      footer={
+        <>
+          <Button variant="ghost" className="min-h-11 px-5" onPress={close}>{w("取消", "Cancel")}</Button>
+          <Button variant="primary" className="min-h-11 px-5" isDisabled={task.busy || reason.trim().length < 5} onPress={() => void task.run(async () => { await daily(`me/subscriptions/${s.id}/claims`, "POST", { day, reason: reason.trim() }); done(); })}>
+            {w("提交申诉", "Send")}
+          </Button>
+        </>
+      }
+    >
+      <p className="leading-6 text-slate-700">{w("系统没有发现、但你确实用不了时可以申诉。管理员核实期间，这天的钱不会付给车主；成立就全额退给你。", "Use this when the system missed a problem. The day's money is held until an administrator decides, and goes back to you if you are right.")}</p>
+      <textarea className={cn(field, "h-28 w-full py-2 leading-6")} maxLength={500} aria-label={w("说明", "Description")} placeholder={w("几点、报什么错", "When it happened and what the error said")} value={reason} onChange={(event) => setReason(event.target.value)} />
+      {task.error ? <Alert status="danger">{task.error}</Alert> : null}
+    </Dialog>
+  );
+}

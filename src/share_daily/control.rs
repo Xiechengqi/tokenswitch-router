@@ -252,7 +252,7 @@ pub(super) fn unhealed(c: &Connection, ts: i64) -> Result<Vec<String>> {
         "SELECT s.id FROM share_daily_subscriptions s
          JOIN share_control_operations o ON o.id=(SELECT id FROM share_control_operations
             WHERE subscription_id=s.id ORDER BY share_sequence DESC LIMIT 1)
-         WHERE s.status IN ('active','renewal_due','closing') AND o.status='rejected'
+         WHERE s.status IN ('active','renewing','closing') AND o.status='rejected'
            AND julianday(o.updated_at)<=julianday(?1)
            AND NOT EXISTS(SELECT 1 FROM share_daily_lots l WHERE l.subscription_id=s.id AND l.status='pending')
          LIMIT 50",
@@ -265,7 +265,7 @@ pub(super) fn heal(c: &Connection, subscription: &str, ts: i64) -> Result<()> {
     let s = sub(c, subscription)?;
     match s.status.as_str() {
         "active" if !s.trial => queue(c, &s, Purpose::Restore, s.current, None, ts).map(drop),
-        "closing" | "renewal_due" => queue(c, &s, Purpose::Revoke, 0, None, ts).map(drop),
+        "closing" | "renewing" => queue(c, &s, Purpose::Revoke, 0, None, ts).map(drop),
         _ => Ok(()),
     }
 }

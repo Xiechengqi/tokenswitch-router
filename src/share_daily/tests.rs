@@ -646,7 +646,7 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
         let end = T + 30 * DAY_MS;
         pass(&c, T + 29 * DAY_MS);
         pass(&c, end);
-        assert_eq!(status(&c, &id), "renewal_due");
+        assert_eq!(status(&c, &id), "renewing");
         assert_eq!(client(&c, true, end), ["revoke"]);
         assert_eq!(
             code(orders::quote(&c, &ann, &offer, 300, false, end)),
@@ -663,7 +663,7 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
             assert_eq!(wallet_of(&c, "cat"), (150 * USD - 2 * MONTH, 0));
         } else {
             pass(&c, end + 23 * HOUR_MS);
-            assert_eq!(status(&c, &id), "renewal_due");
+            assert_eq!(status(&c, &id), "renewing");
             pass(&c, end + 24 * HOUR_MS);
             assert_eq!(sub(&c, &id).unwrap().end_reason.as_deref(), Some("balance"));
             assert_eq!(wallet_of(&c, "cat"), (50 * USD - MONTH, 0));
@@ -1010,4 +1010,36 @@ fn an_offer_is_open_to_everybody_the_seller_has_not_turned_away() {
     )
     .unwrap();
     assert_eq!(blocked(&bob), "not_for_you");
+}
+
+#[test]
+fn the_shop_shows_the_sold_parts_and_seven_days_of_uptime() {
+    let (c, offer) = market();
+    let bought = |who: &str, daily: i64, ts: i64| {
+        let who = buyer(who);
+        let quote = atomic(&c, |c| orders::quote(c, &who, &offer, daily, false, ts)).unwrap();
+        atomic(&c, |c| orders::purchase(c, &who, &quote.id, &quote.id, ts)).unwrap()
+    };
+    bought("ann", 60, T);
+    bought("bob", 30, T + 1);
+    let later = T + 3 * DAY_MS;
+    alive(&c, later);
+    down(&c, later - 12 * HOUR_MS, Some(later - 6 * HOUR_MS));
+    let item = views::catalog(&c, None, 30, None, later).unwrap()["items"][0].clone();
+    assert_eq!(item["soldParts"], json!([60, 30]));
+    assert_eq!(item["availableDailyUsd"], 210);
+    assert_eq!(
+        item["uptimeDays"],
+        json!([null, null, null, null, 1000, 1000, 750])
+    );
+    assert_eq!(item["providerIdentity"]["category"], "unknown");
+}
+
+#[test]
+fn new_seats_stop_while_daily_quota_is_on_sale() {
+    let (c, _) = market();
+    assert_eq!(code(ensure_seats_open_tx(&c)), "SHARE_SEATS_RETIRED");
+    c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+        .unwrap();
+    ensure_seats_open_tx(&c).unwrap();
 }

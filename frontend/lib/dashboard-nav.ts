@@ -309,13 +309,23 @@ export function shareMarketTenantHref(subscriptionId?: string) {
   return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, params);
 }
 
+/** Daily quota in the Share Market: a buyer's subscription or the seller's listings. */
+export function shareDailyHref(view: "mine" | "selling", subscriptionId?: string) {
+  const params = new URLSearchParams({ view });
+  if (subscriptionId && view === "mine") params.set("daily", subscriptionId);
+  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, params);
+}
+
 /** Deep-link into Share Market, optionally selecting a workspace and focusing a share. */
 export function shareMarketHref(options?: {
   workspace?: ShareMarketWorkspaceParam;
   shareId?: string;
   providerId?: string;
+  /** The seat pages, which daily quota has replaced. */
+  seats?: boolean;
 }) {
   const params = new URLSearchParams();
+  if (options?.seats) params.set("legacy", "1");
   if (options?.workspace) {
     params.set("view", options.workspace);
   }

@@ -1,7 +1,50 @@
 "use client";
 
+import { Alert } from "@heroui/react";
+import { useSearchParams } from "next/navigation";
+import * as React from "react";
+import { useAuth } from "@/components/auth/auth-provider";
+import { PageSkeleton } from "@/components/common/page-skeleton";
 import { ShareMarketWorkspace } from "@/components/dashboard/share-market/share-market-workspace";
+import { useDaily, useWords } from "@/components/market/daily/common";
+import type { Catalog } from "@/components/market/daily/model";
+import { isSeatLink } from "@/components/market/daily/route";
+import { DailyMarket } from "@/components/market/daily/workspace";
+import { useLoginContextKey } from "@/lib/use-login-context";
 
+/** Daily quota once it is on sale, seats until then and for whoever still has
+ * one. An administrator reaches the new pages before the switch is on. */
 export function ShareMarketPage() {
-  return <ShareMarketWorkspace />;
+  const w = useWords();
+  const { session, loading } = useAuth();
+  const actor = useLoginContextKey();
+  const params = new URLSearchParams(useSearchParams().toString());
+  const [version, refresh] = React.useReducer((n: number) => n + 1, 0);
+  const catalog = useDaily<Catalog>(loading ? null : "catalog", version, 20_000);
+  const seats = isSeatLink(params);
+  const selling = !!catalog.data?.policy.salesEnabled;
+  const owner = !!session?.authenticated && !!session.isAdmin;
+  if (!seats && (loading || (!catalog.data && !catalog.error))) return <PageSkeleton />;
+  if (!seats && (selling || (owner && params.get("view") === "manage")))
+    return <DailyMarket key={actor} catalog={{ ...catalog, refresh }} params={params} />;
+  return (
+    <>
+      {selling ? (
+        <div className="mx-auto mb-4 w-full max-w-7xl px-1">
+          <Alert status="default">
+            {w("这里只保留还没到期的旧车位。", "Only seats that are still running are kept here.")}{" "}
+            <a className="font-medium underline" href="/share-market/">{w("去新的 Share 市场", "Go to the Share Market")}</a>
+          </Alert>
+        </div>
+      ) : owner && catalog.data ? (
+        <div className="mx-auto mb-4 w-full max-w-7xl px-1">
+          <Alert status="default">
+            {w("按每日额度购买的新 Share 市场已就绪，还没有开启。", "The new market for daily quota is ready but not switched on.")}{" "}
+            <a className="font-medium underline" href="/share-market/?view=manage">{w("查看并开启", "Review and switch on")}</a>
+          </Alert>
+        </div>
+      ) : null}
+      <ShareMarketWorkspace />
+    </>
+  );
 }

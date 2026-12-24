@@ -19,6 +19,7 @@
     "test:share-market": "tsx --test components/dashboard/share-market/rental-quota-utils.test.ts lib/share-catalog.test.ts lib/provider-presentation.test.ts components/dashboard/share-market/buyer-catalog-utils.test.ts lib/share-checkout.test.ts lib/share-termination.test.ts lib/share-control-progress.test.ts lib/market-trial-policy.test.ts components/dashboard/share-market/owner-workspace-utils.test.ts components/dashboard/share-market/market-share-identity.test.ts components/dashboard/share-market/subscription-utils.test.ts components/dashboard/share-market/seat-quota.test.ts lib/share-seat-terms.test.ts lib/agent-client-compatibility.test.ts",
     "test:token-units": "tsx --test lib/token-units.test.ts",
     "test:token-market": "tsx --test components/market/token/*.test.ts",
+    "test:share-daily": "tsx --test components/market/daily/*.test.ts",
     "test:token-market-browser": "node scripts/token-market-browser-test.mjs",
     "test:usd-micros": "tsx --test lib/usd-micros.test.ts",
     "test:market-wallet": "tsx --test lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts",

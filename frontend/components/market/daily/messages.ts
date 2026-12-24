@@ -1,0 +1,159 @@
+/* What went wrong or why something is not possible, in one plain sentence. */
+import { ApiError } from "@/lib/api";
+import { duration, HOUR, money, type Words } from "./model";
+
+/** Why the Share cannot be used or sold. The server's word for it is stable. */
+export function shareReason(reason: string | null | undefined, w: Words) {
+  switch (reason) {
+    case "share_offline":
+      return w("暂时离线", "Offline right now");
+    case "outage":
+    case "model_unavailable":
+      return w("正在中断，恢复后可买", "Down right now");
+    case "runtime_stale":
+      return w("正在同步状态，稍后再试", "Syncing its status");
+    case "share_inactive":
+    case "share_expired":
+    case "share_expiry_invalid":
+    case "share_missing":
+    case "share_changed":
+      return w("这个 Share 已停用或变更", "This Share is inactive or has changed");
+    case "share_tokens_exhausted":
+      return w("这个 Share 的总用量已用完", "This Share has used up its own token limit");
+    case "client_upgrade_required":
+    case "share_contract_upgrade_required":
+    case "contract_incompatible":
+      return w("需要先升级 Client", "The Client must be updated first");
+    case "pricing_unavailable":
+      return w("Client 还没有同步平台价格，稍后再试", "The Client has not synced platform prices yet");
+    case "no_priced_model":
+      return w("它的模型都没有平台价格，算不出用量", "None of its models has a platform price");
+    case "free_access":
+      return w("已对所有人免费开放，先关闭免费访问", "It is open to everyone for free; turn that off first");
+    case "seat_listing":
+      return w("还有旧车位在租或在售，先下架", "It still has seats listed or rented");
+    case "client_lease":
+      return w("所在的 Client 已出租", "Its Client is rented out");
+    case "token_market":
+      return w("正在 Token 市场接单，先停止", "It is selling on Token Market; stop that first");
+    case "required_app_disabled":
+      return w("没有开启对应的 Agent", "The matching agent is turned off");
+    case "not_for_you":
+      return w("车主没有对你开放", "The seller has not opened it to you");
+    default:
+      return w("暂时不能用", "Not available right now");
+  }
+}
+
+export function endReason(reason: string | null, w: Words) {
+  switch (reason) {
+    case "cancelled":
+      return w("你取消了续订", "You cancelled");
+    case "seller_declined":
+      return w("车主不再续订", "The seller did not renew");
+    case "offer_closed":
+      return w("车主下架了", "The seller closed the listing");
+    case "price_not_confirmed":
+      return w("没有确认新价格", "The new price was not confirmed");
+    case "balance":
+      return w("余额不足，没有续上", "The balance was too low to renew");
+    case "unavailable":
+      return w("一直不可用，没有续上", "It stayed down");
+    case "exit":
+      return w("你提前退出了", "You left early");
+    case "trial_over":
+      return w("试用时间到了", "The trial time is over");
+    case "trial_spent":
+      return w("试用额度用完了", "The trial quota is used up");
+    case "purchased":
+      return w("已转为正式订阅", "Became a subscription");
+    case "client_silent":
+      return w("车主的 Client 没有响应，没有扣款", "The seller's Client did not answer; nothing was charged");
+    case "trial_failed":
+      return w("没有开通，试用次数已还给你", "It did not start; you can try again");
+    default:
+      return w("已结束", "Ended");
+  }
+}
+
+export function explain(reason: unknown, w: Words): string {
+  if (!(reason instanceof ApiError))
+    return reason instanceof Error && reason.name === "AuthError"
+      ? w("登录已过期，请重新登录", "Please sign in again")
+      : w("网络不通，稍后再试", "The network failed. Try again.");
+  const { details = {}, code } = reason;
+  const dollars = (key: string) => "$" + String(details[key] ?? "");
+  switch (code) {
+    case "DAILY_SALES_DISABLED":
+      return w("销售还没有开启", "Sales are not open yet");
+    case "DAILY_QUOTE_STALE":
+    case "DAILY_REVISION_CHANGED":
+      return w("内容刚刚变了，请再看一眼后重试", "Something just changed. Check it and try again.");
+    case "DAILY_CHANGE_PENDING":
+      return w("上一次改动还在等车主的 Client 确认，稍后再试", "An earlier change is still waiting for the seller's Client");
+    case "DAILY_OFFER_CLOSED":
+      return w("车主已经暂停或下架", "The seller has paused or closed this listing");
+    case "DAILY_OWN_SHARE":
+      return w("不能买自己的 Share", "You cannot buy your own Share");
+    case "DAILY_NOT_FOR_THIS_BUYER":
+      return w("车主没有对你开放", "The seller has not opened it to you");
+    case "DAILY_ALREADY_HAS_ACCESS":
+      return w("你已经能用这个 Share，不用再买", "You already have access to this Share");
+    case "DAILY_ALREADY_SUBSCRIBED":
+      return w("你已经订阅了它，请在“我的订阅”里加额度", "You already subscribe to it; add quota under My subscriptions");
+    case "DAILY_QUOTA_INVALID":
+      return w("额度要是 $5 的倍数，并且不低于最低购买", "The quota must be a multiple of $5 and not below the minimum");
+    case "DAILY_CAPACITY_CHANGED":
+      return w(`只剩 ${dollars("availableDailyUsd")}/天，请改小一点`, `Only ${dollars("availableDailyUsd")} a day is left`);
+    case "DAILY_REMAINDER_TOO_SMALL":
+      return w("这样买会剩下一小块没人能买，请换个额度", "This would leave a rest nobody can buy; pick another amount");
+    case "DAILY_BUYERS_FULL":
+      return w("买家已满", "It has all the buyers it can take");
+    case "DAILY_NOT_ACTIVE":
+      return w("订阅现在不能改", "The subscription cannot be changed right now");
+    case "DAILY_TRIAL_USED":
+      return w("你已经试用过这个 Share", "You have already tried this Share");
+    case "DAILY_TRIAL_OFF":
+      return w("车主没有开放试用", "The seller offers no trial");
+    case "DAILY_TRIAL_BUSY":
+      return w("试用的人太多，稍后再来", "Trials are taken for now; come back later");
+    case "DAILY_DECLINE_TOO_LATE":
+      return w("离到期不足 72 小时，这一次会照常续订", "Less than 72 hours are left; this renewal goes ahead");
+    case "DAILY_EXIT_NOT_ALLOWED":
+      return w(
+        `连续或 7 天内累计 ${duration(Number(details.requiredMs ?? 48 * HOUR), w)}用不了才能提前退出`,
+        "You can leave early after 48 hours of downtime",
+      );
+    case "DAILY_NO_PRICED_MODEL":
+      return shareReason("no_priced_model", w);
+    case "DAILY_OFFER_EXISTS":
+      return w("这个 Share 已经在售", "This Share is already on sale");
+    case "DAILY_SHARE_NOT_SELLABLE":
+    case "DAILY_SHARE_UNAVAILABLE":
+      return shareReason(String(details.reason ?? ""), w);
+    case "DAILY_TERMS_INVALID":
+      return w("请检查每天总额、最低购买和折扣", "Check the daily total, the minimum and the discount");
+    case "DAILY_POLICY_INVALID":
+      return w("有一项超出允许范围", "A setting is outside its allowed range");
+    case "DAILY_CLAIM_EXISTS":
+      return w("这一天已经申诉过了", "This day was already disputed");
+    case "DAILY_CLAIMS_FULL":
+      return w("还有申诉没处理完，等有结果再提交", "Wait until your open claims are decided");
+    case "DAILY_CLAIM_REASON":
+      return w("请写清楚问题，至少 5 个字", "Describe the problem in at least 5 characters");
+    case "DAILY_CLAIM_DECIDED":
+      return w("这条申诉已经处理过了", "This claim was already decided");
+    case "MARKET_WALLET_REQUIRED":
+      return w(
+        `余额还差 ${money(String(details.shortfallUnits ?? 0))}`,
+        `The balance is ${money(String(details.shortfallUnits ?? 0))} short`,
+      );
+    case "MARKET_FINANCE_HOLD":
+      return w("账目正在核对，暂时不能操作", "The books are being checked; try again later");
+  }
+  if (code?.startsWith("DAILY_CLAIM")) return w("这一天不能申诉了", "This day can no longer be disputed");
+  if (reason.status === 401) return w("请先登录", "Please sign in");
+  if (reason.status === 404) return w("找不到，可能已经删除", "Not found; it may have been removed");
+  if (reason.status >= 500) return w("服务暂时不可用，稍后再试", "The service is unavailable. Try again later.");
+  return reason.message;
+}

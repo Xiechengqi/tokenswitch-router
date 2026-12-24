@@ -320,6 +320,24 @@ pub(super) fn uptime(
     Ok(Some(1000 - (down * 1000 + (ts - from) / 2) / (ts - from)))
 }
 
+/// The same week in seven parts of 24 hours, oldest first.
+pub(super) fn uptime_days(
+    c: &Connection,
+    share: &str,
+    watched_since: i64,
+    ts: i64,
+) -> Result<Vec<Option<i64>>> {
+    let spans = spans(c, share, ts - WEEK_MS)?;
+    Ok((0..7)
+        .map(|part| {
+            let to = ts - (6 - part) * DAY_MS;
+            let from = watched_since.max(to - DAY_MS);
+            let all = to - from;
+            (all >= HOUR_MS).then(|| 1000 - (down_ms(&spans, from, to) * 1000 + all / 2) / all)
+        })
+        .collect())
+}
+
 /// Tells the buyer once that leaving is possible, and again after a recovery
 /// if it happens another time.
 pub(super) fn notice(c: &Connection, id: &str, ts: i64) -> Result<()> {

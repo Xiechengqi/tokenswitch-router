@@ -1,0 +1,329 @@
+"use client";
+
+import * as React from "react";
+import { Check, Minus, Plus } from "lucide-react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
+import { useWords } from "@/components/market/token/common";
+import { priceBadge } from "@/components/market/token/pricing";
+import { ApiError, parseJson } from "@/lib/api";
+import { authFetch, readAuthState } from "@/lib/auth";
+import { cn } from "@/lib/utils";
+import { explain } from "./messages";
+import { percent, planName, STEP, type Offered } from "./model";
+
+export { useWords };
+export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
+
+export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
+  return parseJson<T>(
+    await authFetch(
+      path.startsWith("admin") ? "/v1/admin/share-daily" + path.slice(5) : "/v1/share-daily/" + path,
+      {
+        method,
+        signal,
+        cache: "no-store",
+        ...(data === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(data) }),
+      },
+      readAuthState(),
+    ),
+  );
+}
+
+/** Keeps the last answer while a newer one is on its way, and after a failed
+ * refresh. Access that was taken away clears it. */
+export function useDaily<T>(path: string | null, version = 0, pollMs = 0) {
+  const w = useWords();
+  const words = React.useRef(w);
+  words.current = w;
+  const [record, set] = React.useState<{ path: string; data?: T; error?: string; loading: boolean }>();
+  React.useEffect(() => {
+    if (!path) return;
+    const controller = new AbortController();
+    let running = false;
+    const load = async () => {
+      if (running) return;
+      running = true;
+      set((old) => ({ path, data: old?.path === path ? old.data : undefined, loading: true }));
+      try {
+        const data = await daily<T>(path, "GET", undefined, controller.signal);
+        if (!controller.signal.aborted) set({ path, data, loading: false });
+      } catch (reason) {
+        const denied = reason instanceof ApiError && [401, 403, 404].includes(reason.status);
+        if (!controller.signal.aborted)
+          set((old) => ({
+            path,
+            data: !denied && old?.path === path ? old.data : undefined,
+            error: explain(reason, words.current),
+            loading: false,
+          }));
+      } finally {
+        running = false;
+      }
+    };
+    void load();
+    const refresh = () => {
+      if (!document.hidden) void load();
+    };
+    const timer = pollMs ? setInterval(refresh, pollMs) : undefined;
+    if (pollMs) document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      controller.abort();
+    };
+  }, [path, version, pollMs]);
+  return record?.path === path ? record : { data: undefined, error: undefined, loading: !!path };
+}
+
+/** One write at a time, with its error in the reader's language. */
+export function useTask() {
+  const w = useWords();
+  const [error, setError] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const lock = React.useRef(false);
+  const run = async (task: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await task();
+    } catch (reason) {
+      setError(explain(reason, w));
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
+  return { run, busy, error, clear: () => setError("") };
+}
+
+export function useNow(everyMs = 30_000) {
+  const [now, set] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const timer = setInterval(() => set(Date.now()), everyMs);
+    return () => clearInterval(timer);
+  }, [everyMs]);
+  return now;
+}
+
+/** Days are UTC days. Everybody reads their edges in local time. */
+export function useClock() {
+  const { locale } = useLocaleText();
+  return React.useMemo(() => {
+    const day = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" });
+    const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    return {
+      day: (ms: number) => day.format(ms),
+      time: (ms: number) => time.format(ms),
+      at: (ms: number) => `${day.format(ms)} ${time.format(ms)}`,
+    };
+  }, [locale]);
+}
+
+export const label = "text-sm font-semibold text-slate-900";
+export const sub = "text-xs leading-5 text-slate-600";
+export const card = "min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5";
+export const choice =
+  "inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ";
+export const chosen = "bg-sky-100 font-semibold text-sky-800";
+export const other = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
+
+export function Tag({ tone = "sky", children }: { tone?: "sky" | "ok" | "warn" | "danger" | "idle"; children: React.ReactNode }) {
+  const tones = {
+    sky: "bg-sky-100 text-sky-800",
+    ok: "bg-emerald-50 text-emerald-800",
+    warn: "bg-amber-100 text-amber-900",
+    danger: "bg-rose-50 text-rose-800",
+    idle: "bg-slate-100 text-slate-700",
+  };
+  return (
+    <span className={cn("inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 text-[11px] font-semibold leading-5 tabular-nums", tones[tone])}>
+      {children}
+    </span>
+  );
+}
+/** 28 reads "0.28 折" in Chinese and "97.2% off" in English. */
+export function Discount({ rate }: { rate: number }) {
+  return <Tag>{priceBadge(rate * 1000, useWords())}</Tag>;
+}
+export const discountText = (rate: number, w: ReturnType<typeof useWords>) => priceBadge(rate * 1000, w);
+
+export function Who({ offered, tag, children }: { offered: Offered; tag?: React.ReactNode; children?: React.ReactNode }) {
+  return (
+    <div className="flex min-w-0 items-center gap-3">
+      <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white">
+        <ShareProviderLogo provider={{ providerIdentity: offered.providerIdentity ?? undefined, providerName: offered.providerType }} size={20} />
+      </span>
+      <div className="min-w-0">
+        <p className="flex min-w-0 flex-wrap items-center gap-x-2">
+          <strong className="min-w-0 truncate text-sm font-semibold text-slate-900">{planName(offered)}</strong>
+          {tag}
+        </p>
+        <div className={cn(sub, children ? "[overflow-wrap:anywhere]" : "truncate")}>{children ?? offered.shareName}</div>
+      </div>
+    </div>
+  );
+}
+
+/** The whole block: grey is sold, blue is what you would take, light is left. */
+export function Block({ total, sold, mine = 0, big }: { total: number; sold: number[]; mine?: number; big?: boolean }) {
+  const w = useWords();
+  const taken = sold.reduce((sum, part) => sum + part, 0);
+  const left = Math.max(0, total - taken - mine);
+  const part = (size: number, color: string, key: React.Key) =>
+    size > 0 ? <i key={key} className={cn("h-full min-w-[3px] transition-[flex-grow] duration-200 motion-reduce:transition-none", color)} style={{ flex: `${size} 1 0` }} /> : null;
+  return (
+    <div
+      role="img"
+      aria-label={
+        w(`共 $${total}/天，已售 $${taken}`, `$${total} a day in all, $${taken} sold`) +
+        (mine ? w(`，你选 $${mine}`, `, $${mine} for you`) : "") +
+        w(`，剩 $${left}`, `, $${left} left`)
+      }
+      className={cn("flex w-full gap-0.5 overflow-hidden bg-white", big ? "h-8 rounded-lg" : "h-3.5 rounded")}
+    >
+      {sold.map((size, index) => part(size, "bg-slate-400", index))}
+      {part(mine, "bg-accent", "mine")}
+      {part(left, "border border-slate-300 bg-slate-100", "left")}
+    </div>
+  );
+}
+
+export function Uptime({ days, average }: { days: (number | null)[]; average: number | null }) {
+  const w = useWords();
+  const text = average === null ? w("刚上架", "New") : percent(average);
+  return (
+    <div className="grid gap-1">
+      <div role="img" aria-label={w(`近 7 天可用率 ${text}`, `Uptime over 7 days: ${text}`)} className="flex gap-0.5">
+        {days.map((day, index) => (
+          <i
+            key={index}
+            title={
+              (index === 6 ? w("最近 24 小时", "Last 24 hours") : w(`${6 - index} 天前`, `${6 - index} days ago`)) +
+              ": " +
+              (day === null ? w("还没有数据", "no data yet") : percent(day))
+            }
+            className={cn(
+              "size-3.5 rounded-[3px]",
+              day === null ? "border border-slate-300 bg-white" : day < 900 ? "bg-rose-500" : day < 980 ? "bg-amber-500" : "bg-emerald-500",
+            )}
+          />
+        ))}
+      </div>
+      <span className={cn(sub, "tabular-nums")}>{text}</span>
+    </div>
+  );
+}
+
+/** Type it, step it, or use the arrow keys. `options` limits it to what can
+ * really be chosen; without it any multiple of the step between the ends is. */
+export function Stepper({
+  id,
+  name,
+  value,
+  onChange,
+  min = STEP,
+  max = 100_000,
+  options,
+  size = "md",
+}: {
+  id: string;
+  name: string;
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  options?: number[];
+  size?: "sm" | "md";
+}) {
+  const w = useWords();
+  const [text, setText] = React.useState(String(value));
+  React.useEffect(() => setText(String(value)), [value]);
+  const low = options ? (options[0] ?? value) : min;
+  const high = options ? (options.at(-1) ?? value) : max;
+  const snap = (wanted: number) =>
+    options
+      ? options.reduce((best, option) => (Math.abs(option - wanted) < Math.abs(best - wanted) ? option : best), low)
+      : Math.min(high, Math.max(low, Math.round(wanted / STEP) * STEP));
+  const step = (by: 1 | -1) => {
+    if (!options) return onChange(Math.min(high, Math.max(low, value + by * STEP)));
+    const next = by > 0 ? options.find((option) => option > value) : options.filter((option) => option < value).at(-1);
+    if (next !== undefined) onChange(next);
+  };
+  const commit = () => {
+    const next = snap(Number(text) || 0);
+    setText(String(next));
+    if (next !== value) onChange(next);
+  };
+  const button =
+    "grid h-full shrink-0 place-items-center rounded-md text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:text-slate-300 disabled:hover:bg-transparent " +
+    (size === "sm" ? "w-9" : "w-11");
+  return (
+    <div
+      role="group"
+      aria-label={name}
+      className={cn(
+        "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400",
+        size === "sm" ? "h-10" : "h-12",
+      )}
+    >
+      <button type="button" className={button} aria-label={w("减少", "Less")} disabled={value <= low} onClick={() => step(-1)}>
+        <Minus aria-hidden className="size-4" />
+      </button>
+      <label htmlFor={id} className={cn("flex min-w-0 cursor-text items-baseline justify-center font-semibold tabular-nums text-slate-900", size === "sm" ? "px-1 text-base" : "px-2 text-2xl")}>
+        <span className="sr-only">{name}</span>$
+        <input
+          id={id}
+          inputMode="numeric"
+          autoComplete="off"
+          className="rounded bg-transparent text-left font-semibold tabular-nums"
+          style={{ width: `${Math.max(2, text.length) + 0.4}ch` }}
+          value={text}
+          onChange={(event) => setText(event.target.value.replace(/\D/g, "").slice(0, 6))}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              commit();
+            } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              event.preventDefault();
+              step(event.key === "ArrowUp" ? 1 : -1);
+            }
+          }}
+        />
+        <span className="ml-1 text-xs font-normal text-slate-600">{w("/天", "/day")}</span>
+      </label>
+      <button type="button" className={button} aria-label={w("增加", "More")} disabled={value >= high} onClick={() => step(1)}>
+        <Plus aria-hidden className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+export function Points({ children }: { children: React.ReactNode[] }) {
+  return (
+    <ul className="grid gap-1.5 text-sm leading-6 text-slate-700">
+      {children.map((point, index) => (
+        <li key={index} className="flex gap-2">
+          <Check aria-hidden className="mt-1 size-4 shrink-0 text-emerald-700" />
+          <span className="min-w-0">{point}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function Facts({ rows }: { rows: [React.ReactNode, React.ReactNode][] }) {
+  return (
+    <dl className="grid gap-1.5 text-sm">
+      {rows.map(([name, value], index) => (
+        <div key={index} className="flex items-baseline justify-between gap-4">
+          <dt className="shrink-0 text-slate-600">{name}</dt>
+          <dd className="min-w-0 text-right font-medium tabular-nums text-slate-900">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

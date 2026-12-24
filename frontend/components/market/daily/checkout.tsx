@@ -1,0 +1,291 @@
+"use client";
+
+import * as React from "react";
+import { Alert, Button } from "@heroui/react";
+import { Check, Loader2 } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
+import { InPlaceTopup } from "@/components/market/in-place-topup";
+import { Dialog } from "@/components/market/token/common";
+import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
+import { suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { cn } from "@/lib/utils";
+import { Block, daily, discountText, Facts, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { endReason, explain } from "./messages";
+import { choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
+
+const FOOTER = "min-h-11 px-5";
+
+/** Asks for a price whenever the order changes, and drops answers to old
+ * questions. `null` asks for nothing. */
+export function useQuote(path: string | null, body: Record<string, unknown>) {
+  const w = useWords();
+  const words = React.useRef(w);
+  words.current = w;
+  const key = path && JSON.stringify([path, body]);
+  const [version, again] = React.useReducer((n: number) => n + 1, 0);
+  const [state, set] = React.useState<{ key: string; quote?: Quote; error?: string }>();
+  React.useEffect(() => {
+    if (!key) return;
+    const controller = new AbortController();
+    const [to, data] = JSON.parse(key) as [string, unknown];
+    const ask = () =>
+      daily<Quote>(to, "POST", data, controller.signal).then(
+        (quote) => !controller.signal.aborted && set({ key, quote }),
+        (reason) => !controller.signal.aborted && set({ key, error: explain(reason, words.current) }),
+      );
+    const first = setTimeout(() => void ask(), 250);
+    // A quote is good for five minutes.
+    const renew = setInterval(() => void ask(), 240_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(renew);
+      controller.abort();
+    };
+  }, [key, version]);
+  const current = state && state.key === key ? state : undefined;
+  return { quote: current?.quote, error: current?.error, again };
+}
+
+/** The button that pays, or the way to the money that is missing. */
+export function usePayment(quote: Quote | undefined, again: () => void) {
+  const { session } = useAuth();
+  const [topup, setTopup] = React.useState(false);
+  const short = quote ? BigInt(quote.funding.shortfallUnits) : 0n;
+  const changed = () => {
+    if (session?.user?.id) notifyMarketBalanceChanged(session.user.id);
+  };
+  return {
+    short,
+    topup,
+    openTopup: () => setTopup(true),
+    closeTopup: () => setTopup(false),
+    funded: () => {
+      setTopup(false);
+      again();
+    },
+    changed,
+  };
+}
+export function TopUp({ quote, purpose, onFunded }: { quote: Quote; purpose: string; onFunded: () => void }) {
+  const needed = BigInt(quote.funding.availableUnits) + BigInt(quote.funding.shortfallUnits);
+  return (
+    <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} suggestedAmount={suggestedTopupAmount(quote.funding.shortfallUnits)} idPrefix="daily-topup" onFunded={onFunded} />
+  );
+}
+export function Balance({ quote, amount }: { quote?: Quote; amount: bigint }) {
+  const w = useWords();
+  if (!quote) return <p className={cn(sub, "min-h-5")}>{w("正在核对余额…", "Checking your balance…")}</p>;
+  const available = BigInt(quote.funding.availableUnits);
+  const short = BigInt(quote.funding.shortfallUnits);
+  return (
+    <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
+      <span>{w("钱包余额", "Balance")} {money(available)}</span>
+      {short > 0n ? (
+        <strong className="font-semibold text-rose-700">{w(`还差 ${money(short)}`, `${money(short)} short`)}</strong>
+      ) : (
+        <span>{w(`付款后剩 ${money(available - amount)}`, `${money(available - amount)} after paying`)}</span>
+      )}
+    </p>
+  );
+}
+
+export function Buy({ item, wanted, close, done }: { item: Item; wanted: number; close: () => void; done: (id: string) => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const now = useNow();
+  const options = choices(item);
+  const [amount, setAmount] = React.useState(() => nearest(options, wanted) ?? wanted);
+  const left = nextReset(now) - now;
+  const [today, setToday] = React.useState(left > 6 * HOUR);
+  const { quote, error, again } = useQuote(options.length ? "quotes" : null, { offerId: item.id, dailyUsd: amount, start: today ? "now" : "next" });
+  const pay = usePayment(quote, again);
+  const task = useTask();
+  const [ordered, setOrdered] = React.useState("");
+  // The same order retried after a lost answer must not become a second one.
+  const requestKey = React.useRef({ quote: "", key: "" });
+  const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
+  const rate = quote?.rateMilli ?? item.rateMilli;
+  const title = w(`购买 ${planName(item)}`, `Buy ${planName(item)}`);
+
+  if (ordered) return <Progress id={ordered} amount={total} close={() => done(ordered)} />;
+  if (pay.topup && quote)
+    return (
+      <Dialog title={title} close={close} footer={<Button variant="outline" className={FOOTER} onPress={pay.closeTopup}>{w("返回订单", "Back")}</Button>}>
+        <TopUp quote={quote} purpose={w(`这笔订单还差 ${money(pay.short)}`, `This order is ${money(pay.short)} short`)} onFunded={pay.funded} />
+      </Dialog>
+    );
+  const order = () =>
+    task.run(async () => {
+      if (!quote) return;
+      if (requestKey.current.quote !== quote.id) requestKey.current = { quote: quote.id, key: crypto.randomUUID() };
+      try {
+        const made = await daily<Subscription>("subscriptions", "POST", { quoteId: quote.id, requestKey: requestKey.current.key });
+        pay.changed();
+        setOrdered(made.id);
+      } catch (reason) {
+        again();
+        throw reason;
+      }
+    });
+  const starts: [boolean, string, string][] = [
+    [true, w("现在开始", "Start now"), w(`今天算第 1 天，还能用 ${duration(left, w)}`, `Today is day 1, ${duration(left, w)} left`)],
+    [false, w("下次重置时开始", "Start at the next reset"), w(`${clock.at(nextReset(now))} 起，满 30 个整天`, `From ${clock.at(nextReset(now))}, 30 full days`)],
+  ];
+  return (
+    <Dialog
+      title={title}
+      subtitle={item.shareName}
+      close={close}
+      footer={
+        <>
+          <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
+          {pay.short > 0n ? (
+            <Button variant="primary" className={FOOTER} onPress={pay.openTopup}>{w(`充值 ${money(pay.short)}`, `Add ${money(pay.short)}`)}</Button>
+          ) : (
+            <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy} onPress={() => void order()}>
+              {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
+              {w(`支付 ${money(total)}`, `Pay ${money(total)}`)}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="grid gap-2">
+        <p className={label}>{w("每日额度", "Daily quota")}</p>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Stepper id="daily-buy" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} options={options} onChange={setAmount} />
+          <span className={cn(sub, "tabular-nums")}>
+            {quote ? w(`最多 ${quote.parallelLimit} 个请求同时进行`, `Up to ${quote.parallelLimit} requests at once`) : null}
+            <br />
+            {w(`这个订阅可买 $${options[0]}～$${options.at(-1)}`, `$${options[0]} to $${options.at(-1)} available`)}
+          </span>
+        </div>
+        <Block total={item.totalDailyUsd} sold={item.soldParts} mine={amount} />
+      </div>
+      <fieldset className="grid gap-2">
+        <legend className={cn(label, "mb-2")}>{w("什么时候开始", "When to start")}</legend>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {starts.map(([value, name, hint]) => (
+            <label key={String(value)} className={cn("grid cursor-pointer gap-0.5 rounded-lg border px-3 py-2.5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring", today === value ? "border-sky-300 bg-sky-50" : "border-input bg-white hover:border-slate-400")}>
+              <input type="radio" name="daily-start" className="sr-only" checked={today === value} onChange={() => setToday(value)} />
+              <span className="text-sm font-semibold text-slate-900">{name}</span>
+              <span className={sub}>{hint}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
+        <Facts
+          rows={[
+            [`$${amount}${w("/天", "/day")} × ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
+            [w("天数", "Days"), "× " + PERIOD],
+            [<span key="t" className="font-semibold text-slate-900">{w("一次付清", "Pay once")}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
+          ]}
+        />
+        <Balance quote={quote} amount={total} />
+      </div>
+      <Points>
+        {[
+          w("用不了的时间，按没用完的额度自动退款，每天结算。", "Downtime is refunded automatically for the quota you did not use, day by day."),
+          w("连续 48 小时，或 7 天内累计 48 小时用不了，可以退掉剩余天数。", "After 48 hours of downtime, in a row or within 7 days, you can leave and get the remaining days back."),
+          w("到期自动续订，涨价要你确认。随时可以扩容、缩容或取消。", "It renews by itself; a higher price needs your consent. Grow, shrink or cancel at any time."),
+        ]}
+      </Points>
+      {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}
+    </Dialog>
+  );
+}
+
+/** From reservation to access. Closing it changes nothing: the order goes on. */
+export function Progress({ id, amount, trial, close }: { id: string; amount?: bigint; trial?: boolean; close: () => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const { session } = useAuth();
+  const [settled, settle] = React.useState(false);
+  const { data } = useDaily<Detail>("me/subscriptions/" + id, 0, settled ? 0 : 2000);
+  const scheduled = !!data?.pending?.scheduled;
+  const failed = !!data && (data.status === "closing" || data.status === "ended");
+  const running = data?.status === "active" && !data.pending;
+  const over = scheduled || failed || running;
+  const actor = session?.user?.id;
+  React.useEffect(() => {
+    if (!over) return;
+    settle(true);
+    if (actor) notifyMarketBalanceChanged(actor);
+  }, [over, actor]);
+  const steps = trial
+    ? [w("申请试用", "Ask for a trial"), w("等待车主的 Client 确认", "Wait for the seller's Client"), w("开放额度", "Open the quota")]
+    : [w(`冻结 ${money(amount ?? 0n)}`, `Reserve ${money(amount ?? 0n)}`), w("等待车主的 Client 确认", "Wait for the seller's Client"), w("扣款并开放额度", "Charge and open the quota")];
+  const at = running ? 3 : 1;
+  const title = failed ? w("没有开通", "It did not start") : running ? w("已生效", "It is ready") : scheduled ? w("已预订", "Reserved") : w("正在开通", "Starting");
+  return (
+    <Dialog
+      title={title}
+      close={close}
+      footer={<Button variant="primary" className={FOOTER} onPress={close}>{over ? w("查看我的订阅", "My subscriptions") : w("先关掉，稍后再看", "Close; it goes on")}</Button>}
+    >
+      {scheduled ? (
+        <p className="leading-6 text-slate-700">
+          {w(
+            `${clock.at(data!.pending!.firstDay * DAY)} 开始。钱已冻结，到时候车主的 Client 确认后才扣款。`,
+            `It starts ${clock.at(data!.pending!.firstDay * DAY)}. The money is reserved and only charged once the seller's Client confirms.`,
+          )}
+        </p>
+      ) : failed ? (
+        <Alert status="warning">{trial ? endReason("trial_failed", w) : w("车主的 Client 没有确认，没有扣款，冻结的钱已退回。", "The seller's Client did not confirm. Nothing was charged and the money is free again.")}</Alert>
+      ) : (
+        <ol aria-live="polite" className="grid gap-3">
+          {steps.map((step, index) => (
+            <li key={index} className={cn("flex gap-3", index > at ? "text-slate-500" : "text-slate-900")}>
+              <span aria-hidden className={cn("grid size-6 shrink-0 place-items-center rounded-full border", index < at ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-300 bg-white")}>
+                {index < at ? <Check className="size-3.5" /> : index === at ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
+              </span>
+              <span className="leading-6">
+                {step}
+                {index === 1 && at === 1 && !trial ? <span className={cn(sub, "block")}>{w("一般几秒钟。对方没确认就不扣款，冻结的钱会退回。", "Usually seconds. Without a confirmation nothing is charged.")}</span> : null}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </Dialog>
+  );
+}
+
+export function Trial({ item, policy, close, done }: { item: Item; policy: Policy; close: () => void; done: () => void }) {
+  const w = useWords();
+  const task = useTask();
+  const [started, setStarted] = React.useState("");
+  if (started) return <Progress trial id={started} close={done} />;
+  const amount = "$" + policy.trialUsdMicros / 1_000_000;
+  return (
+    <Dialog
+      title={w(`试用 ${planName(item)}`, `Try ${planName(item)}`)}
+      subtitle={item.shareName}
+      close={close}
+      footer={
+        <>
+          <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
+          <Button
+            variant="primary"
+            className={FOOTER}
+            isDisabled={task.busy}
+            onPress={() => void task.run(async () => setStarted((await daily<Subscription>("trials", "POST", { offerId: item.id })).id))}
+          >
+            {w("开始试用", "Start the trial")}
+          </Button>
+        </>
+      }
+    >
+      <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
+      <Points>
+        {[
+          w("用完或到时间就停止，不会自动扣款。", "It stops when used up or out of time. Nothing is charged."),
+          w("满意再点“正式购买”。试用不会替你留位置。", "Buy it if you like it. A trial does not keep a place for you."),
+          w("每个车主的同一个 Share 只能试一次。", "One trial per Share."),
+        ]}
+      </Points>
+      {task.error ? <Alert status="danger">{task.error}</Alert> : null}
+    </Dialog>
+  );
+}

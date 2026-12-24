@@ -704,7 +704,7 @@ pub(super) fn activate(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()
     let expected = if lot.expand {
         s.status == "active" && lot.seq == s.seq
     } else {
-        matches!(s.status.as_str(), "pending" | "renewal_due")
+        matches!(s.status.as_str(), "pending" | "renewing")
     };
     if !expected || days < 1 {
         return fail(c, s, lot, "period_over", ts);
@@ -932,7 +932,7 @@ pub(super) fn set_next(
     if s.revision != revision {
         return Err(changed(&s));
     }
-    if !matches!(s.status.as_str(), "active" | "renewal_due") {
+    if !matches!(s.status.as_str(), "active" | "renewing") {
         return Err(conflict(
             "DAILY_NOT_ACTIVE",
             "This subscription is not running",
@@ -978,7 +978,7 @@ pub(super) fn confirm_renewal(
 ) -> Result<()> {
     let s = owned(c, buyer, subscription)?;
     // The buyer agrees to a number, not to whatever is current on arrival.
-    if s.renewal_rate != Some(rate) || !matches!(s.status.as_str(), "active" | "renewal_due") {
+    if s.renewal_rate != Some(rate) || !matches!(s.status.as_str(), "active" | "renewing") {
         return Err(changed(&s));
     }
     if s.confirmed {

@@ -104,7 +104,7 @@ CREATE TABLE share_daily_subscriptions (
     buyer_email TEXT NOT NULL,
     provider_user_id TEXT NOT NULL,
     entitlement_id TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'renewal_due', 'closing', 'ended')),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'renewing', 'closing', 'ended')),
     -- Quota of the current period. It never falls inside a period.
     current_daily_usd INTEGER NOT NULL DEFAULT 0 CHECK (current_daily_usd >= 0),
     -- NULL follows the current quota, 0 cancels.

@@ -1,8 +1,8 @@
 # 按每日美元额度出售 Share
 
-卖家把一个 Share 的每日美元等值额度整块挂售，买家买其中一份，预付 30 天。代码入口在 `src/share_daily/`、`src/share_market/daily.rs`、`schema/0192_share_daily_quota.sql` 和 Client 的 `src/state/share_value_quota/daily.rs`。
+卖家把一个 Share 的每日美元等值额度整块挂售，买家买其中一份，预付 30 天。代码入口在 `src/share_daily/`、`src/share_market/daily.rs`、`schema/0192_share_daily_quota.sql`、`frontend/components/market/daily/` 和 Client 的 `src/state/share_value_quota/daily.rs`。
 
-默认关闭。Router Owner 通过 `PUT /v1/admin/share-daily/policy` 打开 `salesEnabled` 前，买家看不到商品，也不能挂售或下单。关闭开关只停新单，已有订阅继续履约、续订和结算。
+默认关闭。Router Owner 在“Share 市场 → 管理”（`PUT /v1/admin/share-daily/policy`）打开 `salesEnabled` 前，买家看不到商品，也不能挂售或下单。关闭开关只停新单，已有订阅继续履约、续订和结算。
 
 ## 规则
 
@@ -43,6 +43,24 @@
 
 请求证据只保存在内存，请求路径不写数据库。
 
+## 页面
+
+`/share-market/` 按开关显示不同内容：
+
+| 状态 | 看到的页面 |
+| --- | --- |
+| `salesEnabled` 关闭 | 所有人看到原来的车位市场。管理员多一条提示，可从 `?view=manage` 进入新页面 |
+| `salesEnabled` 打开 | 新的选购、我的订阅、挂售，管理员另有管理页 |
+
+- 开启后不能再新建、增加或重新打开车位，接口返回 `SHARE_SEATS_RETIRED`。已租出的车位按原规则用到结束。
+- 指向车位的旧链接（带 `subscriptionId`、`seatId`、`legacy` 等参数）始终打开原来的页面，判断在 `route.ts` 的 `isSeatLink`。
+- 选购页先选每日额度，再按 30 天总价排序。近 7 天可用率低的商品标“常中断”，排在后面，也不参与“最低价”。
+- 价格在浏览器里按同样的整数公式预览，下单以 `quotes` 返回的金额为准。
+- 价格只展示折扣标签（中文“0.28 折”，英文“97.2% off”），不展示倍率。
+- 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。
+
+选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
+
 ## Client 协作
 
 Router 在心跳中声明 `dailyQuotaV1`。Client 声明支持后才能挂售：
@@ -62,4 +80,4 @@ Router 在心跳中声明 `dailyQuotaV1`。Client 声明支持后才能挂售：
 
 ## 测试
 
-Client 仓库的 `scripts/smoke/daily_quota_scenario.py` 启动真实的 Router、Client 和 SSH 隧道，用 libfaketime 跨过午夜，验证购买、并发、扩容、用尽、结算、故障退款、退出和放款。只能在验收机运行。
+Client 仓库的 `scripts/smoke/daily_quota_scenario.py` 启动真实的 Router、Client 和 SSH 隧道，用 libfaketime 跨过午夜，验证购买、并发、扩容、用尽、结算、故障退款、退出和放款。只能在验收机运行。页面计算和链接判断用 `npm run test:share-daily`。

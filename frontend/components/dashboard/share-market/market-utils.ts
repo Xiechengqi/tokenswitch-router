@@ -33,6 +33,8 @@ export function shareMarketMutationError(reason: unknown, t: MarketTranslate) {
   }
 
   const coded: Partial<Record<string, MessageKey>> = {
+    SHARE_SEATS_RETIRED: "shareMarket.error.seatsRetired",
+    SHARE_SELLS_DAILY_QUOTA: "shareMarket.error.sellsDailyQuota",
 
     DATABASE_UNAVAILABLE: "shareMarket.error.temporarilyUnavailable",
     share_market_client_upgrade_required: "shareMarket.error.clientUpgradeRequired",

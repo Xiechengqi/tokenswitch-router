@@ -94,7 +94,7 @@ function ListingSeatsDetail({ listing }: { listing: ShareMarketListing }) {
       <div className="flex flex-wrap items-center justify-end gap-2">
         {listing.subdomain ? <span className="mr-auto min-w-0 truncate font-mono text-[11px] text-muted-foreground">{listing.subdomain}</span> : null}
         <Link
-          href={shareMarketHref({ workspace: "selling", shareId: listing.shareId })}
+          href={shareMarketHref({ workspace: "selling", shareId: listing.shareId, seats: true })}
           className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-background px-3 text-sm font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t("account.share.manageInMarket")}<ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
@@ -153,7 +153,7 @@ function AccountShareListings({ listings, focusId }: { listings: ShareMarketList
     },
     {
       id: "manage", header: <span className="sr-only">{t("account.market.col.actions")}</span>, minWidth: "sm", className: "w-12",
-      cell: (listing) => <Link href={shareMarketHref({ workspace: "selling", shareId: listing.shareId })} aria-label={`${t("account.share.manageInMarket")} · ${listing.shareName}`} className="inline-flex size-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"><ArrowUpRight className="size-4" aria-hidden /></Link>,
+      cell: (listing) => <Link href={shareMarketHref({ workspace: "selling", shareId: listing.shareId, seats: true })} aria-label={`${t("account.share.manageInMarket")} · ${listing.shareName}`} className="inline-flex size-11 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"><ArrowUpRight className="size-4" aria-hidden /></Link>,
     },
   ];
   return (

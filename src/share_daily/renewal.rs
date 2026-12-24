@@ -246,7 +246,7 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
 fn pause(c: &Connection, s: &Sub, reason: &str, wait: i64, amount: i64, ts: i64) -> Result<()> {
     let deadline = ts + wait;
     c.execute(
-        "UPDATE share_daily_subscriptions SET status='renewal_due',renewal_deadline_ms=?2,
+        "UPDATE share_daily_subscriptions SET status='renewing',renewal_deadline_ms=?2,
          renewal_rate_milli=COALESCE(renewal_rate_milli,(SELECT rate_milli FROM share_daily_offers WHERE id=offer_id)),
          revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, deadline, ts],
@@ -275,7 +275,7 @@ fn pause(c: &Connection, s: &Sub, reason: &str, wait: i64, amount: i64, ts: i64)
 /// One attempt to continue a paused subscription.
 pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
     let s = sub(c, id)?;
-    if s.status != "renewal_due" || open_lot(c, &s.id)?.is_some() {
+    if s.status != "renewing" || open_lot(c, &s.id)?.is_some() {
         return Ok(());
     }
     let o = offer(c, &s.offer)?;

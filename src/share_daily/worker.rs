@@ -66,7 +66,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
         ),
         Job::Resume => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE status='renewal_due' AND ?1>0 LIMIT 500",
+            "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 LIMIT 500",
             ts,
         ),
         // Only Shares with recent trouble, or a notice to take back.

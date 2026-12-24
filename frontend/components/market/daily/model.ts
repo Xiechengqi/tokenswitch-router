@@ -1,0 +1,282 @@
+/* Types of `/v1/share-daily` and the arithmetic the pages repeat locally so a
+ * price moves with the finger. The server prices every order again. */
+import type { PublicProviderIdentity } from "@/lib/types";
+
+export const DAY = 86_400_000;
+export const HOUR = 3_600_000;
+export const STEP = 5;
+export const PERIOD = 30;
+/** Ledger units for one dollar of daily quota at a rate of 0.001, per day. */
+const UNITS = 8_640n;
+const DOLLAR = 8_640_000n;
+
+export type Words = (zh: string, en: string) => string;
+export type Policy = {
+  version: number;
+  salesEnabled: boolean;
+  minDailyUsd: number;
+  maxBuyers: number;
+  maxParallel: number;
+  outageMinutes: number;
+  outageFailures: number;
+  trialUsdMicros: number;
+  trialHours: number;
+};
+export type Offered = {
+  shareName: string | null;
+  appType: string;
+  providerType: string;
+  providerIdentity: PublicProviderIdentity | null;
+  subscriptionLevel: string | null;
+  models: string[];
+};
+/** One row of the shop. */
+export type Item = Offered & {
+  id: string;
+  totalDailyUsd: number;
+  availableDailyUsd: number;
+  soldParts: number[];
+  minDailyUsd: number;
+  rateMilli: number;
+  maxParallel: number;
+  maxBuyers: number;
+  /** Thousandths of the last seven days; null while it is too new to say. */
+  uptimeMilli: number | null;
+  uptimeDays: (number | null)[];
+  steady: boolean;
+  blockedReason: string | null;
+  trial: boolean;
+  own: boolean;
+  subscriptionId: string | null;
+};
+export type Catalog = { policy: Policy; items: Item[] };
+export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
+export type Quote = {
+  id: string;
+  dailyUsd: number;
+  totalDailyUsd: number;
+  rateMilli: number;
+  firstDay: number;
+  days: number;
+  amountUnits: string;
+  parallelLimit: number;
+  expiresMs: number;
+  funding: Funding;
+};
+export type Subscription = Offered & {
+  id: string;
+  kind: "trial" | "paid";
+  status: "pending" | "active" | "renewing" | "closing" | "ended";
+  revision: number;
+  offerId: string;
+  shareId: string;
+  currentDailyUsd: number;
+  nextDailyUsd: number;
+  nextMinDailyUsd: number;
+  lockedRateMilli: number | null;
+  parallelLimit: number;
+  periodStartMs: number | null;
+  periodEndMs: number | null;
+  resetsAtMs: number;
+  usedTodayPicos: string | null;
+  refundedUnits: string;
+  renewal: {
+    rateMilli: number;
+    priced: boolean;
+    amountUnits: string;
+    needsConfirmation: boolean;
+    confirmed: boolean;
+    declined: boolean;
+    deadlineMs: number | null;
+  } | null;
+  pending: {
+    expand: boolean;
+    scheduled: boolean;
+    dailyUsd: number;
+    firstDay: number;
+    amountUnits: string;
+  } | null;
+  expansion: { availableDailyUsd: number; rateMilli: number; days: number } | null;
+  outage: boolean;
+  exit: { allowed: boolean; continuousMs: number; weekMs: number; requiredMs: number } | null;
+  trialEndsMs: number | null;
+  endReason: string | null;
+  createdMs: number;
+  buyerEmail?: string;
+};
+export type Claim = {
+  id: string;
+  day: number;
+  reason: string;
+  openedMs: number;
+  resolution: "refund" | "reject" | null;
+  note: string | null;
+  resolvedMs: number | null;
+};
+export type SettledDay = {
+  day: number;
+  feeUnits: string;
+  refundUnits: string;
+  downSeconds: number;
+  quotaUsd: number;
+  settledUsedPicos: string | null;
+  claimable: boolean;
+  claimableUntilMs: number;
+  disputed: boolean;
+  claimRefunded: boolean;
+};
+export type Detail = Subscription & {
+  lots: {
+    id: string;
+    kind: "base" | "expand";
+    dailyUsd: number;
+    rateMilli: number;
+    firstDay: number;
+    days: number;
+    amountUnits: string;
+    status: string;
+    failure: string | null;
+    createdMs: number;
+  }[];
+  days: SettledDay[];
+  usage: { day: number; usedPicos: string }[];
+  outages: { startedMs: number; endedMs: number | null; reason: string }[];
+  claims: Claim[];
+};
+export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean };
+export type Offer = Offered &
+  Terms & {
+    id: string;
+    shareId: string;
+    status: "active" | "paused" | "closed";
+    revision: number;
+    soldDailyUsd: number;
+    soldParts: number[];
+    availableDailyUsd: number;
+    buyers: number;
+    uptimeMilli: number | null;
+    outage: boolean;
+    refundedUnits: string;
+    creditedUnits: string;
+    escrowUnits: string;
+    subscriptions?: Subscription[];
+  };
+export type Candidate = Offered & {
+  shareId: string;
+  offerId: string | null;
+  blockedReason: string | null;
+  currentIssue: string | null;
+  pricedModels: string[];
+};
+
+export const dayFee = (daily: number, rate: number) => BigInt(daily) * BigInt(rate) * UNITS;
+export const cost = (daily: number, rate: number, days = PERIOD) => dayFee(daily, rate) * BigInt(days);
+
+/** What a period costs is always whole cents. A day can cost less than one. */
+export function money(units: bigint | string | number) {
+  const value = BigInt(units);
+  const size = value < 0n ? -value : value;
+  const sign = value < 0n ? "−" : "";
+  if (size >= DOLLAR || size === 0n) {
+    const cents = (size * 100n) / DOLLAR;
+    return `${sign}$${(cents / 100n).toLocaleString("en-US")}.${String(cents % 100n).padStart(2, "0")}`;
+  }
+  const mills = (size * 1000n) / DOLLAR;
+  if (!mills) return `${sign}<$0.001`;
+  return `${sign}$0.${String(mills).padStart(3, "0").replace(/0$/, "")}`;
+}
+
+/** Quota used, in dollars with two decimals. */
+export const used = (picos: string | null | undefined) => Number(BigInt(picos ?? 0) / 10_000_000_000n) / 100;
+
+export const parallel = (daily: number, max: number) => Math.min(max, 4 + Math.floor(Math.max(0, daily - 15) / 15));
+
+/** Every amount that can be bought. Nothing may be left that is smaller than
+ * the seller's minimum: nobody could buy it. */
+export function choices({ minDailyUsd: min, availableDailyUsd: left }: Pick<Item, "minDailyUsd" | "availableDailyUsd">) {
+  const out: number[] = [];
+  for (let daily = min; daily <= left; daily += STEP) if (daily === left || left - daily >= min) out.push(daily);
+  return out;
+}
+export const nearest = (options: number[], wanted: number) =>
+  options.reduce<number | undefined>(
+    (best, value) => (best === undefined || Math.abs(value - wanted) < Math.abs(best - wanted) ? value : best),
+    undefined,
+  );
+
+/** Reasons that depend on the amount are decided here, so typing another
+ * amount never waits for the server. */
+const BY_AMOUNT = new Set(["buyers_full", "sold_out", "below_minimum", "not_enough", "remainder"]);
+export function refusal(item: Item, wanted: number) {
+  if (item.blockedReason && !BY_AMOUNT.has(item.blockedReason)) return item.blockedReason;
+  const { minDailyUsd: min, availableDailyUsd: left } = item;
+  if (item.soldParts.length >= item.maxBuyers) return "buyers_full";
+  if (left < min) return "sold_out";
+  if (wanted < min) return "below_minimum";
+  if (wanted > left) return "not_enough";
+  if (left !== wanted && left - wanted < min) return "remainder";
+  return null;
+}
+
+export type Sort = "price" | "uptime" | "left";
+/** Cheapest first, but what breaks down often comes last whatever it costs. */
+export function sorted(items: Item[], by: Sort) {
+  const up = (item: Item) => item.uptimeMilli ?? 1000;
+  return [...items].sort((a, b) =>
+    by === "price"
+      ? Number(b.steady) - Number(a.steady) || a.rateMilli - b.rateMilli || up(b) - up(a)
+      : by === "uptime"
+        ? up(b) - up(a) || a.rateMilli - b.rateMilli
+        : b.availableDailyUsd - a.availableDailyUsd || a.rateMilli - b.rateMilli,
+  );
+}
+/** The lowest rate among offers that work, or among all if none does. */
+export function lowest(items: Item[]) {
+  const steady = items.filter((item) => item.steady);
+  return Math.min(...(steady.length ? steady : items).map((item) => item.rateMilli));
+}
+
+/** Buyers look for the product, not for the company behind it. */
+const PRODUCT: Partial<Record<string, string>> = { anthropic: "Claude", openai: "ChatGPT", xai: "Grok", google: "Gemini" };
+type Branded = Pick<Offered, "providerIdentity" | "providerType">;
+export const family = ({ providerIdentity: identity, providerType }: Branded) =>
+  identity && identity.category !== "unknown" ? identity.category : providerType;
+export const familyName = (offered: Branded, label?: string) =>
+  PRODUCT[family(offered)] ?? label ?? offered.providerIdentity?.displayName ?? offered.providerType;
+
+/** `claude_max_20x` and `Claude Max 20x` are the same plan. A bare `plus`
+ * needs the product's name in front. */
+export function planName(offered: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "providerType">) {
+  const level = offered.subscriptionLevel?.trim();
+  if (!level) {
+    const named = offered.providerIdentity;
+    return named && named.category !== "unknown" ? named.displayName : offered.providerType;
+  }
+  const product = PRODUCT[family(offered)];
+  if (/[A-Z ]/.test(level)) return !product || level.toLowerCase().includes(product.toLowerCase()) ? level : `${product} ${level}`;
+  const words = level
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((word) => (/^\d/.test(word) ? word : word[0].toUpperCase() + word.slice(1)));
+  return words.length > 1 ? words.join(" ") : `${familyName(offered)} ${words[0]}`;
+}
+
+/** Hours a day was down, from the outages themselves: today is not settled. */
+export function downOn(outages: Detail["outages"], day: number, now: number) {
+  const from = day * DAY;
+  const to = Math.min(from + DAY, now);
+  return outages.reduce(
+    (sum, o) => sum + Math.max(0, Math.min(o.endedMs ?? now, to) - Math.max(o.startedMs, from)),
+    0,
+  );
+}
+
+export function duration(ms: number, w: Words) {
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return w(`${rest} 分钟`, `${rest} min`);
+  return rest ? w(`${hours} 小时 ${rest} 分`, `${hours} h ${rest} min`) : w(`${hours} 小时`, `${hours} h`);
+}
+export const percent = (milli: number) => (milli / 10).toFixed(1) + "%";
+export const nextReset = (now: number) => (Math.floor(now / DAY) + 1) * DAY;

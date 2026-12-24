@@ -22,7 +22,8 @@ test("notification center labels cover every category and known new kind in both
   }
   // Owner alerts render their localized title from the payload, so the kind
   // label may fall back to the generic account update.
-  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed"];
+  const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
+    ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim"].map((kind) => "share_daily_" + kind)];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
@@ -54,6 +55,9 @@ test("notification links use existing local routes and cannot follow payload URL
     assert.equal(path, role === "handler" ? `/operations/?section=finance&view=vouchers&voucherOrder=${voucherOrder}` : `/vouchers/?view=${role === "seller" ? "selling" : "mine"}&order=${voucherOrder}`);
   }
   assert.equal(notificationHref({ ...item, eventKind: "voucher_order_updated", payload: { orderId: "one/two?x=1" } }), "/vouchers/?view=mine&order=one%2Ftwo%3Fx%3D1");
+  for (const [role, path] of [["buyer", "/share-market/?view=mine&daily=sds_1"], ["provider", "/share-market/?view=selling"]]) {
+    assert.equal(notificationHref({ ...item, eventKind: "share_daily_ended", objectKind: "share_daily", objectId: "sds_1", payload: { role } }), path);
+  }
   for (const suspended of [true, false]) {
     assert.equal(notificationHref({ ...item, eventKind: "voucher_seller_changed", objectKind: "voucher_seller", payload: { suspended, href: "https://evil.test" } }), "/vouchers/?view=selling");
   }
