@@ -199,17 +199,12 @@ test("user concurrency defaults to 10, preserves unlimited, and restores the las
   assert.equal(parseUserParallelLimit(updateUserParallelInput(finite, "4294967295")), 4294967295);
 });
 
-test("market hours are staged separately from the Client quota policy", () => {
-  const email="token@example.com";
-  const share=shareView({[email]:grant(email,{role:"token_market",revision:3})});
-  const draft=buildShareEditDraft(share);
-  const edit={expectedScheduleRevision:4,plan:{mode:"once" as const,timeZone:"UTC",startMs:10,endMs:20}};
-  draft.userGrants[email]={...draft.userGrants[email],marketSchedule:edit};
-  assert.deepEqual(buildShareEditPatch(draft,share),{marketSchedule:{grantRevision:3,edit}});
-  draft.userGrants[email].policy={tokenPeriod:"lifetime",parallelLimit:2};
-  const changed=buildShareEditPatch(draft,share);
-  assert.equal(changed.marketSchedule?.edit,edit);
-  assert.deepEqual(changed.userGrantEdits?.[email],{expectedRevision:3,policy:{tokenPeriod:"lifetime",parallelLimit:2}});
-  delete draft.userGrants[email];
-  assert.equal(buildShareEditPatch(draft,share).marketSchedule,undefined);
+test("ordinary edits cannot change or remove a market role",()=>{
+ const email="token@example.com";
+ const share=shareView({[email]:grant(email,{role:"token_market",revision:3})});
+ const draft=buildShareEditDraft(share);
+ draft.userGrants[email].policy={tokenPeriod:"lifetime",parallelLimit:2};
+ assert.equal(buildShareEditPatch(draft,share).userGrantEdits?.[email],undefined);
+ delete draft.userGrants[email];
+ assert.equal(buildShareEditPatch(draft,share).userGrantEdits?.[email],undefined);
 });

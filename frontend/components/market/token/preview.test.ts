@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readPreview } from "./preview";
 
-async function read(raw: string) {
+async function read(raw: string, api: import("./common").Api = "responses") {
   const bytes = new TextEncoder().encode(raw);
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -11,7 +11,7 @@ async function read(raw: string) {
     },
   });
   const output: string[] = [];
-  return { done: await readPreview(stream, (s) => output.push(s)), output };
+  return { done: await readPreview(stream, (s) => output.push(s), api), output };
 }
 const terminal = 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n';
 test("Token Market preview accepts split characters, comments and multiline SSE", async () => {
@@ -50,4 +50,28 @@ test("a partial delta is completed exactly once by the final response", async ()
   const full = terminal.replace("[]", '[{"content":[{"text":"answer"}]}]');
   assert.deepEqual(await read(delta + full), { done: "completed", output: ["ans", "answer"] });
   assert.equal((await read(delta + full.replace("answer", "other"))).done, false);
+});
+
+test("native preview waits for each protocol's terminal frame", async () => {
+  const frame = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
+  const done = "data: [DONE]\n\n";
+  const chat = frame({ choices: [{ delta: { content: "你好" }, finish_reason: "stop" }] });
+  assert.equal((await read(chat, "chat")).done, false);
+  assert.deepEqual(await read(chat + frame({ choices: [], usage: {} }) + done, "chat"), {
+    done: "completed",
+    output: ["你好"],
+  });
+  assert.equal((await read(chat + chat + done, "chat")).done, false);
+  const msg =
+    frame({ type: "content_block_delta", delta: { type: "text_delta", text: "Hello" } }) +
+    frame({ type: "message_delta", delta: { stop_reason: "max_tokens" } });
+  assert.equal((await read(msg, "messages")).done, false);
+  assert.deepEqual(await read(msg + frame({ type: "message_stop" }), "messages"), {
+    done: "truncated",
+    output: ["Hello"],
+  });
+  const gem = frame({
+    candidates: [{ content: { parts: [{ thought: true, text: "hidden" }, { text: "result" }] }, finishReason: "STOP" }],
+  });
+  assert.deepEqual(await read(gem, "gemini"), { done: "completed", output: ["result"] });
 });

@@ -645,23 +645,6 @@ impl AppStore {
         Ok(active.contains(&domain))
     }
 
-    /// Only an authenticated Owner reviewing an authorized binding can
-    /// ask for a refresh. Use the existing manual throttling and slot lock.
-    pub(crate) async fn refresh_market_catalog(
-        &self,
-        config: &Config,
-        id: &str,
-        install: &str,
-        revision: u64,
-    ) -> Option<i64> {
-        let key = self.catalog_key(id, "codex", Some("0.177.0")).await?;
-        if key.installation != install || key.revision != revision as i64 {
-            return None;
-        }
-        self.catalog_read(config, &key, Read::Manual)
-            .await
-            .map(|v| v.updated * 1000)
-    }
     pub(crate) async fn browser_catalog(
         &self,
         config: &Config,
@@ -830,8 +813,9 @@ mod tests {
             updated: 100,
         });
         *handle.current.write().unwrap() = Some(value);
-        let status =
-            |rev, model: &str| cache.market_support("share", "install", rev, "provider", model);
+        let status = |rev, model: &str| {
+            cache.market_support("share", "install", rev, "codex", "provider", model)
+        };
         assert_eq!(status(1, "allowed"), Some((true, 100)));
         assert_eq!(status(1, "denied"), Some((false, 100)));
         assert_eq!(status(2, "denied"), None);
@@ -871,40 +855,30 @@ mod tests {
 // Read only the current binding's fresh signed catalog. Never load a
 // catalog from the network in a market allocation transaction.
 impl Catalogs {
-    pub(crate) fn market_models(
-        &self,
-        id: &str,
-        installation: &str,
-        revision: u64,
-        provider: &str,
-    ) -> Option<(Vec<String>, i64, bool)> {
-        self.with_market_catalog(id, installation, revision, provider, |models, updated| {
-            let mut ids: Vec<_> = models.iter().collect();
-            ids.sort_unstable();
-            (
-                ids.into_iter().take(256).cloned().collect(),
-                updated,
-                models.len() > 256,
-            )
-        })
-    }
     pub(crate) fn market_support(
         &self,
         id: &str,
         installation: &str,
         revision: u64,
+        app: &str,
         provider: &str,
         model: &str,
     ) -> Option<(bool, i64)> {
-        self.with_market_catalog(id, installation, revision, provider, |models, updated| {
-            (models.contains(model), updated)
-        })
+        self.with_market_catalog(
+            id,
+            installation,
+            revision,
+            app,
+            provider,
+            |models, updated| (models.contains(model), updated),
+        )
     }
     fn with_market_catalog<T>(
         &self,
         id: &str,
         installation: &str,
         revision: u64,
+        app: &str,
         provider: &str,
         read: impl FnOnce(&std::collections::HashSet<String>, i64) -> T,
     ) -> Option<T> {
@@ -921,7 +895,7 @@ impl Catalogs {
                     && k.installation == installation
                     && k.scope == *scope
                     && k.revision == revision as i64
-                    && k.app == "codex"
+                    && k.app == app
                     && k.provider == provider
             })
             .filter_map(|(_, s)| {

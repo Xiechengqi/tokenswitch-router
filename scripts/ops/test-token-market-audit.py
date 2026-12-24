@@ -61,7 +61,20 @@ def verify(source):
                 ("sourcePermit", "token_market_verifications", "UPDATE token_market_verifications SET models='[]'"),
                 ("sourcePermit", "token_market_verifications", "UPDATE token_market_verifications SET expires_ms=1"),
                 ("sourcePermit", "token_market_verifications", "UPDATE token_market_verifications SET retired_ms=created_ms-1"),
-                ("sourcePermit", "token_market_verifications", "UPDATE token_market_verifications SET consent='different'"),
+                ("listingPermit" if clean["migration"] >= 189 else "sourcePermit", "token_market_verifications",
+                 "UPDATE token_market_verifications SET consent='different'"),
+            ])
+        if clean["migration"] >= 189:
+            cases.extend([
+                ("executionPermit", "token_market_attempts", """UPDATE token_market_attempts SET permit_source=json_set(permit_source,'$.execution',json('{"revision":1,"apis":[]}'))"""),
+                ("executionReceipt", "token_market_attempts", """UPDATE token_market_attempts SET usage_revision=-1,permit_source=json_set(permit_source,'$.requireReceipt',json('true'))"""),
+                ("listingPermit", "token_market_listings", "UPDATE token_market_listings SET scope='[]'"),
+                ("listingPermit", "token_market_listings", "UPDATE token_market_listings SET applied_ms=NULL"),
+                ("listingPermit", "token_market_listings", "UPDATE token_market_listings SET consent='wrong'"),
+                ("listingPermit", "token_market_listings", "UPDATE token_market_listings SET expires_ms=1"),
+                ("listingPermit", "token_market_orders", "UPDATE token_market_orders SET api='chat'"),
+                ("listingPermit", "token_market_verifications", "UPDATE token_market_verifications SET apis='[]'"),
+                ("listingPermit", "token_market_attempts", """UPDATE token_market_attempts SET permit_source=json_set(permit_source,'$.api','messages')"""),
             ])
         for alarm, table, change in cases:
             db.execute("SAVEPOINT fault")

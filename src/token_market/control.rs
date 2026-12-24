@@ -34,10 +34,6 @@ pub(crate) fn router() -> Router<ServerState> {
             post(schedule::preview),
         )
         .route(
-            "/v1/token-market/me/supply/:share/schedule/grant",
-            put(schedule::grant),
-        )
-        .route(
             "/v1/token-market/me/supply/:share",
             put(enroll).delete(leave),
         )
@@ -58,17 +54,8 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/orders/:id/dispute", post(dispute))
         .route("/v1/token-market/me/earnings", get(earnings))
         .route(
-            "/v1/token-market/installation/supply",
-            post(installation_supply),
-        )
-        .route("/v1/admin/token-market/admissions", get(admission::list))
-        .route(
-            "/v1/admin/token-market/admissions/:id/refresh",
-            post(admission::refresh),
-        )
-        .route(
-            "/v1/admin/token-market/admissions/:id",
-            get(admission::detail),
+            "/v1/admin/token-market/verifications/:id",
+            get(admission::lookup),
         )
         .route("/v1/admin/token-market/verifications/revoke", post(revoke))
         .route("/v1/admin/token-market/settings", get(settings).put(update))
@@ -149,7 +136,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     for (supplier, p) in products
         .iter()
         .filter(|p| p.enabled)
-        .flat_map(|p| p.by_supplier())
+        .flat_map(|p| p.endpoints())
     {
         let terms = supply::terms(&c, &state.store, &p, ts).ok();
         let view = supply::evaluate(
@@ -162,8 +149,8 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             supply::View::Catalog,
         )?;
         let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
-            WHERE model=?1 AND started_ms>=?2 AND (supplier<>'codex' OR started_ms>=(SELECT started_ms FROM token_market_source_epoch)) AND supplier=?3 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let windows = hours(&c, &p.model, supplier, ts)?;
+            WHERE model=?1 AND started_ms>=?2 AND (supplier<>'codex' OR started_ms>=(SELECT started_ms FROM token_market_source_epoch)) AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let windows = hours(&c, &p.model, supplier, p.api, ts)?;
         let Hour {
             samples,
             ready,
@@ -188,9 +175,9 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         let mix = terms
             .as_ref()
             .and_then(|terms| estimates.get(&p.model, terms, ts));
-        rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+        rows.push(json!({"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
-            "protocol":"responses","stream":true,"textOnly":true,"tools":"local"}));
+            "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":"local"}));
     }
     data["models"] = json!(rows);
     Ok((data, network.next_transition()))
@@ -203,12 +190,18 @@ struct Hour {
     busy: i64,
 }
 /// Missing samples never count as a successful or a failed minute.
-fn hours(c: &Connection, model: &str, supplier: &str, ts: i64) -> Result<Vec<Option<Hour>>> {
+fn hours(
+    c: &Connection,
+    model: &str,
+    supplier: &str,
+    api: Api,
+    ts: i64,
+) -> Result<Vec<Option<Hour>>> {
     let first = ts / 60000 - 1439;
     let mut all = vec![None; 24];
     let mut stmt=c.prepare("SELECT (minute-?2)/60,count(*),sum(pools>0),sum(pools=0 AND busy>0)
-      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND (supplier<>'codex' OR minute>(SELECT started_ms/60000 FROM token_market_source_epoch)) AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
-    for row in stmt.query_map(params![model, first, supplier], |r| {
+      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND api=?4 AND (supplier<>'codex' OR minute>(SELECT started_ms/60000 FROM token_market_source_epoch)) AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
+    for row in stmt.query_map(params![model, first, supplier, api.id()], |r| {
         Ok((
             r.get::<_, usize>(0)?,
             Hour {
@@ -275,54 +268,6 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
     decode(&row)
 }
 
-/// Authenticated machine query. Return only this installation's matching
-/// tariffs, never any other Share or private Owner review material.
-async fn installation_supply(
-    State(s): State<ServerState>,
-    Json(input): Json<crate::models::SharePendingEditsRequest>,
-) -> Result<Json<Value>> {
-    let net = Snapshot::new(&s).await;
-    let c = s.store.conn.lock().await;
-    crate::store::verify_market_supply(&c, &input)?;
-    let items = crate::store::select_shares(&c, None, None, Some(&input.share_ids[0]))?;
-    let (i, share) = items
-        .first()
-        .filter(|(i, _)| *i == input.installation_id)
-        .ok_or_else(|| AppError::NotFound("Share not found".into()))?;
-    let ts = now();
-    let mut result = policy(&c, &s, &net, ts)?;
-    let source = net.source(&c, i, share, &s.store.market_email)?;
-    let mut models = vec![];
-    let mut reason = admission::issue(share, &s.store.market_email, ts)
-        .unwrap_or_else(|| source.waiting(share, ts))
-        .to_owned();
-    for p in supply::products(&c)? {
-        let Some(supplier) = source
-            .route(&p.model, ts)
-            .filter(|id| p.sources.contains_key(*id))
-        else {
-            continue;
-        };
-        let view = supply::evaluate(&c, &s.store, &net, &items, &p, ts, supply::View::Manage)?;
-        if let Some(row) = view.rows.first().filter(|r| r["policyMatch"] == true) {
-            if reason != "ready" {
-                reason = row["reason"]
-                    .as_str()
-                    .unwrap_or("market_waiting")
-                    .to_owned()
-            }
-            if p.enabled && row["reason"] != "not_in_catalog" {
-                models.push(json!({"model":p.model,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"price":supply::terms(&c,&s.store,&p,ts).ok().map(|t|t.price)}))
-            }
-        }
-    }
-    result["models"] = json!(models);
-    result["admissionReason"] = json!(reason);
-    result["source"] = json!(share.market_source);
-    result["configRevision"] = json!(share.config_revision);
-    Ok(Json(result))
-}
-
 async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let user = reader(&state, &h, false).await?;
     let network = Snapshot::new(&state).await;
@@ -331,7 +276,8 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     auth::require_live_session_tx(&c, &user, &time(ts)?)?;
     let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
     let mut rows = Vec::new();
-    for p in supply::products(&c)? {
+    let products = supply::products(&c)?;
+    for p in products.iter().flat_map(|p| p.variants()) {
         let view = supply::evaluate(
             &c,
             &state.store,
@@ -344,10 +290,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         rows.extend(view.rows.into_iter().filter(|r| {
             r["authorized"] == true
                 || r["stopped"] == true
-                || (p.enabled
-                    && (r["available"] == true
-                        || r["reason"] == "syncing"
-                        || r["reason"] == "upgrade_required"))
+                || (p.enabled && r["policyMatch"] == true)
         }));
     }
     let mut schedules = serde_json::Map::new();
@@ -388,6 +331,21 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .filter(|id| *id != s.share_id)
                 .collect::<Vec<_>>()
         );
+        let listing = listing::Listing::read(&c, installation, s, &state.store.market_email)?;
+        summary["listedScope"] = json!(
+            listing
+                .targets
+                .iter()
+                .map(
+                    |t| json!({"api":t.api,"model":t.model,"supplier":t.supplier,"follow":t.follow})
+                )
+                .collect::<Vec<_>>()
+        );
+        summary["confirmed"] = json!(
+            listing.current
+                && admission::grant(s, &state.store.market_email)
+                    .is_some_and(|g| g.policy.expires_at.is_none_or(|end| end > ts))
+        );
         schedules.insert(s.share_id.clone(), summary);
         if rows.iter().any(|r| r["shareId"] == s.share_id) {
             continue;
@@ -402,16 +360,13 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             .as_ref()
             .is_some_and(|(_, step)| step != "removed" || active.is_some());
         let source = network.source(&c, installation, s, email)?;
-        let may_request = source.requestable(s) && !grant.is_some_and(|g| g.active) && !stopped;
-        let upgrade =
-            s.contract_version < 16 && s.support.codex && s.bindings.contains_key("codex");
-        if active.is_some() || stopped || may_request || upgrade {
+        if active.is_some() || stopped || !s.free_access {
             rows.push(json!({"shareId":s.share_id,"name":s.share_name,"subdomain":s.subdomain,"authorized":active.is_some(),
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),
                 "syncState":stop.as_ref().map(|s|if s.1=="removed" && active.is_some(){"changed"}else{s.1.as_str()}),
                 "defaultExpiresAt":supply::date(&s.expires_at).unwrap_or(i64::MAX).min(ts+86_400_000),
                 "verification":source.badge(ts),
-                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.waiting(s,ts))},"requestReview":may_request,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
+                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.mismatch(s,&products,ts))},"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
                 "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision)}));
         }
     }
@@ -438,13 +393,13 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             let source = network.source(&c, install, s, &state.store.market_email)?;
             row["reason"] = json!(
                 admission::issue(s, &state.store.market_email, ts)
-                    .unwrap_or_else(|| source.waiting(s, ts))
+                    .unwrap_or_else(|| source.mismatch(s, &products, ts))
             );
             row["verification"] = json!(source.badge(ts));
         }
     }
     Ok(Json(
-        json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,"admissionVersion":1}),
+        json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,"revision":c.query_row("SELECT revision FROM token_market_settings WHERE id=1",[],|r|r.get::<_,i64>(0))?}),
     ))
 }
 
@@ -456,6 +411,16 @@ struct Edit {
     grant_revision: u64,
     #[serde(default)]
     policy: Option<ShareUserPolicy>,
+    #[serde(default)]
+    revision: Option<i64>,
+    #[serde(default)]
+    selected: Vec<listing::Selection>,
+    #[serde(default)]
+    preserve_scope: bool,
+    #[serde(default)]
+    initialization: Option<crate::models::ShareUserValueUsageInitialization>,
+    #[serde(default)]
+    conversion: Option<crate::models::ShareUserQuotaConversion>,
     #[serde(default, deserialize_with = "schedule::present")]
     schedule_edit: Option<schedule::Edit>,
 }
@@ -484,7 +449,14 @@ async fn change(
 ) -> Result<Json<Value>> {
     let u = auth::write_session(state, h).await?;
     let email = state.store.market_email.as_str();
-    if !active && (edit.policy.is_some() || edit.schedule_edit.is_some()) {
+    if !active
+        && (edit.policy.is_some()
+            || edit.schedule_edit.is_some()
+            || edit.preserve_scope
+            || edit.conversion.is_some()
+            || edit.initialization.is_some()
+            || !edit.selected.is_empty())
+    {
         return Err(invalid("a revocation cannot include a replacement policy"));
     }
     if !active {
@@ -502,63 +474,34 @@ async fn change(
         *state.store.token_market_catalog.lock().await = None;
         return Ok(Json(result));
     }
-    let mut requested = edit.policy;
-    if active && requested.is_none() {
-        let net = Snapshot::new(state).await;
-        let c = state.store.conn.lock().await;
-        // An operation retried after a lost reply must use the exact
-        // original deadline, not another 24 hours from the retry.
-        if let Some(saved) = crate::store::get_share_edit_by_id(&c, &edit.operation_id.to_string())?
-        {
-            requested = saved
-                .patch
-                .user_grant_edits
-                .as_ref()
-                .and_then(|edits| edits.get(email))
-                .and_then(|e| e.policy.clone());
-            if requested.is_none() || saved.share_id != id || saved.created_by_email != u.email {
-                return Err(AppError::Conflict(
-                    "different operation already recorded".into(),
-                ));
-            }
-        } else {
-            let items = crate::store::matching_shares(&c, Some(&u.email), None)?;
-            let mut expiry = None;
-            let ts = now();
-            for p in supply::products(&c)?.into_iter().filter(|p| p.enabled) {
-                for row in
-                    supply::evaluate(&c, &state.store, &net, &items, &p, ts, supply::View::Manage)?
-                        .rows
-                {
-                    if row["shareId"] == id && row["reason"] == "eligible" {
-                        expiry = row["defaultExpiresAt"].as_i64();
-                        break;
-                    }
-                }
-            }
-            if expiry.is_none()
-                && let Some((i, s)) = items.iter().find(|(_, s)| s.share_id == id)
-                && net.source(&c, i, s, email)?.requestable(s)
-            {
-                expiry = Some(
-                    supply::date(&s.expires_at)
-                        .unwrap_or(i64::MAX)
-                        .min(ts + 86_400_000),
-                );
-            }
-            requested = Some(ShareUserPolicy {
-                parallel_limit: Some(1),
-                expires_at: Some(expiry.ok_or_else(inactive)?),
-                ..Default::default()
-            });
-        }
+    let net = Snapshot::new(state).await;
+    let intent = listing::Intent::new(
+        &u,
+        net,
+        edit.selected,
+        edit.preserve_scope,
+        edit.revision
+            .ok_or_else(|| invalid("market revision required"))?,
+        edit.schedule_edit,
+    )?;
+    let requested = edit
+        .policy
+        .ok_or_else(|| invalid("listing limits required"))?;
+    if !requested.allowed_apps.is_empty() {
+        return Err(invalid("use listing selections to scope APIs"));
     }
     let patch = ShareSettingsPatch {
+        user_value_usage_initializations: edit
+            .initialization
+            .map(|x| BTreeMap::from([(email.to_string(), x)])),
+        user_quota_conversions: edit
+            .conversion
+            .map(|x| BTreeMap::from([(email.to_string(), x)])),
         user_grant_edits: Some(BTreeMap::from([(
             email.to_string(),
             ShareUserGrantEdit {
                 expected_revision: edit.grant_revision,
-                policy: if active { requested } else { None },
+                policy: Some(requested),
             },
         )])),
         ..Default::default()
@@ -572,7 +515,7 @@ async fn change(
             base_config_revision: Some(edit.config_revision),
             operation_id: Some(edit.operation_id),
         },
-        edit.schedule_edit.map(|draft| (&u, draft)),
+        Some(intent),
     )
     .await?;
     Ok(Json(
@@ -583,6 +526,11 @@ async fn change(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Experience {
+    #[serde(default)]
+    api: Api,
+    model: Option<String>,
+    #[serde(default)]
+    stream: bool,
     /// The card the visitor opened, which also set the price they saw.
     supplier: Option<String>,
 }
@@ -600,7 +548,26 @@ async fn experience(
     {
         return Err(invalid("paid request confirmation required"));
     }
-    inference::preview(s, u, peer, h, raw, q.supplier).await
+    let gemini = if q.api == Api::Gemini {
+        Some((
+            q.model
+                .filter(|m| request::gemini_model(m))
+                .ok_or_else(|| invalid("Gemini model required"))?,
+            q.stream,
+        ))
+    } else {
+        None
+    };
+    inference::preview(
+        s,
+        u,
+        peer,
+        h,
+        raw,
+        q.supplier,
+        request::Endpoint { api: q.api, gemini },
+    )
+    .await
 }
 async fn intent(
     State(s): State<ServerState>,
@@ -837,7 +804,7 @@ fn ledger_tx(
         ",'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
-    let query=format!("{REVIEW_QUEUE} SELECT json_object('id',o.id,'model',o.model,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
+    let query=format!("{REVIEW_QUEUE} SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
       'reason',o.reason,'supplier',o.supplier,'legacySource',o.started_ms<(SELECT started_ms FROM token_market_source_epoch),'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
       'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
@@ -970,6 +937,7 @@ fn ledger_tx(
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
+    api_rules: routes::Rules,
     enabled: bool,
     /// Coefficient of each provider type, in millionths of the list price.
     suppliers: BTreeMap<String, i64>,
@@ -982,6 +950,8 @@ struct Settings {
     verifications: Vec<admission::Decision>,
     #[serde(default)]
     price_stamp: Option<String>,
+    #[serde(default)]
+    confirm_pause: bool,
 }
 
 async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
@@ -991,7 +961,18 @@ async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Val
     let ts = now();
     let mut value = policy(&c, &s, &network, ts)?;
     value["products"] = json!(supply::products(&c)?);
-    value["suppliers"] = json!(supply::suppliers(&c)?);
+    let rates = supply::suppliers(&c)?;
+    value["suppliers"] = json!(rates);
+    let available = routes::available();
+    value["apiCapabilities"] = json!(available);
+    value["apiBlocks"] = json!(
+        routes::capabilities()
+            .iter()
+            .filter(|row| !available.contains_key(&row.supplier))
+            .filter_map(|row| row.blocked.as_ref().map(|reason| (&row.supplier, reason)))
+            .collect::<BTreeMap<_, _>>()
+    );
+    value["apiRules"] = json!(saved_rules(&c, &rates)?);
     value["priceKeys"] = json!(
         s.store
             .pricing_catalog()
@@ -1000,9 +981,118 @@ async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Val
             .map(|(key, _)| key)
             .collect::<Vec<_>>()
     );
-    value["providerTypes"] = json!(admission::suppliers());
+    value["providerTypes"] = json!(supplier_catalog());
     Ok(Json(value))
 }
+
+/// One frozen Client picker for both halves of the settings UI. Only the
+/// identifiers are needed here. Labels and logos confer no execution rights.
+fn supplier_catalog() -> &'static std::collections::BTreeSet<&'static str> {
+    static IDS: std::sync::OnceLock<std::collections::BTreeSet<&str>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        serde_json::from_str::<BTreeMap<&str, serde::de::IgnoredAny>>(include_str!(
+            "../../frontend/lib/generated/token-market-suppliers.json"
+        ))
+        .expect("checked Token Market supplier catalog")
+        .into_keys()
+        .collect()
+    })
+}
+
+fn saved_rules(c: &Connection, suppliers: &BTreeMap<String, i64>) -> Result<routes::Rules> {
+    let mut rules = routes::read(c)?.remove("").unwrap_or_else(routes::defaults);
+    rules.retain(|id, _| suppliers.contains_key(id));
+    Ok(rules)
+}
+
+// The emergency switch can always stop new orders without a price preview.
+// A request carrying any other change must match the full published draft.
+fn only_switch(
+    c: &Connection,
+    config: &Settings,
+    current: &[Product],
+    rates: &BTreeMap<String, i64>,
+) -> Result<bool> {
+    Ok(config.verifications.is_empty()
+        && config.enabled
+            != c.query_row(
+                "SELECT enabled FROM token_market_settings WHERE id=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        && &config.suppliers == rates
+        && config.api_rules == saved_rules(c, rates)?
+        && json!(config.products) == json!(current))
+}
+
+fn loses_last_api(current: &[Product], next: &[Product]) -> bool {
+    current.iter().filter(|old| old.enabled).any(|old| {
+        let Some(new) = next.iter().find(|p| p.model == old.model) else {
+            return true;
+        };
+        old.effective
+            .iter()
+            .any(|(id, map)| !map.is_empty() && new.effective.get(id).is_none_or(|v| v.is_empty()))
+    })
+}
+
+fn validate_suppliers(
+    config: &Settings,
+    old: &BTreeMap<String, i64>,
+    current: &[Product],
+) -> Result<()> {
+    if config.suppliers.keys().any(|id| {
+        !old.contains_key(id)
+            && (!supplier_catalog().contains(id.as_str())
+                || config.api_rules.get(id).is_none_or(|map| map.is_empty()))
+    }) {
+        return Err(invalid("unsupported supplier"));
+    }
+    // Keep historical settings editable, but never activate an unreviewed API.
+    let eligible = routes::available();
+    routes::validate_subset(
+        &config
+            .suppliers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        &config.api_rules,
+        &eligible,
+    )?;
+    for product in &config.products {
+        routes::validate_subset(
+            &product
+                .sources
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            &product.api_rules,
+            &config.api_rules,
+        )?;
+        let mut active = product.clone();
+        active.configure(&config.api_rules);
+        if active
+            .effective
+            .values()
+            .any(|v| v.contains_key(&Api::Gemini))
+            && !request::gemini_model(&product.model)
+        {
+            return Err(invalid("invalid Gemini model ID"));
+        }
+        let previous = current.iter().find(|p| p.model == product.model);
+        if product.sources.keys().any(|id| {
+            let previous_source = previous.filter(|p| p.sources.contains_key(id));
+            (!eligible.contains_key(id) && previous_source.is_none())
+                || (product.enabled
+                    && !previous_source.is_some_and(|p| p.enabled)
+                    && active.effective.get(id).is_none_or(|v| v.is_empty()))
+        }) {
+            return Err(invalid("supplier does not support market orders"));
+        }
+    }
+    Ok(())
+}
+
 fn validate(config: &Settings) -> Result<()> {
     let mut unique = std::collections::HashSet::new();
     let priced = |ppm: &i64| (1..=100_000_000).contains(ppm);
@@ -1019,6 +1109,10 @@ fn validate(config: &Settings) -> Result<()> {
     }
     for p in &config.products {
         if p.model.len() > 200
+            || matches!(
+                p.model.to_ascii_lowercase().as_str(),
+                "auto" | "default" | "default-model" | "*" | "latest"
+            )
             || p.model.contains(char::is_whitespace)
             || p.sources.is_empty()
             || p.sources.iter().any(|(id, own)| {
@@ -1046,14 +1140,69 @@ fn price_stamp(
     let mut entries = BTreeMap::new();
     for p in &cfg.products {
         let mut p = p.clone();
+        p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
         let value = supply::terms(c, store, &p, ts)
             .ok()
             .map(|v| json!([v.price, v.commission_bps, v.commission_version]));
-        entries.insert(p.model, json!([p.price_key, p.sources, value]));
+        entries.insert(
+            p.model,
+            json!([p.price_key, p.sources, p.api_rules, p.enabled, value]),
+        );
     }
-    Ok(hash(encode(&(&cfg.suppliers, entries))?))
+    Ok(hash(encode(&(
+        &cfg.suppliers,
+        &cfg.api_rules,
+        &routes::available(),
+        cfg.revision,
+        cfg.enabled,
+        &cfg.verifications,
+        entries,
+    ))?))
 }
+/// Count active Keys with an accessible combination being removed. The
+/// result is aggregate only and does not imply loss of every alternative.
+fn affected_keys(c: &Connection, old: &[Product], next: &[Product], ts: i64) -> Result<usize> {
+    let mut changes = Vec::new();
+    for p in old.iter().filter(|p| p.enabled) {
+        let Some(new) = next.iter().find(|v| v.model == p.model) else {
+            continue;
+        };
+        for (supplier, one) in p.endpoints() {
+            let prior = one.coefficient(supplier).ok_or_else(inactive)?;
+            let current = new
+                .enabled
+                .then(|| new.effective.get(supplier))
+                .flatten()
+                .filter(|rules| rules.contains_key(&one.api))
+                .and_then(|_| new.coefficient(supplier));
+            if current.is_none_or(|v| v > prior) {
+                changes.push((supplier, p.model.as_str(), prior, current));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let mut q=c.prepare("SELECT k.scope_json,k.max_coefficient_ppm FROM token_market_keys k JOIN users u ON u.id=k.buyer
+        WHERE u.status='active' AND k.auth_version=u.auth_version AND k.revoked_ms IS NULL AND k.paused=0 AND (k.expires_ms IS NULL OR k.expires_ms>?1)")?;
+    let mut n = 0;
+    for row in q.query_map(params![ts], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))
+    })? {
+        let (raw, cap) = row?;
+        let scope = raw.map(|v| decode::<keys::Scope>(&v)).transpose()?;
+        if changes.iter().any(|(supplier, model, prior, current)| {
+            scope.as_ref().is_none_or(|s| s.allows(supplier, model))
+                && cap.is_none_or(|max| *prior <= max)
+                && current.is_none_or(|now| cap.is_some_and(|max| now > max))
+        }) {
+            n += 1
+        }
+    }
+    Ok(n)
+}
+
 async fn preview(
     State(s): State<ServerState>,
     h: HeaderMap,
@@ -1065,10 +1214,12 @@ async fn preview(
     let network = before.fork_preview();
     let c = s.store.conn.lock().await;
     let ts = now();
-    let data = crate::store::matching_shares(&c, None, None)?;
     let live = supply::products(&c)?;
+    validate_suppliers(&cfg, &supply::suppliers(&c)?, &live)?;
+    let data = crate::store::matching_shares(&c, None, None)?;
     let stamp = price_stamp(&c, &s.store, &cfg, ts)?;
     for p in &mut cfg.products {
+        p.configure(&cfg.api_rules);
         p.rates = cfg.suppliers.clone();
     }
     admission::Batch {
@@ -1080,23 +1231,27 @@ async fn preview(
     .apply(&c, &network, None)?;
     let mut rows = Vec::new();
     let mut removed = Vec::new();
+    let affected = affected_keys(&c, &live, &cfg.products, ts)?;
+    let mut ready_pools = std::collections::HashSet::new();
     for product in cfg.products {
         let previous = live.iter().find(|p| p.model == product.model);
         // Source removal is an impact too, including the case where a
         // different supplier still serves this model at the same price.
         if let Some(old) = previous {
-            for (id, one) in old
-                .by_supplier()
-                .filter(|(id, _)| !product.sources.contains_key(*id))
-            {
+            for (id, one) in old.endpoints().filter(|(id, one)| {
+                !product
+                    .effective
+                    .get(*id)
+                    .is_some_and(|a| a.contains_key(&one.api))
+            }) {
                 let prior =
                     supply::evaluate(&c, &s.store, &before, &data, &one, ts, supply::View::Manage)?;
                 let lost = prior.rows.iter().filter(|r| r["matched"] == true).count();
-                removed.push(json!({"model":product.model,"supplier":id,"removed":true,"actualReady":0,"ready":0,
+                removed.push(json!({"model":product.model,"api":one.api,"supplier":id,"removed":true,"actualReady":0,"ready":0,
                 "impact":{"added":0,"sellers":0,"pools":0,"lost":lost,"beforeReady":prior.pools,"afterReady":0}}));
             }
         }
-        for (supplier, product) in product.by_supplier() {
+        for (supplier, product) in product.endpoints() {
             let projection = supply::evaluate(
                 &c,
                 &s.store,
@@ -1108,8 +1263,8 @@ async fn preview(
             )?;
             let old = previous
                 .and_then(|p| {
-                    p.by_supplier()
-                        .find(|(id, _)| *id == supplier)
+                    p.endpoints()
+                        .find(|(id, one)| *id == supplier && one.api == product.api)
                         .map(|(_, p)| p)
                 })
                 .unwrap_or_else(|| {
@@ -1120,11 +1275,16 @@ async fn preview(
                 });
             let prior =
                 supply::evaluate(&c, &s.store, &before, &data, &old, ts, supply::View::Manage)?;
-            rows.push(json!({"priceStamp":stamp,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
+            if cfg.enabled && product.enabled {
+                ready_pools.extend(projection.ready_pools.iter().cloned());
+            }
+            rows.push(json!({"priceStamp":stamp,"blocked":projection.blocked,"api":product.api,"impact":admission::impact(&data,&prior,&projection),"actualReady":if cfg.enabled&&product.enabled{projection.pools}else{0},"model":product.model,"supplier":supplier,"price":supply::terms(&c,&s.store,&product,ts).ok().map(|t|t.price),"potential":projection.potential,
             "authorized":projection.authorized,"outsideSchedule":projection.outside_schedule,"ready":projection.pools}));
         }
     }
-    Ok(Json(json!({"items":rows,"removed":removed})))
+    Ok(Json(
+        json!({"items":rows,"removed":removed,"priceStamp":stamp,"affectedKeys":affected,"readyPools":ready_pools.len()}),
+    ))
 }
 
 async fn update(
@@ -1151,21 +1311,25 @@ async fn update(
                 "verification requires operation and explicit rights confirmation",
             ));
         }
-        if (!config.verifications.is_empty() || config.price_stamp.is_some())
-            && config.price_stamp.as_ref() != Some(&price_stamp(c, &state.store, &config, ts)?)
-        {
+        let current = supply::products(c)?;
+        let rates = supply::suppliers(c)?;
+        let fresh = match &config.price_stamp {
+            Some(stamp) => stamp == &price_stamp(c, &state.store, &config, ts)?,
+            None => only_switch(c, &config, &current, &rates)?,
+        };
+        if !fresh {
             return Err(AppError::Conflict(
                 "preview current market prices before publishing".into(),
             ));
         }
-        let current = supply::products(c)?;
-        let old = supply::suppliers(c)?;
-        if config
-            .suppliers
-            .keys()
-            .any(|k| !old.contains_key(k) && !admission::suppliers().contains(&k.as_str()))
-        {
-            return Err(invalid("unsupported supplier"));
+        validate_suppliers(&config, &rates, &current)?;
+        for p in &mut config.products {
+            p.configure(&config.api_rules);
+        }
+        if !config.confirm_pause && loses_last_api(&current, &config.products) {
+            return Err(AppError::Conflict(
+                "confirm pausing offers that lose their last API".into(),
+            ));
         }
         if current
             .iter()
@@ -1201,6 +1365,7 @@ async fn update(
                 params![id, ppm],
             )?;
         }
+        routes::save(c, &config.api_rules, &config.products)?;
         for p in &mut config.products {
             p.rates = config.suppliers.clone();
             if (p.enabled
@@ -1349,21 +1514,105 @@ async fn action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_picker_covers_every_family_and_respects_metering() {
+        let catalog = supplier_catalog();
+        let eligible = routes::available();
+        for id in eligible.keys() {
+            assert!(catalog.contains(id.as_str()), "{id}");
+        }
+        for id in [
+            "claude_oauth",
+            "devin_oauth",
+            "codebuddy_oauth",
+            "workbuddy_oauth",
+        ] {
+            assert!(catalog.contains(id), "{id}");
+            assert!(eligible.contains_key(id));
+        }
+        for id in [
+            "deepseek_account",
+            "gemini_cli",
+            "cursor_oauth",
+            "agy_oauth",
+            "custom_http",
+        ] {
+            assert!(!catalog.contains(id), "{id}");
+        }
+        let mut settings: Settings = serde_json::from_value(json!({
+            "enabled": false, "revision": 1, "rightsConfirmed": false, "products": [], "apiRules": eligible,
+            "suppliers": eligible.keys().map(|id| (id, 100000)).collect::<BTreeMap<_,_>>()
+        }))
+        .unwrap();
+        let empty = BTreeMap::new();
+        validate(&settings).unwrap();
+        validate_suppliers(&settings, &empty, &[]).unwrap();
+        settings.api_rules.remove("claude_oauth");
+        assert!(validate_suppliers(&settings, &empty, &[]).is_err());
+        validate_suppliers(&settings, &settings.suppliers, &[]).unwrap();
+        settings.api_rules = eligible;
+        settings.products.push(
+            serde_json::from_value(json!({
+                "model": "m", "priceKey": "m", "enabled": true,
+                "sources": {"codex_oauth": null, "router_verified": null}
+            }))
+            .unwrap(),
+        );
+        validate_suppliers(&settings, &empty, &[]).unwrap();
+        settings.suppliers.insert("muse_web".into(), 100000);
+        assert!(validate_suppliers(&settings, &empty, &[]).is_err());
+        settings
+            .api_rules
+            .insert("muse_web".into(), [(Api::Chat, routes::Mode::Both)].into());
+        assert!(validate_suppliers(&settings, &empty, &[]).is_err());
+        settings.api_rules.remove("muse_web");
+        settings.products[0].sources.insert("muse_web".into(), None);
+        assert!(validate_suppliers(&settings, &empty, &[]).is_err());
+        let old = settings.products.clone();
+        validate_suppliers(&settings, &settings.suppliers, &old).unwrap();
+        settings.products[0].model = "other".into();
+        assert!(validate_suppliers(&settings, &settings.suppliers, &old).is_err());
+        settings.products.clear();
+        settings.suppliers.insert("unknown".into(), 100000);
+        assert!(validate_suppliers(&settings, &empty, &[]).is_err());
+        validate_suppliers(&settings, &settings.suppliers, &[]).unwrap();
+    }
+
+    #[test]
+    fn preview_is_required_even_if_an_edit_also_switches_the_market() {
+        let c = crate::test_support::database().unwrap();
+        let rates = supply::suppliers(&c).unwrap();
+        let current = supply::products(&c).unwrap();
+        let mut cfg: Settings = serde_json::from_value(json!({
+            "enabled": true, "revision": 1, "rightsConfirmed": true, "products": current,
+            "apiRules": saved_rules(&c,&rates).unwrap(), "suppliers": rates
+        }))
+        .unwrap();
+        c.execute("UPDATE token_market_settings SET enabled=0", [])
+            .unwrap();
+        assert!(only_switch(&c, &cfg, &current, &rates).unwrap());
+        cfg.suppliers.insert("other".into(), 100000);
+        assert!(!only_switch(&c, &cfg, &current, &rates).unwrap());
+        cfg.suppliers = rates.clone();
+        cfg.api_rules.insert("other".into(), Default::default());
+        assert!(!only_switch(&c, &cfg, &current, &rates).unwrap());
+    }
     #[test]
     fn hourly_windows_keep_busy_and_missing_samples_separate() {
         let c = crate::test_support::database().unwrap();
         let ts = now();
         let m = ts / 60000;
-        c.execute("INSERT INTO token_market_availability VALUES(?1,'m','s',0,1),(?2,'m','s',1,1),(?3,'m','s',0,0),(?4,'m','s',0,1)",params![m,m-1,m-2,m-60]).unwrap();
-        let h = hours(&c, "m", "s", ts).unwrap();
+        c.execute("INSERT INTO token_market_availability VALUES(?1,'m','s',0,1,'responses'),(?2,'m','s',1,1,'responses'),(?3,'m','s',0,0,'responses'),(?4,'m','s',0,1,'responses')",params![m,m-1,m-2,m-60]).unwrap();
+        let h = hours(&c, "m", "s", Api::Responses, ts).unwrap();
         assert!(h[0].is_none());
         let busy = h[22].as_ref().unwrap();
         assert_eq!((busy.ready, busy.busy, busy.samples), (0, 1, 1));
         let mixed = h[23].as_ref().unwrap();
         assert_eq!((mixed.ready, mixed.busy, mixed.samples), (1, 1, 3));
         c.execute("WITH RECURSIVE minutes(t) AS (SELECT ?1-1439 UNION ALL SELECT t+1 FROM minutes WHERE t<?1)
-            INSERT INTO token_market_availability SELECT t,'m','busy',0,1 FROM minutes",params![m]).unwrap();
-        let full = hours(&c, "m", "busy", ts).unwrap();
+            INSERT INTO token_market_availability SELECT t,'m','busy',0,1,'responses' FROM minutes",params![m]).unwrap();
+        let full = hours(&c, "m", "busy", Api::Responses, ts).unwrap();
         assert_eq!(full.len(), 24);
         assert!(full.iter().all(|h| {
             h.as_ref()

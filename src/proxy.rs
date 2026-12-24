@@ -5592,7 +5592,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             || route.is_free_share
             || route.share_id() != Some(d.share.as_str())
             || route.installation_id() != Some(d.installation.as_str())
-            || path_and_query != "/v1/responses"
+            || path_and_query != d.api.path(&d.context.model, d.stream)
             || method != axum::http::Method::POST
         {
             return simple_response(StatusCode::CONFLICT, "market-binding-changed");

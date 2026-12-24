@@ -67,41 +67,15 @@ class Live(NamedTuple):
     clients: set
 
 
-def migration_sources():
-    """The LAN seed uses custom Responses. Never certify it during an upgrade."""
-    result = {}
+def require_empty_listing_migration():
+    """An upgrade must never fabricate seller consent or renew a designation."""
     with sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True) as c:
-        current = c.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
-        source = "market_source_json" if current >= 188 else "NULL"
-        for sid, install, owner, pool, raw, providers, bindings, signed in c.execute(
-                "SELECT share_id,installation_id,owner_email,capacity_pool_id,user_grants_json,"
-                f"app_providers_json,bindings_json,{source} FROM shares WHERE enabled_codex=1"):
-            email = "token@" + HOST
-            grant = json.loads(raw or "{}").get(email, {})
-            if not (grant.get("active") and grant.get("manager") == "manual"
-                    and grant.get("role") == "token_market" and grant.get("email") == email):
-                continue
-            pid = json.loads(bindings).get("codex")
-            candidates = [p for p in json.loads(providers)["codex"] if p["id"] == pid]
-            if len(candidates) != 1:
-                raise RuntimeError("ambiguous test binding")
-            p = candidates[0]
-            model = p.get("modelPolicy", {}).get("upstreamModel")
-            if p.get("providerType") != "codex" or not model:
-                continue
-            if current < 188:
-                if p.get("providerIdentity", {}).get("familyId") != "family.custom_http":
-                    continue
-            else:
-                x = json.loads(signed or "{}")
-                if (x.get("profile") != "codex.custom_http" or x.get("driver") != "http.openai_responses"
-                        or x.get("protocol") != "open_ai_responses" or x.get("provider") != pid
-                        or len(x.get("binding", "")) != 64 or len(x.get("consent") or "") != 64):
-                    continue
-                require(not c.execute("SELECT 1 FROM token_market_verifications WHERE share_id=?",
-                                      (sid,)).fetchone(), "unexpected automatic verification")
-            result[sid] = (install, owner, pool, pid, model, grant.get("revision"))
-    return result
+        require(c.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] >= 189,
+                "listing migration not applied")
+        require(not c.execute("SELECT 1 FROM token_market_listings LIMIT 1").fetchone(),
+                "upgrade created an opt-in without the seller")
+        require(not c.execute("SELECT 1 FROM token_market_verifications WHERE retired_ms IS NULL").fetchone(),
+                "upgrade carried forward a custom approval")
 
 
 def health(required=None, migrating=None):
@@ -116,7 +90,7 @@ def health(required=None, migrating=None):
     dashboard = json.loads(fetch("/v1/dashboard"))
     tunnels = [c["clientTunnel"] for c in dashboard["clients"] if c.get("clientTunnel")]
     active = Live(
-        {(m["supplier"], m["model"]) for m in rows if m["available"] or m["busy"]},
+        {(m["supplier"], m["model"], m.get("api","responses")) for m in rows if m["available"] or m["busy"]},
         {s["shareId"] for s in dashboard["shares"] if s["isOnline"]},
         {t["subdomain"] for t in tunnels if t["online"]},
     )
@@ -125,15 +99,10 @@ def health(required=None, migrating=None):
         require(required.shares <= active.shares, "share tunnels have not reconnected")
         expected = required.offers
         if migrating:
-            # Only the single 187 -> 188 test migration can quarantine a
-            # previously live offer. Require positive evidence from both ends.
-            require(migration_sources() == migrating, "waiting for signed custom sources and original grants")
-            paused = {("codex", v[4]) for v in migrating.values()} & expected
-            require(paused <= {(r["supplier"], r["model"]) for r in rows}, "old catalog entries disappeared")
-            require(not paused & active.offers, "custom source sold as a standard preset")
-            expected = expected - paused
-            print(f"Confirmed {len(migrating)} custom grants awaiting Owner review, "
-                  f"{len(paused)} formerly mixed offers paused", flush=True)
+            require_empty_listing_migration()
+            require(not active.offers, "unconfirmed listings cannot be live")
+            expected = set()
+            print("No automatic enrollment. Test sellers must explicitly list eligible Shares.", flush=True)
         require(expected <= active.offers, "previously available supply has not reconnected")
     return active
 
@@ -162,7 +131,7 @@ def wait_ready(previous, migrating=None):
         try:
             active = health(previous, migrating)
             print(f"Healthy, {len(active.clients)} client tunnels, {len(active.shares)} shares, "
-                  f"{len(active.offers)} supplier/model pairs live", flush=True)
+                  f"{len(active.offers)} supplier/model/API combinations live", flush=True)
             return active
         except (RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             last_error = exc
@@ -232,8 +201,8 @@ def main(mode):
         systemctl("stop", *reversed(roles))
         # Recheck after draining. No copy of a live SQLite main file alone.
         version, orders = ledger()
-        migrating = (migration_sources() if mode == "both" and version == 187
-                     and "schema/0188_token_market_admission.sql" in Path("migrations.sha256").read_text() else None)
+        migrating = (mode == "both" and version < 189
+                     and "schema/0189_token_market_listing.sql" in Path("migrations.sha256").read_text())
         for role in roles:
             if role != "upstream":
                 shutil.copytree(DATA / role, backup / role, symlinks=True)

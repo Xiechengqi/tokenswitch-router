@@ -6,6 +6,8 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Binding {
+    #[serde(default)]
+    pub api: Api,
     pub installation: String,
     pub provider: String,
     pub provider_type: String,
@@ -85,9 +87,9 @@ pub(super) struct Session<'a> {
     pub input: &'a [Value],
 }
 
-fn scopes(pool: &str, model: &str) -> [String; 2] {
+fn scopes(pool: &str, model: &str, api: Api) -> [String; 2] {
     [
-        format!("model/{}/{pool}/{model}/responses", pool.len()),
+        format!("model/{}/{pool}/{model}/{}", pool.len(), api.id()),
         format!("account/{pool}"),
     ]
 }
@@ -412,7 +414,10 @@ pub(super) fn select_tx(
     let (terms, reserve) =
         billing::quote_tx(c, order, &rates, offer.binding.supplier(), rate, now)?;
     let id = Uuid::new_v4().to_string();
-    for (i, scope) in scopes(&offer.pool, &model).iter().enumerate() {
+    for (i, scope) in scopes(&offer.pool, &model, offer.binding.api)
+        .iter()
+        .enumerate()
+    {
         let gate = &load.circuits[i];
         if gate.failures > 0 || (i == 0 && offer.unconfirmed && gate.generation == 0) {
             let claimed = c.execute(
@@ -518,7 +523,10 @@ pub(super) fn finish_tx(
         "UPDATE token_market_attempts SET finished_ms=coalesce(finished_ms,?2),result=?3,http_status=?4,effect=?5 WHERE id=?1",
         params![id, now, reason, http.map(i64::from),effect.name()],
     )?;
-    for (i, scope) in scopes(&pool, &model).iter().enumerate() {
+    for (i, scope) in scopes(&pool, &model, decode::<Binding>(&binding)?.api)
+        .iter()
+        .enumerate()
+    {
         let g = [mg, ag][i];
         let gate = circuit(c, scope)?;
         if gate.generation != g {

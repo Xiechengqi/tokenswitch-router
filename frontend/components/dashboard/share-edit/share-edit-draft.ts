@@ -123,14 +123,19 @@ export function buildShareEditDraft(share: ShareView): ShareEditDraft {
 export function buildShareEditPatch(draft: ShareEditDraft, share: ShareView): ShareSettingsPatch {
   const baseline = fullShareEditPatch(buildShareEditDraft(share), share);
   baseline.userGrants = { ...share.userGrants, ...baseline.userGrants };
-  const patch=changedShareSettings(fullShareEditPatch(draft, share), baseline, draft.userUsageEdits, draft.userValueUsageInitializations, share.grantCapabilityPolicy);
-  const market=Object.values(draft.userGrants).find(g=>g.active && g.role==="token_market" && g.marketSchedule);
-  if (market?.marketSchedule) {
-    const grantRevision=baseline.userGrants?.[market.email]?.revision??0;
-    if (Object.keys(patch).length && !patch.userGrantEdits?.[market.email]) {
-      patch.userGrantEdits={...patch.userGrantEdits,[market.email]:{expectedRevision:grantRevision,policy:market.pendingValueQuota?.policy??market.policy}};
+  const patch = changedShareSettings(
+    fullShareEditPatch(draft, share), baseline, draft.userUsageEdits, draft.userValueUsageInitializations,
+    share.grantCapabilityPolicy,
+  );
+  // Only a seller operation can change the market grant or its quota.
+  for (const key of ["userGrantEdits", "userUsageEdits", "userValueUsageInitializations",
+    "userQuotaConversions", "grantCapabilityEdits"] as const) {
+    const changes = patch[key];
+    if (!changes) continue;
+    for (const email of Object.keys(changes)) {
+      if (baseline.userGrants[email]?.role?.startsWith("token_market")) delete changes[email];
     }
-    patch.marketSchedule={edit:market.marketSchedule,grantRevision};
+    if (!Object.keys(changes).length) delete patch[key];
   }
   return patch;
 }

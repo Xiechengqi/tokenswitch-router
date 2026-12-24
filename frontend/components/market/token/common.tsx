@@ -10,6 +10,8 @@ import { formatWalletUnits, walletTopupHref } from "@/lib/market-wallet-money";
 import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import { rate, type EstimateMix } from "./pricing";
+import { providerName, supplierIcon } from "./suppliers";
+export { providerName } from "./suppliers";
 
 export type Words = (zh: string, en: string) => string;
 export function useWords(): Words {
@@ -44,7 +46,13 @@ export type Price = {
 };
 /** One supplier's offer of a model. The same model from another supplier is
  * another row, with its own price and supply. */
+export type Api = "responses" | "messages" | "chat" | "gemini";
+export type Mode = "single" | "passthrough" | "both";
+export type ApiMap = Partial<Record<Api, Mode>>;
+export type ApiRulesMap = Record<string, ApiMap>;
 export type Model = {
+  api?: Api;
+  endpoints?: Model[];
   quote?: string;
   model: string;
   supplier: string;
@@ -74,6 +82,7 @@ export type Policy = {
 };
 export type Catalog = Policy & { models: Model[] };
 export type Product = {
+  apiRules?: ApiRulesMap;
   model: string;
   priceKey: string;
   enabled: boolean;
@@ -84,7 +93,14 @@ export type Product = {
 };
 export type Supply = {
   verification?: import("@/lib/types").MarketVerification;
-  requestReview?: boolean;
+  api?: Api;
+  supplier?: string;
+  eligible?: boolean;
+  periods?: import("@/lib/types").ShareTokenPeriod[];
+  selected?: boolean;
+  follow?: boolean;
+  quote?: string;
+  coefficientPpm?: number;
   schedule?: import("./schedule").Schedule;
   serverNowMs?: number;
   stopped?: boolean;
@@ -156,6 +172,7 @@ export type Summary = {
   unsettledSince?: number;
 };
 export type Order = {
+  api?: Api;
   legacySource?: boolean;
   paidOutMs?: number;
   cancelMs?: number;
@@ -556,65 +573,6 @@ export function modelName(id: string) {
   const words = rest.split("-").filter(Boolean);
   return ["GPT-" + version, ...words.map((v) => v[0].toUpperCase() + v.slice(1))].join(" ");
 }
-/** Provider types a Client reports, with the name and logo buyers see. */
-const SUPPLIERS: Record<string, [name: string, icon: string]> = {
-  codex_oauth: ["OpenAI OAuth", "openai"],
-  codex: ["OpenAI API Key", "openai"],
-  router_verified: ["本站官验", "custom"],
-  minimax_cn: ["MiniMax CN", "minimax"],
-  minimax_global: ["MiniMax Global", "minimax"],
-  volcengine_coding_plan: ["Volcengine Coding Plan", "doubao"],
-  xiaomi_mimo_token_plan: ["MiMo CN", "xiaomimimo"],
-  xiaomi_mimo_token_plan_sgp: ["MiMo SGP", "xiaomimimo"],
-  openai: ["OpenAI", "openai"],
-  openai_api: ["OpenAI API", "openai"],
-  codex_api: ["OpenAI API", "openai"],
-  openrouter: ["OpenRouter", "openrouter"],
-  github_copilot: ["GitHub Copilot", "githubcopilot"],
-  claude: ["Anthropic API", "claude"],
-  claude_auth: ["Claude", "claude"],
-  claude_oauth: ["Claude OAuth", "claude"],
-  gemini: ["Gemini API", "gemini"],
-  gemini_cli: ["Gemini CLI", "gemini"],
-  antigravity_oauth: ["Antigravity", "gemini"],
-  agy_oauth: ["Antigravity CLI", "gemini"],
-  grok_oauth: ["Grok OAuth", "grok"],
-  kimi_code: ["Kimi Code", "kimi"],
-  deepseek_account: ["DeepSeek", "deepseek"],
-  deepseek_api: ["DeepSeek API", "deepseek"],
-  cursor_oauth: ["Cursor", "cursor"],
-  cursor_apikey: ["Cursor API", "cursor"],
-  kiro_oauth: ["Kiro", "kiro"],
-  amazon_q_oauth: ["Amazon Q", "aws"],
-  aws_bedrock: ["AWS Bedrock", "aws"],
-  nvidia: ["NVIDIA", "nvidia"],
-  ollama_cloud: ["Ollama Cloud", "ollama"],
-  opencode_zen: ["OpenCode Zen", "opencode"],
-  qoder_cosy: ["Qoder", "qoder"],
-  devin_oauth: ["Devin", "devin"],
-  codebuddy_oauth: ["CodeBuddy", "codebuddy"],
-  workbuddy_oauth: ["WorkBuddy", "workbuddy"],
-  trae_solo: ["Trae", "custom"],
-  trae_raw_chat: ["Trae Raw", "custom"],
-  trae_raw_chat_intl: ["Trae Intl", "custom"],
-  muse_oauth: ["Muse", "meta"],
-  muse_web: ["Muse Web", "muse"],
-};
-/** Suppliers a Codex Share can use, to set a price before one is online. */
-export const CODEX_SUPPLIERS = [
-  "codex_oauth",
-  "codex",
-  "openrouter",
-  "grok_oauth",
-  "minimax_cn",
-  "minimax_global",
-  "volcengine_coding_plan",
-  "xiaomi_mimo_token_plan",
-  "xiaomi_mimo_token_plan_sgp",
-  "router_verified",
-];
-export const providerName = (id: string, w?: Words) =>
-  id === "router_verified" && w ? w("本站官验", "Site verified") : (SUPPLIERS[id]?.[0] ?? id);
 /** Logo and name, or the logo alone where the name stands next to it. */
 export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: boolean }) {
   const w = useWords();
@@ -628,7 +586,7 @@ export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: bool
               schemaVersion: 1,
               category: "unknown",
               displayName: name,
-              icon: SUPPLIERS[id]?.[1],
+              icon: supplierIcon(id),
               catalogVersion: "",
             },
           }}

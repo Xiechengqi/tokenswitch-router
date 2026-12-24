@@ -53,6 +53,8 @@ import {
   type Price,
   type Rates,
 } from "./common";
+import { apiNames, apiIds, offersByApi, samplePath, sampleRequest } from "./endpoints";
+import type { Api } from "./common";
 import { readPreview } from "./preview";
 import { estimate100M, priceBadge } from "./pricing";
 
@@ -102,6 +104,8 @@ export function Models({
     },
     [key],
   );
+  const [protocol, setProtocol] = React.useState<Api | "">("");
+  const [detailApi, pickApi] = React.useState<Api>();
   const [filter, setFilter] = React.useState("");
   const [supplier, setSupplier] = React.useState("");
   const [model, setModel] = React.useState("");
@@ -127,11 +131,17 @@ export function Models({
     ) : null;
   if (!data) return recovery;
   const idOf = (m: Model) => m.supplier + "/" + m.model;
-  const details = (m: Model) => selection.select(idOf(m));
-  const suppliers = suppliersOf(data.models).sort((a, b) => providerName(a, w).localeCompare(providerName(b, w)));
+  const details = (m: Model) => {
+    pickApi(m.api);
+    selection.select(idOf(m));
+  };
+  const apis = apiIds.filter((id) => data.models.some((m) => (m.api ?? "responses") === id));
+  const selectedApi = protocol && apis.includes(protocol) ? protocol : "";
+  const visible = offersByApi(data.models, selectedApi);
+  const suppliers = suppliersOf(visible).sort((a, b) => providerName(a, w).localeCompare(providerName(b, w)));
   // A choice that a refresh removed counts as "all".
   const from = suppliers.includes(supplier) ? supplier : "";
-  const offered = data.models.filter((m) => !from || m.supplier === from);
+  const offered = visible.filter((m) => !from || m.supplier === from);
   const names = [...new Set(offered.map((m) => m.model))];
   const only = names.includes(model) ? model : "";
   const terms = filter.toLowerCase().split(/\s+/).filter(Boolean);
@@ -144,16 +154,29 @@ export function Models({
     })
     // Suppliers of one model stand together, the cheapest first.
     .sort((a, b) => names.indexOf(a.model) - names.indexOf(b.model) || a.coefficientPpm - b.coefficientPpm);
-  const selected = data.models.find((m) => idOf(m) === selection.id);
+  const group = offersByApi(data.models, "").find((m) => idOf(m) === selection.id);
+  const selected = group && {
+    ...(group.endpoints.find((m) => m.api === detailApi) ?? group),
+    endpoints: group.endpoints,
+  };
   const signedIn = (action: () => void) => () => {
     if (user) action();
     else window.dispatchEvent(new CustomEvent("router-open-login"));
   };
   return (
     <>
-      {!user && <PublicItemList names={rows.map(row => row.model)} />}
+      {!user && <PublicItemList names={rows.map((row) => row.model)} />}
       {recovery}
       <h3 className="sr-only">{w("模型", "Models")}</h3>
+      {apis.length > 1 && (
+        <Tabs
+          label={w("API 类型", "API type")}
+          value={selectedApi}
+          choose={(api) => setProtocol(api as Api | "")}
+          className="w-full"
+          items={apis.map((a) => [a, apiNames[a]])}
+        />
+      )}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Tabs
           className="sm:flex-1 sm:basis-0"
@@ -162,7 +185,7 @@ export function Models({
           choose={(id) => {
             setSupplier(id);
             // Keep the model when the other supplier sells it too.
-            if (!data.models.some((m) => m.model === only && (!id || m.supplier === id))) setModel("");
+            if (!visible.some((m) => m.model === only && (!id || m.supplier === id))) setModel("");
           }}
           items={suppliers.map((id) => [id, <Provider key={id} id={id} />])}
         />
@@ -212,6 +235,7 @@ export function Models({
                 onPress={() => {
                   setFilter("");
                   setModel("");
+                  setProtocol("");
                   setSupplier("");
                   setReadyOnly(false);
                 }}
@@ -415,6 +439,19 @@ function ModelCard({ m, catalog, open }: { m: Model; catalog: Catalog; open: () 
             ) : null}
           </div>
           <CopyId id={m.model} />
+          <div className="mt-1 flex flex-wrap gap-1">
+            {(m.endpoints ?? [m]).map((r) => (
+              <span
+                key={r.api}
+                className={
+                  "rounded px-1.5 py-0.5 text-[11px] " +
+                  (r.api === m.api ? "bg-sky-100 text-sky-900" : "bg-slate-100 text-slate-600")
+                }
+              >
+                {apiNames[r.api ?? "responses"]} · {r.available}
+              </span>
+            ))}
+          </div>
         </div>
       </header>
       {price ? (
@@ -667,7 +704,9 @@ function ModelDialog({
   const alternative =
     status !== "ready" && catalog.open
       ? catalog.models
-          .filter((other) => other.model === m.model && offerStatus(other, catalog.open) === "ready")
+          .filter(
+            (other) => other.model === m.model && other.api === m.api && offerStatus(other, catalog.open) === "ready",
+          )
           .sort((a, b) => a.coefficientPpm - b.coefficientPpm)[0]
       : undefined;
   const reason = {
@@ -733,6 +772,18 @@ function ModelDialog({
         </div>
       }
     >
+      <div role="group" aria-label="API" className="flex flex-wrap gap-1">
+        {(m.endpoints ?? [m]).map((v) => (
+          <button
+            key={v.api}
+            className={tab(v.api === m.api)}
+            aria-pressed={v.api === m.api}
+            onClick={() => compare(v)}
+          >
+            {apiNames[v.api ?? "responses"]} · {v.available}
+          </button>
+        ))}
+      </div>
       <CopyValue label={w("模型 ID", "Model ID")} value={m.model} />
       <Tariff price={m.price} ppm={m.coefficientPpm} />
       {m.price?.rates["standard/base"] ? (
@@ -755,7 +806,7 @@ function ModelDialog({
           title={w("调用示例", "Example")}
           hint={w("Key 保存为环境变量 TOKEN_MARKET_KEY", "Keep the key in TOKEN_MARKET_KEY")}
         >
-          <Examples baseUrl={catalog.baseUrl} model={m.model} />
+          <Examples baseUrl={catalog.baseUrl} model={m.model} protocol={m.api} />
         </DetailDisclosure>
         <DetailDisclosure
           icon={Wrench}
@@ -763,11 +814,16 @@ function ModelDialog({
           hint={w("文本和你自己执行的工具，可用于 Codex", "Text and tools you run, including Codex")}
         >
           <ul className={"grid list-disc gap-1 pl-4 " + muted}>
-            <li>{w("只支持 Responses 接口，流式与非流式均可。", "Responses API only, streaming or non-streaming.")}</li>
             <li>
               {w(
-                "联网搜索、生成图片、代码解释器等托管工具会自动移除，名称写在响应头 X-TokenSwitch-Removed-Tools。",
-                "Hosted tools such as web search, image generation and code interpreter are removed and named in X-TokenSwitch-Removed-Tools.",
+                "支持上方所选 API 的流式及非流式请求。",
+                "Use the selected API with streaming or non-streaming requests.",
+              )}
+            </li>
+            <li>
+              {w(
+                "不支持联网搜索、生成图片或代码解释器等托管工具。",
+                "Hosted tools, including web search, image generation and code interpreter, are unavailable.",
               )}
             </li>
             <li>
@@ -826,13 +882,22 @@ function ModelDialog({
   );
 }
 
-export function Examples({ baseUrl, model }: { baseUrl: string; model: string }) {
+export function Examples({
+  baseUrl,
+  model,
+  protocol = "responses",
+}: {
+  baseUrl: string;
+  model: string;
+  protocol?: Api;
+}) {
   const w = useWords();
-  const body = JSON.stringify({ model, input: "Hello", stream: true }).replaceAll("'", "'\\''");
+  const body = JSON.stringify(sampleRequest(protocol, model, "Hello")).replaceAll("'", "'\\''");
   const curl =
     "curl -N '" +
     baseUrl +
-    "/v1/responses' -H \"Authorization: Bearer $TOKEN_MARKET_KEY\" -H 'Content-Type: application/json' -d '" +
+    samplePath(protocol, model) +
+    "' -H \"Authorization: Bearer $TOKEN_MARKET_KEY\" -H 'Content-Type: application/json' -d '" +
     body +
     "'";
   const codex = [
@@ -847,8 +912,10 @@ export function Examples({ baseUrl, model }: { baseUrl: string; model: string })
   ].join("\n");
   return (
     <div className="grid gap-3">
-      <CopyValue label={w("Codex 配置 ~/.codex/config.toml", "Codex ~/.codex/config.toml")} value={codex} />
-      <CopyValue label="curl" value={curl} />
+      {protocol === "responses" && (
+        <CopyValue label={w("Codex 配置 ~/.codex/config.toml", "Codex ~/.codex/config.toml")} value={codex} />
+      )}
+      <CopyValue label={"curl · " + apiNames[protocol]} value={curl} />
     </div>
   );
 }
@@ -977,7 +1044,8 @@ function TryDialog({
       notify("");
       stop.clear();
       const r = await authFetch(
-        "/v1/token-market/me/try?supplier=" + encodeURIComponent(m.supplier),
+        "/v1/token-market/me/try?" +
+          new URLSearchParams({ supplier: m.supplier, api: m.api ?? "responses", model: m.model, stream: "true" }),
         {
           method: "POST",
           headers: {
@@ -986,7 +1054,7 @@ function TryDialog({
             "Idempotency-Key": nonce,
             "X-Token-Market-Quote": m.quote ?? "",
           },
-          body: JSON.stringify({ model: m.model, input: prompt, stream: true }),
+          body: JSON.stringify(sampleRequest(m.api ?? "responses", m.model, prompt)),
         },
         readAuthState(),
       );
@@ -1008,7 +1076,7 @@ function TryDialog({
         setOrder(state.orderId ?? id);
         return;
       }
-      const done = await readPreview(r.body, show);
+      const done = await readPreview(r.body, show, m.api);
       if (done === "truncated")
         notify(w("输出达到长度上限，按实际用量收费。", "The output limit was reached. Actual usage is charged."));
       if (!done)

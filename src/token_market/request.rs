@@ -5,6 +5,8 @@ use super::{Result, delivery::weigh, invalid, json};
 use crate::error::AppError;
 use serde_json::{Map, Value};
 
+mod native;
+pub(super) use native::{Endpoint, gemini_model};
 const MAX_ITEMS: usize = 20_000;
 const MAX_TOOLS: usize = 1024;
 /// The model's own output ceiling, and the most a buyer may ask for.
@@ -15,6 +17,7 @@ const INPUT_MARGIN: u64 = 32_768;
 
 #[derive(Debug)]
 pub(super) struct Request {
+    pub api: super::Api,
     pub doc: Value,
     pub model: String,
     pub stream: bool,
@@ -302,6 +305,7 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
     let estimate = weigh_all(&doc).div_ceil(4);
     let input_cap = (body.len() as u64 + INPUT_MARGIN).max(estimate);
     Ok(Request {
+        api: super::Api::Responses,
         model,
         stream,
         session,
@@ -329,7 +333,7 @@ impl Request {
     /// out what earlier accounts wrote, or the new one rejects the request.
     pub fn for_account(&self, foreign_items: usize) -> Value {
         let mut doc = self.doc.clone();
-        if let Some(input) = doc["input"].as_array_mut() {
+        if let Some(input) = doc.get_mut("input").and_then(Value::as_array_mut) {
             let mut i = 0;
             input.retain(|v| {
                 i += 1;

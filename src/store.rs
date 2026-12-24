@@ -3854,6 +3854,8 @@ impl AppStore {
                 "tokenMarketV1".into(),
                 "tokenMarketV2".into(),
                 "tokenMarketSourceV1".into(),
+                "tokenMarketListingV1".into(),
+                "tokenMarketExecutionV1".into(),
                 "shareTerminationV1".into(),
                 "providerIdentityV1".into(),
                 "geminiIngressV1".into(),
@@ -12606,10 +12608,7 @@ impl AppStore {
         patch: ShareSettingsPatch,
         base_config_revision: Option<u64>,
         operation_id: Option<Uuid>,
-        schedule: Option<(
-            &crate::models::AuthSession,
-            crate::token_market::schedule::Edit,
-        )>,
+        schedule: Option<crate::token_market::listing::Intent<'_>>,
     ) -> Result<ShareSettingsUpdateResponse, AppError> {
         let current_user_email = normalize_email(current_user_email)?;
         let now = Utc::now();
@@ -12679,8 +12678,14 @@ impl AppStore {
                 base_config_revision,
                 patch
             ]);
-            if let Some((user, edit)) = &schedule {
-                request = serde_json::json!([request, user.user_id, edit]);
+            if let Some(intent) = &schedule {
+                request = serde_json::json!([
+                    request,
+                    intent.user.user_id,
+                    intent.revision,
+                    intent.fingerprint,
+                    intent.hours
+                ]);
             }
             request.sort_all_objects();
             hex::encode(Sha256::digest(request.to_string()))
@@ -12721,6 +12726,37 @@ impl AppStore {
                 return Err(AppError::Conflict(
                     "operation already used for selling hours".into(),
                 ));
+            }
+        }
+        let reserved = |v: &str| v.trim().eq_ignore_ascii_case(&self.market_email);
+        if patch.edit_context.is_some()
+            || (schedule.is_none()
+                && (patch
+                    .user_grant_edits
+                    .as_ref()
+                    .is_some_and(|v| v.keys().any(|k| reserved(k)))
+                    || patch
+                        .user_usage_edits
+                        .as_ref()
+                        .is_some_and(|v| v.keys().any(|k| reserved(k)))
+                    || patch
+                        .user_value_usage_initializations
+                        .as_ref()
+                        .is_some_and(|v| v.keys().any(|k| reserved(k)))
+                    || patch
+                        .user_quota_conversions
+                        .as_ref()
+                        .is_some_and(|v| v.keys().any(|k| reserved(k)))
+                    || patch
+                        .grant_capability_edits
+                        .as_ref()
+                        .is_some_and(|v| v.keys().any(|k| reserved(k)))))
+        {
+            // Only the withdrawal worker may remove the already stopped role.
+            let cleanup=schedule.is_none() && patch.edit_context.is_none() && patch.user_grant_edits.as_ref().is_some_and(|e|e.len()==1&&e.get(&**self.market_email).is_some_and(|v|v.policy.is_none()))
+          && conn.query_row("SELECT EXISTS(SELECT 1 FROM token_market_stops WHERE child=?1 AND share_id=?2 AND resumed_ms IS NULL)",params![id,share_id],|r|r.get::<_,bool>(0))?;
+            if !cleanup {
+                return Err(AppError::Forbidden("TOKEN_MARKET_LISTING_REQUIRED".into()));
             }
         }
         if schedule.is_some()
@@ -12894,7 +12930,11 @@ impl AppStore {
                 active.revision, active.status
             )));
         }
+        let mut targets = Vec::new();
         let consent_tx = if market_email.is_some() {
+            let intent = schedule
+                .as_ref()
+                .ok_or_else(|| AppError::Forbidden("TOKEN_MARKET_LISTING_REQUIRED".into()))?;
             let tx = conn.transaction_with_behavior(crate::db::TransactionBehavior::Immediate)?;
             crate::token_market::authority::consent(
                 &conn,
@@ -12922,7 +12962,12 @@ impl AppStore {
                     })
                     .transpose()?,
             };
-            if let Some((user, draft)) = schedule {
+            if expires.grant.is_some_and(|t| t <= now.timestamp_millis()) {
+                return Err(AppError::BadRequest("listing expired".into()));
+            }
+            targets = crate::token_market::listing::stage(&tx, self, share_id, &id, intent)?;
+            if let Some(draft) = intent.hours.clone() {
+                let user = intent.user;
                 let request = crate::token_market::schedule::Update::new(
                     operation_id
                         .ok_or_else(|| AppError::BadRequest("operationId required".into()))?,
@@ -12958,6 +13003,7 @@ impl AppStore {
             .then(|| current_user_email.clone()),
             requires_configured_support: patch.support.as_ref().map(|_| true),
             token_market_email: market_email,
+            market_targets: targets,
         });
         let patch_json = serde_json::to_string(&patch).map_err(|e| {
             AppError::Internal(format!("serialize share settings patch failed: {e}"))
@@ -13197,6 +13243,7 @@ impl AppStore {
             ));
         }
         crate::token_market::schedule::acknowledge(&tx, &edit, &self.market_email)?;
+        crate::token_market::listing::acknowledge(&tx, &edit, &self.market_email)?;
         crate::share_market::handle_control_edit_ack_with_effect(
             &tx,
             edit_id,
@@ -13690,6 +13737,7 @@ impl AppStore {
         }
         if changed == 1 && status == "applied" {
             crate::token_market::schedule::acknowledge(&tx, &edit, &self.market_email)?;
+            crate::token_market::listing::acknowledge(&tx, &edit, &self.market_email)?;
         }
         crate::share_market::handle_control_edit_ack_with_effect(
             &tx,
@@ -25191,7 +25239,7 @@ pub(crate) fn select_shares(
              WHERE i.lifecycle = 'active'
                AND i.client_activated_at IS NOT NULL
                AND (?1 IS NULL OR s.owner_email=?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR (s.share_access_policy_version>=15 AND s.enabled_codex=1
+               AND (?2 IS NULL OR (s.share_access_policy_version>=15
                     AND instr(s.user_grants_json,?2)>0))
                AND {filter}
              ORDER BY s.share_name ASC",
@@ -30631,31 +30679,6 @@ fn verify_detached_signature(
     verifying_key
         .verify(payload, &signature)
         .map_err(|_| AppError::Unauthorized("signature verification failed".into()))
-}
-
-pub(crate) fn verify_market_supply(
-    c: &Connection,
-    input: &SharePendingEditsRequest,
-) -> Result<(), AppError> {
-    if input.share_ids.len() != 1 || input.configured_support.is_some() {
-        return Err(AppError::BadRequest("one Share required".into()));
-    }
-    let installation = get_installation(c, &input.installation_id)?
-        .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
-    let payload = SharePendingEditsPayload {
-        share_ids: input.share_ids.clone(),
-        configured_support: None,
-    };
-    verify_signed_share_request(
-        c,
-        &installation.public_key,
-        &input.installation_id,
-        "token_market_supply",
-        &payload,
-        input.timestamp_ms,
-        &input.nonce,
-        &input.signature,
-    )
 }
 
 fn verify_signed_share_request<T: Serialize>(

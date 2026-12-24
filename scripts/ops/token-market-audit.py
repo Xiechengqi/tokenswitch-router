@@ -185,18 +185,81 @@ def audit(c, now):
                   OR json_extract(a.proof,'$.binding') IS NOT json_extract(a.permit_source,'$.binding')
                   OR (a.source<>'router_verified' AND (json_extract(a.proof,'$.verification') IS NOT NULL
                      OR json_extract(a.proof,'$.validUntil') IS NOT NULL
-                     OR json_extract(a.permit_source,'$.profile') IS NOT CASE a.source
+                     OR (json_extract(a.binding,'$.api') IS NULL
+                     AND json_extract(a.permit_source,'$.profile') IS NOT CASE a.source
                        WHEN 'codex' THEN 'codex.openai_api_key' WHEN 'codex_oauth' THEN 'codex.openai_oauth'
-                       ELSE 'codex.'||a.source END))))
+                       ELSE 'codex.'||a.source END)))))
                 OR (a.source='router_verified' AND (v.id IS NULL OR v.share_id IS NOT a.share_id
                   OR v.installation IS NOT json_extract(a.binding,'$.installation')
                   OR v.market IS NOT json_extract(a.binding,'$.email')
-                  OR v.binding IS NOT json_extract(a.proof,'$.binding') OR v.consent IS NOT json_extract(a.proof,'$.consent')
+                  OR (json_extract(a.binding,'$.api') IS NULL AND
+                     (v.binding IS NOT json_extract(a.proof,'$.binding') OR v.consent IS NOT json_extract(a.proof,'$.consent')))
                   OR v.expires_ms IS NOT json_extract(a.proof,'$.validUntil')
                   OR a.permit_ms<v.created_ms OR a.permit_ms>=v.expires_ms OR a.permit_ms>v.retired_ms
                   OR NOT EXISTS(SELECT 1 FROM json_each(v.models) WHERE value=a.model)))
              ))""")
         counters["sourcePermits"] = scalar("SELECT count(*) FROM token_market_attempts WHERE admission_version=1 AND permit_ms IS NOT NULL")
+    if version >= 189:
+        # Old contracts contain no api in the immutable attempt. New ones
+        # require the seller's applied listing, including after withdrawal.
+        # The optional execution declaration and receipt rule are part
+        # of the permit. Never consult today's provider catalog for past sales.
+        failures["executionPermit"] = scalar("""SELECT count(*) FROM token_market_attempts a
+            JOIN token_market_orders o ON o.id=a.order_id
+            LEFT JOIN token_market_contracts t ON t.order_id=o.id
+            WHERE a.permit_ms IS NOT NULL AND (
+              (json_type(a.permit_source,'$.execution') NOT IN ('null') AND (
+               json_type(a.permit_source,'$.execution.revision') IS NOT 'integer'
+               OR json_extract(a.permit_source,'$.execution.revision')<=0
+               OR json_type(a.permit_source,'$.execution.apis') IS NOT 'array'
+               OR NOT EXISTS(SELECT 1 FROM json_each(a.permit_source,'$.execution.apis') WHERE value=o.api)))
+              OR (json_extract(a.permit_source,'$.requireReceipt')=1 AND (
+                json_type(a.permit_source,'$.execution') IS NOT 'object' OR t.version IS NOT 2))
+            )""")
+        failures["executionReceipt"] = scalar("""SELECT count(*) FROM token_market_attempts a
+            JOIN token_market_orders o ON o.attempt_id=a.id
+            JOIN token_market_contracts t ON t.order_id=o.id
+            WHERE o.status='success' AND json_extract(a.permit_source,'$.requireReceipt')=1
+              AND (coalesce(json_extract(t.decision_json,'$.source'),'') NOT IN ('client','both')
+               OR a.usage_revision IS NULL OR a.usage_revision IS NOT json_extract(t.decision_json,'$.revision')
+               OR (SELECT count(*) FROM token_market_evidence e
+                   WHERE e.attempt=a.id AND e.source='client' AND e.revision>=a.usage_revision
+                   AND e.observed_ms<json_extract(t.decision_json,'$.cutoffMs'))<>1
+               OR NOT EXISTS(SELECT 1 FROM token_market_evidence e
+                   WHERE e.attempt=a.id AND e.source='client' AND e.revision=a.usage_revision
+                   AND e.observed_ms<json_extract(t.decision_json,'$.cutoffMs')
+                   AND json_extract(e.facts,'$.state')='observed' AND json_extract(e.facts,'$.read')=1
+                   AND json_type(e.facts,'$.tokens')='object'))""")
+        failures["listingPermit"] = scalar("""WITH issued AS (
+            SELECT a.*,json_extract(a.binding,'$.api') AS api,
+              json_extract(a.permit_source,'$.supplier') AS supplier,
+              json_extract(a.permit_source,'$.binding') AS fingerprint
+            FROM token_market_attempts a WHERE a.permit_ms IS NOT NULL
+        ) SELECT count(*) FROM issued a
+          JOIN token_market_orders o ON o.id=a.order_id
+          LEFT JOIN token_market_listings l ON l.operation=json_extract(a.permit_source,'$.listing')
+          LEFT JOIN token_market_verifications v ON v.id=json_extract(a.binding,'$.admission.verification')
+          WHERE (a.api IS NOT NULL OR o.api<>'responses' OR json_extract(a.permit_source,'$.api') IS NOT NULL) AND (
+            a.api IS NOT o.api OR a.api IS NOT json_extract(a.permit_source,'$.api')
+            OR a.admission_version IS NOT 1 OR json_extract(a.binding,'$.admission') IS NULL
+            OR json_extract(a.binding,'$.app') IS NOT CASE a.api WHEN 'gemini' THEN 'gemini'
+              WHEN 'messages' THEN 'claude' ELSE 'codex' END
+            OR coalesce(json_extract(a.permit_source,'$.profile'),'') NOT GLOB json_extract(a.binding,'$.app')||'.?*'
+            OR l.operation IS NULL OR l.applied_ms IS NULL OR l.applied_ms>a.permit_ms OR l.retired_ms<a.permit_ms
+            OR l.share_id IS NOT a.share_id OR l.installation IS NOT json_extract(a.binding,'$.installation')
+            OR l.market IS NOT json_extract(a.binding,'$.email') OR l.pool IS NOT a.pool OR l.seller IS NOT a.seller
+            OR l.grant_revision IS NOT json_extract(a.binding,'$.grantRevision')
+            OR l.consent IS NULL OR l.consent IS NOT json_extract(a.binding,'$.admission.consent')
+            OR l.expires_ms<=a.permit_ms
+            OR NOT EXISTS(SELECT 1 FROM json_each(l.scope) t
+              WHERE json_extract(t.value,'$.api')=a.api AND json_extract(t.value,'$.supplier')=a.supplier
+                AND json_extract(t.value,'$.binding')=a.fingerprint
+                AND (json_extract(t.value,'$.model')=a.model OR json_extract(t.value,'$.follow')=1))
+            OR (a.supplier='router_verified' AND (v.owner IS NOT l.owner OR v.consent IS NOT NULL
+              OR NOT EXISTS(SELECT 1 FROM json_each(v.apis) WHERE value=a.api)
+              OR NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(v.binding) THEN v.binding ELSE '{}' END)
+                WHERE key=a.api AND value=a.fingerprint)))
+          )""")
     if modern:
         failures["unexplainedRestriction"] = scalar("""SELECT count(*) FROM token_market_orders o
            WHERE coalesce(o.payout='disputed',0) <> EXISTS(SELECT 1 FROM token_market_restrictions r
@@ -375,7 +438,7 @@ def audit(c, now):
 
 
 def admission_inventory(c, domain, now):
-    """Compare v187 and v188 offline snapshots without trusting old display identities.
+    """Count confirmed scopes from v189 on, or compare v187 and v188 snapshots.
 
     Count only fixed-model bindings. No attempt to reconstruct routing, live
     catalogs, schedule windows, health or seller eligibility from a backup.
@@ -386,6 +449,18 @@ def admission_inventory(c, domain, now):
     if not domain or any(x in domain for x in "@:/?# ") or not domain.rstrip("."):
         raise ValueError("use only the canonical Router domain")
     market = "token@" + domain.lower().rstrip(".")
+    if version >= 189:
+        # Listing scope is evidence of seller intent only. It says nothing
+        # about live rules, availability or the current number of buyers.
+        rows = c.execute("""SELECT json_extract(t.value,'$.supplier'),json_extract(t.value,'$.model'),
+                json_extract(t.value,'$.api'),count(DISTINCT l.share_id),count(DISTINCT l.pool)
+            FROM token_market_listings l, json_each(l.scope) t
+            WHERE l.market=? AND l.applied_ms IS NOT NULL AND l.retired_ms IS NULL
+              AND l.consent IS NOT NULL AND (l.expires_ms IS NULL OR l.expires_ms>?)
+            GROUP BY 1,2,3 ORDER BY 1,2,3""", (market, now))
+        return {"snapshotOnly": True, "listedTargets": [
+            {"supplier": supplier, "model": model, "api": api, "shares": shares, "independentPools": pools}
+            for supplier, model, api, shares, pools in rows]}
     boundary = (c.execute("SELECT started_ms FROM token_market_source_epoch").fetchone()[0]
                 if version >= 188 else now)
     products = {model for model, sources in c.execute(
@@ -451,7 +526,7 @@ def admission_inventory(c, domain, now):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path, help="SQLite backup, never an application URL")
-    parser.add_argument("--market-domain", help="include the mixed codex grant inventory for this Router domain")
+    parser.add_argument("--market-domain", help="include confirmed seller scopes for this Router domain (legacy grant inventory before v189)")
     args = parser.parse_args()
     with sqlite3.connect(args.snapshot.resolve(strict=True).as_uri()+"?mode=ro", uri=True) as c:
         c.execute("PRAGMA query_only = ON")

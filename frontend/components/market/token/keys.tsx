@@ -99,7 +99,9 @@ export function ModelConnection({
   const [revision, reload] = React.useReducer((n) => n + 1, 0);
   const keys = useData<{ items: KeyInfo[] }>("me/keys", revision);
   const title = modelName(offer.model);
-  const current = catalog.models.find((m) => m.supplier === offer.supplier && m.model === offer.model);
+  const current = catalog.models.find(
+    (m) => m.supplier === offer.supplier && m.model === offer.model && m.api === offer.api,
+  );
   if (typeof step !== "string")
     return <KeyDialog access={step} catalog={catalog} offer={offer} close={close} manage={manage} />;
   if (!keys.data)
@@ -348,7 +350,19 @@ function KeyDialog({
     access.initialKey ? null : "me/keys/" + encodeURIComponent(access.id) + "/reveal",
   );
   const value = access.initialKey ?? data?.key;
-  const exampleModel = callable(catalog, access.scope, access.maxCoefficientPpm, offer?.model);
+  const exampleModel = offer ? offer.model : callable(catalog, access.scope, access.maxCoefficientPpm);
+  const protocols = [
+    ...new Set(
+      catalog.models
+        .filter(
+          (m) =>
+            m.model === exampleModel &&
+            (!offer || (offer.supplier === m.supplier && offer.api === m.api)) &&
+            allowsOffer(m, access.scope, access.maxCoefficientPpm),
+        )
+        .map((m) => m.api ?? "responses"),
+    ),
+  ];
   return (
     <Dialog
       title={access.label}
@@ -397,10 +411,14 @@ function KeyDialog({
         <DetailDisclosure
           icon={Terminal}
           title={w("怎么使用", "How to use it")}
-          hint={w("Codex 配置与 curl 示例", "Codex settings and a curl example")}
+          hint={w("按 API 查看示例", "Examples by API")}
         >
-          {exampleModel && catalog.baseUrl ? (
-            <Examples baseUrl={catalog.baseUrl} model={exampleModel} />
+          {exampleModel && protocols.length > 0 && catalog.baseUrl ? (
+            <div className="grid gap-3">
+              {protocols.map((a) => (
+                <Examples key={a} baseUrl={catalog.baseUrl} model={exampleModel} protocol={a} />
+              ))}
+            </div>
           ) : (
             <p className={muted}>
               {w("当前没有符合此 Key 的授权范围和限价的模型。", "No listed model fits this key’s scope and price cap.")}
@@ -771,7 +789,9 @@ function Editor({
   const reachable = catalog.models.filter(
     (m) => all || picked[m.supplier] === null || picked[m.supplier]?.includes(m.model),
   );
-  const shared = new Set(reachable.map((m) => m.model)).size < reachable.length;
+  const shared =
+    new Set(reachable.map((m) => m.model)).size <
+    new Set(reachable.map((m) => JSON.stringify([m.supplier, m.model]))).size;
   const minor = parseNonNegativeUsdMinor(amount);
   const badAmount = period !== "none" && (minor === null || minor < 10 || minor > 1_000_000_000);
   const now = Date.now();

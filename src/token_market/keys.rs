@@ -63,7 +63,7 @@ impl Scope {
     pub(super) fn selected(p: &supply::Product) -> Self {
         Self(p.sources.keys().map(|k| (k.clone(), None)).collect())
     }
-    fn allows(&self, supplier: &str, model: &str) -> bool {
+    pub(super) fn allows(&self, supplier: &str, model: &str) -> bool {
         self.0
             .get(supplier)
             .is_some_and(|list| list.as_ref().is_none_or(|l| l.contains(model)))

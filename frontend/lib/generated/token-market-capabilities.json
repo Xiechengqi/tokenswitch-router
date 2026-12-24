@@ -1,0 +1,1285 @@
+[
+  {
+    "supplier": "claude_oauth",
+    "profile": "claude.official_oauth",
+    "driver": "oauth.claude_messages",
+    "protocol": "anthropic_messages",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "claude_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "claude",
+    "profile": "claude.anthropic_api_key",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "codex_oauth",
+    "profile": "claude.openai_oauth",
+    "driver": "oauth.openai_codex",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "codex_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "codex_oauth",
+    "profile": "codex.openai_oauth",
+    "driver": "oauth.openai_codex",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "muse_oauth",
+    "profile": "claude.muse_oauth",
+    "driver": "oauth.muse_responses",
+    "protocol": "open_ai_responses",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "muse_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "muse_oauth",
+    "profile": "codex.muse_oauth",
+    "driver": "oauth.muse_responses",
+    "protocol": "open_ai_responses",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "muse_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "muse_oauth",
+    "profile": "gemini.muse_oauth",
+    "driver": "oauth.muse_responses",
+    "protocol": "open_ai_responses",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "muse_oauth",
+    "apis": [
+      "gemini"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "muse_web",
+    "profile": "claude.muse_web",
+    "driver": "special.muse_web",
+    "protocol": "special",
+    "revision": 1,
+    "blocked": "no_token_receipt",
+    "legacyApis": [],
+    "provider": "muse_web",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "muse_web",
+    "profile": "codex.muse_web",
+    "driver": "special.muse_web",
+    "protocol": "special",
+    "revision": 1,
+    "blocked": "no_token_receipt",
+    "legacyApis": [],
+    "provider": "muse_web",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "grok_oauth",
+    "profile": "claude.grok_oauth",
+    "driver": "oauth.grok_responses",
+    "protocol": "open_ai_responses",
+    "revision": 3,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "grok_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "grok_oauth",
+    "profile": "codex.grok_oauth",
+    "driver": "oauth.grok_responses",
+    "protocol": "open_ai_responses",
+    "revision": 3,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "grok_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kimi_code",
+    "profile": "claude.kimi_code",
+    "driver": "oauth.kimi_code",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "kimi_code",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kimi_code",
+    "profile": "codex.kimi_code",
+    "driver": "oauth.kimi_code",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "kimi_code",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "devin_oauth",
+    "profile": "claude.devin_oauth",
+    "driver": "special.devin_oauth",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "devin_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "devin_oauth",
+    "profile": "codex.devin_oauth",
+    "driver": "special.devin_oauth",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "devin_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "qoder_cosy",
+    "profile": "claude.qoder_cosy",
+    "driver": "special.qoder_cosy",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "qoder_cosy",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "qoder_cosy",
+    "profile": "codex.qoder_cosy",
+    "driver": "special.qoder_cosy",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "qoder_cosy",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "codebuddy_oauth",
+    "profile": "claude.codebuddy_oauth",
+    "driver": "special.codebuddy_oauth",
+    "protocol": "special",
+    "revision": 4,
+    "legacyApis": [],
+    "provider": "codebuddy_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "codebuddy_oauth",
+    "profile": "codex.codebuddy_oauth",
+    "driver": "special.codebuddy_oauth",
+    "protocol": "special",
+    "revision": 4,
+    "legacyApis": [],
+    "provider": "codebuddy_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "workbuddy_oauth",
+    "profile": "claude.workbuddy_oauth",
+    "driver": "special.workbuddy_oauth",
+    "protocol": "special",
+    "revision": 4,
+    "legacyApis": [],
+    "provider": "workbuddy_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "workbuddy_oauth",
+    "profile": "codex.workbuddy_oauth",
+    "driver": "special.workbuddy_oauth",
+    "protocol": "special",
+    "revision": 4,
+    "legacyApis": [],
+    "provider": "workbuddy_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "opencode_zen",
+    "profile": "claude.opencode_zen",
+    "driver": "special.opencode_zen",
+    "protocol": "special",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "opencode_zen",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "opencode_zen",
+    "profile": "codex.opencode_zen",
+    "driver": "special.opencode_zen",
+    "protocol": "special",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "opencode_zen",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_solo",
+    "profile": "claude.trae_solo",
+    "driver": "special.trae_solo",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_solo",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_solo",
+    "profile": "codex.trae_solo",
+    "driver": "special.trae_solo",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_solo",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_raw_chat",
+    "profile": "claude.trae_raw_chat",
+    "driver": "special.trae_raw_chat",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_raw_chat",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_raw_chat",
+    "profile": "codex.trae_raw_chat",
+    "driver": "special.trae_raw_chat",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_raw_chat",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_raw_chat_intl",
+    "profile": "claude.trae_raw_chat_intl",
+    "driver": "special.trae_raw_chat_intl",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_raw_chat_intl",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "trae_raw_chat_intl",
+    "profile": "codex.trae_raw_chat_intl",
+    "driver": "special.trae_raw_chat_intl",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "trae_raw_chat_intl",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kiro_oauth",
+    "profile": "claude.kiro_oauth",
+    "driver": "special.kiro",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "kiro_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kiro_oauth",
+    "profile": "codex.kiro_oauth",
+    "driver": "special.kiro",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "kiro_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "amazon_q_oauth",
+    "profile": "claude.amazon_q_oauth",
+    "driver": "special.amazon_q",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "amazon_q_oauth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "amazon_q_oauth",
+    "profile": "codex.amazon_q_oauth",
+    "driver": "special.amazon_q",
+    "protocol": "special",
+    "revision": 1,
+    "legacyApis": [],
+    "provider": "amazon_q_oauth",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "ollama_cloud",
+    "profile": "claude.ollama_cloud",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "ollama_cloud",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "ollama_cloud",
+    "profile": "codex.ollama_cloud",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "ollama_cloud",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "ollama_device",
+    "profile": "claude.ollama_device",
+    "driver": "ollama.device_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "ollama_cloud",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "ollama_device",
+    "profile": "codex.ollama_device",
+    "driver": "ollama.device_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "ollama_cloud",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "github_copilot",
+    "profile": "claude.github_copilot",
+    "driver": "special.copilot",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "github_copilot",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "github_copilot",
+    "profile": "codex.github_copilot",
+    "driver": "special.copilot",
+    "protocol": "special",
+    "revision": 3,
+    "legacyApis": [],
+    "provider": "github_copilot",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "aws_bedrock_aksk",
+    "profile": "claude.aws_bedrock_aksk",
+    "driver": "aws.bedrock_sigv4",
+    "protocol": "bedrock",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "aws_bedrock",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "aws_bedrock_api_key",
+    "profile": "claude.aws_bedrock_api_key",
+    "driver": "http.bedrock_bearer",
+    "protocol": "bedrock",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "aws_bedrock",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "openrouter",
+    "profile": "claude.openrouter",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "openrouter",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "openrouter",
+    "profile": "codex.openrouter",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "openrouter",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "nvidia",
+    "profile": "claude.nvidia",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "nvidia",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "nvidia",
+    "profile": "codex.nvidia",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "nvidia",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "deepseek_api",
+    "profile": "claude.deepseek_api",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "deepseek_api",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "deepseek_api",
+    "profile": "codex.deepseek_api",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "deepseek_api",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "codex",
+    "profile": "codex.openai_api_key",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "gemini",
+    "profile": "gemini.google_api_key",
+    "driver": "http.gemini_native",
+    "protocol": "gemini_native",
+    "revision": 2,
+    "legacyApis": [
+      "gemini"
+    ],
+    "provider": "gemini",
+    "apis": [
+      "gemini"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kimi_coding_api_key",
+    "profile": "claude.kimi_coding_api_key",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "kimi_coding_api_key",
+    "profile": "codex.kimi_coding_api_key",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "zhipu_glm_cn",
+    "profile": "claude.zhipu_glm_cn",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "zhipu_glm_cn",
+    "profile": "codex.zhipu_glm_cn",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "zhipu_glm_global",
+    "profile": "claude.zhipu_glm_global",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "zhipu_glm_global",
+    "profile": "codex.zhipu_glm_global",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "bailian_coding_plan_cn",
+    "profile": "claude.bailian_coding_plan_cn",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "bailian_coding_plan_cn",
+    "profile": "codex.bailian_coding_plan_cn",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "bailian_coding_plan_global",
+    "profile": "claude.bailian_coding_plan_global",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "bailian_coding_plan_global",
+    "profile": "codex.bailian_coding_plan_global",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "minimax_cn",
+    "profile": "claude.minimax_cn",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "minimax_cn",
+    "profile": "codex.minimax_cn",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "minimax_global",
+    "profile": "claude.minimax_global",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "minimax_global",
+    "profile": "codex.minimax_global",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "volcengine_coding_plan",
+    "profile": "claude.volcengine_coding_plan",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "volcengine_coding_plan",
+    "profile": "codex.volcengine_coding_plan",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "xiaomi_mimo_token_plan",
+    "profile": "claude.xiaomi_mimo_token_plan",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "xiaomi_mimo_token_plan",
+    "profile": "codex.xiaomi_mimo_token_plan",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "xiaomi_mimo_token_plan_sgp",
+    "profile": "claude.xiaomi_mimo_token_plan_sgp",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "xiaomi_mimo_token_plan_sgp",
+    "profile": "codex.xiaomi_mimo_token_plan_sgp",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "router_verified",
+    "profile": "claude.custom_http",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [
+      "messages"
+    ],
+    "provider": "claude",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "router_verified",
+    "profile": "claude.custom_http",
+    "driver": "http.anthropic_messages",
+    "protocol": "anthropic_messages",
+    "revision": 2,
+    "legacyApis": [],
+    "provider": "claude_auth",
+    "apis": [
+      "messages"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "router_verified",
+    "profile": "codex.custom_http",
+    "driver": "http.openai_chat",
+    "protocol": "open_ai_chat",
+    "revision": 2,
+    "legacyApis": [
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "chat",
+      "responses"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "router_verified",
+    "profile": "codex.custom_http",
+    "driver": "http.openai_responses",
+    "protocol": "open_ai_responses",
+    "revision": 2,
+    "legacyApis": [
+      "responses",
+      "chat"
+    ],
+    "provider": "codex",
+    "apis": [
+      "responses",
+      "chat"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  },
+  {
+    "supplier": "router_verified",
+    "profile": "gemini.custom_http",
+    "driver": "http.gemini_native",
+    "protocol": "gemini_native",
+    "revision": 2,
+    "legacyApis": [
+      "gemini"
+    ],
+    "provider": "gemini",
+    "apis": [
+      "gemini"
+    ],
+    "policies": [
+      "single",
+      "passthrough"
+    ]
+  }
+]

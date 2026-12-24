@@ -1,12 +1,15 @@
 //! Delivery evidence is independent from transport status. Only a clean
-//! Responses terminal and intact body can advance an order to billing.
+//! protocol terminal and intact body can advance an order to billing.
 use super::*;
 use crate::share_value_pricing::ValueTokens;
 
+mod native;
 const MAX_EVENT: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Observer {
+    api: Api,
+    native: native::State,
     buffer: Vec<u8>,
     completed: bool,
     failed: bool,
@@ -96,6 +99,12 @@ fn item_weight(item: &Value) -> u64 {
 }
 
 impl Observer {
+    pub fn new(api: Api) -> Self {
+        Self {
+            api,
+            ..Self::default()
+        }
+    }
     pub fn terminal_seen(&self) -> bool {
         self.completed || self.failed || self.done || self.refused
     }
@@ -244,6 +253,10 @@ impl Observer {
     /// read, even when it is not billable.
     pub fn document(&mut self, data: &[u8]) -> bool {
         if let Ok(v) = serde_json::from_slice::<Value>(data) {
+            if self.api != Api::Responses {
+                self.native_frame(&v, false);
+                return self.completed() || self.refused;
+            }
             self.terminal(&v);
             v["output"].is_array()
                 && (self.completed || matches!(self.failure, Some((_, "content_filtered"))))
@@ -271,6 +284,11 @@ impl Observer {
             return;
         }
         if data == "[DONE]" {
+            if self.api == Api::Chat {
+                self.completed = self.native.finished;
+            } else if self.api == Api::Messages || (self.api == Api::Gemini && !self.completed) {
+                self.failed = true
+            }
             self.done = true;
             return;
         }
@@ -278,6 +296,10 @@ impl Observer {
             self.failed = true;
             return;
         };
+        if self.api != Api::Responses {
+            self.native_frame(&v, true);
+            return;
+        }
         self.identity(&v);
         self.identity(&v["response"]);
         let delta = || v["delta"].as_str().map_or(0, weigh);

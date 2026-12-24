@@ -84,6 +84,7 @@ pub(crate) fn stop(
             return Err(AppError::Conflict("market grant changed".into()));
         }
         admission::retire(c, share, "withdrawn", ts)?;
+        c.execute("UPDATE token_market_listings SET retired_ms=?2 WHERE share_id=?1 AND retired_ms IS NULL",params![share,ts])?;
         let seq = if let Some((seq, _)) = state(c, &installation, share, owner, market)? {
             // A fresh seller command may explicitly target the new grant. Invalidate
             // any older child and consent, including an ACK still in transit.
@@ -322,6 +323,7 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
         let product = supply::products(c)?
             .into_iter()
             .find(|p| p.enabled && p.model == m.model)
+            .and_then(|p| p.variant(d.api))
             .ok_or_else(inactive)?;
         let p = if d.principal.key == "web" {
             product
@@ -356,6 +358,8 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
         let eligible = supply::evaluate(c, &s.store, &net, &items, &p, ts, supply::View::Dispatch)?;
         let Some(offer) = eligible.offers.iter().find(|o| {
             o.pool == m.pool
+                && o.binding.api == d.api
+                && m.app == d.api.app()
                 && o.binding.revision == m.config_revision
                 && o.binding.grant_revision == m.grant_revision
                 && o.binding.provider == m.provider_id
@@ -374,17 +378,23 @@ pub(crate) async fn permit(s: &ServerState, d: &Dispatch) -> Result<()> {
         if ts >= m.expires_at_ms || d.window.start.is_some_and(|start| ts < start) {
             return Err(rejected("schedule_closed"));
         }
-        let source = share.market_source.as_ref();
+        let source = d.api.source(share);
+        // Pin the receipt policy to the signed execution path. Never
+        // reinterpret existing orders when the registry gains a driver.
+        let require_receipt = d.api.requires_receipt(share);
+        if require_receipt && !evidence::strict(c, &m.order_id)? {
+            return Err(rejected("supply_changed"));
+        }
         let permission = encode(
-            &json!({"model":m.model,"supplier":supplier,"productRevision":p.revision,
+            &json!({"requireReceipt":require_receipt,"execution":source.and_then(|v|v.execution.as_ref()),"model":m.model,"api":d.api,"supplier":supplier,"productRevision":p.revision,
             "profile":source.map(|v|&v.profile),"driver":source.map(|v|&v.driver),"providerType":m.provider_type,
             "grantRevision":m.grant_revision,"allowed":p.sources.keys().collect::<Vec<_>>(),"seller":offer.seller,
             "share":d.share,"installation":d.installation,"pool":m.pool,
-            "binding":source.map(|v|&v.binding),"consent":source.and_then(|v|v.consent.as_ref())}),
+            "listing":source.and_then(|v|v.listing.as_ref()),"binding":source.map(|v|&v.binding),"consent":source.and_then(|v|v.consent.as_ref())}),
         )?;
         if c.execute("UPDATE token_market_attempts SET permit_ms=?2,permit_deadline_ms=?8,permit_source=?12 WHERE id=?1 AND schedule_revision=?9 AND window_end_ms IS ?10 AND window_start_ms IS ?11 AND permit_ms IS NULL AND finished_ms IS NULL AND binding=?3
  AND EXISTS(SELECT 1 FROM token_market_attempts first,json_each(first.initial_sources) j WHERE first.order_id=?4 AND first.position=1 AND j.value=?13)
- AND EXISTS(SELECT 1 FROM token_market_orders WHERE id=?4 AND buyer=?5 AND key_id=?6 AND status='active' AND attempt_id=?1 AND cancel_ms IS NULL AND deadline_ms>?2 AND seller=?7 AND order_deadline_ms=deadline_ms AND ?8=min(deadline_ms,coalesce(?10,deadline_ms),coalesce(json_extract(binding,'$.admission.validUntil'),deadline_ms)))",
+ AND EXISTS(SELECT 1 FROM token_market_orders WHERE id=?4 AND buyer=?5 AND key_id=?6 AND status='active' AND attempt_id=?1 AND cancel_ms IS NULL AND deadline_ms>?2 AND seller=?7 AND api=json_extract(binding,'$.api') AND order_deadline_ms=deadline_ms AND ?8=min(deadline_ms,coalesce(?10,deadline_ms),coalesce(json_extract(binding,'$.admission.validUntil'),deadline_ms)))",
  params![d.attempt,ts,encode(&offer.binding)?,m.order_id,d.buyer,d.principal.key,offer.seller,m.expires_at_ms,d.window.revision,d.window.end,d.window.start,permission,supplier])?!=1{return Err(inactive())}
         Ok(())
     })

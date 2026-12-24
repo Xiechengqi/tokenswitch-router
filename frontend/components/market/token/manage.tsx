@@ -11,7 +11,7 @@ import { date, Empty, field, heading, modelName, money, muted, tab, useData, use
 import { Details, names, OperationDialog, Orders, type Operation } from "./orders";
 import { TokenMarketSettings, type SettingsDraft } from "./settings";
 
-const SECTIONS = ["audit", "admission", "risk", "settings"] as const;
+const SECTIONS = ["audit", "risk", "settings"] as const;
 type Section = (typeof SECTIONS)[number];
 
 export function Manage({
@@ -28,7 +28,9 @@ export function Manage({
   refresh: () => void;
 }) {
   const w = useWords();
-  const [section, setSection] = React.useState<Section>(() => SECTIONS.find((s) => s === initial) ?? "audit");
+  const [section, setSection] = React.useState<Section>(() =>
+    initial === "admission" ? "settings" : (SECTIONS.find((s) => s === initial) ?? "audit"),
+  );
   const [pages, setPages] = React.useState<string[]>([]);
   const [category, setCategory] = React.useState("all");
   const risk = useData<Ledger>(
@@ -39,10 +41,7 @@ export function Manage({
     30000,
   );
   const waiting = risk.data?.review?.count ?? 0;
-  const admission = useData<{ counts: { pending?: number } }>("admin/admissions?summary=true", version, 30000);
-  const pending = admission.data?.counts.pending ?? 0;
   const labels = {
-    admission: w("供给准入", "Supply admission"),
     audit: w("审计", "Audit"),
     risk: w("风控", "Risk"),
     settings: w("设置", "Settings"),
@@ -79,9 +78,6 @@ export function Manage({
             onClick={() => choose(id)}
           >
             {labels[id]}
-            {id === "admission" && pending > 0 ? (
-              <span className="font-semibold tabular-nums text-amber-800">{pending}</span>
-            ) : null}
             {id === "risk" && waiting ? (
               <span className="font-semibold tabular-nums text-amber-700">{waiting}</span>
             ) : null}
@@ -112,12 +108,7 @@ export function Manage({
           refresh={refresh}
         />
       ) : (
-        <TokenMarketSettings
-          draft={draft}
-          setDraft={setDraft}
-          admission={section === "admission"}
-          onChanged={refresh}
-        />
+        <TokenMarketSettings draft={draft} setDraft={setDraft} onChanged={refresh} />
       )}
     </div>
   );

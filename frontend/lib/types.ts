@@ -495,8 +495,6 @@ export type ShareUserUsageEditMap = Record<string, ShareUserUsageEdit>;
 
 export type ShareUserQuotaConversion = { credential: string; targetUsedPicos?: string; targetUsedTokens?: number; reason?: string };
 export type ShareUserGrant = {
-  /** Draft only, separate from the Client's quota policy. */
-  marketSchedule?: import("@/components/market/token/schedule").ScheduleEdit;
   /** Local draft only, sent as explicit permission intent when saved. */
   reconfirmOperations?: import("./share-capabilities").ShareOperation[];
   effectiveOperations?: import("./share-capabilities").ShareOperation[];
@@ -668,8 +666,6 @@ export type ShareClientUnbanResponse = {
 };
 
 export type ShareSettingsPatch = {
-  /** Router-only metadata. Removed before sending the actual Share patch. */
-  marketSchedule?: {edit: import("@/components/market/token/schedule").ScheduleEdit; grantRevision: number};
   grantCapabilityEdits?: Record<string, import("./share-grant-capabilities").GrantCapabilityEdit>;
   capabilityPolicy?: ShareCapabilityPolicy; capabilityConsent?: CapabilityConsent;
   expectedAccountCycle?: AccountQuotaCycle;

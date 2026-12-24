@@ -75,7 +75,7 @@ pub(in crate::token_market) struct Load {
 fn gates(c: &Connection, offers: &[Offer], model: &str) -> Result<HashMap<String, Circuit>> {
     let mut keys = BTreeSet::new();
     for o in offers {
-        keys.extend(scopes(&o.pool, model));
+        keys.extend(scopes(&o.pool, model, o.binding.api));
         keys.extend(local_scopes(&o.share, &o.binding, model));
     }
     Ok(c.prepare("SELECT scope,generation,failures,until_ms,probe,touched_ms,suspects,reason FROM token_market_circuits
@@ -104,11 +104,12 @@ pub(in crate::token_market) fn batch(
                 &o.share,
                 &o.binding.installation,
                 o.binding.revision,
+                o.binding.api,
             )
         })
         .collect();
     let mut stmt=c.prepare("WITH candidates AS (
-        SELECT key AS n,value->>0 AS pool,value->>1 AS share_id,value->>2 AS installation,value->>3 AS revision FROM json_each(?1)
+        SELECT key AS n,value->>0 AS pool,value->>1 AS share_id,value->>2 AS installation,value->>3 AS revision,value->>4 AS api FROM json_each(?1)
     ), capacity AS (
         SELECT q.pool,q.installation,min(cap.slots) AS slots,min(cap.slots)<>max(cap.slots) AS mismatch,
             max(CASE WHEN cap.observed_ms>?4-3000 THEN cap.occupied ELSE 0 END) AS occupied
@@ -127,15 +128,16 @@ pub(in crate::token_market) fn batch(
       CASE WHEN ?5 IS NOT NULL THEN (SELECT count(*)>=12 AND (sum(effect='model')*4>=count(*) OR
         (count(output_ms)>=12 AND sum(output_ms-started_ms>15000)*2>count(output_ms)))
         FROM (SELECT effect,output_ms,started_ms,decision_json FROM token_market_attempts a
-          WHERE a.pool=q.pool AND a.model=?2 ORDER BY seq DESC LIMIT 32)
+          WHERE a.pool=q.pool AND a.model=?2 AND coalesce(a.binding->>'api','responses')=q.api
+          ORDER BY seq DESC LIMIT 32)
         WHERE started_ms>?4-900000 AND effect IN ('success','model') AND decision_json->>'class'=?5) ELSE 0 END,coalesce(cap.mismatch,0)
     FROM candidates q LEFT JOIN capacity cap ON cap.pool=q.pool AND cap.installation=q.installation
     ORDER BY q.n")?;
     let loads = stmt
         .query_map(params![encode(&ids)?, model, buyer, now, class], |row| {
             let o = &offers[row.get::<_, usize>(0)?];
-            let mut circuits =
-                scopes(&o.pool, model).map(|key| gates.get(&key).cloned().unwrap_or_default());
+            let mut circuits = scopes(&o.pool, model, o.binding.api)
+                .map(|key| gates.get(&key).cloned().unwrap_or_default());
             if circuits[0].until == i64::MAX
                 && o.confirmed_at_ms
                     .is_some_and(|seen| seen > circuits[0].touched && seen <= now)

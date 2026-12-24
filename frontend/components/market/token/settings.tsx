@@ -3,7 +3,10 @@
  * and are saved together: every save asks for the login password, and the Router
  * accepts only ten of those in 15 minutes. Turning the market on or off is
  * saved at once and leaves the draft alone. */
-import { Admissions } from "./admission";
+import { apiNames, apiIds } from "./endpoints";
+import { ApiRules, Designation } from "./api-rules";
+import type { ApiMap, ApiRulesMap } from "./common";
+import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import {
   previewOf,
   type Config,
@@ -21,7 +24,6 @@ import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/det
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import {
   api,
-  CODEX_SUPPLIERS,
   CopyValue,
   Dialog,
   Empty,
@@ -45,15 +47,13 @@ import {
 type Editing = "open" | "save" | { supplier?: string } | { product?: Product; from: string };
 const DEFAULT_PPM = 100000;
 const sorted = (map: object) => Object.entries(map).sort(([a], [b]) => (a < b ? -1 : 1));
-const plain = ({ model, priceKey, enabled, sources }: Product) =>
-  JSON.stringify([model, priceKey, enabled, sorted(sources)]);
+const plain = ({ model, priceKey, enabled, sources, apiRules }: Product) =>
+  JSON.stringify([model, priceKey, enabled, sorted(sources), sorted(apiRules ?? {})]);
 export function TokenMarketSettings({
-  admission,
   onChanged,
   draft,
   setDraft,
 }: {
-  admission?: boolean;
   onChanged?: () => void;
   draft?: SettingsDraft;
   setDraft: (draft?: SettingsDraft) => void;
@@ -66,22 +66,30 @@ export function TokenMarketSettings({
     () =>
       stored && {
         ...stored,
-        ...(draft ? { suppliers: draft.suppliers, products: draft.products } : {}),
+        ...(draft ? { apiRules: draft.apiRules, suppliers: draft.suppliers, products: draft.products } : {}),
       },
     [stored, draft],
   );
   const [saved, setSaved] = React.useState(false);
   const [editing, edit] = React.useState<Editing>();
-  const [supply, setSupply] = React.useState<{ items: Preview[]; error?: string }>({ items: [] });
+  const [supply, setSupply] = React.useState<{
+    items: Preview[];
+    error?: string;
+    priceStamp?: string;
+    affectedKeys?: number;
+    readyPools?: number;
+  }>({ items: [] });
   React.useEffect(() => {
-    if (!data?.products.length) {
+    if (!data || (!draft && !data.products.length)) {
       setSupply({ items: [] });
       return;
     }
     setSupply({ items: [] });
     const controller = new AbortController();
     previewOf(data, data.products, controller.signal, draft?.verifications).then(
-      (items) => setSupply({ items }),
+      (result) => {
+        if (!controller.signal.aborted) setSupply(result);
+      },
       (e: Error) => {
         if (!controller.signal.aborted) setSupply({ items: [], error: e.message });
       },
@@ -101,13 +109,28 @@ export function TokenMarketSettings({
     return !old || plain(old) !== plain(p);
   };
   const changes = data && stored ? data.products.filter(unsaved) : [];
-  const repriced = data && stored ? supplierChanges(stored.suppliers, data.suppliers) : [];
+  const repriced =
+    data && stored
+      ? [
+          ...new Set([
+            ...supplierChanges(stored.suppliers, data.suppliers),
+            ...suppliers.filter((id) => JSON.stringify(data.apiRules[id]) !== JSON.stringify(stored.apiRules[id])),
+          ]),
+        ]
+      : [];
   const stage = (change: Partial<Editable>) => {
     if (!data || !stored) return;
-    const next = { suppliers: data.suppliers, products: data.products, verifications: draft?.verifications, ...change };
+    const next = {
+      apiRules: data.apiRules,
+      suppliers: data.suppliers,
+      products: data.products,
+      verifications: draft?.verifications,
+      ...change,
+    };
     const same =
       !next.verifications?.length &&
       !supplierChanges(stored.suppliers, next.suppliers).length &&
+      JSON.stringify(next.apiRules) === JSON.stringify(stored.apiRules) &&
       next.products.map(plain).join() === stored.products.map(plain).join();
     setDraft(same ? undefined : { ...next, base: draft?.base ?? stored.revision });
     edit(undefined);
@@ -148,116 +171,109 @@ export function TokenMarketSettings({
               )}
             </Alert>
           ) : null}
-          {admission ? (
-            <Admissions
+          <section aria-labelledby="tm-market" className="grid min-w-0 gap-2">
+            <h3 id="tm-market" className={heading}>
+              {w("市场", "Market")}
+            </h3>
+            <DetailRows className="border-slate-200">
+              <DetailRow
+                icon={Power}
+                title={
+                  <span className="flex flex-wrap items-center gap-2">
+                    {w("接受新订单", "New orders")}
+                    <StatusChip tone={!data.enabled ? "idle" : data.open ? "ok" : "warn"}>
+                      {!data.enabled ? w("已停止", "Off") : data.open ? w("已开放", "On") : w("暂时停止", "Held")}
+                    </StatusChip>
+                  </span>
+                }
+                hint={
+                  data.enabled && !data.open
+                    ? w("全站资金暂停或市场邮箱冲突", "Router finance is paused, or the market email is taken")
+                    : undefined
+                }
+                action={
+                  <Button size="sm" className="h-9" variant="outline" onPress={() => open("open")}>
+                    {data.enabled ? w("停止接单", "Turn off") : w("开放接单", "Turn on")}
+                  </Button>
+                }
+              />
+              <DetailRow
+                icon={Percent}
+                title={w("平台服务费", "Platform fee") + " · " + data.commissionBps / 100 + "%"}
+                hint={w("与其他市场共用，收益 7 天后到账", "Shared with other markets. Income pays out after 7 days")}
+                action={
+                  <Link
+                    href="/settings/?section=provider_commission"
+                    className="inline-flex h-9 items-center rounded-lg px-2.5 text-sm font-medium text-slate-700 underline-offset-4 hover:text-slate-900 hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    {w("全站设置", "Router settings")}
+                  </Link>
+                }
+              />
+              <DetailDisclosure icon={Globe} title={w("市场地址", "Market addresses")} hint={data.baseUrl}>
+                <div className="grid gap-3">
+                  <CopyValue label={w("API 地址", "API URL")} value={data.baseUrl} />
+                </div>
+              </DetailDisclosure>
+            </DetailRows>
+          </section>
+          <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 id="tm-products" className={heading}>
+                {w("供应商与售价", "Suppliers and prices")}
+                {suppliers.length ? (
+                  <span className="ml-1.5 tabular-nums text-slate-400">{suppliers.length}</span>
+                ) : null}
+              </h3>
+              <Button
+                size="sm"
+                className="ml-auto h-9 shrink-0"
+                variant={suppliers.length ? "outline" : "primary"}
+                isDisabled={suppliers.length >= 50}
+                onPress={() => open({ supplier: undefined })}
+              >
+                <Plus className="size-4" />
+                {w("添加供应商", "Add supplier")}
+              </Button>
+            </div>
+            {suppliers.length ? (
+              suppliers.map((id) => (
+                <SupplierGroup
+                  key={id}
+                  id={id}
+                  config={data}
+                  repriced={repriced.includes(id)}
+                  unsaved={unsaved}
+                  supply={supply.items.filter((v) => v.supplier === id)}
+                  edit={open}
+                />
+              ))
+            ) : (
+              <Empty>{w("还没有供应商", "No suppliers yet")}</Empty>
+            )}
+          </section>
+          {suppliers.includes("router_verified") && (
+            <Designation
               config={data}
-              draft={draft}
-              stage={stage}
-              version={version}
+              decisions={draft?.verifications ?? []}
+              stage={(v) => stage({ verifications: v })}
               changed={(rev, id) => {
                 if (draft && draft.base === rev - 1)
                   setDraft({
                     ...draft,
                     base: rev,
-                    verifications: draft.verifications?.filter((d) => d.shareId !== id),
+                    verifications: draft.verifications?.filter((v) => v.shareId !== id),
                   });
                 refresh();
                 onChanged?.();
               }}
             />
-          ) : (
-            <>
-              <section aria-labelledby="tm-market" className="grid min-w-0 gap-2">
-                <h3 id="tm-market" className={heading}>
-                  {w("市场", "Market")}
-                </h3>
-                <DetailRows className="border-slate-200">
-                  <DetailRow
-                    icon={Power}
-                    title={
-                      <span className="flex flex-wrap items-center gap-2">
-                        {w("接受新订单", "New orders")}
-                        <StatusChip tone={!data.enabled ? "idle" : data.open ? "ok" : "warn"}>
-                          {!data.enabled ? w("已停止", "Off") : data.open ? w("已开放", "On") : w("暂时停止", "Held")}
-                        </StatusChip>
-                      </span>
-                    }
-                    hint={
-                      data.enabled && !data.open
-                        ? w("全站资金暂停或市场邮箱冲突", "Router finance is paused, or the market email is taken")
-                        : undefined
-                    }
-                    action={
-                      <Button size="sm" className="h-9" variant="outline" onPress={() => open("open")}>
-                        {data.enabled ? w("停止接单", "Turn off") : w("开放接单", "Turn on")}
-                      </Button>
-                    }
-                  />
-                  <DetailRow
-                    icon={Percent}
-                    title={w("平台服务费", "Platform fee") + " · " + data.commissionBps / 100 + "%"}
-                    hint={w(
-                      "与其他市场共用，收益 7 天后到账",
-                      "Shared with other markets. Income pays out after 7 days",
-                    )}
-                    action={
-                      <Link
-                        href="/settings/?section=provider_commission"
-                        className="inline-flex h-9 items-center rounded-lg px-2.5 text-sm font-medium text-slate-700 underline-offset-4 hover:text-slate-900 hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                      >
-                        {w("全站设置", "Router settings")}
-                      </Link>
-                    }
-                  />
-                  <DetailDisclosure icon={Globe} title={w("市场地址", "Market addresses")} hint={data.baseUrl}>
-                    <div className="grid gap-3">
-                      <CopyValue label={w("API 地址", "API URL")} value={data.baseUrl} />
-                      <CopyValue label={w("授权邮箱", "Grant email")} value={data.email} />
-                    </div>
-                  </DetailDisclosure>
-                </DetailRows>
-              </section>
-              <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 id="tm-products" className={heading}>
-                    {w("供应商与售价", "Suppliers and prices")}
-                    {suppliers.length ? (
-                      <span className="ml-1.5 tabular-nums text-slate-400">{suppliers.length}</span>
-                    ) : null}
-                  </h3>
-                  <Button
-                    size="sm"
-                    className="ml-auto h-9 shrink-0"
-                    variant={suppliers.length ? "outline" : "primary"}
-                    isDisabled={suppliers.length >= 50}
-                    onPress={() => open({ supplier: undefined })}
-                  >
-                    <Plus className="size-4" />
-                    {w("添加供应商", "Add supplier")}
-                  </Button>
-                </div>
-                {suppliers.length ? (
-                  suppliers.map((id) => (
-                    <SupplierGroup
-                      key={id}
-                      id={id}
-                      config={data}
-                      repriced={repriced.includes(id)}
-                      unsaved={unsaved}
-                      supply={supply.items.filter((v) => v.supplier === id)}
-                      edit={open}
-                    />
-                  ))
-                ) : (
-                  <Empty>{w("还没有供应商", "No suppliers yet")}</Empty>
-                )}
-              </section>
-            </>
           )}
           {typeof editing === "object" && "supplier" in editing ? (
             <SupplierDialog
               config={data}
               id={editing.supplier}
+              published={!!editing.supplier && Object.hasOwn(stored.suppliers, editing.supplier)}
               supply={supply.items}
               stage={stage}
               close={() => edit(undefined)}
@@ -268,6 +284,9 @@ export function TokenMarketSettings({
               draft={editing === "save" ? draft : undefined}
               changes={changes}
               preview={supply.items}
+              priceStamp={supply.priceStamp}
+              affectedKeys={supply.affectedKeys}
+              readyPools={supply.readyPools}
               close={() => edit(undefined)}
               done={() => {
                 // The switch moved the revision on; the draft was made by the same person.
@@ -323,6 +342,7 @@ function SupplierGroup({
 }) {
   const w = useWords();
   const products = config.products.filter((p) => id in p.sources);
+  const supportsOrders = canLinkModel(config, id);
   return (
     <section
       aria-label={providerName(id, w)}
@@ -334,21 +354,31 @@ function SupplierGroup({
           <span className="whitespace-nowrap font-medium tabular-nums text-slate-700">
             {w("官方价", "List")} × {multiple(config.suppliers[id])}
           </span>
+          {apiIds
+            .filter((a) => config.apiRules[id]?.[a])
+            .map((a) => (
+              <span key={a} className="text-xs text-slate-600">
+                {apiNames[a]}
+              </span>
+            ))}
           {repriced ? <Unsaved /> : null}
+          {!supportsOrders && <StatusChip tone="warn">{w("暂停接单", "Orders paused")}</StatusChip>}
         </h4>
         <div className="flex gap-2">
-          <Button
-            size="sm"
-            className="h-9"
-            variant="ghost"
-            isDisabled={config.products.length >= 100}
-            onPress={() => edit({ product: undefined, from: id })}
-          >
-            <Plus className="size-4" />
-            {w("添加模型", "Add model")}
-          </Button>
+          {supportsOrders && (
+            <Button
+              size="sm"
+              className="h-9"
+              variant="ghost"
+              isDisabled={config.products.length >= 100 || !Object.keys(config.apiRules[id] ?? {}).length}
+              onPress={() => edit({ product: undefined, from: id })}
+            >
+              <Plus className="size-4" />
+              {w("添加模型", "Add model")}
+            </Button>
+          )}
           <Button size="sm" className="h-9" variant="outline" onPress={() => edit({ supplier: id })}>
-            {w("修改折扣", "Edit discount")}
+            {w("编辑供应商", "Edit supplier")}
           </Button>
         </div>
       </header>
@@ -361,13 +391,19 @@ function SupplierGroup({
               own={p.sources[id]}
               ppm={p.sources[id] ?? config.suppliers[id]}
               unsaved={unsaved(p)}
-              preview={supply.find((v) => v.model === p.model)}
+              preview={supply.filter((v) => v.supplier === id && v.model === p.model && !v.removed)}
               edit={() => edit({ product: p, from: id })}
             />
           ))}
         </ul>
       ) : (
-        <p className="px-4 py-5 text-center text-sm text-slate-500">{w("还没有模型", "No models yet")}</p>
+        <p className="px-4 py-5 text-center text-sm text-slate-500">
+          {supportsOrders
+            ? Object.keys(config.apiRules[id] ?? {}).length
+              ? w("还没有模型", "No models yet")
+              : w("请在编辑供应商中选择接收的 API", "Edit the supplier to enable an API")
+            : unavailableReason(config, id, w)}
+        </p>
       )}
     </section>
   );
@@ -386,11 +422,11 @@ function ProductRow({
   own: number | null;
   ppm: number;
   unsaved: boolean;
-  preview?: Preview;
+  preview: Preview[];
   edit: () => void;
 }) {
   const w = useWords();
-  const base = preview?.price?.rates["standard/base"];
+  const base = preview[0]?.price?.rates["standard/base"];
   const cell = "text-sm font-semibold tabular-nums text-slate-900";
   return (
     <li className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 px-4 py-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
@@ -413,7 +449,7 @@ function ProductRow({
       <div className="col-span-2 grid grid-cols-2 gap-4 md:contents">
         <div className="min-w-0">
           <div className={muted}>{w("买家价 输入 / 输出", "Buyer price in / out")}</div>
-          {preview && !base ? (
+          {preview.length && !base ? (
             <div className="text-sm font-medium text-amber-800">{w("缺少官方价", "No list price")}</div>
           ) : (
             <div className={cell}>{base ? rate(base.input, ppm) + " / " + rate(base.output, ppm) : "—"}</div>
@@ -421,7 +457,15 @@ function ProductRow({
         </div>
         <div className="min-w-0">
           <div className={muted}>{w("可用 / 已挂售供给", "Available / listed supply")}</div>
-          <div className={cell}>{preview ? preview.ready + " / " + preview.authorized : "—"}</div>
+          {preview.length ? (
+            preview.map((v) => (
+              <div key={v.api} className={cell}>
+                {apiNames[v.api]} · {v.ready} / {v.authorized}
+              </div>
+            ))
+          ) : (
+            <span className={muted}>{w("无接收 API", "No active API")}</span>
+          )}
         </div>
       </div>
     </li>
@@ -434,6 +478,9 @@ function SaveDialog({
   draft,
   changes,
   preview,
+  priceStamp,
+  affectedKeys,
+  readyPools,
   close,
   done,
 }: {
@@ -441,26 +488,47 @@ function SaveDialog({
   draft?: SettingsDraft;
   changes: Product[];
   preview: Preview[];
+  priceStamp?: string;
+  affectedKeys?: number;
+  readyPools?: number;
   close: () => void;
   done: () => void;
 }) {
   const w = useWords();
   const { run, busy, error } = useAction();
   const [rights, setRights] = React.useState(false);
+  const [acceptPause, setAcceptPause] = React.useState(false);
+  const paused = preview.filter(
+    (p) =>
+      p.removed &&
+      stored.products.some((old) => old.enabled && old.model === p.model && p.supplier in old.sources) &&
+      !preview.some((v) => !v.removed && v.model === p.model && v.supplier === p.supplier),
+  );
+  const reasons: Record<string, string> = {
+    disabled: w("入口未开", "API disabled"),
+    fixed: w("固定目标不符", "Fixed target differs"),
+    policy: w("策略不符", "Policy mismatch"),
+    catalog: w("目录未确认或拒绝", "Catalog missing or denied"),
+    filtered: w("模型受限", "Filtered"),
+    unlisted: w("尚未挂售", "Not listed"),
+    temporary: w("暂不可用", "Temporarily unavailable"),
+  };
   const enabled = draft ? stored.enabled : !stored.enabled;
   const [operationId] = React.useState(() => crypto.randomUUID());
   const confirm = enabled || !!draft?.verifications?.length;
   const save = () =>
     run(async () => {
-      const { suppliers, products } = draft ?? stored;
+      const { suppliers, products, apiRules } = draft ?? stored;
       await api("admin/settings", "PUT", {
         enabled,
         suppliers,
+        apiRules,
         products,
         rightsConfirmed: rights,
         operationId,
         verifications: draft?.verifications,
-        priceStamp: draft ? preview[0]?.priceStamp : undefined,
+        priceStamp: draft ? priceStamp : undefined,
+        confirmPause: draft && acceptPause ? true : undefined,
         revision: draft?.base ?? stored.revision,
       });
       done();
@@ -484,7 +552,7 @@ function SaveDialog({
           isDisabled={
             busy ||
             (confirm && !rights) ||
-            (!!draft && (draft.base !== stored.revision || (draft.products.length > 0 && !preview.length)))
+            (!!draft && (draft.base !== stored.revision || !priceStamp || (paused.length > 0 && !acceptPause)))
           }
           onPress={save}
         >
@@ -554,34 +622,59 @@ function SaveDialog({
             {w("尚未关联模型的供应商暂时无法接单。", "Suppliers without a linked model cannot receive orders yet.")}
           </p>
         )}
+      {draft && priceStamp && (
+        <div className="grid gap-2 text-sm">
+          <span>
+            {w("去重后可接单池", "Distinct ready pools")} · {readyPools ?? 0}
+          </span>
+          {!!affectedKeys && (
+            <Alert status="warning">
+              {affectedKeys}{" "}
+              {w(
+                "把有效 Key 会失去部分可调用范围。其他可用来源及历史订单不受影响。",
+                "active keys lose access to one or more offers. Other sources and past orders are unaffected.",
+              )}
+            </Alert>
+          )}
+          {!!paused.length && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={acceptPause} onChange={(e) => setAcceptPause(e.target.checked)} />
+              {w("确认暂停以下失去全部 API 的来源和模型", "Pause the following offers that lose their last API")} ·{" "}
+              {[...new Set(paused.map((p) => providerName(p.supplier, w) + " / " + p.model))].join(", ")}
+            </label>
+          )}
+        </div>
+      )}
       {draft &&
-        preview
-          .filter(
-            (p) =>
-              p.impact &&
-              (p.removed ||
-                p.impact.added > 0 ||
-                (p.impact.lost ?? 0) > 0 ||
-                p.impact.beforeReady !== (p.actualReady ?? p.ready)),
-          )
-          .map((p) => (
-            <div key={p.supplier + "/" + p.model} className={"break-all " + muted}>
-              <Provider id={p.supplier} /> · {p.model} ·{" "}
-              {p.removed && <strong>{w("移除来源", "Source removed")} · </strong>}
-              {!!p.impact?.lost && (
-                <strong>
-                  {w("减少", "Lost")} {p.impact.lost} Share ·{" "}
-                </strong>
-              )}
-              {!!p.impact?.added && (
-                <>
-                  {w("新增", "Added")} {p.impact.added} Share · {p.impact.sellers} {w("位卖家", "sellers")} ·{" "}
-                  {p.impact.pools} {w("个新独立池", "new pools")} ·{" "}
-                </>
-              )}
-              {w("可接单池", "Ready pools")} {p.impact?.beforeReady} → {p.actualReady ?? p.ready}
-            </div>
-          ))}
+        preview.map((p) => (
+          <div key={p.supplier + "/" + p.model + "/" + p.api} className={"break-all " + muted}>
+            <Provider id={p.supplier} /> · {p.model} · {apiNames[p.api]} ·{" "}
+            {p.removed && <strong>{w("移除来源", "Source removed")} · </strong>}
+            {!!p.impact?.lost && (
+              <strong>
+                {w("减少", "Lost")} {p.impact.lost} Share ·{" "}
+              </strong>
+            )}
+            {!!p.impact?.added && (
+              <>
+                {w("新增", "Added")} {p.impact.added} Share · {p.impact.sellers} {w("位卖家", "sellers")} ·{" "}
+                {p.impact.pools} {w("个新独立池", "new pools")} ·{" "}
+              </>
+            )}
+            {w("可接单池", "Ready pools")} {p.impact?.beforeReady} → {p.actualReady ?? p.ready}
+            {!p.removed && (
+              <div>
+                {w("符合 / 已挂售", "Eligible / listed")} {p.potential} / {p.authorized}{" "}
+                {Object.entries(p.blocked ?? {}).map(([id, n]) => (
+                  <span key={id}>
+                    {" "}
+                    · {reasons[id] ?? id} {n}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
       {draft &&
       changes.some((p) =>
         Object.keys(p.sources).some(
@@ -591,8 +684,8 @@ function SaveDialog({
       ) ? (
         <p className={muted}>
           {w(
-            "标准组合开放后，现有及以后符合条件的授权会自动接收。",
-            "Published standard combinations accept current and future matching grants.",
+            "新 API 需要卖家主动挂售。仅明确选择跟随的同一 API 可自动接收新模型。",
+            "New APIs require seller consent. New models only follow an explicit opt-in for that API.",
           )}
         </p>
       ) : null}
@@ -611,6 +704,7 @@ function SaveDialog({
 function SupplierDialog({
   config,
   id,
+  published,
   supply,
   stage,
   close,
@@ -618,16 +712,21 @@ function SupplierDialog({
   config: Config;
   /** Undefined to add one. */
   id?: string;
+  published: boolean;
   supply: Preview[];
   stage: (change: Partial<Editable>) => void;
   close: () => void;
 }) {
   const w = useWords();
-  // Use the exact supplier list supported by this Router.
-  const choices = [...new Set(config.providerTypes?.length ? config.providerTypes : CODEX_SUPPLIERS)].filter(
-    (t) => !(t in config.suppliers),
-  );
-  const [chosen, choose] = React.useState(id ?? choices[0] ?? "");
+  const [query, setQuery] = React.useState("");
+  const [selected, choose] = React.useState("");
+  const choices = supplierChoices(config, query, w);
+  const chosen = id ?? (choices.includes(selected) ? selected : "");
+  const supportsOrders = canLinkModel(config, chosen);
+  const [rules, setRules] = React.useState<ApiRulesMap>({});
+  const max = config.apiCapabilities[chosen] ?? {};
+  const first = apiIds.find((api) => max[api]);
+  const map: ApiMap = rules[chosen] ?? config.apiRules[chosen] ?? (!id && first ? { [first]: max[first] } : {});
   const saved = config.suppliers[chosen];
   const [text, setText] = React.useState(multiple(saved ?? DEFAULT_PPM));
   const ppm = parseMultiple(text);
@@ -639,7 +738,7 @@ function SupplierDialog({
   return (
     <Dialog
       title={id ? providerName(id, w) : w("添加供应商", "Add supplier")}
-      subtitle={id ? w("整个供应商的售价折扣", "Discount for the whole supplier") : undefined}
+      subtitle={id ? w("默认售价折扣和接收规则", "Default discount and API rules") : undefined}
       close={close}
       footer={
         <>
@@ -649,7 +748,9 @@ function SupplierDialog({
               variant="ghost"
               onPress={() => {
                 const { [id]: _, ...suppliers } = config.suppliers;
-                stage({ suppliers });
+                const apiRules = { ...config.apiRules };
+                delete apiRules[id];
+                stage({ suppliers, apiRules });
               }}
             >
               {w("移除", "Remove")}
@@ -658,21 +759,98 @@ function SupplierDialog({
           <Button
             className="h-11"
             variant="primary"
-            isDisabled={!chosen || !ppm || ppm === saved}
-            onPress={() => stage({ suppliers: { ...config.suppliers, [chosen]: ppm! } })}
+            isDisabled={
+              !chosen ||
+              !ppm ||
+              (!published && (!supportsOrders || !Object.keys(map).length)) ||
+              (ppm === saved && JSON.stringify(map) === JSON.stringify(config.apiRules[chosen] ?? {}))
+            }
+            onPress={() => {
+              const products = config.products.map((p) => {
+                const old = p.apiRules?.[chosen];
+                if (!old) return p;
+                const next: ApiMap = {};
+                for (const id of apiIds) {
+                  const limit = map[id],
+                    m = old[id];
+                  if (limit && m && (limit === "both" || m === "both" || m === limit))
+                    next[id] = limit === "both" ? m : limit;
+                }
+                return { ...p, apiRules: { ...p.apiRules, [chosen]: next } };
+              });
+              stage({
+                suppliers: { ...config.suppliers, [chosen]: ppm! },
+                apiRules: { ...config.apiRules, [chosen]: map },
+                products,
+              });
+            }}
           >
             {w("确定", "Apply")}
           </Button>
         </>
       }
     >
-      {id ? null : choices.length ? (
-        <Choices
-          label={w("供应商", "Supplier")}
-          items={choices.map((t) => [t, <Provider key={t} id={t} />, chosen === t, () => choose(t)])}
-        />
-      ) : (
-        <Empty>{w("所有供应商都已添加", "Every supplier is already here")}</Empty>
+      {!id && (
+        <fieldset className="grid min-w-0 gap-2">
+          <legend className={"mb-1 " + muted}>{w("供应商", "Supplier")}</legend>
+          <input
+            type="search"
+            className={field + " w-full"}
+            aria-label={w("搜索供应商", "Search suppliers")}
+            placeholder={w("搜索供应商或 API", "Search suppliers or APIs")}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div
+            key={query}
+            role="group"
+            aria-label={w("供应商列表", "Supplier list")}
+            className="grid max-h-[36dvh] min-w-0 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2"
+          >
+            {choices.map((key) => {
+              const apis = supplierApis(config, key);
+              const name =
+                key === "router_verified" ? w("自定义 · 本站官验", "Custom · Site verified") : providerName(key, w);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-label={name}
+                  aria-describedby={"tm-supplier-" + key}
+                  aria-pressed={chosen === key}
+                  disabled={!apis.length}
+                  className={
+                    "grid min-w-0 content-start gap-1 rounded-lg px-3 py-2 text-left text-xs transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring " +
+                    (chosen === key
+                      ? "bg-sky-100 text-sky-900"
+                      : "bg-slate-100 text-slate-800 enabled:hover:bg-slate-200 disabled:cursor-not-allowed")
+                  }
+                  onClick={() => choose(key)}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 font-semibold">
+                    <Provider id={key} logoOnly />
+                    <span className="min-w-0 break-words">{name}</span>
+                  </span>
+                  <span id={"tm-supplier-" + key} className={apis.length ? "text-slate-600" : "text-amber-800"}>
+                    {apis.length ? apis.map((api) => apiNames[api]).join(" · ") : unavailableReason(config, key, w)}
+                  </span>
+                </button>
+              );
+            })}
+            {!choices.length && (
+              <Empty>
+                {query.trim()
+                  ? w("未找到匹配的供应商", "No matching suppliers")
+                  : w("所有供应商都已添加", "Every supplier is already here")}
+              </Empty>
+            )}
+          </div>
+          {chosen && (
+            <span role="status" className="text-xs font-medium text-slate-700">
+              {w("已选", "Selected")} · {providerName(chosen, w)}
+            </span>
+          )}
+        </fieldset>
       )}
       <label className="grid gap-1">
         <span className={muted}>{w("售价折扣（官方价倍数）", "Discount (multiple of the list price)")}</span>
@@ -688,7 +866,16 @@ function SupplierDialog({
           <span className={muted}>{w("0.1 即一折", "0.1 is 10% of list")}</span>
         </span>
       </label>
-      {!products.length && chosen && (
+      {supportsOrders && <ApiRules max={max} value={map} set={(v) => setRules({ ...rules, [chosen]: v })} />}
+      {supportsOrders && !Object.keys(map).length && (
+        <p className="text-xs text-amber-800" role="status">
+          {published
+            ? w("保存后将暂停该供应商接单。", "Saving pauses orders for this supplier.")
+            : w("请至少选择一个接收的 API。", "Select at least one API.")}
+        </p>
+      )}
+      {chosen && !supportsOrders && <p className={muted}>{unavailableReason(config, chosen, w)}</p>}
+      {!products.length && chosen && supportsOrders && (
         <p className={muted}>
           {w(
             "请再关联模型。只添加供应商不会新增可接单模型。",
@@ -735,14 +922,16 @@ function SupplierDialog({
           </tbody>
         </table>
       ) : null}
-      <p className={muted}>
-        {rows.some(({ p }) => p.sources[chosen] !== null)
-          ? w(
-              "单独设置过折扣的模型不变。只影响新订单。",
-              "Models with their own discount stay. Applies to new orders only.",
-            )
-          : w("只影响新订单。", "Applies to new orders only.")}
-      </p>
+      {id && supportsOrders && (
+        <p className={muted}>
+          {rows.some(({ p }) => p.sources[chosen] !== null)
+            ? w(
+                "单独设置过折扣的模型不变。只影响新订单。",
+                "Models with their own discount stay. Applies to new orders only.",
+              )
+            : w("只影响新订单。", "Applies to new orders only.")}
+        </p>
+      )}
     </Dialog>
   );
 }
@@ -796,16 +985,25 @@ function ProductDialog({
   const duplicate = !product && config.products.some((old) => old.model === p.model);
   const complete = !!p.model && !!p.priceKey && Object.keys(own).length > 0 && !duplicate;
   // Discounts do not change what is available, so typing one asks nothing.
-  const subject = JSON.stringify([p.model, p.priceKey, Object.keys(own).sort()]);
+  const apiRules = Object.fromEntries(Object.entries(p.apiRules ?? {}).filter(([id]) => id in own));
+  const subject = JSON.stringify([p.model, p.priceKey, Object.keys(own).sort(), apiRules]);
   const [result, setResult] = React.useState<{ subject: string; items?: Preview[]; error?: string }>();
   React.useEffect(() => {
     if (!complete) return;
     const controller = new AbortController();
-    const [model, priceKey, ids] = JSON.parse(subject) as [string, string, string[]];
+    const [model, priceKey, ids, rules] = JSON.parse(subject) as [string, string, string[], ApiRulesMap];
     const timer = setTimeout(() => {
-      const probe = { model, priceKey, enabled: true, sources: Object.fromEntries(ids.map((id) => [id, null])) };
+      const probe = {
+        model,
+        priceKey,
+        apiRules: rules,
+        enabled: true,
+        sources: Object.fromEntries(ids.map((id) => [id, null])),
+      };
       previewOf(config, [probe], controller.signal).then(
-        (items) => setResult({ subject, items }),
+        ({ items }) => {
+          if (!controller.signal.aborted) setResult({ subject, items });
+        },
         (e: Error) => {
           if (!controller.signal.aborted) setResult({ subject, error: e.message });
         },
@@ -817,8 +1015,13 @@ function ProductDialog({
     };
   }, [complete, config, subject]);
   const checked = complete && result?.subject === subject ? result : undefined;
-  const price = checked?.items?.[0]?.price;
-  const next: Product = { ...p, sources };
+  const price = checked?.items?.find((v) => !v.removed)?.price;
+  const pausing =
+    !!product?.enabled &&
+    !!checked?.items &&
+    checked.items.every((v) => v.removed) &&
+    Object.keys(own).every((id) => id in product.sources);
+  const next: Product = { ...p, sources, apiRules };
   const changed = !product || plain(next) !== plain(product);
   return (
     <Dialog
@@ -839,7 +1042,7 @@ function ProductDialog({
           <Button
             className="h-11"
             variant="primary"
-            isDisabled={!complete || invalid || !changed || (p.enabled && !price)}
+            isDisabled={!complete || invalid || !changed || (p.enabled && !price && !pausing)}
             onPress={() =>
               stage({
                 products: product
@@ -887,6 +1090,11 @@ function ProductDialog({
         </legend>
         <ul className="divide-y divide-slate-200 rounded-lg border border-slate-300">
           {Object.keys(config.suppliers)
+            .filter(
+              (id) =>
+                (canLinkModel(config, id) && Object.keys(config.apiRules[id] ?? {}).length > 0) ||
+                Object.hasOwn(product?.sources ?? {}, id),
+            )
             .sort((a, b) => providerName(a, w).localeCompare(providerName(b, w)))
             .map((id) => {
               const on = id in own;
@@ -923,6 +1131,39 @@ function ProductDialog({
                       </label>
                     ) : null}
                   </div>
+                  {on && (
+                    <div className="ml-6 grid gap-2">
+                      <label className="flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={!!apiRules[id]}
+                          onChange={(e) => {
+                            const next = { ...apiRules };
+                            if (e.target.checked) next[id] = { ...config.apiRules[id] };
+                            else delete next[id];
+                            edit({ apiRules: next });
+                          }}
+                        />
+                        {w("单独限制 API 和模型策略", "Limit APIs and model policies")} ·{" "}
+                        {apiRules[id] ? w("单独设置", "Custom") : w("沿用供应商", "Inherited")}
+                      </label>
+                      {apiRules[id] && (
+                        <ApiRules
+                          max={config.apiRules[id] ?? {}}
+                          value={apiRules[id]}
+                          set={(v) => edit({ apiRules: { ...apiRules, [id]: v } })}
+                        />
+                      )}
+                      {checked?.items
+                        ?.filter((v) => v.supplier === id && !v.removed)
+                        .map((v) => (
+                          <span key={v.api} className={muted}>
+                            {apiNames[v.api]} · {w("可接单池 / 已挂售 / 符合", "Ready pools / listed / eligible")}{" "}
+                            {v.ready} / {v.authorized} / {v.potential}
+                          </span>
+                        ))}
+                    </div>
+                  )}
                   {on && row && base ? (
                     <dl className="grid grid-cols-2 gap-x-3 gap-y-1 pl-6 text-xs tabular-nums sm:grid-cols-3">
                       {[

@@ -12,7 +12,8 @@ pub(super) fn receipt_tx(c: &Connection, id: &str, ts: i64) -> Result<bool> {
         FROM token_market_orders o JOIN token_market_attempts a ON o.attempt_id=a.id AND a.order_id=o.id
         JOIN share_request_logs l ON l.request_id=a.id AND l.share_id=a.share_id
         AND l.installation_id=json_extract(a.binding,'$.installation') AND l.provider_id=json_extract(a.binding,'$.provider')
-        AND l.user_email=json_extract(a.binding,'$.email') AND l.app_type='codex' AND l.is_health_check=0
+        AND l.user_email=json_extract(a.binding,'$.email') AND l.app_type=json_extract(a.binding,'$.app') AND coalesce(json_extract(a.binding,'$.api'),'responses')=o.api AND l.is_health_check=0
+ AND (json_extract(a.binding,'$.api') IS NULL OR (l.request_model=a.model AND l.operation=CASE o.api WHEN 'chat' THEN 'chat_completions' WHEN 'gemini' THEN 'gemini_generate_content' ELSE o.api END))
         WHERE o.id=?1 AND o.status='awaiting_usage' AND o.deadline_ms>?2",params![id,ts],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?,
             r.get::<_,u64>(4)?,r.get::<_,u64>(5)?,r.get::<_,Option<u64>>(6)?,r.get::<_,Option<u64>>(7)?,
@@ -286,7 +287,7 @@ async fn maintain(state: &ServerState) -> Result<()> {
     for (supplier, p) in products
         .iter()
         .filter(|p| p.enabled)
-        .flat_map(|p| p.by_supplier())
+        .flat_map(|p| p.endpoints())
     {
         let c = state.store.conn.lock().await;
         let s = supply::evaluate(
@@ -299,8 +300,15 @@ async fn maintain(state: &ServerState) -> Result<()> {
             supply::View::Catalog,
         )?;
         c.execute(
-            "INSERT OR IGNORE INTO token_market_availability VALUES(?1,?2,?3,?4,?5)",
-            params![ts / 60000, p.model, supplier, s.pools as i64, s.busy as i64],
+            "INSERT OR IGNORE INTO token_market_availability VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                ts / 60000,
+                p.model,
+                supplier,
+                s.pools as i64,
+                s.busy as i64,
+                p.api.id()
+            ],
         )?;
     }
     Ok(())

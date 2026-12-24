@@ -1,5 +1,4 @@
-//! Construct the eligible set from authoritative grants. No second opt-in
-//! flag or persistent inventory to become stale on revocation.
+//! Live intersection of a seller listing, Client grants and published offers.
 use super::*;
 use crate::models::{ShareAppProvider, ShareDescriptor, ShareProviderModelPolicy, ShareUserGrant};
 use crate::store::{self, AppStore, model_health, request_health};
@@ -14,6 +13,12 @@ pub(super) struct Product {
     /// Accepted provider types. A value is this model's own coefficient;
     /// `None` follows the supplier.
     pub sources: BTreeMap<String, Option<i64>>,
+    #[serde(default)]
+    pub api_rules: routes::Rules,
+    #[serde(skip)]
+    pub effective: routes::Rules,
+    #[serde(skip)]
+    pub api: Api,
     pub enabled: bool,
     #[serde(default)]
     pub revision: i64,
@@ -49,19 +54,26 @@ pub(super) fn suppliers(c: &Connection) -> Result<BTreeMap<String, i64>> {
 
 pub(super) fn products(c: &Connection) -> Result<Vec<Product>> {
     let rates = suppliers(c)?;
+    let mut rules = routes::read(c)?;
+    let global = rules.remove("").unwrap_or_else(routes::defaults);
     let rows=c.prepare("SELECT model,price_key,sources_json,enabled,revision FROM token_market_products ORDER BY model")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?)))?
         .collect::<crate::db::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(|(model, price_key, sources, enabled, revision)| {
-            Ok(Product {
+            let mut p = Product {
+                api_rules: rules.remove(&model).unwrap_or_default(),
+                effective: Default::default(),
+                api: Api::Responses,
                 model,
                 price_key,
                 sources: decode(&sources)?,
                 enabled,
                 revision,
                 rates: rates.clone(),
-            })
+            };
+            p.configure(&global);
+            Ok(p)
         })
         .collect()
 }
@@ -194,7 +206,7 @@ fn healthy(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<bo
     )
 }
 
-/// The Codex surface is the only Responses endpoint. Never combine a
+/// Never combine a
 /// provider's identity on one App with a policy from another.
 pub(super) fn match_policy(
     p: &Product,
@@ -203,7 +215,7 @@ pub(super) fn match_policy(
     supplier: Option<&str>,
 ) -> bool {
     v.id == bound
-        && v.app == "codex"
+        && v.app == p.api.app()
         && v.enabled
         && supplier.is_some_and(|t| p.sources.contains_key(t))
         && allowed(&p.model, v)
@@ -223,13 +235,13 @@ fn can_spend(
     install: &str,
     s: &ShareDescriptor,
     g: &ShareUserGrant,
+    app: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     if g.policy
         .expires_at
         .is_some_and(|t| t <= now.timestamp_millis())
-        || (!g.policy.allowed_apps.is_empty()
-            && !g.policy.allowed_apps.iter().any(|a| a == "codex"))
+        || (!g.policy.allowed_apps.is_empty() && !g.policy.allowed_apps.iter().any(|a| a == app))
     {
         return Ok(false);
     }
@@ -371,9 +383,12 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Projection {
     pub offers: Vec<Offer>,
+    pub requires_receipt: bool,
     pub rows: Vec<Value>,
     pub pools: usize,
     pub busy: usize,
+    pub blocked: BTreeMap<&'static str, usize>,
+    pub ready_pools: BTreeSet<String>,
     pub potential: usize,
     pub authorized: usize,
     pub outside_schedule: usize,
@@ -436,24 +451,51 @@ pub(super) fn evaluate(
         let id = &s.share_id;
         let grant = s.user_grants.get(market);
         let active = grant.filter(|g| g.active);
-        let bound = s.bindings.get("codex");
-        let providers: Vec<_> = s
-            .app_providers
-            .codex
-            .iter()
-            .filter(|v| Some(&v.id) == bound)
-            .collect();
-        let provider = providers.first().copied();
+        let app = p.api.app();
+        let bound = s.bindings.get(app);
+        let provider = p.api.provider(s);
         let mut deadline = date(&s.expires_at).unwrap_or(i64::MAX);
         let source = network.source(c, installation, s, market)?;
-        let route = source.route(&p.model, now);
-        let policy_match = providers.len() == 1
-            && s.support.codex
+        let route = source.route(s, p.api, &p.model, now);
+        let policy_match = p.api.enabled(s)
+            && route
+                .and_then(|r| p.effective.get(r))
+                .and_then(|v| v.get(&p.api))
+                .is_some_and(|m| {
+                    provider
+                        .and_then(|v| v.model_policy.as_ref())
+                        .is_some_and(|policy| m.accepts(policy))
+                })
             && provider
                 .zip(bound)
                 .is_some_and(|(v, b)| match_policy(p, b, v, route))
-            && !store.is_requested_model_blocked(id, "codex", &p.model);
+            && !store.is_requested_model_blocked(id, app, &p.model);
         let opt_in = admission::grant(s, market).is_some();
+        if details && !policy_match && route.is_some_and(|id| p.sources.contains_key(id)) {
+            let why = if !p.api.enabled(s) || !provider.is_some_and(|v| v.enabled) {
+                "disabled"
+            } else if !route
+                .and_then(|id| p.effective.get(id))
+                .and_then(|rules| rules.get(&p.api))
+                .is_some_and(|mode| {
+                    provider
+                        .and_then(|v| v.model_policy.as_ref())
+                        .is_some_and(|p| mode.accepts(p))
+                })
+            {
+                "policy"
+            } else if provider.is_some_and(|v| {
+                matches!(
+                    v.model_policy,
+                    Some(ShareProviderModelPolicy::Single { .. })
+                )
+            }) {
+                "fixed"
+            } else {
+                "filtered"
+            };
+            *out.blocked.entry(why).or_default() += 1;
+        }
         if !policy_match && (!details || !opt_in) {
             continue;
         }
@@ -497,9 +539,27 @@ pub(super) fn evaluate(
         let known = provider.filter(|_| passthrough).and_then(|v| {
             store
                 .catalogs
-                .market_support(id, installation, s.config_revision, &v.id, &p.model)
+                .market_support(id, installation, s.config_revision, app, &v.id, &p.model)
         });
+        let selected = route.is_some_and(|r| source.listing.covers(s, p.api, r, &p.model));
+        let follow = source.listing.targets.iter().any(|t| {
+            t.api == p.api.id()
+                && t.follow
+                && route == Some(&t.supplier)
+                && p.api.source(s).is_some_and(|x| x.binding == t.binding)
+        });
+        let requires_receipt = p.api.requires_receipt(s);
+        let missing = passthrough
+            && known.is_none()
+            && if route == Some(admission::VERIFIED) {
+                !source.manual_evidence(p.api, &p.model, now)
+            } else {
+                p.api != Api::Responses || requires_receipt
+            };
         let matched = details
+            && selected
+            && !missing
+            && p.enabled
             && policy_match
             && opt_in
             && !stopped
@@ -517,13 +577,13 @@ pub(super) fn evaluate(
             if !policy_match {
                 return Ok("model_mismatch");
             }
-            if s.contract_version < 16 {
+            if s.contract_version < 16 || p.api.source(s).and_then(|x| x.version) != Some(2) {
                 return Ok("upgrade_required");
             }
             if active.is_some() && !opt_in {
                 return Ok("identity_conflict");
             }
-            if s.free_access {
+            if s.free_access || s.personal_only == Some(true) {
                 return Ok("free_share");
             }
             if s.share_status != "active"
@@ -533,9 +593,7 @@ pub(super) fn evaluate(
             {
                 return Ok("inactive");
             }
-            if opt_in && active.is_some_and(|g| g.role != "token_market") {
-                return Ok("reconfirm");
-            }
+
             if let Some(reason) = schedule_reason
                 && (!(details || network.preview)
                     || !matches!(reason, "schedule_waiting" | "schedule_ended"))
@@ -617,6 +675,9 @@ pub(super) fn evaluate(
             if matches!(known, Some((false, _))) {
                 return Ok("not_in_catalog");
             }
+            if missing {
+                return Ok("catalog_required");
+            }
             if !open {
                 return Ok("paused");
             }
@@ -627,7 +688,14 @@ pub(super) fn evaluate(
             if g.role != "token_market" || g.manager != crate::models::ShareGrantManager::Manual {
                 return Ok("reconfirm");
             }
-            if !can_spend(c, installation, s, g, at)? {
+            if !selected {
+                return Ok(if source.listing.current {
+                    "eligible"
+                } else {
+                    "reconfirm"
+                });
+            }
+            if !can_spend(c, installation, s, g, app, at)? {
                 return Ok("grant_limit");
             }
             if let Some(reason) = schedule_reason {
@@ -638,7 +706,7 @@ pub(super) fn evaluate(
                 .and_then(|v| v.window(now))
                 .ok_or_else(inactive)?;
             let supplier = route.ok_or_else(inactive)?;
-            let admission = source.proof(s, supplier);
+            let admission = source.proof(s, supplier, p.api);
             if s.market_source.is_some() && admission.is_none() {
                 return Ok("source_mismatch");
             }
@@ -653,7 +721,8 @@ pub(super) fn evaluate(
                     provider: v.id.clone(),
                     provider_type: v.provider_type.clone().ok_or_else(inactive)?,
                     admission,
-                    app: "codex".into(),
+                    api: p.api,
+                    app: app.into(),
                     revision: s.config_revision,
                     grant_revision: g.revision,
                     email: market.into(),
@@ -663,7 +732,9 @@ pub(super) fn evaluate(
                 share_limit: pool_limit(s.parallel_limit),
                 router_active: network.active.get(id).copied().unwrap_or(0) as i64,
                 concurrency: g.policy.parallel_limit.map(i64::from).unwrap_or(i64::MAX),
-                unconfirmed: passthrough && known.is_none(),
+                // Allow one normal buyer request until the first settlement
+                // confirms that this account, model and API report real usage.
+                unconfirmed: requires_receipt || (passthrough && known.is_none()),
                 confirmed_at_ms: known.map(|(_, at)| at.saturating_mul(1000)),
             };
             candidate = Some(offer);
@@ -685,7 +756,24 @@ pub(super) fn evaluate(
         if can_sell {
             out.potential += 1
         }
-        if policy_match && opt_in {
+        if details && policy_match {
+            let why = match reason {
+                "catalog_required" | "not_in_catalog" => Some("catalog"),
+                _ if !selected && can_sell => Some("unlisted"),
+                "health"
+                | "offline"
+                | "quota"
+                | "grant_limit"
+                | "schedule_waiting"
+                | "schedule_ended"
+                | "provider_unavailable" => Some("temporary"),
+                _ => None,
+            };
+            if let Some(k) = why {
+                *out.blocked.entry(k).or_default() += 1;
+            }
+        }
+        if policy_match && selected {
             out.authorized += 1;
             if matches!(reason, "schedule_waiting" | "schedule_ended") {
                 out.outside_schedule += 1;
@@ -697,20 +785,26 @@ pub(super) fn evaluate(
                 // slots are taken. Fill in the live status in one batch.
                 positions.push(out.rows.len());
             }
+            out.requires_receipt |= requires_receipt;
             out.offers.push(offer);
         }
         if details
             && (opt_in
                 || stopped
                 || syncing
-                || can_sell
+                || policy_match
                 || reason == "upgrade_required"
                 || matches!(
                     reason,
                     "identity_conflict" | "seller_identity" | "owner_missing"
                 ))
         {
-            out.rows.push(json!({"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
+            let quote = route
+                .and_then(|id| p.by_supplier().find(|(r, _)| *r == id))
+                .and_then(|(r, one)| terms(c, store, &one, now).ok().map(|t| (r, t)))
+                .map(|(r, t)| inference::quote(&t, &p.model, r, p.api))
+                .transpose()?;
+            out.rows.push(json!({"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
                 "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),"syncState":stop.as_ref().map(|s|if s.1=="removed" && opt_in && !syncing {"changed"}else{s.1.as_str()}),
                 "capacityReason":capacity_reason,"resetMs":reset_ms,"cooldownUntil":(until>0&&until<i64::MAX).then_some(until),"defaultExpiresAt":deadline,
@@ -737,6 +831,9 @@ pub(super) fn evaluate(
         if details {
             let row = &mut out.rows[positions[i]];
             row["reason"] = json!(reason);
+            if matches!(reason, "cooldown" | "busy" | "model_denied") {
+                *out.blocked.entry("temporary").or_default() += 1;
+            }
             row["capacityReason"] = json!(load.reason);
             row["cooldownUntil"] =
                 json!((0 < load.until && load.until < i64::MAX).then_some(load.until));
@@ -744,6 +841,9 @@ pub(super) fn evaluate(
     }
     out.busy = busy.difference(&pools).count();
     out.pools = pools.len();
+    if details {
+        out.ready_pools = pools.into_iter().cloned().collect();
+    }
     Ok(out)
 }
 

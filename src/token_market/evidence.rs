@@ -95,7 +95,6 @@ pub(crate) fn record_receipt(
     l: &crate::models::ShareRequestLogEntry,
 ) -> Result<()> {
     if l.is_health_check
-        || l.app_type != "codex"
         || !l
             .user_email
             .as_deref()
@@ -103,13 +102,15 @@ pub(crate) fn record_receipt(
     {
         return Ok(());
     }
-    let row=c.query_row("SELECT o.id,a.model,o.status,t.version FROM token_market_attempts a
+    let row=c.query_row("SELECT o.id,a.model,o.status,t.version,coalesce(json_extract(a.permit_source,'$.requireReceipt'),0) FROM token_market_attempts a
  JOIN token_market_orders o ON o.id=a.order_id AND o.attempt_id=a.id JOIN token_market_contracts t ON t.order_id=o.id
  WHERE a.id=?1 AND a.share_id=?2 AND json_extract(a.binding,'$.installation')=?3
- AND json_extract(a.binding,'$.provider')=?4 AND json_extract(a.binding,'$.email')=?5 AND a.model=?6",
- params![l.request_id,l.share_id,installation,l.provider_id,l.user_email,l.request_model],
- |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).optional()?;
-    let Some((id, model, status, version)) = row else {
+ AND json_extract(a.binding,'$.provider')=?4 AND json_extract(a.binding,'$.email')=?5 AND a.model=?6
+ AND json_extract(a.binding,'$.app')=?7 AND coalesce(json_extract(a.binding,'$.api'),'responses')=o.api
+ AND (json_extract(a.binding,'$.api') IS NULL OR ?8=CASE o.api WHEN 'chat' THEN 'chat_completions' WHEN 'gemini' THEN 'gemini_generate_content' ELSE o.api END)",
+ params![l.request_id,l.share_id,installation,l.provider_id,l.user_email,l.request_model,l.app_type,l.operation],
+ |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,bool>(4)?))).optional()?;
+    let Some((id, model, status, version, require_receipt)) = row else {
         // Never attach a mismatched report to someone else's order. Count it
         // separately only when it references a known market attempt.
         if c.query_row(
@@ -153,6 +154,8 @@ pub(crate) fn record_receipt(
         "conflict"
     } else if l.market_observed.is_none_or(|m| m & 3 != 3 || m & !15 != 0)
         || l.usage_estimated
+        || (require_receipt
+            && (l.actual_model.is_empty() || l.market_observed.is_none_or(|m| m & 4 == 0)))
         || l.usage_state != "observed"
         || (l.is_streaming && stream.is_none())
     {
@@ -284,6 +287,8 @@ struct Decision {
     empty: bool,
     truncated: bool,
     revision: Option<i64>,
+    requires_receipt: bool,
+    receipt_observed: bool,
 }
 impl Decision {
     fn merge(&mut self, f: &Fact) {
@@ -335,12 +340,23 @@ impl Decision {
         }
         self.tokens = Some(prior);
     }
+    fn missing_receipt(&self) -> bool {
+        self.requires_receipt && !self.receipt_observed
+    }
     fn ready(&self) -> bool {
-        self.read && self.tokens.is_some() && !self.conflict && !self.empty && !self.pending
+        self.read
+            && self.tokens.is_some()
+            && !self.conflict
+            && !self.empty
+            && !self.pending
+            && !self.missing_receipt()
     }
 }
 fn decide(c: &Connection, id: &str, cutoff: i64) -> Result<Decision> {
-    let mut d = Decision::default();
+    let mut d = Decision {
+        requires_receipt: c.query_row("SELECT coalesce(json_extract(a.permit_source,'$.requireReceipt'),0) FROM token_market_orders o JOIN token_market_attempts a ON a.id=o.attempt_id WHERE o.id=?1",params![id],|row|row.get(0)).optional()?.unwrap_or(false),
+        ..Decision::default()
+    };
     let mut q=c.prepare("SELECT e.source,e.revision,e.facts FROM token_market_evidence e JOIN token_market_orders o ON o.attempt_id=e.attempt
  WHERE o.id=?1 AND e.observed_ms<?2 ORDER BY e.source DESC,e.revision DESC,e.facts")?;
     let rows = q.query_map(params![id, cutoff], |r| {
@@ -367,6 +383,11 @@ fn decide(c: &Connection, id: &str, cutoff: i64) -> Result<Decision> {
         prior = Some(rev);
         if d.revision.is_none() {
             d.pending = f.state == "pending";
+            // A converted response can contain synthetic counters. Only the
+            // newest independent observation may confirm such a delivery.
+            if source == "client" && f.state == "observed" && f.read && f.tokens.is_some() {
+                d.receipt_observed = true;
+            }
             d.revision = Some(rev)
         }
         if matches!(f.state.as_str(), "pending" | "missing") {
@@ -477,7 +498,7 @@ fn late(c: &Connection, id: &str, ts: i64) -> Result<()> {
                 .ok()
                 .is_none_or(|(due, _)| due < paid)
         });
-    if all.conflict || changed {
+    if all.conflict || all.missing_receipt() || changed {
         exception(c, id, "late_usage_conflict", ts)?;
         let refs=c.prepare("SELECT id FROM token_market_orders WHERE reference_id=?1 AND paid_units>0 AND payout!='refunded'")?.query_map(params![id],|r|r.get::<_,String>(0))?.collect::<crate::db::Result<Vec<_>>>()?;
         for dependent in refs {
@@ -494,7 +515,10 @@ pub(super) fn settle(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return Ok(());
     };
     let mut d = decide(c, id, cutoff)?;
-    if cutoff < hard && d.pending && !d.conflict {
+    if cutoff < hard
+        && (d.pending || (d.missing_receipt() && d.revision.is_none() && !d.empty))
+        && !d.conflict
+    {
         if ts < hard {
             c.execute(
                 "UPDATE token_market_contracts SET due_ms=?2 WHERE order_id=?1",
@@ -574,6 +598,10 @@ pub(super) fn settle(c: &Connection, id: &str, ts: i64) -> Result<()> {
         &a,
         if clear {
             Effect::Success
+        } else if d.requires_receipt && !d.empty && (d.missing_receipt() || d.conflict) {
+            // Don't keep selling a route we cannot settle. Other models,
+            // APIs and accounts retain their independent capacity.
+            Effect::Model
         } else {
             Effect::Neutral
         },

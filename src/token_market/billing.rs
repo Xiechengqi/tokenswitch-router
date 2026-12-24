@@ -67,6 +67,7 @@ pub(super) fn reserve(t: &Terms, bounds: &Bounds) -> Result<i64> {
 }
 
 pub(super) struct Purchase<'a> {
+    pub api: Api,
     pub buyer: &'a str,
     pub key: &'a str,
     pub idem: &'a str,
@@ -166,9 +167,9 @@ pub(super) fn begin_with_ceiling_tx(
         &time(now)?,
     )?;
     c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
-        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15)",
+        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm,api) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?16)",
         params![id,p.buyer,p.key,p.idem,p.hash,p.model,encode(p.terms)?,hold,now,p.deadline,
-            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap])?;
+            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap,p.api.id()])?;
     Ok(id)
 }
 
@@ -284,7 +285,7 @@ pub(super) fn cancel_tx(
     }
     c.execute(
         "UPDATE token_market_orders AS o SET cancel_ms=?3,reference_id=(
-        SELECT h.id FROM token_market_orders h WHERE h.buyer=o.buyer AND h.key_id=o.key_id AND h.model=o.model
+        SELECT h.id FROM token_market_orders h WHERE h.buyer=o.buyer AND h.key_id=o.key_id AND h.model=o.model AND h.api=o.api
         AND h.supplier=o.supplier
         AND (h.supplier<>'codex' OR (h.started_ms>=(SELECT started_ms FROM token_market_source_epoch))=(o.started_ms>=(SELECT started_ms FROM token_market_source_epoch)))
         AND json_extract(h.terms_json,'$.coefficientPpm','$.tier','$.priceKey','$.price')

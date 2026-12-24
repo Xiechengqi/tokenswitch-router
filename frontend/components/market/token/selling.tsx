@@ -1,9 +1,17 @@
 "use client";
 
+import { apiIds, apiNames } from "./endpoints";
+import {
+  previewValueQuota,
+  quotaConversionInput,
+  quotaConversionNeeded,
+  parseInitialValueUsage,
+  valuePreviewBlocker,
+} from "@/lib/share-value-quota";
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { ChevronRight, Coins, Hourglass, Mail, ReceiptText, Tag, Wallet } from "lucide-react";
+import { ChevronRight, Coins, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleEditor, ScheduleLine, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { replaceCurrentSearch } from "@/lib/url-search";
@@ -22,7 +30,6 @@ import type { ShareTokenPeriod, ShareUserLimitStatusRow, ShareUserPolicy } from 
 import {
   api,
   cards,
-  CopyValue,
   date,
   Dialog,
   Empty,
@@ -94,7 +101,6 @@ export function supplyState(w: Words, reason: string): State {
       label: w("未启用", "Inactive"),
       fix: w("Share 已停用或到期，请先启用。", "Enable or renew the Share first."),
     },
-    binding_missing: { tone: "warn", label: w("请核对 Codex 绑定和授权", "Check Codex binding and access") },
     grant_expired: {
       tone: "warn",
       label: w("授权已到期", "Grant expired"),
@@ -160,8 +166,42 @@ export function supplyState(w: Words, reason: string): State {
       fix: w("请联系平台了解原因。", "Contact support for the reason."),
     },
     not_in_catalog: { tone: "idle", label: w("账号不支持", "Not supported") },
-    market_waiting: { tone: "idle", label: w("等待市场开放", "Awaiting publication") },
-    verification_required: { tone: "idle", label: w("等待本站核验", "Awaiting review") },
+    no_token_receipt: {
+      tone: "warn",
+      label: w("缺少用量回执", "No token receipt"),
+      fix: w(
+        "上游不返回可核对的 Token 用量，暂时无法按量挂售。",
+        "This upstream does not report the token usage needed for metered sales.",
+      ),
+    },
+    market_waiting: {
+      tone: "idle",
+      label: w("无匹配商品", "No matching offer"),
+      fix: w("请核对本站接收的供应商、API 和模型策略。", "Check the published supplier, API and model policies."),
+    },
+    catalog_required: {
+      tone: "warn",
+      label: w("缺少模型支持证据", "Model support unconfirmed"),
+      fix: w(
+        "请在 Client 确认该账号可用的模型，并刷新目录。",
+        "Check the account’s models in the Client and refresh the catalog.",
+      ),
+    },
+    binding_missing: {
+      tone: "warn",
+      label: w("未启用对应 API", "API disabled"),
+      fix: w("请检查供应商和 Share 的 API 开关。", "Check both the provider and Share API switches."),
+    },
+    policy_mismatch: { tone: "idle", label: w("模型策略不匹配", "Model policy mismatch") },
+    no_selected_offer: {
+      tone: "warn",
+      label: w("已暂停 · 无匹配商品", "Paused · No matching offer"),
+      fix: w(
+        "原范围暂不可售。可在挂售设置中选择其他商品。",
+        "Your previous selection is unavailable. Choose another offer in listing settings.",
+      ),
+    },
+    verification_required: { tone: "idle", label: w("本站未指定此来源", "Source not verified") },
     verification_expired: { tone: "warn", label: w("官验已到期", "Review expired") },
     verification_revoked: { tone: "warn", label: w("官验已撤销", "Review revoked") },
     source_required: {
@@ -173,7 +213,10 @@ export function supplyState(w: Words, reason: string): State {
     model_mismatch: {
       tone: "idle",
       label: w("等待匹配模型", "No matching model"),
-      fix: w("市场开放此账号的模型后自动接单。", "Selling starts when the market opens a model it serves."),
+      fix: w(
+        "检查固定模型或透传过滤器，挂售时选择匹配的商品。",
+        "Check the fixed model or passthrough filter, then choose matching offers.",
+      ),
     },
   };
   return states[reason] ?? { tone: "idle", label: reason };
@@ -186,7 +229,15 @@ function lead(list: Supply[]) {
     const at = ORDER.indexOf(s.reason);
     return at < 0 ? ORDER.length : at;
   };
-  return [...list].sort((a, b) => rank(a) - rank(b))[0];
+  const first = [...list].sort((a, b) => Number(!!b.selected) - Number(!!a.selected) || rank(a) - rank(b))[0];
+  if (
+    first.authorized &&
+    !first.selected &&
+    first.schedule?.confirmed &&
+    ["eligible", "market_waiting", "model_mismatch", "policy_mismatch", "binding_missing"].includes(first.reason)
+  )
+    return { ...first, reason: "no_selected_offer" };
+  return first;
 }
 
 function periodNames(w: Words): Record<ShareTokenPeriod, string> {
@@ -214,13 +265,24 @@ function limitText(w: Words, p?: ShareUserPolicy) {
 }
 const untilText = (w: Words, ms?: number) => (ms ? date(ms) : w("跟随 Share", "With the Share"));
 
-type Draft = { amount: string; period: ShareTokenPeriod; parallel: string; expires: string };
+type Draft = {
+  usd: boolean;
+  used: string;
+  reason: string;
+  amount: string;
+  period: ShareTokenPeriod;
+  parallel: string;
+  expires: string;
+};
 const localInput = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
 function draftOf(s: Supply): Draft {
   const p = s.policy;
   const expires = p ? p.expiresAt : s.defaultExpiresAt;
   return {
+    usd: !!p?.valueQuota,
+    used: "",
+    reason: "",
     amount: p?.valueQuota ? microsToUsdInput(p.valueQuota.limitUsdMicros) : tokensToMillionsInput(p?.tokenLimit),
     period: p?.tokenPeriod ?? "lifetime",
     parallel: p ? String(p.parallelLimit ?? "") : "1",
@@ -230,7 +292,7 @@ function draftOf(s: Supply): Draft {
 
 /** The policy a draft stands for, or null while a field is invalid. */
 function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
-  const usd = s.policy?.valueQuota;
+  const usd = d.usd;
   const value = usd ? parseUsdLimit(d.amount) : undefined;
   const parallel = d.parallel ? Number(d.parallel) : undefined;
   if (value ? !value.ok : d.amount && !validTokenMillionsInput(d.amount)) return null;
@@ -248,7 +310,15 @@ function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
   if (expiresAt != null && !(expiresAt > (s.serverNowMs ?? Date.now()))) return null;
   return {
     ...s.policy,
-    ...(usd && value?.ok ? { valueQuota: { ...usd, limitUsdMicros: value.micros } } : {}),
+    valueQuota:
+      usd && value?.ok
+        ? {
+            tariffPolicyId: "api-equivalent-v2",
+            unpricedUsage: "reject",
+            ...s.policy?.valueQuota,
+            limitUsdMicros: value.micros,
+          }
+        : undefined,
     parallelLimit: parallel,
     tokenLimit: usd ? undefined : (millionsInputToTokens(d.amount) ?? undefined),
     tokenPeriod: d.amount ? d.period : "lifetime",
@@ -259,13 +329,55 @@ function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
 
 function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft) => void }) {
   const w = useWords();
-  const usd = !!s.policy?.valueQuota;
+  const usd = draft.usd;
   const names = periodNames(w);
-  const fixed = usd || ["accountReset", "sevenDays", "thirtyDays", "billingMonth"].includes(draft.period);
+  const fixed = false;
   const badAmount = usd ? !parseUsdLimit(draft.amount).ok : !!draft.amount && !validTokenMillionsInput(draft.amount);
   const label = "grid min-w-0 gap-1 text-xs text-slate-600";
   return (
     <div className="grid min-w-0 gap-3">
+      <label className={label}>
+        {w("共用额度单位", "Shared limit unit")}
+        <select
+          className={field}
+          value={usd ? "usd" : "tokens"}
+          onChange={(e) => set({ ...draft, usd: e.target.value === "usd", amount: "", used: "", reason: "" })}
+        >
+          <option value="tokens">Token</option>
+          <option value="usd">{w("美元（按官方价）", "USD at list price")}</option>
+        </select>
+      </label>
+      {((usd && !s.policy) ||
+        quotaConversionNeeded(s.policy ? { policy: s.policy } : undefined, {
+          tokenPeriod: draft.period,
+          valueQuota: usd
+            ? { tariffPolicyId: s.policy?.valueQuota?.tariffPolicyId ?? "api-equivalent-v2", limitUsdMicros: "1" }
+            : undefined,
+        })) && (
+        <details className={muted}>
+          <summary className="cursor-pointer">{w("已用额度与转换", "Usage and conversion")}</summary>
+          <p>
+            {w(
+              "留空沿用账本记录。手动校准需填写依据，不可低于实际用量。",
+              "Leave blank to keep recorded usage. A correction needs a reason and cannot be below observed usage.",
+            )}
+          </p>
+          <input
+            className={field + " w-full"}
+            aria-label={w("已用额度", "Used quota")}
+            placeholder={usd ? "USD" : "M tokens"}
+            inputMode="decimal"
+            value={draft.used}
+            onChange={(e) => set({ ...draft, used: e.target.value })}
+          />
+          <input
+            className={field + " w-full"}
+            placeholder={w("校准依据", "Reason")}
+            value={draft.reason}
+            onChange={(e) => set({ ...draft, reason: e.target.value })}
+          />
+        </details>
+      )}
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,6.5rem)] gap-2">
         <label className={label}>
           {usd ? w("额度上限（$）", "Limit ($)") : w("额度上限（百万 Token）", "Limit (M tokens)")}
@@ -287,7 +399,12 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
             onChange={(e) => set({ ...draft, period: e.target.value as ShareTokenPeriod })}
           >
             {(Object.keys(names) as ShareTokenPeriod[])
-              .filter((id) => id === draft.period || ["lifetime", "day", "week", "calendarMonth"].includes(id))
+              .filter(
+                (id) =>
+                  id === draft.period ||
+                  ["lifetime", "day", "week", "calendarMonth"].includes(id) ||
+                  (id === "accountReset" && s.periods?.includes(id)),
+              )
               .map((id) => (
                 <option key={id} value={id}>
                   {names[id]}
@@ -328,7 +445,17 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
   );
 }
 
-type Send = (s: Supply, remove: boolean, policy?: ShareUserPolicy, scheduleEdit?: ScheduleEdit) => void;
+type Selection = Pick<Supply, "api" | "supplier" | "model" | "quote" | "follow">;
+const targetId = (r: Supply) => JSON.stringify([r.api, r.supplier, r.model]);
+type Send = (
+  s: Supply,
+  remove: boolean,
+  policy?: ShareUserPolicy,
+  scheduleEdit?: ScheduleEdit,
+  choices?: Selection[],
+  draft?: Draft,
+  revision?: number,
+) => void;
 
 function Title({ s, children }: { s: Supply; children?: React.ReactNode }) {
   return (
@@ -383,10 +510,10 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
     <ul className="flex min-w-0 flex-wrap gap-1">
       {rows.map((x) => (
         <li
-          key={x.model}
+          key={targetId(x)}
           className="max-w-full break-all rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4 text-slate-700"
         >
-          {x.model}
+          {x.model} · {x.api && apiNames[x.api]}
           {x.reason !== main || x.cooldownUntil || capacityLabel(w, x) ? (
             <span className="text-amber-800">
               {" · "}
@@ -578,21 +705,11 @@ function EligibleCard({
 }) {
   const w = useWords();
   const s = list.find((x) => x.available) ?? list[0];
-  const policy = policyOf(s, draftOf(s));
   const limited = s.schedule?.plan?.mode !== "always" || !!s.schedule?.problem;
   return (
     <article className={panel + " flex flex-col gap-3"}>
       <Title s={s} />
-      {s.requestReview ? (
-        <p className={muted}>
-          {w(
-            "自定义来源需逐张核验。授权后，本站核验通过且开放对应模型时会自动参与接单。",
-            "Custom sources need review. After authorization, selling starts automatically when verified and published.",
-          )}
-        </p>
-      ) : (
-        <Models list={list} main={s.reason} />
-      )}
+      <Models list={list} main={s.reason} />
       <div className="mt-auto grid min-w-0 gap-2">
         <ScheduleLine value={s.schedule} />
         <button
@@ -613,13 +730,9 @@ function EligibleCard({
           size="sm"
           variant="primary"
           isDisabled={busy || !s.schedule}
-          onPress={() => (limited || !policy ? edit(s) : send(s, false, policy))}
+          onPress={() => edit(s)}
         >
-          {s.requestReview
-            ? w("授权并申请核验", "Authorize for review")
-            : limited
-              ? w("设置并挂售", "Review and list")
-              : w("一键挂售", "List now")}
+          {w("设置并挂售", "Review and list")}
         </Button>
       </div>
     </article>
@@ -670,7 +783,7 @@ export function Selling({
 }) {
   const w = useWords();
   const [tick, reload] = React.useReducer((n) => n + 1, 0);
-  const supply = useData<ScheduleFeed & { items: Supply[] }>("me/supply", version + tick, 15000);
+  const supply = useData<ScheduleFeed & { items: Supply[]; revision: number }>("me/supply", version + tick, 15000);
   const feed = supply.data;
   React.useEffect(() => {
     if (!feed?.serverNowMs) return;
@@ -717,8 +830,7 @@ export function Selling({
     if (!id) return;
     const list = groups.get(id);
     const s = list && lead(list);
-    if (s && !s.stopped && s.reason !== "syncing" && (s.authorized || s.available || s.requestReview))
-      select({ s, remove: false });
+    if (s && !s.stopped && s.reason !== "syncing" && (s.authorized || s.available)) select({ s, remove: false });
     else
       setNotice(
         w("暂时无法设置这张 Share，请核对登录账号和挂售条件。", "Check the seller login and Share eligibility."),
@@ -734,7 +846,7 @@ export function Selling({
   });
   const healthy = mine.filter((g) => !stuck.includes(g));
   const rest = all.filter((g) => !isListed(g));
-  const eligible = rest.filter((g) => g.some((x) => x.available || x.requestReview));
+  const eligible = rest.filter((g) => g.some((x) => x.available));
   const blocked = rest.filter((g) => !eligible.includes(g));
   const totals = earnings.data?.summary;
   const today = totals?.reduce((n, t) => n + t.todayRequests, 0);
@@ -747,13 +859,41 @@ export function Selling({
     .map((m) => (m.coefficientPpm * (10000 - catalog.commissionBps)) / 10000)
     .sort((a, b) => a - b);
   const range = [...new Set([net[0], net[net.length - 1]])];
-  const send: Send = (s, remove, policy, scheduleEdit) =>
+  const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision) =>
     submit.run(async () => {
       if (!remove && !catalog.email) throw Error(w("请先刷新市场报价。", "Refresh the catalog first."));
       if (!remove && (!s.schedule || (!policy && !scheduleEdit)))
         throw Error(w("请刷新后核对时段。", "Refresh to verify hours."));
       const scheduleOnly = !remove && !policy && !!scheduleEdit;
-      const request = JSON.stringify([s.shareId, remove, s.configRevision, s.grantRevision, policy, scheduleEdit]);
+      const request = JSON.stringify([
+        s.shareId,
+        remove,
+        s.configRevision,
+        s.grantRevision,
+        policy,
+        scheduleEdit,
+        choices,
+        draft,
+        revision,
+      ]);
+      let conversion, initialization;
+      if (
+        policy &&
+        draft &&
+        (policy.valueQuota || quotaConversionNeeded(s.policy ? { policy: s.policy } : undefined, policy))
+      ) {
+        const email = catalog.email;
+        const preview = await previewValueQuota(s.shareId, s.configRevision, { [email]: policy });
+        const row = preview.rows.find((r) => r.email === email);
+        if (!row || valuePreviewBlocker(preview))
+          throw Error(
+            w("无法确认当前额度账本，请检查周期和 Client 状态。", "Cannot verify this quota window. Check the Client."),
+          );
+        conversion = quotaConversionInput(row, { amount: draft.used, reason: draft.reason });
+        const initial = parseInitialValueUsage(preview, email, conversion ? "" : draft.used, draft.reason, !!s.policy);
+        if (!initial.ok) throw Error(w("请核对已用额度和校准依据。", "Check the usage amount and reason."));
+        initialization = initial.initialization;
+      }
       if (pendingId.current?.request !== request) pendingId.current = { request, id: crypto.randomUUID() };
       setNotice("");
       const reply = await api<{ status: string }>(
@@ -763,6 +903,9 @@ export function Selling({
           configRevision: s.configRevision,
           grantRevision: s.grantRevision,
           operationId: pendingId.current.id,
+          ...(policy
+            ? { revision, ...(choices ? { selected: choices } : { preserveScope: true }), conversion, initialization }
+            : {}),
           policy,
           scheduleEdit,
         },
@@ -972,8 +1115,8 @@ export function Selling({
           <ul className={"grid list-disc gap-1 pl-4 " + muted}>
             <li>
               {w(
-                "授权覆盖该 Share 现在和以后匹配的所有模型，共用同一份额度和并发。",
-                "A listing covers every model the Share matches now or later. They share one limit.",
+                "仅出售已确认的 API 和模型，共用同一份额度和并发。跟随新增模型需要单独勾选。",
+                "Only confirmed APIs and models share the limits. Following new models is optional.",
               )}
             </li>
             <li>
@@ -1002,17 +1145,13 @@ export function Selling({
             </li>
           </ul>
         </DetailDisclosure>
-        <DetailDisclosure
-          icon={Mail}
-          title={w("在 Share 授权用户中手动添加", "Add the market as a Share user")}
-          hint={w("与一键挂售效果相同", "Same as listing it here")}
-        >
-          {catalog.email ? <CopyValue label={w("授权邮箱", "Grant email")} value={catalog.email} /> : null}
-        </DetailDisclosure>
       </DetailRows>
       {selected ? (
         <Limits
           key={selected.s.shareId + selected.remove}
+          list={groups.get(selected.s.shareId) ?? []}
+          revision={feed?.revision}
+          fee={catalog.commissionBps}
           s={selected.s}
           remove={selected.remove}
           busy={submit.busy}
@@ -1029,6 +1168,9 @@ export function Selling({
 }
 
 function Limits({
+  list,
+  revision,
+  fee,
   s,
   remove,
   busy,
@@ -1036,6 +1178,9 @@ function Limits({
   close,
   send,
 }: {
+  list: Supply[];
+  revision?: number;
+  fee: number;
   s: Supply;
   remove: boolean;
   busy: boolean;
@@ -1049,8 +1194,29 @@ function Limits({
   const policy = policyOf(s, draft);
   const schedule = useSchedule(s.shareId, s.schedule, s.serverNowMs ?? Date.now(), policy?.expiresAt, !remove);
   const different = JSON.stringify(draft) !== JSON.stringify(draftOf(s));
-  const combined = !s.authorized || !!s.needsConsent || different;
-  const disabled = !policy || !schedule.valid || (!combined && !schedule.changed) || (!!s.needsConsent && !confirmed);
+  // Keep the exact displayed quotes until the seller closes or confirms.
+  const [offers] = React.useState(() => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote));
+  const [version] = React.useState(revision);
+  const initial = offers.filter((r) => !s.authorized || r.selected).map(targetId);
+  const [chosen, choose] = React.useState(initial);
+  const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
+  const choices = offers
+    .filter((r) => chosen.includes(targetId(r)))
+    .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
+  const changed = offers.some(
+    (r) => initial.includes(targetId(r)) !== chosen.includes(targetId(r)) || !!r.follow !== follow.includes(r.api),
+  );
+  const preserve = !!s.schedule?.confirmed && s.authorized && !s.needsConsent && !changed;
+  const omitted =
+    s.schedule?.listedScope?.filter(
+      (t) => !offers.some((r) => r.selected && t.api === r.api && t.model === r.model && t.supplier === r.supplier),
+    ) ?? [];
+  const combined = !s.authorized || !!s.needsConsent || different || changed;
+  const disabled =
+    (combined && ((!choices.length && !preserve) || !policy)) ||
+    !schedule.valid ||
+    (!combined && !schedule.changed) ||
+    (!!s.needsConsent && !confirmed);
   return (
     <Dialog
       title={
@@ -1079,6 +1245,9 @@ function Limits({
               !remove && (schedule.changed || (schedule.edit?.plan.mode !== "always" && !s.authorized))
                 ? schedule.edit
                 : undefined,
+              preserve ? undefined : choices,
+              draft,
+              version,
             )
           }
         >
@@ -1117,18 +1286,75 @@ function Limits({
               )}
             </label>
           ) : null}
+          <div className="grid gap-3">
+            <strong className="text-sm">{w("出售范围和预计到手价", "Scope and estimated net price")}</strong>
+            {!!omitted.length && (
+              <Alert status="warning">
+                {w("暂不可售", "Unavailable")} · {omitted.map((t) => apiNames[t.api] + " / " + t.model).join(", ")}。
+                {preserve
+                  ? w("仅调整额度或时段会保留原范围。", "Changing limits or hours preserves these selections.")
+                  : w("保存新范围将移除以上组合。", "Saving a new scope removes these combinations.")}
+              </Alert>
+            )}
+            {!offers.length && !omitted.length && (
+              <Alert status="warning">
+                {w("暂无符合条件的商品。可调整时段或下架。", "No eligible offers. You can change hours or unlist.")}
+              </Alert>
+            )}
+            {apiIds.map((api) => {
+              const rows = offers.filter((x) => x.api === api);
+              if (!rows.length) return null;
+              return (
+                <fieldset key={api} className="grid min-w-0 gap-2 rounded-lg border border-slate-300 p-3 text-sm">
+                  <legend className="px-1 font-medium">{apiNames[api]}</legend>
+                  {rows.map((row) => {
+                    const id = targetId(row);
+                    return (
+                      <label key={id} className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={chosen.includes(id)}
+                          onChange={(e) => {
+                            choose(e.target.checked ? [...chosen, id] : chosen.filter((x) => x !== id));
+                            if (!e.target.checked) setFollow(follow.filter((x) => x !== api));
+                          }}
+                        />
+                        <span className="min-w-0 flex-1 break-all">{row.model}</span>
+                        <Provider id={row.supplier!} />
+                        <span className="text-xs tabular-nums">
+                          {w("官方价", "List")} × {multiple(((row.coefficientPpm ?? 0) * (10000 - fee)) / 10000)}
+                        </span>
+                      </label>
+                    );
+                  })}
+                  <label className={"flex items-center gap-2 " + muted}>
+                    <input
+                      type="checkbox"
+                      disabled={!rows.some((r) => chosen.includes(targetId(r)))}
+                      checked={follow.includes(api)}
+                      onChange={(e) => {
+                        setFollow(e.target.checked ? [...follow, api] : follow.filter((x) => x !== api));
+                        if (e.target.checked) choose([...new Set([...chosen, ...rows.map(targetId)])]);
+                      }}
+                    />
+                    {w(
+                      "跟随此绑定和 API 的所有合规模型（含后续新增）",
+                      "Follow all eligible models on this API and binding, including future additions",
+                    )}
+                  </label>
+                </fieldset>
+              );
+            })}
+            <p className={muted}>
+              {w("所选模型共用以下额度、并发和接单时段。", "All selected models share these limits and hours.")}
+            </p>
+          </div>
           <ScheduleEditor draft={schedule} />
           <TermFields s={s} draft={draft} set={set} />
           <p className={muted}>
             {w("到期输入按本设备时区。", "Expiry uses this device’s time zone.")}{" "}
             {s.resetMs ? w("上游额度重置 ", "Quota resets ") + date(s.resetMs) : null}
           </p>
-          <a
-            className="justify-self-start text-xs text-sky-800 underline"
-            href={"/?focusKind=share&focusId=" + encodeURIComponent(s.shareId)}
-          >
-            {w("在 Share 卡片中设置更多限制", "More limits on the Share card")}
-          </a>
         </>
       )}
       {error ? <Alert status="danger">{error}</Alert> : null}

@@ -56,7 +56,21 @@ fn unauthorized() -> AppError {
 }
 
 fn principal(c: &Connection, vault: &KeyVault, h: &HeaderMap) -> Result<Buyer> {
+    if ["authorization", "x-api-key", "x-goog-api-key"]
+        .iter()
+        .map(|k| h.get_all(*k).iter().count())
+        .sum::<usize>()
+        != 1
+    {
+        return Err(unauthorized());
+    }
     let raw = auth::bearer_token(h)
+        .or_else(|| {
+            h.get("x-api-key")
+                .or_else(|| h.get("x-goog-api-key"))?
+                .to_str()
+                .ok()
+        })
         .filter(|v| v.starts_with("tm_live_") && v.len() <= 128)
         .ok_or_else(unauthorized)?;
     let digest = hash(raw);
@@ -122,7 +136,12 @@ pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
 
 async fn api(state: ServerState, req: Request) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    if parts.uri.query().is_some() {
+    if parts.uri.query().is_some()
+        && !(parts.method == Method::POST
+            && parts.uri.path().starts_with("/v1beta/models/")
+            && parts.uri.path().ends_with(":streamGenerateContent")
+            && parts.uri.query() == Some("alt=sse"))
+    {
         return Err(invalid("query parameters are not supported"));
     }
     let peer = parts
@@ -159,11 +178,19 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
             .into_iter()
             .filter(|p| p.enabled)
             .filter_map(|p| keys::Scope::narrow(rules.scope.as_ref(), p))
-            .filter(|p| {
-                supply::terms(&c, &state.store, p, now())
-                    .is_ok_and(|t| rules.cap().is_none_or(|m| t.coefficient_ppm <= m))
+            .filter_map(|p| {
+                let apis: Vec<_> = p
+                    .variants()
+                    .filter(|v| {
+                        supply::terms(&c, &state.store, v, now())
+                            .is_ok_and(|t| rules.cap().is_none_or(|m| t.coefficient_ppm <= m))
+                    })
+                    .map(|v| v.api)
+                    .collect();
+                (!apis.is_empty()).then(
+                    || json!({"object":"model","id":p.model,"owned_by":"tokenswitch","apis":apis}),
+                )
             })
-            .map(|p| json!({"object":"model","id":p.model,"owned_by":"tokenswitch"}))
             .collect::<Vec<_>>();
         return Ok(Json(json!({"object":"list","data":models})).into_response());
     }
@@ -200,11 +227,19 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
             return Ok(Json(v).into_response());
         }
     }
-    if parts.method != Method::POST || path != "/responses" {
+    if parts.method != Method::POST {
         return Err(AppError::NotFound(
             "unsupported Token Market endpoint".into(),
         ));
     }
+    let endpoint = request::Endpoint::from_uri(
+        if parts.uri.path().starts_with("/v1beta/") {
+            parts.uri.path()
+        } else {
+            path
+        },
+        parts.uri.query(),
+    )?;
     if parts.headers.contains_key(header::CONTENT_ENCODING) {
         return Err(invalid("compressed inputs are not supported"));
     }
@@ -215,7 +250,7 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
     .await
     .map_err(|_| invalid("input timeout"))?
     .map_err(|_| invalid("maximum input is 2 MiB"))?;
-    execute(state, b, peer, origin, &parts.headers, raw, None).await
+    execute(state, b, peer, origin, &parts.headers, raw, None, endpoint).await
 }
 
 pub(super) async fn preview(
@@ -225,6 +260,7 @@ pub(super) async fn preview(
     h: HeaderMap,
     body: Bytes,
     supplier: Option<String>,
+    endpoint: request::Endpoint,
 ) -> Result<Response> {
     let b = Buyer {
         uid: session.user_id.clone(),
@@ -235,7 +271,7 @@ pub(super) async fn preview(
     };
     let origin = crate::client_meta::extract_client_metadata(&h, peer);
     let scope = supplier.map(keys::Scope::supplier);
-    execute(state, b, peer, origin, &h, body, scope).await
+    execute(state, b, peer, origin, &h, body, scope, endpoint).await
 }
 
 fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>> {
@@ -318,6 +354,7 @@ enum Admission {
     Replay(Value),
     New(Box<Attempt>, String, Option<keys::Scope>),
 }
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     state: ServerState,
     b: Buyer,
@@ -326,11 +363,13 @@ async fn execute(
     h: &HeaderMap,
     raw: Bytes,
     scope: Option<keys::Scope>,
+    endpoint: request::Endpoint,
 ) -> Result<Response> {
     if raw.len() > MAX_INPUT {
         return Err(invalid("maximum input is 2 MiB"));
     }
-    let request = request::parse(&raw)?;
+    let request = endpoint.parse(&raw)?;
+    let api = request.api;
     let model = request.model.clone();
     let mut session = None;
     for name in [
@@ -343,14 +382,14 @@ async fn execute(
     }
     let session = session
         .or(request.session.clone())
-        .map(|s| hash(json!([b.uid, b.key, model, s]).to_string()));
+        .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
     // Two keys may serve unrelated programs that pick the same value.
     let idem = header_text(h, "idempotency-key")?.unwrap_or_else(|| Uuid::new_v4().to_string());
     let idem = hash(json!([b.key, idem]).to_string());
     let fingerprint = if let Some(selected) = &scope {
-        hash(json!([model, hash(&raw), session, selected]).to_string())
+        hash(json!([api, request.stream, model, hash(&raw), session, selected]).to_string())
     } else {
-        hash(json!([model, hash(&raw), session]).to_string())
+        hash(json!([api, request.stream, model, hash(&raw), session]).to_string())
     };
     let start = now();
     let deadline = start
@@ -398,6 +437,7 @@ async fn execute(
                 let product = supply::products(c)?
                     .into_iter()
                     .find(|p| p.model == model && p.enabled)
+                    .and_then(|p| p.variant(api))
                     .ok_or_else(|| invalid("unknown or disabled Token Market model"))?;
                 // The signed-in preview spends the wallet directly.
                 let rules = match b.session {
@@ -424,6 +464,7 @@ async fn execute(
                                 &terms,
                                 &model,
                                 product.sources.keys().next().ok_or_else(inactive)?,
+                                product.api,
                             )?
                             .as_str(),
                         )
@@ -455,6 +496,7 @@ async fn execute(
                 let id = billing::begin_with_ceiling_tx(
                     c,
                     &billing::Purchase {
+                        api,
                         buyer: &b.uid,
                         key: &b.key,
                         idem: &idem,
@@ -473,7 +515,7 @@ async fn execute(
                     !matches!(
                         std::env::var("TOKENSWITCH_MARKET_EVIDENCE").as_deref(),
                         Ok("shadow")
-                    ),
+                    ) || projection.requires_receipt,
                 )?;
                 let attempt = scheduler::select_tx(
                     c,
@@ -544,7 +586,7 @@ async fn execute(
         // A cache key can be shared across conversations. Only an explicit
         // session can scope a pause, independently of supplier affinity.
         moderation_session: crate::request_moderation::feedback::session(h)
-            .map(|s| hash(json!([b.uid, b.key, model, s]).to_string())),
+            .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string())),
         request,
         session,
         origin,
@@ -610,6 +652,8 @@ async fn forward(
         mut may_wait,
     } = plan;
     let stream = input.stream;
+    let api = input.api;
+    let path = api.path(&input.model, stream);
     let mut guard = Running::new(&state.store, &a.order);
     // Audit one admitted order, after idempotency and before contacting any pool.
     let moderated = if state.request_moderation.is_on() {
@@ -619,9 +663,9 @@ async fn forward(
             crate::request_moderation::hook::Ingested {
                 request_id: &a.order,
                 ingress: crate::request_moderation::Ingress::Unified,
-                app: "codex",
+                app: api.app(),
                 method: "POST",
-                path: "/v1/responses",
+                path: &path,
                 content_type: Some("application/json"),
                 body: body.as_bytes(),
                 model: Some(&a.model),
@@ -669,15 +713,20 @@ async fn forward(
                 a.offer.pool,
                 binding.provider,
                 binding.admission,
+                api,
                 a.model,
                 session
             ])
             .to_string(),
         );
         let mut doc = input.for_account(a.foreign_items);
-        doc["prompt_cache_key"] = json!(scope);
+        if api == Api::Responses {
+            doc["prompt_cache_key"] = json!(scope);
+        }
         let sent = Arc::new(AtomicBool::new(false));
         let dispatch = Dispatch {
+            api,
+            stream,
             window: a.offer.window,
             attempt: a.id.clone(),
             share: a.offer.share.clone(),
@@ -690,14 +739,14 @@ async fn forward(
             slow: input.slow,
             sent: sent.clone(),
             context: crate::ingress_context::TokenMarketContext {
-                execution_version: Some(2),
+                execution_version: Some(3),
                 admission: binding.admission.clone(),
                 order_id: a.order.clone(),
                 buyer_scope: scope.clone(),
                 model: a.model.clone(),
                 provider_id: binding.provider.clone(),
                 provider_type: binding.provider_type.clone(),
-                app: "codex".into(),
+                app: api.app().into(),
                 pool: a.offer.pool.clone(),
                 config_revision: binding.revision,
                 grant_revision: binding.grant_revision,
@@ -712,7 +761,7 @@ async fn forward(
         };
         let request = axum::http::Request::builder()
             .method(Method::POST)
-            .uri("/v1/responses")
+            .uri(path.as_str())
             .header(
                 header::HOST,
                 format!("{}.{}", binding.subdomain, state.config.tunnel_domain),
@@ -791,6 +840,7 @@ async fn forward(
                                 let mut p = supply::products(c)?
                                     .into_iter()
                                     .find(|p| p.enabled && p.model == a.model)
+                                    .and_then(|p| p.variant(api))
                                     .and_then(|p| keys::Scope::narrow(allowed.as_ref(), p))
                                     .ok_or_else(inactive)?;
                                 if b.session.is_none() {
@@ -912,7 +962,7 @@ async fn forward(
                     return Err(inactive())
                 }
             };
-            let mut obs = delivery::Observer::default();
+            let mut obs = delivery::Observer::new(a.offer.binding.api);
             let readable = obs.document(&bytes);
             delivered(&state.store, &a, &obs).await?;
             guard.settled();
@@ -1285,7 +1335,7 @@ fn relay(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
     tokio::spawn(async move {
         let mut guard = guard;
-        let mut obs = delivery::Observer::default();
+        let mut obs = delivery::Observer::new(a.offer.binding.api);
         let token = guard.token.clone();
         let stopping = stop(&store, &token, &a.order, deadline);
         tokio::pin!(stopping);
@@ -1709,12 +1759,15 @@ mod tests {
     }
 }
 
-pub(super) fn quote(t: &pricing::Terms, model: &str, supplier: &str) -> Result<String> {
+pub(super) fn quote(t: &pricing::Terms, model: &str, supplier: &str, api: Api) -> Result<String> {
     Ok(hash(encode(&json!([
         model,
+        api,
         supplier,
         t.price_key,
         t.product_revision,
+        t.commission_version,
+        t.commission_bps,
         t.coefficient_ppm,
         t.tier,
         t.price,

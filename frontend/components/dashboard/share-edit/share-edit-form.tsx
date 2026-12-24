@@ -14,8 +14,8 @@ import {
 } from "@/components/dashboard/share-dashboard-utils";
 import { resolveShareCoreApp, shareProviderSupportedApps } from "@/lib/share-app";
 import type { ShareEditView, ShareView } from "@/lib/types";
-import { abandonShareSettingsEdit, ApiError, getShareSettingsEdit, isShareEditAbandoned, parseJson, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
-import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
+import { abandonShareSettingsEdit, ApiError, getShareSettingsEdit, isShareEditAbandoned, previewShareGrantCapabilities, updateShareSettings } from "@/lib/api";
+import { readAuthState, type AuthState } from "@/lib/auth";
 import { loginContextKey, sameLoginContext } from "@/lib/password-auth";
 import { publishValueQuotaStatuses } from "@/lib/use-share-value-quota";
 import { millionsInputToTokens, tokensToMillionsInput } from "@/lib/token-units";
@@ -57,7 +57,6 @@ function shareUserGrantsFingerprint(share: ShareView | null) {
 
 export type ShareEditFormApi = {
   liveShare: ShareView;
-  proposedShareExpiry?: number;
   draft: ShareEditDraft;
   shareApp?: PriceApp;
   activeShareApps: PriceApp[];
@@ -375,7 +374,6 @@ export function useShareEditForm({
     setError("");
     setNotice("");
     let operationId: string | undefined;
-    let scheduleOnly = false;
     try {
       let attempt: SettingsAttempt | undefined;
       if (capabilityReviewNeeded) {
@@ -404,21 +402,6 @@ export function useShareEditForm({
         });
         settingsAttempt.current = attempt;
         operationId = attempt.operationId;
-        if(attempt.patch.marketSchedule && Object.keys(attempt.patch).length===1){
-          scheduleOnly = true;
-          const schedule=attempt.patch.marketSchedule;
-          const response=await authFetch("/v1/token-market/me/supply/"+encodeURIComponent(liveShare.shareId)+"/schedule",{
-            method:"PUT",headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({operationId,configRevision:revision,grantRevision:schedule.grantRevision,scheduleEdit:schedule.edit}),
-          },auth);
-          const result=await parseJson<{status:string;operationId:string}>(response);
-          if (result.operationId!==operationId || result.status!=="applied") throw Error("Invalid schedule receipt");
-          if (session !== sessionRef.current || !sameLoginContext(auth,readAuthState()))return;
-          settingsAttempt.current=undefined;
-          await onSaved({appliedSynchronously:true}).catch(()=>undefined);
-          if(session===sessionRef.current)onClose();
-          return;
-        }
         const res = await updateShareSettings(
           liveShare.shareId,
           attempt.patch,
@@ -441,15 +424,6 @@ export function useShareEditForm({
         const outcomeUnknown = !(err instanceof ApiError) || err.status >= 500 || err.status === 408;
         if (!outcomeUnknown) settingsAttempt.current = undefined;
         let message = err instanceof Error && err.message === "GRANT_PREVIEW_EXPIRED" ? translate("dashboard.grantCapability.previewExpired") : err instanceof Error ? err.message : String(err);
-        if (scheduleOnly && outcomeUnknown) {
-          // No Client edit or receipt exists. Reuse the same id for a retry.
-          setError(locale.startsWith("zh") ? "尚未确认时段是否保存，请点击保存重试。" : "Selling hours are unconfirmed. Click Save to retry.");
-          return;
-        }
-        if (message.includes("schedule_changed")) message = locale.startsWith("zh")
-          ? "接单时段或授权有变动，请核对草稿后重新打开设置。" : "Hours or grant changed. Check your draft and reopen settings.";
-        if (message.includes("schedule_no_coverage")) message = locale.startsWith("zh")
-          ? "到期前没有可用时段，请调整时段或授权到期时间。" : "No window before expiry. Change the hours or expiry.";
         if (outcomeUnknown && operationId && sameLoginContext(auth, readAuthState())) {
           // The server may have stored the edit: let its receipt decide, with the form locked.
           setPendingEdit({ id: operationId, shareId: liveShare.shareId, auth, unconfirmed: true, error: message });
@@ -470,7 +444,6 @@ export function useShareEditForm({
 
   return {
     liveShare,
-    proposedShareExpiry: currentPatch.expiresAt ? Date.parse(currentPatch.expiresAt) : undefined,
     draft,
     shareApp,
     activeShareApps,
@@ -679,8 +652,7 @@ export function ShareEditFormBody({
         ceiling={ceiling}
         users={
           <ShareProtection share={displayShare}>
-          <ShareUserGrantsEditor allowMarketSchedule grantCapabilities={displayShare.grantCapabilityPolicy} shareTokenLimit={draft.tokenLimitUnlimited ? -1 : millionsInputToTokens(draft.tokenLimitInput) ?? 0}
-            proposedShareExpiry={form.proposedShareExpiry}
+          <ShareUserGrantsEditor grantCapabilities={displayShare.grantCapabilityPolicy} shareTokenLimit={draft.tokenLimitUnlimited ? -1 : millionsInputToTokens(draft.tokenLimitInput) ?? 0}
             value={draft.userGrants}
             ownerEmail={displayShare.ownerEmail || ""}
             defaultPolicy={defaultUserPolicy}

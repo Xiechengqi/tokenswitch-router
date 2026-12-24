@@ -573,38 +573,3 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
     </div>
   );
 }
-
-// The Share form stages edits locally until its outer Save. Reading a
-// ref at that boundary prevents a stale preview accepting a changed draft.
-export type GrantHours = { valid: boolean; edit?: ScheduleEdit };
-export function GrantSchedule({
-  shareId,
-  saved,
-  staged,
-  now,
-  expiresAt,
-  shareExpiresAtMs,
-  output,
-}: {
-  shareId: string;
-  saved: Schedule;
-  staged?: ScheduleEdit;
-  now: number;
-  expiresAt?: number;
-  shareExpiresAtMs?: number;
-  output: React.Ref<GrantHours>;
-}) {
-  const draft = useSchedule(
-    shareId,
-    staged ? { ...saved, plan: staged.plan, scheduleRevision: staged.expectedScheduleRevision } : saved,
-    now,
-    expiresAt,
-    true,
-    shareExpiresAtMs,
-  );
-  React.useImperativeHandle(output, () => ({
-    valid: draft.valid,
-    edit: draft.changed || staged ? draft.edit : undefined,
-  }));
-  return <ScheduleEditor draft={draft} />;
-}

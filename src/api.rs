@@ -8587,10 +8587,7 @@ pub(crate) async fn update_share_with_schedule(
     share_id: &str,
     current_user_email: &str,
     input: ShareSettingsUpdateRequest,
-    schedule: Option<(
-        &crate::models::AuthSession,
-        crate::token_market::schedule::Edit,
-    )>,
+    schedule: Option<crate::token_market::listing::Intent<'_>>,
 ) -> Result<crate::models::ShareSettingsUpdateResponse, AppError> {
     let mut response = state
         .store

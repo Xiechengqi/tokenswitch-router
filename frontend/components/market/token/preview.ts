@@ -3,12 +3,14 @@
 export async function readPreview(
   body: ReadableStream<Uint8Array>,
   show: (text: string) => void,
+  api: import("./common").Api = "responses",
 ): Promise<false | "completed" | "truncated"> {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let tail = "",
     text = "",
     completed: false | "completed" | "truncated" = false,
+    finished: false | "completed" | "truncated" = false,
     ended = false;
   try {
     while (true) {
@@ -28,11 +30,45 @@ export async function readPreview(
         if (!raw) continue;
         if (ended) return false;
         if (raw === "[DONE]") {
+          if (api === "chat") completed = finished;
           ended = true;
           continue;
         }
         if (completed) return false;
         const event = JSON.parse(raw);
+        if (api !== "responses") {
+          if (event.error) return false;
+          const piece =
+            api === "chat"
+              ? event.choices?.[0]?.delta?.content
+              : api === "messages"
+                ? (event.delta?.text ?? event.content_block?.text)
+                : event.candidates?.[0]?.content?.parts
+                    ?.map((p: { thought?: boolean; text?: string }) => (p.thought ? "" : (p.text ?? "")))
+                    .join("");
+          if (typeof piece === "string" && piece) {
+            text += piece;
+            if (text.length > 8 * 1024 * 1024) return false;
+            show(text);
+          }
+          const reason =
+            api === "chat"
+              ? event.choices?.[0]?.finish_reason
+              : api === "messages"
+                ? event.delta?.stop_reason
+                : event.candidates?.[0]?.finishReason;
+          if (finished && (reason || piece)) return false;
+          if (reason)
+            finished = ["length", "max_tokens", "MAX_TOKENS"].includes(reason)
+              ? "truncated"
+              : ["stop", "STOP", "end_turn", "stop_sequence"].includes(reason)
+                ? "completed"
+                : false;
+          if (reason && !finished) return false;
+          if (api === "messages" && event.type === "message_stop" && !finished) return false;
+          if ((api === "messages" && event.type === "message_stop") || api === "gemini") completed = finished;
+          continue;
+        }
         if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
           text += event.delta;
           if (text.length > 8 * 1024 * 1024) return false;

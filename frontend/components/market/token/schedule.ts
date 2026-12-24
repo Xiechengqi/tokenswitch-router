@@ -5,6 +5,8 @@ export type Plan =
   | { mode: "once"; timeZone: string; startMs: number; endMs: number };
 export type ScheduleEdit = { expectedScheduleRevision: number; plan: Plan };
 export type Schedule = {
+  confirmed?: boolean;
+  listedScope?: { api: import("./common").Api; model: string; supplier: string; follow: boolean }[];
   scheduleRevision: number;
   plan: Plan | null;
   previousPlan?: Plan | null;

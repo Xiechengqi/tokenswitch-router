@@ -19,6 +19,9 @@ pub(crate) use evidence::record_receipt;
 mod failure;
 mod key_vault;
 mod keys;
+pub(crate) mod listing;
+pub(crate) mod routes;
+use routes::Api;
 mod pricing;
 mod request;
 mod review;
@@ -122,6 +125,8 @@ pub(crate) mod worker;
 
 #[derive(Clone)]
 pub(crate) struct Dispatch {
+    pub api: Api,
+    pub stream: bool,
     pub(crate) window: schedule::Window,
     pub(crate) attempt: String,
     pub(crate) share: String,

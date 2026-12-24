@@ -1,0 +1,157 @@
+{
+  "claude_oauth": {
+    "familyId": "family.claude_oauth",
+    "en": "Claude OAuth"
+  },
+  "claude": {
+    "familyId": "family.anthropic_api_key",
+    "en": "Anthropic API Key"
+  },
+  "codex_oauth": {
+    "familyId": "family.openai_oauth",
+    "en": "OpenAI OAuth"
+  },
+  "muse_oauth": {
+    "familyId": "family.muse_oauth",
+    "en": "Muse Code subscription"
+  },
+  "muse_web": {
+    "familyId": "family.muse_web",
+    "en": "Muse Web"
+  },
+  "grok_oauth": {
+    "familyId": "family.grok_oauth",
+    "en": "Grok / Grok Build (OAuth)"
+  },
+  "kimi_code": {
+    "familyId": "family.kimi_code",
+    "en": "Kimi OAuth"
+  },
+  "devin_oauth": {
+    "familyId": "family.devin_oauth",
+    "en": "Devin OAuth"
+  },
+  "qoder_cosy": {
+    "familyId": "family.qoder_cosy",
+    "en": "Qoder OAuth"
+  },
+  "codebuddy_oauth": {
+    "familyId": "family.codebuddy_oauth",
+    "en": "CodeBuddy"
+  },
+  "workbuddy_oauth": {
+    "familyId": "family.workbuddy_oauth",
+    "en": "WorkBuddy"
+  },
+  "opencode_zen": {
+    "familyId": "family.opencode_zen",
+    "en": "OpenCode Zen"
+  },
+  "trae_solo": {
+    "familyId": "family.trae_solo",
+    "en": "Trae CN Solo"
+  },
+  "trae_raw_chat": {
+    "familyId": "family.trae_raw_chat",
+    "en": "Trae CN raw_chat"
+  },
+  "trae_raw_chat_intl": {
+    "familyId": "family.trae_raw_chat_intl",
+    "en": "Trae Intl raw_chat"
+  },
+  "kiro_oauth": {
+    "familyId": "family.kiro_oauth",
+    "en": "Kiro OAuth"
+  },
+  "amazon_q_oauth": {
+    "familyId": "family.amazon_q_oauth",
+    "en": "Amazon Q Developer"
+  },
+  "ollama_cloud": {
+    "familyId": "family.ollama_cloud",
+    "en": "Ollama API Key"
+  },
+  "ollama_device": {
+    "familyId": "family.ollama_device",
+    "en": "Ollama Subscription"
+  },
+  "github_copilot": {
+    "familyId": "family.github_copilot",
+    "en": "GitHub Copilot"
+  },
+  "aws_bedrock_aksk": {
+    "familyId": "family.aws_bedrock_aksk",
+    "en": "AWS Bedrock AK/SK"
+  },
+  "aws_bedrock_api_key": {
+    "familyId": "family.aws_bedrock_api_key",
+    "en": "AWS Bedrock API Key"
+  },
+  "openrouter": {
+    "familyId": "family.openrouter",
+    "en": "OpenRouter"
+  },
+  "nvidia": {
+    "familyId": "family.nvidia",
+    "en": "NVIDIA"
+  },
+  "deepseek_api": {
+    "familyId": "family.deepseek_api",
+    "en": "DeepSeek API"
+  },
+  "codex": {
+    "familyId": "family.openai_api_key",
+    "en": "OpenAI API Key"
+  },
+  "gemini": {
+    "familyId": "family.gemini_api_key",
+    "en": "Google Gemini API Key"
+  },
+  "kimi_coding_api_key": {
+    "familyId": "family.kimi_coding_api_key",
+    "en": "Kimi API Key"
+  },
+  "zhipu_glm_cn": {
+    "familyId": "family.zhipu_glm_cn",
+    "en": "Zhipu (China)"
+  },
+  "zhipu_glm_global": {
+    "familyId": "family.zhipu_glm_global",
+    "en": "Zhipu (Global)"
+  },
+  "bailian_coding_plan_cn": {
+    "familyId": "family.bailian_coding_plan_cn",
+    "en": "Bailian · China",
+    "zh": "百炼 · 中国站"
+  },
+  "bailian_coding_plan_global": {
+    "familyId": "family.bailian_coding_plan_global",
+    "en": "Bailian · International",
+    "zh": "百炼 · 国际站"
+  },
+  "minimax_cn": {
+    "familyId": "family.minimax_cn",
+    "en": "MiniMax (China)"
+  },
+  "minimax_global": {
+    "familyId": "family.minimax_global",
+    "en": "MiniMax (Global)"
+  },
+  "volcengine_coding_plan": {
+    "familyId": "family.volcengine_coding_plan",
+    "en": "Volcengine"
+  },
+  "xiaomi_mimo_token_plan": {
+    "familyId": "family.xiaomi_mimo_token_plan",
+    "en": "Xiaomi MiMo (China)"
+  },
+  "xiaomi_mimo_token_plan_sgp": {
+    "familyId": "family.xiaomi_mimo_token_plan_sgp",
+    "en": "Xiaomi MiMo (Singapore)"
+  },
+  "router_verified": {
+    "familyId": "family.custom_http",
+    "en": "Custom",
+    "zh": "自定义"
+  }
+}

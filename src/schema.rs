@@ -606,6 +606,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         188,
         include_str!("../schema/0188_token_market_admission.sql"),
     ),
+    (189, include_str!("../schema/0189_token_market_listing.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1523,7 +1524,8 @@ mod tests {
     // Migration 185 adds contracts, immutable usage evidence and exceptions.
     // Migration 186 adds cancellation intents, supply stops and stop operation receipts.
     // Migration 188 adds private approvals, receipts and the source epoch.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 392;
+    // Migration 189 stores seller-confirmed listings and endpoint rules.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 394;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

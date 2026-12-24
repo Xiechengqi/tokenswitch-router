@@ -46,6 +46,7 @@ fn offer(pool: &str, share: &str) -> Offer {
         seller: "s".into(),
         coefficient_ppm: 100_000,
         binding: Binding {
+            api: Api::Responses,
             admission: None,
             installation: "i".into(),
             provider: "p".into(),
@@ -96,6 +97,7 @@ fn start_bounded(
         let id = begin_tx(
             c,
             &Purchase {
+                api: Api::Responses,
                 buyer: "b",
                 key,
                 idem: &Uuid::new_v4().to_string(),
@@ -371,6 +373,9 @@ fn same_binding_exact_model_and_passthrough_filters() {
         revision: 1,
         sources: [("codex_oauth".into(), None)].into(),
         rates: Default::default(),
+        api: Default::default(),
+        effective: routes::defaults(),
+        api_rules: Default::default(),
     };
     let mut v = ShareAppProvider {
         id: "a".into(),
@@ -560,6 +565,7 @@ fn price_snapshot_long_context_tiny_charges_and_restart_boundaries() {
         begin_tx(
             c,
             &Purchase {
+                api: Api::Responses,
                 buyer: "b",
                 key: "k",
                 idem: "x",
@@ -620,9 +626,9 @@ fn conflict_completion_and_receipt_expiry_have_one_terminal() {
             c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+2])?;
             finish_tx(c,&a.id,Effect::Success,"completed",Some(200),0,T+2)?;
             c.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,app_type,
-                model,request_model,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                model,request_model,operation,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
                 is_streaming,user_email,usage_state,usage_estimated,created_at)
-                VALUES(?1,'i','a','a','p','p','codex',?2,?2,200,1,0,1000,0,0,0,'token@test.net','pending',0,?3)",
+                VALUES(?1,'i','a','a','p','p','codex',?2,?2,'responses',200,1,0,1000,0,0,0,'token@test.net','pending',0,?3)",
                 params![a.id,MODEL,T])?;
             assert!(!worker::receipt_tx(c,&a.order,T+3)?);
             assert!(!cancel_tx(c,"b",None,&a.order,T+3)?);
@@ -648,6 +654,20 @@ fn conflict_completion_and_receipt_expiry_have_one_terminal() {
     )
     .unwrap();
     c.execute("UPDATE share_request_logs SET service_terminal_json='{\"outcome\":\"failure\"}' WHERE request_id=?1",params![conflict.id]).unwrap();
+    c.execute(
+        "UPDATE share_request_logs SET operation='chat_completions' WHERE request_id=?1",
+        params![done.id],
+    )
+    .unwrap();
+    assert!(
+        !receipt(&done, T + 59),
+        "a Chat receipt must never settle a Responses order"
+    );
+    c.execute(
+        "UPDATE share_request_logs SET operation='responses' WHERE request_id=?1",
+        params![done.id],
+    )
+    .unwrap();
     assert!(receipt(&done, T + 60));
     assert!(!receipt(&done, T + 61));
     assert!(receipt(&conflict, T + 60));
@@ -964,6 +984,7 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
             let id = begin_tx(
                 c,
                 &Purchase {
+                    api: Api::Responses,
                     buyer: "b",
                     key: "web",
                     idem: &Uuid::new_v4().to_string(),
@@ -1030,9 +1051,9 @@ fn an_output_limit_accepts_its_interrupted_receipt() {
             c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+1])?;
             finish_tx(c, &a.id, Effect::Success, result, Some(200), 0, T + 1)?;
             c.execute("INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,app_type,
-                model,request_model,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                model,request_model,operation,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
                 is_streaming,stream_status,service_terminal_json,user_email,usage_state,usage_estimated,created_at)
-                VALUES(?1,'i','a','a','p','p','codex',?2,?2,200,1,0,1000,0,0,1,'incomplete','{\"outcome\":\"interrupted\"}','token@test.net','observed',0,?3)",
+                VALUES(?1,'i','a','a','p','p','codex',?2,?2,'responses',200,1,0,1000,0,0,1,'incomplete','{\"outcome\":\"interrupted\"}','token@test.net','observed',0,?3)",
                 params![a.id,MODEL,T])?;
             assert!(worker::receipt_tx(c, &a.order, T + 2)?);
             Ok(())
@@ -1529,6 +1550,7 @@ fn actual_supplier_reservation_replaces_only_this_orders_hold() {
             let id = begin_tx(
                 c,
                 &Purchase {
+                    api: Api::Responses,
                     buyer: "b",
                     key,
                     idem: &Uuid::new_v4().to_string(),
@@ -1744,6 +1766,7 @@ fn pending(c: &Connection, t: &pricing::Terms, now: i64) -> Result<String> {
     begin_tx(
         c,
         &Purchase {
+            api: Api::Responses,
             buyer: "b",
             key: "web",
             idem: &Uuid::new_v4().to_string(),
@@ -2262,6 +2285,98 @@ fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
     )
     .unwrap();
 }
+#[test]
+fn adapted_receipts_require_an_exact_model_and_real_counters() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    c.execute(
+        "UPDATE token_market_attempts SET permit_source=?2 WHERE id=?1",
+        params![a.id, r#"{"requireReceipt":true}"#],
+    )
+    .unwrap();
+    let entry = json!({"requestId":a.id,"operation":"responses","shareId":"share","shareName":"A",
+        "providerId":"p","providerName":"provider","appType":"codex","model":MODEL,"requestModel":MODEL,"requestAgent":"",
+        "requestedModel":MODEL,"actualModel":MODEL,"actualModelSource":"wire","statusCode":200,"latencyMs":5,
+        "inputTokens":2000,"outputTokens":1000,"cacheReadTokens":8000,"cacheCreationTokens":0,"marketObserved":7,
+        "userEmail":"token@test.net","usageState":"observed","isStreaming":false,"createdAt":T});
+    for (idx, (change, expected)) in [
+        (json!({"usageEstimated":true}), "missing"),
+        (json!({"actualModel":""}), "missing"),
+        (json!({"marketObserved":3}), "missing"),
+        (json!({"actualModel":"substitute"}), "conflict"),
+        (json!({"isStreaming":true}), "missing"),
+        (json!({"statusCode":500}), "conflict"),
+        (json!({}), "observed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut raw = entry.clone();
+        raw.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        raw["usageRevision"] = json!(idx + 1);
+        let log = serde_json::from_value(raw).unwrap();
+        evidence::record_receipt(&c, "i", &log).unwrap();
+        let state:String=c.query_row("SELECT json_extract(facts,'$.state') FROM token_market_evidence WHERE attempt=?1 AND revision=?2",params![a.id,idx as i64+1],|r|r.get(0)).unwrap();
+        assert_eq!(state, expected, "{change}");
+    }
+}
+
+#[test]
+fn adapted_delivery_requires_the_latest_actual_receipt() {
+    for scenario in ["absent", "observed", "missing", "superseded", "late"] {
+        let c = memory(500);
+        let a = strict_attempt(&c);
+        c.execute(
+            "UPDATE token_market_attempts SET permit_source=?2 WHERE id=?1",
+            params![a.id, r#"{"requireReceipt":true}"#],
+        )
+        .unwrap();
+        seal(&c, &a);
+        if matches!(scenario, "observed" | "superseded" | "late") {
+            receipt(
+                &c,
+                &a,
+                1,
+                1000,
+                T + if scenario == "late" { 3000 } else { 102 },
+            );
+        }
+        if matches!(scenario, "missing" | "superseded") {
+            c.execute(
+                "INSERT INTO token_market_evidence VALUES(?1,'client',2,?2,?3)",
+                params![
+                    a.id,
+                    T + 103,
+                    r#"{"state":"missing","tokens":null,"truncated":false,"read":true}"#
+                ],
+            )
+            .unwrap();
+        }
+        evidence::settle(&c, &a.order, T + 2101).unwrap();
+        if scenario != "observed" {
+            assert_eq!(billed(&c, &a.order).0, 0);
+        }
+        evidence::settle(&c, &a.order, T + 300101).unwrap();
+        let failures:i64=c.query_row("SELECT count(*) FROM token_market_circuits WHERE failures=1 AND reason='missing_usage' AND scope LIKE 'model/%/responses'",[],|r|r.get(0)).unwrap();
+        assert_eq!(
+            failures,
+            i64::from(!matches!(scenario, "observed" | "late")),
+            "{scenario}"
+        );
+        assert_eq!(
+            billed(&c, &a.order).0,
+            if matches!(scenario, "observed" | "late") {
+                51148
+            } else {
+                0
+            },
+            "{scenario}"
+        );
+    }
+}
+
 #[test]
 fn strict_usage_is_order_independent_and_survives_sweeper_lag() {
     let c = memory(500);

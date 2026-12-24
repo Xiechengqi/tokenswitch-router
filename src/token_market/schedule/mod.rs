@@ -110,23 +110,11 @@ pub(crate) struct Limits {
 }
 
 fn limit(s: &ShareDescriptor, limits: Limits) -> i64 {
-    let provider = s
-        .app_providers
-        .codex
-        .iter()
-        .find(|p| Some(&p.id) == s.bindings.get("codex"));
-    let end = provider
-        .and_then(|p| p.subscription_expires_at.as_deref())
-        .and_then(supply::date);
-    let period = provider
-        .and_then(|p| p.quota.as_ref())
-        .and_then(|q| q.subscription_period_end.as_deref())
-        .and_then(supply::date);
+    // Provider-specific deadlines are checked for each API at dispatch.
+    // A disabled/expired unrelated App cannot shorten a shared schedule.
     [
         limits.grant,
         limits.share.or_else(|| supply::date(&s.expires_at)),
-        end,
-        period,
     ]
     .into_iter()
     .flatten()
@@ -364,7 +352,12 @@ fn stage(
         return Err(changed());
     }
     if !grant_edit
-        && (!grant.is_some_and(|g| g.active && g.role == "token_market")
+        && (!listing::Listing::read(c, &install, &s, market)?.current
+            || !grant.is_some_and(|g| {
+                g.active
+                    && g.role == "token_market"
+                    && g.policy.expires_at.is_none_or(|end| end > ts)
+            })
             || authority::state(c, &install, id, &user.email, market)?.is_some())
     {
         return Err(changed());
@@ -551,38 +544,6 @@ pub(super) async fn update(
         })?
     };
     *s.store.token_market_catalog.lock().await = None;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Grant {
-    patch: crate::models::ShareSettingsPatch,
-    base_config_revision: u64,
-    operation_id: Uuid,
-    schedule_edit: Edit,
-}
-
-// A distinct endpoint prevents older Routers ignoring a restrictive field.
-pub(super) async fn grant(
-    State(s): State<crate::ServerState>,
-    h: HeaderMap,
-    Path(id): Path<String>,
-    Json(input): Json<Grant>,
-) -> Result<Json<crate::models::ShareSettingsUpdateResponse>> {
-    let user = auth::write_session(&s, &h).await?;
-    let result = crate::api::update_share_with_schedule(
-        &s,
-        &id,
-        &user.email,
-        crate::models::ShareSettingsUpdateRequest {
-            patch: input.patch,
-            base_config_revision: Some(input.base_config_revision),
-            operation_id: Some(input.operation_id),
-        },
-        Some((&user, input.schedule_edit)),
-    )
-    .await?;
     Ok(Json(result))
 }
 

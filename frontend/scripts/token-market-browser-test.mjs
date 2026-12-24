@@ -60,6 +60,12 @@ const browser = await chromium.launch({
 });
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const loadStyles = async () => {
+    const exported = readFileSync(root + "out/token-market/index.html", "utf8");
+    const styles = [...exported.matchAll(/href="(\/_next\/static\/[^"?]+\.css)/g)];
+    assert.ok(styles.length);
+    return Promise.all(styles.map(([, file]) => page.addStyleTag({ content: readFileSync(root + "out" + file, "utf8") })));
+  };
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", {
       value: {
@@ -110,6 +116,8 @@ try {
     enabled: true,
     open: true,
     suppliers: { codex_oauth: 100_000, openrouter: 300_000 },
+    apiRules: { codex_oauth: {responses:"both"}, openrouter:{responses:"both"} },
+    apiCapabilities: Object.fromEntries(["codex_oauth","openrouter","codex","router_verified","devin_oauth"].map(id=>[id,{responses:"both",messages:"both",chat:"both"}])) ,
     commissionBps: 1000,
     email: "token@example.test",
     baseUrl: "https://token.example.test",
@@ -124,7 +132,8 @@ try {
       },
     ],
     priceKeys: ["gpt-6.1-fixture"],
-    providerTypes: ["codex_oauth", "openrouter", "kimi_code"],
+    providerTypes: Object.keys(JSON.parse(readFileSync(root + "lib/generated/token-market-suppliers.json", "utf8"))),
+    apiBlocks: { muse_web: "no_token_receipt" },
   };
   const noWrites = { cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0 };
   const offer = (supplier, model, coefficientPpm) => ({
@@ -132,6 +141,7 @@ try {
     supplier,
     coefficientPpm,
     quote: priceRevision,
+    api:"responses",
     available: 1,
     price: {
       rates: {
@@ -188,53 +198,6 @@ try {
           offer("codex_oauth", "gpt-6.1-other", 100_000),
         ],
       });
-    if (pathname.startsWith("/v1/admin/token-market/admissions")) {
-      const entry = {
-        shareId: "demo",
-        subdomain: "review-me",
-        reason: "verification_required",
-        profile: "codex.custom_http",
-        evidence: "fixed",
-        authorizedMs: Date.now(),
-        version: 0,
-      };
-      const model = "gpt-6.1-fixture";
-      if (pathname.endsWith("/demo"))
-        return json({
-          ...entry,
-          models: [{ model, supplier: "router_verified", evidence: "fixed", reason: entry.reason }],
-          serverNowMs: Date.now(),
-          identity: "a".repeat(64),
-          history: [],
-          healthy: true,
-        });
-      return json({
-        groups: [
-          { supplier: "router_verified", model, state: "pending", count: 1, pools: 1, sellers: 1, shares: [entry] },
-          {
-            supplier: "openrouter",
-            model,
-            state: "pending",
-            count: 1,
-            pools: 1,
-            sellers: 1,
-            shares: [
-              {
-                ...entry,
-                shareId: "standard",
-                subdomain: "waiting",
-                profile: "codex.openrouter",
-                reason: "supplier_missing",
-              },
-            ],
-          },
-        ],
-        groupCount: 2,
-        total: 2,
-        selected: 2,
-        counts: { pending: 2 },
-      });
-    }
     if (pathname === "/v1/admin/token-market/settings") {
       if (route.request().method() === "PUT") {
         configured = route.request().postDataJSON();
@@ -244,10 +207,11 @@ try {
     }
     if (pathname === "/v1/admin/token-market/preview")
       return json({
+        priceStamp:"test-tariff",
         items: route
           .request()
           .postDataJSON()
-          .products.flatMap(({ model, sources }) => Object.keys(sources).map((supplier) => ({ model, supplier })))
+          .products.flatMap(({ model, sources }) => Object.keys(sources).map((supplier) => ({ model, supplier, api:"responses" })))
           .map((row) => ({
             ...row,
             priceStamp: "test-tariff",
@@ -368,6 +332,7 @@ try {
     }
     if (pathname === "/v1/token-market/me/supply")
       return json({
+        revision:2,
         scheduleVersion: 1,
         serverNowMs: Date.now(),
         schedules: {
@@ -384,7 +349,7 @@ try {
             shareId: "share-1",
             subdomain: "fixture-share",
             name: "Fixture",
-            model: "fixture",
+            model: "fixture",api:"responses",supplier:"codex_oauth",quote:"fixture",eligible:true,selected:scheduled,coefficientPpm:100000,
             providerType: "codex_oauth",
             reason: scheduled ? "schedule_waiting" : listed ? "syncing" : "eligible",
             policy: scheduled ? listed.policy : undefined,
@@ -477,7 +442,7 @@ try {
   await connection.getByText(issuedKey, { exact: true }).waitFor();
   assert.equal(reveals, 1);
   await connection.getByText("怎么使用").click();
-  await button("复制 curl").click();
+  await button("复制 curl · Responses").click();
   const sample = await page.evaluate(() => window.copiedKey);
   assert.match(sample, /"model":"gpt-6.1-other"/);
   assert.ok(!sample.includes(issuedKey));
@@ -574,33 +539,7 @@ try {
     await page.getByText(marker, { exact: true }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get("tab"), section);
   }
-  await page.getByRole("tab", { name: /供给准入/ }).click();
-  assert.equal(new URL(page.url()).searchParams.get("tab"), "admission");
-  await page.getByRole("button", { name: "官验并接收" }).click();
-  const reviewDialog = page.getByRole("dialog");
-  await reviewDialog.getByLabel("公开说明").fill("已检查此模型的响应及授权。");
-  await reviewDialog.getByLabel("内部备注").fill("仅供内部检查");
-  const badge = reviewDialog.getByRole("button", { name: "官验说明" });
-  await reviewDialog.getByRole("spinbutton").focus();
-  await page.keyboard.press("Tab");
-  assert.equal(await badge.evaluate((el) => el === document.activeElement), true);
-  await page.getByRole("tooltip").filter({ hasText: "已检查此模型" }).waitFor();
-  await page.keyboard.press("Escape");
-  await reviewDialog.getByRole("button", { name: "加入草稿" }).click();
-  // Add an already-authorized standard source without replacing
-  // the pending Share decision or changing the other tariffs.
-  await page.getByRole("button", { name: "开放此组合" }).click();
-  assert.equal(await reviewDialog.getByLabel("售价倍率").inputValue(), "0.3");
-  await reviewDialog.getByRole("button", { name: "加入草稿" }).click();
-  await page.getByRole("button", { name: "保存", exact: true }).click();
-  await reviewDialog.getByText(/仅官验此 Share/).waitFor();
-  await reviewDialog.getByText(/标准组合开放后/).waitFor();
-  assert.equal(await reviewDialog.getByText("仅供内部检查").count(), 0);
-  await page.keyboard.press("Escape");
-  await reviewDialog.waitFor({ state: "hidden" });
-  await page.getByRole("tab", { name: "设置" }).click();
-  await page.getByRole("region", { name: "本站官验" }).waitFor();
-  await page.getByRole("button", { name: "放弃" }).click();
+  assert.equal(await page.getByRole("tab", {name:/供给准入/}).count(),0);
   assert.equal(configured, undefined);
   // Saving while the market is open needs the resale confirmation.
   await page.getByRole("tab", { name: "设置" }).click();
@@ -610,12 +549,50 @@ try {
   const router = page.getByRole("region", { name: "OpenRouter" });
   const popup = page.getByRole("dialog");
   const apply = () => popup.getByRole("button", { name: "确定", exact: true }).click();
-  await openai.getByRole("button", { name: "修改折扣" }).click();
+  await page.getByRole("button", { name: "添加供应商" }).click();
+  const findProvider = popup.getByRole("searchbox", { name: "搜索供应商" });
+  const confirmSupplier = popup.getByRole("button", { name: "确定", exact: true });
+  assert.equal(await confirmSupplier.isDisabled(), true);
+  assert.equal(await popup.getByRole("button", { name: "OpenAI OAuth" }).count(), 0);
+  assert.equal(await popup.getByRole("button", { name: "OpenRouter" }).count(), 0);
+  if (process.argv.includes("--styles")) {
+    const styles = await loadStyles();
+    for (const width of [360, 1280]) {
+      await page.setViewportSize({ width, height: 780 });
+      const last = popup.getByRole("group", { name: "供应商列表" }).getByRole("button").last();
+      await last.scrollIntoViewIfNeeded();
+      assert.ok(await popup.evaluate((dialog) => {
+        const choices = [...dialog.querySelectorAll("button[aria-pressed]")];
+        return choices.length > 30 && dialog.scrollWidth <= dialog.clientWidth + 1 && choices.every((choice) => {
+          const box = choice.getBoundingClientRect();
+          return box.left >= 0 && box.right <= innerWidth && box.height >= 35;
+        });
+      }), "supplier picker overflows at " + width);
+    }
+    for (const style of styles) await style.evaluate((node) => node.remove());
+    await page.setViewportSize({ width: 390, height: 844 });
+  }
+  await findProvider.fill("自定义");
+  await popup.getByRole("button", { name: /自定义.*本站官验/ }).click();
+  await popup.getByText(/仅接受本站逐张核验/).waitFor();
+  await findProvider.fill("No matches");
+  await popup.getByText("未找到匹配的供应商").waitFor();
+  assert.equal(await confirmSupplier.isDisabled(), true, "never stage a selection hidden by search");
+  await findProvider.fill("devin");
+  await popup.getByRole("button", { name: "Devin OAuth" }).click();
+  await popup.getByRole("checkbox", { name: /Messages/ }).waitFor();
+  await apply();
+  const devin = page.getByRole("region", { name: "Devin OAuth" });
+  await devin.getByText("Responses").waitFor();
+  assert.equal(await devin.getByRole("button", { name: "添加模型" }).count(), 1);
+  await openai.getByRole("button", { name: "编辑供应商" }).click();
+  await popup.getByRole("checkbox", {name:/Chat Completions/}).waitFor();
   await popup.getByLabel("售价折扣").fill("0.2");
   await popup.getByText("$0.40").waitFor();
   await apply();
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
   await openai.getByRole("button", { name: "修改", exact: true }).click();
+  assert.equal(await popup.getByRole("checkbox", { name: "Devin OAuth" }).count(), 1);
   await popup.getByRole("checkbox", { name: "OpenRouter" }).check();
   await popup.getByLabel("OpenRouter 单独折扣").fill("0.05");
   await apply();
@@ -627,7 +604,7 @@ try {
   await page.getByRole("tab", { name: "模型广场", exact: true }).click();
   await page.getByRole("tab", { name: "管理", exact: true }).click();
   await page.getByRole("tab", { name: "设置" }).click();
-  await page.getByText("2 项修改未保存").waitFor();
+  await page.getByText("3 项修改未保存").waitFor();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   const save = page.getByRole("dialog").getByRole("button", { name: "保存", exact: true });
   assert.equal(await save.isDisabled(), true, "resale confirmation is required");
@@ -639,8 +616,9 @@ try {
     operationId: configured.operationId,
     priceStamp: "test-tariff",
     enabled: true,
-    suppliers: { codex_oauth: 200_000, openrouter: 300_000 },
-    products: [{ ...market.products[0], sources: { codex_oauth: null, openrouter: 50_000 } }],
+    apiRules:{...market.apiRules,devin_oauth:{responses:"both"}},
+    suppliers: { codex_oauth: 200_000, openrouter: 300_000, devin_oauth: 100_000 },
+    products: [{ ...market.products[0], apiRules:{}, sources: { codex_oauth: null, openrouter: 50_000 } }],
     rightsConfirmed: true,
     revision: 1,
   });
@@ -655,6 +633,7 @@ try {
   await connection.getByRole("button", { name: "按时段挂售" }).click();
   await page.getByText("同步中", { exact: true }).waitFor();
   assert.deepEqual(listed.policy, { parallelLimit: 3, tokenPeriod: "lifetime", expiresAt: expiry });
+  assert.deepEqual(listed.selected,[{api:"responses",supplier:"codex_oauth",model:"fixture",quote:"fixture",follow:false}]);
   assert.equal(listed.scheduleEdit.expectedScheduleRevision, 0);
   assert.deepEqual(listed.scheduleEdit.plan.rules, [
     { days: [1, 2, 3, 4, 5, 6, 7], startMinute: 1320, endMinute: 480 },
@@ -1075,10 +1054,7 @@ try {
   await connection.getByRole("button", { name: "仅今晚" }).click();
   await connection.getByText(/当前在时段外/).waitFor();
   if (process.argv.includes("--styles")) {
-    const exported = readFileSync(root + "out/token-market/index.html", "utf8");
-    const styles = [...exported.matchAll(/href="(\/_next\/static\/[^"?]+\.css)/g)];
-    assert.ok(styles.length);
-    for (const [, file] of styles) await page.addStyleTag({ content: readFileSync(root + "out" + file, "utf8") });
+    await loadStyles();
     for (const width of [360, 1280]) {
       await page.setViewportSize({ width, height: 780 });
       for (const choice of ["仅今晚", "工作日夜间"]) {

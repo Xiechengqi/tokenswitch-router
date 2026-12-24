@@ -36,7 +36,7 @@ fn reference(
     ts: i64,
 ) -> Result<Option<(String, i64, i64)>> {
     let mut q=c.prepare("SELECT h.id,h.paid_units,h.usage_json,r.revision FROM token_market_orders o JOIN token_market_orders h
- ON h.buyer=o.buyer AND h.key_id=o.key_id AND h.model=o.model AND h.supplier=o.supplier
+ ON h.buyer=o.buyer AND h.key_id=o.key_id AND h.model=o.model AND h.api=o.api AND h.supplier=o.supplier
  AND (h.supplier<>'codex' OR (h.started_ms>=(SELECT started_ms FROM token_market_source_epoch))=(o.started_ms>=(SELECT started_ms FROM token_market_source_epoch)))
  JOIN token_market_contracts v ON v.order_id=h.id AND v.version=2
  JOIN token_market_reviews r ON r.order_id=h.id AND r.valid=1 AND r.blocked IS NULL
@@ -181,7 +181,7 @@ pub(super) fn reprice(
     }
     if let Some(ref_id) = reference {
         let r=c.query_row("SELECT h.paid_units,h.usage_json FROM token_market_orders o JOIN token_market_orders h
- ON h.buyer=o.buyer AND h.key_id=o.key_id AND h.supplier=o.supplier AND h.model=o.model WHERE o.id=?1 AND h.id=?2 AND h.reason='completed'
+ ON h.buyer=o.buyer AND h.key_id=o.key_id AND h.supplier=o.supplier AND h.model=o.model AND h.api=o.api WHERE o.id=?1 AND h.id=?2 AND h.reason='completed'
  AND h.settlement_seq<o.settlement_seq AND h.settled_ms BETWEEN o.cancel_ms-604800000 AND o.cancel_ms
  AND h.paid_units=h.due_units AND h.buyer<>h.seller AND json_extract(h.terms_json,'$.coefficientPpm','$.tier','$.priceKey','$.price')=json_extract(o.terms_json,'$.coefficientPpm','$.tier','$.priceKey','$.price')",
  params![id,ref_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;

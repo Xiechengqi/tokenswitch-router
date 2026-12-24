@@ -3,67 +3,13 @@
 //! can issue a verification and the seller remains the sole issuer of consent.
 use super::*;
 use crate::models::{
-    ShareAppProvider as Provider, ShareDescriptor as Share, ShareGrantManager,
-    ShareProviderModelPolicy as Policy, ShareUserGrant,
+    ShareDescriptor as Share, ShareGrantManager, ShareProviderModelPolicy as Policy, ShareUserGrant,
 };
 use crate::store::AppStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use supply::{Product, Snapshot};
 
-mod discovery;
-pub(super) use discovery::{detail, impact, list, refresh};
 pub(super) const VERIFIED: &str = "router_verified";
-const RESP: &str = "http.openai_responses";
-const PRESETS: &[(&str, &str, &str, &str)] = &[
-    (
-        "codex.openai_oauth",
-        "oauth.openai_codex",
-        "codex_oauth",
-        "codex_oauth",
-    ),
-    (
-        "codex.grok_oauth",
-        "oauth.grok_responses",
-        "grok_oauth",
-        "grok_oauth",
-    ),
-    ("codex.openrouter", RESP, "openrouter", "openrouter"),
-    ("codex.openai_api_key", RESP, "codex", "codex"),
-    ("codex.minimax_cn", RESP, "codex", "minimax_cn"),
-    ("codex.minimax_global", RESP, "codex", "minimax_global"),
-    (
-        "codex.volcengine_coding_plan",
-        RESP,
-        "codex",
-        "volcengine_coding_plan",
-    ),
-    (
-        "codex.xiaomi_mimo_token_plan",
-        RESP,
-        "codex",
-        "xiaomi_mimo_token_plan",
-    ),
-    (
-        "codex.xiaomi_mimo_token_plan_sgp",
-        RESP,
-        "codex",
-        "xiaomi_mimo_token_plan_sgp",
-    ),
-];
-pub(super) fn suppliers() -> Vec<&'static str> {
-    PRESETS.iter().map(|p| p.3).chain([VERIFIED]).collect()
-}
-
-fn exact(p: &str, d: &str, t: &str) -> Option<&'static str> {
-    if (p, d, t) == ("codex.custom_http", RESP, "codex") {
-        return Some(VERIFIED);
-    }
-    PRESETS
-        .iter()
-        .find(|v| (v.0, v.1, v.2) == (p, d, t))
-        .map(|v| v.3)
-}
-
 pub(super) fn grant<'a>(s: &'a Share, market: &str) -> Option<&'a ShareUserGrant> {
     s.user_grants.get(market).filter(|g| {
         g.active
@@ -72,45 +18,45 @@ pub(super) fn grant<'a>(s: &'a Share, market: &str) -> Option<&'a ShareUserGrant
             && matches!(g.role.as_str(), "token_market" | "token_market_paused")
     })
 }
-fn provider(s: &Share) -> Option<&Provider> {
-    let id = s.bindings.get("codex")?;
-    let mut it = s.app_providers.codex.iter().filter(|v| v.id == *id);
-    let p = it.next()?;
-    (it.next().is_none() && p.app == "codex").then_some(p)
-}
-fn digest(v: &str) -> bool {
-    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
-}
-fn origin(s: &Share) -> Option<&'static str> {
-    let p = provider(s)?;
-    let t = p.provider_type.as_deref()?;
-    if s.contract_version < 16 {
-        return None;
-    }
-    let Some(x) = &s.market_source else {
-        // Only these legacy v16 types are unambiguous. Never infer codex
-        // identity from display metadata, provider name, URL or logo.
-        return PRESETS
-            .iter()
-            .find(|v| v.2 == t && t != "codex")
-            .map(|v| v.3);
-    };
-    if x.provider != p.id || !digest(&x.binding) || x.protocol != "open_ai_responses" {
-        return None;
-    }
-    exact(&x.profile, &x.driver, t)
-}
+/// Pre-approval is about the installed source. The independently issued
+/// seller consent is checked by Listing on every allocation and permit.
 fn identity(install: &str, s: &Share, market: &str) -> Option<String> {
-    let x = s.market_source.as_ref()?;
-    let g = grant(s, market)?;
-    if g.role != "token_market" || !digest(x.consent.as_deref()?) || s.capacity_pool_id.is_empty() {
+    if s.capacity_pool_id.is_empty() || s.market_source.as_ref()?.version != Some(2) {
         return None;
     }
-    let target = match &provider(s)?.model_policy {
-        Some(Policy::Single { upstream_model }) => Some(upstream_model),
-        Some(Policy::Passthrough { .. }) => None,
-        None => return None,
-    };
+    let mut bindings = Vec::new();
+    for a in Api::ALL {
+        if let Some(cap) = a.capability(s) {
+            // API grants are keyed separately. Adding an operation on the
+            // same binding must not retire a still-valid custom verification.
+            if !cap.legacy_apis.is_empty()
+                && !cap.legacy_apis.contains(&a)
+                && cap
+                    .legacy_apis
+                    .iter()
+                    .any(|api| api.capability(s).is_some())
+            {
+                continue;
+            }
+            let p = a.provider(s)?;
+            bindings.push(json!([
+                a,
+                cap.supplier,
+                a.source(s)?.binding,
+                p.id,
+                // The signed binding covers the fixed target or mode.
+                // A filter update only narrows/expands live matching.
+                match &p.model_policy {
+                    Some(Policy::Single { upstream_model }) => json!(["single", upstream_model]),
+                    Some(Policy::Passthrough { .. }) => json!("passthrough"),
+                    None => Value::Null,
+                }
+            ]));
+        }
+    }
+    if bindings.is_empty() {
+        return None;
+    }
     Some(hash(
         json!([
             install,
@@ -118,14 +64,11 @@ fn identity(install: &str, s: &Share, market: &str) -> Option<String> {
             s.owner_email.as_deref()?,
             s.capacity_pool_id,
             market,
-            origin(s)?,
-            x,
-            target
+            bindings
         ])
         .to_string(),
     ))
 }
-
 pub(crate) fn retire(c: &Connection, id: &str, reason: &str, ts: i64) -> Result<()> {
     c.execute("UPDATE token_market_verifications SET retired_ms=?2,reason=?3 WHERE share_id=?1 AND retired_ms IS NULL",params![id,ts,reason])?;
     Ok(())
@@ -135,6 +78,13 @@ pub(crate) fn retire(c: &Connection, id: &str, reason: &str, ts: i64) -> Result<
 pub(crate) fn publish(c: &Connection, install: &str, s: &Share) -> Result<()> {
     let raw = s.market_source.as_ref().map(encode).transpose()?;
     c.execute("UPDATE shares SET market_source_json=?2 WHERE share_id=?1 AND market_source_json IS NOT ?2",params![s.share_id,raw])?;
+    // Do not allow a later heartbeat to resurrect a withdrawn identity.
+    if let Some((op,market))=c.query_row("SELECT operation,market FROM token_market_listings WHERE share_id=?1 AND retired_ms IS NULL AND applied_ms IS NOT NULL",params![s.share_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+       if !listing::Listing::read(c,install,s,&market)?.current{
+          c.execute("UPDATE token_market_listings SET retired_ms=?2 WHERE operation=?1",params![op,now()])?;
+          retire(c,&s.share_id,"consent_ended",now())?;
+       }
+    }
     let head=c.query_row("SELECT market,identity FROM token_market_verifications WHERE share_id=?1 AND retired_ms IS NULL",params![s.share_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
     if let Some((market, key)) = head
         && identity(install, s, &market).as_ref() != Some(&key)
@@ -149,23 +99,59 @@ pub(super) struct Review {
     id: i64,
     key: String,
     models: BTreeSet<String>,
+    apis: BTreeSet<Api>,
+    evidence: BTreeSet<String>,
     text: String,
     until: i64,
+    consent_end: Option<i64>,
     retired: Option<String>,
 }
 impl Review {
     fn load(c: &Connection, id: &str) -> Result<Self> {
-        let v=c.query_row("SELECT id,identity,models,explanation,expires_ms,reason FROM token_market_verifications WHERE share_id=?1 ORDER BY id DESC LIMIT 1",params![id],
-        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).optional()?;
-        let Some((id, key, models, text, until, retired)) = v else {
+        // A reapproval after a lapsed grant is independent. Earlier reviews
+        // can never spring back to life when the seller renews later.
+        let v = c
+            .query_row(
+                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,
+            (SELECT min(l.expires_ms) FROM token_market_listings l
+             WHERE l.share_id=v.share_id AND l.applied_ms IS NOT NULL AND l.expires_ms IS NOT NULL
+             AND (l.retired_ms IS NULL OR l.retired_ms>=l.expires_ms) AND l.expires_ms>v.created_ms)
+            FROM token_market_verifications v WHERE share_id=?1 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, key, models, text, until, retired, apis, note, consent_end)) = v else {
             return Ok(Self::default());
         };
         Ok(Self {
             id,
             key,
             models: decode(&models)?,
+            apis: decode(&apis)?,
+            evidence: serde_json::from_str::<Value>(&note)
+                .ok()
+                .and_then(|v| {
+                    v["evidence"]
+                        .as_object()
+                        .map(|m| m.keys().cloned().collect())
+                })
+                .unwrap_or_default(),
             text,
             until,
+            consent_end,
             retired,
         })
     }
@@ -174,6 +160,8 @@ impl Review {
             "unverified"
         } else if let Some(v) = &self.retired {
             v
+        } else if self.consent_end.is_some_and(|end| end <= ts) {
+            "consent_ended"
         } else if self.until <= ts {
             "expired"
         } else {
@@ -182,12 +170,16 @@ impl Review {
     }
     fn public(&self, ts: i64) -> Option<Value> {
         (self.status(ts) == "verified")
-            .then(|| json!({"models":self.models,"explanation":self.text,"expiresMs":self.until}))
+            .then(|| json!({"apis":self.apis,"models":self.models,"explanation":self.text,"expiresMs":self.until}))
     }
 }
 
 pub(crate) fn badges(c: &Connection, market: &str, ts: i64) -> Result<HashMap<String, Value>> {
-    let mut stmt=c.prepare("SELECT share_id,models,explanation,expires_ms FROM token_market_verifications WHERE retired_ms IS NULL AND expires_ms>?1 AND market=?2")?;
+    let mut stmt=c.prepare("SELECT share_id,models,explanation,expires_ms FROM token_market_verifications v
+      WHERE retired_ms IS NULL AND expires_ms>?1 AND market=?2 AND NOT EXISTS (
+        SELECT 1 FROM token_market_listings l WHERE l.share_id=v.share_id AND l.applied_ms IS NOT NULL
+        AND l.expires_ms IS NOT NULL AND (l.retired_ms IS NULL OR l.retired_ms>=l.expires_ms)
+        AND l.expires_ms>v.created_ms AND l.expires_ms<=?1)")?;
     let mut result = HashMap::new();
     for item in stmt.query_map(params![ts, market], |r| {
         Ok((
@@ -207,7 +199,7 @@ pub(crate) fn badges(c: &Connection, market: &str, ts: i64) -> Result<HashMap<St
 }
 #[derive(Clone)]
 pub(super) struct Source {
-    standard: Option<&'static str>,
+    pub listing: listing::Listing,
     review: Review,
     key: Option<String>,
 }
@@ -218,26 +210,33 @@ impl Source {
         if review.id != 0 && review.retired.is_none() && key.as_ref() != Some(&review.key) {
             review.retired = Some("source_changed".into());
         }
-        let standard = origin(s)
-            .filter(|_| s.market_source.is_none() || grant(s, market).is_none() || key.is_some());
         Ok(Self {
-            standard,
+            listing: listing::Listing::read(c, install, s, market)?,
             review,
             key,
         })
     }
-    pub fn route(&self, model: &str, ts: i64) -> Option<&'static str> {
+    pub fn route(&self, s: &Share, api: Api, model: &str, ts: i64) -> Option<&'static str> {
         if self.review.status(ts) == "verified" && self.review.models.contains(model) {
-            return Some(VERIFIED);
+            return (self.review.apis.contains(&api) && api.capability(s)?.supplier == VERIFIED)
+                .then_some(VERIFIED);
         }
-        self.standard.filter(|&v| v != VERIFIED)
+        let id = api.capability(s)?.supplier.as_str();
+        (id != VERIFIED).then_some(id)
+    }
+    pub fn manual_evidence(&self, api: Api, model: &str, ts: i64) -> bool {
+        self.review.status(ts) == "verified"
+            && self.review.models.contains(model)
+            && self.review.apis.contains(&api)
+            && self.review.evidence.contains(model)
     }
     pub fn proof(
         &self,
         s: &Share,
         supplier: &str,
+        api: Api,
     ) -> Option<crate::ingress_context::MarketAdmission> {
-        let x = s.market_source.as_ref()?;
+        let x = api.source(s)?;
         Some(crate::ingress_context::MarketAdmission {
             supplier: supplier.to_owned(),
             binding: x.binding.clone(),
@@ -250,36 +249,66 @@ impl Source {
         self.review.public(ts)
     }
     pub fn boundary(&self) -> i64 {
-        if self.review.retired.is_none() && self.review.id != 0 && self.review.until > now() {
-            self.review.until
+        if self.review.status(now()) == "verified" {
+            self.review
+                .consent_end
+                .unwrap_or(i64::MAX)
+                .min(self.review.until)
         } else {
             i64::MAX
         }
     }
-    pub fn requestable(&self, s: &Share) -> bool {
-        self.standard == Some(VERIFIED)
-            && !s.capacity_pool_id.is_empty()
-            && supply::date(&s.expires_at).is_none_or(|v| v > now())
-            && s.support.codex
-            && provider(s).is_some_and(|p| p.enabled)
-            && !s.free_access
-            && s.share_status == "active"
-    }
     pub fn waiting(&self, s: &Share, ts: i64) -> &'static str {
-        if s.contract_version < 16 {
+        if s.market_source.as_ref().and_then(|v| v.version) != Some(2) {
             return "upgrade_required";
         }
-        match self.standard {
-            None if s.market_source.is_none() => "source_required",
-            None => "source_mismatch",
-            Some(VERIFIED) => match self.review.status(ts) {
-                "expired" => "verification_expired",
-                "revoked" => "verification_revoked",
-                "verified" => "market_waiting",
-                _ => "verification_required",
-            },
-            _ => "market_waiting",
+        if let Some(reason) = Api::execution_problem(s) {
+            return reason;
         }
+        if self.review.status(ts) == "expired" {
+            return "verification_expired";
+        }
+        if self.review.status(ts) == "revoked" {
+            return "verification_revoked";
+        }
+        if self.review.status(ts) != "verified"
+            && Api::ALL
+                .into_iter()
+                .any(|a| a.capability(s).is_some_and(|c| c.supplier == VERIFIED))
+        {
+            return "verification_required";
+        }
+        "market_waiting"
+    }
+    pub fn mismatch(&self, s: &Share, products: &[Product], ts: i64) -> &'static str {
+        let fallback = self.waiting(s, ts);
+        if fallback != "market_waiting" {
+            return fallback;
+        }
+        let mut reason = fallback;
+        for p in products.iter().filter(|p| p.enabled) {
+            for a in Api::ALL {
+                let Some(id) = self.route(s, a, &p.model, ts) else {
+                    continue;
+                };
+                let Some(mode) = p.effective.get(id).and_then(|r| r.get(&a)) else {
+                    continue;
+                };
+                let Some(v) = a.provider(s) else { continue };
+                if !a.enabled(s) || !v.enabled {
+                    if reason == fallback {
+                        reason = "binding_missing";
+                    }
+                } else if !v.model_policy.as_ref().is_some_and(|m| mode.accepts(m)) {
+                    if reason != "model_mismatch" {
+                        reason = "policy_mismatch";
+                    }
+                } else {
+                    reason = "model_mismatch";
+                }
+            }
+        }
+        reason
     }
 }
 impl Snapshot {
@@ -308,6 +337,7 @@ pub(super) struct Decision {
     expected_version: i64,
     identity: String,
     models: BTreeSet<String>,
+    apis: BTreeSet<Api>,
     explanation: String,
     #[serde(default)]
     private_note: String,
@@ -335,22 +365,23 @@ fn plain(text: &str) -> bool {
             .any(|part| part.bytes().take_while(u8::is_ascii_alphabetic).count() >= 2)
 }
 
-fn allowed(s: &Share, model: &str, store: &AppStore) -> bool {
-    provider(s).is_some_and(|v| supply::allowed(model, v))
-        && !store.is_requested_model_blocked(&s.share_id, "codex", model)
-}
 pub(super) fn issue(s: &Share, market: &str, ts: i64) -> Option<&'static str> {
     let g = grant(s, market)?;
     if g.role != "token_market" {
         Some("reconfirm")
     } else if g.policy.expires_at.is_some_and(|v| v <= ts) {
         Some("grant_expired")
-    } else if !s.support.codex
-        || !provider(s).is_some_and(|p| p.enabled && p.model_policy.is_some())
-        || (!g.policy.allowed_apps.is_empty()
-            && !g.policy.allowed_apps.iter().any(|a| a == "codex"))
-    {
+    } else if !Api::ALL.into_iter().any(|api| {
+        api.enabled(s)
+            && api
+                .provider(s)
+                .is_some_and(|p| p.enabled && p.model_policy.is_some())
+            && (g.policy.allowed_apps.is_empty()
+                || g.policy.allowed_apps.iter().any(|a| a == api.app()))
+    }) {
         Some("binding_missing")
+    } else if let Some(reason) = Api::execution_problem(s) {
+        Some(reason)
     } else if s.contract_version < 16 {
         Some("upgrade_required")
     } else if s.free_access {
@@ -389,6 +420,7 @@ impl Batch<'_> {
         }
         for d in self.decisions {
             if !ids.insert(&d.share_id)
+                || d.apis.is_empty()
                 || d.models.is_empty()
                 || d.models.len() > 100
                 || !plain(&d.explanation)
@@ -403,12 +435,13 @@ impl Batch<'_> {
                     "invalid scope, explanation, evidence or validity (maximum 90 days)",
                 ));
             }
-            let items = crate::store::matching_share(c, &d.share_id, market)?;
+            let items = crate::store::select_shares(c, None, None, Some(&d.share_id))?;
             let (install, s) = items.first().ok_or_else(changed)?;
             let mut v = Source::load(c, install, s, market)?;
             if v.review.id != d.expected_version
                 || v.key.as_ref() != Some(&d.identity)
-                || issue(s, market, self.ts).is_some()
+                || s.free_access
+                || s.share_status != "active"
                 || authority::state(
                     c,
                     install,
@@ -416,56 +449,77 @@ impl Batch<'_> {
                     s.owner_email.as_deref().unwrap_or_default(),
                     market,
                 )?
-                .is_some()
+                .is_some_and(|(_, step)| step != "removed")
                 || crate::store::get_active_share_edit(c, &s.share_id)?.is_some()
             {
                 return Err(changed());
             }
-            let p = provider(s).ok_or_else(changed)?;
-            for model in &d.models {
-                let product = self
-                    .products
-                    .iter()
-                    .find(|x| &x.model == model && x.sources.contains_key(VERIFIED))
-                    .ok_or_else(changed)?;
-                if !allowed(s, model, self.store)
-                    || v.standard.is_some_and(|id| {
-                        id != VERIFIED
-                            && product.sources.contains_key(id)
-                            && !v.review.models.contains(model)
+            for &api in &d.apis {
+                let p = api
+                    .provider(s)
+                    .filter(|p| {
+                        p.enabled
+                            && api.enabled(s)
+                            && api.capability(s).is_some_and(|c| c.supplier == VERIFIED)
                     })
-                {
-                    return Err(changed());
-                }
-                supply::terms(c, self.store, product, self.ts)?;
-                if matches!(p.model_policy, Some(Policy::Passthrough { .. })) {
-                    match self.store.catalogs.market_support(
-                        &s.share_id,
-                        install,
-                        s.config_revision,
-                        &p.id,
-                        model,
-                    ) {
-                        Some((true, _)) => (),
-                        None if d.manual_evidence.contains_key(model) => (),
-                        _ => return Err(changed()),
+                    .ok_or_else(changed)?;
+                for model in &d.models {
+                    let product = self
+                        .products
+                        .iter()
+                        .find(|x| &x.model == model && x.sources.contains_key(VERIFIED))
+                        .ok_or_else(changed)?;
+                    if !supply::allowed(model, p)
+                        || self
+                            .store
+                            .is_requested_model_blocked(&s.share_id, api.app(), model)
+                        || !product
+                            .effective
+                            .get(VERIFIED)
+                            .and_then(|x| x.get(&api))
+                            .is_some_and(|m| {
+                                p.model_policy
+                                    .as_ref()
+                                    .is_some_and(|policy| m.accepts(policy))
+                            })
+                    {
+                        return Err(changed());
+                    }
+                    supply::terms(c, self.store, product, self.ts)?;
+                    if matches!(p.model_policy, Some(Policy::Passthrough { .. })) {
+                        match self.store.catalogs.market_support(
+                            &s.share_id,
+                            install,
+                            s.config_revision,
+                            api.app(),
+                            &p.id,
+                            model,
+                        ) {
+                            Some((true, _)) => (),
+                            None if d.manual_evidence.contains_key(model) => (),
+                            _ => return Err(changed()),
+                        }
                     }
                 }
             }
             let mut id = -1;
             if let Some((actor, op)) = commit {
-                let proof = s.market_source.as_ref().ok_or_else(changed)?;
+                let bindings = d
+                    .apis
+                    .iter()
+                    .map(|a| Ok((*a, &a.source(s).ok_or_else(changed)?.binding)))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
                 retire(c, &s.share_id, "superseded", self.ts)?;
-                c.execute("INSERT INTO token_market_verifications(share_id,installation,market,identity,owner,binding,consent,models,explanation,private_note,actor,operation,created_ms,expires_ms)
+                c.execute("INSERT INTO token_market_verifications(share_id,installation,market,identity,owner,binding,apis,models,explanation,private_note,actor,operation,created_ms,expires_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                params![s.share_id,install,market.as_str(),d.identity,s.owner_email,proof.binding,proof.consent,encode(&d.models)?,d.explanation.trim(),encode(&json!({"note":d.private_note,"evidence":d.manual_evidence}))?,actor,op,self.ts,d.expires_ms])?;
+                params![s.share_id,install,market.as_str(),d.identity,s.owner_email,encode(&bindings)?,encode(&d.apis)?,encode(&d.models)?,d.explanation.trim(),encode(&json!({"note":d.private_note,"evidence":d.manual_evidence}))?,actor,op,self.ts,d.expires_ms])?;
                 id = c.last_insert_rowid();
                 audit(
                     c,
                     actor,
                     "verify_source",
                     &s.share_id,
-                    json!({"version":id,"operation":op,"models":d.models,"expiresMs":d.expires_ms}),
+                    json!({"version":id,"operation":op,"apis":d.apis,"models":d.models,"expiresMs":d.expires_ms}),
                     self.ts,
                 )?;
             }
@@ -473,8 +527,11 @@ impl Batch<'_> {
                 id,
                 key: d.identity.clone(),
                 models: d.models.clone(),
+                apis: d.apis.clone(),
+                evidence: d.manual_evidence.keys().cloned().collect(),
                 text: d.explanation.trim().into(),
                 until: d.expires_ms,
+                consent_end: v.review.consent_end.filter(|end| *end > self.ts),
                 retired: None,
             };
             net.sources.borrow_mut().insert(s.share_id.clone(), v);
@@ -483,10 +540,80 @@ impl Batch<'_> {
     }
 }
 
+pub(in crate::token_market) fn impact(
+    items: &[(String, Share)],
+    before: &supply::Projection,
+    after: &supply::Projection,
+) -> Value {
+    fn matched(p: &supply::Projection) -> BTreeSet<&str> {
+        p.rows
+            .iter()
+            .filter(|r| r["matched"] == true)
+            .filter_map(|r| r["shareId"].as_str())
+            .collect()
+    }
+    let existing = matched(before);
+    let proposed = matched(after);
+    let mut owners = BTreeSet::new();
+    let mut previous = BTreeSet::new();
+    let mut pools = BTreeSet::new();
+    for (_, s) in items {
+        let id = s.share_id.as_str();
+        if existing.contains(id) {
+            if !s.capacity_pool_id.is_empty() {
+                previous.insert(&s.capacity_pool_id);
+            }
+        } else if proposed.contains(id) {
+            if let Some(o) = &s.owner_email {
+                owners.insert(o);
+            }
+            if !s.capacity_pool_id.is_empty() {
+                pools.insert(&s.capacity_pool_id);
+            }
+        }
+    }
+    json!({"added":proposed.difference(&existing).count(),"lost":existing.difference(&proposed).count(),
+        "sellers":owners.len(),"pools":pools.difference(&previous).count(),
+        "beforeReady":before.pools,"afterReady":after.pools})
+}
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+};
+pub(super) async fn lookup(
+    State(s): State<crate::ServerState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = control::reader(&s, &h, true).await?;
+    let c = s.store.conn.lock().await;
+    crate::market_finance_auth::require_live_session_tx(&c, &actor, &time(now())?)?;
+    let (i, share) = crate::store::select_shares(&c, None, None, Some(&id))?
+        .pop()
+        .ok_or_else(changed)?;
+    let v = Source::load(&c, &i, &share, &s.store.market_email)?;
+    let apis: Vec<_> = Api::ALL
+        .into_iter()
+        .filter(|a| {
+            a.enabled(&share) && a.capability(&share).is_some_and(|x| x.supplier == VERIFIED)
+        })
+        .collect();
+    if v.key.is_none() || apis.is_empty() {
+        return Err(invalid("no eligible custom source for this Share ID"));
+    }
+    let sources:Vec<_>=apis.iter().filter_map(|a|{let x=a.source(&share)?;Some(json!({"api":a,"profile":x.profile,"driver":x.driver,"policy":a.provider(&share)?.model_policy}))}).collect();
+    Ok(Json(
+        json!({"shareId":share.share_id,"subdomain":share.subdomain,"version":v.review.id,"identity":v.key,"apis":apis,"sources":sources,"current":v.badge(now())}),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::MarketSource;
+    use crate::models::{MarketSource, ShareAppProvider as Provider};
+    const RESP: &str = "http.openai_responses";
     const MARKET: &str = "token@router.test";
     fn sample() -> Share {
         let mut s:Share=serde_json::from_value(json!({"shareId":"a","shareName":"A","ownerEmail":"owner@example.test",
@@ -505,6 +632,10 @@ mod tests {
             ..Default::default()
         });
         s.market_source = Some(MarketSource {
+            execution: None,
+            version: Some(2),
+            listing: None,
+            interfaces: Default::default(),
             profile: "codex.custom_http".into(),
             driver: RESP.into(),
             provider: "provider".into(),
@@ -520,15 +651,33 @@ mod tests {
         s
     }
     #[test]
+    fn adding_a_buyer_operation_preserves_the_existing_verification_identity() {
+        let mut s = sample();
+        let x = s.market_source.as_mut().unwrap();
+        x.driver = "http.openai_chat".into();
+        x.protocol = "open_ai_chat".into();
+        let before = identity("i", &s, MARKET).unwrap();
+        assert!(Api::Chat.capability(&s).is_some());
+        assert!(Api::Responses.capability(&s).is_none());
+        s.market_source.as_mut().unwrap().execution = Some(crate::models::MarketExecution {
+            revision: 2,
+            apis: vec!["responses".into(), "chat".into()],
+        });
+        assert_eq!(identity("i", &s, MARKET).as_ref(), Some(&before));
+        assert!(Api::Responses.capability(&s).is_some());
+        assert!(Api::Responses.requires_receipt(&s));
+        assert!(!Api::Chat.requires_receipt(&s));
+    }
+    #[test]
     fn only_exact_profile_driver_pairs_are_admitted() {
-        for &(p, d, t, id) in PRESETS {
-            assert_eq!(exact(p, d, t), Some(id));
-            assert_eq!(exact(p, "http.openai_chat", t), None);
-            assert_eq!(exact(p, d, VERIFIED), None);
-        }
+        let origin = |s: &Share| Api::Responses.capability(s).map(|v| v.supplier.as_str());
         let mut s = sample();
         assert_eq!(origin(&s), Some(VERIFIED));
         s.market_source.as_mut().unwrap().profile = "codex.minimax_cn".into();
+        assert_eq!(origin(&s), None, "this profile is passthrough only");
+        s.app_providers.codex[0].model_policy = Some(Policy::Passthrough {
+            request_filter: None,
+        });
         assert_eq!(origin(&s), Some("minimax_cn"));
         s.market_source.as_mut().unwrap().profile = "codex.openai_api_key".into();
         assert_eq!(origin(&s), Some("codex"));
@@ -537,9 +686,37 @@ mod tests {
         s.market_source = None;
         assert_eq!(origin(&s), None);
         s.app_providers.codex[0].provider_type = Some("codex_oauth".into());
-        assert_eq!(origin(&s), Some("codex_oauth"));
+        assert_eq!(origin(&s), None);
         s.app_providers.codex.push(s.app_providers.codex[0].clone());
         assert_eq!(origin(&s), None);
+    }
+    #[test]
+    fn listing_requires_the_exact_lifecycle_api_binding_and_model() {
+        let mut s = sample();
+        let target = crate::models::MarketTarget {
+            api: "responses".into(),
+            model: "astra".into(),
+            supplier: VERIFIED.into(),
+            binding: "a".repeat(64),
+            follow: false,
+        };
+        let mut state = listing::Listing {
+            targets: vec![target],
+            current: false,
+        };
+        s.market_source.as_mut().unwrap().listing = Some("operation".into());
+        let covers =
+            |state: &listing::Listing, api, model: &str| state.covers(&s, api, VERIFIED, model);
+        assert!(!covers(&state, Api::Responses, "astra"));
+        state.current = true;
+        assert!(covers(&state, Api::Responses, "astra"));
+        assert!(!covers(&state, Api::Responses, "next"));
+        state.targets[0].follow = true;
+        assert!(covers(&state, Api::Responses, "next"));
+        assert!(!covers(&state, Api::Chat, "next"));
+        assert!(!state.covers(&s, Api::Responses, "codex", "next"));
+        state.targets[0].binding = "c".repeat(64);
+        assert!(!covers(&state, Api::Responses, "astra"));
     }
     #[test]
     fn consent_scope_prevents_alias_recycling() {
@@ -550,7 +727,7 @@ mod tests {
         s.user_grants.get_mut(MARKET).unwrap().revision += 1;
         assert_eq!(identity("i", &s, MARKET), Some(key.clone()));
         assert_ne!(identity("new", &s, MARKET), Some(key.clone()));
-        for field in ["share", "pool", "owner", "grant", "target", "binding"] {
+        for field in ["share", "pool", "owner", "target", "binding"] {
             let mut v = s.clone();
             match field {
                 "share" => v.share_id.push('2'),
@@ -574,7 +751,7 @@ mod tests {
         assert!(grant(&s, MARKET).is_none());
         s.user_grants.get_mut(MARKET).unwrap().email = MARKET.into();
         s.user_grants.get_mut(MARKET).unwrap().role = "token_market_fake".into();
-        assert!(identity("i", &s, MARKET).is_none());
+        assert!(grant(&s, MARKET).is_none());
     }
     #[test]
     fn review_expires_exclusively_and_retirement_survives_switch_back() {
@@ -584,16 +761,28 @@ mod tests {
         c.execute("INSERT INTO token_market_verifications(share_id,installation,market,identity,owner,binding,consent,models,explanation,private_note,actor,operation,created_ms,expires_ms) VALUES('a','i',?1,?2,'o','a','b','[\"astra\"]','ok','owner-only','u','op',10,20)",params![MARKET,key]).unwrap();
         let origin = |s: &Share| Source::load(&c, "i", s, MARKET).unwrap();
         let v = origin(&s);
-        assert_eq!(v.route("astra", 19), Some(VERIFIED));
-        assert_eq!(v.route("astra", 20), None);
-        assert_eq!(v.route("astra-new", 19), None);
+        assert_eq!(v.route(&s, Api::Responses, "astra", 19), Some(VERIFIED));
+        assert_eq!(v.route(&s, Api::Responses, "astra", 20), None);
+        assert_eq!(v.route(&s, Api::Responses, "astra-new", 19), None);
         assert!(!v.badge(19).unwrap().to_string().contains("owner-only"));
         assert!(v.badge(20).is_none());
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms,expires_ms)
+            VALUES('op','a','i','o','s',?1,'p','[]',10,11,15)", params![MARKET]).unwrap();
+        let during = origin(&s);
+        assert!(during.badge(14).is_some());
+        assert!(during.badge(15).is_none());
+        assert!(badges(&c, MARKET, 15).unwrap().is_empty());
+        c.execute("UPDATE token_market_listings SET retired_ms=16", [])
+            .unwrap();
+        assert!(origin(&s).badge(16).is_none());
+        c.execute("UPDATE token_market_verifications SET created_ms=16", [])
+            .unwrap();
+        assert!(origin(&s).badge(17).is_some());
         let old = s.clone();
         s.market_source.as_mut().unwrap().binding = "c".repeat(64);
         publish(&c, "i", &s).unwrap();
         publish(&c, "i", &old).unwrap();
-        assert_eq!(origin(&old).route("astra", 19), None);
+        assert_eq!(origin(&old).route(&s, Api::Responses, "astra", 19), None);
         assert!(badges(&c, MARKET, 19).unwrap().is_empty());
     }
     #[test]

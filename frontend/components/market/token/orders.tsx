@@ -1,4 +1,5 @@
 "use client";
+import { apiNames } from "./endpoints";
 import * as React from "react";
 import { ApiError } from "@/lib/api";
 import { Alert, Button } from "@heroui/react";
@@ -473,7 +474,9 @@ export function Orders({
               onClick={() => select(o.id)}
             >
               <span className="grid min-w-0 flex-1 gap-1">
-                <b className="truncate font-medium">{o.model}</b>
+                <b className="truncate font-medium">
+                  {o.model} · {apiNames[o.api ?? "responses"]}
+                </b>
                 <span className={"truncate " + muted}>
                   {date(o.startedMs)} · {!admin && !seller ? keyText(w, o) : o.id.slice(0, 8)}
                 </span>
@@ -777,7 +780,7 @@ export function Details({
   );
   return (
     <Dialog
-      title={o.model}
+      title={o.model + " · " + apiNames[o.api ?? "responses"]}
       subtitle={date(o.startedMs)}
       close={close}
       footer={
