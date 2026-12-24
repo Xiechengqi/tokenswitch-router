@@ -397,8 +397,12 @@ html[lang="zh-CN"] {
   --font-display: var(--font-noto-sans-sc), var(--font-inter), system-ui, sans-serif;
 }
 
-* {
-  border-color: rgb(var(--router-border));
+/* Only the default. Outside a layer this rule beat every `border-*` color
+   utility and HeroUI's own borders, so all of them rendered as slate-200. */
+@layer base {
+  * {
+    border-color: rgb(var(--router-border));
+  }
 }
 
 html {

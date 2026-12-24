@@ -41,6 +41,11 @@ for (const [marker, why] of [
   if (!css.includes(marker)) errors.push(`frontend/app/globals.css is missing ${why} (${marker})`);
 }
 
+// Unlayered, this default beats every `border-*` color utility on the site.
+if (/^\*\s*\{[^}]*border-color/m.test(css)) {
+  errors.push("frontend/app/globals.css sets the default border color outside @layer base; every border-* color utility then renders as slate-200");
+}
+
 const border = css.match(/--router-border:\s*([\d\s]+);/)?.[1].trim();
 const input = css.match(/--router-input:\s*([\d\s]+);/)?.[1].trim();
 if (!border || !input) errors.push("frontend/app/globals.css must define --router-border and --router-input");
