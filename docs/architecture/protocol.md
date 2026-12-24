@@ -284,7 +284,9 @@ Gateway proxy 的当前签名只绑定 Gateway ID、固定 action、原始 body 
 
 ### 2.4 旧 Token Market 路径
 
-以下旧注册、bearer、Market host、通知和代理路径均已退役，Router 对已知及其子路径统一返回 `410 Gone`，不会回落到 UI 或 Client tunnel：
+[站内 Token 市场](token-market.md) 使用独立域名和 `/v1/token-market/` 控制接口。它沿用现有 Share 隧道，所有旧市场注册与代理接口继续退役。
+
+以下旧注册、bearer、Market host、通知和代理路径返回 `410 Gone`。精确匹配的 `GET /v1/market/config` 仍用于本站汇率配置，不属于旧服务。
 
 ```text
 /v1/markets*
@@ -320,9 +322,9 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - `personalOnly` 是已废弃的兼容字段。Router 仍接受并保存它，但不再据此隐藏 Share：所有 Share 对任何访问者（含匿名）都展示卡片、详情和请求动态。展示不授予调用权限，调用仍须满足授权。Client 新建或编辑时固定发送 `false`。
 - 先升级 Router 再升级 Client。旧版 Router 的严格描述解析会拒绝未知字段。Client 应展示同步异常，不能丢弃隐私偏好后重发。
 
-- Router 当前 reader 支持 **Share Contract v2..v14**。未迁移且未启用新版能力的基础 Share 仍可使用 **Share Contract v7**。已迁移的 Share 始终发布 v14，个人权限写入要求 `shareGrantCapabilitiesV1`。v4 引入本节 `modelProbe`（Router 仅对 v4 以上执行探针），v5 引入 Grok 媒体权限，v6 增加 scoped quota metadata，v7 增加只展示的 `unobservedTiers` 及 Codex `bankedReset`。展示字段不参与调度、限流和容量评分。连接测试与模型健康检查保留 v7 兼容。
+- Router 当前 reader 支持 **Share Contract v2..v16**。未迁移且未启用新版能力的基础 Share 仍可使用 **Share Contract v7**。已迁移的 Share 发布 v14，协商站内 Token 市场后发布 v15 或 v16，个人权限写入要求 `shareGrantCapabilitiesV1`。v4 引入本节 `modelProbe`（Router 仅对 v4 以上执行探针），v5 引入 Grok 媒体权限，v6 增加 scoped quota metadata，v7 增加只展示的 `unobservedTiers` 及 Codex `bankedReset`。展示字段不参与调度、限流和容量评分。连接测试与模型健康检查保留 v7 兼容。
 - Share Market 最低版本仍为 v5（`MIN_SHARE_MARKET_CONTRACT_VERSION=5`），不因账号周期的协商扩展抬高。reader 上限、普通 descriptor 版本与市场最低版本是三项独立约束。
-- v8 增加 `tokenPeriod=accountReset` 及 `userGrants` 的只读 `accountQuotaCycle/accountResetCapability/accountUsageBaseline` 与 `usageQuota.usageWatermark`。当前心跳返回 `shareContractVersion=14`，`capabilities` 含 `accountResetV1`、`marketTrialV1`、`usdEquivalentQuotaV1`、`cacheCreationTtlV1`、`resourceValueQuotaV2`、`quotaUnitConversionV1`、`shareCapabilityPolicyV1` 和 `shareGrantCapabilitiesV1`。Server 同时检查显式能力、Router URL 与安装实例的绑定及 300 秒有效期。v7 必须省略这些新字段，市场报价不开放动态周期。
+- v8 增加 `tokenPeriod=accountReset` 及 `userGrants` 的只读 `accountQuotaCycle/accountResetCapability/accountUsageBaseline` 与 `usageQuota.usageWatermark`。当前心跳返回 `shareContractVersion=15`，`capabilities` 含 `accountResetV1`、`marketTrialV1`、`usdEquivalentQuotaV1`、`cacheCreationTtlV1`、`resourceValueQuotaV2`、`quotaUnitConversionV1`、`shareCapabilityPolicyV1`、`shareGrantCapabilitiesV1` 和 `tokenMarketV1`。Server 同时检查显式能力、Router URL 与安装实例的绑定及 300 秒有效期。v7 必须省略这些新字段，市场报价不开放动态周期。
 - v9 的 `marketEntitlements` 按 entitlement ID 返回 `trialScopeId/email/phase/active/trialTokenAllowance/trialTokenLimit/trialTokensUsed/usageRevision/usageUncertain/appliedAtMs/paidStartedAtMs`。`phase=trial|paid`，Token cap 缺省表示仅时长试用，不能写普通 `tokenLimit:0`。试用累计数和修订只增不减，与普通日／周／月 quota 分开；使用量变化不提升静态 descriptor generation。完整 descriptor 的 Notify＋周期重放持续携带动态试用水位。v9 以下不得携带非空试用状态。
 - v10 的普通用户 `policy.valueQuota={limitUsdMicros:"10000000",tariffPolicyId:"api-equivalent-v1"}` 与 `tokenLimit` 互斥，共用原 `tokenPeriod` 和 anchor。它是模型 API 标价等值使用限额，不是钱包余额或 Provider 账单。缺省仍为不限额；零额度非法。grant 可带 Server-owned `valueMetering={quotaPolicyEpoch,valueMeteredFromMs,effectiveFromMs,pricingRevision}` 和 `pendingValueQuota={policy,effectiveFromMs,retainAccess}`；`valueMetering` 只出现在金额模式或已排期金额策略的授权上，Token 授权不带（见 §13.2）。切换到未完整覆盖的自然窗口时保留原 policy，到边界后持久化启用；新授权等待期间不提供无限制访问。首次累计模式从确认的计量起点开始，之后删加授权、改策略、切换单位均不能重设该起点或清空同窗口消费。v7–v9 不接受这些字段。市场托管授权可携带 `valueQuota`（见 §7.1 美元等值车位），但不得带 `pendingValueQuota`：车位额度按合同计量，Server 在该合同首次下发金额策略时以当时为计量起点立即生效，同一 entitlement 的后续 upsert（试用转正式、欠费暂停后恢复、App 范围升级）沿用该起点，新合同重新开始；金额校准对托管授权仍然禁止。
 - `cacheCreationTtlV1` 是独立的请求日志能力，不能从 reader v10 或 `usdEquivalentQuotaV1` 推断。协商后可同时附 `cacheCreation5mTokens`、`cacheCreation1hTokens`，两者非负且和等于原 `cacheCreationTokens`；两者必须同时缺省或同时出现。历史合并值保持 unknown TTL，不能虚构拆分；原四桶 Token 总数不变。
@@ -1584,3 +1586,28 @@ def file_search_key(share_id, email, store_id, transport="http"):
 手工核实设置 `hostedToolVerifications[]` 的每项含 `model`、精确的 `resource` 和授权预览给出的 `binding`。该标识同时绑定 installation 和运行时指纹。管理员在核实该模型、入口和规格的执行上限后填写。发布时用保留键 `<dimension>/codex-verified-v1/<sha256(binding + LF + resource)>` 和字符串 `"0"` 编码这项独立声明，沿用既有 v2 读取器。这些元数据不能作为单价或通配授权。撤销核实记录、移除费率和调整费率均生成新的快照。
 
 请求明细的 `grossPicos = settledPicos + absorbedPicos`。`quotedPicos` 是工具及适用文本的冻结估价，`fallbackPicos` 是当前已计量但仍待真实回执替换的估算部分。`pendingRiskPicos` 是在途占用。Model breakdown 的 `absorbedPicos` 可省略或为零；已观察实扣与人工调整仍使用原有 watermark 等式。用户限额以 Server 的事务结算为准。给有吸收金额的原周期提额时，已吸收金额不再占用新额度。
+
+### Share Contract v15、v16 与站内按量订单
+
+绑定支持 `tokenMarketV1` 与 `shareGrantCapabilitiesV1` 时，Client 在心跳、同步、隧道和设置回执中对已迁移的 Share 使用 v15。市场邮箱由绑定确定。编辑仍用 `userGrantEdits`，授权时由 Router 在 `editContext.tokenMarketEmail` 标明经验证的市场邮箱。只有 Client 核对过的增量编辑或本地授权能建立 `token_market`。身份、安装、所有权或池不再匹配时以 `token_market_paused` 投影并拒绝调度。旧 Router 不能接收有效市场授权。
+
+订单只使用签名 IngressContext v2。外层 `requestId` 为尝试 ID，`userEmail` 为市场授权邮箱，并绑定 Share、安装、方法、路径、正文摘要和签名时间。可选 `tokenMarket` 对象内含 `orderId`、`buyerScope`、`model`、`providerId`、`providerType`、`app`、`pool`、`configRevision`、`grantRevision` 和 `expiresAtMs`，随外层一同签名。普通调用省略此对象。Client 在原有签名、正文和重放检查之外再核对绑定、版本和额度。仅接受 `POST /v1/responses`，`store=false`，`prompt_cache_key` 等于本次匿名范围。`tools` 及 `additional_tools` 中只允许调用方执行的工具，`include` 只允许 `reasoning.encrypted_content`，托管工具、续写与托管资源均拒绝。计量回执沿用 Share 日志的请求 ID 和用量修订，交易规则见[站内 Token 市场](token-market.md)。
+
+Router 公告 `tokenMarketSourceV1` 后，Client 在已签名静态描述中增加 `marketSource`，包含 profile、driver、protocol、provider、绑定校验值 binding 和本次授权标识 consent。运行时展示更新没有修改权。绑定由安装私有材料保护，涵盖真实端点、认证来源、驱动与模型策略，省略原始凭据。未协商不携带扩展。旧版的混合 `codex` 缺少精确来源证明，不能接新单。
+
+Router 在签名的 `tokenMarket.admission` 中指定 supplier、binding、consent、verification 和 validUntil。核验有效期计入排他截止，执行仍核对原始 `providerType`。客户端用 `token_market_supply` 动作签名向 `POST /v1/token-market/installation/supply` 提交仅包含一个 ID 的 `shareIds`，只能查询自己安装下的卖家摘要及匹配报价。此接口不会返回内部备注或派单凭证。
+
+在上述基础上，Router 公告 `tokenMarketV2` 时，具备执行检查能力的 Client 为支持的 Share 发布 v16。新版市场仅调度 v16，签名对象包含 `tokenMarket.executionVersion=2`。Client 在进入转发前记录运行配置指纹，在发送前复核当前配置与最终请求。限制标准服务档、禁止个人额度、市场触发储备重置与未知执行重放。协议版本未知时拒绝本次市场请求。
+
+时段挂售复用 v16 的签名字段。Router 保存私有时区和规则，Client 只收到每次尝试的 `tokenMarket.expiresAtMs`，取原订单截止与本次连续有效窗口结束的较早者。Router 在发送许可事务中复核版本和窗口。Client 在入口和实际向上游发送前都检查，等于截止点即拒绝。签发时刻加本次接收后经过的单调时间构成校时下界。该期限不改变响应读取、用量核验、审核和入账期限。
+
+Client 只有能确认尚未发往上游时，才可用内部错误头报告 `token_market_permit_expired` 或 `token_market_clock_skew`。Router 在本地拒绝或得到可信未执行证明时可在原订单预算内重新选池，不记卖家故障。普通 HTTP 错误、上游同名头、正文或结果不明都不能单独证明未执行。已经开始的请求继续走原订单合同。
+
+协商新版的市场日志增加 `marketObserved`。位 0 至 3 分别表示普通输入、输出、缓存读和缓存写的计数是否由本次计量明确提供，区分实际零值和旧数字字段的缺省值。普通 Share 和旧协议省略该字段。核验范围仅限匹配实际尝试、安装、Share、供应商、市场角色和模型的报告。
+
+市场请求可携带以下可选的 Client 内部响应头。兼容既有 v15 隧道，无需新增授权。Client 先删除上游同名响应头，再用本机观察结果填写。Router 只从市场隧道读取，转发前剥除全部 `x-tokenswitch-internal-*`。缺失、重复或格式错误时按无该信号处理。信号不参与签名回执、用量计费或权限授予。
+
+| 响应头 | 值与范围 |
+| --- | --- |
+| `x-tokenswitch-internal-market-load` | `当前占用/并发上限`，如 `7/8`。只报告有独立账号并发上限的受管来源，两个无符号整数，上限为正数。作用域来自本次尝试绑定的安装、池、Share 与配置版本。没有账号标识或上游凭据 |
+| `x-tokenswitch-internal-market-error` | Client 本地生成的结构化推理错误码或入口容量拒绝码。用于区别授权、Share、账号、安装和模型过滤。Router 独立判断能否安全重试，不能仅凭上游错误正文或资源不足错误重放请求 |

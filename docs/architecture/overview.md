@@ -4,6 +4,8 @@
 
 > 最后核对：2026-12-07，对应提交 `d59b56d`（迁移至 0155）。2026-12-17 按 `91abf9c` 补核了迁移范围（至 0168）、§5 表分组和 §7 后台任务，其余章节未重新核对。代码引用使用符号名而非行号，以免随代码漂移。
 
+> 2026-12-24 补核站内 Token 市场的入口、供给准入和表分组，覆盖迁移 0179 至 0188 的相关变更。
+
 > 本文替换了 2026-04 的同名设计提案。那份文档写于项目立项期,描述的是「建议改成…」的目标形态,且以 `tokenswitch` Tauri 桌面版为客户端。实现已大幅偏离该提案,客户端也已换为 `tokenswitch-client`。
 
 ---
@@ -42,7 +44,7 @@
 
 Share v10 为普通授权增加 Token／USD 等值二选一配额。`share_value_pricing` 负责严格快照与定点算法，`store/share_value_quotas` 保存不可变价目、installation ACK 和私有动态投影（每个 Share 用户仅保留当前窗口一行，删除 Share／清理 installation 时一并删除投影与 ACK）；Server 是准入、在途风险、历史用量和校准的权威。该子系统不读取支付渠道，也不写 `market_*` 资金表。默认无执行快照，须 Owner 明确发布并经 Server ACK；旧 v7／Token 行为和活跃市场车位合同保持。具体协议、恢复与 `live_pending` 验收边界见 [PROTOCOL §13](protocol.md#13-share-v10v14-额度与媒体工具权限)。
 
-tokenswitch-router 是 TokenSwitch 的**公共汇聚层**。它为 `tokenswitch-client` 实例提供公网可达性，并在 Client + Router 边界内承载 Router 自有的 Share Market、Client Market 与中性的 Gateway 容量适配。旧独立 Token Market 不再是 Router 的运行时角色。
+tokenswitch-router 是 TokenSwitch 的**公共汇聚层**。它为 `tokenswitch-client` 实例提供公网可达性，并在 Client + Router 边界内承载 Router 自有的 Share Market、Client Market、[站内 Token 市场](token-market.md) 与中性的 Gateway 容量适配。旧独立 Token Market 不再是 Router 的运行时角色。
 
 单进程同时承载三个职责:
 
@@ -77,11 +79,11 @@ tokenswitch-router 是 TokenSwitch 的**公共汇聚层**。它为 `tokenswitch-
 
 ## 2. Client + Router 的能力边界
 
-两类内建市场共用同一套隧道、Share descriptor、准入和资金（统一使用平台钱包；Router Owner 的官方充值模式只决定是否开放充值，见 ⑤）；它们都不依赖旧 `router_markets` 注册或 bearer session：
+Token Market、Share Market 和 Client Market 由同一个 Router 提供，共用本站 USD 钱包。按量订单、拼车授权和工作区租约分别检查准入。官方充值模式只决定是否开放充值，见 ⑤。旧 `router_markets` 注册和 bearer session 已退役。
 
 ### 可选的用户统一模型入口
 
-Router 同时支持两条并存的用户推理入口：
+已有 Share 使用权的用户可使用以下两条入口。按量订单另用市场专用 Key。
 
 ```text
 Direct Share:
@@ -98,6 +100,12 @@ Direct Share:
 统一入口是薄选择层，不是新的 Share、市场或计量主体。映射键固定为 `(appType, requestedModel)`；精确规则优先于用户显式配置的 `*` 默认出口，不支持其他模式匹配，也不跨规则兜底。规则内可保存首选与最多 5 个备选，按用户顺序检查授权、模型禁用、路由级熔断和隧道在线，最多实际转发 4 次；可切换状态为 401/403/429/500/502/503/504。收到最终响应头即锁定，不重放流。它不分配每用户子域名、不改写模型、不从列表外自动挑选。映射不授予访问权；每次请求重新判定 ACL 和 App。实际转发继续走原 `proxy_handler`、IngressContext、并发及计量链，请求日志、usage、额度和账务归实际 Share。直接 Share URL 保留，没有配置时行为不变。熔断、诊断限流及最近结果都是有界实例内状态；详见 `docs/architecture/protocol.md` 第 9.2 节。
 
 控制面使用 `user_model_routing_profiles` 的 revision 做乐观并发控制，`user_model_routes` 保存区分大小写的精确键，`user_model_route_events` 按用户保留最近 100 次原子替换审计。Share 删除不级联删除 route：失效目标必须在 UI 中保持可见；运行时跳过失效首选，继续尝试用户保存队列内的合法备选。全部目标失效时 fail closed，不能静默变成未配置或选择队列外的 Share。
+
+### 站内 Token Market 按量调用
+
+`/token-market/` 为本站市场。主站 `GET /v1/token-market/models` 公开模型与报价，`token.<本站规范域名>` 的 `/v1/models` 和 `/v1/responses` 只接受专用 Key。网页体验按选定报价收费。每笔订单要求至少 $0.10 可用余额，最终按可核实用量结算。
+
+卖家在授权表添加 `token@<本站规范域名>` 或从挂售页授权，设置时段、额度、并发和期限。Owner 在供给准入页按模型和精确来源开放标准组合。自定义 Responses 需逐张核验来源、绑定和模型，有效期最长 90 天。派单时仍需检查卖家授权和当前状态。新单通过 v16 Share 隧道执行，专用 Key 留在 Router。迁移 0188 的来源协商、旧组合暂停风险和升级前检查见[站内 Token 市场](token-market.md)。
 
 ### ① Share Market —— 固定拼车位租用
 
@@ -124,7 +132,7 @@ Share Market 内建于 Router,不注册为外部 `router_markets`。Share owner 
 
 买家前端通过 `POST /v1/share-market/me/onboarding` 上报 `shareId` 与 `event`。Router 只对本人有效租约记录首次打开、复制地址、复制密钥和加载失败的时间。事件不含密钥、剪贴板内容或请求正文，不参与结算。[近七天接入统计](../../scripts/ops/share-onboarding.sql) 在业务库只读执行。浏览器事件可能漏报，首次调用按现存请求日志中租期内同 Share、同邮箱的成功非健康检查文本请求估算。历史日志过期、部署前的订单会影响统计。
 
-Share 的 token/并发限制、请求 usage、用户 `usageRebase` 重基线、模型健康和容量池是 Share/Router 运行时能力，不等于外部 Token Market 的用户账本。普通 Share 的旧官方价格比例已退役；Share Market 报价只属于 listing/seat。Router 只保存本地 Share/seat entitlement、脱敏 observation 和服务账务；未来外部平台的下游用户、API key、token 售价、余额与 token settlement 必须留在平台自身。用户周期重基线由 Server 保存并通过 descriptor 下发，Router 不拥有编辑权。
+Share 的 token/并发限制、请求 usage、用户 `usageRebase` 重基线、模型健康和容量池是 Share/Router 运行时能力，不等于外部 Token Market 的用户账本。普通 Share 的旧官方价格比例已退役；Share Market 报价只属于 listing/seat。Router 保存本地 Share/seat entitlement、脱敏 observation、服务账务和本站按模型付费的订单及结算；未来外部平台的下游用户、API key、token 售价、余额与 token settlement 必须留在平台自身。用户周期重基线由 Server 保存并通过 descriptor 下发，Router 不拥有编辑权。
 
 Share 的供应商品牌展示由 Server Registry 派生的 `providerIdentityV1` 提供，Router 按真实
 Bundle 绑定聚合，不从 Claude/Codex/Gemini API、兼容类型或名称猜测。Client 卡片、抽屉、
@@ -134,7 +142,7 @@ Bundle 绑定聚合，不从 Claude/Codex/Gemini API、兼容类型或名称猜�
 
 ### ② 中性 Gateway 容量适配
 
-`/v1/gateways/register`、`/v1/gateway/*` 与 `/_gateway/proxy/*` 是未来跨 Router 容量消费者的基础入口。Gateway 使用 Ed25519 公钥、timestamp、nonce、原始 body SHA-256 和 scope；当前 self-reported owner email 仅用于本地审计，绝不参与授权。完整 tenant/seat/grant contract 尚未形成，而旧 `forSale=Yes + marketAccessMode=all` 已退役，因此当前 Gateway Share inventory/proxy 对普通 Share 整体 fail-closed。它是**适配层**而不是第三个交易面，也不能被描述为已完成的 Token Market。
+`/v1/gateways/register`、`/v1/gateway/*` 与 `/_gateway/proxy/*` 是未来跨 Router 容量消费者的基础入口。Gateway 使用 Ed25519 公钥、timestamp、nonce、原始 body SHA-256 和 scope；当前 self-reported owner email 仅用于本地审计，绝不参与授权。完整 tenant/seat/grant contract 尚未形成，而旧 `forSale=Yes + marketAccessMode=all` 已退役，因此当前 Gateway Share inventory/proxy 对普通 Share 整体 fail-closed。站内 Token Market 直接使用本站已绑定的 Share 隧道，外部 Gateway 没有本站按量扣款权限。
 
 ### ③ Client Market 在线 Client 租用
 
@@ -158,7 +166,7 @@ Provider Rank v1 每 15 分钟把服务质量、有效买家选择、履约和�
 
 ### ⑤ Market 资金 —— 官方充值模式与平台钱包
 
-Share Market 与 Client Market 的价格、余额和账单由 Router 管理。Share 通过 `managedGrant` 的 `upsert` / `revoke` 下发或回收授权。Client 租约因欠费进入回收时，Router 记录截止时间、撤销租户访问并关闭该租约的 Share 挂售。物理反向隧道继续承担撤权、清理和回执。新付费发布、报价与购买使用平台钱包，官方充值模式决定哪些用户可以充值。
+Token Market、Share Market 与 Client Market 的价格、余额和账单由 Router 管理。Share 通过 `managedGrant` 的 `upsert` / `revoke` 下发或回收授权。Client 租约因欠费进入回收时，Router 记录截止时间、撤销租户访问并关闭该租约的 Share 挂售。物理反向隧道继续承担撤权、清理和回执。新付费发布、报价与购买使用平台钱包，官方充值模式决定哪些用户可以充值。
 
 | 官方充值模式 | 新付费商品资金轨道 | 说明 |
 |---|---|---|
@@ -338,6 +346,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 卡密市场与 Binance Pay | `market_voucher_*`（policy／batches／listings／orders／cards／events／receipts 等，迁移 140 起）、`market_binance_pay_accounts`／`_orders`／`_slots`／`_transfers`／`_payers`（迁移 151）；C2C 表由迁移 142 只读归档 |
 | 请求审核 | `request_moderation_*`（迁移 154：设置、规则、事件、申诉与公开违规计数）；`moderation_hits_v2` 记录每次命中的规则及其正式或试运行修订（迁移 161） |
 | Client Market | `online_client_listings`、`online_client_leases`、`online_client_operations`、`online_client_probes` |
+| 站内 Token 市场 | `token_market_*`，含商品、专用 Key、订单、用量证据、时段和官验。钱包凭证仍由本站统一账本保管 |
 | 联邦与市场 | `router_gateways`、`share_market_listings`、`share_market_seats`、`share_market_subscriptions`、`share_plan_changes`、`share_addon_orders`、`share_rental_alerts`。旧 registry/live/archive 表均已由 migration 21 物理删除 |
 | 租用接入引导 | `share_rental_onboarding`、`client_rental_onboarding`（迁移 163、164：买家首次接入的里程碑事件） |
 | Share 保存围栏 | `share_free_access_intents`、`share_subdomain_intents`、`share_model_filter_intents`、`share_settings_edit_tombstones`（迁移 158、159：开启公开免费和改地址前的十分钟预留；模型名单发布或对账完成前暂停报价与下单；已放弃的设置编辑） |

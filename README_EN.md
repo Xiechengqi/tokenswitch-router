@@ -5,7 +5,7 @@
 <h1 align="center">tokenswitch-router</h1>
 
 <p align="center">
-  <strong>The public aggregation layer of TokenSwitch — reverse tunnels · dual markets · multi-region federation</strong><br/>
+  <strong>The public aggregation layer of TokenSwitch — reverse tunnels · built-in markets · multi-region federation</strong><br/>
   <a href="README.md">中文</a> ·
   <a href="https://tokenswitch.org">Website</a> ·
   <a href="https://docs.tokenswitch.org">System docs</a> ·
@@ -14,7 +14,7 @@
 
 ---
 
-Provides public subdomains and reverse tunnels for `tokenswitch-client` instances, and hosts the **Share Market**, **Client Market** and multi-region Router federation within the Client+Router boundary. A single-process Rust binary with compile-time embedded frontend assets and zero external runtime dependencies.
+Provides public subdomains and reverse tunnels for `tokenswitch-client` instances, and hosts **Token Market**, **Share Market**, **Client Market** and multi-region Router federation within the Client+Router boundary. A single-process Rust binary with compile-time embedded frontend assets and zero external runtime dependencies.
 
 ## Live network
 
@@ -45,7 +45,7 @@ flowchart LR
         HTTP["HTTP service :80<br/>API · subdomain proxy · embedded UI"]
         SSH["SSH service :2222<br/>russh reverse tunnel terminator"]
         DB["libSQL business DB<br/>+ separate metrics DB"]
-        MK["Share Market<br/>Client Market<br/>platform wallet"]
+        MK["Token Market<br/>Share Market<br/>Client Market<br/>platform wallet"]
     end
     subgraph Owners["Supply side"]
         Client["tokenswitch-client<br/>(holds provider credentials)"]
@@ -66,7 +66,7 @@ Three roles, two components:
 |---|---|---|---|
 | **Client** | tokenswitch-client | Provider credentials, reverse proxying, usage metering, tunnels | Money or wallets |
 | **Router** | this repo | Public ingress, signature verification, tunnel termination, regional scheduling | Upstream provider credentials |
-| **Market** | built into Router | Seat/whole-machine matching, USD double-entry journal, 7-day earnings hold | Any standalone deployment |
+| **Market** | built into Router | Metered model calls, seats and online Client leases, USD double-entry journal, 7-day earnings hold | Any standalone deployment |
 
 Core dependencies: `axum` · `russh` · `libsql` · `tokio` · `reqwest` · `ed25519`
 
@@ -74,21 +74,28 @@ Core dependencies: `axum` · `russh` · `libsql` · `tokio` · `reqwest` · `ed2
 
 ```mermaid
 flowchart TD
+    subgraph TokenM["Token Market · pay per use"]
+        T1["Seller authorizes a Share<br/>and sets hours and limits"]
+        T2["Router prices each model and source<br/>and reviews custom Shares"]
+        T3["Paid web trial or dedicated key<br/>usage-based settlement"]
+    end
     subgraph ShareM["Share Market · seat rental"]
         S1["Owners create up to 20 seats<br/>per active share"]
         S2["Independent pricing / quotas / concurrency<br/>default 12h healthy-service trial"]
         S3["Buyers prepay monthly<br/>net earnings settle after 7 days"]
     end
-    subgraph ClientM["Client Market · whole-machine rental"]
+    subgraph ClientM["Client Market · online workspace rental"]
         C1["List verified online machines<br/>egress / specs / 30-day uptime checked"]
         C2["Tenant workspace isolation<br/>owner locked out during lease"]
         C3["UTC hourly settlement<br/>10 of 12 five-minute probes must pass"]
     end
     Wallet["Platform wallet · integer USD double-entry<br/>spend / transfer / vouchers · no external withdrawal"]
+    TokenM --> Wallet
     ShareM --> Wallet
     ClientM --> Wallet
 ```
 
+- **[Token Market](docs/architecture/token-market.md)** lists models and sources at `/token-market/` on participating Routers. [Buyers](https://docs.tokenswitch.org/token-market/quickstart/) pay for web trials or use a dedicated `tm_live_…` key for standard-tier HTTP Responses text calls. [Sellers](https://docs.tokenswitch.org/token-market/selling/) can authorize `token@<router-domain>` and set selling hours. Under Manage → Supply admission, the owner can open standard combinations or review custom Shares individually. Check DNS, resale rights and both runtime versions before accepting orders.
 - **Unified model ingress**: each region optionally serves `https://api.<TUNNEL_DOMAIN>`; users maintain exact `(App, model) → Share` mappings in the Model Hub, so one API key routes across multiple entitled shares. No implicit default share; mappings never grant permissions; ordered fallback candidates switch on retryable failure and lock once bytes flow. Direct share subdomains keep working unchanged.
 - **Trust model**: Ed25519 identities + one-time SSH leases + HMAC control secret; clients reject inference calls not signed by the router (ingress freshness ≤30s past / ≤5s future).
 - **Boundary policy**: client tunnels expose only static assets and login callbacks; `/web-api/*` requires owner/admin; `/api/*`, `/v1/*`, `/_ctl/*` are never tunnel-exposed; streaming admin APIs accept `Authorization` headers only.
@@ -134,8 +141,11 @@ The authoritative runtime schema is the Settings page; see git history for the f
 
 | Domain | Auth | Contents |
 |---|---|---|
+| `/v1/token-market/*` | Public catalog, session or installation signature | Offers, keys, orders, earnings, listings and selling hours |
+| `/v1/admin/token-market/*` | Router owner | Supply admission, reviews, rates, audit and risk controls |
+| `token.<router-domain>/v1/*` | Dedicated market key | Models, Responses, order lookup and cancellation |
 | `/v1/share-market/*` (31) | public catalog / session | Seat listings, quotes, rental, release/reclaim; frozen contract pricing |
-| `/v1/client-market/*` (34) | session | Machine listings, quote commits, leases, reclaim |
+| `/v1/client-market/*` (34) | session | Online Client listings, quote commits, leases, reclaim |
 | `/v1/market-wallet*` (37) | session | Platform wallet: top-ups/transfers/vouchers/disputes; no cash refunds |
 | `/v1/shares/*` (46) | Ed25519 / session | Server sync, pending edits, heartbeats; dashboard settings and logs |
 | `/v1/installations/*` (19) | Ed25519 / bearer / session | Registration, heartbeats, tunnels, upgrades, subdomains |
@@ -165,6 +175,7 @@ Protocol details (signatures, error contracts, tunnel lifecycle) → [protocol d
 |---|---|
 | [docs/README.md](docs/README.md) | Full documentation index |
 | [Architecture](docs/architecture/overview.md) | Architecture and implementation status |
+| [Token Market](docs/architecture/token-market.md) | Rollout, upgrade checks, admission, dispatch, settlement and disputes |
 | [Protocol](docs/architecture/protocol.md) | Client/Router interface contract (14 chapters) |
 | [Migration history](docs/architecture/migration-history.md) | Renames and retired features |
 | [UI test plan](docs/ui/ui-test-plan.md) | Manual acceptance checklist |

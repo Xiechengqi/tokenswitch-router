@@ -5,7 +5,7 @@
 <h1 align="center">tokenswitch-router</h1>
 
 <p align="center">
-  <strong>TokenSwitch 的公共汇聚层 —— 反向隧道 · 双市场 · 多区域联邦</strong><br/>
+  <strong>TokenSwitch 的公共汇聚层 —— 反向隧道 · 站内交易 · 多区域联邦</strong><br/>
   <a href="README_EN.md">English</a> ·
   <a href="https://tokenswitch.org">官网</a> ·
   <a href="https://docs.tokenswitch.org">系统文档</a> ·
@@ -14,7 +14,7 @@
 
 ---
 
-为 `tokenswitch-client` 实例提供公网子域名与反向隧道,并在 Client + Router 边界内承载 **Share Market**、**Client Market** 与多区域 Router 联邦。单进程 Rust 二进制,前端资产编译期内嵌,零外部运行时依赖。
+为 `tokenswitch-client` 实例提供公网子域名与反向隧道,并在 Client + Router 边界内承载 **Token Market**、**Share Market**、**Client Market** 与多区域 Router 联邦。单进程 Rust 二进制,前端资产编译期内嵌,零外部运行时依赖。
 
 ## 实时网络
 
@@ -49,7 +49,7 @@ flowchart LR
         HTTP["HTTP 服务 :80<br/>API · 子域名反代 · 内嵌前端"]
         SSH["SSH 服务 :2222<br/>russh 反向隧道终结"]
         DB["libSQL 业务库<br/>+ 独立 metrics 库"]
-        MK["Share Market<br/>Client Market<br/>平台钱包"]
+        MK["Token Market<br/>Share Market<br/>Client Market<br/>平台钱包"]
     end
     subgraph Owners["供给侧"]
         Client["tokenswitch-client<br/>(持有 Provider 凭据)"]
@@ -70,7 +70,7 @@ flowchart LR
 |---|---|---|---|
 | **Client** | tokenswitch-client | 持有 Provider 凭据、反代转发、用量计量、维护隧道 | 资金与钱包 |
 | **Router** | 本仓库 | 公网入口、验签、隧道终结、区域调度与联邦 | Provider 上游凭据 |
-| **Market** | Router 内建(同进程) | 拼车位/整机撮合、USD 复式账、7 天沉淀结算 | 独立部署形态 |
+| **Market** | Router 内建(同进程) | 按模型计费、拼车位与在线 Client 租用、USD 复式账、7 天沉淀结算 | 独立部署形态 |
 
 核心依赖:`axum` · `russh` · `libsql` · `tokio` · `reqwest` · `ed25519`
 
@@ -78,21 +78,28 @@ flowchart LR
 
 ```mermaid
 flowchart TD
+    subgraph TokenM["Token Market · 按量调用"]
+        T1["卖家授权 Share<br/>设置额度、并发和接单时段"]
+        T2["本站按模型和来源定价<br/>标准组合或逐张官验"]
+        T3["网页体验或专用 Key<br/>按实际用量结算"]
+    end
     subgraph ShareM["Share Market · 拼车位"]
         S1["Owner 从 active Share<br/>创建最多 20 个车位"]
         S2["独立定价 / 限额 / 并发<br/>默认 12h 健康服务试用"]
         S3["买家按月预付<br/>净收益 7 天沉淀"]
     end
-    subgraph ClientM["Client Market · 整机出租"]
+    subgraph ClientM["Client Market · 在线工作区出租"]
         C1["上架已验证在线设备<br/>核实出口 / 规格 / 30 天在线率"]
         C2["租户独立工作区<br/>租期内 Owner 锁出控制台"]
         C3["UTC 小时结算<br/>12 探测至少 10 成功才计收益"]
     end
     Wallet["平台钱包 · USD 整数复式账<br/>消费 / 转账 / 卡密闭环 · 无外部提现"]
+    TokenM --> Wallet
     ShareM --> Wallet
     ClientM --> Wallet
 ```
 
+- **[站内 Token 市场](docs/architecture/token-market.md)** 在 `/token-market/` 按模型和来源报价。[买家](https://docs.tokenswitch.org/token-market/quickstart/)使用付费体验或专用 `tm_live_…` Key 调用标准档 HTTP Responses 文本接口。[卖家](https://docs.tokenswitch.org/token-market/selling/)可授权 `token@<本站规范域名>` 并设置接单时段。Owner 在「管理 → 供给准入」开放标准组合，或对自定义来源逐张核验。首次启用前需检查域名、许可和双端版本。
 - **统一模型入口**:每个区域可选 `https://api.<TUNNEL_DOMAIN>`,用户在「模型中枢」维护精确 `(App, 请求模型) → Share` 映射,同一把 API Key 路由多个有权限的 Share;不存在默认 Share,映射不授予权限,候选失败按序切换、字节流出即锁死。直连 Share 子域名继续生效
 - **信任体系**:Ed25519 身份 + 一次性 SSH lease + HMAC control secret;Client 拒绝未经 Router 签名的推理调用(ingress 新鲜度 ≤30s 前 / ≤5s 未来)
 - **边界策略**:client tunnel 仅放行静态资源与登录回调;`/web-api/*` 需 owner/admin;`/api/*`、`/v1/*`、`/_ctl/*` 不经隧道暴露;流式接口只接受 `Authorization` header
@@ -153,6 +160,9 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 
 | 域 | 认证 | 内容 |
 |---|---|---|
+| `/v1/token-market/*` | 匿名目录、用户会话或安装签名 | 模型报价、Key、订单、收益、挂售与接单时段 |
+| `/v1/admin/token-market/*` | Router Owner | 供给准入、官验、报价设置、审计与风控 |
+| `token.<本站规范域名>/v1/*` | 市场专用 Key | 模型、Responses、查单与主动停止 |
 | `/v1/share-market/*` (31) | 公开 catalog / Session | 拼车位挂牌、报价、租用、释放回收;合同价冻结 |
 | `/v1/client-market/*` (34) | Session | 整机挂售、报价 commit、租约、收回;SSH 主机租用已移除 |
 | `/v1/market-wallet*` (37) | Session | 平台钱包:充值/转账/卡密/争议;无现金退款 |
@@ -168,7 +178,7 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 | `/v1/me/*`、`/v1/dashboard/*` (20) | Session | 模型路由、API token、用量、通知 |
 | `/v1/server-logs/*`、`/v1/clients/:id/logs` | 分级公开 | 脱敏日志,匿名最多 10 行 |
 | `/v1/chat/*` (9) | 公开读 / Session 写 | Client 房间聊天,无 Share 独立房间 |
-| `/v1/markets*`、`_market/proxy/*` | — | 旧独立 Market 已退役,统一 `410 Gone` |
+| `/v1/markets*`、`/_market/proxy/*` | — | 旧独立 Market 已退役,统一 `410 Gone` |
 | `/share-api/*` (10) | 子域名上下文 | Share 公开上下文与设置 |
 
 协议细节(签名、错误契约、隧道生命周期)→ [协议文档](docs/architecture/protocol.md)
@@ -192,6 +202,7 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 |---|---|
 | [docs/README.md](docs/README.md) | 全部文档索引 |
 | [架构文档](docs/architecture/overview.md) | 架构与实现现状 |
+| [Token 市场](docs/architecture/token-market.md) | 开通、升级盘点、准入、调度、结算、争议与停单 |
 | [协议文档](docs/architecture/protocol.md) | Client/Router 接口契约(14 章) |
 | [迁移历史](docs/architecture/migration-history.md) | 改名与退役功能编年 |
 | [UI 回归清单](docs/ui/ui-test-plan.md) | 手动验收 |
