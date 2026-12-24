@@ -12,6 +12,10 @@
   <a href="https://github.com/Xiechengqi/tokenswitch-client">tokenswitch-client</a>
 </p>
 
+<p align="center">
+  <a href="https://deepwiki.com/Xiechengqi/tokenswitch-router"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"/></a>
+</p>
+
 ---
 
 Provides public subdomains and reverse tunnels for `tokenswitch-client` instances, and hosts **Token Market**, **Share Market**, **Client Market** and multi-region Router federation within the Client+Router boundary. A single-process Rust binary with compile-time embedded frontend assets and zero external runtime dependencies.
@@ -95,7 +99,7 @@ flowchart TD
     ClientM --> Wallet
 ```
 
-- **[Token Market](docs/architecture/token-market.md)** lists models and sources at `/token-market/` on participating Routers. [Buyers](https://docs.tokenswitch.org/token-market/quickstart/) pay for web trials or use a dedicated `tm_live_…` key for standard-tier HTTP Responses text calls. [Sellers](https://docs.tokenswitch.org/token-market/selling/) can authorize `token@<router-domain>` and set selling hours. Under Manage → Supply admission, the owner can open standard combinations or review custom Shares individually. Check DNS, resale rights and both runtime versions before accepting orders.
+- **[Token Market](docs/architecture/token-market.md)** lists models and sources at `/token-market/` on participating Routers. [Buyers](https://docs.tokenswitch.org/token-market/quickstart/) pay for web trials or use a dedicated `tm_live_…` key for supported text generation APIs. [Sellers](https://docs.tokenswitch.org/token-market/selling/) select APIs, models, limits and hours under Listings. The Router owner sets prices, API policies and targeted custom approvals under Manage → Settings. Check DNS, resale rights and both runtime versions before accepting orders.
 - **Unified model ingress**: each region optionally serves `https://api.<TUNNEL_DOMAIN>`; users maintain exact `(App, model) → Share` mappings in the Model Hub, so one API key routes across multiple entitled shares. No implicit default share; mappings never grant permissions; ordered fallback candidates switch on retryable failure and lock once bytes flow. Direct share subdomains keep working unchanged.
 - **Trust model**: Ed25519 identities + one-time SSH leases + HMAC control secret; clients reject inference calls not signed by the router (ingress freshness ≤30s past / ≤5s future).
 - **Boundary policy**: client tunnels expose only static assets and login callbacks; `/web-api/*` requires owner/admin; `/api/*`, `/v1/*`, `/_ctl/*` are never tunnel-exposed; streaming admin APIs accept `Authorization` headers only.
@@ -142,8 +146,8 @@ The authoritative runtime schema is the Settings page; see git history for the f
 | Domain | Auth | Contents |
 |---|---|---|
 | `/v1/token-market/*` | Public catalog, session or installation signature | Offers, keys, orders, earnings, listings and selling hours |
-| `/v1/admin/token-market/*` | Router owner | Supply admission, reviews, rates, audit and risk controls |
-| `token.<router-domain>/v1/*` | Dedicated market key | Models, Responses, order lookup and cancellation |
+| `/v1/admin/token-market/*` | Router owner | API policies, targeted reviews, rates, audit and risk controls |
+| `/v1` and `/v1beta` on `token.<router-domain>` | Dedicated market key | Models, Responses, Chat Completions, Messages, Gemini, order lookup and cancellation |
 | `/v1/share-market/*` (31) | public catalog / session | Seat listings, quotes, rental, release/reclaim; frozen contract pricing |
 | `/v1/client-market/*` (34) | session | Online Client listings, quote commits, leases, reclaim |
 | `/v1/market-wallet*` (37) | session | Platform wallet: top-ups/transfers/vouchers/disputes; no cash refunds |

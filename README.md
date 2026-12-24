@@ -12,6 +12,10 @@
   <a href="https://github.com/Xiechengqi/tokenswitch-client">tokenswitch-client</a>
 </p>
 
+<p align="center">
+  <a href="https://deepwiki.com/Xiechengqi/tokenswitch-router"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"/></a>
+</p>
+
 ---
 
 为 `tokenswitch-client` 实例提供公网子域名与反向隧道,并在 Client + Router 边界内承载 **Token Market**、**Share Market**、**Client Market** 与多区域 Router 联邦。单进程 Rust 二进制,前端资产编译期内嵌,零外部运行时依赖。
@@ -99,7 +103,7 @@ flowchart TD
     ClientM --> Wallet
 ```
 
-- **[站内 Token 市场](docs/architecture/token-market.md)** 在 `/token-market/` 按模型和来源报价。[买家](https://docs.tokenswitch.org/token-market/quickstart/)使用付费体验或专用 `tm_live_…` Key 调用标准档 HTTP Responses 文本接口。[卖家](https://docs.tokenswitch.org/token-market/selling/)可授权 `token@<本站规范域名>` 并设置接单时段。Owner 在「管理 → 供给准入」开放标准组合，或对自定义来源逐张核验。首次启用前需检查域名、许可和双端版本。
+- **[站内 Token 市场](docs/architecture/token-market.md)** 在 `/token-market/` 按模型和来源报价。[买家](https://docs.tokenswitch.org/token-market/quickstart/)使用付费体验或专用 `tm_live_…` Key 按已开放的 API 调用文本模型。[卖家](https://docs.tokenswitch.org/token-market/selling/)只在「挂售」选择 API、模型、额度和时段。Owner 在「管理 → 设置」配置接收策略、价格及自定义来源的定向官验。首次启用前需检查域名、许可和双端版本。
 - **统一模型入口**:每个区域可选 `https://api.<TUNNEL_DOMAIN>`,用户在「模型中枢」维护精确 `(App, 请求模型) → Share` 映射,同一把 API Key 路由多个有权限的 Share;不存在默认 Share,映射不授予权限,候选失败按序切换、字节流出即锁死。直连 Share 子域名继续生效
 - **信任体系**:Ed25519 身份 + 一次性 SSH lease + HMAC control secret;Client 拒绝未经 Router 签名的推理调用(ingress 新鲜度 ≤30s 前 / ≤5s 未来)
 - **边界策略**:client tunnel 仅放行静态资源与登录回调;`/web-api/*` 需 owner/admin;`/api/*`、`/v1/*`、`/_ctl/*` 不经隧道暴露;流式接口只接受 `Authorization` header
@@ -161,8 +165,8 @@ tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 | 域 | 认证 | 内容 |
 |---|---|---|
 | `/v1/token-market/*` | 匿名目录、用户会话或安装签名 | 模型报价、Key、订单、收益、挂售与接单时段 |
-| `/v1/admin/token-market/*` | Router Owner | 供给准入、官验、报价设置、审计与风控 |
-| `token.<本站规范域名>/v1/*` | 市场专用 Key | 模型、Responses、查单与主动停止 |
+| `/v1/admin/token-market/*` | Router Owner | API 接收规则、定向官验、报价设置、审计与风控 |
+| `token.<本站规范域名>` 下的 `/v1` 和 `/v1beta` | 市场专用 Key | 模型、Responses、Chat Completions、Messages、Gemini、查单与主动停止 |
 | `/v1/share-market/*` (31) | 公开 catalog / Session | 拼车位挂牌、报价、租用、释放回收;合同价冻结 |
 | `/v1/client-market/*` (34) | Session | 整机挂售、报价 commit、租约、收回;SSH 主机租用已移除 |
 | `/v1/market-wallet*` (37) | Session | 平台钱包:充值/转账/卡密/争议;无现金退款 |
