@@ -2492,6 +2492,57 @@ fn strict_billed_receipt_and_price_must_both_verify_before_payout() {
 }
 
 #[test]
+fn the_daily_chart_shows_each_side_its_own_money_for_thirty_days() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    let ts = T + 3000;
+    evidence::settle(&c, &a.order, ts).unwrap();
+    let day = ts / 86400000;
+    let (model, key): (String, String) = c
+        .query_row(
+            "SELECT model,key_id FROM token_market_orders WHERE id=?1",
+            params![a.order],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let chart = |uid: &str, role: &str, filter: Value, at: i64| {
+        control::inspect_ledger(&c, uid, role, filter, at).unwrap()["daily"].clone()
+    };
+    let point = |units: &str| json!([{"day":day,"model":model,"requests":1,"units":units}]);
+    assert_eq!(chart("b", "buyer", json!({}), ts), point("51148"));
+    assert_eq!(chart("owner", "admin", json!({}), ts), point("51148"));
+    // The seller sees income after the fee, and is never told about keys.
+    let seller = chart("s", "seller", json!({}), ts);
+    assert_eq!(seller, chart("s", "seller", json!({"key":"other"}), ts));
+    let summary =
+        control::inspect_ledger(&c, "s", "seller", json!({}), ts).unwrap()["summary"].clone();
+    assert_eq!(seller[0]["units"], summary[0]["todayUnits"]);
+    // Only the Router owner sees who is behind an id.
+    let names = |uid: &str, role: &str| {
+        control::inspect_ledger(&c, uid, role, json!({}), ts).unwrap()["names"].clone()
+    };
+    assert_eq!(names("owner", "admin")["s"], "seller@example.org");
+    assert_eq!(names("s", "seller").get("s"), None);
+    assert_eq!(names("b", "buyer"), json!({}));
+    assert_eq!(chart("b", "buyer", json!({"key":key}), ts), point("51148"));
+    assert_eq!(chart("b", "buyer", json!({"key":"other"}), ts), json!([]));
+    assert_eq!(chart("s", "buyer", json!({"key":key}), ts), json!([]));
+    assert_eq!(
+        chart("b", "buyer", json!({}), ts + 29 * 86400000),
+        point("51148")
+    );
+    assert_eq!(
+        chart("b", "buyer", json!({}), ts + 30 * 86400000),
+        json!([])
+    );
+    claim_tx(&c, "b", &a.order, "case", ts + 1).unwrap();
+    review::act(&c, &a.order, "owner", "refunded", "refund", None, ts + 2).unwrap();
+    assert_eq!(chart("b", "buyer", json!({}), ts + 3), point("0"));
+    assert_eq!(chart("b", "buyer", json!({"key":key}), ts + 3), point("0"));
+}
+
+#[test]
 fn review_categories_count_each_liability_once_and_redact_private_fields() {
     let c = memory(500);
     let a = strict_attempt(&c);

@@ -8,7 +8,8 @@ import { InfoHint } from "@/components/common/info-hint";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { QuotaMeter, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
-import { Examples, ThirdPartyRisk } from "./catalog";
+import { Examples } from "./model-drawer";
+import { ThirdPartyRisk } from "./trial";
 import { allowsOffer, callable, scopeTags, type ScopeTag } from "./pricing";
 import {
   api,

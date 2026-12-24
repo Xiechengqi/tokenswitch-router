@@ -7,8 +7,9 @@ import { ChevronRight } from "lucide-react";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { replaceCurrentSearch } from "@/lib/url-search";
-import { date, Empty, field, heading, modelName, money, muted, tab, useData, useWords, type Ledger } from "./common";
-import { Details, names, OperationDialog, Orders, type Operation } from "./orders";
+import { date, Empty, heading, modelName, money, muted, tab, useData, useWords, type Ledger } from "./common";
+import { names } from "./order-text";
+import { Details, OperationDialog, Orders, type Operation } from "./orders";
 import { TokenMarketSettings, type SettingsDraft } from "./settings";
 
 const SECTIONS = ["audit", "risk", "settings"] as const;
@@ -154,51 +155,57 @@ function RiskControl({
     <div className="grid min-w-0 gap-5">
       {error ? <Alert status="danger">{error}</Alert> : null}
       <section aria-labelledby="tm-claims" className="grid min-w-0 gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h3 id="tm-claims" className={claims.length ? heading.replace("text-slate-500", "text-amber-700") : heading}>
             {w("待复核订单", "Orders for review")}
             {data?.review?.count ? (
               <span className="ml-1.5 tabular-nums text-amber-600">{data.review.count}</span>
             ) : null}
           </h3>
-          <select
-            className={field + " ml-auto min-w-0 max-w-[45%]"}
-            value={category}
-            aria-label={w("复核分类", "Review category")}
-            onChange={(e) => {
-              select("");
-              changeCategory(e.target.value);
-            }}
-          >
-            {Object.entries({
-              all: w("全部待复核", "All pending"),
-              claim: w("待裁决", "Open disputes"),
-              frozen: w("有效冻结", "Active holds"),
-              blocked: w("处理受阻", "Blocked"),
-              evidence: w("证据冲突", "Evidence conflicts"),
-              finance: w("财务差异", "Ledger mismatches"),
-              resolved: w("已处理", "Resolved"),
-            }).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <MarketRefreshButton busy={busy} onRefresh={refresh} />
-        </div>
-        {data?.review ? (
-          <p className={muted}>
-            {w("待裁决", "Disputes")} {data.openClaims ?? 0} · {w("已冻结", "Restricted")} {data.review.restricted} ·{" "}
-            {w("处理受阻", "Blocked")} {data.review.blocked} · {w("证据冲突", "Evidence conflicts")}{" "}
-            {data.review.evidence ?? 0} · {w("财务差异", "Ledger mismatches")} {data.review.finance ?? 0} ·{" "}
-            {w("待付总额", "Pending")} {money(data.review.units)}
-            {data.review.overdue ? (
-              <strong className="ml-2 text-rose-700">
+          <span className={"ml-auto tabular-nums " + muted}>
+            {data?.review?.overdue ? (
+              <strong className="mr-2 font-semibold text-rose-700">
                 {w("复核逾期", "Overdue")} {data.review.overdue}
               </strong>
             ) : null}
-          </p>
-        ) : null}
+            {data?.review ? w("待付总额 ", "Pending ") + money(data.review.units) : null}
+          </span>
+          <MarketRefreshButton busy={busy} onRefresh={refresh} />
+        </div>
+        <div
+          role="group"
+          aria-label={w("复核分类", "Review category")}
+          className="flex min-w-0 items-center gap-1 overflow-x-auto"
+        >
+          {(
+            [
+              ["all", w("全部待复核", "All pending"), data?.review?.count],
+              ["claim", w("待裁决", "Open disputes"), data?.openClaims],
+              ["frozen", w("有效冻结", "Active holds"), data?.review?.restricted],
+              ["blocked", w("处理受阻", "Blocked"), data?.review?.blocked],
+              ["evidence", w("证据冲突", "Evidence conflicts"), data?.review?.evidence],
+              ["finance", w("财务差异", "Ledger mismatches"), data?.review?.finance],
+              ["resolved", w("已处理", "Resolved"), undefined],
+            ] as const
+          ).map(([value, label, count]) => (
+            <button
+              key={value}
+              className={tab(value === category)}
+              aria-pressed={value === category}
+              onClick={() => {
+                select("");
+                changeCategory(value);
+              }}
+            >
+              {label}
+              {count ? (
+                <span className={"tabular-nums " + (value === category ? "text-sky-600" : "text-slate-400")}>
+                  {count}
+                </span>
+              ) : null}
+            </button>
+          ))}
+        </div>
         {claims.length ? (
           <ul className={lane + (category === "resolved" ? "border-slate-300" : "border-amber-300")}>
             {claims.map((o) => (
@@ -221,7 +228,7 @@ function RiskControl({
                         .join(" · ") || w("财务复核", "Financial review")}
                     </span>
                     <span className={muted}>
-                      {o.model} · {date(o.claim?.createdMs ?? o.startedMs)}{" "}
+                      {modelName(o.model)} · {date(o.claim?.createdMs ?? o.startedMs)}{" "}
                       {o.nextReviewMs ? (
                         <>
                           · {w("复核期限", "Review by")} {date(o.nextReviewMs)}
@@ -288,7 +295,7 @@ function RiskControl({
                     <StatusChip tone="warn">{kinds[b.kind] ?? b.kind}</StatusChip>
                     <span className="grid min-w-0 flex-1 gap-0.5">
                       <span className="truncate font-medium" title={b.subject}>
-                        {b.subject}
+                        {data.names?.[b.subject] ?? b.subject}
                       </span>
                       <span className={"break-all " + muted}>
                         {code === "usage_out_of_range" ? labels[code] + " · " + orderId : b.reason}

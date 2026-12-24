@@ -15,6 +15,7 @@ import {
   field,
   heading,
   modelName,
+  More,
   multiple,
   muted,
   parseMultiple,
@@ -565,18 +566,15 @@ function VerifyDialog({
               })}
             </div>
           </div>
-          <details>
-            <summary className="cursor-pointer rounded text-xs font-medium text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-              {w("内部备注", "Internal note")}
-            </summary>
+          <More label={w("内部备注", "Internal note")}>
             <input
               aria-label={w("内部备注", "Internal note")}
-              className={field + " mt-2 w-full"}
+              className={field + " w-full"}
               maxLength={1000}
               value={note}
               onChange={(e) => setNote(e.target.value)}
             />
-          </details>
+          </More>
         </>
       )}
     </Dialog>

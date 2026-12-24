@@ -47,14 +47,16 @@ export function DetailRow({ icon, title, hint, action, children, ...rest }: {
 }
 
 /** The same row for secondary information that stays closed until asked for. */
-export function DetailDisclosure({ icon, title, hint, children }: {
+export function DetailDisclosure({ icon, title, hint, onToggle, children }: {
   icon: LucideIcon;
   title: React.ReactNode;
   hint?: React.ReactNode;
+  /** Load the content only once it is asked for. */
+  onToggle?: (open: boolean) => void;
   children: React.ReactNode;
 }) {
   return (
-    <details className="group min-w-0">
+    <details className="group min-w-0" onToggle={onToggle && (event => onToggle(event.currentTarget.open))}>
       <summary className="flex min-h-14 cursor-pointer list-none items-center gap-3 px-3 py-2.5 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
         <RowText icon={icon} title={title} hint={hint} />
         <ChevronRight aria-hidden className="size-4 shrink-0 text-slate-400 transition-transform group-open:rotate-90 motion-reduce:transition-none" />

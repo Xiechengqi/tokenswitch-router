@@ -11,8 +11,8 @@ import {
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { CalendarClock, Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
-import { ScheduleEditor, ScheduleLine, useSchedule } from "./schedule-editor";
+import { CalendarClock, ChevronDown, Clock3, Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
+import { ScheduleEditor, ScheduleLine, scheduleText, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
 import { replaceCurrentSearch } from "@/lib/url-search";
@@ -31,7 +31,6 @@ import { formatUsdLimit, microsToUsdInput, parseUsdLimit } from "@/lib/share-val
 import type { ShareTokenPeriod, ShareUserLimitStatusRow, ShareUserPolicy } from "@/lib/types";
 import {
   api,
-  cards,
   date,
   Dialog,
   Empty,
@@ -40,9 +39,9 @@ import {
   field,
   heading,
   modelName,
+  More,
   money,
   muted,
-  panel,
   providerName,
   sum,
   tab,
@@ -366,9 +365,8 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
             ? { tariffPolicyId: s.policy?.valueQuota?.tariffPolicyId ?? "api-equivalent-v2", limitUsdMicros: "1" }
             : undefined,
         })) && (
-        <details className={muted}>
-          <summary className="cursor-pointer">{w("已用额度与转换", "Usage and conversion")}</summary>
-          <p>
+        <More label={w("已用额度与转换", "Usage and conversion")}>
+          <p className={muted}>
             {w(
               "留空沿用账本记录。手动校准需填写依据，不可低于实际用量。",
               "Leave blank to keep recorded usage. A correction needs a reason and cannot be below observed usage.",
@@ -388,7 +386,7 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
             value={draft.reason}
             onChange={(e) => set({ ...draft, reason: e.target.value })}
           />
-        </details>
+        </More>
       )}
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,6.5rem)] gap-2">
         <label className={label}>
@@ -525,29 +523,37 @@ type Send = (
   revision?: number,
 ) => void;
 
-function Title({ s, children }: { s: Supply; children?: React.ReactNode }) {
+/** Logo and name of a Share. The link opens its card. */
+function ShareName({ s }: { s: Supply }) {
+  const supplier = s.supplier ?? s.providerType;
   return (
-    <header className="flex min-w-0 items-start gap-2">
-      <div className="min-w-0 flex-1">
-        <h4 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-slate-900">
-          <a
-            className="truncate hover:underline"
-            title={s.subdomain}
-            href={"/?focusKind=share&focusId=" + encodeURIComponent(s.shareId)}
-          >
-            {s.subdomain}
-          </a>
-          <VerificationBadge value={s.verification} />
-        </h4>
+    <h4 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-900">
+      {supplier ? <Provider id={supplier} logoOnly /> : null}
+      <a
+        className="min-w-0 truncate rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        title={s.subdomain}
+        href={"/?focusKind=share&focusId=" + encodeURIComponent(s.shareId)}
+      >
         {/* An unnamed Share reports its owner's email, which the seller knows. */}
-        {s.name && !s.name.includes("@") ? (
-          <p className="truncate text-xs text-slate-600" title={s.name}>
-            {s.name}
-          </p>
-        ) : null}
-      </div>
-      {children}
-    </header>
+        {s.name && !s.name.includes("@") ? s.name : s.subdomain}
+      </a>
+      <span className="contents max-sm:hidden">
+        <VerificationBadge value={s.verification} />
+      </span>
+    </h4>
+  );
+}
+
+/** The models in one line. The rest is counted; the details list them with their APIs. */
+function ModelLine({ list }: { list: Supply[] }) {
+  const w = useWords();
+  const ids = [...new Set(list.flatMap((x) => (x.model ? [x.model] : [])))];
+  if (!ids.length) return null;
+  return (
+    <span className="min-w-0 truncate" title={ids.map(modelName).join(" · ")}>
+      {ids.slice(0, 2).map(modelName).join(" · ")}
+      {ids.length > 2 ? w(` 等 ${ids.length} 个模型`, ` and ${ids.length - 2} more`) : ""}
+    </span>
   );
 }
 
@@ -603,13 +609,15 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
   );
 }
 
-/** Quota left in the current window. Only Token limits report usage here. */
-function Remaining({ s, email, version }: { s: Supply; email: string; version: number }) {
-  const w = useWords();
+/** Three digits are enough to see what is left. */
+const shortTokens = (n: number) => formatTokenMillions(Number(n.toPrecision(3)));
+
+/** What this window has left to sell. Only Token limits report usage here. */
+function useRemaining(s: Supply, email: string, version: number) {
   const [row, set] = React.useState<ShareUserLimitStatusRow>();
   const limit = s.policy?.valueQuota ? undefined : s.policy?.tokenLimit;
   React.useEffect(() => {
-    if (!limit) return;
+    if (!limit || !email) return;
     let live = true;
     getShareUserLimitStatus(s.shareId)
       .then((r) => live && set(r.rows.find((x) => x.email.toLowerCase() === email.toLowerCase())))
@@ -619,46 +627,32 @@ function Remaining({ s, email, version }: { s: Supply; email: string; version: n
       live = false;
     };
   }, [s.shareId, limit, email, version]);
-  if (!limit || row?.tokensUsed == null) return null;
+  if (!limit || row?.tokensUsed == null) return undefined;
   const left = Math.max(0, limit - row.tokensUsed);
-  const percent = (100 * left) / limit;
-  const end = Math.min(s.policy?.expiresAt ?? Infinity, row.resetsAt ? Date.parse(row.resetsAt) : Infinity);
-  const remainingMs = end - Date.now();
-  return (
-    <div className="grid gap-1.5">
-      <p className="flex items-baseline justify-between gap-2 text-xs text-slate-600">
-        <span>
-          {w("剩余", "Left")} <b className="font-semibold tabular-nums text-slate-900">{formatTokenMillions(left)}</b>
-        </span>
-        {row.resetsAt ? (
-          <span className="truncate tabular-nums">
-            {date(Date.parse(row.resetsAt))} {w("重置", "reset")}
-          </span>
-        ) : null}
-      </p>
-      {left > 0 && remainingMs > 0 && remainingMs <= 86400000 ? (
-        <p className="text-xs text-amber-800">
-          {w(
-            "24 小时内将下架或重置额度，仍有额度没卖完。",
-            "The listing ends or its quota resets within 24 hours, with quota unsold.",
-          )}
-        </p>
-      ) : null}
-      <QuotaMeter
-        label={w("剩余额度", "Quota left")}
-        percent={percent}
-        parts={[{ percent, tone: percent <= 10 ? "danger" : percent <= 30 ? "warn" : "ok" }]}
-      />
-    </div>
-  );
+  const resetsAt = row.resetsAt ? Date.parse(row.resetsAt) : undefined;
+  const end = Math.min(s.policy?.expiresAt ?? Infinity, resetsAt ?? Infinity) - Date.now();
+  return {
+    left,
+    limit,
+    percent: (100 * left) / limit,
+    resetsAt,
+    /** Quota that nobody can buy any more after a day. */
+    expiring: left > 0 && end > 0 && end <= 86400000,
+  };
 }
 
-function ListedCard({
+/** Share, income today, quota, end, actions. A phone shows the first and last two. */
+const COLUMNS =
+  "lg:grid lg:grid-cols-[minmax(0,1.7fr)_7rem_minmax(0,1fr)_9rem_12.5rem_2.25rem] lg:items-center lg:gap-x-4";
+const rowsBox = "divide-y divide-slate-200 overflow-hidden rounded-xl border bg-white ";
+
+function ListedRow({
   list,
   totals,
   email,
   version,
   busy,
+  stuck,
   edit,
 }: {
   list: Supply[];
@@ -666,132 +660,236 @@ function ListedCard({
   email: string;
   version: number;
   busy: boolean;
+  /** Waiting for the seller to do something. */
+  stuck: boolean;
   edit: (s: Supply, remove: boolean) => void;
 }) {
   const w = useWords();
+  const [open, toggle] = React.useReducer((v) => !v, false);
+  const id = React.useId();
   const s = lead(list);
   const state = supplyState(w, s.reason);
   const syncing = s.reason === "syncing" || !!s.stopped;
   const disputed = totals ? sum(totals, "disputedUnits") : 0n;
+  const requests = totals?.reduce((n, t) => n + t.todayRequests, 0);
+  const income = totals ? money(sum(totals, "todayUnits")) : "—";
+  const quota = useRemaining(s, email, version);
+  const now = s.serverNowMs ?? Date.now();
+  const ends = s.policy?.expiresAt;
+  const plan = s.schedule?.plan;
   // Offers the seller left out are no problem of this listing.
   const chosen = list.filter((x) => x.selected);
+  const hint = s.stopped
+    ? s.syncState === "changed"
+      ? w(
+          "授权已变化，仍暂停接单。请确认要移除当前授权。",
+          "Grant changed. Orders remain stopped. Confirm removal of this grant.",
+        )
+      : s.syncState === "failed"
+        ? w("移除授权失败，系统将继续重试。", "Removal failed. Retrying automatically.")
+        : w("已停止新单，正在同步移除授权。", "New orders stopped. Removing the grant.")
+    : s.cooldownUntil && list.length === 1
+      ? w("最早重新检查 ", "Next check from ") + date(s.cooldownUntil)
+      : state.fix;
+  const endText = !ends
+    ? w("不自动下架", "Stays listed")
+    : ends <= now
+      ? w("已到时间", "Ended")
+      : inText(w, ends - now) + w("下架", "");
   return (
-    <article className={panel + " flex flex-col gap-3"}>
-      <Title s={s}>
-        <StatusChip tone={state.tone}>{state.label}</StatusChip>
-      </Title>
-      <div>
-        <p className="text-xl font-semibold tabular-nums tracking-tight text-slate-900">
-          {totals ? money(sum(totals, "todayUnits")) : "—"}
-        </p>
-        <p className={muted}>
-          {w("今日净收益", "Net today")} · {totals?.reduce((n, t) => n + t.todayRequests, 0) ?? "—"}{" "}
-          {w("次请求", "requests")}
-        </p>
+    <li className="min-w-0 px-4 py-3">
+      <div className={"relative min-w-0 max-lg:pr-11 " + COLUMNS}>
+        <div className="grid min-w-0 gap-1">
+          <div className="flex min-w-0 items-center gap-2 max-lg:justify-between">
+            <ShareName s={s} />
+            <StatusChip tone={state.tone}>{state.label}</StatusChip>
+          </div>
+          <p className={"flex min-w-0 items-center gap-1.5 max-lg:hidden " + muted}>
+            {chosen.length ? <ModelLine list={chosen} /> : null}
+            {plan && plan.mode !== "always" ? (
+              <span className="flex shrink-0 items-center gap-1">
+                <Clock3 aria-hidden className="size-3.5" />
+                {scheduleText(w, plan)}
+              </span>
+            ) : null}
+          </p>
+          <p className={"flex min-w-0 flex-wrap gap-x-2 tabular-nums lg:hidden " + muted}>
+            <span>
+              {w("今日", "Today")} <b className="font-semibold text-slate-900">{income}</b>
+            </span>
+            {quota ? (
+              <span>
+                {w("剩余", "Left")} {Math.round(quota.percent)}%
+              </span>
+            ) : null}
+            <span>{endText}</span>
+          </p>
+        </div>
+        <div className="grid min-w-0 max-lg:hidden">
+          <span className="text-sm font-semibold tabular-nums text-slate-900">{income}</span>
+          {disputed > 0n ? (
+            <span className="truncate text-xs leading-5 tabular-nums text-amber-800">
+              {w("冻结 ", "Held ") + money(disputed)}
+            </span>
+          ) : (
+            <span className={"tabular-nums " + muted}>
+              {requests ?? "—"} {w("次请求", "requests")}
+            </span>
+          )}
+        </div>
+        <div className="grid min-w-0 gap-1.5 text-xs tabular-nums max-lg:hidden">
+          {quota ? (
+            <>
+              <span className="flex items-baseline justify-between gap-2 text-slate-600">
+                <span>
+                  {w("剩余 ", "Left ")}
+                  <b className="font-semibold text-slate-900">{shortTokens(quota.left)}</b>
+                </span>
+                <span className="truncate">/ {shortTokens(quota.limit)}</span>
+              </span>
+              <QuotaMeter
+                label={w("剩余额度", "Quota left")}
+                percent={quota.percent}
+                parts={[
+                  {
+                    percent: quota.percent,
+                    tone: quota.percent <= 10 ? "danger" : quota.percent <= 30 ? "warn" : "ok",
+                  },
+                ]}
+              />
+            </>
+          ) : (
+            <span className="text-slate-700">{limitText(w, s.policy)}</span>
+          )}
+        </div>
+        <div className="grid min-w-0 text-xs leading-5 tabular-nums max-lg:hidden">
+          <span className={ends && ends <= now ? "text-amber-800" : "text-slate-900"}>{endText}</span>
+          {ends ? <span className="truncate text-slate-600">{date(ends)}</span> : null}
+        </div>
+        {hint ? (
+          <p className="text-xs leading-5 text-amber-800 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1">{hint}</p>
+        ) : null}
+        <div
+          className={
+            "flex items-center justify-end gap-1 max-lg:-mr-11 max-lg:mt-2" + (stuck || open ? "" : " max-lg:hidden")
+          }
+        >
+          <Button
+            className="h-9 max-lg:flex-1"
+            size="sm"
+            variant={stuck || s.needsConsent ? "primary" : "outline"}
+            isDisabled={busy || syncing}
+            onPress={() => edit(s, false)}
+          >
+            {s.needsConsent
+              ? w("重新授权", "Confirm again")
+              : ["grant_expired", "listing_ended", "reconfirm"].includes(s.reason)
+                ? w("重新挂售", "List again")
+                : s.reason === "schedule_ended"
+                  ? w("重新设置", "Reschedule")
+                  : w("挂售设置", "Listing settings")}
+          </Button>
+          <Button
+            className="h-9"
+            size="sm"
+            variant="ghost"
+            isDisabled={busy || (s.stopped && s.syncState !== "failed" && s.syncState !== "changed")}
+            onPress={() => edit(s, true)}
+          >
+            {s.stopped
+              ? w("重试移除", "Retry removal")
+              : !s.authorized
+                ? w("取消挂售", "Cancel listing")
+                : w("下架", "Unlist")}
+          </Button>
+        </div>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={id}
+          aria-label={w("挂售详情", "Listing details") + " " + s.subdomain}
+          onClick={toggle}
+          className="grid size-9 place-items-center rounded-lg text-slate-500 outline-none transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-lg:absolute max-lg:-right-2 max-lg:top-0"
+        >
+          <ChevronDown
+            aria-hidden
+            className={"size-4 transition-transform motion-reduce:transition-none" + (open ? " rotate-180" : "")}
+          />
+        </button>
       </div>
-      {s.stopped ? (
-        <p className="text-xs text-amber-800">
-          {s.syncState === "changed"
-            ? w(
-                "授权已变化，仍暂停接单。请确认要移除当前授权。",
-                "Grant changed. Orders remain stopped. Confirm removal of this grant.",
-              )
-            : s.syncState === "failed"
-              ? w("移除授权失败，系统将继续重试。", "Removal failed. Retrying automatically.")
-              : w("已停止新单，正在同步移除授权。", "New orders stopped. Removing the grant.")}
-        </p>
-      ) : null}
+      {open ? <ListingDetails id={id} s={s} list={chosen} totals={totals} disputed={disputed} quota={quota} /> : null}
+    </li>
+  );
+}
+
+function ListingDetails({
+  id,
+  s,
+  list,
+  totals,
+  disputed,
+  quota,
+}: {
+  id: string;
+  s: Supply;
+  list: Supply[];
+  totals?: Summary[];
+  disputed: bigint;
+  quota: ReturnType<typeof useRemaining>;
+}) {
+  const w = useWords();
+  const rows: [string, React.ReactNode, boolean?][] = [
+    [w("待到账", "Pending"), totals ? money(sum(totals, "pendingUnits")) : "—"],
+    [w("额度", "Limit"), limitText(w, s.policy)],
+    [w("并发", "Parallel"), s.policy?.parallelLimit ?? w("不限", "No limit")],
+    [w("自动下架", "Ends"), s.policy?.expiresAt ? date(s.policy.expiresAt) : w("不自动", "Never")],
+    ...(quota?.resetsAt ? [[w("额度重置", "Limit resets"), date(quota.resetsAt)] as [string, string]] : []),
+    ...(s.resetMs ? [[w("上游额度重置", "Upstream resets"), date(s.resetMs)] as [string, string]] : []),
+    ...(disputed > 0n ? [[w("争议冻结", "On hold"), money(disputed), true] as [string, string, boolean]] : []),
+  ];
+  return (
+    <div id={id} className="mt-3 grid min-w-0 gap-3 rounded-lg bg-slate-50 p-3">
+      <span className="empty:hidden sm:hidden">
+        <VerificationBadge value={s.verification} />
+      </span>
+      <Models list={list} main={s.reason} />
       {!s.stopped && <ScheduleLine value={s.schedule} listed />}
       {s.reason === "schedule_waiting" && (
         <p className={muted}>{w("到时请保持 Client 在线。", "Keep the Client online during selling hours.")}</p>
       )}
-      {email ? <Remaining s={s} email={email} version={version} /> : null}
-      {s.resetMs ? (
-        <p className={muted}>
-          {w("上游额度重置", "Upstream quota resets")} {date(s.resetMs)}
-        </p>
-      ) : null}
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-        {[
-          [w("待到账", "Pending"), totals ? money(sum(totals, "pendingUnits")) : "—"],
-          [w("额度", "Limit"), limitText(w, s.policy)],
-          [w("并发", "Parallel"), s.policy?.parallelLimit ?? w("不限", "No limit")],
-          [w("自动下架", "Ends"), s.policy?.expiresAt ? date(s.policy.expiresAt) : w("不自动", "Never")],
-        ].map(([k, v]) => (
-          <React.Fragment key={k}>
-            <dt className="text-slate-600">{k}</dt>
-            <dd className="truncate text-right font-medium tabular-nums text-slate-900">{v}</dd>
-          </React.Fragment>
+      <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3 lg:grid-cols-6">
+        {rows.map(([label, value, warn]) => (
+          <div key={label} className="min-w-0">
+            <dt className={warn ? "text-amber-800" : "text-slate-600"}>{label}</dt>
+            <dd className={"font-medium tabular-nums " + (warn ? "text-amber-800" : "text-slate-900")}>{value}</dd>
+          </div>
         ))}
-        {disputed > 0n ? (
-          <>
-            <dt className="text-amber-800">{w("争议冻结", "On hold")}</dt>
-            <dd className="text-right font-medium tabular-nums text-amber-800">{money(disputed)}</dd>
-          </>
-        ) : null}
       </dl>
-      <Models list={chosen} main={s.reason} />
-      {s.cooldownUntil && list.length === 1 ? (
+      {quota?.expiring ? (
         <p className="text-xs leading-5 text-amber-800">
-          {w("最早重新检查", "Next check from")} {date(s.cooldownUntil)}
+          {w(
+            "24 小时内将下架或重置额度，仍有额度没卖完。",
+            "The listing ends or its quota resets within 24 hours, with quota unsold.",
+          )}
         </p>
-      ) : state.fix ? (
-        <p className="text-xs leading-5 text-amber-800">{state.fix}</p>
       ) : null}
-      <div className="mt-auto flex gap-2">
-        <Button
-          className="h-9 flex-1"
-          size="sm"
-          variant={s.needsConsent ? "primary" : "outline"}
-          isDisabled={busy || syncing}
-          onPress={() => edit(s, false)}
-        >
-          {s.needsConsent
-            ? w("重新授权", "Confirm again")
-            : s.reason === "grant_expired"
-              ? w("重新挂售", "List again")
-              : s.reason === "schedule_ended"
-                ? w("重新设置", "Reschedule")
-                : w("挂售设置", "Listing settings")}
-        </Button>
-        <Button
-          className="h-9"
-          size="sm"
-          variant="outline"
-          isDisabled={busy || (s.stopped && s.syncState !== "failed" && s.syncState !== "changed")}
-          onPress={() => edit(s, true)}
-        >
-          {s.stopped
-            ? w("重试移除", "Retry removal")
-            : !s.authorized
-              ? w("取消挂售", "Cancel listing")
-              : w("下架", "Unlist")}
-        </Button>
-      </div>
-    </article>
+    </div>
   );
 }
 
-function EligibleCard({
-  list,
-  busy,
-  send,
-  edit,
-}: {
-  list: Supply[];
-  busy: boolean;
-  send: Send;
-  edit: (s: Supply) => void;
-}) {
+function EligibleRow({ list, busy, edit }: { list: Supply[]; busy: boolean; edit: (s: Supply) => void }) {
   const w = useWords();
   const s = list.find((x) => x.available) ?? list[0];
   return (
-    <article className={panel + " flex flex-col gap-3"}>
-      <Title s={s} />
-      <Models list={list.filter((x) => x.available)} main={s.reason} />
-      <ScheduleLine value={s.schedule} />
+    <li className="flex min-w-0 items-center gap-3 px-4 py-3">
+      <div className="grid min-w-0 flex-1 gap-1">
+        <ShareName s={s} />
+        <p className={"flex min-w-0 " + muted}>
+          <ModelLine list={list.filter((x) => x.available)} />
+        </p>
+      </div>
       <Button
-        className="mt-auto h-9 w-full"
+        className="h-9 shrink-0"
         size="sm"
         variant="primary"
         isDisabled={busy || !s.schedule}
@@ -799,7 +897,7 @@ function EligibleCard({
       >
         {w("设置并挂售", "Review and list")}
       </Button>
-    </article>
+    </li>
   );
 }
 
@@ -1009,7 +1107,7 @@ export function Selling({
         throw e;
       });
       if (reply.status === "stopped")
-        setNotice(w("已停止接单，授权移除进度见卡片。", "New orders stopped. See the card for removal status."));
+        setNotice(w("已停止接单，授权移除进度见列表。", "New orders stopped. See the list for removal status."));
       else if (reply.status === "pending")
         setNotice(w("等待 Client 确认，确认前不会接单。", "Awaiting Client approval before accepting orders."));
       else if (reply.status !== "applied") {
@@ -1021,22 +1119,31 @@ export function Selling({
       select(undefined);
       refresh();
     });
-  const listedCards = (rows: Supply[][]) => (
-    <div className={cards}>
-      {rows.map((list) => (
-        <ListedCard
-          key={list[0].shareId}
-          list={list}
-          totals={totals?.filter((x) => x.shareId === list[0].shareId)}
-          email={catalog.email}
-          version={version}
-          busy={submit.busy}
-          edit={(s, remove) => {
-            submit.clear();
-            select({ s, remove });
-          }}
-        />
-      ))}
+  const listedRows = (rows: Supply[][], stuck: boolean) => (
+    <div className="grid min-w-0 gap-1.5">
+      <div aria-hidden className={"hidden px-4 text-xs text-slate-500 " + COLUMNS}>
+        <span>Share</span>
+        <span>{w("今日净收益", "Net today")}</span>
+        <span>{w("剩余额度", "Quota left")}</span>
+        <span>{w("自动下架", "Ends")}</span>
+      </div>
+      <ul className={rowsBox + (stuck ? "border-amber-300" : "border-slate-300")}>
+        {rows.map((list) => (
+          <ListedRow
+            key={list[0].shareId}
+            list={list}
+            totals={totals?.filter((x) => x.shareId === list[0].shareId)}
+            email={catalog.email}
+            version={version}
+            busy={submit.busy}
+            stuck={stuck}
+            edit={(s, remove) => {
+              submit.clear();
+              select({ s, remove });
+            }}
+          />
+        ))}
+      </ul>
     </div>
   );
   const error = supply.error || earnings.error || (!selected && submit.error);
@@ -1089,12 +1196,12 @@ export function Selling({
       )}
       {stuck.length ? (
         <Section id="tm-stuck" title={w("需要处理", "Needs attention")} count={stuck.length} tone="amber" first>
-          {listedCards(stuck)}
+          {listedRows(stuck, true)}
         </Section>
       ) : null}
       {healthy.length ? (
         <Section id="tm-listed" title={w("挂售中", "Listed")} count={healthy.length} first={!stuck.length}>
-          {listedCards(healthy)}
+          {listedRows(healthy, false)}
         </Section>
       ) : null}
       <Section id="tm-eligible" title={w("可挂售", "Ready to list")} count={eligible.length} first={!mine.length}>
@@ -1103,9 +1210,9 @@ export function Selling({
             <p className={muted}>
               {w("挂售前请确认上游账号允许转售。", "Make sure the upstream account permits resale before listing.")}
             </p>
-            <div className={cards}>
+            <ul className={rowsBox + "border-slate-300"}>
               {eligible.map((list) => (
-                <EligibleCard
+                <EligibleRow
                   key={list[0].shareId}
                   edit={(s) => {
                     submit.clear();
@@ -1113,16 +1220,20 @@ export function Selling({
                   }}
                   list={list}
                   busy={submit.busy || !catalog.email}
-                  send={send}
                 />
               ))}
-            </div>
+            </ul>
           </>
+        ) : supply.data && mine.length ? (
+          <p className={muted}>
+            {w(
+              "没有更多可挂售的 Share。需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
+              "No other Shares to list. A Share must be online, healthy, not rented or free, and of an accepted account type.",
+            )}
+          </p>
         ) : supply.data ? (
           <Empty>
-            {mine.length
-              ? w("没有更多可挂售的 Share", "No other Shares to list")
-              : w("还没有可挂售的 Share", "No Shares to list yet")}
+            {w("还没有可挂售的 Share", "No Shares to list yet")}
             <p className="mt-1 text-xs text-slate-500">
               {w(
                 "需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
@@ -1134,13 +1245,13 @@ export function Selling({
       </Section>
       {blocked.length ? (
         <Section id="tm-blocked" title={w("暂不可挂售", "Not available")} count={blocked.length} first={false}>
-          <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+          <ul className={rowsBox + "border-slate-300"}>
             {blocked.map((list) => {
               const s = lead(list);
               const state = supplyState(w, s.reason);
               return (
                 <li key={s.shareId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
-                  <span className="min-w-0 max-w-full truncate text-sm font-medium text-slate-900">{s.subdomain}</span>
+                  <ShareName s={s} />
                   <StatusChip tone={state.tone}>{state.label}</StatusChip>
                   {state.fix ? (
                     <span className="min-w-0 basis-full text-xs text-slate-600 sm:basis-auto">{state.fix}</span>
@@ -1161,7 +1272,7 @@ export function Selling({
             <div className="grid min-w-0 gap-5 sm:grid-cols-2 lg:grid-cols-3">
               {priced.map((m) => (
                 <div key={m.supplier + "/" + m.model} className="min-w-0">
-                  <h4 className="break-all text-sm font-medium">{m.model}</h4>
+                  <h4 className="break-words text-sm font-medium">{modelName(m.model)}</h4>
                   <p className={"mb-1 flex min-w-0 items-center gap-1.5 " + muted}>
                     <Provider id={m.supplier} />
                   </p>
@@ -1252,7 +1363,17 @@ function Limits({
   // Keep the exact displayed quotes until the seller closes or confirms.
   const [offers] = React.useState(() => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote));
   const [version] = React.useState(revision);
-  const initial = offers.filter((r) => !s.authorized || r.selected).map(targetId);
+  // A listing that ended is confirmed again even when nothing was edited. It
+  // starts from what it sold before, or from everything when none of that is left.
+  const expired = !!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now());
+  const renew = s.authorized && (expired || s.schedule?.confirmed === false);
+  const sold = offers.filter(
+    (r) =>
+      r.selected ||
+      (renew &&
+        s.schedule?.listedScope?.some((t) => t.api === r.api && t.model === r.model && t.supplier === r.supplier)),
+  );
+  const initial = (!s.authorized || (renew && !sold.length) ? offers : sold).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
   const [editing, edit] = React.useState(false);
@@ -1267,9 +1388,7 @@ function Limits({
     s.schedule?.listedScope?.filter(
       (t) => !offers.some((r) => r.selected && t.api === r.api && t.model === r.model && t.supplier === r.supplier),
     ) ?? [];
-  // An ended listing is confirmed again even when nothing was edited.
-  const expired = s.authorized && !!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now());
-  const combined = !s.authorized || !!s.needsConsent || expired || different || changed;
+  const combined = !s.authorized || !!s.needsConsent || renew || different || changed;
   const disabled =
     (combined && ((!choices.length && !preserve) || !policy)) ||
     !schedule.valid ||
@@ -1284,7 +1403,7 @@ function Limits({
             : w("下架这个 Share？", "Unlist this Share?")
           : s.needsConsent
             ? w("重新授权", "Confirm again")
-            : expired
+            : renew
               ? w("重新挂售", "List again")
               : w("挂售设置", "Listing settings")
       }
@@ -1316,7 +1435,7 @@ function Limits({
             ? !s.authorized && !s.stopped
               ? w("确认取消挂售", "Cancel listing")
               : w("确认下架", "Unlist")
-            : expired
+            : renew
               ? w("重新挂售", "List again")
               : s.authorized
                 ? w("保存", "Save")
@@ -1413,6 +1532,11 @@ function Limits({
               </div>
             );
           })}
+          {combined && offers.length && !choices.length && !preserve ? (
+            <p role="status" className="-mt-2 text-xs text-amber-800">
+              {w("至少选择一个模型。", "Choose at least one model.")}
+            </p>
+          ) : null}
           {offers.length ? (
             <p className={"-mt-2 " + muted}>
               {w(

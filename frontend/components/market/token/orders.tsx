@@ -1,12 +1,27 @@
 "use client";
-import { apiNames } from "./endpoints";
 import * as React from "react";
 import { ApiError } from "@/lib/api";
 import { Alert, Button } from "@heroui/react";
-import { ChevronRight, Fingerprint, ListChecks, ReceiptText } from "lucide-react";
+import {
+  CalendarDays,
+  ChevronRight,
+  CircleMinus,
+  Coins,
+  Fingerprint,
+  History,
+  Hourglass,
+  ListChecks,
+  ReceiptText,
+  Route,
+  Search,
+  ShieldAlert,
+  Table2,
+  Wallet,
+} from "lucide-react";
+import { CompactSelect } from "@/components/common/compact-select";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { InfoHint } from "@/components/common/info-hint";
-import { StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
+import { RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import {
   api,
@@ -17,11 +32,11 @@ import {
   field,
   heading,
   LowBalance,
+  modelName,
   money,
   multiple,
   providerName,
   muted,
-  panel,
   sum,
   tab,
   Tariff,
@@ -32,8 +47,25 @@ import {
   type Ledger,
   type Order,
   type SchedulingStats,
-  type Words,
 } from "./common";
+import { apiNames } from "./endpoints";
+import { ModelTotals, OrderTable } from "./order-table";
+import { claimText, estimated, keyText, names, net, TONES } from "./order-text";
+import { seriesOf, trend } from "./trend";
+import { UsageChart } from "./usage-chart";
+
+const STATUSES = [
+  "active",
+  "awaiting_usage",
+  "success",
+  "buyer_cancelled",
+  "interrupted",
+  "failed",
+  "pending",
+  "disputed",
+  "refunded",
+  "credited",
+];
 
 export type Operation = {
   rule?: number;
@@ -44,157 +76,7 @@ export type Operation = {
   label: string;
   kind?: string;
 };
-const TONES: Record<string, RentalTone> = {
-  success: "ok",
-  active: "info",
-  awaiting_usage: "info",
-  buyer_cancelled: "idle",
-  interrupted: "warn",
-  failed: "danger",
-};
-const estimated = (o: Order) => o.status === "buyer_cancelled" && o.reason !== "stop_measured";
-export function claimText(w: Words, c: NonNullable<Order["claim"]>) {
-  if (c.closeReason === "matured_without_decision")
-    return w("到期未裁决，卖家已到账", "Paid at maturity without a ruling");
-  if (c.closeReason === "historical_credit") return w("历史到账，复核后结案", "Historical payout reconciled");
-  return {
-    open: w("争议处理中", "Dispute under review"),
-    refunded: w("争议成立，已退款", "Dispute accepted, refunded"),
-    released: w("历史争议已关闭", "Historical dispute closed"),
-    dismissed: w("申诉已驳回", "Dispute dismissed"),
-  }[c.resolution ?? "open"];
-}
-export function names(w: Words): Record<string, string> {
-  return {
-    active: w("执行中", "Active"),
-    verification: w("用量核验暂时受阻", "Usage verification delayed"),
-    execution_mismatch: w("执行模型或服务档不符，未收费", "Execution mismatch, not charged"),
-    restrict: w("增加冻结", "Hold applied"),
-    review: w("复核决定", "Decision"),
-    repair_claim: w("历史案件结案", "Historical case closed"),
-    usage_exception: w("用量差错", "Usage exception"),
-    resolve_exception: w("登记处理结果", "Resolution recorded"),
-    legacy_review_required: w("历史冻结原因待确认", "Legacy hold needs review"),
-    reconciliation_required: w("账务需复核", "Accounting review required"),
-    risk: w("风控冻结", "risk hold"),
-    evidence: w("用量冻结", "usage hold"),
-    legacy: w("历史冻结", "legacy hold"),
-    stop_reference: w("停止，按可比订单与估算取低", "Stopped at lower comparable rate"),
-    stop_measured: w("停止，按实测计费", "Stopped with measured usage"),
-    stop_estimate: w("停止，按已用估算计费", "Stopped, usage so far estimated"),
-    stop_no_reference: w("停止，无可比订单，免费", "Stopped without comparable usage, free"),
-    stop_unverified: w("停止，用量无法核验，免费", "Unverified stop, free"),
-    empty_output: w("未产生可用输出", "Empty response"),
-    late_usage_conflict: w("迟到用量冲突", "Late usage conflict"),
-    reference_conflict: w("参考订单存在用量冲突", "Reference usage conflict"),
-    both: w("终帧与回执", "Response and receipt"),
-    terminal: w("终帧", "Response"),
-    identity: w("收款身份待确认", "Payee needs verification"),
-    finance: w("资金核验受阻", "Payout check blocked"),
-    awaiting_usage: w("用量待核", "Awaiting usage"),
-    success: w("成功", "Success"),
-    interrupted: w("中断", "Interrupted"),
-    buyer_cancelled: w("主动取消", "Buyer stopped"),
-    failed: w("失败", "Failed"),
-    pending: w("待到账", "Pending"),
-    disputed: w("收益冻结", "Payout on hold"),
-    refunded: w("已退款", "Refunded"),
-    credited: w("已到账", "Credited"),
-    completed: w("正常完成", "Completed"),
-    explicit_stop: w("买家主动停止", "Stopped by the buyer"),
-    truncated: w("达到输出长度上限", "Output limit reached"),
-    interruption_limit: w("断开次数过多，按估算计费", "Too many disconnects, usage estimated"),
-    usage_out_of_range: w("用量异常，未收费", "Implausible usage, not charged"),
-    content_filtered: w("内容被过滤", "Content filtered"),
-    outcome_unknown: w("无法确认执行结果", "Unknown outcome"),
-    supply_unreachable: w("卖家设备无法连接", "Seller unreachable"),
-    missing_usage: w("用量核对超时", "Usage timeout"),
-    execution_expired: w("执行超时", "Execution expired"),
-    router_restarted: w("平台重启中断", "Platform restarted"),
-    downstream_closed: w("连接断开", "Disconnected"),
-    downstream_stalled: w("接收超时", "Read timeout"),
-    no_confirmed_execution: w("未确认执行", "Execution unconfirmed"),
-    upstream_error: w("上游故障", "Upstream error"),
-    freshInput: w("未缓存输入", "Uncached input"),
-    output: w("输出", "Output"),
-    cacheRead: w("缓存读", "Cache read"),
-    cacheWrite5m: w("短期缓存写入", "Short cache write"),
-    cacheWrite1h: w("长期缓存写入", "Long cache write"),
-    cacheWriteUnknown: w("缓存写（未分档）", "Cache write, unknown TTL"),
-    capacity_or_revision: w("容量或授权已变更", "Capacity or grant changed"),
-    transport_unknown: w("传输结果未知", "Unknown delivery"),
-    binding_changed: w("绑定已更新", "Binding changed"),
-    rejected: w("上游拒绝请求", "Upstream rejection"),
-    deadline: w("超过请求时限", "Time limit exceeded"),
-    incomplete_response: w("响应未完整送达", "Incomplete delivery"),
-    invalid_stream: w("流格式异常", "Invalid stream"),
-    invalid_response_body: w("响应体异常或超出限制", "Invalid or oversized response"),
-    client_declined: w("Client 未接受请求", "Client declined"),
-    capacity: w("并发已满", "At capacity"),
-    grant_busy: w("市场授权并发已满", "Market grant full"),
-    share_busy: w("Share 并发已满", "Share full"),
-    account_busy: w("账号池繁忙", "Account busy"),
-    model_throttled: w("上游模型暂时限流", "Model throttled"),
-    client_busy: w("Client 资源不足", "Client at capacity"),
-    grant_exhausted: w("授权额度耗尽", "Grant exhausted"),
-    grant_unavailable: w("额度暂不可用", "Quota unavailable"),
-    binding_filtered: w("供应商已过滤模型", "Model filtered locally"),
-    session: w("复用会话", "Session reused"),
-    fallback: w("低价池暂不可用", "Lower price unavailable"),
-    balance: w("同价负载均衡", "Load balancing"),
-    rotation: w("同价轮转", "Rotation"),
-    shadow: w("模拟均衡", "Shadow"),
-    balanced: w("负载均衡", "Balanced"),
-    quality: w("同负载按质量调节", "Quality adjustment"),
-    neutral: w("不影响供给", "No penalty"),
-    schedule_closed: w("接单许可已到期", "Permit expired"),
-    schedule_changed: w("接单时段已变更", "Selling hours changed"),
-    supply_changed: w("供给资格已变更", "Supply changed"),
-    clock_skew: w("时钟偏差", "Clock skew"),
-    schedule_pending: w("接单时段待确认", "Hours pending"),
-    schedule_applied: w("接单时段已生效", "Hours applied"),
-    model: w("池内模型", "Model in pool"),
-    account: w("账号池", "Account pool"),
-    denied: w("模型停用", "Model disabled"),
-    client: w("当前 Client", "Client"),
-    grant: w("市场授权", "Market grant"),
-    binding: w("当前模型绑定", "Model binding"),
-    share: w("当前 Share", "Share"),
-    suspect: w("结果待观察", "Uncertain outcome"),
-    throttled: w("池内模型短休", "Temporary model pause"),
-    unknown: w("无法确认执行结果", "Unknown outcome"),
-    account_unavailable: w("上游账号不可用", "Account unavailable"),
-    model_capacity: w("模型繁忙", "Model busy"),
-    model_denied: w("模型不可访问", "Model denied"),
-    upstream_timeout: w("上游超时", "Upstream timeout"),
-    conflicting_receipt: w("回执冲突", "Conflicting receipt"),
-    stream_error: w("传输异常", "Stream error"),
-    unpriced_usage: w("用量无法计价", "Missing usage tariff"),
-    other_cancellation: w("服务中断", "Service interrupted"),
-    output_limited: w("输出受限", "Output limited"),
-    invalid_request: w("请求错误", "Invalid request"),
-    content_refusal: w("内容拒绝", "Refusal"),
-    no_supply: w("供给不足", "No supply"),
-    settings: w("修改设置", "Settings changed"),
-    block: w("暂停", "Blocked"),
-    unblock: w("恢复", "Unblocked"),
-    restore_model: w("恢复探测", "Recovery probe"),
-    dismiss_claim: w("驳回争议", "Dispute dismissed"),
-    claim: w("买家提交争议", "Dispute submitted"),
-    usage_rejected: w("拒收异常用量", "Usage rejected"),
-    create_paid_key: w("创建 Key", "Key created"),
-    reveal_paid_key: w("查看 Key", "Key viewed"),
-    update_paid_key: w("修改 Key", "Key changed"),
-    rotate_paid_key: w("换新 Key", "Key replaced"),
-    revoke_paid_key: w("撤销 Key", "Key revoked"),
-  };
-}
-function keyText(w: Words, o: Order) {
-  return o.keyId === "web" ? w("网页体验", "Web preview") : o.keyLabel || w("已删除的 Key", "Removed key");
-}
-function net(o: Order, seller: boolean) {
-  return money(BigInt(o.paidUnits) - (seller ? BigInt(o.feeUnits) : 0n));
-}
+
 /** The seller's two pages: what is listed, and what it earned. */
 export function SellingTabs({ earnings, choose }: { earnings: boolean; choose: (earnings: boolean) => void }) {
   const w = useWords();
@@ -208,6 +90,21 @@ export function SellingTabs({ earnings, choose }: { earnings: boolean; choose: (
     </div>
   );
 }
+
+const FILTERS = { id: "", model: "", key: "", status: "", seller: "", reason: "" };
+const FLAGS = ["shortfall", "mismatch", "claimed"] as const;
+type Flag = (typeof FLAGS)[number];
+
+/** Typing settles for a moment before it becomes a request. */
+function useSettled<T>(value: T, ms = 400) {
+  const [settled, set] = React.useState(value);
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => set(value), ms);
+    return () => window.clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
+
 export function Orders({
   mode,
   back,
@@ -228,9 +125,23 @@ export function Orders({
     labels = names(w);
   const admin = mode === "audit";
   const seller = mode === "earnings";
-  const [filters, setFilters] = React.useState(keyId ? "key=" + encodeURIComponent(keyId) : "");
-  const [draftKey, setDraftKey] = React.useState(keyId);
+  const [filters, setFilters] = React.useState({ ...FILTERS, key: keyId });
+  const [flags, setFlags] = React.useState<Flag[]>([]);
   const [offset, setOffset] = React.useState(0);
+  const change = (next: Partial<typeof FILTERS>) => {
+    setFilters((old) => ({ ...old, ...next }));
+    setOffset(0);
+  };
+  const typed = useSettled(JSON.stringify([filters.id, filters.seller, filters.reason].map((v) => v.trim())));
+  const query = React.useMemo(() => {
+    const [id, sellerId, reason] = JSON.parse(typed) as string[];
+    const p = new URLSearchParams();
+    const values = { ...filters, id, seller: sellerId, reason };
+    for (const [name, value] of Object.entries(values)) if (value) p.set(name, value);
+    for (const flag of flags) p.set(flag, "true");
+    return p.toString();
+  }, [filters, flags, typed]);
+  const filtered = flags.length > 0 || Object.values(filters).some((v) => v.trim());
   const [selected, setSelected] = React.useState(receipt);
   const select = (id: string) => {
     if (receipt && receipt !== id) dismissReceipt();
@@ -238,12 +149,17 @@ export function Orders({
   };
   const [op, act] = React.useState<Operation>();
   const res = useData<Ledger>(
-    (admin ? "admin/orders" : seller ? "me/earnings" : "me/orders") + "?offset=" + offset + "&" + filters,
+    (admin ? "admin/orders" : seller ? "me/earnings" : "me/orders") + "?offset=" + offset + "&" + query,
     version,
     30000,
   );
-  const data = res.data,
-    rows = data?.summary ?? [],
+  // The page stays in place while a new filter loads.
+  const [last, keep] = React.useState<Ledger>();
+  React.useEffect(() => {
+    if (res.data) keep(res.data);
+  }, [res.data]);
+  const data = res.data ?? (res.loading ? last : undefined);
+  const rows = data?.summary ?? [],
     listed = data?.items.find((o) => o.id === selected);
   // Keep the full ledger behind the dialog, even if the target is
   // older than the first page. Only ask for the signed-in buyer's order.
@@ -256,30 +172,51 @@ export function Orders({
   );
   const keys = useData<{ items: KeyInfo[] }>(admin || seller ? null : "me/keys", version);
   const order = listed ?? lookup.data?.items[0];
-  const metrics = [
-    ...(data?.wallet ? [[w("可用余额", "Available"), money(data.wallet.availableUnits)]] : []),
-    seller
-      ? [w("待到账", "Pending"), money(sum(rows, "pendingUnits"))]
-      : [w("在途冻结", "Held for orders"), money(sum(rows, "heldUnits"))],
-    [seller ? w("今日净收益", "Net today") : w("今日实付", "Paid today"), money(sum(rows, "todayUnits"))],
-    [seller ? w("本月净收益", "Net this month") : w("本月实付", "Paid this month"), money(sum(rows, "monthUnits"))],
-    ...(admin || seller ? [[w("累计短收", "Total shortfall"), money(sum(rows, "shortfallUnits"))]] : []),
-    ...((admin || seller) && sum(rows, "disputedUnits") > 0n
-      ? [[w("收益冻结", "Payout on hold"), money(sum(rows, "disputedUnits"))]]
-      : []),
-  ];
+  const today = rows.reduce((n, r) => n + r.todayRequests, 0) + w(" 次请求", " requests");
+  const disputed = sum(rows, "disputedUnits");
+  const short = sum(rows, "shortfallUnits");
+  const series = React.useMemo(() => seriesOf(data?.summary ?? []), [data?.summary]);
+  const days = React.useMemo(
+    () => (data?.day === undefined ? undefined : trend(data.daily ?? [], data.day, series)),
+    [data?.daily, data?.day, series],
+  );
+  const models = [...new Set(rows.map((r) => r.model))].sort((a, b) => modelName(a).localeCompare(modelName(b)));
+  const key = keys.data?.items.find((k) => k.id === filters.key);
+  const keyName = filters.key === "web" ? w("网页体验", "Web preview") : key?.label;
+  const hints: Record<Flag, [string, string]> = {
+    shortfall: [
+      w("短收", "Shortfall"),
+      w(
+        "实收低于应收。可在订单中查看未收金额。",
+        "The amount collected was less than the amount due. Open the order to see the difference.",
+      ),
+    ],
+    mismatch: [
+      w("账差", "Mismatch"),
+      w(
+        "订单已结算，但尚未通过对账或存在未关闭的账务异常。",
+        "A settled order has not passed reconciliation or has an open accounting issue.",
+      ),
+    ],
+    claimed: [
+      w("待处理争议", "Open dispute"),
+      w(
+        "买家已提交争议，尚未结案。可在风控页复核。",
+        "A buyer filed a dispute that is still open. Review it under Risk.",
+      ),
+    ],
+  };
   return (
-    <div className="grid min-w-0 gap-4">
+    <div className="grid min-w-0 gap-5">
       <div className="flex flex-wrap items-center gap-2">
         {back ? (
           <SellingTabs earnings choose={(earnings) => !earnings && back()} />
         ) : (
-          <h3 className={heading}>{admin ? w("全站订单", "All orders") : w("消费记录", "Spending")}</h3>
+          <h3 className={heading}>{admin ? w("全站概览", "Overview") : w("消费概览", "Overview")}</h3>
         )}
         <span className={"ml-auto " + muted}>UTC</span>
         <MarketRefreshButton busy={res.loading} onRefresh={refresh} />
       </div>
-      {admin ? <Scheduling version={version} /> : null}
       {res.error || lookup.error ? <Alert status="danger">{res.error || lookup.error}</Alert> : null}
       {keys.error && <Alert status="warning">{keys.error}</Alert>}
       {lookup.data && !order ? (
@@ -298,225 +235,217 @@ export function Orders({
       ) : null}
       {data ? (
         <>
-          {filters && (
-            <p className={muted}>
-              {admin
-                ? w("以下为全站汇总，筛选只影响订单列表。", "Site-wide totals. Filters only affect the order list.")
-                : w("以下为当前账号汇总，筛选只影响订单列表。", "Account totals. Filters only affect the order list.")}
-            </p>
-          )}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {metrics.map(([label, value]) => (
-              <div key={label} className={panel}>
-                <div className={muted}>{label}</div>
-                <div className="mt-1 break-all text-base font-semibold tabular-nums">{value}</div>
-              </div>
-            ))}
-          </div>
+          <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
+            <RentalStat
+              icon={Coins}
+              label={seller ? w("今日净收益", "Net today") : w("今日实付", "Paid today")}
+              value={money(sum(rows, "todayUnits"))}
+              hint={today}
+            />
+            <RentalStat
+              icon={CalendarDays}
+              label={seller ? w("本月净收益", "Net this month") : w("本月实付", "Paid this month")}
+              value={money(sum(rows, "monthUnits"))}
+            />
+            {seller ? (
+              <RentalStat
+                icon={Hourglass}
+                label={w("待到账", "Pending")}
+                value={money(sum(rows, "pendingUnits"))}
+                hint={w("成交 7 天后入钱包", "Paid after 7 days")}
+              />
+            ) : (
+              <RentalStat
+                icon={Hourglass}
+                label={w("在途冻结", "Held for orders")}
+                value={money(sum(rows, "heldUnits"))}
+                hint={w("进行中的请求", "Requests in progress")}
+              />
+            )}
+            {data.wallet ? (
+              <RentalStat icon={Wallet} label={w("可用余额", "Available")} value={money(data.wallet.availableUnits)} />
+            ) : (
+              <RentalStat
+                icon={CircleMinus}
+                label={w("累计短收", "Total shortfall")}
+                value={money(short)}
+                hint={w("买家余额不足未收", "Buyers ran out of balance")}
+              />
+            )}
+            {(admin || seller) && disputed > 0n ? (
+              <RentalStat icon={ShieldAlert} label={w("收益冻结", "Payout on hold")} value={money(disputed)} />
+            ) : null}
+          </dl>
+          {days && rows.length ? (
+            <UsageChart
+              days={days}
+              series={series}
+              model={filters.model}
+              choose={(model) => change({ model })}
+              label={seller ? w("近 30 天净收益", "Net income, 30 days") : w("近 30 天实付", "Paid, 30 days")}
+              note={filters.key ? "· " + (keyName ?? w("所选 Key", "selected key")) : undefined}
+            />
+          ) : null}
           {rows.length ? (
-            <details className={panel + " text-sm"}>
-              <summary className="cursor-pointer font-medium">
-                {w("按模型汇总", "By model")} · {rows.length}
-              </summary>
-              {rows.map((row) => (
-                <div
-                  className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-2"
-                  key={row.model + row.shareId}
-                >
-                  <span className="min-w-0 flex-1 break-all font-medium">
-                    {row.model}
-                    {row.shareId ? <small className={"block " + muted}>{row.shareId}</small> : null}
-                  </span>
-                  <span className={muted}>
-                    {w("今日", "Today")} {row.todayRequests} · {money(row.todayUnits)}
-                  </span>
-                  <span className={muted}>
-                    {w("本月", "Month")} {money(row.monthUnits)}
-                  </span>
-                  <span className={muted}>
-                    {w("成功 / 总请求", "Completed / total")} {row.successes}/{row.requests} ·{" "}
-                    {w("缓存命中", "Cache hit")}{" "}
-                    {row.inputs ? ((100 * row.cacheReads) / row.inputs).toFixed(1) + "%" : "—"}
-                  </span>
-                  {seller || admin ? (
-                    <span className={muted}>
-                      {w("首次成交", "First sale")} {date(row.firstSaleMs)} · {w("短收", "Shortfalls")} {row.shortfalls}{" "}
-                      · {money(row.shortfallUnits)}
-                    </span>
-                  ) : null}
-                  {admin ? (
-                    <span className={muted}>
-                      {w("停止 / 免费断开", "Stops / free disconnects")} {row.cancelled} / {row.dropped} ·{" "}
-                      {w("最早冻结", "Oldest hold")} {date(row.unsettledSince)}
-                    </span>
-                  ) : null}
-                </div>
-              ))}
-            </details>
+            <DetailRows>
+              <DetailDisclosure
+                icon={Table2}
+                title={w("按模型汇总", "By model")}
+                hint={rows.length + w(" 项 · 请求、成功率、缓存命中", " rows · requests, success, cache hits")}
+              >
+                <ModelTotals rows={rows} mode={mode} names={data.names} />
+              </DetailDisclosure>
+            </DetailRows>
           ) : null}
         </>
       ) : null}
-      <form
-        className="flex flex-wrap items-center gap-2"
-        onReset={() => {
-          setDraftKey("");
-          setFilters("");
-          setOffset(0);
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          const p = new URLSearchParams();
-          for (const [key, v] of new FormData(e.currentTarget)) if (String(v).trim()) p.set(key, String(v).trim());
-          setFilters(p.toString());
-          setOffset(0);
-          refresh();
-        }}
-      >
-        {Object.entries({
-          id: w("订单 ID", "Order ID"),
-          model: w("模型 ID", "Model ID"),
-          ...(admin ? { seller: w("卖家 ID", "Seller ID"), reason: w("故障码", "Reason code") } : {}),
-        }).map(([key, label]) => (
-          <input className={field + " w-36 flex-auto"} name={key} key={key} placeholder={label} aria-label={label} />
-        ))}
-        {!admin && !seller ? (
-          <select
-            className={field + " max-w-48"}
-            name="key"
-            aria-label="API Key"
-            value={draftKey}
-            onChange={(e) => setDraftKey(e.target.value)}
-          >
-            <option value="">{w("所有 Key", "All keys")}</option>
-            {draftKey && draftKey !== "web" && !keys.data?.items.some((k) => k.id === draftKey) ? (
-              <option value={draftKey}>
-                {keys.loading ? "…" : w("所选 Key 不在列表中", "Selected key is not listed")}
-              </option>
+      <section aria-labelledby="tm-orders" className="grid min-w-0 gap-3 border-t border-slate-200 pt-5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h3 id="tm-orders" className={heading + " mr-auto"}>
+            {admin ? w("全站订单", "All orders") : seller ? w("成交订单", "Sales") : w("消费记录", "Spending")}
+          </h3>
+          <div className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
+            <CompactSelect
+              className="max-sm:flex-1 max-sm:basis-[30%]"
+              ariaLabel={w("模型", "Model")}
+              value={filters.model}
+              onChange={(model) => change({ model })}
+              options={[
+                { value: "", label: w("所有模型", "All models") },
+                ...models.map((id) => ({ value: id, label: modelName(id) })),
+              ]}
+            />
+            {!admin && !seller ? (
+              <CompactSelect
+                className="max-sm:flex-1 max-sm:basis-[30%]"
+                ariaLabel="API Key"
+                value={filters.key}
+                onChange={(id) => change({ key: id })}
+                options={[
+                  { value: "", label: w("所有 Key", "All keys") },
+                  ...(filters.key && filters.key !== "web" && !key
+                    ? [
+                        {
+                          value: filters.key,
+                          label: keys.loading ? "…" : w("所选 Key 不在列表中", "Selected key is not listed"),
+                        },
+                      ]
+                    : []),
+                  ...(keys.data?.items.map((k) => ({ value: k.id, label: k.label + " …" + k.suffix })) ?? []),
+                  { value: "web", label: w("网页体验", "Web preview") },
+                ]}
+              />
             ) : null}
-            {keys.data?.items.map((k) => (
-              <option value={k.id} key={k.id}>
-                {k.label} …{k.suffix}
-              </option>
+            <CompactSelect
+              className="max-sm:flex-1 max-sm:basis-[30%]"
+              ariaLabel={w("状态", "Status")}
+              value={filters.status}
+              onChange={(status) => change({ status })}
+              options={[
+                { value: "", label: w("所有状态", "All statuses") },
+                ...STATUSES.map((s) => ({ value: s, label: labels[s] })),
+              ]}
+            />
+            {Object.entries({
+              id: w("订单 ID", "Order ID"),
+              ...(admin ? { seller: w("卖家 ID", "Seller ID"), reason: w("故障码", "Reason code") } : {}),
+            }).map(([name, label]) => (
+              <label
+                key={name}
+                className="flex h-9 min-w-0 items-center gap-1.5 rounded-lg border border-input bg-white px-2.5 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring max-sm:flex-1 max-sm:basis-full sm:w-36"
+              >
+                <Search aria-hidden className="size-3.5 shrink-0 text-slate-500" />
+                <input
+                  type="search"
+                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                  aria-label={label}
+                  placeholder={label}
+                  value={filters[name as keyof typeof FILTERS]}
+                  onChange={(e) => change({ [name]: e.target.value })}
+                />
+              </label>
             ))}
-            <option value="web">{w("网页体验", "Web preview")}</option>
-          </select>
+            {admin
+              ? FLAGS.map((flag) => (
+                  <span key={flag} className="inline-flex items-center gap-0.5">
+                    <button
+                      className={tab(flags.includes(flag))}
+                      aria-pressed={flags.includes(flag)}
+                      onClick={() => {
+                        setFlags(flags.includes(flag) ? flags.filter((f) => f !== flag) : [...flags, flag]);
+                        setOffset(0);
+                      }}
+                    >
+                      {hints[flag][0]}
+                    </button>
+                    <InfoHint label={hints[flag][0] + w("说明", " details")}>{hints[flag][1]}</InfoHint>
+                  </span>
+                ))
+              : null}
+            {filtered ? (
+              <Button
+                size="sm"
+                className="h-9"
+                variant="ghost"
+                onPress={() => {
+                  setFilters(FILTERS);
+                  setFlags([]);
+                  setOffset(0);
+                }}
+              >
+                {w("清空筛选", "Clear filters")}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        {data?.items.length ? (
+          <OrderTable
+            items={data.items}
+            mode={mode}
+            labels={labels}
+            names={data.names}
+            stale={!res.data}
+            select={select}
+          />
+        ) : data ? (
+          <Empty>
+            {filtered ? w("没有符合筛选条件的订单", "No orders match your filters") : w("暂无订单", "No orders")}
+          </Empty>
         ) : null}
-        <select className={field} name="status" aria-label={w("状态", "Status")}>
-          <option value="">{w("所有状态", "All statuses")}</option>
-          {[
-            "active",
-            "awaiting_usage",
-            "success",
-            "buyer_cancelled",
-            "interrupted",
-            "failed",
-            "pending",
-            "disputed",
-            "refunded",
-            "credited",
-          ].map((s) => (
-            <option value={s} key={s}>
-              {labels[s]}
-            </option>
-          ))}
-        </select>
-        {admin ? (
-          <>
-            {[
-              [
-                "shortfall",
-                w("短收", "Shortfall"),
-                w(
-                  "实收低于应收。可在订单中查看未收金额。",
-                  "The amount collected was less than the amount due. Open the order to see the difference.",
-                ),
-              ],
-              [
-                "mismatch",
-                w("账差", "Mismatch"),
-                w(
-                  "订单已结算，但尚未通过对账或存在未关闭的账务异常。",
-                  "A settled order has not passed reconciliation or has an open accounting issue.",
-                ),
-              ],
-              [
-                "claimed",
-                w("待处理争议", "Open dispute"),
-                w(
-                  "买家已提交争议，尚未结案。可在风控页复核。",
-                  "A buyer filed a dispute that is still open. Review it under Risk.",
-                ),
-              ],
-            ].map(([key, label, hint]) => (
-              <span className="inline-flex h-9 items-center gap-1" key={key}>
-                <label className="flex h-full cursor-pointer items-center gap-1 text-sm">
-                  <input type="checkbox" name={key} value="true" />
-                  {label}
-                </label>
-                <InfoHint label={label + w("说明", " details")}>{hint}</InfoHint>
-              </span>
-            ))}
-          </>
-        ) : null}
-        <Button size="sm" className="h-9" type="submit" variant="outline">
-          {w("筛选", "Filter")}
-        </Button>
-        {filters ? (
-          <Button size="sm" className="h-9" type="reset" variant="ghost">
-            {w("重置", "Reset")}
-          </Button>
-        ) : null}
-      </form>
-      {data?.items.length ? (
-        <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">
-          {data.items.map((o) => (
-            <button
-              className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              key={o.id}
-              onClick={() => select(o.id)}
+        {offset || data?.hasMore ? (
+          <div className="flex items-center justify-end gap-2">
+            <span className={"mr-1 tabular-nums " + muted}>
+              {w("第 ", "Page ")}
+              {offset / 50 + 1}
+              {w(" 页", "")}
+            </span>
+            <Button
+              size="sm"
+              className="h-9"
+              variant="outline"
+              isDisabled={offset === 0}
+              onPress={() => setOffset(offset - 50)}
             >
-              <span className="grid min-w-0 flex-1 gap-1">
-                <b className="truncate font-medium">
-                  {o.model} · {apiNames[o.api ?? "responses"]}
-                </b>
-                <span className={"truncate " + muted}>
-                  {date(o.startedMs)} · {!admin && !seller ? keyText(w, o) : o.id.slice(0, 8)}
-                </span>
-              </span>
-              <span className="grid shrink-0 justify-items-end gap-0.5">
-                <StatusChip tone={TONES[o.status] ?? "idle"}>{labels[o.status] ?? o.status}</StatusChip>
-                {o.claim ? (
-                  <small className="text-[11px] text-amber-800">{claimText(w, o.claim)}</small>
-                ) : o.payout && (seller || admin || o.payout === "refunded") ? (
-                  <small className="text-[11px] text-slate-600">{labels[o.payout]}</small>
-                ) : null}
-              </span>
-              <span className="max-w-[40%] break-all text-right font-medium tabular-nums">
-                {net(o, seller)}
-                {o.verified === 0 && o.settledMs ? (
-                  <small className="block text-rose-700">{w("账差", "Mismatch")}</small>
-                ) : null}
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-slate-500" />
-            </button>
-          ))}
-        </div>
-      ) : data ? (
-        <Empty>
-          {filters ? w("没有符合筛选条件的订单", "No orders match your filters") : w("暂无订单", "No orders")}
-        </Empty>
+              {w("上一页", "Previous")}
+            </Button>
+            <Button
+              size="sm"
+              className="h-9"
+              variant="outline"
+              isDisabled={!data?.hasMore}
+              onPress={() => setOffset(offset + 50)}
+            >
+              {w("下一页", "Next")}
+            </Button>
+          </div>
+        ) : null}
+      </section>
+      {admin ? (
+        <DetailRows>
+          <Scheduling version={version} />
+          {data?.events?.length ? <Changes events={data.events} labels={labels} names={data.names} /> : null}
+        </DetailRows>
       ) : null}
-      {offset || data?.hasMore ? (
-        <div className="flex justify-end gap-2">
-          <Button variant="outline" isDisabled={offset === 0} onPress={() => setOffset(offset - 50)}>
-            {w("上一页", "Previous")}
-          </Button>
-          <Button variant="outline" isDisabled={!data?.hasMore} onPress={() => setOffset(offset + 50)}>
-            {w("下一页", "Next")}
-          </Button>
-        </div>
-      ) : null}
-      {admin && data?.events?.length ? <Changes events={data.events} labels={labels} /> : null}
       {op ? (
         <OperationDialog
           op={op}
@@ -720,10 +649,7 @@ export function Details({
         ]
       : []),
     ...(!seller && !admin ? [["API Key", keyText(w, o)]] : []),
-    [
-      w("供应商", "Supplier"),
-      o.supplier ? providerName(o.supplier, w) : "",
-    ],
+    [w("供应商", "Supplier"), o.supplier ? providerName(o.supplier, w) : ""],
     [w("售价折扣", "Discount"), w("官方价", "list") + " × " + multiple(o.price.coefficientPpm)],
     ...(o.ceilingPpm ? [[w("本单最高倍率", "Order price cap"), "× " + multiple(o.ceilingPpm)]] : []),
     ...(o.lowestPpm && o.lowestPpm < o.price.coefficientPpm
@@ -780,7 +706,7 @@ export function Details({
   );
   return (
     <Dialog
-      title={o.model + " · " + apiNames[o.api ?? "responses"]}
+      title={modelName(o.model) + " · " + apiNames[o.api ?? "responses"]}
       subtitle={date(o.startedMs)}
       close={close}
       footer={
@@ -842,30 +768,6 @@ export function Details({
           ) : null}
         </Alert>
       ) : null}
-      {admin && o.reviewHistory?.length ? (
-        <details className="rounded-xl border border-slate-300 p-3 text-sm">
-          <summary className="cursor-pointer font-medium">
-            {w("复核记录", "Review history")} · {o.reviewHistory.length}
-          </summary>
-          <ol className="mt-2 divide-y divide-slate-200">
-            {o.reviewHistory.map(({ action, details, actor, at }, index) => {
-              const key = details.action ?? action;
-              const text = details.note ?? details.reason ?? details.disposition;
-              return (
-                <li key={index} className="grid gap-1 break-words py-2">
-                  <span>
-                    {labels[key] ?? key} {details.kind ? " · " + (labels[details.kind] ?? details.kind) : ""}
-                  </span>
-                  {text ? <span>{action === "usage_exception" ? (labels[text] ?? text) : text}</span> : null}
-                  <span className={muted}>
-                    {date(at)} · {actor}
-                  </span>
-                </li>
-              );
-            })}
-          </ol>
-        </details>
-      ) : null}
       {o.exception ? (
         <Alert status={o.exception.closedMs ? "success" : "warning"}>
           {labels[o.exception.reason] ?? o.exception.reason} ·{" "}
@@ -909,6 +811,31 @@ export function Details({
         </section>
       ) : null}
       <DetailRows>
+        {admin && o.reviewHistory?.length ? (
+          <DetailDisclosure
+            icon={History}
+            title={w("复核记录", "Review history")}
+            hint={o.reviewHistory.length + w(" 条", " entries")}
+          >
+            <ol className="divide-y divide-slate-200 text-sm">
+              {o.reviewHistory.map(({ action, details, actor, at }, index) => {
+                const key = details.action ?? action;
+                const text = details.note ?? details.reason ?? details.disposition;
+                return (
+                  <li key={index} className="grid gap-1 break-words py-2">
+                    <span>
+                      {labels[key] ?? key} {details.kind ? " · " + (labels[details.kind] ?? details.kind) : ""}
+                    </span>
+                    {text ? <span>{action === "usage_exception" ? (labels[text] ?? text) : text}</span> : null}
+                    <span className={muted}>
+                      {date(at)} · {actor}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          </DetailDisclosure>
+        ) : null}
         <DetailDisclosure
           icon={ReceiptText}
           title={w("计费明细", "Billing")}
@@ -1048,15 +975,21 @@ function Scheduling({ version }: { version: number }) {
   const [open, setOpen] = React.useState(false);
   const { data, loading, error } = useData<SchedulingStats>(open ? "admin/scheduling" : null, version);
   return (
-    <details className={panel + " text-sm"} onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary className="cursor-pointer font-medium">
-        {w("全站调度 · 过去 24 小时", "Market routing · last 24 hours")}
-        {data ? ` · ${data.orders} ${w("单", "orders")} · ${data.attempts} ${w("次尝试", "attempts")}` : null}
-      </summary>
-      {error ? <Alert status="danger">{error}</Alert> : null}
-      {loading && !data ? <p className={muted}>{w("正在汇总…", "Loading…")}</p> : null}
-      {data ? <SchedulingMetrics stats={data} /> : null}
-    </details>
+    <DetailDisclosure
+      icon={Route}
+      title={w("全站调度", "Market routing")}
+      hint={
+        w("过去 24 小时", "Last 24 hours") +
+        (data ? ` · ${data.orders} ${w("单", "orders")} · ${data.attempts} ${w("次尝试", "attempts")}` : "")
+      }
+      onToggle={setOpen}
+    >
+      <div className="text-sm">
+        {error ? <Alert status="danger">{error}</Alert> : null}
+        {loading && !data ? <p className={muted}>{w("正在汇总…", "Loading…")}</p> : null}
+        {data ? <SchedulingMetrics stats={data} /> : null}
+      </div>
+    </DetailDisclosure>
   );
 }
 
@@ -1121,23 +1054,48 @@ function SchedulingMetrics({ stats: s }: { stats: SchedulingStats }) {
   );
 }
 
-function Changes({ events, labels }: { events: NonNullable<Ledger["events"]>; labels: Record<string, string> }) {
+function Changes({
+  events,
+  labels,
+  names,
+}: {
+  events: NonNullable<Ledger["events"]>;
+  labels: Record<string, string>;
+  names?: Record<string, string>;
+}) {
   const w = useWords();
   return (
-    <details className={panel + " text-sm"}>
-      <summary className="cursor-pointer font-medium">
-        {w("操作记录", "Activity log")} · {events.length}
-      </summary>
-      {events.map((e, i) => (
-        <details key={i} className="mt-3 break-all border-t border-slate-200 pt-2">
-          <summary className="cursor-pointer">
-            {date(e.at)} · {labels[e.action] ?? e.action}
-            {e.action === "settings" ? "" : " · " + e.subject}
-          </summary>
-          <div className={muted}>{e.actor}</div>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(e.details, null, 2)}</pre>
-        </details>
-      ))}
-    </details>
+    <DetailDisclosure
+      icon={History}
+      title={w("操作记录", "Activity log")}
+      hint={w("最近 ", "Latest ") + events.length + w(" 条", "")}
+    >
+      <ul className="divide-y divide-slate-200 text-sm">
+        {events.map((e, i) => (
+          <li key={i}>
+            <details className="group/event">
+              <summary className="flex min-h-9 cursor-pointer list-none items-center gap-3 rounded-md py-1.5 outline-none hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                <span className="w-28 shrink-0 text-xs tabular-nums text-slate-600">{date(e.at)}</span>
+                <span className="shrink-0 font-medium text-slate-900">{labels[e.action] ?? e.action}</span>
+                <span className="min-w-0 flex-1 truncate text-xs text-slate-600">
+                  {e.action === "settings" ? "" : (names?.[e.subject] ?? e.subject)}
+                </span>
+                <ChevronRight
+                  aria-hidden
+                  className="size-4 shrink-0 text-slate-400 transition-transform group-open/event:rotate-90 motion-reduce:transition-none"
+                />
+              </summary>
+              <div className={"break-all pb-2 " + muted}>
+                {e.actor}
+                {e.action === "settings" ? "" : " · " + e.subject}
+                <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-2 text-xs">
+                  {JSON.stringify(e.details, null, 2)}
+                </pre>
+              </div>
+            </details>
+          </li>
+        ))}
+      </ul>
+    </DetailDisclosure>
   );
 }

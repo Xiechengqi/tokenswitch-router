@@ -16,7 +16,10 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::Datelike;
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+};
 use supply::{Product, Snapshot};
 
 const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(3);
@@ -710,6 +713,79 @@ pub(super) fn summary_tx(
         FROM totals GROUP BY model,share_id"),params![subject,day,month,role])
 }
 
+const CHART_DAYS: i64 = 30;
+
+/// Settled money per model and day for the chart, today included. Refunds
+/// count as nothing, as in the summary. A buyer may narrow it to one key.
+fn daily_tx(
+    c: &Connection,
+    role: &str,
+    uid: &str,
+    key: Option<&str>,
+    today: i64,
+) -> Result<Vec<Value>> {
+    let since = today - CHART_DAYS + 1;
+    let row = "json_object('day',day,'model',model,'requests',sum(requests),'units',cast(sum(units) AS TEXT))";
+    if let Some(key) = key {
+        return list(
+            c,
+            &format!(
+                "SELECT {row} FROM (SELECT settled_ms/86400000 AS day,model,1 AS requests,
+                iif(payout='refunded',0,paid_units) AS units FROM token_market_orders
+                WHERE buyer=?1 AND key_id=?2 AND settlement_seq IS NOT NULL AND settled_ms>=?3*86400000)
+                GROUP BY day,model ORDER BY day,model"
+            ),
+            params![uid, key, since],
+        );
+    }
+    let subject = if role == "admin" { "" } else { uid };
+    list(
+        c,
+        &format!(
+            "SELECT {row} FROM (SELECT settlement_day AS day,model,requests,gross-(?1='seller')*fee AS units
+            FROM token_market_daily WHERE audience=?1 AND subject=?2 AND settlement_day>=?3)
+            GROUP BY day,model ORDER BY day,model"
+        ),
+        params![role, subject, since],
+    )
+}
+
+/// Readable names for the raw ids in a ledger answer: a Share's subdomain, and
+/// for the Router owner the email behind a buyer or seller. A buyer gets none.
+fn labels_tx(c: &Connection, role: &str, data: &Value) -> Result<Value> {
+    let mut ids = BTreeSet::new();
+    for (list, fields) in [
+        ("items", &["shareId", "seller", "buyer"][..]),
+        ("summary", &["shareId"]),
+        ("blocks", &["subject"]),
+    ] {
+        for row in data[list].as_array().into_iter().flatten() {
+            ids.extend(fields.iter().filter_map(|f| row[f].as_str()));
+        }
+    }
+    let ids = json!(ids).to_string();
+    let mut found = serde_json::Map::new();
+    let mut add = |sql: &str| -> Result<()> {
+        for row in list(c, sql, params![ids])? {
+            if let (Some(id), Some(_)) = (row["id"].as_str(), row["name"].as_str()) {
+                found.insert(id.to_owned(), row["name"].clone());
+            }
+        }
+        Ok(())
+    };
+    if role != "buyer" {
+        add(
+            "SELECT json_object('id',share_id,'name',subdomain) FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
+        )?;
+    }
+    if role == "admin" {
+        add(
+            "SELECT json_object('id',id,'name',email_normalized) FROM users WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+    }
+    Ok(Value::Object(found))
+}
+
 async fn ledger(s: &ServerState, h: &HeaderMap, f: Filter, role: &str) -> Result<Json<Value>> {
     let admin = role == "admin";
     let u = reader(s, h, admin).await?;
@@ -836,6 +912,14 @@ fn ledger_tx(
        ELSE o.id IN (SELECT id FROM queue) END)
       AND (?13 IS NULL OR (coalesce(o.unlock_ms,o.started_ms),o.id)>(?13,?14))
       ORDER BY CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id LIMIT 51 OFFSET ?9");
+    // A seller never learns which key bought the request.
+    let key = f.key.filter(|_| role != "seller");
+    let daily = if reviewing {
+        Vec::new()
+    } else {
+        let key = key.as_deref().filter(|_| role == "buyer");
+        daily_tx(c, role, uid, key, day / 86400000)?
+    };
     let mut rows = if f.summary_only == Some(true) {
         Vec::new()
     } else {
@@ -853,8 +937,7 @@ fn ledger_tx(
                 admin && f.mismatch.unwrap_or(false),
                 f.offset.unwrap_or(0).clamp(0, 1_000_000),
                 f.claimed.unwrap_or(false),
-                // A seller never learns which key bought the request.
-                f.key.filter(|_| role != "seller"),
+                key,
                 reviewing,
                 f.cursor_ms.filter(|_| reviewing),
                 f.cursor_id,
@@ -900,7 +983,8 @@ fn ledger_tx(
         }
     }
     let summary = summary_tx(c, role, uid, day / 86400000, month / 86400000)?;
-    let mut data = json!({"items":rows,"hasMore":more,"summary":summary});
+    let mut data =
+        json!({"items":rows,"hasMore":more,"summary":summary,"daily":daily,"day":day/86400000});
     if role == "buyer" {
         data["claimSlots"] = json!(slots);
         data["wallet"] = json!(crate::market_wallet::wallet_snapshot_tx(c, uid)?)
@@ -935,6 +1019,7 @@ fn ledger_tx(
             |r| Ok(json!(r.get::<_, i64>(0)?)),
         )?;
     }
+    data["names"] = labels_tx(c, role, &data)?;
     Ok(data)
 }
 

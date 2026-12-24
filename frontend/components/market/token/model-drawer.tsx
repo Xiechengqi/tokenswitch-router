@@ -1,0 +1,637 @@
+"use client";
+
+import * as React from "react";
+import { Button, Drawer } from "@heroui/react";
+import { Calculator, Check, CirclePlay, Copy, KeyRound, ReceiptText, ShieldCheck, Wrench } from "lucide-react";
+import { VerificationBadge } from "@/components/common/market-verification";
+import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
+import { SegmentedControl } from "@/components/common/segmented-control";
+import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
+import { formatTokenMillions } from "@/lib/token-units";
+import { cn } from "@/lib/utils";
+import {
+  CopyValue,
+  date,
+  heading,
+  modelName,
+  muted,
+  Provider,
+  tab,
+  Tariff,
+  useWords,
+  type Api,
+  type Catalog,
+  type Model,
+  type Price,
+} from "./common";
+import { apiNames, samplePath, sampleRequest } from "./endpoints";
+import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
+import { estimate100M, priceBadge } from "./pricing";
+import { TrialPane } from "./trial";
+
+const DOTS: Record<OfferStatus, string> = {
+  ready: "bg-emerald-500",
+  busy: "bg-amber-500",
+  offline: "bg-slate-400",
+  unpriced: "bg-slate-400",
+  paused: "bg-slate-400",
+};
+
+export function useStatusNames(): Record<OfferStatus, string> {
+  const w = useWords();
+  return {
+    ready: w("可用", "Available"),
+    busy: w("繁忙", "Busy"),
+    offline: w("暂不可用", "Unavailable"),
+    unpriced: w("暂无报价", "No quote"),
+    paused: w("市场暂停", "Paused"),
+  };
+}
+
+export function StatusDot({ status }: { status: OfferStatus }) {
+  return <span aria-hidden className={"size-1.5 shrink-0 rounded-full " + DOTS[status]} />;
+}
+
+/** The discount as a buyer reads it, such as "1 折". */
+export function Discount({ ppm }: { ppm: number }) {
+  const w = useWords();
+  return (
+    <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-md bg-orange-100/70 px-1.5 py-0.5 text-xs font-semibold leading-4 tabular-nums text-orange-800">
+      {priceBadge(ppm, w)}
+    </span>
+  );
+}
+
+/** Estimated cost of 100M tokens now, and at list price when that is higher. */
+export function estimates(m: Model) {
+  if (!m.price?.rates["standard/base"]) return undefined;
+  const now = estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.total;
+  return {
+    now,
+    list: now && m.coefficientPpm < 1_000_000 ? estimate100M(m.price, 1_000_000, m.estimateMix)?.total : undefined,
+  };
+}
+
+/** Safe inside a button: the full explanation of a reviewed source sits in the drawer header. */
+export function Supplier({ id }: { id: string }) {
+  return (
+    <>
+      <Provider id={id} />
+      {id === "router_verified" ? <ShieldCheck aria-hidden className="ml-1 size-3.5 shrink-0 text-sky-700" /> : null}
+    </>
+  );
+}
+
+/** The token count above which the long-context price applies, such as `>272K`. */
+function longLabel(price: Price) {
+  const n = price.longContextThreshold;
+  if (n == null) return "";
+  return (price.longContextInclusive ? "≥" : ">") + (n % 1000 ? n.toLocaleString() : n / 1000 + "K");
+}
+
+type EstimateProps = { price: Price; ppm: number; mix: Model["estimateMix"] };
+
+export function CopyId({ id }: { id: string }) {
+  const w = useWords();
+  const [result, setResult] = React.useState<"copied" | "failed">();
+  React.useEffect(() => {
+    if (result !== "copied") return;
+    const timer = window.setTimeout(() => setResult(undefined), 2000);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+  return (
+    <>
+      <button
+        type="button"
+        className="relative z-10 -mt-1 -mb-2 -ml-1 inline-flex h-9 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1 text-left text-slate-600 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        aria-label={w("复制模型 ID", "Copy model ID") + " " + id}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(id);
+            setResult("copied");
+          } catch {
+            setResult("failed");
+          }
+        }}
+      >
+        <code className="truncate text-xs">{id}</code>
+        {result === "copied" ? (
+          <Check className="size-3.5 shrink-0 text-emerald-700" />
+        ) : (
+          <Copy className="size-3.5 shrink-0" />
+        )}
+      </button>
+      {result === "failed" ? (
+        <p role="alert" className="mt-2 text-xs text-amber-800">
+          {w("复制失败，请打开模型详情手动复制。", "Copy failed. Open model details to copy the ID manually.")}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** The last 24 hours, oldest first. */
+export function HourBars({ m, className }: { m: Model; className: string }) {
+  const w = useWords();
+  return (
+    <span
+      role="img"
+      aria-label={w("24 小时可用率", "24h availability") + " " + readyPercent(m)}
+      className={"flex min-w-0 gap-0.5 " + className}
+    >
+      {Array.from({ length: 24 }, (_, i) => {
+        const h = m.windows?.[i];
+        const windowLabel = w("距今 ", "") + (24 - i) + w(" 至 ", "–") + (23 - i) + w(" 小时", "h ago");
+        return (
+          <span
+            key={i}
+            title={
+              windowLabel +
+              " · " +
+              (h
+                ? w("可接单 ", "Ready ") +
+                  h.ready +
+                  w(" 分钟 · 全忙 ", " min · Busy ") +
+                  h.busy +
+                  w(" 分钟 · 无供给 ", " min · Offline ") +
+                  (h.samples - h.ready - h.busy) +
+                  w(" 分钟 · 采样 ", " min · Sampled ") +
+                  h.samples +
+                  "/60"
+                : w("未采样", "No samples"))
+            }
+            className="min-w-0 flex-1 overflow-hidden rounded-[3px] bg-slate-200"
+          >
+            {h ? (
+              <>
+                <span className="block bg-emerald-500" style={{ height: (100 * h.ready) / 60 + "%" }} />
+                <span className="block bg-amber-400" style={{ height: (100 * h.busy) / 60 + "%" }} />
+                <span
+                  className="block bg-rose-400"
+                  style={{ height: (100 * (h.samples - h.ready - h.busy)) / 60 + "%" }}
+                />
+              </>
+            ) : null}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function Availability({ m }: { m: Model }) {
+  const w = useWords();
+  const percent = (count: number) => (m.sampleMinutes ? ((100 * count) / m.sampleMinutes).toFixed(1) + "%" : "—");
+  return (
+    <div className="grid gap-2">
+      <p className="flex items-baseline justify-between gap-2 text-[13px] leading-5 text-slate-600">
+        <span>{w("24 小时可用率", "24h availability")}</span>
+        <span className="text-sm font-semibold tabular-nums text-slate-900">{readyPercent(m)}</span>
+      </p>
+      <HourBars m={m} className="h-6" />
+      <div className={"flex flex-wrap gap-x-3 gap-y-1 tabular-nums " + muted}>
+        <span>
+          {w("供给在线", "Online")} {percent(m.availableMinutes)}
+        </span>
+        <span>
+          {w("全忙", "Fully busy")} {percent(m.busyMinutes)}
+        </span>
+        <span>
+          {w("采样分钟", "Minutes sampled")} {m.sampleMinutes}/1440
+        </span>
+        <span className="basis-full">
+          {w(
+            "可用率为采样时间内可接单的比例。绿色可接单，黄色全忙，红色无供给，灰色未采样。",
+            "Availability is the share of sampled minutes ready to serve. Green means ready, amber busy, red offline and gray unsampled.",
+          )}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function EstimateDetails({ price, ppm, mix }: EstimateProps) {
+  const w = useWords();
+  const estimate = estimate100M(price, ppm, mix);
+  if (!estimate) {
+    return (
+      <p className={"px-3 py-3 " + muted}>
+        {w(
+          "计费单价不完整，暂无法估算每 1 亿 Token 的费用。",
+          "Some rates needed for the 100M token estimate are unavailable.",
+        )}
+      </p>
+    );
+  }
+  const { asOfMs, hitRate, outputShare, longShare, items } = estimate;
+  const labels = {
+    freshInput: w("普通输入", "Uncached input"),
+    cacheRead: w("缓存读取", "Cache read"),
+    cacheWrite5m: w("短期缓存写入", "Short cache write"),
+    cacheWrite1h: w("长期缓存写入", "Long cache write"),
+    cacheWriteUnknown: w("缓存写入（时长未知）", "Cache write (unknown TTL)"),
+    output: w("输出", "Output"),
+  };
+  const source = asOfMs ? w("近 7 天真实用量", "Last 7 days of usage") : w("默认估算", "Default estimate");
+  return (
+    <DetailDisclosure
+      icon={Calculator}
+      title={w("每 1 亿 Token 估价", "100M token estimate") + " · " + estimate.total}
+      hint={[
+        source,
+        w("输入缓存命中率 ", "Input cache hit rate ") + hitRate,
+        w("输出占比 ", "Output share ") + outputShare,
+      ].join(" · ")}
+    >
+      {asOfMs ? (
+        <p className={muted}>
+          {w("长上下文 Token 占比 ", "Long-context token share ") + longShare}
+          {" · " + w("统计至 ", "Through ") + date(asOfMs)}
+        </p>
+      ) : null}
+      <table className="w-full table-fixed text-left text-xs leading-6 tabular-nums text-slate-700 max-[360px]:text-[11px]">
+        <thead className="text-slate-500">
+          <tr>
+            <th className="w-[34%] font-normal">{w("计费项", "Item")}</th>
+            <th className="w-[38%] text-right font-normal">Tokens</th>
+            <th className="text-right font-normal">{w("费用", "Cost")}</th>
+          </tr>
+        </thead>
+        {(["base", "long"] as const).map((tier) => {
+          const rows = items.filter((item) => item.tier === tier);
+          return rows.length ? (
+            <tbody key={tier}>
+              {asOfMs ? (
+                <tr>
+                  <th scope="rowgroup" colSpan={3} className="border-t border-slate-200 font-medium text-slate-900">
+                    {tier === "base" ? w("常规", "Standard") : w("长上下文 ", "Long context ") + longLabel(price)}
+                  </th>
+                </tr>
+              ) : null}
+              {rows.map(({ field, tokens, amount, exact }) => (
+                <tr key={field}>
+                  <th scope="row" className="font-normal">
+                    {labels[field]}
+                  </th>
+                  <td className="break-all text-right">{formatTokenMillions(tokens, w("zh-CN", "en-US"))}</td>
+                  <td title={exact} className="break-all pl-1 text-right font-medium text-slate-900">
+                    {amount}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          ) : null;
+        })}
+      </table>
+      <p className={"mt-1 " + muted}>
+        {asOfMs
+          ? w(
+              "按该模型所有供应商的用量分布，以当前供应商的折后价重算。",
+              "Usage across all suppliers of this model is repriced at this supplier’s current rates.",
+            )
+          : w(
+              "暂无可用的历史样本，按常规档折后价估算，假设无缓存写入。",
+              "No usable history yet. Assumes standard rates after discount and no cache writes.",
+            )}
+        {items.some((item) => item.field === "cacheWriteUnknown")
+          ? w(
+              "写入时长未知时按所在档最高写入单价估算。",
+              " Unknown cache lifetimes use the highest write rate in that tier.",
+            )
+          : null}
+        {w("实际费用取决于每次请求的用量和档位。", " Actual charges depend on each request’s usage and tier.")}
+      </p>
+    </DetailDisclosure>
+  );
+}
+
+/** Name, discount, estimate and availability, aligned across suppliers. */
+const COLUMNS = "grid-cols-[minmax(0,1fr)_3.75rem_5rem_3.5rem] sm:grid-cols-[minmax(0,1fr)_5rem_7rem_5rem]";
+
+type Pane = "price" | "connect" | "try";
+
+/** One model, with its suppliers side by side. The list stays behind it. */
+export function ModelDrawer({
+  group,
+  supplier,
+  initialApi,
+  choose,
+  catalog,
+  low,
+  user,
+  intent,
+  remember,
+  recovery,
+  onSettled,
+  close,
+  openKeys,
+}: {
+  group: ModelGroup;
+  supplier: string;
+  initialApi?: Api;
+  choose: (offer: Model) => void;
+  catalog: Catalog;
+  low: boolean;
+  user?: string;
+  intent: string;
+  remember: (id: string, expected?: string) => void;
+  recovery: React.ReactNode;
+  onSettled: () => void;
+  close: () => void;
+  openKeys: (offer: Model) => void;
+}) {
+  const w = useWords();
+  const names = useStatusNames();
+  const [pane, setPane] = React.useState<Pane>("price");
+  const [tried, setTried] = React.useState(false);
+  const [api, setApi] = React.useState(initialApi);
+  const [prompt, setPrompt] = React.useState("");
+  const [running, setRunning] = React.useState(false);
+  const offer = group.offers.find((m) => m.supplier === supplier) ?? group.offers[0];
+  const endpoints = offer.endpoints ?? [offer];
+  // Stay on the chosen API while its supply comes and goes.
+  const m = { ...(endpoints.find((v) => v.api === api) ?? offer), endpoints };
+  React.useEffect(() => {
+    if (m.api && m.api !== api) setApi(m.api);
+  }, [m.api, api]);
+  const show = (next: Pane) => {
+    if (next === "try") setTried(true);
+    setPane(next);
+  };
+  const id = React.useId();
+  const apis =
+    endpoints.length > 1 ? (
+      <div role="group" aria-label="API" className="flex flex-wrap gap-1">
+        {endpoints.map((v) => (
+          <button
+            key={v.api}
+            className={tab(v.api === m.api) + " disabled:cursor-not-allowed disabled:opacity-60"}
+            aria-pressed={v.api === m.api}
+            disabled={running}
+            onClick={() => setApi(v.api)}
+          >
+            <StatusDot status={offerStatus(v, catalog.open)} />
+            {apiNames[v.api ?? "responses"]}
+          </button>
+        ))}
+      </div>
+    ) : null;
+  return (
+    <Drawer.Backdrop
+      isOpen
+      isDismissable={!prompt}
+      isKeyboardDismissDisabled={!!prompt}
+      onOpenChange={(open) => !open && close()}
+    >
+      <Drawer.Content placement="right">
+        <Drawer.Dialog
+          className={cn(
+            drawerDialogClassName,
+            "!w-full !max-w-none gap-0 !p-0 sm:!w-[min(680px,calc(100vw-4rem))] sm:rounded-l-2xl",
+          )}
+        >
+          <Drawer.CloseTrigger />
+          <Drawer.Header className="gap-0 px-4 pb-3 pt-4 sm:px-6 sm:pt-5">
+            <Drawer.Heading className="min-w-0 pr-12 text-xl font-semibold leading-7 tracking-tight [overflow-wrap:anywhere]">
+              {modelName(group.model)}
+            </Drawer.Heading>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
+              <CopyId id={group.model} />
+              {m.supplier === "router_verified" ? <VerificationBadge model={m.model} /> : null}
+            </div>
+          </Drawer.Header>
+          <Drawer.Body className="!m-0 grid min-w-0 auto-rows-max grid-cols-1 content-start gap-5 px-4 pb-6 pt-1 text-sm sm:px-6">
+            <section aria-label={w("供应商", "Suppliers")} className="grid min-w-0 gap-1.5">
+              <div className={"grid gap-x-2 px-3 " + COLUMNS}>
+                <h4 className={heading}>
+                  {w("供应商", "Suppliers")}
+                  {group.offers.length > 1 ? (
+                    <span className="ml-1.5 tabular-nums text-slate-400">{group.offers.length}</span>
+                  ) : null}
+                </h4>
+                <span className="text-right text-xs text-slate-500">{w("折扣", "Discount")}</span>
+                <span className="text-right text-xs text-slate-500">{w("每 1 亿 Token", "Per 100M")}</span>
+                <span className="text-right text-xs text-slate-500">{w("24h 可用", "24h up")}</span>
+              </div>
+              <div role="group" aria-label={w("选择供应商", "Choose a supplier")} className="grid gap-1.5">
+                {group.offers.map((v) => {
+                  const on = v.supplier === m.supplier;
+                  const status = offerStatus(v, catalog.open);
+                  const total = estimates(v);
+                  return (
+                    <button
+                      key={v.supplier}
+                      aria-pressed={on}
+                      disabled={running && !on}
+                      onClick={() => choose(v)}
+                      className={
+                        "grid min-h-12 items-center gap-x-2 rounded-xl border px-3 py-2 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 " +
+                        COLUMNS +
+                        (on ? " border-sky-300 bg-sky-50" : " border-slate-300 bg-white hover:bg-slate-50")
+                      }
+                    >
+                      <span className="grid min-w-0 gap-0.5">
+                        <span className="flex min-w-0 items-center text-[13px] font-medium text-slate-900">
+                          <Supplier id={v.supplier} />
+                        </span>
+                        <span className="flex items-center gap-1.5 text-[11px] leading-4 text-slate-600">
+                          <StatusDot status={status} />
+                          {names[status]}
+                        </span>
+                      </span>
+                      <span className="text-right">{v.price ? <Discount ppm={v.coefficientPpm} /> : "—"}</span>
+                      <span className="text-right text-sm font-semibold tabular-nums text-slate-900">
+                        {total?.now ?? "—"}
+                      </span>
+                      <span className="text-right tabular-nums text-slate-700">{readyPercent(v)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+            <SegmentedControl<Pane>
+              value={pane}
+              onChange={show}
+              ariaLabel={w("模型详情", "Model details")}
+              size="md"
+              fullWidth
+              items={[
+                { id: "price", label: w("价格", "Pricing") },
+                { id: "connect", label: w("接入", "Connect") },
+                { id: "try", label: w("体验", "Try") },
+              ]}
+            />
+            {pane === "price" ? (
+              <div role="tabpanel" aria-label={w("价格", "Pricing")} className="grid min-w-0 gap-5">
+                <Tariff price={m.price} ppm={m.coefficientPpm} compare />
+                <div className="grid gap-1 border-t border-slate-200 pt-4">
+                  <Availability m={m} />
+                  <p className={"flex justify-between " + muted}>
+                    <span>{w("24 小时成功率", "24h success")}</span>
+                    <span className="font-medium tabular-nums text-slate-900">
+                      {m.requests
+                        ? ((100 * m.successes) / m.requests).toFixed(1) + "% · " + m.successes + "/" + m.requests
+                        : w("暂无请求", "No requests")}
+                    </span>
+                  </p>
+                </div>
+                <DetailRows>
+                  {m.price?.rates["standard/base"] ? (
+                    <EstimateDetails price={m.price} ppm={m.coefficientPpm} mix={m.estimateMix} />
+                  ) : null}
+                  <DetailDisclosure
+                    icon={ReceiptText}
+                    title={w("怎么计费", "How charges work")}
+                    hint={w("失败免费，主动停止最多收 $0.10", "Failures are free. Stops cost at most $0.10.")}
+                  >
+                    <ul className={"grid list-disc gap-1 pl-4 " + muted}>
+                      <li>
+                        {w(
+                          "先选最低价的可用供应商，繁忙时可能换到更贵的，按实际接单方的价格收费。可在 Key 中限价或限定供应商。",
+                          "The cheapest available supplier serves first. If it is busy, a more expensive one may, at its own price. Set a cap or limit suppliers on your key.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "进行中的请求暂占钱包 $0.10，结束后按实际用量结算。",
+                          "A running request holds $0.10 in your wallet, then settles at actual usage.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "主动停止按输入和已收到的输出收费，最多 $0.10。断网时，回答未完整生成则免费。",
+                          "Stopping charges the input and the output you received, up to $0.10. A disconnect is free unless the answer was complete.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "重试时带上同一个 Idempotency-Key，避免重复扣款。",
+                          "Reuse the Idempotency-Key on retries to avoid paying twice.",
+                        )}
+                      </li>
+                    </ul>
+                  </DetailDisclosure>
+                </DetailRows>
+              </div>
+            ) : null}
+            {pane === "connect" ? (
+              <div role="tabpanel" aria-label={w("接入", "Connect")} className="grid min-w-0 gap-4">
+                {apis}
+                {catalog.baseUrl ? <CopyValue label={w("API 地址", "API address")} value={catalog.baseUrl} /> : null}
+                <Examples baseUrl={catalog.baseUrl} model={m.model} protocol={m.api} />
+                <DetailRows>
+                  <DetailDisclosure
+                    icon={Wrench}
+                    title={w("支持哪些请求", "What requests can do")}
+                    hint={w("文本、图片输入和你自己执行的工具", "Text, image input and tools you run")}
+                  >
+                    <ul className={"grid list-disc gap-1 pl-4 " + muted}>
+                      <li>
+                        {w(
+                          "图片须随请求内联发送（base64），不支持图片链接、文件、音频和视频。",
+                          "Send images inline as base64. Image links, files, audio and video are not supported.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "联网搜索、生成图片等托管工具会被移除，其余照常执行。",
+                          "Hosted tools such as web search and image generation are removed. The rest runs as usual.",
+                        )}
+                      </li>
+                      <li>
+                        {w(
+                          "每次请发送完整上下文，不支持 previous_response_id。",
+                          "Send the full context each time. previous_response_id is not supported.",
+                        )}
+                      </li>
+                    </ul>
+                  </DetailDisclosure>
+                </DetailRows>
+              </div>
+            ) : null}
+            {/* Kept once opened, so a look at the price does not drop a running request. */}
+            {tried ? (
+              <div
+                role="tabpanel"
+                aria-label={w("体验", "Try")}
+                hidden={pane !== "try"}
+                className={pane === "try" ? "grid min-w-0 gap-4" : undefined}
+              >
+                {apis}
+                <TrialPane
+                  key={m.supplier + "/" + m.api}
+                  m={m}
+                  open={catalog.open}
+                  user={user}
+                  low={low}
+                  prompt={prompt}
+                  setPrompt={setPrompt}
+                  intent={intent}
+                  remember={remember}
+                  recovery={recovery}
+                  onBusy={setRunning}
+                  onSettled={onSettled}
+                />
+              </div>
+            ) : null}
+          </Drawer.Body>
+          <Drawer.Footer className="!mt-0 gap-2 border-t border-slate-200 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+            {pane === "try" ? null : (
+              <Button className="h-11 max-sm:flex-1" variant="outline" onPress={() => show("try")}>
+                <CirclePlay className="size-4" />
+                {w("体验", "Try")}
+              </Button>
+            )}
+            <Button
+              className="h-11 max-sm:flex-1"
+              variant="primary"
+              isDisabled={!m.quote || !m.price || !catalog.baseUrl || running}
+              onPress={() => openKeys(m)}
+            >
+              <KeyRound className="size-4" />
+              {w("获取 API Key", "Get an API key")}
+            </Button>
+          </Drawer.Footer>
+        </Drawer.Dialog>
+      </Drawer.Content>
+    </Drawer.Backdrop>
+  );
+}
+
+export function Examples({
+  baseUrl,
+  model,
+  protocol = "responses",
+}: {
+  baseUrl: string;
+  model: string;
+  protocol?: Api;
+}) {
+  const w = useWords();
+  const body = JSON.stringify(sampleRequest(protocol, model, "Hello")).replaceAll("'", "'\\''");
+  const curl =
+    "curl -N '" +
+    baseUrl +
+    samplePath(protocol, model) +
+    "' -H \"Authorization: Bearer $TOKEN_MARKET_KEY\" -H 'Content-Type: application/json' -d '" +
+    body +
+    "'";
+  const codex = [
+    `model = ${JSON.stringify(model)}`,
+    'model_provider = "tokenswitch"',
+    "",
+    "[model_providers.tokenswitch]",
+    'name = "TokenSwitch"',
+    `base_url = ${JSON.stringify(baseUrl + "/v1")}`,
+    'env_key = "TOKEN_MARKET_KEY"',
+    'wire_api = "responses"',
+  ].join("\n");
+  return (
+    <div className="grid gap-3">
+      {protocol === "responses" && (
+        <CopyValue label={w("Codex 配置 ~/.codex/config.toml", "Codex ~/.codex/config.toml")} value={codex} />
+      )}
+      <CopyValue label={"curl · " + apiNames[protocol]} value={curl} />
+    </div>
+  );
+}

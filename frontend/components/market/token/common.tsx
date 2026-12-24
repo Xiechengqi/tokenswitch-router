@@ -22,7 +22,6 @@ export const field =
   "h-9 min-w-0 rounded-lg border border-input bg-white px-2.5 text-sm text-slate-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 export const heading = "shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-slate-500";
 export const cards = "grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4";
-export const panel = "min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm";
 export const muted = "text-xs leading-5 text-slate-600";
 export function tab(selected: boolean) {
   return (
@@ -302,6 +301,12 @@ export type SchedulingStats = {
   failures: { model: string; supplier: string; effect: string; reason: string; count: number }[];
 };
 export type Ledger = {
+  /** The last 30 days, by settlement day in UTC. */
+  daily?: import("./trend").DailyRow[];
+  /** Today, in days since 1970. */
+  day?: number;
+  /** What to call a Share, buyer or seller id, where the reader may know. */
+  names?: Record<string, string>;
   claimSlots?: number;
   review?: {
     count: number;
@@ -331,8 +336,30 @@ export const sum = (
 ) => rows.reduce((v, row) => v + BigInt(row[key]), 0n);
 export { multiple, parseMultiple, rate } from "./pricing";
 
-export function Tariff({ price, ppm, netBps = 10000 }: { price: Price | null; ppm: number; netBps?: number }) {
+export function Tariff({
+  price,
+  ppm,
+  netBps = 10000,
+  compare = false,
+}: {
+  price: Price | null;
+  ppm: number;
+  netBps?: number;
+  /** Strike through the list price in front of each discounted one. */
+  compare?: boolean;
+}) {
   const w = useWords();
+  const cell = (value: string | null) => (
+    <td className="text-right font-medium text-slate-900 [overflow-wrap:anywhere]">
+      {compare && value != null && ppm < 1_000_000 ? (
+        <s className="mr-1.5 font-normal text-slate-500 max-sm:block max-sm:mr-0 max-sm:text-[11px] max-sm:leading-4">
+          <span className="sr-only">{w("官方价 ", "List price ")}</span>
+          {rate(value, 1_000_000)}
+        </s>
+      ) : null}
+      {rate(value, ppm, netBps)}
+    </td>
+  );
   if (!price) return <p className={muted}>{w("标准价格暂缺", "Tariff unavailable")}</p>;
   const base = price.rates["standard/base"];
   const extended = price.rates["standard/long"];
@@ -357,14 +384,13 @@ export function Tariff({ price, ppm, netBps = 10000 }: { price: Price | null; pp
         <tbody>
           {rows.map(([key, label]) =>
             base[key] != null || extended?.[key] != null ? (
-              <tr key={key}>
+              <tr
+                key={key}
+                className={compare ? "border-t border-slate-200 text-sm leading-9 max-sm:leading-6" : undefined}
+              >
                 <td>{label}</td>
-                <td className="break-all text-right font-medium text-slate-900">{rate(base[key], ppm, netBps)}</td>
-                {extended ? (
-                  <td className="break-all text-right font-medium text-slate-900">
-                    {rate(extended[key], ppm, netBps)}
-                  </td>
-                ) : null}
+                {cell(base[key])}
+                {extended ? cell(extended[key]) : null}
               </tr>
             ) : null,
           )}
@@ -481,12 +507,7 @@ export function Dialog({
   footer?: React.ReactNode;
 }) {
   return (
-    <Modal.Backdrop
-      isOpen
-      isDismissable={!dirty}
-      isKeyboardDismissDisabled={dirty}
-      onOpenChange={(v) => !v && close()}
-    >
+    <Modal.Backdrop isOpen isDismissable={!dirty} isKeyboardDismissDisabled={dirty} onOpenChange={(v) => !v && close()}>
       <Modal.Container placement="center">
         <Modal.Dialog className="w-[min(570px,calc(100vw-2rem))] max-w-none bg-white">
           <Modal.CloseTrigger />
@@ -501,6 +522,21 @@ export function Dialog({
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
+  );
+}
+/** Rarely needed fields behind one line of text. */
+export function More({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <details className="group/more text-xs">
+      <summary className="inline-flex min-h-9 cursor-pointer list-none items-center gap-1 rounded-md pr-2 font-medium text-slate-700 outline-none hover:text-slate-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          aria-hidden
+          className="size-3.5 text-slate-500 transition-transform group-open/more:rotate-90 motion-reduce:transition-none"
+        />
+        {label}
+      </summary>
+      <div className="grid gap-2 pt-1">{children}</div>
+    </details>
   );
 }
 /** One sentence of risk. The rest opens on request. */
@@ -581,7 +617,11 @@ export function modelName(id: string) {
   if (version) return ["GPT-" + version, ...rest.split("-").filter(Boolean).map(word)].join(" ");
   if (!/^(claude|gemini)(-[a-z0-9.]+)+$/i.test(id)) return id;
   // claude-opus-4-5-20251101: a short number pair is a version, a long one a date.
-  return id.replace(/-(\d{1,2})-(\d{1,2})(?=-|$)/, "-$1.$2").split("-").map(word).join(" ");
+  return id
+    .replace(/-(\d{1,2})-(\d{1,2})(?=-|$)/, "-$1.$2")
+    .split("-")
+    .map(word)
+    .join(" ");
 }
 /** Logo and name, or the logo alone where the name stands next to it. */
 export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: boolean }) {
