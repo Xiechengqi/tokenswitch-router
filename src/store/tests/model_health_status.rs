@@ -1498,3 +1498,309 @@ fn server_logs_count_only_completed_successes() {
         1_005
     );
 }
+
+#[tokio::test]
+async fn retention_checks_displaced_probes_once_and_keeps_only_referenced_observations() {
+    let f = Fixture::new().await;
+    {
+        let conn = f.store.conn.lock().await;
+        // Exercise a history the size of the incident, plus one displaced
+        // observation and an orphan. A timing threshold would be host-dependent.
+        conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4202)
+             INSERT INTO share_model_probe_observations (
+                observation_id, installation_id, cycle_id, slot_start, capacity_pool_id,
+                app_type, api_type, provider_id, health_fingerprint, requested_model,
+                actual_model, status, outcome, latency_ms, checked_at, created_at
+             )
+             SELECT 'o-'||n,'health-installation','c-'||n,n*1800,'pool','codex','openai',
+                    'provider','fingerprint','model','model','success','success',1,n*1800,n*1800
+             FROM ids;
+             INSERT INTO share_model_health_slots (
+                share_id, slot_start, claim_token, claimed_at, app_type, api_type,
+                requested_model, source, updated_at, observation_id, superseded_observation_id
+             )
+             SELECT 'health-share',slot_start,'claim',slot_start,app_type,api_type,
+                    requested_model,'test',slot_start,observation_id,
+                    CASE WHEN slot_start=3600 THEN 'o-4201' END
+             FROM share_model_probe_observations WHERE slot_start<=4200*1800;",
+        )
+        .unwrap();
+        let plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {PRUNE_MODEL_OBSERVATIONS_SQL}"
+            ))
+            .unwrap()
+            .query_map(params![3600], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(!plan.contains("SCAN slots"), "{plan}");
+        assert!(
+            plan.contains("idx_share_model_health_slots_observation"),
+            "{plan}"
+        );
+        // The displaced ID list is independent of the outer observation.
+        // Only the indexed primary lookup may run once per observation.
+        assert!(plan.contains("LIST SUBQUERY"), "{plan}");
+        assert_eq!(plan.matches("CORRELATED").count(), 1, "{plan}");
+    }
+    assert_eq!(
+        f.store.prune_share_model_health_slots(3600).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        f.store.prune_share_model_health_slots(3600).await.unwrap(),
+        0
+    );
+    let conn = f.store.conn.lock().await;
+    let remaining = conn
+        .query_row(
+            "SELECT count(*),sum(observation_id IN ('o-1','o-4202')),sum(observation_id='o-4201')
+         FROM share_model_probe_observations",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(remaining, (4200, 0, 1));
+}
+
+#[tokio::test]
+async fn route_verdict_is_independent_of_the_successful_model_check_and_matches_direct_view() {
+    let start = (Utc::now().timestamp() - 11).div_euclid(1800) * 1800;
+    let f = Fixture::new_at(start).await;
+    f.push(0, "success").await;
+    let proxy = ProxyRegistry::default();
+    proxy
+        .set_route(
+            "health-sub".into(),
+            "127.0.0.1:1".into(),
+            None,
+            Some("health-share".into()),
+            None,
+            false,
+            -1,
+            None,
+        )
+        .await;
+    let cfg = test_config("route-health-projections");
+    use RouteHealthStatus::*;
+    for (status, reason, ready, count) in [
+        (Healthy, "probe_succeeded", true, 0),
+        (Unknown, "probe_router_busy", true, 0),
+        (Unknown, "probe_public_timeout", true, 1),
+        (Unhealthy, "probe_public_timeout", false, 2),
+        (Unhealthy, "probe_client_unreachable", false, 3),
+        (Unknown, "probe_busy", false, 0),
+        (Unknown, "probe_router_busy", false, 0),
+        (Healthy, "probe_succeeded", true, 0),
+    ] {
+        f.store
+            .record_share_route_health("health-share", status, reason, "epoch")
+            .await
+            .unwrap();
+        let dashboard = f
+            .store
+            .dashboard_snapshot(
+                &cfg,
+                &ServerGeo {
+                    lat: None,
+                    lon: None,
+                },
+                &proxy,
+                Some("owner@example.com"),
+            )
+            .await
+            .unwrap();
+        let direct = f
+            .store
+            .share_view_for_share_url(
+                "health-share",
+                &HashSet::from(["health-sub".into()]),
+                &HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dashboard.shares[0].recent_model_health_checks[0].status_code,
+            Some(200)
+        );
+        for share in [&dashboard.shares[0], &direct] {
+            let latest = share.route_health.as_ref().unwrap();
+            assert_eq!(latest.reason, reason);
+            assert_eq!(latest.status, status.as_str());
+            assert_eq!(latest.consecutive_failures, count);
+            let previous = (!ready && status == Unknown).then_some("probe_client_unreachable");
+            assert_eq!(latest.previous_failure_reason.as_deref(), previous);
+            assert_eq!(share.model_health_status.state, "healthy");
+            assert_eq!(share.service_readiness.ready, ready, "{reason}");
+            assert_eq!(share.health_checks.last().unwrap().is_healthy, ready);
+            if !ready {
+                let blocker = share.service_readiness.primary_blocker.as_ref().unwrap();
+                assert_eq!(blocker.code, "health_check_failed");
+                assert_eq!(blocker.current_value.as_deref(), previous.or(Some(reason)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_history_expires_failures_and_only_publishes_known_diagnostics() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let conn = store.conn.lock().await;
+    conn.execute_batch(
+        "INSERT INTO share_health_checks(share_id, checked_at, is_healthy, status, reason)
+         VALUES ('test', 1000, 0, 'unhealthy', 'probe_client_rejected'),
+                ('test', 1010, 0, 'unknown', 'private legacy details'),
+                ('test', 1610, 1, 'healthy', 'probe_succeeded')",
+    )
+    .unwrap();
+    let mut checks = list_health_checks(&conn, Some("test"), 1600).unwrap();
+    let check = checks.remove("test").unwrap();
+    assert_eq!(check.confirmed.len(), 1);
+    let latest = check.latest.unwrap();
+    assert_eq!(latest.reason, "unknown");
+    assert_eq!(
+        latest.previous_failure_reason.as_deref(),
+        Some("probe_client_rejected")
+    );
+    let mut expired = list_health_checks(&conn, None, 1601).unwrap();
+    let check = expired.remove("test").unwrap();
+    assert!(check.confirmed.is_empty());
+    assert_eq!(check.latest.unwrap().previous_failure_reason, None);
+    assert!(list_health_checks(&conn, None, 2211).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn share_probe_confirms_public_failure_on_the_same_transport_with_fresh_signatures() {
+    use crate::proxy::RouteKind;
+    use crate::share_route_probe::observe;
+    use RouteHealthStatus::*;
+    use axum::http::HeaderMap;
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+
+    let fixture = Fixture::new().await;
+    let proxy = Arc::new(ProxyRegistry::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = test_config("share-route-probe");
+    cfg.use_localhost = true;
+    cfg.tunnel_domain = format!("0.0.1:{}", addr.port());
+    let mut target = fixture
+        .store
+        .list_share_route_targets()
+        .await
+        .unwrap()
+        .remove(0);
+    target.subdomain = "127".into();
+    let rotate = || {
+        proxy.set_route_with_kind(
+            "127".into(),
+            addr.to_string(),
+            RouteKind::Share,
+            Some("health-installation".into()),
+            Some(Uuid::new_v4().to_string()),
+            Some("health-share".into()),
+            None,
+            false,
+            -1,
+            None,
+        )
+    };
+    rotate().await;
+    let public_status = Arc::new(AtomicU16::new(504));
+    let direct_status = Arc::new(AtomicU16::new(200));
+    let verified = Arc::new(AtomicBool::new(false));
+    let rechecking = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let nonces = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let app = Router::new().route(
+        "/_share-router/health",
+        axum::routing::get({
+            let seen = nonces.clone();
+            let public = public_status.clone();
+            let direct = direct_status.clone();
+            let verified = verified.clone();
+            let registry = proxy.clone();
+            let rechecking = rechecking.clone();
+            let release = release.clone();
+            move |h: HeaderMap| {
+                let nonce = h["x-ctl-nonce"].to_str().unwrap().to_owned();
+                assert!(seen.lock().unwrap().insert(nonce.clone()));
+                assert_eq!(h["x-ctl-installation-id"], "health-installation");
+                assert!(crate::ctl_client::verify_control_request_signature(
+                    "GET",
+                    "/_share-router/health",
+                    "control-health-installation",
+                    &[],
+                    h["x-ctl-timestamp-ms"].to_str().unwrap().parse().unwrap(),
+                    &nonce,
+                    h["x-ctl-signature"].to_str().unwrap(),
+                    Utc::now().timestamp_millis()
+                ));
+                let local = h.get("connection").is_some_and(|v| v == "close");
+                let code = if local { &direct } else { &public }.load(Ordering::Relaxed);
+                let verified = verified.load(Ordering::Relaxed);
+                let registry = registry.clone();
+                let rechecking = rechecking.clone();
+                let release = release.clone();
+                async move {
+                    if local && code == 502 {
+                        rechecking.notify_one();
+                        release.notified().await;
+                    }
+                    if verified && !local && code == 200 {
+                        let (route, _guard) = registry.share_probe_target("127").await.unwrap();
+                        route.record_probe_success();
+                    }
+                    StatusCode::from_u16(code).unwrap()
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let check = || observe(&fixture.store, &proxy, &cfg, &target);
+    assert_eq!(check().await, Some((Unknown, "probe_public_timeout")));
+    assert_eq!(check().await, Some((Unhealthy, "probe_public_timeout")));
+    rotate().await;
+    assert_eq!(check().await, Some((Unknown, "probe_public_timeout")));
+    public_status.store(429, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unknown, "probe_busy")));
+    public_status.store(200, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unknown, "probe_public_unverified")));
+    public_status.store(503, Ordering::Relaxed);
+    direct_status.store(403, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unhealthy, "probe_client_rejected")));
+    assert_eq!(nonces.lock().unwrap().len(), 11);
+    direct_status.store(504, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unhealthy, "probe_client_timeout")));
+    direct_status.store(200, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unknown, "probe_public_http_error")));
+    public_status.store(200, Ordering::Relaxed);
+    verified.store(true, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Healthy, "probe_succeeded")));
+    public_status.store(504, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unknown, "probe_public_timeout")));
+    assert_eq!(nonces.lock().unwrap().len(), 18);
+    direct_status.store(502, Ordering::Relaxed);
+    let (stale, _) = tokio::join!(check(), async {
+        tokio::time::timeout(StdDuration::from_secs(4), rechecking.notified())
+            .await
+            .unwrap();
+        rotate().await;
+        release.notify_one();
+    });
+    assert_eq!(stale, None);
+    direct_status.store(200, Ordering::Relaxed);
+    assert_eq!(check().await, Some((Unknown, "probe_public_timeout")));
+    assert!(proxy.inflight_by_share().await.is_empty());
+    task.abort();
+}

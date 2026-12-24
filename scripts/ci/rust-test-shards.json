@@ -39,6 +39,7 @@
     "user_notifications::tests": [],
     "alerting::store::tests": [],
     "model_health": [],
+    "share_route_probe::": [],
     "store::request_health::tests": [],
     "connection_live_health": [],
     "codex_image": [],

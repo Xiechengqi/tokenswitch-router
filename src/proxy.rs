@@ -124,6 +124,7 @@ struct RouteTransportState {
     inflight: AtomicUsize,
     idle: Notify,
     successful_probes: AtomicUsize,
+    public_probe_failed: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -368,10 +369,14 @@ impl RouteEntry {
     pub(crate) fn observe_web_capacity(&self, headers: &HeaderMap) {
         if let Some(target) = &self.web {
             target.observe(headers);
-            self.transport
-                .successful_probes
-                .fetch_add(1, Ordering::Release);
+            self.record_probe_success();
         }
+    }
+
+    pub(crate) fn record_probe_success(&self) {
+        self.transport
+            .successful_probes
+            .fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn begin_web_recheck(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
@@ -380,6 +385,13 @@ impl RouteEntry {
 
     pub(crate) fn probe_revision(&self) -> usize {
         self.transport.successful_probes.load(Ordering::Acquire)
+    }
+
+    // Scoped to this transport. A replacement never inherits a pending failure.
+    pub(crate) fn replace_public_probe_failure(&self, failed: bool) -> bool {
+        self.transport
+            .public_probe_failed
+            .swap(failed, Ordering::AcqRel)
     }
 
     pub(crate) async fn web_probe_slot(
@@ -2094,11 +2106,24 @@ impl ProxyRegistry {
             .cloned()
     }
 
-    pub(crate) async fn current_web_target(&self, route: &RouteEntry) -> bool {
-        self.current_web_transport(&route.subdomain, route).await
+    pub(crate) async fn share_probe_target(
+        &self,
+        subdomain: &str,
+    ) -> Option<(RouteEntry, impl Drop)> {
+        let routes = self.routes.read().await;
+        let route = routes
+            .get(subdomain)?
+            .active
+            .as_ref()
+            .filter(|r| r.is_share())?;
+        Some((route.clone(), route.acquire()))
     }
 
-    async fn current_web_transport(&self, physical: &str, route: &RouteEntry) -> bool {
+    pub(crate) async fn current_web_target(&self, route: &RouteEntry) -> bool {
+        self.current_transport(&route.subdomain, route).await
+    }
+
+    pub(crate) async fn current_transport(&self, physical: &str, route: &RouteEntry) -> bool {
         let routes = self.routes.read().await;
         routes
             .get(physical)
@@ -5394,7 +5419,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         };
         if !state
             .proxy
-            .current_web_transport(&physical_subdomain, &route)
+            .current_transport(&physical_subdomain, &route)
             .await
         {
             return reconnecting_response(None);
@@ -5956,7 +5981,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if web_permit.is_some()
         && !state
             .proxy
-            .current_web_transport(&physical_subdomain, &route)
+            .current_transport(&physical_subdomain, &route)
             .await
     {
         return reconnecting_response(None);
@@ -6608,6 +6633,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             route.observe_web_capacity(&response_headers);
         }
     } else if is_health_check_request {
+        if method == axum::http::Method::GET && status.is_success() {
+            route.record_probe_success();
+        }
         if status.is_success() || !probe_status_indicts_route(status) {
             state
                 .proxy

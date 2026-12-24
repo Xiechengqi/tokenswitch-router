@@ -1634,9 +1634,7 @@ export function ClientBoard({
             <Drawer.Body className="overflow-y-auto">
               {selectedShare ? (
                 <div className="grid gap-5">
-                  {!["online", "available"].includes(shareOperationalSummary(selectedShare).state) ? (
-                    <OperationalDiagnosis summary={shareOperationalSummary(selectedShare)} kind="share" />
-                  ) : null}
+                  <OperationalDiagnosis summary={shareOperationalSummary(selectedShare)} kind="share" routeHealth={selectedShare.routeHealth} />
                   <DrawerSection label={t("dashboard.providers")}>
                     <ShareProvidersPanel share={selectedShare} />
                   </DrawerSection>

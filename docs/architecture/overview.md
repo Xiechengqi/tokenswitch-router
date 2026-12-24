@@ -412,10 +412,11 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `cleanup` | 300s（`TOKENSWITCH_ROUTER_CLEANUP_INTERVAL_SECS`） | 过期数据清理 + 市场主机对账 |
 | `database sync` | 按配置 | 仅 Turso 模式：周期拉取远端 frame |
 | `Share request watchdog` | 10s | 释放超时未结束的 Share 请求占用 |
-| `route health probe` | 30s | 隧道连通性探测（`/_share-router/health`） |
+| `route health probe` | 30s | 签名检查公网连通性（`/_share-router/health`），Share 公网异常时再直连同一隧道复核 |
 | `Share runtime refresh` | 5min | share 运行时快照刷新 |
 | `Share catalog refresh` | 30s | 维护最近一小时内被读取过、且所属 Share 在线的 Claude／Codex／Gemini 模型目录缓存 |
 | `Share model health` | 30s 唤醒 | 按 UTC 半小时槽领取并执行模型健康探测；槽内已有成功请求的 Share 不探测，已预热的 epoch 延后到槽开始 20 分钟后才领取（[请求验证](protocol.md#81-连通性与模型健康是两套信号)） |
+| `Share model health retention` | 启动后 15s，随后每小时 | 与路由检查错峰，清理过期槽位、探测记录和不再被引用的观测，保留 400 天历史和 7 天实时观测 |
 | `Share listing usage rollup` | 1h | 重建 Share 挂牌用量汇总 |
 | `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
 | `Share request log recovery` | 15s | 从在线 Client 补拉缺失的 Share 请求日志 |

@@ -450,7 +450,7 @@ export function ShareStatusCell({
       <ShareAvailabilityMetric share={share} inline />
       <div className={rowClass}>
         <span className="mono-label text-muted-foreground">
-          {t("dashboard.health")}
+          {t("dashboard.routeCheck")}
         </span>
         <HealthDots entries={share.healthChecks} />
       </div>

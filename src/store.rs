@@ -24,6 +24,22 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 const MARKET_APP_AVAILABILITY_FAILURE_TTL_SECS: i64 = 30 * 60;
+
+// Look up primary references by index. Collect non-null displaced probes
+// once, only if needed, so cleanup never rescans all slots per observation.
+const PRUNE_MODEL_OBSERVATIONS_SQL: &str = "
+    DELETE FROM share_model_probe_observations
+    WHERE slot_start < ?1
+       OR observation_id IS NULL
+       OR (NOT EXISTS (
+              SELECT 1 FROM share_model_health_slots slots
+              WHERE slots.observation_id = share_model_probe_observations.observation_id
+           )
+           AND observation_id NOT IN (
+              SELECT superseded_observation_id FROM share_model_health_slots
+              WHERE superseded_observation_id IS NOT NULL
+           ))";
+
 const INSTALLATION_UPGRADE_TASK_REPORT_ACTION: &str = "installation_upgrade_task_report_v1";
 const INSTALLATION_UPGRADE_TASK_MAX_LOGS: usize = 512;
 const INSTALLATION_UPGRADE_TASK_MAX_JSON_BYTES: usize = 512 * 1024;
@@ -558,7 +574,10 @@ fn share_operational_evaluation(
             unix_timestamp_rfc3339(health.checked_at),
             Some("share"),
             Some(&share.share_id),
-            None,
+            share
+                .route_health
+                .as_ref()
+                .and_then(confirmed_route_failure),
             None,
         ));
     }
@@ -9639,6 +9658,9 @@ impl AppStore {
             health_now,
             &model_health_status,
         )?;
+        let route_checks = list_health_checks(&conn, Some(share_id), health_now.timestamp())?
+            .remove(share_id)
+            .unwrap_or_default();
         let mut view = ShareView {
             market_verification: crate::token_market::admission::badges(
                 &conn,
@@ -9699,7 +9721,8 @@ impl AppStore {
             observed_minutes_24h: observed as usize,
             observation_coverage_24h: observation_coverage(observed as usize),
             recent_requests: Vec::new(),
-            health_checks: Vec::new(),
+            health_checks: route_checks.confirmed,
+            route_health: route_checks.latest,
             health_timeline: Vec::new(),
             recent_model_health_checks: Vec::new(),
             model_health: ShareModelHealthSummary::default(),
@@ -14000,7 +14023,7 @@ impl AppStore {
             denied,
             verification_badges,
             active_edits_by_share,
-            health_by_share,
+            mut health_by_share,
             health_timeline_by_share,
             availability_by_share,
             health_by_installation,
@@ -14064,7 +14087,7 @@ impl AppStore {
                     now.timestamp_millis(),
                 )?,
                 list_active_share_edits(&conn)?,
-                list_health_checks(&conn, 10)?,
+                list_health_checks(&conn, None, now.timestamp())?,
                 list_share_health_timeline_24h(&conn, now)?,
                 availability,
                 list_installation_health_checks(&conn, 10)?,
@@ -14283,10 +14306,7 @@ impl AppStore {
                     .get(&share.share_id)
                     .cloned()
                     .unwrap_or_default();
-                let health_checks = health_by_share
-                    .get(&share.share_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let route_checks = health_by_share.remove(&share.share_id).unwrap_or_default();
                 let health_timeline = health_timeline_by_share
                     .get(&share.share_id)
                     .cloned()
@@ -14427,7 +14447,8 @@ impl AppStore {
                     observed_minutes_24h,
                     observation_coverage_24h,
                     recent_requests,
-                    health_checks,
+                    health_checks: route_checks.confirmed,
+                    route_health: route_checks.latest,
                     health_timeline,
                     recent_model_health_checks,
                     model_health,
@@ -17143,22 +17164,12 @@ impl AppStore {
             .map_err(|error| {
                 AppError::Internal(format!("prune Share model health slots failed: {error}"))
             })?;
-        conn.execute(
-            "DELETE FROM share_model_probe_observations
-             WHERE slot_start < ?1
-                OR NOT EXISTS(
-                    SELECT 1 FROM share_model_health_slots slots
-                    WHERE slots.observation_id = share_model_probe_observations.observation_id
-                       OR slots.superseded_observation_id
-                          = share_model_probe_observations.observation_id
-                )",
-            params![before],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!(
-                "prune Share model probe observations failed: {error}"
-            ))
-        })?;
+        conn.execute(PRUNE_MODEL_OBSERVATIONS_SQL, params![before])
+            .map_err(|error| {
+                AppError::Internal(format!(
+                    "prune Share model probe observations failed: {error}"
+                ))
+            })?;
         conn.execute(
             "DELETE FROM share_model_probe_epochs
              WHERE ends_at_slot IS NOT NULL
@@ -28366,36 +28377,77 @@ fn prefer_share_request_log(
     candidate.request_id > existing.request_id
 }
 
+#[derive(Default)]
+struct RecentRouteChecks {
+    confirmed: Vec<HealthCheckEntry>,
+    latest: Option<crate::models::ShareRouteHealth>,
+}
+
+fn confirmed_route_failure(check: &crate::models::ShareRouteHealth) -> Option<String> {
+    match check.status.as_str() {
+        "unhealthy" => Some(check.reason.clone()),
+        "unknown" => check.previous_failure_reason.clone(),
+        _ => None,
+    }
+}
+
 fn list_health_checks(
     conn: &Connection,
-    minutes: usize,
-) -> Result<HashMap<String, Vec<HealthCheckEntry>>, AppError> {
-    let current_bucket = Utc::now().timestamp().div_euclid(60);
-    let cutoff = (current_bucket - (minutes as i64 - 1)) * 60;
+    only_share: Option<&str>,
+    now: i64,
+) -> Result<HashMap<String, RecentRouteChecks>, AppError> {
+    let cutoff = now - 10 * 60;
+    let (filter, args) = match only_share {
+        Some(id) => (" AND share_id = ?3", params![cutoff, now, id]),
+        None => ("", params![cutoff, now]),
+    };
     let mut stmt = conn
-        .prepare(
-            "SELECT share_id, checked_at, status
+        .prepare(&format!(
+            "SELECT share_id, checked_at, status, COALESCE(reason, '')
              FROM share_health_checks
-             WHERE checked_at >= ?1 AND status != 'unknown'
-             ORDER BY checked_at ASC",
-        )
+             WHERE checked_at BETWEEN ?1 AND ?2{filter}
+             ORDER BY checked_at ASC, id ASC"
+        ))
         .map_err(|e| AppError::Internal(format!("prepare health checks failed: {e}")))?;
     let rows = stmt
-        .query_map(params![cutoff], |row| {
+        .query_map(args, |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                HealthCheckEntry {
+                crate::models::ShareRouteHealth {
                     checked_at: row.get(1)?,
-                    is_healthy: row.get::<_, String>(2)? == "healthy",
+                    status: row.get(2)?,
+                    reason: crate::share_route_probe::display_reason(&row.get::<_, String>(3)?)
+                        .into(),
+                    consecutive_failures: 0,
+                    previous_failure_reason: None,
                 },
             ))
         })
         .map_err(|e| AppError::Internal(format!("query health checks failed: {e}")))?;
-    let mut map: HashMap<String, Vec<HealthCheckEntry>> = HashMap::new();
+    let mut map: HashMap<String, RecentRouteChecks> = HashMap::new();
     for row in rows {
-        let (share_id, entry) =
+        let (share_id, mut latest) =
             row.map_err(|e| AppError::Internal(format!("read health check row failed: {e}")))?;
-        map.entry(share_id).or_default().push(entry);
+        let checks = map.entry(share_id).or_default();
+        // Unknown observations are diagnostic only. Preserve the last confirmed
+        // verdict for readiness and the boolean history consumed by older UIs.
+        if latest.status != "unknown" {
+            checks.confirmed.push(HealthCheckEntry {
+                checked_at: latest.checked_at,
+                is_healthy: latest.status == "healthy",
+            });
+        }
+        if latest.status == "unhealthy" {
+            latest.consecutive_failures =
+                1 + checks.latest.as_ref().map_or(0, |r| r.consecutive_failures);
+        } else if latest.status == "unknown" {
+            latest.previous_failure_reason =
+                checks.latest.as_ref().and_then(confirmed_route_failure);
+            latest.consecutive_failures = usize::from(
+                crate::share_route_probe::public_path_failure(&latest.reason),
+            );
+        }
+        checks.latest = Some(latest);
     }
     Ok(map)
 }

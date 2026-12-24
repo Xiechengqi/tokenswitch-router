@@ -736,7 +736,7 @@ Router 经隧道拉取 share 侧运行时数据。Server 需实现:
 
 | 路径 | 用途 |
 |---|---|
-| `GET /_share-router/health` | 健康探测(`probe_tunnel_route_health`,`src/main.rs:1532`) |
+| `GET /_share-router/health` | Share 路由检查（`src/share_route_probe.rs`）和 Client Web 路由检查（`src/client_web_probe.rs`） |
 | `GET /_share-router/request-logs` | 请求日志拉取 |
 | `GET /_share-router/share-runtime` | share 运行时状态(额度、用量、模型健康) |
 | `GET /_share-router/model-catalog` | 已绑定 Share 的模型目录，签名覆盖完整查询串 |
@@ -749,6 +749,10 @@ Router 经隧道拉取 share 侧运行时数据。Server 需实现:
 ### 8.1 连通性与模型健康是两套信号
 
 Router 每 30 秒对 Share/Client 隧道调用一次 `GET /_share-router/health`。这只验证隧道和 Server HTTP 控制端点的**连通性**,结果进入 route/share health 时间线,不消耗模型请求,也不计入模型健康热力图。
+
+Share 的公网检查限时 5 秒，成功时还要确认当前转发连接收到签名请求的成功响应。公网超时、连接失败、响应异常或无法确认响应来源时，Router 使用新签名和 nonce 直连同一 SSH 转发，限时 2 秒。两次检查均失败才判定隧道异常。直连成功时，首次公网异常记为 `unknown` 待复核，同一连接连续两轮公网异常且直连成功才记为 `unhealthy`。公网成功后立即恢复。换代时丢弃旧连接在途结果，Share 检查不会主动摘除隧道。
+
+Router 读取凭据等待超过 1 秒、凭据不可用、回包迟到，或检查收到 204、400、409、413、422、429 时，本轮结果为 `unknown`。这类记录不计入在线率或观测覆盖率。控制台和 Share 详情的 `healthChecks` 只包含最近 10 分钟的已确认结果，服务可用性沿用其中最后一次结论。同期最新尝试另见 `routeHealth`，字段包括 Unix 秒 `checkedAt`、`status`、公开原因分类 `reason` 和窗口内连续失败数 `consecutiveFailures`。待复核的首次公网异常计为一次，其余未确认结果中断计数。若未确认期间仍有已确认的失败影响可用性，`previousFailureReason` 保留该次原因。卡片的账号颜色采用模型健康状态，侧栏的模型检查记录来自 `recentModelHealthChecks`，模型返回 HTTP 200 仅说明相应模型请求成功。
 
 模型健康按 UTC 半小时槽运行,每个完整监测日固定 48 槽。Router 的模型健康后台任务也每 30 秒唤醒,用于在启动、短暂故障或多实例接管后及时领取当前槽；`share_model_health_slots` 的 `(share_id, slot_start)` 主键和 claim token 保证同一 Share 每个半小时最多保留一个有效投影。目标先同步资格 epoch,实际轮到 installation 分块执行时才 claim；claim 会原子校验 epoch 仍覆盖当前槽,槽结束后不再领取排队目标。pending claim 超过 10 分钟后才允许接管,覆盖单批次 7 分钟总预算及持久化余量；`outcome=unobserved` 的控制面失败可在当前半小时内立即重新领取,真实 Provider `success`/`failure` 不可覆盖。每个活跃 Share 只选择一个已启用且携带可执行 `modelProbe` 的 App,优先级固定为:
 

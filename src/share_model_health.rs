@@ -291,10 +291,29 @@ pub async fn run_cycle(
     .collect::<Vec<_>>()
     .await;
 
-    store
-        .prune_share_model_health_slots(slot_start.saturating_sub(SLOT_RETENTION_DAYS * 86_400))
-        .await?;
     Ok(())
+}
+
+fn retention_interval() -> tokio::time::Interval {
+    // Start halfway between the 30s route probe ticks, including after restart.
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(3600),
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+pub(crate) async fn run_retention(store: AppStore) -> Result<()> {
+    let mut interval = retention_interval();
+    loop {
+        interval.tick().await;
+        let cutoff =
+            floor_slot(Utc::now().timestamp()).saturating_sub(SLOT_RETENTION_DAYS * 86_400);
+        if let Err(error) = store.prune_share_model_health_slots(cutoff).await {
+            tracing::warn!(%error, "Share model health retention failed");
+        }
+    }
 }
 
 async fn claim_prepared_targets(
@@ -1372,6 +1391,21 @@ mod tests {
         assert_eq!(floor_slot(1_787_529_599), 1_787_527_800);
         assert_eq!(floor_slot(1_787_529_600), 1_787_529_600);
         assert_eq!(MAX_CONCURRENT_INSTALLATION_BATCHES, 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retention_is_offset_from_route_probes_and_runs_hourly_without_catchup_bursts() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let mut interval = retention_interval();
+        assert_eq!(interval.tick().await - now, Duration::from_secs(15));
+        assert_eq!(interval.tick().await - now, Duration::from_secs(3615));
+        tokio::time::advance(Duration::from_secs(2 * 3600 + 1)).await;
+        interval.tick().await;
+        assert_eq!(
+            interval.tick().await - now,
+            Duration::from_secs(4 * 3600 + 15)
+        );
     }
 
     #[test]

@@ -97,6 +97,7 @@ mod share_market_termination;
 mod share_market_termination_contract;
 mod share_market_value_usage;
 mod share_model_health;
+mod share_route_probe;
 mod share_value_pricing;
 mod share_value_quotas;
 mod ssh;
@@ -676,11 +677,6 @@ async fn main() -> Result<()> {
         "route health probe",
         background_shutdown_rx.clone(),
         async move {
-            let client = reqwest::Client::builder()
-                .user_agent("tokenswitch-router/0.1 route-probe")
-                .timeout(Duration::from_secs(5))
-                .build()?;
-
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -693,7 +689,6 @@ async fn main() -> Result<()> {
                     &probe_metrics,
                     &probe_proxy,
                     &probe_config,
-                    &client,
                     reconnect_grace,
                     &router_epoch,
                 )
@@ -756,6 +751,11 @@ async fn main() -> Result<()> {
             #[allow(unreachable_code)]
             Ok::<_, anyhow::Error>(())
         },
+    );
+    let model_retention_task = spawn_background_task(
+        "Share model health retention",
+        background_shutdown_rx.clone(),
+        crate::share_model_health::run_retention(state.store.clone()),
     );
     let model_health_task = spawn_background_task(
         "Share model health",
@@ -1134,6 +1134,7 @@ async fn main() -> Result<()> {
         ("Share runtime refresh", runtime_task),
         ("Share catalog refresh", catalog_task),
         ("Share model health", model_health_task),
+        ("Share model health retention", model_retention_task),
         ("Share request log recovery", request_log_recovery_task),
         ("Share listing usage rollup", usage_rollup_task),
         ("Market Provider rank", market_provider_rank_task),
@@ -1388,7 +1389,6 @@ async fn run_route_health_probe_cycle(
     metrics: &MetricsRegistry,
     proxy: &ProxyRegistry,
     config: &Config,
-    client: &reqwest::Client,
     reconnect_grace: Duration,
     router_epoch: &str,
 ) -> Result<()> {
@@ -1399,7 +1399,10 @@ async fn run_route_health_probe_cycle(
             .map(|snapshot| snapshot.state)
         {
             Some(RouteAvailability::Active) => {
-                route_probe_observation(probe_share_route(store, config, client, &target).await)
+                let Some(result) = share_route_probe::observe(store, proxy, config, &target).await else {
+                    return; // The target rotated while this check was in flight.
+                };
+                result
             }
             Some(RouteAvailability::Reconnecting) => {
                 (RouteHealthStatus::Unknown, "route_reconnecting")
@@ -1530,77 +1533,6 @@ fn filter_registered_route_targets(
         .into_iter()
         .filter(|target| active.contains(&target.subdomain))
         .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TunnelRouteProbe {
-    Healthy,
-    Unhealthy,
-    Unavailable,
-}
-
-#[cfg(test)]
-fn active_route_is_healthy(probe: TunnelRouteProbe) -> bool {
-    matches!(probe, TunnelRouteProbe::Healthy)
-}
-
-fn route_probe_observation(probe: TunnelRouteProbe) -> (RouteHealthStatus, &'static str) {
-    match probe {
-        TunnelRouteProbe::Healthy => (RouteHealthStatus::Healthy, "probe_succeeded"),
-        TunnelRouteProbe::Unhealthy => (RouteHealthStatus::Unhealthy, "probe_failed"),
-        TunnelRouteProbe::Unavailable => (RouteHealthStatus::Unknown, "active_route_unprobeable"),
-    }
-}
-
-async fn probe_share_route(
-    store: &AppStore,
-    config: &Config,
-    client: &reqwest::Client,
-    target: &ShareRouteTarget,
-) -> TunnelRouteProbe {
-    probe_tunnel_route_health(
-        store,
-        config,
-        client,
-        &target.subdomain,
-        &target.installation_id,
-    )
-    .await
-}
-
-async fn probe_tunnel_route_health(
-    store: &AppStore,
-    config: &Config,
-    client: &reqwest::Client,
-    subdomain: &str,
-    installation_id: &str,
-) -> TunnelRouteProbe {
-    const PATH: &str = "/_share-router/health";
-    let control_secret = match store.installation_control_secret(installation_id).await {
-        Ok(Some(secret)) if !secret.trim().is_empty() => secret,
-        Ok(_) => return TunnelRouteProbe::Unavailable,
-        Err(err) => {
-            tracing::warn!(
-                installation_id,
-                subdomain,
-                "read control secret for route health probe failed: {err}"
-            );
-            return TunnelRouteProbe::Unhealthy;
-        }
-    };
-    let url = format!("{}{PATH}", config.tunnel_url(subdomain));
-    let request = crate::ctl_client::authorize_control_request(
-        client.get(&url).header("X-Share-Router-Probe", "1"),
-        "GET",
-        PATH,
-        installation_id,
-        &control_secret,
-        &[],
-    );
-    match request.send().await {
-        Ok(response) if response.status().is_success() => TunnelRouteProbe::Healthy,
-        Ok(_) | Err(_) => TunnelRouteProbe::Unhealthy,
-    }
 }
 
 async fn resolve_server_geo() -> ServerGeo {
@@ -1842,10 +1774,7 @@ fn check_database_compatibility(config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        TunnelRouteProbe, active_route_is_healthy, filter_registered_route_targets,
-        validate_runtime_config,
-    };
+    use super::{filter_registered_route_targets, validate_runtime_config};
     use crate::config::Config;
     use crate::store::ShareRouteTarget;
 
@@ -1882,13 +1811,6 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].share_id, "share-2");
         assert_eq!(filtered[0].subdomain, "bbb");
-    }
-
-    #[test]
-    fn active_route_without_probe_credentials_is_unknown() {
-        assert!(active_route_is_healthy(TunnelRouteProbe::Healthy));
-        assert!(!active_route_is_healthy(TunnelRouteProbe::Unavailable));
-        assert!(!active_route_is_healthy(TunnelRouteProbe::Unhealthy));
     }
 
     #[test]

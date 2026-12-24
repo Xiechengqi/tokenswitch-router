@@ -3,7 +3,7 @@
 import * as React from "react";
 import { AlertTriangle, CheckCircle2, CircleOff, Clock3, PauseCircle, RefreshCw } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import type { DashboardClient, OperationalReason, OperationalState, OperationalSummary, ShareServiceReadiness, ShareView } from "@/lib/types";
+import type { DashboardClient, OperationalReason, OperationalState, OperationalSummary, ShareRouteHealth, ShareServiceReadiness, ShareView } from "@/lib/types";
 import { formatDateTime, formatRelativeTime } from "@/lib/utils";
 
 export function shareIsEnabled(share: ShareView) {
@@ -59,9 +59,17 @@ function fallbackShareSummary(share: ShareView): OperationalSummary {
   if (share.canManage && share.activeEdit?.status === "pending") {
     return { state: "degraded", primaryReason: { code: "edit_pending", severity: "warning", entityType: "share", entityId: share.shareId, startedAt: share.activeEdit.updatedAt }, additionalReasonCount: 0 };
   }
-  const latestHealth = share.healthChecks?.at(-1);
-  if (latestHealth && !latestHealth.isHealthy) {
-    return { state: "degraded", primaryReason: { code: "health_check_failed", severity: "warning", entityType: "share", entityId: share.shareId }, additionalReasonCount: 0 };
+  const check = share.routeHealth;
+  const failure = check?.status === "unhealthy" ? check.reason : check?.previousFailureReason;
+  if (failure || (check?.status !== "healthy" && share.healthChecks?.at(-1)?.isHealthy === false)) {
+    return {
+      state: "degraded",
+      primaryReason: {
+        code: "health_check_failed", severity: "warning", entityType: "share",
+        entityId: share.shareId, currentValue: failure,
+      },
+      additionalReasonCount: 0,
+    };
   }
   return { state: "online", additionalReasonCount: 0 };
 }
@@ -154,6 +162,46 @@ export function operationalStateLabel(state: OperationalState, t: ReturnType<typ
   return t("dashboard.disabled");
 }
 
+function routeReasonLabel(reason: string | undefined, t: ReturnType<typeof useLocaleText>["t"]) {
+  switch (reason) {
+    case "probe_public_timeout": return t("dashboard.routeCheck.publicTimeout");
+    case "probe_public_transport": return t("dashboard.routeCheck.publicTransport");
+    case "probe_public_http_error": return t("dashboard.routeCheck.publicHttp");
+    case "probe_public_unverified": return t("dashboard.routeCheck.publicUnverified");
+    case "probe_client_timeout": return t("dashboard.routeCheck.clientTimeout");
+    case "probe_client_unreachable": return t("dashboard.routeCheck.clientUnreachable");
+    case "probe_client_rejected": return t("dashboard.routeCheck.clientRejected");
+    case "probe_client_error": return t("dashboard.routeCheck.clientError");
+    case "probe_router_busy": return t("dashboard.routeCheck.routerBusy");
+    case "probe_router_error": return t("dashboard.routeCheck.routerError");
+    case "probe_late_response": return t("dashboard.routeCheck.late");
+    case "probe_busy": return t("dashboard.routeCheck.busy");
+    case "active_route_unprobeable": return t("dashboard.routeCheck.unavailable");
+    case "route_offline": return t("dashboard.reason.routeOffline");
+    case "route_reconnecting": return t("dashboard.reason.routeReconnecting");
+    default: return undefined;
+  }
+}
+
+export function routeCheckLabel(check: ShareRouteHealth, t: ReturnType<typeof useLocaleText>["t"]) {
+  if (check.status === "healthy") return t("dashboard.routeCheck.ok");
+  const reason = routeReasonLabel(check.reason, t);
+  if (check.status === "unhealthy") return reason || t("dashboard.reason.healthCheckFailed");
+  if (!reason) return t("dashboard.routeCheck.unconfirmed");
+  return check.consecutiveFailures > 0 ? `${reason} · ${t("dashboard.routeCheck.pending")}` : reason;
+}
+
+export function routeFailureLabel(reason: OperationalReason, check: ShareRouteHealth, t: ReturnType<typeof useLocaleText>["t"]) {
+  if (check.status === "unhealthy") return routeCheckLabel(check, t);
+  return [t("dashboard.routeCheck.previousFailure"), operationalReasonLabel(reason, t)].join(" · ");
+}
+
+export function routeFailureCount(check: ShareRouteHealth, t: ReturnType<typeof useLocaleText>["t"]) {
+  return check.status === "unhealthy" && check.consecutiveFailures > 0
+    ? t("dashboard.routeCheck.failures", { count: check.consecutiveFailures })
+    : null;
+}
+
 export function operationalReasonLabel(reason: OperationalReason | undefined, t: ReturnType<typeof useLocaleText>["t"]) {
   if (!reason) return t("dashboard.healthy");
   const current = reason.currentValue || "-";
@@ -161,7 +209,7 @@ export function operationalReasonLabel(reason: OperationalReason | undefined, t:
   switch (reason.code) {
     case "route_reconnecting": return t("dashboard.reason.routeReconnecting");
     case "route_offline": return t("dashboard.reason.routeOffline");
-    case "health_check_failed": return t("dashboard.reason.healthCheckFailed");
+    case "health_check_failed": return routeReasonLabel(reason.currentValue, t) || t("dashboard.reason.healthCheckFailed");
     case "no_online_shares": return t("dashboard.reason.noOnlineShares");
     case "partial_share_outage": return t("dashboard.reason.partialShareOutage", { current, total: threshold });
     case "parallel_capacity_full": return t("dashboard.reason.parallelFull", { current, total: threshold });
@@ -185,6 +233,7 @@ export function operationalReasonLabel(reason: OperationalReason | undefined, t:
 export function operationalImpactLabel(kind: "client" | "share", reason: OperationalReason | undefined, t: ReturnType<typeof useLocaleText>["t"]) {
   if (!reason) return t("dashboard.impact.none");
   if (reason.code === "route_reconnecting") return t("dashboard.impact.routeReconnecting");
+  if (reason.code === "health_check_failed" && kind === "share") return t("dashboard.routeCheck.impact");
   if (reason.code === "route_offline" || reason.code === "no_online_shares") return t("dashboard.impact.routeOffline");
   if (reason.code === "parallel_capacity_full") return t("dashboard.impact.capacityFull");
   if (reason.code === "provider_unavailable") return t("dashboard.impact.providerUnavailable");
@@ -245,31 +294,57 @@ export function OperationalStatusPill({ summary, className = "" }: { summary: Op
   return <span className={`inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold ${style} ${className}`}><Icon className="h-3 w-3" />{operationalStateLabel(state, t)}</span>;
 }
 
+function RouteCheckLine({ check, showReason }: { check: ShareRouteHealth; showReason: boolean }) {
+  const { locale, t } = useLocaleText();
+  const tone = check.status === "healthy" ? "text-emerald-700" : check.status === "unhealthy" ? "text-amber-800" : "text-slate-700";
+  const failures = routeFailureCount(check, t);
+  return (
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-slate-600">
+      <span className="font-medium">{t("dashboard.routeCheck.last")}</span>
+      {showReason ? <span className={tone}>{routeCheckLabel(check, t)}</span> : null}
+      {failures ? <span className="text-amber-800">{failures}</span> : null}
+      <span className="ml-auto tabular-nums">{formatDateTime(check.checkedAt * 1000, locale)}</span>
+    </div>
+  );
+}
+
 export function OperationalDiagnosis({
   summary,
   kind,
   removalAt,
+  routeHealth,
 }: {
   summary: OperationalSummary;
   kind: "client" | "share";
   removalAt?: string;
+  routeHealth?: ShareRouteHealth;
 }) {
   const { locale, t } = useLocaleText();
   const reason = summary.primaryReason;
+  if (kind === "share" && (summary.state === "online" || summary.state === "available")) {
+    return routeHealth ? <RouteCheckLine check={routeHealth} showReason /> : null;
+  }
+  const routeFailure = reason?.code === "health_check_failed" && routeHealth
+    ? routeFailureLabel(reason, routeHealth, t)
+    : undefined;
   return (
     <section className="grid gap-3 rounded-lg border bg-slate-50 p-3" aria-label={t("dashboard.diagnosis")}>
       <div className="flex items-center justify-between gap-3">
         <OperationalStatusPill summary={summary} />
-        {summary.changedAt ? <span className="text-[11px] text-muted-foreground">{t("dashboard.since")} {formatRelativeTime(summary.changedAt, locale)}</span> : null}
+        {summary.changedAt && !routeFailure ? <span className="text-[11px] text-muted-foreground">{t("dashboard.since")} {formatRelativeTime(summary.changedAt, locale)}</span> : null}
+        {summary.changedAt && routeFailure && routeHealth?.status === "unknown" ? (
+          <span className="text-[11px] tabular-nums text-muted-foreground">{formatDateTime(summary.changedAt, locale)}</span>
+        ) : null}
       </div>
       <div className="grid gap-1">
-        <strong className="text-sm text-foreground">{operationalReasonLabel(reason, t)}</strong>
+        <strong className="text-sm text-foreground">{routeFailure || operationalReasonLabel(reason, t)}</strong>
         <span className="text-xs leading-5 text-muted-foreground">{operationalImpactLabel(kind, reason, t)}</span>
         {kind === "client" && summary.state === "offline" && removalAt ? (
           <ClientRemovalSchedule removalAt={removalAt} className="text-xs" />
         ) : null}
         {summary.additionalReasonCount > 0 ? <span className="text-[11px] font-medium text-amber-700">{t("dashboard.otherIssues", { count: summary.additionalReasonCount })}</span> : null}
       </div>
+      {routeHealth ? <RouteCheckLine check={routeHealth} showReason={!routeFailure || routeHealth.status !== "unhealthy"} /> : null}
     </section>
   );
 }

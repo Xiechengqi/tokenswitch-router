@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import {
+  OperationalDiagnosis,
+  operationalReasonLabel,
+  routeCheckLabel,
+  shareOperationalSummary,
+  shareServiceReadiness,
+} from "@/components/dashboard/operational-status";
+import { messages, type MessageKey } from "./i18n";
 import { modelHealthPresentation } from "./share-health";
 import { modelHealthTone, modelHealthTitle } from "@/components/dashboard/share-dashboard-utils";
 import { marketProviderStatusView } from "@/components/dashboard/share-market/market-utils";
@@ -11,6 +22,60 @@ function status(overrides: Partial<ShareModelHealthStatus> = {}): ShareModelHeal
     checkedAt: now / 1000 - 1, staleAt: now / 1000 + 3900,
     statusCode: 429, reasonCode: "upstream_rate_limited", recentResults: ["failed", "failed", "failed"], ...overrides };
 }
+
+test("a verified route failure and an HTTP 200 model check stay distinct in the Share drawer", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = {
+    shareStatus: "active", isOnline: true, shareId: "demo",
+    healthChecks: [{ checkedAt: now / 1000, isHealthy: false }],
+    routeHealth: { checkedAt: now / 1000, status: "unhealthy", reason: "probe_public_timeout", consecutiveFailures: 2 },
+    modelHealthStatus: status({ state: "healthy", statusCode: 200, reasonCode: "probe_succeeded" }),
+  } as ShareView;
+  const summary = shareOperationalSummary(share);
+  const zh = (key: MessageKey) => messages["zh-CN"][key];
+  assert.equal(summary.state, "degraded");
+  assert.equal(shareServiceReadiness(share).ready, false);
+  assert.match(operationalReasonLabel(summary.primaryReason, zh), /公网路由检查超时/);
+  assert.match(modelHealthTone(share).className, /bg-emerald-50/);
+  assert.match(modelHealthTitle(share), /HTTP 200/);
+  assert.equal(zh("dashboard.modelHealthChecks"), "模型健康检查");
+  const html = renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(OperationalDiagnosis, {
+      summary: { ...summary, changedAt: new Date(now).toISOString() }, kind: "share", routeHealth: share.routeHealth,
+    }),
+  }));
+  assert.match(html, /Public route timed out/);
+  assert.match(html, /Consecutive failures in 10 min · 2/);
+  assert.doesNotMatch(html, /Since/);
+  assert.match(html, /2026/);
+});
+
+test("inconclusive Share probes explain why without marking the model or route down", () => {
+  const zh = (key: MessageKey) => messages["zh-CN"][key];
+  const pending = { checkedAt: now / 1000, status: "unknown" as const, reason: "probe_public_transport", consecutiveFailures: 1 };
+  const share = { shareStatus: "active", isOnline: true, routeHealth: pending } as ShareView;
+  assert.equal(shareServiceReadiness(share).ready, true);
+  assert.match(routeCheckLabel(pending, zh), /Client 隧道可达.*待复核/);
+  assert.match(routeCheckLabel({ ...pending, consecutiveFailures: 0, reason: "probe_router_busy" }, zh), /Router 数据库繁忙/);
+  assert.equal(routeCheckLabel({ ...pending, reason: "future_code" }, zh), "路由检查结果未确认");
+  assert.equal(routeCheckLabel({ ...pending, status: "unhealthy", reason: "probe_failed" }, zh), "路由连通性检查失败");
+});
+
+test("a deferred check explains both the latest attempt and a prior confirmed outage", () => {
+  const routeHealth = {
+    checkedAt: now / 1000, status: "unknown" as const, reason: "probe_router_busy",
+    consecutiveFailures: 0, previousFailureReason: "probe_client_timeout",
+  };
+  const share = { shareStatus: "active", isOnline: true, routeHealth } as ShareView;
+  const summary = shareOperationalSummary(share);
+  assert.equal(shareServiceReadiness(share).ready, false);
+  const html = renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(OperationalDiagnosis, { summary, kind: "share", routeHealth }),
+  }));
+  assert.match(html, /Last confirmed failure · Client tunnel recheck timed out/);
+  assert.match(html, /Router database busy/);
+  assert.doesNotMatch(html, /Consecutive failures/);
+});
 
 test("authoritative health uses amber/red/green/gray and expires without a new response", () => {
   for (const [state, color] of [["degraded", "amber"], ["unavailable", "red"], ["healthy", "emerald"], ["unknown", "slate"]] as const) {

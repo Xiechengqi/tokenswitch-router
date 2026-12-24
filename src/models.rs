@@ -5112,6 +5112,9 @@ pub struct ShareView {
     pub observation_coverage_24h: f64,
     pub recent_requests: Vec<ShareRequestLogEntry>,
     pub health_checks: Vec<HealthCheckEntry>,
+    /// Latest route observation, including inconclusive probes omitted from health_checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_health: Option<ShareRouteHealth>,
     #[serde(default)]
     pub health_timeline: Vec<HealthTimelineBucket>,
     #[serde(default)]
@@ -5238,6 +5241,18 @@ pub struct ShareHeartbeatRequest {
 pub struct HealthCheckEntry {
     pub checked_at: i64,
     pub is_healthy: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRouteHealth {
+    pub checked_at: i64,
+    pub status: String,
+    pub reason: String,
+    pub consecutive_failures: usize,
+    /// A previous failure still governs readiness while this check is inconclusive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

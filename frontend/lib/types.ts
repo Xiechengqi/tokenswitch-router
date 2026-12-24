@@ -610,6 +610,7 @@ export type ShareView = {
   observationCoverage24h?: number;
   recentRequests?: ShareRequestLog[];
   healthChecks?: HealthCheckEntry[];
+  routeHealth?: ShareRouteHealth;
   healthTimeline?: HealthTimelineBucket[];
   recentModelHealthChecks?: ShareModelHealthCheck[];
   support?: ShareSupport;
@@ -1792,6 +1793,14 @@ export type ShareAppRuntimes = {
   cursor?: ShareUpstreamProvider;
   antigravity?: ShareUpstreamProvider;
   copilot?: ShareUpstreamProvider;
+};
+
+export type ShareRouteHealth = {
+  checkedAt: number;
+  status: "healthy" | "unhealthy" | "unknown";
+  reason: string;
+  consecutiveFailures: number;
+  previousFailureReason?: string;
 };
 
 export type HealthCheckEntry = {

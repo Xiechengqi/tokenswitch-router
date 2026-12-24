@@ -50,17 +50,17 @@ fn classify(status: StatusCode) -> Verdict {
     }
 }
 
-async fn send(
+pub(crate) async fn send_request(
     client: &Client,
     base: &str,
     installation: &str,
     secret: &str,
-    direct: Option<&RouteEntry>,
-) -> Verdict {
+    direct: bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let mut request = client
         .get(format!("{base}{PATH}"))
         .header("X-Share-Router-Probe", "1");
-    if direct.is_some() {
+    if direct {
         request = request
             .header("connection", "close")
             .timeout(Duration::from_secs(2));
@@ -74,7 +74,17 @@ async fn send(
         secret,
         &[],
     );
-    match request.send().await {
+    request.send().await
+}
+
+async fn send(
+    client: &Client,
+    base: &str,
+    installation: &str,
+    secret: &str,
+    direct: Option<&RouteEntry>,
+) -> Verdict {
+    match send_request(client, base, installation, secret, direct.is_some()).await {
         Ok(response) => {
             let verdict = classify(response.status());
             if verdict == Verdict::Success

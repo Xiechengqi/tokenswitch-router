@@ -16,6 +16,10 @@ import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   operationalReasonLabel,
+  operationalStateLabel,
+  routeCheckLabel,
+  routeFailureCount,
+  routeFailureLabel,
   shareOperationalSummary,
 } from "@/components/dashboard/operational-status";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
@@ -164,7 +168,9 @@ export const ShareCard = React.memo(function ShareCard({
     modelsTitle: actualModels,
     panelTitle: modelHealthTitle(share, undefined, locale),
     toneClassName: healthTone.className,
-    healthLabel: "detailLabel" in healthTone ? healthTone.detailLabel : undefined,
+    healthLabel: "detailLabel" in healthTone
+      ? healthTone.detailLabel || (healthTone.state === "healthy" ? healthTone.label : undefined)
+      : undefined,
   };
   const summary = shareOperationalSummary(share);
   const issue = summary.primaryReason
@@ -194,6 +200,18 @@ export const ShareCard = React.memo(function ShareCard({
   const related = focus.isRelated("share", share.shareId);
   const dimmed = !standalone && Boolean(focus.target) && !related;
   const unavailable = "state" in healthTone && healthTone.state === "unavailable";
+  const routeCheck = share.routeHealth;
+  const routeFailure = summary.primaryReason?.code === "health_check_failed" ? summary.primaryReason : undefined;
+  const showRouteCheck = routeCheck && (routeFailure || summary.state === "online");
+  const dotTitle = unavailable ? t("availability.now") : showRouteCheck
+    ? [
+        routeFailure && routeCheck.status === "unknown"
+          ? routeFailureLabel(routeFailure, routeCheck, t) : null,
+        routeCheckLabel(routeCheck, t),
+        routeFailureCount(routeCheck, t),
+        formatDateTime(routeCheck.checkedAt * 1000, locale),
+      ].filter(Boolean).join(" · ")
+    : issue || operationalStateLabel(summary.state, t);
   const stateTone =
     unavailable || summary.state === "offline"
       ? "border-rose-200"
@@ -211,7 +229,7 @@ export const ShareCard = React.memo(function ShareCard({
         ? "bg-sky-500"
         : summary.state === "degraded"
           ? "bg-amber-400"
-          : summary.state === "disabled"
+          : summary.state === "disabled" || (showRouteCheck && routeCheck.status === "unknown")
             ? "bg-slate-400"
             : "bg-emerald-500";
   const connectDisabled = summary.state === "disabled";
@@ -269,8 +287,10 @@ export const ShareCard = React.memo(function ShareCard({
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 basis-24 items-center gap-1.5">
               <span
+                role="img"
+                aria-label={dotTitle}
                 className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`}
-                title={unavailable ? t("availability.now") : issue || summary.state}
+                title={dotTitle}
               />
               <strong
                 className="min-w-0 truncate text-sm font-semibold text-foreground"
