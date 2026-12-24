@@ -653,7 +653,8 @@ pub(super) fn evaluate(
                 params![seller,id],|r|r.get::<_,bool>(0))?{return Ok("suspended")}
             if c.query_row("SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=?1 AND status='active' AND deleted_at IS NULL)
               OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=?1 AND status NOT IN ('released','grant_failed'))
-              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?{return Ok("rental")}
+              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?
+                || crate::share_daily::occupies_share_tx(c,id)?{return Ok("rental")}
             if !network.routes.contains_key(&s.subdomain) {
                 return Ok("offline");
             }

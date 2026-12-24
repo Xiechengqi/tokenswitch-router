@@ -1,0 +1,431 @@
+//! When a Share could not be used, for every provider alike.
+//!
+//! Two sources count, and either is enough: what the Client and the route
+//! check report, and what the Router itself saw happen to the requests of
+//! paying buyers. The second one needs no admission from the seller.
+use super::*;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex, RwLock},
+};
+
+/// The worker runs every 20 seconds. A longer silence means buyers could not
+/// get through this Router either.
+const GAP_MS: i64 = 2 * MINUTE_MS;
+const REQUESTS: &str = "requests_failing";
+
+/// Buyers whose requests count, by Share. Refreshed by the worker.
+static WATCHED: LazyLock<RwLock<HashMap<String, HashSet<String>>>> =
+    LazyLock::new(Default::default);
+static SEEN: LazyLock<Mutex<HashMap<String, Evidence>>> = LazyLock::new(Default::default);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Evidence {
+    /// Failures since the last success, oldest first. Once there are enough
+    /// of them inside the window the list stays as it is until something works.
+    failures: Vec<i64>,
+    success: i64,
+}
+impl Evidence {
+    fn failed(&mut self, at: i64, needed: usize, window: i64) {
+        if self.failures.len() < needed {
+            self.failures.retain(|earlier| at - earlier <= window);
+            self.failures.push(at);
+        }
+    }
+    fn worked(&mut self, at: i64) {
+        self.failures.clear();
+        self.success = self.success.max(at);
+    }
+    /// When the failing streak began, if there is one.
+    fn since(&self, needed: usize) -> Option<i64> {
+        (needed > 0 && self.failures.len() >= needed).then(|| self.failures[0])
+    }
+}
+
+/// Some(true) served, Some(false) the seller's side failed, None says nothing
+/// about the Share: the buyer's own limits, a bad request, a hang-up.
+fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bool> {
+    let code = code.unwrap_or_default().to_ascii_lowercase();
+    let buyers = code.starts_with("tokenswitch_user_")
+        || code.starts_with("capability")
+        || code.starts_with("share_capability")
+        || code.contains("content_policy")
+        || code.ends_with("_rejected")
+        || matches!(
+            code.as_str(),
+            "value_quota_exhausted"
+                | "value_quota_busy"
+                | "daily_model_not_priced"
+                | "market_price_unavailable"
+                | "price_unavailable"
+                | "unsupported_feature"
+                | "provider_requested_model_filtered"
+                | "tokenswitch_invalid_request"
+                | "tokenswitch_protocol_incompatible"
+                | "tokenswitch_forbidden"
+                | "tokenswitch_devin_model_access_denied"
+        );
+    if buyers
+        || matches!(
+            terminal,
+            Some("client_cancelled" | "client_error" | "interrupted")
+        )
+    {
+        return None;
+    }
+    if matches!(
+        terminal,
+        Some("timeout" | "upstream_error" | "transport_error" | "protocol_error")
+    ) {
+        return Some(false);
+    }
+    match status {
+        200..=299 => Some(true),
+        401 | 402 | 429 | 500..=599 => Some(false),
+        // Without a reason of its own this is the upstream refusing the account.
+        403 if code.is_empty() || code.contains("upstream") => Some(false),
+        _ => None,
+    }
+}
+
+static RULE: RwLock<(usize, i64)> = RwLock::new((3, 5 * MINUTE_MS));
+
+/// Called at the end of every model request. Costs one map lookup for
+/// requests nobody bought daily quota for.
+pub(crate) fn observe(
+    share: &str,
+    email: Option<&str>,
+    status: u16,
+    terminal: Option<&str>,
+    code: Option<&str>,
+) {
+    let Some(email) = email else { return };
+    let bought = WATCHED.read().is_ok_and(|watched| {
+        watched
+            .get(share)
+            .is_some_and(|buyers| buyers.contains(email))
+    });
+    if !bought {
+        return;
+    }
+    let Some(worked) = verdict(status, terminal, code) else {
+        return;
+    };
+    let (needed, window) = RULE.read().map_or((3, 5 * MINUTE_MS), |rule| *rule);
+    if let Ok(mut seen) = SEEN.lock() {
+        let evidence = seen.entry(share.to_owned()).or_default();
+        if worked {
+            evidence.worked(now());
+        } else {
+            evidence.failed(now(), needed, window);
+        }
+    }
+}
+
+pub(super) fn refresh(c: &Connection) -> Result<Vec<String>> {
+    let policy = policy(c)?;
+    if let Ok(mut rule) = RULE.write() {
+        *rule = (
+            usize::try_from(policy.outage_failures).unwrap_or(3),
+            policy.outage_minutes * MINUTE_MS,
+        );
+    }
+    let mut buyers: HashMap<String, HashSet<String>> = HashMap::new();
+    for (share, email) in rows(
+        c,
+        "SELECT share_id,buyer_email FROM share_daily_subscriptions WHERE kind='paid' AND status='active'",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )? {
+        buyers.entry(share).or_default().insert(email);
+    }
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.retain(|share, _| buyers.contains_key(share));
+    }
+    if let Ok(mut watched) = WATCHED.write() {
+        *watched = buyers;
+    }
+    // Sold days are judged to their end even after the last buyer has left.
+    rows(
+        c,
+        "SELECT share_id FROM share_daily_offers WHERE status!='closed'
+         UNION SELECT share_id FROM share_daily_subscriptions WHERE status!='ended'
+         UNION SELECT s.share_id FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+             WHERE l.status='active'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn evaluated_ms(c: &Connection, share: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT evaluated_ms FROM share_daily_watch WHERE share_id=?1",
+        params![share],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(0))
+}
+
+pub(super) fn open(c: &Connection, share: &str) -> Result<bool> {
+    exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL)",
+        params![share],
+    )
+}
+
+pub(super) fn spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
+    rows(
+        c,
+        "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1
+         AND (ended_ms IS NULL OR ended_ms>?2) ORDER BY started_ms",
+        params![share, since],
+        |r| {
+            Ok(Span {
+                from: r.get(0)?,
+                to: r.get(1)?,
+            })
+        },
+    )
+}
+
+pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
+    let app: Option<String> = c
+        .query_row(
+            "SELECT app_type FROM share_daily_offers WHERE share_id=?1 ORDER BY created_ms DESC LIMIT 1",
+            params![share],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(app) = app else { return Ok(()) };
+    let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
+    let reported = crate::share_market::daily::blocking_reason_tx(c, share, &app, at)?;
+    let probe: Option<i64> = c.query_row(
+        "SELECT MAX(last_success_at)*1000 FROM share_model_health_state WHERE share_id=?1",
+        params![share],
+        |r| r.get(0),
+    )?;
+    let needed = usize::try_from(policy(c)?.outage_failures).unwrap_or(3);
+    let evidence = SEEN
+        .lock()
+        .ok()
+        .and_then(|mut seen| {
+            let evidence = seen.get_mut(share)?;
+            if let (Some(last), Some(probe)) = (evidence.failures.last(), probe)
+                && probe > *last
+            {
+                evidence.worked(probe);
+            }
+            Some(evidence.clone())
+        })
+        .unwrap_or_default();
+    judge(
+        c,
+        share,
+        reported.as_deref(),
+        evidence.since(needed),
+        evidence.success.max(probe.unwrap_or(0)),
+        ts,
+    )
+}
+
+/// Moves the cursor to `ts` and opens or closes the one running outage.
+/// `failing_since` is the start of a streak of failed requests, `worked` the
+/// last time anything is known to have succeeded.
+fn judge(
+    c: &Connection,
+    share: &str,
+    reported: Option<&str>,
+    failing_since: Option<i64>,
+    worked: i64,
+    ts: i64,
+) -> Result<()> {
+    let seen = evaluated_ms(c, share)?;
+    if seen >= ts {
+        return Ok(());
+    }
+    let running: Option<(i64, String)> = c
+        .query_row(
+            "SELECT started_ms,reason FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL",
+            params![share],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let last_end: i64 = c.query_row(
+        "SELECT COALESCE(MAX(ended_ms),0) FROM share_daily_outages WHERE share_id=?1",
+        params![share],
+        |r| r.get(0),
+    )?;
+    let mut free_from = last_end;
+    if seen > 0 && ts - seen > GAP_MS && running.is_none() {
+        start(c, share, seen.max(last_end), Some(ts), "router_gap")?;
+        free_from = ts;
+    }
+    // A restarted Router has forgotten the requests but not the outage they
+    // proved. It lasts until something works again.
+    let still_failing = running
+        .as_ref()
+        .is_some_and(|(from, reason)| reason == REQUESTS && worked <= *from);
+    let since = match (reported, failing_since) {
+        (Some(_), Some(first)) => Some(first.min(ts)),
+        (None, Some(first)) => Some(first),
+        (Some(_), None) => Some(ts),
+        (None, None) => still_failing.then_some(ts),
+    };
+    match (since, &running) {
+        (Some(from), None) => {
+            let reason = reported.unwrap_or(REQUESTS);
+            start(c, share, from.max(free_from), None, reason)?;
+        }
+        (None, Some((from, _))) => {
+            c.execute(
+                "UPDATE share_daily_outages SET ended_ms=?3 WHERE share_id=?1 AND started_ms=?2",
+                params![share, from, ts],
+            )?;
+        }
+        _ => {}
+    }
+    c.execute(
+        "INSERT INTO share_daily_watch(share_id,evaluated_ms) VALUES(?1,?2)
+         ON CONFLICT(share_id) DO UPDATE SET evaluated_ms=excluded.evaluated_ms",
+        params![share, ts],
+    )?;
+    Ok(())
+}
+
+fn start(c: &Connection, share: &str, from: i64, to: Option<i64>, reason: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(share_id,started_ms) DO UPDATE SET ended_ms=excluded.ended_ms,reason=excluded.reason",
+        params![share, from, to, reason],
+    )?;
+    Ok(())
+}
+
+/// Thousandths of the last seven days the Share was usable, None while it has
+/// been watched for less than an hour.
+pub(super) fn uptime(
+    c: &Connection,
+    share: &str,
+    watched_since: i64,
+    ts: i64,
+) -> Result<Option<i64>> {
+    let from = watched_since.max(ts - WEEK_MS);
+    if ts - from < HOUR_MS {
+        return Ok(None);
+    }
+    let down = down_ms(&spans(c, share, from)?, from, ts);
+    Ok(Some(1000 - (down * 1000 + (ts - from) / 2) / (ts - from)))
+}
+
+/// Tells the buyer once that leaving is possible, and again after a recovery
+/// if it happens another time.
+pub(super) fn notice(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    let Some(clock) = settle::exit_view(c, &s, ts)? else {
+        return Ok(());
+    };
+    if clock.allowed() == s.exit_notice.is_some() {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET exit_notice_ms=?2 WHERE id=?1",
+        params![s.id, clock.allowed().then_some(ts)],
+    )?;
+    if !clock.allowed() {
+        return Ok(());
+    }
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_exit_available",
+        &s,
+        &ts.to_string(),
+        json!({"continuousMs": clock.continuous_ms, "weekMs": clock.week_ms}),
+        ts,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn judge_for_test(
+    c: &Connection,
+    share: &str,
+    reported: Option<&str>,
+    failing_since: Option<i64>,
+    worked: i64,
+    ts: i64,
+) {
+    judge(c, share, reported, failing_since, worked, ts).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_streak_needs_enough_failures_inside_the_window_and_no_success() {
+        let window = 5 * MINUTE_MS;
+        let mut seen = Evidence::default();
+        seen.failed(0, 3, window);
+        seen.failed(window + 1, 3, window);
+        seen.failed(window + 2, 3, window);
+        assert_eq!(seen.since(3), None, "the first failure is too old");
+        seen.failed(window + 3, 3, window);
+        assert_eq!(seen.since(3), Some(window + 1));
+        // Later failures do not move the start.
+        seen.failed(window * 9, 3, window);
+        assert_eq!(seen.since(3), Some(window + 1));
+        seen.worked(window * 10);
+        assert_eq!(seen.since(3), None);
+        assert_eq!(seen.success, window * 10);
+    }
+
+    #[test]
+    fn only_the_sellers_side_counts_as_a_failure() {
+        for (status, terminal, code, wanted) in [
+            (200, None, None, Some(true)),
+            (200, Some("completed"), None, Some(true)),
+            (200, Some("upstream_error"), None, Some(false)),
+            (200, Some("client_cancelled"), None, None),
+            (504, Some("timeout"), None, Some(false)),
+            (429, None, None, Some(false)),
+            (429, None, Some("value_quota_exhausted"), None),
+            (429, None, Some("VALUE_QUOTA_BUSY"), None),
+            (
+                429,
+                None,
+                Some("tokenswitch_user_concurrency_limit_exceeded"),
+                None,
+            ),
+            (
+                429,
+                None,
+                Some("tokenswitch_share_concurrency_limit_exceeded"),
+                Some(false),
+            ),
+            (401, None, None, Some(false)),
+            (402, None, None, Some(false)),
+            (403, None, None, Some(false)),
+            (403, None, Some("DAILY_MODEL_NOT_PRICED"), None),
+            (
+                403,
+                None,
+                Some("tokenswitch_devin_upstream_forbidden"),
+                Some(false),
+            ),
+            (400, None, None, None),
+            (413, None, None, None),
+            (499, Some("client_cancelled"), None, None),
+            (502, None, None, Some(false)),
+        ] {
+            assert_eq!(
+                verdict(status, terminal, code),
+                wanted,
+                "{status} {terminal:?} {code:?}"
+            );
+        }
+    }
+}

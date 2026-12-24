@@ -1116,6 +1116,8 @@ struct ShareLlmProxyMetricsGuard {
     health_store: HealthEvidenceStore,
     request_id: String,
     share_id: String,
+    /// Set when a signed-in user called the Share directly.
+    caller_email: Option<String>,
     subdomain: String,
     app_type: Option<String>,
     status: u16,
@@ -1238,6 +1240,13 @@ impl Drop for ShareLlmProxyMetricsGuard {
             self.terminal
         };
         let success = self.status < 400 && matches!(terminal, None | Some("completed" | "success"));
+        crate::share_daily::outage::observe(
+            &self.share_id,
+            self.caller_email.as_deref(),
+            self.status,
+            terminal,
+            self.failure_code.as_deref(),
+        );
         if success && (200..300).contains(&self.status) {
             let store = self.health_store.0.clone();
             let evidence = crate::store::request_health::RequestHealthEvidence {
@@ -1335,6 +1344,7 @@ fn share_llm_proxy_metrics_guard(
         health_store: HealthEvidenceStore(state.store.clone()),
         request_id,
         share_id,
+        caller_email: None,
         subdomain: route.subdomain.clone(),
         app_type,
         gateway_id,
@@ -6382,6 +6392,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             is_text_metric_request(&method, &path),
             share_permit.as_ref(),
         )
+        .map(|mut guard| {
+            guard.caller_email = api_user_email.clone();
+            guard
+        })
     } else {
         None
     };

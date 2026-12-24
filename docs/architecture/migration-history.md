@@ -323,3 +323,4 @@ separate and is not versioned here.
 | 0189 | `0189_token_market_listing.sql` | Per-API receiving rules and explicit seller listings |
 | 0190 | `0190_token_market_listing_edits.sql` | A replacement listing waits beside the live one until the Client answers |
 | 0191 | `0191_token_market_api_lists.sql` | Supplier rules become plain API lists. The fixed/passthrough choice is gone |
+| 0192 | `0192_share_daily_quota.sql` | Shares sold as daily USD quota: offers, subscriptions, prepaid lots, outages, daily settlements and claims. Rebuilds `share_control_operations` with a `product` column |

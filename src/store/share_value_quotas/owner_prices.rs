@@ -236,6 +236,38 @@ pub(crate) fn apply_owner_prices(
 fn shadowed_by(base: &PricingSnapshot, model_key: &str) -> bool {
     base.model(model_key).is_ok()
 }
+/// Models an installation can meter only because its owner priced them. Daily
+/// quota is sold in platform prices, so its Client refuses them for it.
+pub(super) struct OwnerPriced {
+    keys: Vec<String>,
+    base: Option<GlobalBase>,
+}
+impl OwnerPriced {
+    pub(super) fn read(conn: &Connection, installation: &str) -> Result<Self, AppError> {
+        let keys: Vec<String> = read_owner_prices(conn, installation)?
+            .into_iter()
+            .map(|price| price.model_key)
+            .collect();
+        let base = if keys.is_empty() {
+            None
+        } else {
+            GlobalBase::read_served(conn, installation)?
+        };
+        Ok(Self { keys, base })
+    }
+    /// Without the prices the platform has meanwhile taken over.
+    pub(super) async fn effective(self) -> Result<Vec<String>, AppError> {
+        let Some(base) = self.base else {
+            return Ok(self.keys);
+        };
+        let base = base.snapshot_off_runtime().await?;
+        Ok(self
+            .keys
+            .into_iter()
+            .filter(|key| !shadowed_by(&base, key))
+            .collect())
+    }
+}
 /// The display-side twin of [`apply_owner_prices`] for the usage breakdown.
 pub(crate) fn owner_model_price(key: &str, display_name: &str, rates: &OwnerRates) -> ModelPrice {
     let set = RateSet {

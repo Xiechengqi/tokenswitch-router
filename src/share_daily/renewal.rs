@@ -1,0 +1,436 @@
+//! The life of a subscription after its first payment: the renewal price, the
+//! end of a period, waiting for money or for a broken Share, and the end.
+use super::*;
+use crate::market_wallet;
+use control::Purpose;
+use orders::NewLot;
+
+/// The next price is fixed, and the buyer told, this long before the end.
+pub(super) const LOCK_MS: i64 = 72 * HOUR_MS;
+const FUND_MS: i64 = 24 * HOUR_MS;
+const OUTAGE_MS: i64 = 48 * HOUR_MS;
+/// Between two attempts to get a paused subscription running again.
+const RETRY_MS: i64 = 5 * MINUTE_MS;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_period(
+    c: &Connection,
+    s: &Sub,
+    seq: i64,
+    daily: i64,
+    rate: i64,
+    first: i64,
+    ts: i64,
+) -> Result<()> {
+    let min = offer(c, &s.offer)?.min.min(daily);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='active',current_daily_usd=?2,next_daily_usd=NULL,
+         locked_rate_milli=?3,period_min_usd=?4,period_seq=?5,period_first_day=?6,renewal_rate_milli=NULL,
+         renewal_confirmed=0,renewal_deadline_ms=NULL,exit_notice_ms=NULL,revision=revision+1,updated_ms=?7 WHERE id=?1",
+        params![s.id, daily, rate, min, seq, first, ts],
+    )?;
+    Ok(())
+}
+
+/// No more periods. Money of days already sold keeps settling on its own.
+pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()> {
+    if matches!(s.status.as_str(), "closing" | "ended") {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='closing',end_reason=?2,renewal_deadline_ms=NULL,
+         revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![s.id, reason, ts],
+    )?;
+    event(c, &s.id, ROUTER, "closing", json!({"reason": reason}), ts)?;
+    let closing = sub(c, &s.id)?;
+    control::revoke(c, &closing, ts)?;
+    if s.trial || s.status == "pending" {
+        return Ok(());
+    }
+    let detail = json!({"reason": reason});
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_ended",
+        s,
+        "end",
+        detail.clone(),
+        ts,
+    )?;
+    notify(
+        c,
+        "provider",
+        &s.seller,
+        "share_daily_ended",
+        s,
+        "end",
+        detail,
+        ts,
+    )
+}
+
+fn end_ms(s: &Sub) -> i64 {
+    s.period_end().unwrap_or(0) * DAY_MS
+}
+
+/// Fixes the price of the next period and tells the buyer what it will cost.
+pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    if s.status != "active" || s.trial || s.renewal_rate.is_some() || ts < end_ms(&s) - LOCK_MS {
+        return Ok(());
+    }
+    let o = offer(c, &s.offer)?;
+    if s.next() == 0 || s.declined || o.status == "closed" {
+        return Ok(());
+    }
+    let confirm = o.rate > s.locked_rate.unwrap_or(o.rate);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET renewal_rate_milli=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![s.id, o.rate, ts],
+    )?;
+    let amount = units(day_fee(s.next(), o.rate) * PERIOD_DAYS);
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "renewal_priced",
+        json!({"rateMilli": o.rate, "dailyUsd": s.next(), "confirm": confirm}),
+        ts,
+    )?;
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_renewal",
+        &s,
+        &s.seq.to_string(),
+        json!({"amountUnits": amount, "dailyUsd": s.next(), "confirm": confirm, "atMs": end_ms(&s)}),
+        ts,
+    )
+}
+
+/// Why there will be no next period, if so.
+fn refusal(s: &Sub, o: &Offer) -> Option<&'static str> {
+    if s.next() == 0 {
+        Some("cancelled")
+    } else if s.declined {
+        Some("seller_declined")
+    } else if o.status == "closed" {
+        Some("offer_closed")
+    } else if s.renewal_rate.unwrap_or(o.rate) > s.locked_rate.unwrap_or(o.rate) && !s.confirmed {
+        Some("price_not_confirmed")
+    } else {
+        None
+    }
+}
+
+/// The period is over: take the next one, wait, or end.
+pub(super) fn turn(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    if s.status != "active" || s.trial || ts < end_ms(&s) {
+        return Ok(());
+    }
+    // An expansion in flight is settled first; it takes minutes at most.
+    if open_lot(c, &s.id)?.is_some() {
+        return Ok(());
+    }
+    let o = offer(c, &s.offer)?;
+    if let Some(reason) = refusal(&s, &o) {
+        return close(c, &s, reason, ts);
+    }
+    let rate = s.renewal_rate.unwrap_or(o.rate);
+    let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
+    if outage::open(c, &s.share)? {
+        return pause(c, &s, "unavailable", OUTAGE_MS, amount, ts);
+    }
+    if !funded(c, &s, amount, ts)? {
+        return pause(c, &s, "balance", FUND_MS, amount, ts);
+    }
+    renew(c, &s, rate, amount, ts)
+}
+
+/// Balance that is short and balance that is frozen both mean: not now.
+fn funded(c: &Connection, s: &Sub, amount: i64, ts: i64) -> Result<bool> {
+    use crate::market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx, is_finance_hold};
+    match ensure_finance_scopes_safe_tx(
+        c,
+        &[
+            FinanceScope::User(&s.buyer),
+            FinanceScope::Provider(&s.seller),
+        ],
+    ) {
+        Err(error) if is_finance_hold(&error) => return Ok(false),
+        other => other?,
+    }
+    Ok(orders::funding(c, &s.buyer, amount, ts)?["shortfallUnits"] == "0")
+}
+
+/// Access is already there, so the money can be taken at once.
+fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()> {
+    let at = time(ts)?;
+    let terms = crate::market_commission::terms_at_tx(c, &at)?;
+    let (lot_id, seq, daily, first) = (id("sdl"), s.seq + 1, s.next(), day_of(ts));
+    let journal = market_wallet::debit_available_tx(
+        c,
+        &s.buyer,
+        amount,
+        "unfulfilled",
+        &lot_id,
+        "share_daily",
+        &lot_id,
+        "debit",
+        &at,
+    )?;
+    c.execute(
+        "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
+         rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,debit_journal_id,status,
+         applied_ms,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,'base',?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?15,?15)",
+        params![
+            lot_id,
+            s.id,
+            s.buyer,
+            s.seller,
+            seq,
+            daily,
+            rate,
+            first,
+            PERIOD_DAYS,
+            amount,
+            terms.rate_bps,
+            terms.policy_version,
+            format!("router:renew:{}:{seq}", s.id),
+            journal.id,
+            // The service never stopped, so the first day counts in full.
+            first * DAY_MS
+        ],
+    )?;
+    start_period(c, s, seq, daily, rate, first, ts)?;
+    if daily != s.current {
+        control::queue(c, s, Purpose::Resize, daily, None, ts)?;
+    }
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "renewed",
+        json!({"lotId": lot_id, "dailyUsd": daily, "rateMilli": rate, "amountUnits": units(amount)}),
+        ts,
+    )?;
+    let detail = json!({"renewed": true, "dailyUsd": daily, "amountUnits": units(amount)});
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_started",
+        s,
+        &lot_id,
+        detail.clone(),
+        ts,
+    )?;
+    notify(
+        c,
+        "provider",
+        &s.seller,
+        "share_daily_sold",
+        s,
+        &lot_id,
+        detail,
+        ts,
+    )
+}
+
+/// Unpaid time is not served. The quota stays reserved until the deadline.
+fn pause(c: &Connection, s: &Sub, reason: &str, wait: i64, amount: i64, ts: i64) -> Result<()> {
+    let deadline = ts + wait;
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='renewal_due',renewal_deadline_ms=?2,
+         renewal_rate_milli=COALESCE(renewal_rate_milli,(SELECT rate_milli FROM share_daily_offers WHERE id=offer_id)),
+         revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![s.id, deadline, ts],
+    )?;
+    control::revoke(c, &sub(c, &s.id)?, ts)?;
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "renewal_waiting",
+        json!({"reason": reason, "deadlineMs": deadline}),
+        ts,
+    )?;
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_paused",
+        s,
+        &s.seq.to_string(),
+        json!({"reason": reason, "deadlineMs": deadline, "amountUnits": units(amount)}),
+        ts,
+    )
+}
+
+/// One attempt to continue a paused subscription.
+pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    if s.status != "renewal_due" || open_lot(c, &s.id)?.is_some() {
+        return Ok(());
+    }
+    let o = offer(c, &s.offer)?;
+    if let Some(reason) = refusal(&s, &o) {
+        return close(c, &s, reason, ts);
+    }
+    let rate = s.renewal_rate.unwrap_or(o.rate);
+    let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
+    let down = outage::open(c, &s.share)?;
+    let ready = !down && funded(c, &s, amount, ts)?;
+    if !ready || recently_failed(c, &s.id, ts)? {
+        if s.deadline.is_some_and(|deadline| deadline <= ts) {
+            return close(c, &s, if down { "unavailable" } else { "balance" }, ts);
+        }
+        return Ok(());
+    }
+    let terms = crate::market_commission::terms_at_tx(c, &time(ts)?)?;
+    let tries: i64 = c.query_row(
+        "SELECT COUNT(*) FROM share_daily_lots WHERE subscription_id=?1",
+        params![s.id],
+        |r| r.get(0),
+    )?;
+    let lot = orders::reserve(
+        c,
+        NewLot {
+            sub: &s,
+            seq: s.seq + 1,
+            expand: false,
+            daily: s.next(),
+            rate,
+            first_day: day_of(ts),
+            days: PERIOD_DAYS,
+            bps: terms.rate_bps,
+            version: terms.policy_version,
+            key: &format!("router:resume:{}:{tries}", s.id),
+            quote: None,
+        },
+        false,
+        ts,
+    )?;
+    orders::begin(c, &s, &lot, ts)
+}
+
+fn recently_failed(c: &Connection, sub: &str, ts: i64) -> Result<bool> {
+    exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_lots WHERE subscription_id=?1 AND status='failed' AND updated_ms>?2)",
+        params![sub, ts - RETRY_MS],
+    )
+}
+
+/// The seller lets one buyer go at the end of the period, never earlier.
+pub(super) fn decline(c: &Connection, seller: &str, id: &str, on: bool, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    if s.seller != seller || s.trial {
+        return Err(missing("subscription"));
+    }
+    if s.status != "active" || ts >= end_ms(&s) - LOCK_MS {
+        return Err(conflict(
+            "DAILY_DECLINE_TOO_LATE",
+            "A renewal can be declined until 72 hours before the period ends",
+            json!({"deadlineMs": end_ms(&s) - LOCK_MS}),
+        ));
+    }
+    if s.declined == on {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET seller_declined=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![s.id, on, ts],
+    )?;
+    event(
+        c,
+        &s.id,
+        seller,
+        "renewal_declined",
+        json!({"declined": on}),
+        ts,
+    )?;
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_declined",
+        &s,
+        &format!("{}:{ts}", s.seq),
+        json!({"declined": on, "atMs": end_ms(&s)}),
+        ts,
+    )
+}
+
+/// Trials end by the clock or by their dollar, and trials the Client never
+/// confirmed are given back.
+pub(super) fn trial(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    let s = sub(c, id)?;
+    if !s.trial {
+        return Ok(());
+    }
+    match s.status.as_str() {
+        "pending" if ts - s.created >= 10 * MINUTE_MS => {
+            orders::trial_failed(c, &s, "client_silent", ts)
+        }
+        "active" if s.trial_ends.is_some_and(|end| end <= ts) => close(c, &s, "trial_over", ts),
+        "active" if usage::spent_trial(c, &s)? => close(c, &s, "trial_spent", ts),
+        _ => Ok(()),
+    }
+}
+
+/// Another machine took over this Client's address; its Shares are gone.
+pub(crate) fn retire_installation_tx(
+    c: &Connection,
+    installation: &str,
+    reason: &str,
+    ts: i64,
+) -> Result<()> {
+    let shares: Vec<String> = rows(
+        c,
+        "SELECT share_id FROM share_daily_offers WHERE installation_id=?1 AND status!='closed'
+         UNION SELECT share_id FROM share_daily_subscriptions WHERE installation_id=?1 AND status!='ended'",
+        params![installation],
+        |r| r.get(0),
+    )?;
+    for share in shares {
+        retire_share_tx(c, &share, reason, ts)?;
+    }
+    Ok(())
+}
+
+/// The Share is gone or belongs to someone else. Days the buyers paid for and
+/// will not get are refunded in full.
+pub(crate) fn retire_share_tx(c: &Connection, share: &str, reason: &str, ts: i64) -> Result<()> {
+    c.execute(
+        "UPDATE share_daily_offers SET status='closed',revision=revision+1,updated_ms=?2 WHERE share_id=?1 AND status!='closed'",
+        params![share, ts],
+    )?;
+    let live = rows(
+        c,
+        &format!(
+            "SELECT {SUB} FROM share_daily_subscriptions WHERE share_id=?1 AND status!='ended'"
+        ),
+        params![share],
+        sub_row,
+    )?;
+    for s in live {
+        if s.trial {
+            close(c, &s, reason, ts)?;
+        } else {
+            settle::stop(c, &s, reason, ts)?;
+        }
+        let s = sub(c, &s.id)?;
+        if let Some(lot) = open_lot(c, &s.id)? {
+            orders::fail(c, &s, &lot, reason, ts)?;
+        }
+        // Nobody is left to confirm a revocation, so none is waited for.
+        control::abandon(c, &s, reason, ts)?;
+    }
+    Ok(())
+}

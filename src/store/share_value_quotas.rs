@@ -193,6 +193,16 @@ pub(super) fn is_new_market_metering_scope(
         |r| r.get(0),
     )
     .map_err(db_error)
+    .and_then(|seat: bool| {
+        Ok(seat
+            || crate::share_daily::usage::new_scope_tx(
+                conn,
+                share_id,
+                previous_id,
+                next_id,
+                &next.email,
+            )?)
+    })
 }
 
 struct SettingsMeta {
@@ -392,6 +402,12 @@ enum ValueOperation {
     Active(AckPayload),
     Watermark(WatermarkPayload),
     Watermarks(Vec<Result<WatermarkPayload, RejectedWatermark>>),
+    DailyStatements(Vec<crate::share_daily::usage::Statement>),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DailyStatementsPayload {
+    items: Vec<crate::share_daily::usage::Statement>,
 }
 fn bad_payload(error: serde_json::Error) -> AppError {
     AppError::BadRequest(error.to_string())
@@ -448,6 +464,15 @@ fn parse_value_operation(
                     })
                     .collect(),
             ))
+        }
+        "share_daily_statements" => {
+            let items = DailyStatementsPayload::deserialize(payload)
+                .map_err(bad_payload)?
+                .items;
+            if items.is_empty() || items.len() > crate::share_daily::usage::MAX_STATEMENTS {
+                return Err(AppError::BadRequest("invalid daily statement batch".into()));
+            }
+            Ok(ValueOperation::DailyStatements(items))
         }
         _ => Err(AppError::BadRequest(
             "unsupported value quota action".into(),
@@ -510,6 +535,12 @@ enum ValueOutcome {
     Manifest {
         installation_id: String,
         raw: RawSettings,
+        owner_priced: Option<owner_prices::OwnerPriced>,
+    },
+    /// The installation already has the served revision.
+    Unchanged {
+        revision: String,
+        owner_priced: Option<owner_prices::OwnerPriced>,
     },
 }
 
@@ -824,6 +855,7 @@ impl AppStore {
                 | "share_value_pricing_active"
                 | "share_value_quota_watermark"
                 | "share_value_quota_watermarks"
+                | "share_daily_statements"
         ) {
             return Err(AppError::BadRequest(
                 "unsupported value quota action".into(),
@@ -878,9 +910,10 @@ impl AppStore {
             ValueOutcome::Manifest {
                 installation_id,
                 raw,
+                owner_priced,
             } => {
                 let settings = decode_settings(raw)?;
-                match (
+                let mut answer = match (
                     settings.revision,
                     settings.snapshot,
                     settings.effective_from_ms,
@@ -892,10 +925,26 @@ impl AppStore {
                             effective_from_ms,
                             snapshot,
                         })
-                        .map_err(db_error)
+                        .map_err(db_error)?
                     }
-                    _ => Ok(serde_json::Value::Null),
+                    _ => return Ok(serde_json::Value::Null),
+                };
+                if let Some(models) = owner_priced {
+                    answer["ownerPricedModels"] = models.effective().await?.into();
                 }
+                Ok(answer)
+            }
+            ValueOutcome::Unchanged {
+                revision,
+                owner_priced,
+            } => {
+                let mut answer = serde_json::json!({"unchanged":true,"revision":revision});
+                // Older Clients reject unknown fields, so only those that
+                // enforce daily quota are told.
+                if let Some(models) = owner_priced {
+                    answer["ownerPricedModels"] = models.effective().await?.into();
+                }
+                Ok(answer)
             }
         }
     }
@@ -1014,6 +1063,29 @@ fn revision_acknowledged(
     .map_err(db_error)
 }
 
+/// The tariff policy an installation can meter new contracts with. A revision
+/// published since its last acknowledgement does not interrupt sales: the
+/// Client keeps metering with the one it has.
+pub(crate) fn acknowledged_tariff(
+    conn: &Connection,
+    installation: &str,
+) -> Result<Option<&'static str>, AppError> {
+    let known: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM share_value_pricing_acks WHERE installation_id=?1)",
+            params![installation],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    let resources = resource_tariff::installation_supports_resources(conn, installation)?;
+    let published = owner_prices::installation_tariff_revision(conn, installation, resources)?;
+    Ok((known && published.is_some()).then_some(if resources {
+        crate::share_value_pricing::RESOURCE_TARIFF_POLICY
+    } else {
+        crate::share_value_pricing::TARIFF_POLICY
+    }))
+}
+
 fn require_resource_storage(
     conn: &Connection,
     installation: &str,
@@ -1055,6 +1127,17 @@ fn apply_value_operation(
                 .any(|policy| policy == crate::share_value_pricing::RESOURCE_TARIFF_POLICY);
             tx.execute("INSERT INTO installation_value_capabilities VALUES(?1,?2,?3) ON CONFLICT(installation_id) DO UPDATE SET resources=excluded.resources,updated_at_ms=excluded.updated_at_ms WHERE excluded.updated_at_ms>installation_value_capabilities.updated_at_ms",params![installation_id,resources,signed_at_ms]).map_err(db_error)?;
             let resources = resource_tariff::installation_supports_resources(tx, installation_id)?;
+            let owner_priced = if fetch
+                .supported_tariff_policies
+                .iter()
+                .any(|policy| policy == crate::share_daily::CAPABILITY)
+            {
+                crate::share_daily::usage::supported_tx(tx, installation_id, signed_at_ms)?;
+                Some(owner_prices::OwnerPriced::read(tx, installation_id)?)
+            } else {
+                crate::share_daily::usage::unsupported_tx(tx, installation_id)?;
+                None
+            };
             // Owner prices give an installation its own overlay revision;
             // every other installation is served the global one.
             let meta = owner_prices::installation_tariff_meta(tx, installation_id, resources)?;
@@ -1067,13 +1150,15 @@ fn apply_value_operation(
                     if known == revision
                         && revision_acknowledged(tx, installation_id, &revision)? =>
                 {
-                    Ok(ValueOutcome::Ready(
-                        serde_json::json!({"unchanged":true,"revision":revision}),
-                    ))
+                    Ok(ValueOutcome::Unchanged {
+                        revision,
+                        owner_priced,
+                    })
                 }
                 _ => Ok(ValueOutcome::Manifest {
                     installation_id: installation_id.to_string(),
                     raw: owner_prices::installation_tariff_raw(tx, installation_id, resources)?,
+                    owner_priced,
                 }),
             }
         }
@@ -1141,6 +1226,17 @@ fn apply_value_operation(
                     }
                 };
                 results.push(result);
+            }
+            Ok(ValueOutcome::Ready(serde_json::json!({"items":results})))
+        }
+        ValueOperation::DailyStatements(items) => {
+            let mut results = Vec::with_capacity(items.len());
+            for item in &items {
+                results.push(crate::share_daily::usage::statement_tx(
+                    tx,
+                    installation_id,
+                    item,
+                )?);
             }
             Ok(ValueOutcome::Ready(serde_json::json!({"items":results})))
         }
@@ -1372,6 +1468,12 @@ fn apply_watermark(
             serde_json::json!({"ok":true,"usageWatermark":mark})
         }
     };
+    crate::share_daily::usage::snapshot_tx(
+        tx,
+        &report.share_id,
+        grant.entitlement_id.as_deref(),
+        &status,
+    )?;
     // Only the current window is readable (`current_projection` rejects every
     // other window), so older windows and rows left by a previous installation
     // of this Share are dropped once the current row exists.

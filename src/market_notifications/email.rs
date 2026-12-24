@@ -346,6 +346,46 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "New orders stopped, authorization removal needs attention",
             "Open Token Market to review the current status.",
         ),
+        "share_daily_started" => (
+            "Daily quota is active",
+            "Your daily quota is paid and active. Open the Share Market to see today's usage and the renewal date.",
+        ),
+        "share_daily_sold" => (
+            "Daily quota sold",
+            "A buyer paid for daily quota on your Share. Income is credited day by day, seven days after each day is settled.",
+        ),
+        "share_daily_failed" => (
+            "Daily quota could not be activated",
+            "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
+        ),
+        "share_daily_renewal" => (
+            "Daily quota renews in 3 days",
+            "Review the renewal price in the Share Market. A higher price needs your confirmation; without it the subscription simply ends.",
+        ),
+        "share_daily_paused" => (
+            "Daily quota paused, renewal pending",
+            "The next period could not start yet and nothing was charged. Service resumes by itself once the wallet balance is sufficient and the Share is available.",
+        ),
+        "share_daily_ended" => (
+            "Daily quota subscription ended",
+            "The subscription ended. Days that were paid for but not delivered are refunded to the buyer's wallet.",
+        ),
+        "share_daily_declined" => (
+            "Renewal decision changed by the seller",
+            "The seller decided whether this subscription may continue after the current period. The current period is unaffected.",
+        ),
+        "share_daily_exit_available" => (
+            "You can leave this subscription with a refund",
+            "This Share was unavailable for a long time. You may end the subscription now and get the remaining days back.",
+        ),
+        "share_daily_refunded" => (
+            "Unavailable daily quota refunded",
+            "Quota you could not use because the Share was unavailable was refunded to your wallet.",
+        ),
+        "share_daily_claim" => (
+            "Daily quota claim updated",
+            "A claim about one day of daily quota was opened or decided. Open the Share Market for details.",
+        ),
         "earnings_released" => (
             "Provider earnings hold released",
             "The related earnings hold was released. Eligible matured earnings are credited to your wallet automatically.",

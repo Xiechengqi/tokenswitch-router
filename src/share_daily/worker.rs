@@ -1,0 +1,208 @@
+//! Everything that happens because time passes. Each item runs in its own
+//! transaction, so one broken subscription never holds up the others.
+use super::*;
+use crate::ServerState;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Unhandled,
+    Begin,
+    TimeOut,
+    Trial,
+    Heal,
+    Price,
+    Turn,
+    Resume,
+    Exit,
+    Settle,
+}
+const JOBS: [Job; 10] = [
+    Job::Unhandled,
+    Job::Begin,
+    Job::TimeOut,
+    Job::Trial,
+    Job::Heal,
+    Job::Price,
+    Job::Turn,
+    Job::Resume,
+    Job::Exit,
+    Job::Settle,
+];
+
+fn ids(c: &Connection, sql: &str, at: i64) -> Result<Vec<String>> {
+    rows(c, sql, params![at], |r| r.get(0))
+}
+
+fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
+    match job {
+        Job::Unhandled => control::unhandled(c),
+        Job::Begin => ids(
+            c,
+            "SELECT id FROM share_daily_lots WHERE status='scheduled' AND first_day<=?1 LIMIT 200",
+            day_of(ts),
+        ),
+        Job::TimeOut => ids(
+            c,
+            "SELECT id FROM share_daily_lots WHERE status='pending' AND deadline_ms<=?1 LIMIT 200",
+            ts,
+        ),
+        Job::Trial => ids(
+            c,
+            "SELECT id FROM share_daily_subscriptions WHERE kind='trial' AND status IN ('pending','active') AND ?1>0",
+            ts,
+        ),
+        Job::Heal => control::unhealed(c, ts),
+        Job::Price => ids(
+            c,
+            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND renewal_rate_milli IS NULL
+             AND period_first_day+30<=?1 LIMIT 500",
+            day_of(ts + renewal::LOCK_MS),
+        ),
+        Job::Turn => ids(
+            c,
+            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND period_first_day+30<=?1 LIMIT 500",
+            day_of(ts),
+        ),
+        Job::Resume => ids(
+            c,
+            "SELECT id FROM share_daily_subscriptions WHERE status='renewal_due' AND ?1>0 LIMIT 500",
+            ts,
+        ),
+        // Only Shares with recent trouble, or a notice to take back.
+        Job::Exit => ids(
+            c,
+            "SELECT id FROM share_daily_subscriptions s WHERE kind='paid' AND status='active'
+             AND (exit_notice_ms IS NOT NULL OR EXISTS(SELECT 1 FROM share_daily_outages o WHERE o.share_id=s.share_id
+                AND (o.ended_ms IS NULL OR o.ended_ms>?1))) LIMIT 500",
+            ts - WEEK_MS,
+        ),
+        Job::Settle => settle::due(c, ts),
+    }
+}
+
+fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
+    match job {
+        Job::Unhandled => control::finished_tx(c, id, ts),
+        Job::Begin => {
+            let lot = lot(c, id)?;
+            let s = sub(c, &lot.sub)?;
+            if lot.status != "scheduled" {
+                return Ok(());
+            }
+            orders::begin(c, &s, &lot, ts)
+        }
+        Job::TimeOut => {
+            let lot = lot(c, id)?;
+            if lot.status != "pending" || lot.deadline.is_none_or(|deadline| deadline > ts) {
+                return Ok(());
+            }
+            orders::fail(c, &sub(c, &lot.sub)?, &lot, "client_silent", ts)
+        }
+        Job::Trial => renewal::trial(c, id, ts),
+        Job::Heal => control::heal(c, id, ts),
+        Job::Price => renewal::lock_price(c, id, ts),
+        Job::Turn => renewal::turn(c, id, ts),
+        Job::Resume => renewal::resume(c, id, ts),
+        Job::Exit => outage::notice(c, id, ts),
+        Job::Settle => settle::lot_days(c, id, ts),
+    }
+}
+
+/// A failed day is reported to the ledger audit when the ledger disagrees,
+/// and is otherwise simply tried again on the next pass.
+fn report(c: &Connection, job: Job, id: &str, error: &AppError, ts: i64) {
+    tracing::error!(id, ?job, %error, "daily quota maintenance deferred");
+    if job == Job::Settle && crate::market_reconcile::is_finance_hold(error) {
+        let at = time(ts).unwrap_or_default();
+        let _ =
+            crate::market_reconcile::case_tx(c, "share_daily_mismatch", "share_daily_lot", id, &at);
+    }
+}
+
+/// One whole pass at `ts`, on one connection.
+#[cfg(test)]
+fn sweep(c: &Connection, ts: i64) -> Result<()> {
+    for share in outage::refresh(c)? {
+        if let Err(error) = atomic(c, |c| outage::evaluate(c, &share, ts)) {
+            tracing::error!(share, %error, "daily Share availability deferred");
+        }
+    }
+    for job in JOBS {
+        for id in due(c, job, ts)? {
+            if let Err(error) = atomic(c, |c| run(c, job, &id, ts)) {
+                report(c, job, &id, &error, ts);
+            }
+        }
+    }
+    pay(c, ts)
+}
+
+fn pay(c: &Connection, ts: i64) -> Result<()> {
+    for (lot, day) in settle::unlocked(c, ts)? {
+        if let Err(error) = atomic(c, |c| settle::pay(c, &lot, day, ts)) {
+            report(c, Job::Settle, &lot, &error, ts);
+            c.execute(
+                "UPDATE share_daily_settlements SET retry_ms=?3 WHERE lot_id=?1 AND day=?2 AND payout='pending'",
+                params![lot, day, ts + 5 * MINUTE_MS],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The same pass, giving other requests the connection between items.
+async fn tick(state: &ServerState) -> Result<()> {
+    let ts = now();
+    let shares = {
+        let c = state.store.conn.lock().await;
+        // An unused product costs one query.
+        if !exists(&c, "SELECT EXISTS(SELECT 1 FROM share_daily_offers)", [])? {
+            return Ok(());
+        }
+        outage::refresh(&c)?
+    };
+    for share in shares {
+        let c = state.store.conn.lock().await;
+        if let Err(error) = atomic(&c, |c| outage::evaluate(c, &share, ts)) {
+            tracing::error!(share, %error, "daily Share availability deferred");
+        }
+    }
+    for job in JOBS {
+        let work = due(&*state.store.conn.lock().await, job, ts)?;
+        for id in work {
+            let c = state.store.conn.lock().await;
+            if let Err(error) = atomic(&c, |c| run(c, job, &id, ts)) {
+                report(&c, job, &id, &error, ts);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    loop {
+        let c = state.store.conn.lock().await;
+        if settle::unlocked(&c, ts)?.is_empty() {
+            return Ok(());
+        }
+        pay(&c, ts)?;
+        drop(c);
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(crate) fn start(state: ServerState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = tick(&state).await {
+                tracing::error!(%error, "daily quota maintenance failed");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn sweep_for_test(c: &Connection, ts: i64) {
+    sweep(c, ts).unwrap()
+}

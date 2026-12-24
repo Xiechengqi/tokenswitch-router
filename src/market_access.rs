@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post, put};
@@ -1759,6 +1759,19 @@ fn access_mode_tx(
     product_kind: &str,
     pricing_kind: &str,
 ) -> Result<String, AppError> {
+    Ok(
+        chosen_access_mode_tx(conn, supplier_user_id, product_kind, pricing_kind)?
+            .unwrap_or_else(|| default_access_mode(pricing_kind).into()),
+    )
+}
+
+/// The mode the supplier set, if they ever set one.
+fn chosen_access_mode_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+) -> Result<Option<String>, AppError> {
     conn.query_row(
         "SELECT mode FROM market_supplier_access_policies
          WHERE supplier_user_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3",
@@ -1766,8 +1779,28 @@ fn access_mode_tx(
         |row| row.get::<_, String>(0),
     )
     .optional()
-    .map(|value| value.unwrap_or_else(|| default_access_mode(pricing_kind).into()))
     .map_err(map_db("read supplier access mode"))
+}
+
+/// Daily quota is listed for everybody, so there is nothing to apply for. A
+/// supplier who chose to approve buyers first, or refused this one, still does.
+pub(crate) fn listed_share_allowed_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    buyer_user_id: &str,
+    buyer_email: &str,
+) -> Result<bool, AppError> {
+    let mode = chosen_access_mode_tx(conn, supplier_user_id, PRODUCT_SHARE, PRICING_PAID)?
+        .unwrap_or_else(|| MODE_BLACKLIST.into());
+    access_allowed_in_mode_tx(
+        conn,
+        supplier_user_id,
+        buyer_user_id,
+        &normalize_email(buyer_email)?,
+        PRODUCT_SHARE,
+        PRICING_PAID,
+        &mode,
+    )
 }
 
 pub(crate) fn product_access_allowed_tx(
@@ -1785,8 +1818,28 @@ pub(crate) fn product_access_allowed_tx(
     }
     let buyer_email = normalize_email(buyer_email)?;
     let mode = access_mode_tx(conn, supplier_user_id, &product_kind, &pricing_kind)?;
+    access_allowed_in_mode_tx(
+        conn,
+        supplier_user_id,
+        buyer_user_id,
+        &buyer_email,
+        &product_kind,
+        &pricing_kind,
+        &mode,
+    )
+}
+
+fn access_allowed_in_mode_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    buyer_user_id: &str,
+    buyer_email: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+    mode: &str,
+) -> Result<bool, AppError> {
     let relationship =
-        relationship_for_buyer_tx(conn, supplier_user_id, buyer_user_id, &buyer_email)?;
+        relationship_for_buyer_tx(conn, supplier_user_id, buyer_user_id, buyer_email)?;
     let Some((relationship_id, _, status)) = relationship else {
         return Ok(mode == MODE_BLACKLIST);
     };
@@ -1846,7 +1899,7 @@ pub(crate) fn market_eligibility_tx(
 }
 
 pub(crate) fn ensure_product_access_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     supplier_user_id: &str,
     buyer_user_id: &str,
     buyer_email: &str,

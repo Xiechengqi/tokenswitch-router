@@ -35,6 +35,7 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
+| [daily-quota.md](share-market/daily-quota.md) | 权威 | 按每日美元额度出售 Share：规则、逐日结算、故障退款和 Client 协作 |
 | [rental-plans.md](share-market/rental-plans.md) | 权威 | Share 月租套餐、试用转正、个人额度、加量包、预约换档和对账 |
 | [share-market-immediate-termination.md](share-market/share-market-immediate-termination.md) | 权威 | Share 立即退租的流程、结算与接口 |
 | [share-market-rental-audit.md](share-market/share-market-rental-audit.md) | 权威 | Share 全站租用审计：身份快照、状态、金额、接口 |

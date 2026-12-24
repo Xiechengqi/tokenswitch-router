@@ -1,0 +1,196 @@
+//! How much of a day's quota was used, as signed by the Share's Client.
+//!
+//! The Client reports a running figure while the day lasts and one final
+//! statement once every request of the day is accounted for.
+use super::*;
+use serde::Deserialize;
+
+const DAY_WINDOW: &str = "Day:";
+
+/// The figure for one day, and whether it is final.
+pub(super) fn on(c: &Connection, sub: &str, day: i64) -> Result<Option<(i128, bool)>> {
+    let row: Option<(String, bool)> = c
+        .query_row(
+            "SELECT used_picos,final FROM share_daily_usage WHERE subscription_id=?1 AND day=?2",
+            params![sub, day],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(used, last)| (used.parse().unwrap_or(0), last)))
+}
+
+fn latest(c: &Connection, s: &Sub) -> Result<Option<crate::share_value_pricing::ValueQuotaStatus>> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT payload_json FROM share_value_quota_projections WHERE installation_id=?1 AND share_id=?2 AND email=?3
+             ORDER BY synced_at_ms DESC LIMIT 1",
+            params![s.installation, s.share, s.email],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+pub(super) fn spent_trial(c: &Connection, s: &Sub) -> Result<bool> {
+    let limit = policy(c)?.trial_usd_micros;
+    Ok(latest(c, s)?.is_some_and(|status| {
+        !status.window_id.starts_with(DAY_WINDOW)
+            && status.limit_usd_micros.as_deref() == Some(limit.to_string().as_str())
+            && status
+                .used_picos
+                .parse::<i128>()
+                .is_ok_and(|used| used >= i128::from(limit) * 1_000_000)
+    }))
+}
+
+/// Keeps the running figure. Tomorrow the Client's projection only knows
+/// tomorrow, and this may be all that is left of today.
+pub(crate) fn snapshot_tx(
+    c: &Connection,
+    share: &str,
+    entitlement: Option<&str>,
+    status: &crate::share_value_pricing::ValueQuotaStatus,
+) -> Result<()> {
+    let Some(entitlement) = entitlement.filter(|_| status.window_id.starts_with(DAY_WINDOW)) else {
+        return Ok(());
+    };
+    c.execute(
+        "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
+         SELECT id,?3,?4,?5,0,?6 FROM share_daily_subscriptions WHERE entitlement_id=?1 AND share_id=?2 AND kind='paid'
+         ON CONFLICT(subscription_id,day) DO UPDATE SET used_picos=excluded.used_picos,watermark=excluded.watermark,
+            received_ms=excluded.received_ms WHERE final=0 AND excluded.watermark>=watermark",
+        params![
+            entitlement,
+            share,
+            day_of(status.window_starts_at_ms),
+            status.used_picos,
+            i64::try_from(status.usage_watermark).unwrap_or(i64::MAX),
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) const MAX_STATEMENTS: usize = 64;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Statement {
+    pub share_id: String,
+    pub entitlement_id: String,
+    pub day: i64,
+    pub used_picos: String,
+    pub usage_watermark: u64,
+    #[serde(default)]
+    pub unpriced_requests: u64,
+}
+
+/// One signed day. The answer tells the Client whether to stop sending it.
+pub(crate) fn statement_tx(c: &Connection, installation: &str, s: &Statement) -> Result<Value> {
+    let ts = now();
+    let answer = |ok: bool, retry: bool, error: Option<&str>| json!({"entitlementId": s.entitlement_id, "day": s.day, "ok": ok, "retry": retry, "error": error});
+    let used = crate::share_value_pricing::unsigned_decimal(&s.used_picos);
+    let (Ok(used), Ok(mark)) = (used, i64::try_from(s.usage_watermark)) else {
+        return Ok(answer(false, false, Some("invalid figures")));
+    };
+    let subscription: Option<String> = c
+        .query_row(
+            "SELECT id FROM share_daily_subscriptions WHERE entitlement_id=?1 AND share_id=?2 AND installation_id=?3",
+            params![s.entitlement_id, s.share_id, installation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(subscription) = subscription else {
+        return Ok(answer(false, false, Some("unknown entitlement")));
+    };
+    if s.day >= day_of(ts) {
+        return Ok(answer(false, true, Some("the day is not over")));
+    }
+    if let Some((known, true)) = on(c, &subscription, s.day)? {
+        if known == used {
+            return Ok(answer(true, false, None));
+        }
+        // The first signed statement stands; a different one is a dispute.
+        alert(c, &subscription, s, "conflicting daily statement", ts)?;
+        return Ok(answer(
+            false,
+            false,
+            Some("a different statement was accepted"),
+        ));
+    }
+    c.execute(
+        "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,unpriced_requests,received_ms)
+         VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(subscription_id,day) DO UPDATE SET used_picos=excluded.used_picos,
+            watermark=excluded.watermark,final=1,unpriced_requests=excluded.unpriced_requests,received_ms=excluded.received_ms",
+        params![
+            subscription,
+            s.day,
+            used.to_string(),
+            mark,
+            i64::try_from(s.unpriced_requests).unwrap_or(i64::MAX),
+            ts
+        ],
+    )?;
+    if s.unpriced_requests > 0 {
+        alert(c, &subscription, s, "unpriced requests on daily quota", ts)?;
+    }
+    Ok(answer(true, false, None))
+}
+
+fn alert(c: &Connection, subscription: &str, s: &Statement, summary: &str, ts: i64) -> Result<()> {
+    crate::market_notifications::owner_signal_tx(
+        c,
+        "share_daily_usage_conflict",
+        "share_daily",
+        subscription,
+        json!({"summary": summary, "shareId": s.share_id, "day": s.day, "usedPicos": s.used_picos,
+            "unpricedRequests": s.unpriced_requests}),
+        &time(ts)?,
+        false,
+    )
+}
+
+/// The same buyer came back to this Share after an earlier subscription, of
+/// either product, had ended: metering starts over with the new entitlement.
+pub(crate) fn new_scope_tx(
+    c: &Connection,
+    share: &str,
+    previous: &str,
+    next: &str,
+    email: &str,
+) -> Result<bool> {
+    exists(
+        c,
+        "WITH sales(entitlement,installation,buyer,over,created) AS (
+            SELECT entitlement_id,installation_id,buyer_email,status IN ('closing','ended'),created_ms
+              FROM share_daily_subscriptions WHERE share_id=?1 AND buyer_email=?4
+            UNION ALL
+            SELECT entitlement_id,installation_id,renter_email,status IN ('released','grant_failed'),
+                CAST((julianday(created_at)-2440587.5)*86400000 AS INTEGER)
+              FROM share_market_subscriptions WHERE share_id=?1 AND renter_email=?4)
+         SELECT EXISTS(SELECT 1 FROM sales old JOIN sales next ON next.installation=old.installation
+            JOIN share_control_operations op ON op.entitlement_id=next.entitlement AND op.share_id=?1
+              AND op.email=next.buyer AND op.action='upsert' AND op.attempts>0
+            WHERE old.entitlement=?2 AND old.over AND next.entitlement=?3 AND next.created>=old.created)",
+        params![share, previous, next, email],
+    )
+}
+
+/// A Client that enforces and reports daily quota said so in a signed request.
+pub(crate) fn supported_tx(c: &Connection, installation: &str, ts: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO share_daily_clients(installation_id,seen_ms) VALUES(?1,?2)
+         ON CONFLICT(installation_id) DO UPDATE SET seen_ms=excluded.seen_ms",
+        params![installation, ts],
+    )?;
+    Ok(())
+}
+
+/// It stopped saying so: the Client was downgraded.
+pub(crate) fn unsupported_tx(c: &Connection, installation: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM share_daily_clients WHERE installation_id=?1",
+        params![installation],
+    )?;
+    Ok(())
+}

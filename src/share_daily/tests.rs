@@ -1,0 +1,1013 @@
+//! Money and life cycle of daily quota on a real migrated database. A fake
+//! Client answers the control queue; time only moves when a test says so.
+use super::*;
+use crate::market_wallet as wallet;
+use orders::Buyer;
+
+/// 10:00 UTC on some day.
+const T: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS + 10 * HOUR_MS;
+const USD: i64 = 8_640_000;
+const SHARE: &str = "share-a";
+const TERMS: offers::Terms = offers::Terms {
+    total_daily_usd: 300,
+    min_daily_usd: 30,
+    rate_milli: 50,
+    trial_enabled: true,
+};
+/// $30 a day at 0.05, for 30 days.
+const MONTH: i64 = 45 * USD;
+
+fn buyer(name: &str) -> Buyer {
+    Buyer {
+        id: name.into(),
+        email: format!("{name}@example.org"),
+    }
+}
+
+fn user(c: &Connection, name: &str, ts: i64) {
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at) VALUES(?1,?2,?3,?3,?3)",
+        params![name, format!("{name}@example.org"), time(ts).unwrap()],
+    )
+    .unwrap();
+}
+
+fn fund(c: &Connection, name: &str, usd: i64) {
+    let order = Uuid::new_v4().to_string();
+    wallet::credit_verified_topup_tx(c, name, &order, usd * 100, &order, &time(T).unwrap())
+        .unwrap();
+}
+
+fn share(c: &Connection, id: &str) {
+    let at = time(T).unwrap();
+    c.execute(
+        "INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,subdomain,app_type,
+         enabled_codex,token_limit,parallel_limit,tokens_used,requests_count,share_status,created_at,expires_at,
+         user_grants_json,bindings_json,supported_user_token_periods_json,config_revision,updated_at,
+         share_access_policy_version,runtime_refreshed_at)
+         VALUES(?1,?1,'client-a',?1,'seller@example.org',?1,'codex',1,-1,8,0,0,'active',?2,'9999-12-31T23:59:59Z',
+         '{}','{\"codex\":\"p\"}','[\"day\"]',1,?2,?3,?2)",
+        params![
+            id,
+            at,
+            i64::from(crate::models::GRANT_CAPABILITY_CONTRACT_VERSION)
+        ],
+    )
+    .unwrap();
+}
+
+/// A seller with one Share on sale and two buyers with $1000 each.
+fn market() -> (Connection, String) {
+    let c = crate::test_support::database().unwrap();
+    for name in ["seller", "ann", "bob"] {
+        user(&c, name, T);
+    }
+    fund(&c, "ann", 1000);
+    fund(&c, "bob", 1000);
+    share(&c, SHARE);
+    c.execute(
+        "INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64)
+         VALUES('client-a','key','linux','1',?1,?1,'local')",
+        params![time(T).unwrap()],
+    )
+    .unwrap();
+    c.execute_batch(
+        "INSERT INTO share_value_pricing_snapshots VALUES('rev','{}',1,'model-prices',1);
+         INSERT INTO share_value_pricing_config VALUES(1,'rev',1);
+         INSERT INTO share_value_pricing_acks VALUES('client-a','rev',1);
+         UPDATE share_daily_policy SET sales_enabled=1;",
+    )
+    .unwrap();
+    usage::supported_tx(&c, "client-a", T).unwrap();
+    alive(&c, T);
+    let seller = offers::Seller {
+        id: "seller".into(),
+        email: "seller@example.org".into(),
+    };
+    let offer = atomic(&c, |c| offers::create(c, &seller, SHARE, &TERMS, T)).unwrap();
+    (c, offer)
+}
+
+/// The Client and the route are fine at `ts`.
+fn alive(c: &Connection, ts: i64) {
+    c.execute(
+        "INSERT OR REPLACE INTO share_health_checks(share_id,checked_at,is_healthy,status,reason,router_epoch)
+         SELECT share_id,?1,1,'healthy','test','test' FROM shares",
+        params![ts / 1000],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE shares SET runtime_refreshed_at=?1",
+        params![time(ts).unwrap()],
+    )
+    .unwrap();
+}
+
+/// Nothing happened to the Share up to `ts`; then one maintenance pass.
+fn pass(c: &Connection, ts: i64) {
+    alive(c, ts);
+    c.execute(
+        "INSERT INTO share_daily_watch SELECT share_id,?1 FROM shares WHERE true
+         ON CONFLICT(share_id) DO UPDATE SET evaluated_ms=max(evaluated_ms,excluded.evaluated_ms)",
+        params![ts - 20_000],
+    )
+    .unwrap();
+    worker::sweep_for_test(c, ts);
+}
+
+fn down(c: &Connection, from: i64, to: Option<i64>) {
+    c.execute(
+        "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason) VALUES(?1,?2,?3,'test')",
+        params![SHARE, from, to],
+    )
+    .unwrap();
+}
+
+/// The Client answers everything in its queue, oldest first.
+fn client(c: &Connection, applied: bool, ts: i64) -> Vec<String> {
+    let queue: Vec<(String, String, Option<String>)> = rows(
+        c,
+        "SELECT id,action,policy_json FROM share_control_operations WHERE status IN ('pending','dispatched')
+         ORDER BY share_sequence",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap();
+    queue
+        .into_iter()
+        .map(|(id, action, policy)| {
+            c.execute(
+                "UPDATE share_control_operations SET status=?2,attempts=1,updated_at=?3 WHERE id=?1",
+                params![id, if applied { "applied" } else { "rejected" }, time(ts).unwrap()],
+            )
+            .unwrap();
+            atomic(c, |c| control::finished_tx(c, &id, ts)).unwrap();
+            let limit = policy.map(|policy| {
+                let policy: ShareUserPolicy = serde_json::from_str(&policy).unwrap();
+                assert!(policy.daily_quota);
+                policy.value_quota.unwrap().limit_usd_micros
+            });
+            limit.map_or(action, |limit| format!("upsert {limit}"))
+        })
+        .collect()
+}
+
+fn buy(c: &Connection, who: &Buyer, offer: &str, daily: i64, ts: i64) -> Result<String> {
+    alive(c, ts);
+    let quote = atomic(c, |c| orders::quote(c, who, offer, daily, false, ts))?;
+    let key = Uuid::new_v4().to_string();
+    atomic(c, |c| orders::purchase(c, who, &quote.id, &key, ts))
+}
+
+/// Bought and confirmed.
+fn subscribed(c: &Connection, who: &Buyer, offer: &str, daily: i64, ts: i64) -> String {
+    let id = buy(c, who, offer, daily, ts).unwrap();
+    client(c, true, ts);
+    assert_eq!(status(c, &id), "active");
+    id
+}
+
+fn status(c: &Connection, id: &str) -> String {
+    sub(c, id).unwrap().status
+}
+
+fn wallet_of(c: &Connection, name: &str) -> (i64, i64) {
+    let w = wallet::wallet_snapshot_tx(c, name).unwrap();
+    (w.available_units, w.held_units)
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T>) -> String {
+    result.unwrap_err().code().unwrap_or("none").to_owned()
+}
+
+fn lots(c: &Connection, sub: &str) -> Vec<Lot> {
+    rows(
+        c,
+        &format!(
+            "SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 ORDER BY created_ms,id"
+        ),
+        params![sub],
+        lot_row,
+    )
+    .unwrap()
+}
+
+fn total(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Money: every lot holds what it owes, and the ledger audit finds nothing.
+fn sound(c: &Connection) {
+    assert_eq!(
+        rows(c, "SELECT id FROM share_daily_mismatches", [], |r| r
+            .get::<_, String>(0))
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    let at = time(T + 400 * DAY_MS).unwrap();
+    assert_eq!(
+        crate::market_reconcile::audit_finance_tx(c, &at).unwrap(),
+        0
+    );
+    assert_eq!(
+        total(
+            c,
+            "SELECT COALESCE(SUM(signed_units),0) FROM market_journal_postings"
+        ),
+        0
+    );
+}
+
+fn statement(c: &Connection, id: &str, day: i64, usd: i64) -> Value {
+    let s = sub(c, id).unwrap();
+    usage::statement_tx(
+        c,
+        "client-a",
+        &usage::Statement {
+            share_id: s.share,
+            entitlement_id: s.entitlement,
+            day,
+            used_picos: quota_picos(usd).to_string(),
+            usage_watermark: 9,
+            unpriced_requests: 0,
+        },
+    )
+    .unwrap()
+}
+
+/// A finished day with this usage, without the real clock's "not over yet".
+fn used(c: &Connection, id: &str, day: i64, usd: i64, last: bool) {
+    c.execute(
+        "INSERT INTO share_daily_usage VALUES(?1,?2,?3,1,?4,0,?5)",
+        params![id, day, quota_picos(usd).to_string(), last, T],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_month_is_held_taken_on_confirmation_and_paid_out_day_by_day() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = buy(&c, &ann, &offer, 30, T).unwrap();
+    assert_eq!(status(&c, &id), "pending");
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - MONTH, MONTH));
+    sound(&c);
+    assert_eq!(client(&c, true, T + 1000), ["upsert 30000000"]);
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - MONTH, 0));
+    sound(&c);
+    // Cancelled at once: the paid period still runs to its end.
+    let s = sub(&c, &id).unwrap();
+    orders::set_next(&c, &ann, &id, 0, s.revision, T + 2000).unwrap();
+    for day in 1..=29 {
+        pass(&c, T + day * DAY_MS);
+        assert_eq!(status(&c, &id), "active");
+    }
+    pass(&c, T + 30 * DAY_MS);
+    assert_eq!(status(&c, &id), "closing");
+    assert_eq!(client(&c, true, T + 30 * DAY_MS), ["revoke"]);
+    assert_eq!(status(&c, &id), "ended");
+    // The first days are out of escrow, the last week is not.
+    let paid = total(
+        &c,
+        "SELECT COUNT(*) FROM share_daily_settlements WHERE payout='credited'",
+    );
+    assert_eq!(paid, 23);
+    sound(&c);
+    pass(&c, T + 38 * DAY_MS);
+    let cut = total(
+        &c,
+        "SELECT SUM(commission_units) FROM share_daily_settlements",
+    );
+    assert_eq!(wallet_of(&c, "seller"), (MONTH - cut, 0));
+    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH);
+    assert_eq!(lots(&c, &id)[0].status, "closed");
+    sound(&c);
+}
+
+#[test]
+fn a_repeated_request_buys_once_and_a_reused_key_is_refused() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let first = orders::quote(&c, &ann, &offer, 30, false, T).unwrap();
+    let id = orders::purchase(&c, &ann, &first.id, "key-00000001", T).unwrap();
+    // Also after the quote has expired.
+    let again = orders::purchase(&c, &ann, &first.id, "key-00000001", T + HOUR_MS).unwrap();
+    assert_eq!(id, again);
+    assert_eq!(wallet_of(&c, "ann").1, MONTH);
+    assert_eq!(
+        code(orders::purchase(&c, &ann, "sdq_other", "key-00000001", T)),
+        "DAILY_REQUEST_KEY_REUSED"
+    );
+    assert_eq!(
+        code(orders::purchase(&c, &ann, &first.id, "key-00000002", T)),
+        "DAILY_QUOTE_STALE"
+    );
+    assert_eq!(
+        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        "DAILY_ALREADY_SUBSCRIBED"
+    );
+    sound(&c);
+}
+
+#[test]
+fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
+    let (c, offer) = market();
+    let (ann, bob) = (buyer("ann"), buyer("bob"));
+    assert_eq!(
+        code(orders::quote(&c, &ann, &offer, 280, false, T)),
+        "DAILY_REMAINDER_TOO_SMALL"
+    );
+    assert_eq!(
+        code(orders::quote(&c, &ann, &offer, 25, false, T)),
+        "DAILY_QUOTA_INVALID"
+    );
+    let mine = orders::quote(&c, &ann, &offer, 270, false, T).unwrap();
+    let theirs = orders::quote(&c, &bob, &offer, 200, false, T).unwrap();
+    orders::purchase(&c, &ann, &mine.id, "key-ann-0001", T).unwrap();
+    assert_eq!(
+        code(orders::purchase(&c, &bob, &theirs.id, "key-bob-0001", T)),
+        "DAILY_CAPACITY_CHANGED"
+    );
+    assert_eq!(wallet_of(&c, "bob"), (1000 * USD, 0));
+    buy(&c, &bob, &offer, 30, T).unwrap();
+    assert_eq!(sold(&c, SHARE).unwrap(), 300);
+    sound(&c);
+}
+
+#[test]
+fn a_price_change_makes_open_quotes_stale() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let quote = orders::quote(&c, &ann, &offer, 30, false, T).unwrap();
+    let dearer = offers::Terms {
+        rate_milli: 60,
+        ..TERMS
+    };
+    offers::update(&c, "seller", &offer, &dearer, 1, T).unwrap();
+    assert_eq!(
+        code(orders::purchase(&c, &ann, &quote.id, "key-ann-0001", T)),
+        "DAILY_QUOTE_STALE"
+    );
+    assert_eq!(
+        code(offers::update(&c, "seller", &offer, &TERMS, 1, T)),
+        "DAILY_REVISION_CHANGED"
+    );
+    assert_eq!(
+        code(orders::quote(&c, &buyer("seller"), &offer, 30, false, T)),
+        "DAILY_OWN_SHARE"
+    );
+}
+
+#[test]
+fn a_refusal_or_silence_gives_the_money_back() {
+    let (c, offer) = market();
+    let id = buy(&c, &buyer("ann"), &offer, 30, T).unwrap();
+    client(&c, false, T + 1000);
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
+    assert_eq!(status(&c, &id), "closing");
+    // It had been sent, so it is also undone at the Client.
+    assert_eq!(client(&c, true, T + 2000), ["revoke"]);
+    assert_eq!(status(&c, &id), "ended");
+
+    let silent = buy(&c, &buyer("bob"), &offer, 30, T).unwrap();
+    pass(&c, T + 9 * MINUTE_MS);
+    assert_eq!(status(&c, &silent), "pending");
+    pass(&c, T + 10 * MINUTE_MS);
+    assert_eq!(wallet_of(&c, "bob"), (1000 * USD, 0));
+    // Never sent: there is nothing to undo.
+    assert_eq!(status(&c, &silent), "ended");
+    assert_eq!(sold(&c, SHARE).unwrap(), 0);
+    sound(&c);
+}
+
+#[test]
+fn crossing_midnight_moves_a_purchase_and_shortens_an_expansion() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let midnight = (day_of(T) + 1) * DAY_MS;
+    let id = buy(&c, &ann, &offer, 30, midnight - 5000).unwrap();
+    client(&c, true, midnight + 5000);
+    let s = sub(&c, &id).unwrap();
+    assert_eq!(s.first_day, Some(day_of(midnight)));
+    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH);
+
+    // Ten days in, twenty left; one of them passes before the Client answers.
+    let late = midnight + 11 * DAY_MS - 5000;
+    pass(&c, late);
+    let quote = orders::expansion_quote(&c, &ann, &id, 60, late).unwrap();
+    assert_eq!((quote.days, quote.daily_usd), (20, 30));
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-001", late).unwrap();
+    assert_eq!(wallet_of(&c, "ann").1, MONTH / 30 * 20);
+    assert_eq!(client(&c, true, late + 10_000), ["upsert 60000000"]);
+    assert_eq!(
+        wallet_of(&c, "ann"),
+        (1000 * USD - MONTH - MONTH / 30 * 19, 0)
+    );
+    let s = sub(&c, &id).unwrap();
+    assert_eq!(
+        (s.current, settle::quota_on(&c, &id, day_of(late)).unwrap()),
+        (60, 30)
+    );
+    assert_eq!(settle::quota_on(&c, &id, day_of(late) + 1).unwrap(), 60);
+    sound(&c);
+
+    // On the last day an expansion costs that one day.
+    let last = midnight + 29 * DAY_MS + HOUR_MS;
+    alive(&c, last);
+    let quote = orders::expansion_quote(&c, &ann, &id, 90, last).unwrap();
+    assert_eq!(quote.days, 1);
+    assert_eq!(quote.amount_units, units(MONTH / 30));
+}
+
+#[test]
+fn an_expansion_uses_the_lower_price_and_a_failed_one_restores_the_quota() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = subscribed(&c, &ann, &offer, 30, T);
+    let set = |rate: i64, revision: i64| {
+        let terms = offers::Terms {
+            rate_milli: rate,
+            ..TERMS
+        };
+        offers::update(&c, "seller", &offer, &terms, revision, T).unwrap();
+    };
+    set(80, 1);
+    let quote = orders::expansion_quote(&c, &ann, &id, 45, T).unwrap();
+    assert_eq!((quote.rate_milli, quote.days), (50, 30));
+    set(40, 2);
+    assert_eq!(
+        code(orders::expand(&c, &ann, &id, &quote.id, "key-grow-001", T)),
+        "DAILY_QUOTE_STALE"
+    );
+    let quote = orders::expansion_quote(&c, &ann, &id, 45, T).unwrap();
+    assert_eq!(quote.rate_milli, 40);
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-002", T).unwrap();
+    assert_eq!(
+        code(orders::expansion_quote(&c, &ann, &id, 60, T)),
+        "DAILY_CHANGE_PENDING"
+    );
+    client(&c, false, T + 1000);
+    assert_eq!(client(&c, true, T + 2000), ["upsert 30000000"]);
+    assert_eq!(sub(&c, &id).unwrap().current, 30);
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - MONTH, 0));
+    sound(&c);
+}
+
+#[test]
+fn a_bad_day_is_refunded_by_downtime_or_unused_quota_whichever_is_less() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, day_of(T) * DAY_MS);
+    let fee = MONTH / 30;
+    let (first, day) = (day_of(T), DAY_MS);
+    // Down half the day with 60% used: 40% was left, so 40% comes back.
+    down(
+        &c,
+        first * day + 6 * HOUR_MS,
+        Some(first * day + 18 * HOUR_MS),
+    );
+    used(&c, &id, first, 18, true);
+    // Down a quarter of the day with nothing used: a quarter.
+    down(&c, (first + 1) * day, Some((first + 1) * day + 6 * HOUR_MS));
+    used(&c, &id, first + 1, 0, true);
+    // Down for hours after the whole quota was used: nothing.
+    down(
+        &c,
+        (first + 2) * day + HOUR_MS,
+        Some((first + 2) * day + 9 * HOUR_MS),
+    );
+    used(&c, &id, first + 2, 30, true);
+    // Down all day: everything, whatever little was metered at first.
+    down(&c, (first + 3) * day, Some((first + 4) * day));
+    used(&c, &id, first + 3, 0, true);
+    pass(&c, (first + 4) * day + HOUR_MS);
+    let refunds: Vec<i64> = rows(
+        &c,
+        "SELECT refund_units FROM share_daily_settlements ORDER BY day",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(refunds, [fee * 4 / 10, fee / 4, 0, fee]);
+    assert_eq!(
+        wallet_of(&c, "ann").0,
+        1000 * USD - MONTH + refunds.iter().sum::<i64>()
+    );
+    // Commission is only taken from what the seller keeps.
+    let cut = total(
+        &c,
+        "SELECT SUM(commission_units) FROM share_daily_settlements WHERE refund_units>0",
+    );
+    assert!(cut <= (fee * 6 / 10 + fee * 3 / 4) / 5);
+    sound(&c);
+}
+
+#[test]
+fn a_missing_statement_is_waited_for_and_then_the_last_figure_counts() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, day_of(T) * DAY_MS);
+    let first = day_of(T);
+    down(&c, first * DAY_MS, Some(first * DAY_MS + 12 * HOUR_MS));
+    used(&c, &id, first, 27, false);
+    let end = (first + 1) * DAY_MS;
+    let settled = || {
+        rows(
+            &c,
+            "SELECT usage_source,refund_units FROM share_daily_settlements WHERE day=?1",
+            params![first],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    pass(&c, end + 71 * HOUR_MS);
+    assert_eq!(settled(), []);
+    pass(&c, end + 72 * HOUR_MS);
+    assert_eq!(settled(), [("snapshot".to_owned(), MONTH / 300)]);
+    sound(&c);
+}
+
+#[test]
+fn a_statement_is_accepted_once_and_only_for_a_known_finished_day() {
+    let (c, offer) = market();
+    // Real time: the statement check compares with the clock on the wall.
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    let yesterday = day_of(now()) - 1;
+    assert_eq!(statement(&c, &id, yesterday, 12)["ok"], true);
+    assert_eq!(statement(&c, &id, yesterday, 12)["ok"], true);
+    let other = statement(&c, &id, yesterday, 13);
+    assert_eq!(
+        (&other["ok"], &other["retry"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(
+        usage::on(&c, &id, yesterday).unwrap(),
+        Some((quota_picos(12), true))
+    );
+    let early = statement(&c, &id, yesterday + 1, 1);
+    assert_eq!(
+        (&early["ok"], &early["retry"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+#[test]
+fn renewal_takes_the_next_month_without_touching_the_access() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+        .unwrap();
+    pass(&c, T + 26 * DAY_MS);
+    assert_eq!(sub(&c, &id).unwrap().renewal_rate, None);
+    pass(&c, T + 27 * DAY_MS);
+    assert_eq!(sub(&c, &id).unwrap().renewal_rate, Some(50));
+    let midnight = (day_of(T) + 30) * DAY_MS;
+    pass(&c, midnight + 20_000);
+    let s = sub(&c, &id).unwrap();
+    assert_eq!((s.status.as_str(), s.seq), ("active", 2));
+    assert_eq!(s.first_day, Some(day_of(midnight)));
+    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - 2 * MONTH);
+    assert_eq!(client(&c, true, midnight), Vec::<String>::new());
+    pass(&c, midnight + 40_000);
+    assert_eq!(lots(&c, &id).len(), 2, "one renewal per period");
+    sound(&c);
+}
+
+#[test]
+fn a_planned_cut_applies_at_the_renewal_and_not_before() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = subscribed(&c, &ann, &offer, 60, T);
+    let revision = sub(&c, &id).unwrap().revision;
+    assert_eq!(
+        code(orders::set_next(&c, &ann, &id, 65, revision, T)),
+        "DAILY_QUOTA_INVALID"
+    );
+    assert_eq!(
+        code(orders::set_next(&c, &ann, &id, 25, revision, T)),
+        "DAILY_QUOTA_INVALID"
+    );
+    orders::set_next(&c, &ann, &id, 30, revision, T).unwrap();
+    assert_eq!(sub(&c, &id).unwrap().current, 60);
+    pass(&c, T + 29 * DAY_MS);
+    pass(&c, (day_of(T) + 30) * DAY_MS + 1000);
+    let s = sub(&c, &id).unwrap();
+    assert_eq!((s.current, s.next), (30, None));
+    assert_eq!(client(&c, true, T + 30 * DAY_MS), ["upsert 30000000"]);
+    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - 3 * MONTH);
+    sound(&c);
+}
+
+#[test]
+fn a_dearer_renewal_needs_the_buyers_word() {
+    for confirmed in [false, true] {
+        let (c, offer) = market();
+        let ann = buyer("ann");
+        let id = subscribed(&c, &ann, &offer, 30, T);
+        let terms = offers::Terms {
+            rate_milli: 60,
+            ..TERMS
+        };
+        offers::update(&c, "seller", &offer, &terms, 1, T).unwrap();
+        pass(&c, T + 28 * DAY_MS);
+        // A change after the price was fixed belongs to the period after.
+        let terms = offers::Terms {
+            rate_milli: 90,
+            ..TERMS
+        };
+        offers::update(&c, "seller", &offer, &terms, 2, T).unwrap();
+        assert_eq!(
+            code(orders::confirm_renewal(&c, &ann, &id, 90, T)),
+            "DAILY_REVISION_CHANGED"
+        );
+        if confirmed {
+            orders::confirm_renewal(&c, &ann, &id, 60, T + 28 * DAY_MS).unwrap();
+        }
+        pass(&c, T + 30 * DAY_MS);
+        let s = sub(&c, &id).unwrap();
+        if confirmed {
+            assert_eq!((s.status.as_str(), s.locked_rate), ("active", Some(60)));
+            assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH - MONTH * 6 / 5);
+        } else {
+            assert_eq!(s.end_reason.as_deref(), Some("price_not_confirmed"));
+            assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH);
+        }
+        sound(&c);
+    }
+}
+
+#[test]
+fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
+    for topped_up in [false, true] {
+        let (c, offer) = market();
+        let ann = buyer("ann");
+        user(&c, "cat", T);
+        fund(&c, "cat", 50);
+        let cat = buyer("cat");
+        let id = subscribed(&c, &cat, &offer, 30, T);
+        let end = T + 30 * DAY_MS;
+        pass(&c, T + 29 * DAY_MS);
+        pass(&c, end);
+        assert_eq!(status(&c, &id), "renewal_due");
+        assert_eq!(client(&c, true, end), ["revoke"]);
+        assert_eq!(
+            code(orders::quote(&c, &ann, &offer, 300, false, end)),
+            "DAILY_CAPACITY_CHANGED"
+        );
+        if topped_up {
+            fund(&c, "cat", 100);
+            pass(&c, end + 23 * HOUR_MS);
+            assert_eq!(client(&c, true, end + 23 * HOUR_MS), ["upsert 30000000"]);
+            let s = sub(&c, &id).unwrap();
+            assert_eq!((s.status.as_str(), s.seq), ("active", 2));
+            // Paid from the day it runs again.
+            assert_eq!(s.first_day, Some(day_of(end + 23 * HOUR_MS)));
+            assert_eq!(wallet_of(&c, "cat"), (150 * USD - 2 * MONTH, 0));
+        } else {
+            pass(&c, end + 23 * HOUR_MS);
+            assert_eq!(status(&c, &id), "renewal_due");
+            pass(&c, end + 24 * HOUR_MS);
+            assert_eq!(sub(&c, &id).unwrap().end_reason.as_deref(), Some("balance"));
+            assert_eq!(wallet_of(&c, "cat"), (50 * USD - MONTH, 0));
+        }
+        sound(&c);
+    }
+}
+
+#[test]
+fn a_router_that_slept_for_days_does_not_charge_for_them() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, day_of(T) * DAY_MS);
+    pass(&c, T + 28 * DAY_MS);
+    // Silent from day 28 to day 33.
+    let back = T + 33 * DAY_MS;
+    alive(&c, back);
+    worker::sweep_for_test(&c, back);
+    let s = sub(&c, &id).unwrap();
+    assert_eq!(
+        (s.status.as_str(), s.first_day),
+        ("active", Some(day_of(back)))
+    );
+    // The last day of the old period was not usable through this Router.
+    pass(&c, back + 4 * DAY_MS);
+    let gap: i64 = c
+        .query_row(
+            "SELECT refund_units FROM share_daily_settlements WHERE day=?1",
+            params![day_of(T) + 29],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gap, MONTH / 30);
+    sound(&c);
+}
+
+#[test]
+fn two_bad_days_let_the_buyer_go_with_the_rest_of_the_money() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let start = day_of(T) * DAY_MS;
+    let id = subscribed(&c, &ann, &offer, 30, start);
+    pass(&c, start + 5 * DAY_MS);
+    let broken = start + 5 * DAY_MS;
+    down(&c, broken, None);
+    let early = broken + 47 * HOUR_MS;
+    assert_eq!(
+        code(settle::exit(&c, &ann, &id, early)),
+        "DAILY_EXIT_NOT_ALLOWED"
+    );
+    let at = broken + 48 * HOUR_MS;
+    atomic(&c, |c| settle::exit(c, &ann, &id, at)).unwrap();
+    assert_eq!(status(&c, &id), "closing");
+    // Five good days are owed. Days six and seven settle by statement.
+    pass(&c, at + 80 * HOUR_MS);
+    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH / 30 * 5);
+    // Pressing the button twice changes nothing.
+    settle::exit(&c, &ann, &id, at + 1).unwrap();
+    pass(&c, at + 20 * DAY_MS);
+    assert_eq!(lots(&c, &id)[0].status, "closed");
+    let cut = total(
+        &c,
+        "SELECT SUM(commission_units) FROM share_daily_settlements",
+    );
+    assert_eq!(wallet_of(&c, "seller").0, MONTH / 30 * 5 - cut);
+    sound(&c);
+}
+
+#[test]
+fn a_deleted_share_returns_every_day_that_was_not_delivered() {
+    let (c, offer) = market();
+    let (ann, bob) = (buyer("ann"), buyer("bob"));
+    let start = day_of(T) * DAY_MS;
+    let id = subscribed(&c, &ann, &offer, 30, start);
+    let waiting = buy(&c, &bob, &offer, 30, start + 10 * DAY_MS).unwrap();
+    pass(&c, start + 10 * DAY_MS);
+    atomic(&c, |c| {
+        c.execute("DELETE FROM shares WHERE share_id=?1", params![SHARE])?;
+        retire_share_tx(
+            c,
+            SHARE,
+            "share_deleted",
+            start + 10 * DAY_MS + 12 * HOUR_MS,
+        )
+    })
+    .unwrap();
+    assert_eq!(status(&c, &id), "ended");
+    assert_eq!(status(&c, &waiting), "ended");
+    // Half of today was served and is paid for like any other half day.
+    let kept = 1000 * USD - wallet_of(&c, "ann").0;
+    assert_eq!(kept, MONTH / 30 * 11);
+    assert_eq!(wallet_of(&c, "bob"), (1000 * USD, 0));
+    assert!(!occupies_share_tx(&c, SHARE).unwrap());
+    sound(&c);
+}
+
+#[test]
+fn a_trial_costs_nothing_ends_by_itself_and_makes_way_for_a_purchase() {
+    let (c, offer) = market();
+    let (ann, bob) = (buyer("ann"), buyer("bob"));
+    let id = orders::trial(&c, &ann, &offer, T).unwrap();
+    assert_eq!(orders::trial(&c, &ann, &offer, T).unwrap(), id);
+    assert_eq!(client(&c, true, T), ["upsert 1000000"]);
+    pass(&c, T + 23 * HOUR_MS);
+    assert_eq!(status(&c, &id), "active");
+    pass(&c, T + 24 * HOUR_MS);
+    assert_eq!(client(&c, true, T + 24 * HOUR_MS), ["revoke"]);
+    assert_eq!(status(&c, &id), "ended");
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
+    alive(&c, T + 25 * HOUR_MS);
+    assert_eq!(
+        code(orders::trial(&c, &ann, &offer, T + 25 * HOUR_MS)),
+        "DAILY_TRIAL_USED"
+    );
+
+    let at = T + 26 * HOUR_MS;
+    alive(&c, at);
+    let trial = orders::trial(&c, &bob, &offer, at).unwrap();
+    client(&c, true, at);
+    let paid = buy(&c, &bob, &offer, 30, at).unwrap();
+    // The trial leaves the Client before the paid access arrives.
+    assert_eq!(client(&c, true, at), ["revoke", "upsert 30000000"]);
+    assert_eq!(
+        (status(&c, &trial), status(&c, &paid)),
+        ("ended".into(), "active".into())
+    );
+    sound(&c);
+}
+
+#[test]
+fn a_trial_that_never_ran_can_be_tried_again_and_slots_are_limited() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    orders::trial(&c, &ann, &offer, T).unwrap();
+    client(&c, false, T);
+    client(&c, true, T);
+    orders::trial(&c, &ann, &offer, T + 1).unwrap();
+    orders::trial(&c, &buyer("bob"), &offer, T + 1).unwrap();
+    user(&c, "cat", T);
+    assert_eq!(
+        code(orders::trial(&c, &buyer("cat"), &offer, T + 1)),
+        "DAILY_TRIAL_BUSY"
+    );
+}
+
+#[test]
+fn a_disputed_day_is_not_paid_out_until_someone_decides() {
+    for refund in [true, false] {
+        let (c, offer) = market();
+        let ann = buyer("ann");
+        let start = day_of(T) * DAY_MS;
+        let id = subscribed(&c, &ann, &offer, 30, start);
+        pass(&c, start + DAY_MS + HOUR_MS);
+        let day = day_of(T);
+        let claim =
+            claims::open(&c, &ann, &id, day, "it never answered", start + 2 * DAY_MS).unwrap();
+        assert_eq!(
+            code(claims::open(
+                &c,
+                &ann,
+                &id,
+                day,
+                "it never answered",
+                start + 2 * DAY_MS
+            )),
+            "DAILY_CLAIM_EXISTS"
+        );
+        pass(&c, start + 9 * DAY_MS + 2 * HOUR_MS);
+        let state: String = c
+            .query_row(
+                "SELECT payout FROM share_daily_settlements WHERE day=?1",
+                params![day],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "disputed");
+        let at = start + 9 * DAY_MS + 3 * HOUR_MS;
+        atomic(&c, |c| {
+            claims::resolve(c, "admin", &claim, refund, "checked", at)
+        })
+        .unwrap();
+        let back = if refund { MONTH / 30 } else { 0 };
+        assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - MONTH + back);
+        pass(&c, at + 1000);
+        assert_eq!(
+            code(claims::open(
+                &c,
+                &ann,
+                &id,
+                day + 1,
+                "too late for this",
+                start + 20 * DAY_MS
+            )),
+            "DAILY_CLAIM_CLOSED"
+        );
+        sound(&c);
+    }
+}
+
+#[test]
+fn a_share_has_one_product_at_a_time() {
+    let (c, offer) = market();
+    assert!(occupies_share_tx(&c, SHARE).unwrap());
+    share(&c, "share-b");
+    alive(&c, T);
+    let at = time(T).unwrap();
+    c.execute(
+        "INSERT INTO share_market_listings(id,share_id,installation_id,owner_user_id,owner_email,status,created_at,updated_at)
+         VALUES('seats','share-b','client-a','seller','seller@example.org','active',?1,?1)",
+        params![at],
+    )
+    .unwrap();
+    assert_eq!(
+        offers::obstacle(&c, "share-b", "client-a").unwrap(),
+        Some("seat_listing")
+    );
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    offers::set_status(&c, "seller", &offer, "closed", T).unwrap();
+    assert!(occupies_share_tx(&c, SHARE).unwrap(), "a buyer is left");
+    pass(&c, T + 30 * DAY_MS);
+    assert_eq!(
+        sub(&c, &id).unwrap().end_reason.as_deref(),
+        Some("offer_closed")
+    );
+    client(&c, true, T + 30 * DAY_MS);
+    assert!(!occupies_share_tx(&c, SHARE).unwrap());
+}
+
+#[test]
+fn nothing_can_be_sold_until_sales_are_switched_on() {
+    let (c, offer) = market();
+    c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+        .unwrap();
+    let ann = buyer("ann");
+    assert_eq!(
+        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        "DAILY_SALES_DISABLED"
+    );
+    assert_eq!(
+        code(orders::trial(&c, &ann, &offer, T)),
+        "DAILY_SALES_DISABLED"
+    );
+}
+
+#[test]
+fn a_refused_revocation_is_repeated_and_does_not_block_other_buyers() {
+    let (c, offer) = market();
+    let (ann, bob) = (buyer("ann"), buyer("bob"));
+    let id = subscribed(&c, &ann, &offer, 30, T);
+    orders::set_next(&c, &ann, &id, 0, sub(&c, &id).unwrap().revision, T).unwrap();
+    let end = T + 30 * DAY_MS;
+    pass(&c, T + 29 * DAY_MS);
+    pass(&c, end);
+    client(&c, false, end);
+    assert_eq!(status(&c, &id), "closing");
+    subscribed(&c, &bob, &offer, 30, end + MINUTE_MS);
+    pass(&c, end + 11 * MINUTE_MS);
+    assert_eq!(client(&c, true, end + 11 * MINUTE_MS), ["revoke"]);
+    assert_eq!(status(&c, &id), "ended");
+}
+
+#[test]
+fn outages_follow_reports_failed_requests_and_the_routers_own_silence() {
+    let (c, _) = market();
+    let m = MINUTE_MS;
+    let judge = |reported, failing, worked, ts| {
+        outage::judge_for_test(&c, SHARE, reported, failing, worked, ts)
+    };
+    let spans = || outage::spans(&c, SHARE, 0).unwrap();
+    judge(None, None, 0, T);
+    // A failing streak counts from its first failure.
+    judge(None, Some(T + m), 0, T + 2 * m);
+    assert_eq!(
+        spans(),
+        [Span {
+            from: T + m,
+            to: None
+        }]
+    );
+    // A restart forgets the streak, not the outage.
+    judge(None, None, 0, T + 3 * m);
+    assert!(outage::open(&c, SHARE).unwrap());
+    judge(None, None, T + 3 * m + 1, T + 4 * m);
+    assert_eq!(
+        spans(),
+        [Span {
+            from: T + m,
+            to: Some(T + 4 * m)
+        }]
+    );
+    judge(Some("quota_blocked"), None, 0, T + 5 * m);
+    judge(None, None, 0, T + 6 * m);
+    assert_eq!(
+        spans()[1],
+        Span {
+            from: T + 5 * m,
+            to: Some(T + 6 * m)
+        }
+    );
+    // Nobody was watching for ten minutes.
+    judge(None, None, 0, T + 16 * m);
+    assert_eq!(
+        spans()[2],
+        Span {
+            from: T + 6 * m,
+            to: Some(T + 16 * m)
+        }
+    );
+}
+
+#[test]
+fn an_offer_is_open_to_everybody_the_seller_has_not_turned_away() {
+    let (c, offer) = market();
+    let (ann, bob) = (buyer("ann"), buyer("bob"));
+    let blocked = |who: &Buyer| {
+        let list = views::catalog(&c, Some(who), 30, None, T).unwrap();
+        list["items"][0]["blockedReason"].clone()
+    };
+    assert!(blocked(&ann).is_null());
+
+    let now = time(T).unwrap();
+    c.execute(
+        "INSERT INTO market_counterparties(id,supplier_user_id,supplier_email,buyer_user_id,buyer_email,status,created_at,updated_at)
+         VALUES('ann','seller','seller@example.org','ann','ann@example.org','active',?1,?1)",
+        params![now],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO market_counterparty_access_rules VALUES('ann','share','paid','deny',?1,?1)",
+        params![now],
+    )
+    .unwrap();
+    assert_eq!(blocked(&ann), "not_for_you");
+    assert_eq!(
+        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        "DAILY_NOT_FOR_THIS_BUYER"
+    );
+    assert!(blocked(&bob).is_null());
+
+    // A seller who approves buyers first keeps that right.
+    c.execute(
+        "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,
+         revision,created_at,updated_at) VALUES('seller','seller@example.org','share','paid','whitelist',1,?1,?1)",
+        params![now],
+    )
+    .unwrap();
+    assert_eq!(blocked(&bob), "not_for_you");
+}

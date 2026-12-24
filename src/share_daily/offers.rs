@@ -1,0 +1,281 @@
+//! What a seller puts on sale: one block of daily quota per Share.
+use super::*;
+use crate::share_market::daily::{self, DailyShare};
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Terms {
+    pub total_daily_usd: i64,
+    pub min_daily_usd: i64,
+    pub rate_milli: i64,
+    #[serde(default = "yes")]
+    pub trial_enabled: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+fn check(terms: &Terms, policy: &Policy) -> Result<()> {
+    let step = |usd: i64| usd > 0 && usd % STEP_USD == 0;
+    if !step(terms.total_daily_usd)
+        || !step(terms.min_daily_usd)
+        || terms.total_daily_usd > 100_000
+        || terms.min_daily_usd < policy.min_daily_usd
+        || terms.min_daily_usd > terms.total_daily_usd
+        || !(1..=1000).contains(&terms.rate_milli)
+    {
+        return Err(invalid(
+            "DAILY_TERMS_INVALID",
+            "Check the daily total, the minimum purchase and the discount",
+            json!({"minDailyUsd": policy.min_daily_usd, "stepUsd": STEP_USD, "maxTotalUsd": 100_000}),
+        ));
+    }
+    Ok(())
+}
+
+/// Why a Share cannot be put on sale at all, whatever its state right now.
+pub(super) fn obstacle(
+    c: &Connection,
+    share: &str,
+    installation: &str,
+) -> Result<Option<&'static str>> {
+    if let Some(reason) = daily::unsellable_reason_tx(c, share)? {
+        return Ok(Some(reason));
+    }
+    if !exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_clients WHERE installation_id=?1)",
+        params![installation],
+    )? {
+        return Ok(Some("client_upgrade_required"));
+    }
+    Ok(daily::tariff_tx(c, share)?
+        .is_none()
+        .then_some("pricing_unavailable"))
+}
+
+/// The Share behind an offer, provided a new buyer could use it this minute.
+pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
+    let unavailable = |reason: &str| {
+        conflict(
+            "DAILY_SHARE_UNAVAILABLE",
+            "This Share cannot take orders right now",
+            json!({"reason": reason}),
+        )
+    };
+    let share = daily::share_tx(c, &o.share)?.ok_or_else(|| unavailable("share_missing"))?;
+    if share.installation != o.installation || share.owner_email != o.seller_email {
+        return Err(unavailable("share_changed"));
+    }
+    if let Some(reason) = obstacle(c, &o.share, &o.installation)? {
+        return Err(unavailable(reason));
+    }
+    let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
+    if let Some(reason) = daily::blocking_reason_tx(c, &o.share, &share.app, at)? {
+        return Err(unavailable(&reason));
+    }
+    if outage::open(c, &o.share)? {
+        return Err(unavailable("outage"));
+    }
+    crate::store::model_filters::ensure_orders_open(c, &o.share)?;
+    Ok(share)
+}
+
+pub(super) struct Seller {
+    pub id: String,
+    pub email: String,
+}
+
+fn own_share(c: &Connection, seller: &Seller, share: &str) -> Result<DailyShare> {
+    daily::share_tx(c, share)?
+        .filter(|found| found.owner_email.eq_ignore_ascii_case(&seller.email))
+        .ok_or_else(|| missing("Share"))
+}
+
+pub(super) fn create(
+    c: &Connection,
+    seller: &Seller,
+    share_id: &str,
+    terms: &Terms,
+    ts: i64,
+) -> Result<String> {
+    let policy = require_sales(c)?;
+    check(terms, &policy)?;
+    let share = own_share(c, seller, share_id)?;
+    if exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_offers WHERE share_id=?1 AND status!='closed')",
+        params![share_id],
+    )? {
+        return Err(conflict(
+            "DAILY_OFFER_EXISTS",
+            "This Share is already on sale",
+            json!({}),
+        ));
+    }
+    if let Some(reason) = obstacle(c, share_id, &share.installation)? {
+        return Err(conflict(
+            "DAILY_SHARE_NOT_SELLABLE",
+            "This Share cannot be sold as daily quota",
+            json!({"reason": reason}),
+        ));
+    }
+    use crate::market_provider_identity::{
+        MarketProviderIdentityResolution as Identity, ensure_market_provider_identity_tx,
+    };
+    if let Identity::Conflict(_) =
+        ensure_market_provider_identity_tx(c, Some(&seller.id), &seller.email, &time(ts)?)?
+    {
+        return Err(AppError::Conflict(
+            "the Share owner identity conflicts with an existing Market Provider".into(),
+        ));
+    }
+    crate::market_provider_finance::require_paid_offer_setup_tx(c, &seller.id)?;
+    let new = id("sdo");
+    let provider = share
+        .capability
+        .as_ref()
+        .map(|capability| {
+            capability
+                .provider_type
+                .clone()
+                .unwrap_or_else(|| capability.provider_family.clone())
+        })
+        .unwrap_or_else(|| "other".into());
+    c.execute(
+        "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
+         total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12,?12)",
+        params![
+            new,
+            share_id,
+            share.installation,
+            seller.id,
+            seller.email.to_ascii_lowercase(),
+            share.app,
+            provider,
+            terms.total_daily_usd,
+            terms.min_daily_usd,
+            terms.rate_milli,
+            terms.trial_enabled,
+            ts
+        ],
+    )?;
+    event(c, &new, &seller.id, "offer_created", detail(terms), ts)?;
+    Ok(new)
+}
+
+fn detail(terms: &Terms) -> Value {
+    json!({"totalDailyUsd": terms.total_daily_usd, "minDailyUsd": terms.min_daily_usd,
+        "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled})
+}
+
+pub(super) fn owned(c: &Connection, seller: &str, id: &str) -> Result<Offer> {
+    let o = offer(c, id)?;
+    if o.seller != seller {
+        return Err(missing("offer"));
+    }
+    Ok(o)
+}
+
+/// New terms reach new orders at once and running subscriptions only at their
+/// next renewal. Every open quote becomes stale through the revision.
+pub(super) fn update(
+    c: &Connection,
+    seller: &str,
+    id: &str,
+    terms: &Terms,
+    revision: i64,
+    ts: i64,
+) -> Result<()> {
+    let o = owned(c, seller, id)?;
+    check(terms, &policy(c)?)?;
+    if o.status == "closed" {
+        return Err(conflict(
+            "DAILY_OFFER_CLOSED",
+            "This offer is closed",
+            json!({}),
+        ));
+    }
+    if o.revision != revision {
+        return Err(conflict(
+            "DAILY_REVISION_CHANGED",
+            "This offer changed; reload and retry",
+            json!({"revision": o.revision}),
+        ));
+    }
+    c.execute(
+        "UPDATE share_daily_offers SET total_daily_usd=?2,min_daily_usd=?3,rate_milli=?4,trial_enabled=?5,
+         revision=revision+1,updated_ms=?6 WHERE id=?1",
+        params![
+            o.id,
+            terms.total_daily_usd,
+            terms.min_daily_usd,
+            terms.rate_milli,
+            terms.trial_enabled,
+            ts
+        ],
+    )?;
+    event(c, &o.id, seller, "offer_updated", detail(terms), ts)
+}
+
+/// Pausing stops new orders and expansions. Closing also ends every
+/// subscription when its paid period is over.
+pub(super) fn set_status(c: &Connection, seller: &str, id: &str, to: &str, ts: i64) -> Result<()> {
+    let o = owned(c, seller, id)?;
+    if o.status == to {
+        return Ok(());
+    }
+    if o.status == "closed" {
+        return Err(conflict(
+            "DAILY_OFFER_CLOSED",
+            "This offer is closed",
+            json!({}),
+        ));
+    }
+    if to == "active" {
+        require_sales(c)?;
+        if let Some(reason) = obstacle(c, &o.share, &o.installation)? {
+            return Err(conflict(
+                "DAILY_SHARE_NOT_SELLABLE",
+                "This Share cannot be sold as daily quota",
+                json!({"reason": reason}),
+            ));
+        }
+    }
+    c.execute(
+        "UPDATE share_daily_offers SET status=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![o.id, to, ts],
+    )?;
+    event(
+        c,
+        &o.id,
+        seller,
+        "offer_status",
+        json!({"from": o.status, "to": to}),
+        ts,
+    )?;
+    if to == "closed" {
+        let running = rows(
+            c,
+            &format!(
+                "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 AND kind='paid' AND status IN ('pending','active')"
+            ),
+            params![o.id],
+            sub_row,
+        )?;
+        for s in running {
+            notify(
+                c,
+                "buyer",
+                &s.buyer,
+                "share_daily_declined",
+                &s,
+                &format!("closed:{}", o.id),
+                json!({"declined": true, "atMs": s.period_end().map(|day| day * DAY_MS)}),
+                ts,
+            )?;
+        }
+    }
+    Ok(())
+}

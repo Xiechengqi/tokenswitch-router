@@ -3881,6 +3881,9 @@ impl AppStore {
                 // Request logs may carry the Server-recognised
                 // `clientFamily` / `clientVersion`.
                 "shareRequestClientIdentityV1".into(),
+                // `policy.dailyQuota`, `ownerPricedModels` in the tariff answer
+                // and `POST /v1/shares/daily-statements`.
+                crate::share_daily::CAPABILITY.into(),
             ],
         };
         if pending_filters {
@@ -40831,6 +40834,7 @@ pub(crate) mod tests {
             role: role.to_string(),
             active: true,
             policy: crate::models::ShareUserPolicy {
+                daily_quota: false,
                 allowed_operations: None,
                 value_quota: None,
                 parallel_limit: Some(2),

@@ -90,6 +90,7 @@ mod server_state;
 mod service_activity;
 mod share_account_identity;
 mod share_capabilities;
+mod share_daily;
 mod share_favorites;
 mod share_market;
 mod share_market_audit;
@@ -376,6 +377,7 @@ async fn main() -> Result<()> {
         dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
     };
     crate::token_market::worker::start(state.clone());
+    crate::share_daily::worker::start(state.clone());
     let startup_reconnect_grace =
         crate::notifications::route_reconnect_grace(&config.client_notifications);
 

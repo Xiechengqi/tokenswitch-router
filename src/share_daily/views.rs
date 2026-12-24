@@ -1,0 +1,534 @@
+//! What the pages read. Nothing here writes.
+use super::*;
+use crate::share_market::daily;
+
+/// Below this the offer is marked as often interrupted and sorted last.
+const STEADY: i64 = 950;
+
+fn number(units: Option<i64>) -> String {
+    units.unwrap_or(0).to_string()
+}
+
+struct Shown {
+    name: Option<String>,
+    provider: Value,
+    models: Vec<String>,
+    subscription_level: Option<String>,
+}
+
+fn shown(c: &Connection, share: &str) -> Result<Shown> {
+    let name = c
+        .query_row(
+            "SELECT subdomain FROM shares WHERE share_id=?1",
+            params![share],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let capability = daily::share_tx(c, share)?.and_then(|share| share.capability);
+    let mut models: Vec<String> = capability
+        .iter()
+        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
+        .cloned()
+        .collect();
+    models.dedup();
+    Ok(Shown {
+        name,
+        provider: capability.as_ref().map_or(Value::Null, |capability| {
+            json!({"family": capability.provider_family, "name": capability.provider_name})
+        }),
+        models,
+        subscription_level: capability.and_then(|capability| capability.subscription_level),
+    })
+}
+
+/// The reason this many dollars cannot be bought here, if any.
+fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Option<&'static str> {
+    let min = o.min.max(policy.min_daily_usd);
+    if full {
+        Some("buyers_full")
+    } else if left < min {
+        Some("sold_out")
+    } else if wanted < min {
+        Some("below_minimum")
+    } else if wanted > left {
+        Some("not_enough")
+    } else if left != wanted && left - wanted < min {
+        Some("remainder")
+    } else {
+        None
+    }
+}
+
+fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
+    orders::choices(o, left, policy.min_daily_usd)
+        .into_iter()
+        .min_by_key(|daily| ((daily - wanted).abs(), *daily))
+}
+
+pub(super) fn catalog(
+    c: &Connection,
+    buyer: Option<&orders::Buyer>,
+    wanted: i64,
+    provider: Option<&str>,
+    ts: i64,
+) -> Result<Value> {
+    let policy = policy(c)?;
+    let offers = if policy.sales_enabled {
+        rows(
+            c,
+            &format!(
+                "SELECT {OFFER} FROM share_daily_offers WHERE status='active' ORDER BY rate_milli,created_ms"
+            ),
+            [],
+            offer_row,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut providers: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut items = Vec::new();
+    for o in offers {
+        *providers.entry(o.provider_type.clone()).or_default() += 1;
+        if provider.is_some_and(|provider| provider != o.provider_type) {
+            continue;
+        }
+        let left = (o.total - sold(c, &o.share)?).max(0);
+        let taken = buyers(c, &o.share)?;
+        let since: i64 = c.query_row(
+            "SELECT created_ms FROM share_daily_offers WHERE id=?1",
+            params![o.id],
+            |r| r.get(0),
+        )?;
+        let uptime = outage::uptime(c, &o.share, since, ts)?;
+        let blocked = match offers::ready(c, &o, ts) {
+            Ok(_) => {
+                refusal(&o, &policy, left, taken >= policy.max_buyers, wanted).map(str::to_owned)
+            }
+            Err(AppError::Coded { details, .. }) => Some(
+                details["reason"]
+                    .as_str()
+                    .unwrap_or("unavailable")
+                    .to_owned(),
+            ),
+            Err(error) => return Err(error),
+        };
+        let own = buyer.is_some_and(|buyer| buyer.id == o.seller);
+        let blocked = match buyer {
+            Some(buyer)
+                if !own
+                    && !crate::market_access::listed_share_allowed_tx(
+                        c,
+                        &o.seller,
+                        &buyer.id,
+                        &buyer.email,
+                    )? =>
+            {
+                Some("not_for_you".to_owned())
+            }
+            _ => blocked,
+        };
+        let subscription: Option<String> = match buyer {
+            Some(buyer) => c
+                .query_row(
+                    "SELECT id FROM share_daily_subscriptions WHERE buyer_user_id=?1 AND share_id=?2
+                     AND kind='paid' AND status!='ended'",
+                    params![buyer.id, o.share],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        let trial = o.trial
+            && blocked.as_deref().is_none_or(|reason| {
+                // The trial needs a working Share, not quota on sale.
+                matches!(
+                    reason,
+                    "below_minimum" | "not_enough" | "remainder" | "sold_out" | "buyers_full"
+                )
+            })
+            && orders::trial_slots(c, &o.share, ts)?
+            && match buyer {
+                Some(buyer) => !own && subscription.is_none() && !orders::tried(c, buyer, &o)?,
+                None => true,
+            };
+        let shown = shown(c, &o.share)?;
+        items.push(json!({
+            "id": o.id,
+            "revision": o.revision,
+            "shareName": shown.name,
+            "appType": o.app,
+            "providerType": o.provider_type,
+            "provider": shown.provider,
+            "subscriptionLevel": shown.subscription_level,
+            "models": shown.models,
+            "totalDailyUsd": o.total,
+            "availableDailyUsd": left,
+            "minDailyUsd": o.min.max(policy.min_daily_usd),
+            "rateMilli": o.rate,
+            "buyers": taken,
+            "maxBuyers": policy.max_buyers,
+            "monthlyUnits": units(day_fee(wanted, o.rate) * PERIOD_DAYS),
+            "parallelLimit": parallel(wanted, policy.max_parallel, daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit)),
+            "uptimeMilli": uptime,
+            "steady": uptime.is_none_or(|uptime| uptime >= STEADY),
+            "blockedReason": blocked,
+            "nearestDailyUsd": blocked.as_ref().and_then(|_| nearest(&o, &policy, left, wanted)),
+            "trial": trial,
+            "own": own,
+            "subscriptionId": subscription,
+        }));
+    }
+    // Cheapest first; what is often down, and what cannot be bought, last.
+    items.sort_by_key(|item| {
+        (
+            !item["blockedReason"].is_null(),
+            item["steady"] == false,
+            item["rateMilli"].as_i64(),
+        )
+    });
+    Ok(json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}))
+}
+
+fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
+    let o = offer(c, &s.offer)?;
+    let shown = shown(c, &s.share)?;
+    let today = day_of(ts);
+    let used = usage::on(c, &s.id, today)?;
+    let open = open_lot(c, &s.id)?;
+    let clock = settle::exit_view(c, s, ts)?;
+    let rate = s.renewal_rate.unwrap_or(o.rate);
+    let limit = daily::share_tx(c, &s.share)?.and_then(|share| share.parallel_limit);
+    let policy = policy(c)?;
+    let mut view = json!({
+        "id": s.id,
+        "kind": if s.trial { "trial" } else { "paid" },
+        "status": s.status,
+        "revision": s.revision,
+        "offerId": s.offer,
+        "shareName": shown.name,
+        "appType": o.app,
+        "providerType": o.provider_type,
+        "provider": shown.provider,
+        "models": shown.models,
+        "currentDailyUsd": s.current,
+        "nextDailyUsd": s.next(),
+        "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
+        "lockedRateMilli": s.locked_rate,
+        "parallelLimit": parallel(s.current, policy.max_parallel, limit),
+        "periodSeq": s.seq,
+        "periodStartMs": s.first_day.map(|day| day * DAY_MS),
+        "periodEndMs": s.period_end().map(|day| day * DAY_MS),
+        "resetsAtMs": (today + 1) * DAY_MS,
+        "usedTodayPicos": used.map(|(used, _)| used.to_string()),
+        "renewal": (!s.trial).then(|| json!({
+            "rateMilli": rate,
+            "priced": s.renewal_rate.is_some(),
+            "amountUnits": units(day_fee(s.next(), rate) * PERIOD_DAYS),
+            "needsConfirmation": s.renewal_rate.is_some_and(|rate| rate > s.locked_rate.unwrap_or(rate)) && !s.confirmed,
+            "confirmed": s.confirmed,
+            "declined": s.declined || o.status == "closed",
+            "deadlineMs": s.deadline,
+        })),
+        "pending": open.map(|lot| json!({
+            "id": lot.id,
+            "expand": lot.expand,
+            "scheduled": lot.status == "scheduled",
+            "dailyUsd": lot.daily,
+            "firstDay": lot.first_day,
+            "amountUnits": units(lot.amount),
+            "deadlineMs": lot.deadline,
+        })),
+        "outage": outage::open(c, &s.share)?,
+        "exit": clock.map(|clock| json!({
+            "allowed": clock.allowed(),
+            "continuousMs": clock.continuous_ms,
+            "weekMs": clock.week_ms,
+            "requiredMs": EXIT_MS,
+        })),
+        "trialEndsMs": s.trial_ends,
+        "endReason": s.end_reason,
+        "createdMs": s.created,
+    });
+    if seller {
+        // The seller granted this account access and sees it on the Client.
+        view["buyerEmail"] = json!(s.email);
+    }
+    Ok(view)
+}
+
+pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Value> {
+    let subs = rows(
+        c,
+        &format!(
+            "SELECT {SUB} FROM share_daily_subscriptions WHERE buyer_user_id=?1
+             ORDER BY status='ended',created_ms DESC LIMIT 200"
+        ),
+        params![buyer.id],
+        sub_row,
+    )?;
+    let items = subs
+        .iter()
+        .map(|s| summary(c, s, false, ts))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"items": items}))
+}
+
+/// Every day, every lot and every outage behind the money.
+pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
+    let lots = rows(
+        c,
+        "SELECT id,kind,daily_usd,rate_milli,first_day,days,amount_units,status,failure,applied_ms,period_seq,created_ms
+         FROM share_daily_lots WHERE subscription_id=?1 ORDER BY created_ms DESC LIMIT 200",
+        params![s.id],
+        |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "dailyUsd": r.get::<_, i64>(2)?,
+                "rateMilli": r.get::<_, i64>(3)?, "firstDay": r.get::<_, i64>(4)?, "days": r.get::<_, i64>(5)?,
+                "amountUnits": number(r.get(6)?), "status": r.get::<_, String>(7)?,
+                "failure": r.get::<_, Option<String>>(8)?, "appliedMs": r.get::<_, Option<i64>>(9)?,
+                "periodSeq": r.get::<_, i64>(10)?, "createdMs": r.get::<_, i64>(11)?}))
+        },
+    )?;
+    let days = rows(
+        c,
+        "SELECT day,SUM(fee_units),SUM(refund_units),SUM(commission_units),MAX(down_seconds),MAX(quota_usd),MAX(used_picos),
+            MIN(usage_source),MIN(unlock_ms),SUM(payout='pending'),SUM(payout='disputed'),SUM(payout='refunded')
+         FROM share_daily_settlements WHERE subscription_id=?1 GROUP BY day ORDER BY day DESC LIMIT 120",
+        params![s.id],
+        |r| {
+            Ok(json!({"day": r.get::<_, i64>(0)?, "feeUnits": number(r.get(1)?), "refundUnits": number(r.get(2)?),
+                "commissionUnits": number(r.get(3)?), "downSeconds": r.get::<_, i64>(4)?, "quotaUsd": r.get::<_, i64>(5)?,
+                "settledUsedPicos": r.get::<_, Option<String>>(6)?, "usageSource": r.get::<_, String>(7)?,
+                "claimableUntilMs": r.get::<_, i64>(8)?, "claimable": r.get::<_, i64>(9)? > 0,
+                "disputed": r.get::<_, i64>(10)? > 0, "claimRefunded": r.get::<_, i64>(11)? > 0}))
+        },
+    )?;
+    let usage = rows(
+        c,
+        "SELECT day,used_picos,final FROM share_daily_usage WHERE subscription_id=?1 ORDER BY day DESC LIMIT 120",
+        params![s.id],
+        |r| {
+            Ok(
+                json!({"day": r.get::<_, i64>(0)?, "usedPicos": r.get::<_, String>(1)?, "final": r.get::<_, bool>(2)?}),
+            )
+        },
+    )?;
+    let outages = rows(
+        c,
+        "SELECT started_ms,ended_ms,reason FROM share_daily_outages WHERE share_id=?1
+         AND COALESCE(ended_ms,?3)>=?2 AND started_ms<=?3 ORDER BY started_ms DESC LIMIT 500",
+        params![s.share, s.created, ts],
+        |r| {
+            Ok(
+                json!({"startedMs": r.get::<_, i64>(0)?, "endedMs": r.get::<_, Option<i64>>(1)?, "reason": r.get::<_, String>(2)?}),
+            )
+        },
+    )?;
+    let claims = rows(
+        c,
+        "SELECT id,day,reason,opened_ms,resolution,note,resolved_ms FROM share_daily_claims WHERE subscription_id=?1 ORDER BY opened_ms DESC",
+        params![s.id],
+        claim_row,
+    )?;
+    let mut view = summary(c, s, seller, ts)?;
+    view["lots"] = lots.into();
+    view["days"] = days.into();
+    view["usage"] = usage.into();
+    view["outages"] = outages.into();
+    view["claims"] = claims.into();
+    Ok(view)
+}
+
+fn claim_row(r: &Row<'_>) -> crate::db::Result<Value> {
+    Ok(
+        json!({"id": r.get::<_, String>(0)?, "day": r.get::<_, i64>(1)?, "reason": r.get::<_, String>(2)?,
+        "openedMs": r.get::<_, i64>(3)?, "resolution": r.get::<_, Option<String>>(4)?,
+        "note": r.get::<_, Option<String>>(5)?, "resolvedMs": r.get::<_, Option<i64>>(6)?}),
+    )
+}
+
+/// The seller's Shares with the models a buyer could use, before pricing is
+/// looked up outside the database lock.
+pub(super) struct Candidate {
+    pub share: String,
+    pub installation: String,
+    pub models: Vec<String>,
+    pub view: Value,
+}
+
+pub(super) fn candidates(
+    c: &Connection,
+    seller: &offers::Seller,
+    ts: i64,
+) -> Result<Vec<Candidate>> {
+    let shares: Vec<String> = rows(
+        c,
+        "SELECT share_id FROM shares WHERE lower(owner_email)=lower(?1) ORDER BY subdomain LIMIT 200",
+        params![seller.email],
+        |r| r.get(0),
+    )?;
+    let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
+    let mut out = Vec::new();
+    for id in shares {
+        let Some(share) = daily::share_tx(c, &id)? else {
+            continue;
+        };
+        let shown = shown(c, &id)?;
+        let listed: Option<String> = c
+            .query_row(
+                "SELECT id FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        out.push(Candidate {
+            view: json!({
+                "shareId": id,
+                "shareName": shown.name,
+                "appType": share.app,
+                "provider": shown.provider,
+                "subscriptionLevel": shown.subscription_level,
+                "parallelLimit": share.parallel_limit,
+                "offerId": listed,
+                "blockedReason": offers::obstacle(c, &id, &share.installation)?,
+                "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
+            }),
+            share: id,
+            installation: share.installation,
+            models: shown.models,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
+    let offers = rows(
+        c,
+        &format!(
+            "SELECT {OFFER} FROM share_daily_offers WHERE provider_user_id=?1 ORDER BY status='closed',created_ms DESC LIMIT 200"
+        ),
+        params![seller],
+        offer_row,
+    )?;
+    let items = offers
+        .iter()
+        .map(|o| offer_view(c, o, ts))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"policy": policy(c)?, "items": items}))
+}
+
+fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
+    let shown = shown(c, &o.share)?;
+    let (fees, refunds, commissions, credited, waiting): (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = c.query_row(
+        "SELECT SUM(d.fee_units),SUM(d.refund_units+CASE WHEN d.payout='refunded' THEN d.fee_units-d.refund_units ELSE 0 END),
+            SUM(CASE WHEN d.payout='credited' THEN d.commission_units ELSE 0 END),
+            SUM(CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END),
+            SUM(CASE WHEN d.payout IN ('pending','disputed') THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END)
+         FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id WHERE s.offer_id=?1",
+        params![o.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let since: i64 = c.query_row(
+        "SELECT created_ms FROM share_daily_offers WHERE id=?1",
+        params![o.id],
+        |r| r.get(0),
+    )?;
+    let sold = sold(c, &o.share)?;
+    Ok(json!({
+        "id": o.id,
+        "shareId": o.share,
+        "shareName": shown.name,
+        "appType": o.app,
+        "providerType": o.provider_type,
+        "provider": shown.provider,
+        "models": shown.models,
+        "status": o.status,
+        "revision": o.revision,
+        "totalDailyUsd": o.total,
+        "minDailyUsd": o.min,
+        "rateMilli": o.rate,
+        "trialEnabled": o.trial,
+        "soldDailyUsd": sold,
+        "availableDailyUsd": (o.total - sold).max(0),
+        "buyers": buyers(c, &o.share)?,
+        "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
+        "outage": outage::open(c, &o.share)?,
+        "settledUnits": number(fees),
+        "refundedUnits": number(refunds),
+        "commissionUnits": number(commissions),
+        "creditedUnits": number(credited),
+        "escrowUnits": number(waiting),
+        "createdMs": since,
+    }))
+}
+
+pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
+    let subs = rows(
+        c,
+        &format!(
+            "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 ORDER BY status='ended',created_ms DESC LIMIT 200"
+        ),
+        params![o.id],
+        sub_row,
+    )?;
+    let mut view = offer_view(c, o, ts)?;
+    view["subscriptions"] = subs
+        .iter()
+        .map(|s| summary(c, s, true, ts))
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    Ok(view)
+}
+
+pub(super) fn admin(c: &Connection) -> Result<Value> {
+    let claims = rows(
+        c,
+        "SELECT k.id,k.day,k.reason,k.opened_ms,k.resolution,k.note,k.resolved_ms,k.subscription_id,s.share_id,
+            (SELECT SUM(fee_units-refund_units) FROM share_daily_settlements d WHERE d.subscription_id=s.id AND d.day=k.day)
+         FROM share_daily_claims k JOIN share_daily_subscriptions s ON s.id=k.subscription_id
+         ORDER BY k.resolved_ms IS NOT NULL,k.opened_ms DESC LIMIT 200",
+        [],
+        |r| {
+            let mut view = claim_row(r)?;
+            view["subscriptionId"] = json!(r.get::<_, String>(7)?);
+            view["shareId"] = json!(r.get::<_, String>(8)?);
+            view["disputableUnits"] = json!(number(r.get(9)?));
+            Ok(view)
+        },
+    )?;
+    let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+    Ok(json!({
+        "policy": policy(c)?,
+        "claims": claims,
+        "activeOffers": count("SELECT COUNT(*) FROM share_daily_offers WHERE status='active'")?,
+        "paidSubscriptions": count("SELECT COUNT(*) FROM share_daily_subscriptions WHERE kind='paid' AND status!='ended'")?,
+        "openOutages": count("SELECT COUNT(*) FROM share_daily_outages WHERE ended_ms IS NULL")?,
+        "mismatches": rows(c, "SELECT id FROM share_daily_mismatches LIMIT 100", [], |r| r.get::<_, String>(0))?,
+    }))
+}
+
+/// The whole trail of one subscription, for deciding a claim.
+pub(super) fn evidence(c: &Connection, id: &str, ts: i64) -> Result<Value> {
+    let s = sub(c, id)?;
+    let mut view = detail(c, &s, true, ts)?;
+    view["sellerUserId"] = json!(s.seller);
+    view["buyerUserId"] = json!(s.buyer);
+    view["shareId"] = json!(s.share);
+    view["events"] = rows(
+        c,
+        "SELECT actor,kind,detail_json,created_ms FROM share_daily_events WHERE subject=?1 ORDER BY seq DESC LIMIT 500",
+        params![id],
+        |r| {
+            Ok(json!({"actor": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+                "detail": serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap_or_default(),
+                "createdMs": r.get::<_, i64>(3)?}))
+        },
+    )?
+    .into();
+    Ok(view)
+}

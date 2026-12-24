@@ -30,6 +30,7 @@ use crate::store::{AppStore, ShareRouteTarget, fetch_share_runtime_snapshot_from
 mod client_entries;
 pub(crate) mod control_policy;
 mod control_recovery;
+pub(crate) mod daily;
 mod directory;
 pub(crate) mod rentals;
 pub(crate) use control_recovery::reject_invalid_reply_tx;
@@ -2321,6 +2322,7 @@ fn contract_policy(record: &SubscriptionRecord) -> Result<ShareUserPolicy, AppEr
             .map(|value| value.timestamp_millis()),
         allowed_apps: market_allowed_apps(),
         allowed_operations: (record.service_schema_version >= 3).then(Vec::new),
+        daily_quota: false,
     })
 }
 
@@ -7603,6 +7605,9 @@ impl AppStore {
             ));
         }
         ensure_share_market_app_scope_supported_tx(&tx, share_id)?;
+        if crate::share_daily::occupies_share_tx(&tx, share_id)? {
+            return Err(crate::share_daily::occupied_error());
+        }
         if free_access {
             return Err(AppError::Conflict(
                 "disable public free access before listing the Share in Share Market".into(),
@@ -7900,6 +7905,9 @@ impl AppStore {
             ));
         }
         validate_publish_seats_tx(&tx, session, &context, &all_seats)?;
+        if crate::share_daily::occupies_share_tx(&tx, &context.share_id)? {
+            return Err(crate::share_daily::occupied_error());
+        }
         close_reclaimable_stale_listings_tx(&tx, &context.share_id, &session.email, &now)?;
         if let Some(active_listing_id) =
             other_active_listing_tx(&tx, &context.share_id, listing_id)?
@@ -10606,6 +10614,7 @@ impl AppStore {
             expires_at: None,
             allowed_apps: market_allowed_apps(),
             allowed_operations: current_service.allowed_operations.clone(),
+            daily_quota: false,
         };
         let subscription_id = Uuid::new_v4().to_string();
         let entitlement_id = Uuid::new_v4().to_string();
@@ -12076,6 +12085,12 @@ pub(crate) fn terminate_installation_for_takeover_tx(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(map_db("read takeover Share subscriptions"))?
     };
+    crate::share_daily::retire_installation_tx(
+        tx,
+        installation_id,
+        reason,
+        parse_time(now)?.timestamp_millis(),
+    )?;
     for (subscription_id, seat_id, listing_id) in subscriptions {
         tx.execute(
             "UPDATE share_control_operations
@@ -12154,6 +12169,12 @@ pub(crate) fn retire_deleted_share_market_tx(
         params![share_id, now, reason],
     )
     .map_err(map_db("cancel deleted Share access requests"))?;
+    crate::share_daily::retire_share_tx(
+        conn,
+        share_id,
+        reason,
+        parse_time(now)?.timestamp_millis(),
+    )?;
 
     let subscriptions = {
         let mut statement = conn
@@ -12238,6 +12259,13 @@ pub(crate) fn rebind_share_market_owner_tx(
     now: &str,
     identity_conflict: &mut Option<crate::market_provider_identity::MarketProviderIdentityConflict>,
 ) -> Result<(), AppError> {
+    // Buyers of daily quota chose this seller; a new owner starts afresh.
+    crate::share_daily::retire_share_tx(
+        conn,
+        share_id,
+        "owner_changed",
+        parse_time(now)?.timestamp_millis(),
+    )?;
     let listings = {
         let mut statement = conn
             .prepare(
@@ -13221,6 +13249,7 @@ impl AppStore {
                             })
                     })
                     .transpose()?
+                    .or(daily::duration_seconds_tx(&tx, &operation_id)?)
             } else {
                 None
             };
@@ -13516,6 +13545,17 @@ pub(crate) fn handle_control_edit_ack_with_effect(
     if operation_status != "dispatched" {
         return Ok(());
     }
+    let is_daily = daily::owns_tx(conn, &operation_id)?;
+    if is_daily && status == "applied" {
+        return daily::applied_tx(
+            conn,
+            &operation_id,
+            edit_id,
+            applied_at_ms.unwrap_or(parse_time(now)?.timestamp_millis()),
+            effective_policy,
+            now,
+        );
+    }
     // A pack does not change the base grant. Only an authenticated
     // entitlement projection carrying its ID proves activation.
     if rentals::operation(conn, &operation_id)?.is_some()
@@ -13726,6 +13766,9 @@ pub(crate) fn handle_control_edit_ack_with_effect(
             .map_err(map_db("retry Share control operation"))?;
         }
         return Ok(());
+    }
+    if is_daily {
+        return daily::rejected_tx(conn, &operation_id, error_message, error_code, now);
     }
     let dead_letter =
         action == "revoke" && (explicitly_nonretryable || attempts >= MAX_CONTROL_ATTEMPTS);

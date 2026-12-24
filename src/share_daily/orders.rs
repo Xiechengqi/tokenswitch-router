@@ -1,0 +1,1003 @@
+//! Buying: quotes, the first period, expansions, trials, and what the buyer
+//! wants from the next period.
+//!
+//! Money is reserved when the buyer submits and taken only after the Client
+//! has confirmed the access, in the same transaction as that confirmation.
+use super::*;
+use crate::{
+    market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx},
+    market_wallet,
+};
+use control::Purpose;
+
+const QUOTE_MS: i64 = 5 * MINUTE_MS;
+/// How long a Client may take to confirm before the money is released.
+const CONFIRM_MS: i64 = 10 * MINUTE_MS;
+const MAX_TRIALS_ACTIVE: i64 = 2;
+const MAX_TRIALS_PER_DAY: i64 = 3;
+
+#[derive(Debug, Clone)]
+pub(super) struct Buyer {
+    pub id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Quote {
+    pub id: String,
+    pub kind: &'static str,
+    pub offer_id: String,
+    /// The quota this quote adds. Equal to `total_daily_usd` for a purchase.
+    pub daily_usd: i64,
+    pub total_daily_usd: i64,
+    pub rate_milli: i64,
+    pub first_day: i64,
+    pub days: i64,
+    pub amount_units: String,
+    pub parallel_limit: i64,
+    pub expires_ms: i64,
+    pub funding: Value,
+}
+
+fn stale() -> AppError {
+    conflict(
+        "DAILY_QUOTE_STALE",
+        "This quote is out of date; request a new one",
+        json!({}),
+    )
+}
+
+fn pending_change() -> AppError {
+    conflict(
+        "DAILY_CHANGE_PENDING",
+        "An earlier change is still being applied",
+        json!({}),
+    )
+}
+
+/// Everything that must hold for this buyer to take new access on this offer.
+fn admit(c: &Connection, o: &Offer, buyer: &Buyer, ts: i64) -> Result<()> {
+    if o.status != "active" {
+        return Err(conflict(
+            "DAILY_OFFER_CLOSED",
+            "This offer is not on sale",
+            json!({}),
+        ));
+    }
+    if o.seller == buyer.id || o.seller_email.eq_ignore_ascii_case(&buyer.email) {
+        return Err(conflict(
+            "DAILY_OWN_SHARE",
+            "You cannot buy your own Share",
+            json!({}),
+        ));
+    }
+    if !crate::market_access::listed_share_allowed_tx(c, &o.seller, &buyer.id, &buyer.email)? {
+        return Err(AppError::coded_forbidden(
+            "DAILY_NOT_FOR_THIS_BUYER",
+            "The seller does not sell to this account",
+            json!({"reason": "not_for_you"}),
+        ));
+    }
+    let share = offers::ready(c, o, ts)?;
+    // The buyer's own trial makes way for the purchase. Any other access
+    // belongs to someone else's agreement and must not be overwritten.
+    if let Some(grant) = share.grants.get(&buyer.email).filter(|grant| grant.active) {
+        let own = exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
+             WHERE entitlement_id=?1 AND buyer_user_id=?2 AND kind='trial')",
+            params![
+                grant.entitlement_id.as_deref().unwrap_or_default(),
+                buyer.id
+            ],
+        )?;
+        if !own {
+            return Err(conflict(
+                "DAILY_ALREADY_HAS_ACCESS",
+                "This account already has access to the Share",
+                json!({}),
+            ));
+        }
+    }
+    ensure_finance_scopes_safe_tx(
+        c,
+        &[
+            FinanceScope::User(&buyer.id),
+            FinanceScope::Provider(&o.seller),
+        ],
+    )
+}
+
+fn live(c: &Connection, buyer: &str, share: &str, kind: &str) -> Result<Option<Sub>> {
+    Ok(c.query_row(
+        &format!("SELECT {SUB} FROM share_daily_subscriptions WHERE buyer_user_id=?1 AND share_id=?2 AND kind=?3 AND status!='ended'"),
+        params![buyer, share, kind],
+        sub_row,
+    )
+    .optional()?)
+}
+
+/// Amounts the offer can still sell, largest useful first: it must not leave a
+/// remainder below the seller's minimum that nobody could buy.
+pub(super) fn choices(o: &Offer, left: i64, floor: i64) -> Vec<i64> {
+    let min = o.min.max(floor);
+    let mut out: Vec<i64> = (min..=left)
+        .step_by(STEP_USD as usize)
+        .filter(|daily| left - daily == 0 || left - daily >= min)
+        .collect();
+    out.reverse();
+    out
+}
+
+fn fits(c: &Connection, o: &Offer, policy: &Policy, daily: i64) -> Result<()> {
+    let left = o.total - sold(c, &o.share)?;
+    let min = o.min.max(policy.min_daily_usd);
+    if daily % STEP_USD != 0 || daily < min {
+        return Err(invalid(
+            "DAILY_QUOTA_INVALID",
+            "The daily quota is below the minimum or not a multiple of $5",
+            json!({"minDailyUsd": min, "stepUsd": STEP_USD}),
+        ));
+    }
+    if daily > left {
+        return Err(conflict(
+            "DAILY_CAPACITY_CHANGED",
+            "Not enough daily quota is left",
+            json!({"availableDailyUsd": left.max(0)}),
+        ));
+    }
+    if left != daily && left - daily < min {
+        let near: Vec<_> = choices(o, left, policy.min_daily_usd)
+            .into_iter()
+            .take(20)
+            .collect();
+        return Err(conflict(
+            "DAILY_REMAINDER_TOO_SMALL",
+            "This amount would leave a remainder nobody can buy",
+            json!({"availableDailyUsd": left, "choices": near}),
+        ));
+    }
+    if buyers(c, &o.share)? >= policy.max_buyers {
+        return Err(conflict(
+            "DAILY_BUYERS_FULL",
+            "This Share has reached its number of buyers",
+            json!({"maxBuyers": policy.max_buyers}),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn quote(
+    c: &Connection,
+    buyer: &Buyer,
+    offer_id: &str,
+    daily: i64,
+    next_day: bool,
+    ts: i64,
+) -> Result<Quote> {
+    let policy = require_sales(c)?;
+    let o = offer(c, offer_id)?;
+    admit(c, &o, buyer, ts)?;
+    if let Some(s) = live(c, &buyer.id, &o.share, "paid")? {
+        return Err(conflict(
+            "DAILY_ALREADY_SUBSCRIBED",
+            "You already subscribe to this Share; expand that subscription",
+            json!({"subscriptionId": s.id}),
+        ));
+    }
+    fits(c, &o, &policy, daily)?;
+    let first = day_of(ts) + i64::from(next_day);
+    save_quote(
+        c,
+        buyer,
+        &o,
+        None,
+        daily,
+        daily,
+        o.rate,
+        first,
+        PERIOD_DAYS,
+        &policy,
+        ts,
+    )
+}
+
+/// Growth is charged for the days that are left, today included, at the lower
+/// of the buyer's own rate and the current one.
+pub(super) fn expansion_quote(
+    c: &Connection,
+    buyer: &Buyer,
+    subscription: &str,
+    to_daily: i64,
+    ts: i64,
+) -> Result<Quote> {
+    let policy = require_sales(c)?;
+    let s = owned(c, buyer, subscription)?;
+    let o = offer(c, &s.offer)?;
+    let days = expandable(c, &s, &o, ts)?;
+    admit_expansion(c, &s, &o, ts)?;
+    let added = to_daily - s.current;
+    let left = o.total - sold(c, &o.share)?;
+    if added < STEP_USD || added % STEP_USD != 0 {
+        return Err(invalid(
+            "DAILY_QUOTA_INVALID",
+            "The new daily quota must be higher, in steps of $5",
+            json!({"currentDailyUsd": s.current, "stepUsd": STEP_USD}),
+        ));
+    }
+    if added > left {
+        return Err(conflict(
+            "DAILY_CAPACITY_CHANGED",
+            "Not enough daily quota is left",
+            json!({"availableDailyUsd": left.max(0)}),
+        ));
+    }
+    let rate = s.locked_rate.unwrap_or(o.rate).min(o.rate);
+    save_quote(
+        c,
+        buyer,
+        &o,
+        Some(&s),
+        added,
+        to_daily,
+        rate,
+        day_of(ts),
+        days,
+        &policy,
+        ts,
+    )
+}
+
+fn owned(c: &Connection, buyer: &Buyer, id: &str) -> Result<Sub> {
+    let s = sub(c, id)?;
+    // The same answer as for an unknown id: nobody learns what others hold.
+    if s.buyer != buyer.id || s.trial {
+        return Err(missing("subscription"));
+    }
+    Ok(s)
+}
+
+/// Days an expansion bought now would cover.
+fn expandable(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<i64> {
+    let days = s.period_end().unwrap_or(0) - day_of(ts);
+    if s.status != "active" || days < 1 {
+        return Err(conflict(
+            "DAILY_NOT_ACTIVE",
+            "This subscription is not running",
+            json!({"status": s.status}),
+        ));
+    }
+    if open_lot(c, &s.id)?.is_some() {
+        return Err(pending_change());
+    }
+    if o.status != "active" {
+        return Err(conflict(
+            "DAILY_OFFER_CLOSED",
+            "This offer is not on sale",
+            json!({}),
+        ));
+    }
+    Ok(days)
+}
+
+fn admit_expansion(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<()> {
+    offers::ready(c, o, ts)?;
+    ensure_finance_scopes_safe_tx(
+        c,
+        &[
+            FinanceScope::User(&s.buyer),
+            FinanceScope::Provider(&s.seller),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_quote(
+    c: &Connection,
+    buyer: &Buyer,
+    o: &Offer,
+    s: Option<&Sub>,
+    added: i64,
+    total: i64,
+    rate: i64,
+    first: i64,
+    days: i64,
+    policy: &Policy,
+    ts: i64,
+) -> Result<Quote> {
+    let amount = day_fee(added, rate) * days;
+    let terms = crate::market_commission::terms_at_tx(c, &time(ts)?)?;
+    let share_limit =
+        crate::share_market::daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit);
+    let q = Quote {
+        id: id("sdq"),
+        kind: if s.is_some() { "expand" } else { "base" },
+        offer_id: o.id.clone(),
+        daily_usd: added,
+        total_daily_usd: total,
+        rate_milli: rate,
+        first_day: first,
+        days,
+        amount_units: units(amount),
+        parallel_limit: parallel(total, policy.max_parallel, share_limit),
+        expires_ms: ts + QUOTE_MS,
+        funding: funding(c, &buyer.id, amount, ts)?,
+    };
+    // Unused quotes are worthless after they expire.
+    c.execute(
+        "DELETE FROM share_daily_quotes WHERE buyer_user_id=?1 AND expires_ms<?2
+         AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE quote_id=share_daily_quotes.id)",
+        params![buyer.id, ts],
+    )?;
+    c.execute(
+        "INSERT INTO share_daily_quotes(id,kind,buyer_user_id,offer_id,offer_revision,subscription_id,
+         subscription_revision,daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,
+         expires_ms,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            q.id,
+            q.kind,
+            buyer.id,
+            o.id,
+            o.revision,
+            s.map(|s| s.id.as_str()),
+            s.map(|s| s.revision),
+            added,
+            rate,
+            first,
+            days,
+            amount,
+            terms.rate_bps,
+            terms.policy_version,
+            q.expires_ms,
+            ts
+        ],
+    )?;
+    Ok(q)
+}
+
+/// Balance next to the price. Money other running contracts need today comes
+/// first, exactly as for a seat.
+pub(super) fn funding(c: &Connection, buyer: &str, amount: i64, ts: i64) -> Result<Value> {
+    let wallet = market_wallet::wallet_snapshot_tx(c, buyer)?;
+    let committed =
+        crate::market_platform_contracts::prior_due_funding_units_tx(c, buyer, None, &time(ts)?)?;
+    let short = (amount + committed - wallet.available_units).max(0);
+    Ok(json!({
+        "assetCode": "USD",
+        "availableUnits": units(wallet.available_units),
+        "heldUnits": units(wallet.held_units),
+        "committedUnits": units(committed),
+        "requiredUnits": units(amount),
+        "shortfallUnits": units(short),
+    }))
+}
+
+pub(super) fn require_funding(c: &Connection, buyer: &str, amount: i64, ts: i64) -> Result<()> {
+    let funding = funding(c, buyer, amount, ts)?;
+    if funding["shortfallUnits"] != "0" {
+        return Err(conflict(
+            "MARKET_WALLET_REQUIRED",
+            "Insufficient platform balance",
+            funding,
+        ));
+    }
+    Ok(())
+}
+
+struct SavedQuote {
+    kind: String,
+    offer: String,
+    offer_revision: i64,
+    sub: Option<String>,
+    sub_revision: Option<i64>,
+    daily: i64,
+    rate: i64,
+    first_day: i64,
+    days: i64,
+    bps: i64,
+    version: i64,
+    expires: i64,
+}
+
+fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<SavedQuote> {
+    let q = c
+        .query_row(
+            "SELECT kind,offer_id,offer_revision,subscription_id,subscription_revision,daily_usd,rate_milli,first_day,
+             days,commission_bps,commission_version,expires_ms FROM share_daily_quotes q WHERE id=?1 AND buyer_user_id=?2
+             AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE quote_id=q.id)",
+            params![id, buyer],
+            |r| {
+                Ok(SavedQuote {
+                    kind: r.get(0)?,
+                    offer: r.get(1)?,
+                    offer_revision: r.get(2)?,
+                    sub: r.get(3)?,
+                    sub_revision: r.get(4)?,
+                    daily: r.get(5)?,
+                    rate: r.get(6)?,
+                    first_day: r.get(7)?,
+                    days: r.get(8)?,
+                    bps: r.get(9)?,
+                    version: r.get(10)?,
+                    expires: r.get(11)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(stale)?;
+    if q.expires <= ts {
+        return Err(stale());
+    }
+    Ok(q)
+}
+
+/// The order an earlier delivery of this very request created.
+fn repeated(c: &Connection, buyer: &str, key: &str, quote: &str) -> Result<Option<String>> {
+    if !(8..=100).contains(&key.len()) || key.starts_with("router:") {
+        return Err(invalid(
+            "DAILY_REQUEST_KEY_INVALID",
+            "requestKey must be 8 to 100 characters",
+            json!({}),
+        ));
+    }
+    let found: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT subscription_id,quote_id FROM share_daily_lots WHERE buyer_user_id=?1 AND request_key=?2",
+            params![buyer, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match found {
+        Some((sub, saved)) if saved.as_deref() == Some(quote) => Ok(Some(sub)),
+        Some(_) => Err(conflict(
+            "DAILY_REQUEST_KEY_REUSED",
+            "This requestKey was used for another order",
+            json!({}),
+        )),
+        None => Ok(None),
+    }
+}
+
+pub(super) struct NewLot<'a> {
+    pub sub: &'a Sub,
+    pub seq: i64,
+    pub expand: bool,
+    pub daily: i64,
+    pub rate: i64,
+    pub first_day: i64,
+    pub days: i64,
+    pub bps: i64,
+    pub version: i64,
+    pub key: &'a str,
+    pub quote: Option<&'a str>,
+}
+
+/// A lot whose money is reserved but not yet taken.
+pub(super) fn reserve(c: &Connection, n: NewLot<'_>, scheduled: bool, ts: i64) -> Result<Lot> {
+    let lot_id = id("sdl");
+    let amount = day_fee(n.daily, n.rate) * n.days;
+    require_funding(c, &n.sub.buyer, amount, ts)?;
+    let hold = market_wallet::reserve_wallet_tx(
+        c,
+        &n.sub.buyer,
+        "share_daily",
+        &lot_id,
+        "service",
+        amount,
+        None,
+        &time(ts)?,
+    )?;
+    c.execute(
+        "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
+         rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,quote_id,hold_id,status,
+         deadline_ms,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)",
+        params![
+            lot_id,
+            n.sub.id,
+            n.sub.buyer,
+            n.sub.seller,
+            n.seq,
+            if n.expand { "expand" } else { "base" },
+            n.daily,
+            n.rate,
+            n.first_day,
+            n.days,
+            amount,
+            n.bps,
+            n.version,
+            n.key,
+            n.quote,
+            hold,
+            if scheduled { "scheduled" } else { "pending" },
+            (!scheduled).then_some(ts + CONFIRM_MS),
+            ts
+        ],
+    )?;
+    lot(c, &lot_id)
+}
+
+pub(super) fn purchase(
+    c: &Connection,
+    buyer: &Buyer,
+    quote_id: &str,
+    key: &str,
+    ts: i64,
+) -> Result<String> {
+    if let Some(found) = repeated(c, &buyer.id, key, quote_id)? {
+        return Ok(found);
+    }
+    let policy = require_sales(c)?;
+    let q = saved_quote(c, &buyer.id, quote_id, ts)?;
+    let o = offer(c, &q.offer)?;
+    if q.kind != "base" || o.revision != q.offer_revision {
+        return Err(stale());
+    }
+    admit(c, &o, buyer, ts)?;
+    if let Some(s) = live(c, &buyer.id, &o.share, "paid")? {
+        return Err(conflict(
+            "DAILY_ALREADY_SUBSCRIBED",
+            "You already subscribe to this Share; expand that subscription",
+            json!({"subscriptionId": s.id}),
+        ));
+    }
+    fits(c, &o, &policy, q.daily)?;
+    let s = insert_sub(c, &o, buyer, false, ts)?;
+    // A quote taken just before midnight starts on the day it is used.
+    let first = q.first_day.max(day_of(ts));
+    let scheduled = first > day_of(ts);
+    let lot = reserve(
+        c,
+        NewLot {
+            sub: &s,
+            seq: 1,
+            expand: false,
+            daily: q.daily,
+            rate: q.rate,
+            first_day: first,
+            days: q.days,
+            bps: q.bps,
+            version: q.version,
+            key,
+            quote: Some(quote_id),
+        },
+        scheduled,
+        ts,
+    )?;
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "purchased",
+        json!({"lotId": lot.id, "dailyUsd": lot.daily, "rateMilli": lot.rate, "firstDay": first,
+            "amountUnits": units(lot.amount)}),
+        ts,
+    )?;
+    if !scheduled {
+        begin(c, &s, &lot, ts)?;
+    }
+    Ok(s.id)
+}
+
+fn insert_sub(c: &Connection, o: &Offer, buyer: &Buyer, trial: bool, ts: i64) -> Result<Sub> {
+    let new = id(if trial { "sdt" } else { "sds" });
+    c.execute(
+        "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+         provider_user_id,entitlement_id,status,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10)",
+        params![
+            new,
+            if trial { "trial" } else { "paid" },
+            o.id,
+            o.share,
+            o.installation,
+            buyer.id,
+            buyer.email,
+            o.seller,
+            Uuid::new_v4().to_string(),
+            ts
+        ],
+    )?;
+    sub(c, &new)
+}
+
+/// Asks the Client for the access a base lot pays for. The per-Share sequence
+/// guarantees that a trial is gone before the paid grant arrives.
+pub(super) fn begin(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()> {
+    if let Some(trial) = live(c, &s.buyer, &s.share, "trial")?
+        && trial.status != "closing"
+    {
+        renewal::close(c, &trial, "purchased", ts)?;
+    }
+    c.execute(
+        "UPDATE share_daily_lots SET status='pending',deadline_ms=?2,updated_ms=?3 WHERE id=?1 AND status IN ('scheduled','pending')",
+        params![lot.id, ts + CONFIRM_MS, ts],
+    )?;
+    control::queue(c, s, Purpose::Activate, lot.daily, Some(&lot.id), ts)?;
+    Ok(())
+}
+
+pub(super) fn expand(
+    c: &Connection,
+    buyer: &Buyer,
+    subscription: &str,
+    quote_id: &str,
+    key: &str,
+    ts: i64,
+) -> Result<String> {
+    if let Some(found) = repeated(c, &buyer.id, key, quote_id)? {
+        return Ok(found);
+    }
+    require_sales(c)?;
+    let q = saved_quote(c, &buyer.id, quote_id, ts)?;
+    let s = owned(c, buyer, subscription)?;
+    let o = offer(c, &q.offer)?;
+    if q.kind != "expand"
+        || q.sub.as_deref() != Some(s.id.as_str())
+        || q.sub_revision != Some(s.revision)
+        || q.offer_revision != o.revision
+        || q.first_day != day_of(ts)
+    {
+        return Err(stale());
+    }
+    expandable(c, &s, &o, ts)?;
+    admit_expansion(c, &s, &o, ts)?;
+    let left = o.total - sold(c, &o.share)?;
+    if q.daily > left {
+        return Err(conflict(
+            "DAILY_CAPACITY_CHANGED",
+            "Not enough daily quota is left",
+            json!({"availableDailyUsd": left.max(0)}),
+        ));
+    }
+    let lot = reserve(
+        c,
+        NewLot {
+            sub: &s,
+            seq: s.seq,
+            expand: true,
+            daily: q.daily,
+            rate: q.rate,
+            first_day: q.first_day,
+            days: q.days,
+            bps: q.bps,
+            version: q.version,
+            key,
+            quote: Some(quote_id),
+        },
+        false,
+        ts,
+    )?;
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "expansion_ordered",
+        json!({"lotId": lot.id, "addedDailyUsd": lot.daily, "rateMilli": lot.rate, "days": lot.days,
+            "amountUnits": units(lot.amount)}),
+        ts,
+    )?;
+    control::queue(
+        c,
+        &s,
+        Purpose::Expand,
+        s.current + lot.daily,
+        Some(&lot.id),
+        ts,
+    )?;
+    Ok(s.id)
+}
+
+/// The Client confirmed. The day that counts is today, not the day of the
+/// order: a base period moves, an expansion loses the days that have passed.
+pub(super) fn activate(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()> {
+    let today = day_of(ts);
+    let (first, days) = if lot.expand {
+        (
+            today.max(lot.first_day),
+            s.period_end().unwrap_or(0) - today.max(lot.first_day),
+        )
+    } else {
+        (today.max(lot.first_day), lot.days)
+    };
+    let expected = if lot.expand {
+        s.status == "active" && lot.seq == s.seq
+    } else {
+        matches!(s.status.as_str(), "pending" | "renewal_due")
+    };
+    if !expected || days < 1 {
+        return fail(c, s, lot, "period_over", ts);
+    }
+    let amount = lot.fee() * days;
+    let hold = lot
+        .hold
+        .as_deref()
+        .ok_or_else(|| AppError::Internal("pending daily lot has no reservation".into()))?;
+    let at = time(ts)?;
+    let journal = market_wallet::capture_hold_tx(
+        c,
+        hold,
+        amount,
+        "unfulfilled",
+        &lot.id,
+        "share_daily",
+        &lot.id,
+        &at,
+    )?;
+    market_wallet::release_hold_tx(c, hold, &at)?;
+    c.execute(
+        "UPDATE share_daily_lots SET status='active',first_day=?2,days=?3,amount_units=?4,debit_journal_id=?5,
+         applied_ms=?6,deadline_ms=NULL,updated_ms=?6 WHERE id=?1",
+        params![lot.id, first, days, amount, journal.id, ts],
+    )?;
+    if lot.expand {
+        // Growing does not undo a cut the buyer has already planned.
+        c.execute(
+            "UPDATE share_daily_subscriptions SET current_daily_usd=current_daily_usd+?2,revision=revision+1,updated_ms=?3
+             WHERE id=?1",
+            params![s.id, lot.daily, ts],
+        )?;
+    } else {
+        renewal::start_period(c, s, lot.seq, lot.daily, lot.rate, first, ts)?;
+    }
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "lot_started",
+        json!({"lotId": lot.id, "firstDay": first, "days": days, "amountUnits": units(amount)}),
+        ts,
+    )?;
+    let detail = json!({"dailyUsd": if lot.expand { s.current + lot.daily } else { lot.daily },
+        "expanded": lot.expand, "amountUnits": units(amount)});
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_started",
+        s,
+        &lot.id,
+        detail.clone(),
+        ts,
+    )?;
+    notify(
+        c,
+        "provider",
+        &s.seller,
+        "share_daily_sold",
+        s,
+        &lot.id,
+        detail,
+        ts,
+    )
+}
+
+/// No access, no charge. Whatever the Client may have applied is put back.
+pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) -> Result<()> {
+    if let Some(hold) = &lot.hold {
+        market_wallet::release_hold_tx(c, hold, &time(ts)?)?;
+    }
+    c.execute(
+        "UPDATE share_daily_lots SET status='failed',failure=?2,deadline_ms=NULL,updated_ms=?3 WHERE id=?1",
+        params![lot.id, reason, ts],
+    )?;
+    let reached = control::withdraw(c, s, reason, ts)?;
+    if lot.expand {
+        // After the period the renewal decides what the buyer gets.
+        if reached && s.status == "active" {
+            control::queue(c, s, Purpose::Restore, s.current, None, ts)?;
+        }
+    } else if s.status == "pending" {
+        renewal::close(c, s, reason, ts)?;
+    } else if reached {
+        control::queue(c, s, Purpose::Revoke, 0, None, ts)?;
+    }
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "lot_failed",
+        json!({"lotId": lot.id, "reason": reason, "releasedUnits": units(lot.amount)}),
+        ts,
+    )?;
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        "share_daily_failed",
+        s,
+        &lot.id,
+        json!({"reason": reason, "amountUnits": units(lot.amount)}),
+        ts,
+    )
+}
+
+pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> Result<String> {
+    require_sales(c)?;
+    let o = offer(c, offer_id)?;
+    if let Some(s) = live(c, &buyer.id, &o.share, "trial")? {
+        return Ok(s.id);
+    }
+    if live(c, &buyer.id, &o.share, "paid")?.is_some() {
+        return Err(conflict(
+            "DAILY_ALREADY_SUBSCRIBED",
+            "You already subscribe to this Share",
+            json!({}),
+        ));
+    }
+    admit(c, &o, buyer, ts)?;
+    if !o.trial {
+        return Err(conflict(
+            "DAILY_TRIAL_OFF",
+            "This offer has no trial",
+            json!({}),
+        ));
+    }
+    if tried(c, buyer, &o)? {
+        return Err(conflict(
+            "DAILY_TRIAL_USED",
+            "You have already tried this Share",
+            json!({}),
+        ));
+    }
+    if !trial_slots(c, &o.share, ts)? {
+        return Err(conflict(
+            "DAILY_TRIAL_BUSY",
+            "Trials on this Share are taken for now",
+            json!({}),
+        ));
+    }
+    let s = insert_sub(c, &o, buyer, true, ts)?;
+    c.execute(
+        "INSERT INTO market_share_trial_scopes(id,buyer_user_id,provider_user_id,share_id,ended_reason,ended_at)
+         VALUES(?1,?2,?3,?4,'daily_trial',?5)",
+        params![s.id, s.buyer, s.seller, s.share, time(ts)?],
+    )?;
+    control::queue(c, &s, Purpose::Trial, 0, None, ts)?;
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "trial_ordered",
+        json!({"offerId": o.id}),
+        ts,
+    )?;
+    Ok(s.id)
+}
+
+/// One trial per buyer, seller and Share, seats included.
+pub(super) fn tried(c: &Connection, buyer: &Buyer, o: &Offer) -> Result<bool> {
+    exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM market_share_trial_scopes WHERE buyer_user_id=?1 AND provider_user_id=?2 AND share_id=?3)",
+        params![buyer.id, o.seller, o.share],
+    )
+}
+
+pub(super) fn trial_slots(c: &Connection, share: &str, ts: i64) -> Result<bool> {
+    let (active, today): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(status!='ended'),0),COALESCE(SUM(created_ms>=?2 AND COALESCE(end_reason,'')!='trial_failed'),0)
+         FROM share_daily_subscriptions WHERE share_id=?1 AND kind='trial'",
+        params![share, day_of(ts) * DAY_MS],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(active < MAX_TRIALS_ACTIVE && today < MAX_TRIALS_PER_DAY)
+}
+
+pub(super) fn trial_started(c: &Connection, s: &Sub, ts: i64) -> Result<()> {
+    let ends = ts + policy(c)?.trial_hours * HOUR_MS;
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='active',trial_ends_ms=?2,revision=revision+1,updated_ms=?3
+         WHERE id=?1 AND status='pending'",
+        params![s.id, ends, ts],
+    )?;
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "trial_started",
+        json!({"endsMs": ends}),
+        ts,
+    )
+}
+
+/// A trial that never ran does not use up the buyer's one trial.
+pub(super) fn trial_failed(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()> {
+    c.execute(
+        "DELETE FROM market_share_trial_scopes WHERE id=?1",
+        params![s.id],
+    )?;
+    event(
+        c,
+        &s.id,
+        ROUTER,
+        "trial_failed",
+        json!({"reason": reason}),
+        ts,
+    )?;
+    renewal::close(c, s, "trial_failed", ts)
+}
+
+/// What the buyer wants after this period. 0 cancels; nothing changes before.
+pub(super) fn set_next(
+    c: &Connection,
+    buyer: &Buyer,
+    subscription: &str,
+    daily: i64,
+    revision: i64,
+    ts: i64,
+) -> Result<()> {
+    let s = owned(c, buyer, subscription)?;
+    if s.revision != revision {
+        return Err(changed(&s));
+    }
+    if !matches!(s.status.as_str(), "active" | "renewal_due") {
+        return Err(conflict(
+            "DAILY_NOT_ACTIVE",
+            "This subscription is not running",
+            json!({"status": s.status}),
+        ));
+    }
+    let min = s.period_min.unwrap_or(s.current).min(s.current);
+    if daily != 0 && (daily % STEP_USD != 0 || !(min..=s.current).contains(&daily)) {
+        return Err(invalid(
+            "DAILY_QUOTA_INVALID",
+            "The next period can keep, reduce or cancel the quota; expand to get more",
+            json!({"minDailyUsd": min, "maxDailyUsd": s.current, "stepUsd": STEP_USD}),
+        ));
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET next_daily_usd=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
+        params![s.id, (daily != s.current).then_some(daily), ts],
+    )?;
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "next_set",
+        json!({"from": s.next(), "to": daily}),
+        ts,
+    )
+}
+
+pub(super) fn changed(s: &Sub) -> AppError {
+    conflict(
+        "DAILY_REVISION_CHANGED",
+        "This subscription changed; reload and retry",
+        json!({"revision": s.revision}),
+    )
+}
+
+pub(super) fn confirm_renewal(
+    c: &Connection,
+    buyer: &Buyer,
+    subscription: &str,
+    rate: i64,
+    ts: i64,
+) -> Result<()> {
+    let s = owned(c, buyer, subscription)?;
+    // The buyer agrees to a number, not to whatever is current on arrival.
+    if s.renewal_rate != Some(rate) || !matches!(s.status.as_str(), "active" | "renewal_due") {
+        return Err(changed(&s));
+    }
+    if s.confirmed {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE share_daily_subscriptions SET renewal_confirmed=1,revision=revision+1,updated_ms=?2 WHERE id=?1",
+        params![s.id, ts],
+    )?;
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "renewal_confirmed",
+        json!({"rateMilli": rate}),
+        ts,
+    )
+}
+
+pub(super) fn owned_by(c: &Connection, buyer: &Buyer, id: &str) -> Result<Sub> {
+    owned(c, buyer, id)
+}

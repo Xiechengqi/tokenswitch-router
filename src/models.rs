@@ -1990,6 +1990,10 @@ pub struct ShareUserPolicy {
     pub allowed_apps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_operations: Option<Vec<crate::share_capabilities::ShareOperation>>,
+    /// Prepaid daily quota (`crate::share_daily`): concurrency may exceed the
+    /// usual per-user ceiling, and only models with a platform price are served.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daily_quota: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]

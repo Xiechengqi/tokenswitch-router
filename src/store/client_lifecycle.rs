@@ -248,6 +248,7 @@ fn unlist(c: &Connection, id: &str) -> Result<(), AppError> {
             &now.to_rfc3339(),
         )?;
     }
+    crate::share_daily::retire_installation_tx(c, id, "client_retired", now.timestamp_millis())?;
     Ok(())
 }
 

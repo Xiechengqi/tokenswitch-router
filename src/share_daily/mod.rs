@@ -1,0 +1,474 @@
+//! A Share sold as a block of daily USD-equivalent quota, prepaid for 30 days.
+//!
+//! The quota is measured by the Share's own Client; the money never leaves the
+//! Router's ledger. A purchase, a renewal and an expansion are each one *lot*,
+//! held in escrow, settled one UTC day at a time and paid out a week later.
+//! What the buyer could not use because the Share was down goes straight back
+//! to the wallet. See `docs/share-market/daily-quota.md`.
+//!
+//! Every `*_tx` function runs inside an IMMEDIATE transaction owned by its
+//! caller and does no network I/O.
+use crate::{
+    db::{Connection, OptionalExtension, Row, TransactionBehavior, params},
+    error::AppError,
+    models::{ShareTokenPeriod, ShareUserPolicy},
+};
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+mod claims;
+pub(crate) mod control;
+mod money;
+mod offers;
+mod orders;
+pub(crate) mod outage;
+mod renewal;
+mod routes;
+mod settle;
+#[cfg(test)]
+mod tests;
+pub(crate) mod usage;
+mod views;
+pub(crate) mod worker;
+
+use money::*;
+pub(crate) use renewal::{retire_installation_tx, retire_share_tx};
+pub(crate) use routes::router;
+
+type Result<T> = std::result::Result<T, AppError>;
+
+/// A Client lists this among its supported tariff policies once it enforces
+/// `policy.dailyQuota` and sends daily statements. The Router advertises the
+/// same name before it sends or accepts either.
+pub(crate) const CAPABILITY: &str = "dailyQuotaV1";
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 3_600_000;
+
+fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn time(ms: i64) -> Result<String> {
+    DateTime::from_timestamp_millis(ms)
+        .map(|at| at.to_rfc3339())
+        .ok_or_else(|| AppError::Internal("invalid daily quota timestamp".into()))
+}
+
+fn atomic<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = f(&tx)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn conflict(code: &'static str, message: &str, details: Value) -> AppError {
+    AppError::coded_conflict(code, message, details)
+}
+
+fn invalid(code: &'static str, message: &str, details: Value) -> AppError {
+    AppError::Coded {
+        status: StatusCode::BAD_REQUEST,
+        code,
+        message: message.into(),
+        details,
+    }
+}
+
+fn missing(what: &str) -> AppError {
+    AppError::NotFound(format!("{what} not found"))
+}
+
+fn id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+/// Who changed what, and when. The table refuses updates and deletes.
+fn event(
+    c: &Connection,
+    subject: &str,
+    actor: &str,
+    kind: &str,
+    detail: Value,
+    ts: i64,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO share_daily_events(subject,actor,kind,detail_json,created_ms) VALUES(?1,?2,?3,?4,?5)",
+        params![subject, actor, kind, detail.to_string(), ts],
+    )?;
+    Ok(())
+}
+
+const ROUTER: &str = "router";
+
+/// Rows of one query, read completely before the caller writes.
+fn rows<T>(
+    c: &Connection,
+    sql: &str,
+    args: impl crate::db::Params,
+    map: impl FnMut(&Row<'_>) -> crate::db::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(c.prepare(sql)?
+        .query_map(args, map)?
+        .collect::<crate::db::Result<Vec<_>>>()?)
+}
+
+fn exists(c: &Connection, sql: &str, args: impl crate::db::Params) -> Result<bool> {
+    Ok(c.query_row(sql, args, |r| r.get(0))?)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Policy {
+    pub version: i64,
+    pub sales_enabled: bool,
+    pub min_daily_usd: i64,
+    pub max_buyers: i64,
+    pub max_parallel: i64,
+    pub outage_minutes: i64,
+    pub outage_failures: i64,
+    pub trial_usd_micros: i64,
+    pub trial_hours: i64,
+}
+
+fn policy(c: &Connection) -> Result<Policy> {
+    Ok(c.query_row(
+        "SELECT version,sales_enabled,min_daily_usd,max_buyers,max_parallel,outage_minutes,outage_failures,
+         trial_usd_micros,trial_hours FROM share_daily_policy WHERE id=1",
+        [],
+        |r| {
+            Ok(Policy {
+                version: r.get(0)?,
+                sales_enabled: r.get(1)?,
+                min_daily_usd: r.get(2)?,
+                max_buyers: r.get(3)?,
+                max_parallel: r.get(4)?,
+                outage_minutes: r.get(5)?,
+                outage_failures: r.get(6)?,
+                trial_usd_micros: r.get(7)?,
+                trial_hours: r.get(8)?,
+            })
+        },
+    )?)
+}
+
+/// New money only. Settlement, refunds and renewals of running subscriptions
+/// never look at the switch.
+fn require_sales(c: &Connection) -> Result<Policy> {
+    let policy = policy(c)?;
+    if !policy.sales_enabled {
+        return Err(conflict(
+            "DAILY_SALES_DISABLED",
+            "Daily quota is not on sale",
+            json!({}),
+        ));
+    }
+    Ok(policy)
+}
+
+#[derive(Debug, Clone)]
+struct Offer {
+    id: String,
+    share: String,
+    installation: String,
+    seller: String,
+    seller_email: String,
+    app: String,
+    provider_type: String,
+    total: i64,
+    min: i64,
+    rate: i64,
+    trial: bool,
+    status: String,
+    revision: i64,
+}
+
+const OFFER: &str = "id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,\
+    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision";
+
+fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
+    Ok(Offer {
+        id: r.get(0)?,
+        share: r.get(1)?,
+        installation: r.get(2)?,
+        seller: r.get(3)?,
+        seller_email: r.get(4)?,
+        app: r.get(5)?,
+        provider_type: r.get(6)?,
+        total: r.get(7)?,
+        min: r.get(8)?,
+        rate: r.get(9)?,
+        trial: r.get(10)?,
+        status: r.get(11)?,
+        revision: r.get(12)?,
+    })
+}
+
+fn offer(c: &Connection, id: &str) -> Result<Offer> {
+    c.query_row(
+        &format!("SELECT {OFFER} FROM share_daily_offers WHERE id=?1"),
+        params![id],
+        offer_row,
+    )
+    .optional()?
+    .ok_or_else(|| missing("offer"))
+}
+
+#[derive(Debug, Clone)]
+struct Sub {
+    id: String,
+    trial: bool,
+    offer: String,
+    share: String,
+    installation: String,
+    buyer: String,
+    email: String,
+    seller: String,
+    entitlement: String,
+    status: String,
+    current: i64,
+    next: Option<i64>,
+    locked_rate: Option<i64>,
+    period_min: Option<i64>,
+    seq: i64,
+    first_day: Option<i64>,
+    renewal_rate: Option<i64>,
+    confirmed: bool,
+    deadline: Option<i64>,
+    declined: bool,
+    trial_ends: Option<i64>,
+    exit_notice: Option<i64>,
+    end_reason: Option<String>,
+    revision: i64,
+    created: i64,
+}
+
+const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
+    entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
+    period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
+    exit_notice_ms,end_reason,revision,created_ms";
+
+fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
+    Ok(Sub {
+        id: r.get(0)?,
+        trial: r.get(1)?,
+        offer: r.get(2)?,
+        share: r.get(3)?,
+        installation: r.get(4)?,
+        buyer: r.get(5)?,
+        email: r.get(6)?,
+        seller: r.get(7)?,
+        entitlement: r.get(8)?,
+        status: r.get(9)?,
+        current: r.get(10)?,
+        next: r.get(11)?,
+        locked_rate: r.get(12)?,
+        period_min: r.get(13)?,
+        seq: r.get(14)?,
+        first_day: r.get(15)?,
+        renewal_rate: r.get(16)?,
+        confirmed: r.get(17)?,
+        deadline: r.get(18)?,
+        declined: r.get(19)?,
+        trial_ends: r.get(20)?,
+        exit_notice: r.get(21)?,
+        end_reason: r.get(22)?,
+        revision: r.get(23)?,
+        created: r.get(24)?,
+    })
+}
+
+fn sub(c: &Connection, id: &str) -> Result<Sub> {
+    c.query_row(
+        &format!("SELECT {SUB} FROM share_daily_subscriptions WHERE id=?1"),
+        params![id],
+        sub_row,
+    )
+    .optional()?
+    .ok_or_else(|| missing("subscription"))
+}
+
+impl Sub {
+    /// The first day this period no longer covers.
+    fn period_end(&self) -> Option<i64> {
+        self.first_day.map(|day| day + PERIOD_DAYS)
+    }
+    /// What the buyer has asked for after this period. 0 cancels.
+    fn next(&self) -> i64 {
+        self.next.unwrap_or(self.current)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Lot {
+    id: String,
+    sub: String,
+    seller: String,
+    seq: i64,
+    expand: bool,
+    daily: i64,
+    rate: i64,
+    first_day: i64,
+    days: i64,
+    amount: i64,
+    commission_bps: i64,
+    hold: Option<String>,
+    status: String,
+    deadline: Option<i64>,
+    applied: Option<i64>,
+}
+
+const LOT: &str = "id,subscription_id,provider_user_id,period_seq,kind='expand',daily_usd,rate_milli,\
+    first_day,days,amount_units,commission_bps,hold_id,status,deadline_ms,applied_ms";
+
+fn lot_row(r: &Row<'_>) -> crate::db::Result<Lot> {
+    Ok(Lot {
+        id: r.get(0)?,
+        sub: r.get(1)?,
+        seller: r.get(2)?,
+        seq: r.get(3)?,
+        expand: r.get(4)?,
+        daily: r.get(5)?,
+        rate: r.get(6)?,
+        first_day: r.get(7)?,
+        days: r.get(8)?,
+        amount: r.get(9)?,
+        commission_bps: r.get(10)?,
+        hold: r.get(11)?,
+        status: r.get(12)?,
+        deadline: r.get(13)?,
+        applied: r.get(14)?,
+    })
+}
+
+fn lot(c: &Connection, id: &str) -> Result<Lot> {
+    c.query_row(
+        &format!("SELECT {LOT} FROM share_daily_lots WHERE id=?1"),
+        params![id],
+        lot_row,
+    )
+    .optional()?
+    .ok_or_else(|| missing("daily quota lot"))
+}
+
+/// The one purchase, renewal or expansion a subscription may have in flight.
+fn open_lot(c: &Connection, sub: &str) -> Result<Option<Lot>> {
+    Ok(c.query_row(
+        &format!("SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND status IN ('scheduled','pending')"),
+        params![sub],
+        lot_row,
+    )
+    .optional()?)
+}
+
+impl Lot {
+    fn fee(&self) -> i64 {
+        day_fee(self.daily, self.rate)
+    }
+}
+
+/// Dollars a day already promised to someone: what running subscriptions hold
+/// and what is being bought right now. A cancelled period still counts until
+/// the Client has confirmed that the access is gone.
+fn sold(c: &Connection, share: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COALESCE((SELECT SUM(CASE WHEN s.status IN ('renewal_due') THEN max(COALESCE(s.next_daily_usd,s.current_daily_usd),0)
+                ELSE s.current_daily_usd END) FROM share_daily_subscriptions s
+             WHERE s.share_id=?1 AND s.kind='paid' AND s.status!='ended'),0)
+          + COALESCE((SELECT SUM(l.daily_usd) FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+             WHERE s.share_id=?1 AND s.status IN ('pending','active') AND l.status IN ('scheduled','pending')),0)",
+        params![share],
+        |r| r.get(0),
+    )?)
+}
+
+fn buyers(c: &Connection, share: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM share_daily_subscriptions WHERE share_id=?1 AND kind='paid' AND status!='ended'",
+        params![share],
+        |r| r.get(0),
+    )?)
+}
+
+fn notify(
+    c: &Connection,
+    audience: &str,
+    user: &str,
+    kind: &str,
+    s: &Sub,
+    key: &str,
+    detail: Value,
+    ts: i64,
+) -> Result<()> {
+    let name: Option<String> = c
+        .query_row(
+            "SELECT subdomain FROM shares WHERE share_id=?1",
+            params![s.share],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut payload = json!({"share": name, "subscriptionId": s.id});
+    if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {
+        to.extend(from.clone());
+    }
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        audience,
+        user,
+        kind,
+        "share_daily",
+        &s.id,
+        &format!("share_daily:{}:{kind}:{key}", s.id),
+        payload,
+        &time(ts)?,
+    )
+}
+
+/// A quoted sum always travels as a decimal string: it can exceed what a
+/// browser number holds exactly.
+fn units(value: i64) -> String {
+    value.to_string()
+}
+
+/// True while this Share sells, or still owes, daily quota. Seats and the
+/// Token Market stay out until the last buyer is gone.
+pub(crate) fn occupies_share_tx(c: &Connection, share: &str) -> Result<bool> {
+    exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_offers WHERE share_id=?1 AND status!='closed')
+             OR EXISTS(SELECT 1 FROM share_daily_subscriptions WHERE share_id=?1 AND status!='ended')",
+        params![share],
+    )
+}
+
+pub(crate) fn occupied_error() -> AppError {
+    conflict(
+        "SHARE_SELLS_DAILY_QUOTA",
+        "This Share is sold as daily quota; close that listing and let its subscriptions end first",
+        json!({}),
+    )
+}
+
+/// Reconciliation: does the ledger still hold exactly what this lot owes?
+pub(crate) fn lot_mismatched_tx(c: &Connection, lot: &str) -> Result<bool> {
+    exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_mismatches WHERE id=?1)
+             OR NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE id=?1)",
+        params![lot],
+    )
+}
+
+fn require_sound(c: &Connection, lot: &str, ts: i64) -> Result<()> {
+    if lot_mismatched_tx(c, lot)? {
+        tracing::error!(lot, "daily quota lot does not match the ledger");
+        return Err(conflict(
+            crate::market_reconcile::FINANCE_HOLD_CODE,
+            "This subscription is being reconciled",
+            json!({"lotId": lot, "at": ts}),
+        ));
+    }
+    Ok(())
+}

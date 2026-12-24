@@ -1,0 +1,579 @@
+//! `/v1/share-daily`. Buyers and sellers reach only their own objects; an
+//! object of someone else answers like one that does not exist.
+use super::*;
+use crate::{ServerState, models::AuthSession};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{get, post, put},
+};
+use serde::Deserialize;
+
+pub(crate) fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/v1/share-daily/catalog", get(catalog))
+        .route("/v1/share-daily/quotes", post(quote))
+        .route("/v1/share-daily/subscriptions", post(purchase))
+        .route("/v1/share-daily/trials", post(trial))
+        .route("/v1/share-daily/me/subscriptions", get(mine))
+        .route("/v1/share-daily/me/subscriptions/:id", get(detail))
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/expansion-quotes",
+            post(expansion_quote),
+        )
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/expansions",
+            post(expand),
+        )
+        .route("/v1/share-daily/me/subscriptions/:id/next", put(next))
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/confirm-renewal",
+            post(confirm),
+        )
+        .route("/v1/share-daily/me/subscriptions/:id/exit", post(exit))
+        .route("/v1/share-daily/me/subscriptions/:id/claims", post(claim))
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/decline-renewal",
+            put(decline),
+        )
+        .route("/v1/share-daily/me/candidates", get(candidates))
+        .route("/v1/share-daily/me/offers", get(selling).post(create))
+        .route(
+            "/v1/share-daily/me/offers/:id",
+            get(selling_detail).patch(update),
+        )
+        .route("/v1/share-daily/me/offers/:id/:action", post(status))
+        .route("/v1/admin/share-daily", get(admin))
+        .route("/v1/admin/share-daily/policy", put(set_policy))
+        .route("/v1/admin/share-daily/subscriptions/:id", get(evidence))
+        .route("/v1/admin/share-daily/claims/:id/resolve", post(resolve))
+}
+
+type Answer = Result<Json<Value>>;
+
+async fn session(state: &ServerState, headers: &HeaderMap) -> Result<AuthSession> {
+    crate::api::resolve_router_session(state, headers)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("login required".into()))
+}
+
+fn buyer(session: &AuthSession) -> orders::Buyer {
+    orders::Buyer {
+        id: session.user_id.clone(),
+        email: session.email.trim().to_ascii_lowercase(),
+    }
+}
+
+/// One write, then the queue is asked to deliver what it left for the Client.
+async fn write<T>(state: &ServerState, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let value = {
+        let c = state.store.conn.lock().await;
+        atomic(&c, f)?
+    };
+    crate::share_market::daily::deliver(state).await;
+    Ok(value)
+}
+
+async fn subscription(state: &ServerState, id: &str) -> Answer {
+    let c = state.store.conn.lock().await;
+    let s = sub(&c, id)?;
+    Ok(Json(views::detail(&c, &s, false, now())?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogQuery {
+    daily: Option<i64>,
+    provider: Option<String>,
+}
+
+async fn catalog(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<CatalogQuery>,
+) -> Answer {
+    let session = crate::api::resolve_router_session(&state, &headers).await?;
+    let wanted = query.daily.unwrap_or(30);
+    if !(STEP_USD..=100_000).contains(&wanted) || wanted % STEP_USD != 0 {
+        return Err(invalid(
+            "DAILY_QUOTA_INVALID",
+            "Daily quota must be a multiple of $5",
+            json!({"stepUsd": STEP_USD}),
+        ));
+    }
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::catalog(
+        &c,
+        session.as_ref().map(buyer).as_ref(),
+        wanted,
+        query
+            .provider
+            .as_deref()
+            .filter(|provider| !provider.is_empty()),
+        now(),
+    )?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Start {
+    Now,
+    Next,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuoteInput {
+    offer_id: String,
+    daily_usd: i64,
+    start: Option<Start>,
+}
+
+async fn quote(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<QuoteInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let c = state.store.conn.lock().await;
+    let quote = atomic(&c, |c| {
+        orders::quote(
+            c,
+            &who,
+            &input.offer_id,
+            input.daily_usd,
+            matches!(input.start, Some(Start::Next)),
+            now(),
+        )
+    })?;
+    Ok(Json(json!(quote)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Order {
+    quote_id: String,
+    request_key: String,
+}
+
+async fn purchase(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<Order>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let id = write(&state, |c| {
+        orders::purchase(c, &who, &input.quote_id, &input.request_key, now())
+    })
+    .await?;
+    subscription(&state, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrialInput {
+    offer_id: String,
+}
+
+async fn trial(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<TrialInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let id = write(&state, |c| orders::trial(c, &who, &input.offer_id, now())).await?;
+    subscription(&state, &id).await
+}
+
+async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::mine(&c, &who, now())?))
+}
+
+async fn detail(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    let s = sub(&c, &id)?;
+    if s.buyer != who.user_id {
+        return Err(missing("subscription"));
+    }
+    Ok(Json(views::detail(&c, &s, false, now())?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpansionInput {
+    to_daily_usd: i64,
+}
+
+async fn expansion_quote(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ExpansionInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let c = state.store.conn.lock().await;
+    let quote = atomic(&c, |c| {
+        orders::expansion_quote(c, &who, &id, input.to_daily_usd, now())
+    })?;
+    Ok(Json(json!(quote)))
+}
+
+async fn expand(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Order>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| {
+        orders::expand(c, &who, &id, &input.quote_id, &input.request_key, now())
+    })
+    .await?;
+    subscription(&state, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NextInput {
+    daily_usd: i64,
+    revision: i64,
+}
+
+async fn next(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<NextInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| {
+        orders::set_next(c, &who, &id, input.daily_usd, input.revision, now())
+    })
+    .await?;
+    subscription(&state, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfirmInput {
+    rate_milli: i64,
+}
+
+async fn confirm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ConfirmInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| {
+        orders::confirm_renewal(c, &who, &id, input.rate_milli, now())
+    })
+    .await?;
+    subscription(&state, &id).await
+}
+
+async fn exit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| settle::exit(c, &who, &id, now())).await?;
+    subscription(&state, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimInput {
+    day: i64,
+    reason: String,
+}
+
+async fn claim(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ClaimInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    write(&state, |c| {
+        claims::open(c, &who, &id, input.day, &input.reason, now())
+    })
+    .await?;
+    subscription(&state, &id).await
+}
+
+fn seller(session: &AuthSession) -> offers::Seller {
+    offers::Seller {
+        id: session.user_id.clone(),
+        email: session.email.trim().to_ascii_lowercase(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeclineInput {
+    declined: bool,
+}
+
+async fn decline(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<DeclineInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    write(&state, |c| {
+        renewal::decline(c, &who.user_id, &id, input.declined, now())
+    })
+    .await?;
+    Ok(Json(json!({"ok": true, "declined": input.declined})))
+}
+
+/// Models with a platform price. A Share whose models are unknown, because it
+/// passes everything through, is judged request by request instead.
+async fn priced(state: &ServerState, found: &views::Candidate) -> Result<Vec<String>> {
+    let prices = state
+        .store
+        .installation_effective_prices(&found.installation)
+        .await?;
+    Ok(found
+        .models
+        .iter()
+        .filter(|model| matches!(prices.resolve(model), Some((_, false))))
+        .cloned()
+        .collect())
+}
+
+async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let who = seller(&session(&state, &headers).await?);
+    let (policy, found) = {
+        let c = state.store.conn.lock().await;
+        (policy(&c)?, views::candidates(&c, &who, now())?)
+    };
+    let mut items = Vec::new();
+    for mut candidate in found {
+        let priced = priced(&state, &candidate).await?;
+        if priced.is_empty()
+            && !candidate.models.is_empty()
+            && candidate.view["blockedReason"].is_null()
+        {
+            candidate.view["blockedReason"] = json!("no_priced_model");
+        }
+        candidate.view["models"] = json!(candidate.models);
+        candidate.view["pricedModels"] = json!(priced);
+        items.push(candidate.view);
+    }
+    Ok(Json(json!({"policy": policy, "items": items})))
+}
+
+async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let who = session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::selling(&c, &who.user_id, now())?))
+}
+
+async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
+    let c = state.store.conn.lock().await;
+    let o = offers::owned(&c, &who.user_id, id)?;
+    Ok(Json(views::selling_detail(&c, &o, now())?))
+}
+
+async fn selling_detail(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    offer_detail(&state, &who, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateInput {
+    share_id: String,
+    terms: offers::Terms,
+}
+
+async fn create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    let found = {
+        let c = state.store.conn.lock().await;
+        views::candidates(&c, &seller(&who), now())?
+            .into_iter()
+            .find(|candidate| candidate.share == input.share_id)
+            .ok_or_else(|| missing("Share"))?
+    };
+    if !found.models.is_empty() && priced(&state, &found).await?.is_empty() {
+        return Err(conflict(
+            "DAILY_NO_PRICED_MODEL",
+            "None of this Share's models has a platform price",
+            json!({"models": found.models}),
+        ));
+    }
+    let id = write(&state, |c| {
+        offers::create(c, &seller(&who), &input.share_id, &input.terms, now())
+    })
+    .await?;
+    offer_detail(&state, &who, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateInput {
+    terms: offers::Terms,
+    revision: i64,
+}
+
+async fn update(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    write(&state, |c| {
+        offers::update(c, &who.user_id, &id, &input.terms, input.revision, now())
+    })
+    .await?;
+    offer_detail(&state, &who, &id).await
+}
+
+async fn status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(String, String)>,
+) -> Answer {
+    let to = match action.as_str() {
+        "pause" => "paused",
+        "resume" => "active",
+        "close" => "closed",
+        _ => return Err(missing("action")),
+    };
+    let who = session(&state, &headers).await?;
+    write(&state, |c| {
+        offers::set_status(c, &who.user_id, &id, to, now())
+    })
+    .await?;
+    offer_detail(&state, &who, &id).await
+}
+
+async fn admin(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    crate::api::require_admin_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::admin(&c)?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PolicyInput {
+    pub version: i64,
+    pub sales_enabled: bool,
+    pub min_daily_usd: i64,
+    pub max_buyers: i64,
+    pub max_parallel: i64,
+    pub outage_minutes: i64,
+    pub outage_failures: i64,
+    pub trial_usd_micros: i64,
+    pub trial_hours: i64,
+}
+
+pub(super) fn save_policy(c: &Connection, admin: &str, p: &PolicyInput, ts: i64) -> Result<()> {
+    let sound = p.min_daily_usd >= STEP_USD
+        && p.min_daily_usd % STEP_USD == 0
+        && p.min_daily_usd <= 1000
+        && (1..=100).contains(&p.max_buyers)
+        && (4..=10).contains(&p.max_parallel)
+        && (1..=60).contains(&p.outage_minutes)
+        && (1..=100).contains(&p.outage_failures)
+        && (10_000..=100_000_000).contains(&p.trial_usd_micros)
+        && (1..=168).contains(&p.trial_hours);
+    if !sound {
+        return Err(invalid(
+            "DAILY_POLICY_INVALID",
+            "A setting is outside its allowed range",
+            json!({}),
+        ));
+    }
+    let changed = c.execute(
+        "UPDATE share_daily_policy SET version=version+1,sales_enabled=?2,min_daily_usd=?3,max_buyers=?4,max_parallel=?5,
+         outage_minutes=?6,outage_failures=?7,trial_usd_micros=?8,trial_hours=?9,updated_ms=?10 WHERE id=1 AND version=?1",
+        params![
+            p.version,
+            p.sales_enabled,
+            p.min_daily_usd,
+            p.max_buyers,
+            p.max_parallel,
+            p.outage_minutes,
+            p.outage_failures,
+            p.trial_usd_micros,
+            p.trial_hours,
+            ts
+        ],
+    )?;
+    if changed != 1 {
+        return Err(conflict(
+            "DAILY_REVISION_CHANGED",
+            "The settings changed; reload and retry",
+            json!({"version": policy(c)?.version}),
+        ));
+    }
+    event(c, "policy", admin, "policy_updated", json!(policy(c)?), ts)
+}
+
+async fn set_policy(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<PolicyInput>,
+) -> Answer {
+    let who = crate::api::require_admin_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    atomic(&c, |c| save_policy(c, &who.user_id, &input, now()))?;
+    Ok(Json(json!(policy(&c)?)))
+}
+
+async fn evidence(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    crate::api::require_admin_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::evidence(&c, &id, now())?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolveInput {
+    refund: bool,
+    #[serde(default)]
+    note: String,
+}
+
+async fn resolve(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ResolveInput>,
+) -> Answer {
+    let who = crate::api::require_admin_session(&state, &headers).await?;
+    write(&state, |c| {
+        claims::resolve(c, &who.user_id, &id, input.refund, &input.note, now())
+    })
+    .await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(views::admin(&c)?))
+}

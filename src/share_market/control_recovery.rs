@@ -126,7 +126,9 @@ pub(super) fn retry_patch_tx(
         .query_row(
             "SELECT operation.attempts, edit.patch_json, operation.last_error_code
          FROM share_control_operations operation
-         JOIN share_market_subscriptions subscription ON subscription.id = operation.subscription_id
+         JOIN (SELECT id, installation_id FROM share_market_subscriptions
+               UNION ALL SELECT id, installation_id FROM share_daily_subscriptions) subscription
+           ON subscription.id = operation.subscription_id
          LEFT JOIN share_edit_requests edit ON edit.id = operation.last_attempt_edit_id
            AND edit.share_id = operation.share_id AND edit.installation_id = subscription.installation_id
          WHERE operation.id = ?1",
@@ -177,6 +179,16 @@ pub(super) fn block_unreplayable_tx(
     now: &str,
 ) -> Result<(), AppError> {
     const REASON: &str = "control_retry_evidence_missing";
+    if daily::owns_tx(conn, operation_id)? {
+        // The next operation replaces the whole grant, so nothing is lost.
+        return daily::rejected_tx(
+            conn,
+            operation_id,
+            Some("original dispatched request unavailable"),
+            Some(REASON),
+            now,
+        );
+    }
     // An ambiguous pack must never revoke the user's original paid seat.
     if rentals::operation(conn, operation_id)?.is_some() {
         conn.execute(

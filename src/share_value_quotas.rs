@@ -25,6 +25,7 @@ pub fn router() -> Router<ServerState> {
             post(watermark),
         )
         .route("/v1/shares/value-quota-watermarks", post(watermarks))
+        .route("/v1/shares/daily-statements", post(daily_statements))
         .route("/v1/shares/:share_id/value-quota-status", get(status))
         .route("/v1/shares/:share_id/value-quota-breakdown", get(breakdown))
         .route(
@@ -716,6 +717,18 @@ async fn watermarks(
         state
             .store
             .signed_value_operation("share_value_quota_watermarks", input)
+            .await?,
+    ))
+}
+/// Final usage of finished UTC days (`dailyQuotaV1`), answered per item.
+async fn daily_statements(
+    State(state): State<ServerState>,
+    Json(input): Json<SignedValueRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(
+        state
+            .store
+            .signed_value_operation("share_daily_statements", input)
             .await?,
     ))
 }

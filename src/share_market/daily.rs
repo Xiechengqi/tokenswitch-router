@@ -1,0 +1,353 @@
+//! What daily quota (`crate::share_daily`) borrows from the seat product: the
+//! per-Share control queue and the rules for a usable Share. The two products
+//! share a sequence, never a subscription.
+use super::*;
+
+pub(crate) fn enqueue_tx(
+    conn: &Connection,
+    share_id: &str,
+    subscription_id: &str,
+    entitlement_id: &str,
+    email: &str,
+    policy: Option<&ShareUserPolicy>,
+    now: &str,
+) -> Result<String, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let policy_json = policy
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| AppError::Internal(format!("encode daily grant policy: {error}")))?;
+    conn.execute(
+        "INSERT INTO share_control_operations (
+            id, share_id, share_sequence, entitlement_id, subscription_id, action, email,
+            policy_json, status, attempts, created_at, updated_at, next_attempt_at, product)
+         SELECT ?1, ?2, COALESCE(MAX(share_sequence), 0) + 1, ?3, ?4, ?5, ?6, ?7,
+                'pending', 0, ?8, ?8, ?8, 'daily'
+         FROM share_control_operations WHERE share_id = ?2",
+        params![
+            id,
+            share_id,
+            entitlement_id,
+            subscription_id,
+            if policy.is_some() { "upsert" } else { "revoke" },
+            email,
+            policy_json,
+            now
+        ],
+    )
+    .map_err(map_db("enqueue daily grant operation"))?;
+    Ok(id)
+}
+
+pub(super) fn owns_tx(conn: &Connection, operation_id: &str) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT product = 'daily' FROM share_control_operations WHERE id = ?1",
+        params![operation_id],
+        |row| row.get(0),
+    )
+    .map_err(map_db("read control operation product"))
+}
+
+/// How long the Client should honour the grant. Only trials end by themselves.
+pub(super) fn duration_seconds_tx(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<u64>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT duration_seconds FROM share_daily_operations WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map_err(map_db("read daily grant duration"))?
+        .flatten()
+        .and_then(|seconds| u64::try_from(seconds).ok()))
+}
+
+/// The Client confirmed the operation. Anything but the dispatched terms
+/// counts as a refusal: `share_daily` then queues what puts it right.
+pub(super) fn applied_tx(
+    conn: &Connection,
+    operation_id: &str,
+    edit_id: &str,
+    applied_at_ms: i64,
+    effective: Option<&ShareUserPolicy>,
+    now: &str,
+) -> Result<(), AppError> {
+    let patch: String = conn
+        .query_row(
+            "SELECT patch_json FROM share_edit_requests WHERE id = ?1",
+            params![edit_id],
+            |row| row.get(0),
+        )
+        .map_err(map_db("read acknowledged daily grant"))?;
+    let operation = serde_json::from_str::<ShareSettingsPatch>(&patch)
+        .ok()
+        .and_then(|patch| patch.managed_grant)
+        .ok_or_else(|| AppError::Internal("acknowledged daily grant is invalid".into()))?;
+    let share_id: String = conn
+        .query_row(
+            "SELECT share_id FROM share_control_operations WHERE id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .map_err(map_db("read acknowledged daily Share"))?;
+    let policy = match (&operation.action, &operation.policy) {
+        (ShareManagedGrantAction::Upsert, Some(requested)) => {
+            let policy = match effective {
+                Some(policy) => policy.clone(),
+                None => control_policy::materialize_policy(
+                    requested,
+                    operation.duration_seconds,
+                    applied_at_ms,
+                )?,
+            };
+            if !control_policy::effective_policy_matches(&operation, applied_at_ms, &policy) {
+                return rejected_tx(
+                    conn,
+                    operation_id,
+                    Some("the Client applied different terms"),
+                    Some("control_reply_mismatch"),
+                    now,
+                );
+            }
+            Some(policy)
+        }
+        _ => None,
+    };
+    apply_control_grant_effect(
+        conn,
+        &share_id,
+        if policy.is_some() { "upsert" } else { "revoke" },
+        &operation.email,
+        &operation.entitlement_id,
+        policy.as_ref(),
+        Some(applied_at_ms),
+        now,
+    )?;
+    conn.execute(
+        "UPDATE share_control_operations
+         SET status = 'applied', updated_at = ?2, applied_at = ?2, last_error = NULL
+         WHERE id = ?1 AND status = 'dispatched'",
+        params![operation_id, now],
+    )
+    .map_err(map_db("complete daily grant operation"))?;
+    crate::share_daily::control::finished_tx(
+        conn,
+        operation_id,
+        parse_time(now)?.timestamp_millis(),
+    )
+}
+
+/// Never a dead letter: a rejected operation leaves the queue so other buyers
+/// are not blocked, and `share_daily` queues a fresh one.
+pub(super) fn rejected_tx(
+    conn: &Connection,
+    operation_id: &str,
+    error: Option<&str>,
+    code: Option<&str>,
+    now: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE share_control_operations
+         SET status = 'rejected', updated_at = ?2, last_error = ?3,
+             last_error_code = COALESCE(?4, last_error_code), next_attempt_at = NULL
+         WHERE id = ?1 AND status IN ('pending', 'dispatched')",
+        params![operation_id, now, error, code],
+    )
+    .map_err(map_db("reject daily grant operation"))?;
+    crate::share_daily::control::finished_tx(
+        conn,
+        operation_id,
+        parse_time(now)?.timestamp_millis(),
+    )
+}
+
+/// Withdraws whatever is still queued for this subscription. Returns true when
+/// some grant may have reached the Client and has to be undone there.
+pub(crate) fn withdraw_tx(
+    conn: &Connection,
+    subscription_id: &str,
+    reason: &str,
+    now: &str,
+) -> Result<bool, AppError> {
+    Ok(retire_unconfirmed_grant_tx(conn, subscription_id, reason, now)?.had_dispatched)
+}
+
+/// A busy Share or Router answers route checks without a verdict. Only the
+/// last real verdict counts, and it stands this long without a newer one.
+const ROUTE_VERDICT_SECS: i64 = 5 * 60;
+
+/// Why buyers cannot use this Share right now, as far as its Client and the
+/// route checks tell.
+pub(crate) fn blocking_reason_tx(
+    conn: &Connection,
+    share_id: &str,
+    app: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, AppError> {
+    let online = conn
+        .query_row(
+            "SELECT status = 'healthy' AND ?2 - checked_at <= ?3 FROM share_health_checks
+             WHERE share_id = ?1 AND status != 'unknown' AND checked_at <= ?2
+             ORDER BY checked_at DESC LIMIT 1",
+            params![share_id, now.timestamp(), ROUTE_VERDICT_SECS],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(map_db("read daily Share route health"))?
+        .unwrap_or(false);
+    Ok(evaluate_share_market_service_availability_tx(
+        conn,
+        share_id,
+        app,
+        Some(online),
+        None,
+        None,
+        now,
+    )?
+    .blocking_reason)
+}
+
+pub(crate) struct DailyShare {
+    pub installation: String,
+    pub owner_email: String,
+    pub app: String,
+    pub parallel_limit: Option<i64>,
+    /// The Share enforces per-operation permissions, so a grant must name them.
+    pub adopted: bool,
+    pub grants: BTreeMap<String, ShareUserGrant>,
+    pub capability: Option<ShareMarketAppCapability>,
+}
+
+pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<DailyShare>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT installation_id, owner_email, app_type, parallel_limit,
+                    capability_policy_json IS NOT NULL OR COALESCE(share_access_policy_version, 0) >= ?2,
+                    COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
+                    app_runtimes_json, app_providers_json
+             FROM shares WHERE share_id = ?1",
+            params![share_id, crate::models::GRANT_CAPABILITY_CONTRACT_VERSION],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db("read daily Share"))?;
+    let Some((
+        installation,
+        owner_email,
+        app,
+        parallel_limit,
+        adopted,
+        grants,
+        bindings,
+        runtimes,
+        providers,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let capability =
+        public_app_capabilities(&bindings, runtimes.as_deref(), providers.as_deref(), &app)
+            .into_iter()
+            .find(|capability| capability.app == app);
+    Ok(Some(DailyShare {
+        installation,
+        owner_email: owner_email.trim().to_ascii_lowercase(),
+        app,
+        parallel_limit: parallel_limit.filter(|limit| *limit > 0),
+        adopted,
+        grants: serde_json::from_str(&grants).unwrap_or_default(),
+        capability,
+    }))
+}
+
+/// Conditions that do not depend on the moment: a healthy Share that fails
+/// one of these can never be sold.
+pub(crate) fn unsellable_reason_tx(
+    conn: &Connection,
+    share_id: &str,
+) -> Result<Option<&'static str>, AppError> {
+    let (status, free): (String, bool) = conn
+        .query_row(
+            "SELECT share_status, COALESCE(free_access, 0) FROM shares WHERE share_id = ?1",
+            params![share_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(map_db("read daily Share status"))?;
+    if status != "active" {
+        return Ok(Some("share_inactive"));
+    }
+    if ensure_share_market_app_scope_supported_tx(conn, share_id).is_err() {
+        return Ok(Some("client_upgrade_required"));
+    }
+    if free || pending_free_access_tx(conn, share_id)? {
+        return Ok(Some("free_access"));
+    }
+    let other: Option<&'static str> = conn
+        .query_row(
+            "SELECT CASE
+                WHEN EXISTS(SELECT 1 FROM share_market_listings
+                    WHERE share_id = ?1 AND status = 'active' AND deleted_at IS NULL)
+                  OR EXISTS(SELECT 1 FROM share_market_subscriptions
+                    WHERE share_id = ?1 AND status NOT IN ('released', 'grant_failed')) THEN 1
+                WHEN EXISTS(SELECT 1 FROM online_client_leases lease JOIN shares ON shares.share_id = ?1
+                    WHERE lease.installation_id = shares.installation_id AND lease.released_at IS NULL) THEN 2
+                WHEN EXISTS(SELECT 1 FROM shares, json_each(COALESCE(user_grants_json, '{}')) grant
+                    WHERE share_id = ?1 AND json_extract(grant.value, '$.role') = 'token_market'
+                      AND json_extract(grant.value, '$.active')) THEN 3
+                ELSE 0 END",
+            params![share_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|kind| match kind {
+            1 => Some("seat_listing"),
+            2 => Some("client_lease"),
+            3 => Some("token_market"),
+            _ => None,
+        })
+        .map_err(map_db("check other products on a daily Share"))?;
+    Ok(other)
+}
+
+/// The tariff that meters this Share's grants: with tools and images where the
+/// Client can price them, text only otherwise. None until it has acknowledged
+/// one.
+pub(crate) fn tariff_tx(
+    conn: &Connection,
+    share_id: &str,
+) -> Result<Option<&'static str>, AppError> {
+    let installation: String = conn
+        .query_row(
+            "SELECT installation_id FROM shares WHERE share_id = ?1",
+            params![share_id],
+            |row| row.get(0),
+        )
+        .map_err(map_db("read daily Share installation"))?;
+    crate::store::share_value_quotas::acknowledged_tariff(conn, &installation)
+}
+
+/// Sends what was just queued now instead of at the worker's next pass. The
+/// worker is the safety net, so a failure here costs seconds, not the order.
+pub(crate) async fn deliver(state: &ServerState) {
+    if let Err(error) = run_once(state).await {
+        tracing::warn!(%error, "immediate daily grant delivery failed");
+    }
+}
+
+pub(crate) fn daily_apps() -> Vec<String> {
+    market_allowed_apps()
+}

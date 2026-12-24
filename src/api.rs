@@ -328,6 +328,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(crate::client_market_audit::router())
         .merge(crate::share_market_audit::router())
         .merge(crate::share_market::router())
+        .merge(crate::share_daily::router())
         .merge(crate::market_access::router())
         .merge(crate::market_payments::router())
         .merge(crate::market_notifications::router())
@@ -2507,6 +2508,7 @@ fn dashboard_machine_write_path(path: &str) -> bool {
         "/v1/shares/value-pricing/ack",
         "/v1/shares/value-pricing/active",
         "/v1/shares/value-quota-watermarks",
+        "/v1/shares/daily-statements",
     ];
     EXACT.contains(&path) || path.starts_with("/_gateway/")
 }
