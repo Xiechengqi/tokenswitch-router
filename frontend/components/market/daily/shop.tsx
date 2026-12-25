@@ -11,8 +11,9 @@ import { providerCategory, providerCategoryIdentity, providerCategoryLabel } fro
 import { cn } from "@/lib/utils";
 import { Block, choice, chosen, Discount, discountText, label, loginRequested, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { shareReason } from "./messages";
+import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, duration, family, familyName, HOUR, lowest, money, nearest, nextReset, parallel, refusal, sorted, type Catalog, type Item, type Sort, type Words,
+  choices, cost, duration, family, familyName, HOUR, lowest, money, nearest, nextReset, parallel, refusal, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -26,9 +27,9 @@ export function whyNot(item: Item, wanted: number, w: Words) {
     case null:
       return null;
     case "buyers_full":
-      return w(`已满 ${item.maxBuyers} 个买家`, `It has its ${item.maxBuyers} buyers`);
+      return item.whole ? w("已租出", "Rented") : w(`已满 ${item.maxBuyers} 个买家`, `It has its ${item.maxBuyers} buyers`);
     case "sold_out":
-      return w("已售完", "Sold out");
+      return item.whole ? w("已租出", "Rented") : w("已售完", "Sold out");
     case "below_minimum":
       return w(`最低 $${item.minDailyUsd}/天 起`, `From $${item.minDailyUsd} a day`);
     case "not_enough":
@@ -47,7 +48,9 @@ export function Shop({
   refresh,
   authed,
   wanted,
+  whole,
   want,
+  rentWhole,
   buy,
   tryOut,
   openMine,
@@ -58,7 +61,9 @@ export function Shop({
   refresh: () => void;
   authed: boolean;
   wanted: number;
+  whole: boolean;
   want: (daily: number) => void;
+  rentWhole: () => void;
   buy: (item: Item) => void;
   tryOut: (item: Item) => void;
   openMine: (id: string) => void;
@@ -86,14 +91,15 @@ export function Shop({
     }
   };
 
-  const items = data?.items ?? [];
+  // Two products with one price each to compare: never in the same list.
+  const items = (data?.items ?? []).filter((item) => item.whole === whole);
   const groups = new Map<string, Item[]>();
   for (const item of items) groups.set(family(item), [...(groups.get(family(item)) ?? []), item]);
   // Someone who last looked at a provider that sold out sees everything.
   const selected = groups.has(provider) ? provider : "";
   const shown = selected ? groups.get(selected)! : items;
   const fits = (item: Item) => refusal(item, wanted) === null;
-  const buyable = sorted(shown.filter(fits), sort);
+  const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
   const rest = sorted(shown.filter((item) => !fits(item)), "price");
   const low = buyable.length ? lowest(buyable) : 0;
   const reset = clock.time(nextReset(now));
@@ -109,33 +115,46 @@ export function Shop({
       <section aria-label={w("选择每日额度", "Choose a daily quota")} className="z-10 grid min-w-0 items-center gap-x-8 gap-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:px-5 md:grid-cols-[auto_minmax(0,1fr)_auto] xl:sticky xl:top-20">
         <div className="grid gap-2">
           <h2 className={label}>{w("每天需要多少额度？", "How much do you need a day?")}</h2>
-          <Stepper id="daily-quota" name={w("每日额度，美元", "Daily quota in dollars")} value={wanted} min={minimum} onChange={want} />
+          {whole ? (
+            <p className="flex h-12 items-center text-2xl font-semibold text-slate-900">{w("整个 Share", "The whole Share")}</p>
+          ) : (
+            <Stepper id="daily-quota" name={w("每日额度，美元", "Daily quota in dollars")} value={wanted} min={minimum} onChange={want} />
+          )}
         </div>
         <div className="grid min-w-0 gap-2">
-          <div role="group" aria-label={w("常用额度", "Common amounts")} className="-m-1 flex min-w-0 gap-1 overflow-x-auto p-1">
+          <div role="group" aria-label={w("常用额度", "Common amounts")} className="flex min-w-0 flex-wrap gap-1">
             {PRESETS.filter((daily) => daily >= minimum).map((daily, index) => (
               <button key={daily} type="button" aria-pressed={wanted === daily} className={cn(choice, wanted === daily ? chosen : other)} onClick={() => want(daily)}>
                 ${daily}
                 {usual[index] ? <span className="font-normal">{usual[index]}</span> : null}
               </button>
             ))}
+            <button type="button" aria-pressed={whole} className={cn(choice, whole ? chosen : other)} onClick={rentWhole}>
+              {w("整租", "Whole Share")}
+              <span className="font-normal">{w("独享", "Just you")}</span>
+            </button>
           </div>
           <p className={sub}>
-            {w(
-              `按官方 API 价格折算的用量。每天 ${reset} 重置，没用完不结转。最多 ${parallel(wanted, data?.policy.maxParallel ?? 10)} 个请求同时进行。`,
-              `Usage at official API prices. Resets every day at ${reset}; nothing carries over. Up to ${parallel(wanted, data?.policy.maxParallel ?? 10)} requests at once.`,
-            )}
+            {whole
+              ? w(
+                  "一个账号只租给你一个人，不设每日额度，只受官方限额约束。租期 30 天。",
+                  "The account behind it serves nobody but you. There is no daily quota, only the provider's own limits. Rented for 30 days.",
+                )
+              : w(
+                  `按官方 API 价格折算的用量。每天 ${reset} 重置，没用完不结转。最多 ${parallel(wanted, data?.policy.maxParallel ?? 10)} 个请求同时进行。`,
+                  `Usage at official API prices. Resets every day at ${reset}; nothing carries over. Up to ${parallel(wanted, data?.policy.maxParallel ?? 10)} requests at once.`,
+                )}
           </p>
         </div>
         <div aria-live="polite" className="flex flex-wrap items-baseline gap-x-2 tabular-nums md:grid md:justify-items-end">
           {buyable.length ? (
             <>
-              <span className={sub}>{w(`${buyable.length} 个可买，最低`, `${buyable.length} to choose from, from`)}</span>
+              <span className={sub}>{whole ? w(`${buyable.length} 个可租，最低`, `${buyable.length} to choose from, from`) : w(`${buyable.length} 个可买，最低`, `${buyable.length} to choose from, from`)}</span>
               <b className="text-2xl font-semibold leading-8 text-slate-900">{money(cost(wanted, low))}</b>
               <span className={sub}>{w("一次付 30 天", "for 30 days")}</span>
             </>
           ) : data ? (
-            <span className={sub}>{w("这个额度暂时没有", "Nothing at this amount")}</span>
+            <span className={sub}>{whole ? w("暂时没有可租的", "Nothing to rent right now") : w("这个额度暂时没有", "Nothing at this amount")}</span>
           ) : null}
         </div>
       </section>
@@ -157,10 +176,10 @@ export function Shop({
             );
           })}
         </div>
-        <select aria-label={w("排序", "Sort")} className={cn(field, "grow pr-8 text-xs sm:grow-0")} value={sort} onChange={(event) => setSort(event.target.value as Sort)}>
+        <select aria-label={w("排序", "Sort")} className={cn(field, "grow pr-8 text-xs sm:grow-0")} value={whole && sort === "left" ? "price" : sort} onChange={(event) => setSort(event.target.value as Sort)}>
           <option value="price">{w("价格从低到高", "Lowest price")}</option>
           <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
-          <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>
+          {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
         </select>
         <MarketRefreshButton busy={loading} onRefresh={refresh} />
       </div>
@@ -169,16 +188,16 @@ export function Shop({
       {!data && loading ? (
         <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>
       ) : data && !items.length ? (
-        <Empty>{w("还没有人挂售。", "Nothing is on sale yet.")}</Empty>
+        <Empty>{whole ? w("还没有人整租。可以按每日额度买，或过会儿再来看。", "Nobody rents out a whole Share yet. Buy a daily quota instead, or come back later.") : w("还没有人挂售。", "Nothing is on sale yet.")}</Empty>
       ) : data && !buyable.length ? (
-        <Empty>{w(`没有能提供 $${wanted}/天 的订阅。可以换个额度，或看看下面这些。`, `Nothing offers $${wanted} a day. Try another amount, or see below.`)}</Empty>
+        <Empty>{whole ? w("现在都租出去了，可以过会儿再来看。", "All of them are rented right now. Come back later.") : w(`没有能提供 $${wanted}/天 的订阅。可以换个额度，或看看下面这些。`, `Nothing offers $${wanted} a day. Try another amount, or see below.`)}</Empty>
       ) : null}
 
       {buyable.length ? (
         <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div aria-hidden className={cn(GRID, "hidden border-b border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-600 lg:grid")}>
             <span>{w("订阅", "Subscription")}</span>
-            <span>{w("整块额度里你占多少", "Your part of the whole block")}</span>
+            <span>{whole ? w("账号大约能用多少", "What the account can serve") : w("整块额度里你占多少", "Your part of the whole block")}</span>
             <span>{w("近 7 天可用", "Uptime, 7 days")}</span>
             <span className="text-right">{w("30 天价格", "30 days")}</span>
             <span />
@@ -187,7 +206,7 @@ export function Shop({
             {buyable.map((item) => (
               <li key={item.id} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
-                  <Who offered={item} tag={item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}>
+                  <Who offered={item} tag={<>{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate">{item.shareName}</span>
                       <button
@@ -203,20 +222,26 @@ export function Shop({
                     </span>
                   </Who>
                   <div className="order-3 col-span-2 grid min-w-0 gap-1 lg:order-none lg:col-span-1">
-                    <Block total={item.totalDailyUsd} sold={item.soldParts} mine={item.own || item.subscriptionId ? 0 : wanted} />
-                    <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
-                      <span>
-                        {item.own || item.subscriptionId ? null : <>{w("你买走 ", "You take ")}<b className="font-semibold text-slate-900">${wanted}</b></>}
-                      </span>
-                      <span>{w(`共 $${item.totalDailyUsd}/天，剩 $${item.availableDailyUsd}`, `$${item.availableDailyUsd} of $${item.totalDailyUsd} a day left`)}</span>
-                    </p>
+                    {whole ? (
+                      <Estimate rate={item.rateMilli} capacity={item.capacity} />
+                    ) : (
+                      <>
+                        <Block total={item.totalDailyUsd} sold={item.soldParts} mine={item.own || item.subscriptionId ? 0 : wanted} />
+                        <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
+                          <span>
+                            {item.own || item.subscriptionId ? null : <>{w("你买走 ", "You take ")}<b className="font-semibold text-slate-900">${wanted}</b></>}
+                          </span>
+                          <span>{w(`共 $${item.totalDailyUsd}/天，剩 $${item.availableDailyUsd}`, `$${item.availableDailyUsd} of $${item.totalDailyUsd} a day left`)}</span>
+                        </p>
+                      </>
+                    )}
                   </div>
                   <div className="order-4 lg:order-none"><Uptime days={item.uptimeDays} average={item.uptimeMilli} /></div>
                   <div className="order-2 grid justify-items-end gap-0.5 lg:order-none">
                     <b className="text-lg font-semibold tabular-nums text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
                     <span className="flex flex-wrap justify-end gap-1">
                       {item.steady && item.rateMilli === low && buyable.length > 1 ? <Tag tone="ok">{w("最低价", "Lowest")}</Tag> : null}
-                      <Discount rate={item.rateMilli} />
+                      {whole ? null : <Discount rate={item.rateMilli} />}
                     </span>
                   </div>
                   <div className="order-5 flex items-center justify-end gap-2 lg:order-none">
@@ -231,7 +256,7 @@ export function Shop({
                             {w("试用", "Try")} ${data!.policy.trialUsdMicros / 1_000_000}
                           </Button>
                         ) : null}
-                        <Button size="sm" variant="primary" className="h-9 px-4" onPress={() => (authed ? buy(item) : loginRequested())}>{w("购买", "Buy")}</Button>
+                        <Button size="sm" variant="primary" className="h-9 px-4" onPress={() => (authed ? buy(item) : loginRequested())}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
                       </>
                     )}
                   </div>
@@ -246,17 +271,17 @@ export function Shop({
       {rest.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-rest">
           <h3 id="daily-rest" className={heading}>
-            {w(`$${wanted}/天 买不了的`, `Not at $${wanted} a day`)}
+            {whole ? w("租不了的", "Not available") : w(`$${wanted}/天 买不了的`, `Not at $${wanted} a day`)}
             <span className="ml-1.5 tabular-nums text-slate-400">{rest.length}</span>
           </h3>
           <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
             {rest.map((item) => {
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
-              const near = byAmount ? nearest(choices(item), wanted) : undefined;
+              const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
                 <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item}>
-                    {item.shareName} · {discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
+                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
                   </Who>
                   {item.own ? (
                     <span className={sub}>{w("你的商品", "Yours")}</span>
@@ -284,10 +309,15 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
     [w("可用模型", "Models"), item.models.length ? item.models.join(w("、", ", ")) : w("跟随上游，买后可查", "Whatever the upstream account offers")],
     [
       w("你能得到", "What you get"),
-      w(
-        `每天 $${wanted} 额度，最多 ${parallel(wanted, item.maxParallel)} 个请求同时进行，每天 ${reset} 重置。`,
-        `$${wanted} of usage a day, up to ${parallel(wanted, item.maxParallel)} requests at once, reset at ${reset}.`,
-      ),
+      item.whole
+        ? w(
+            `整个账号 30 天，${item.maxParallel === null ? "同时请求数不限" : `最多 ${item.maxParallel} 个请求同时进行`}。车主每天最多自查 $5，用了多少你看得到。`,
+            `The whole account for 30 days, ${item.maxParallel === null ? "any number of requests at once" : `up to ${item.maxParallel} requests at once`}. The seller may check it with up to $5 a day, and you see how much.`,
+          )
+        : w(
+            `每天 $${wanted} 额度，最多 ${parallel(wanted, item.maxParallel ?? 10)} 个请求同时进行，每天 ${reset} 重置。`,
+            `$${wanted} of usage a day, up to ${parallel(wanted, item.maxParallel ?? 10)} requests at once, reset at ${reset}.`,
+          ),
     ],
     [
       w("近 7 天", "Last 7 days"),
@@ -295,7 +325,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
         ? w("刚上架，还没有记录。", "Just listed; nothing recorded yet.")
         : down < HOUR
           ? w("基本没有中断。", "Hardly any downtime.")
-          : w(`累计约 ${duration(Math.round(down / HOUR) * HOUR, w)}用不了。中断当天没用完的额度，按时长比例退款。`, `Down for about ${duration(Math.round(down / HOUR) * HOUR, w)} in all. Unused quota of such days is refunded in proportion.`),
+          : w(`累计约 ${duration(Math.round(down / HOUR) * HOUR, w)}用不了。`, `Down for about ${duration(Math.round(down / HOUR) * HOUR, w)} in all. `) + (item.whole ? w("中断多久退多久的钱。", "The price of that time is refunded.") : w("中断当天没用完的额度，按时长比例退款。", "Unused quota of such days is refunded in proportion.")),
     ],
   ];
   return (

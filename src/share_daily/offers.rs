@@ -10,12 +10,30 @@ pub(super) struct Terms {
     pub rate_milli: i64,
     #[serde(default = "yes")]
     pub trial_enabled: bool,
+    /// The Share as a whole. The daily figures are then nominal and the rate
+    /// is the price of one day in cents.
+    #[serde(default)]
+    pub whole: bool,
 }
 fn yes() -> bool {
     true
 }
 
 pub(super) fn check(terms: &Terms, policy: &Policy) -> Result<()> {
+    if terms.whole {
+        if terms.total_daily_usd != whole::NOMINAL_USD
+            || terms.min_daily_usd != whole::NOMINAL_USD
+            || terms.trial_enabled
+            || !(1..=1000).contains(&terms.rate_milli)
+        {
+            return Err(invalid(
+                "DAILY_TERMS_INVALID",
+                "Check the price of the whole Share",
+                json!({"maxCentsPerDay": 1000}),
+            ));
+        }
+        return Ok(());
+    }
     let step = |usd: i64| usd > 0 && usd % STEP_USD == 0;
     if !step(terms.total_daily_usd)
         || !step(terms.min_daily_usd)
@@ -38,14 +56,19 @@ pub(super) fn obstacle(
     c: &Connection,
     share: &str,
     installation: &str,
+    offer: Option<&str>,
+    whole: bool,
 ) -> Result<Option<&'static str>> {
     if let Some(reason) = daily::unsellable_reason_tx(c, share)? {
         return Ok(Some(reason));
     }
+    if let Some(reason) = whole::conflict(c, share, offer, whole)? {
+        return Ok(Some(reason));
+    }
     if !exists(
         c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_clients WHERE installation_id=?1)",
-        params![installation],
+        "SELECT EXISTS(SELECT 1 FROM share_daily_clients WHERE installation_id=?1 AND whole>=?2)",
+        params![installation, whole],
     )? {
         return Ok(Some("client_upgrade_required"));
     }
@@ -67,7 +90,7 @@ pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
     if share.installation != o.installation || share.owner_email != o.seller_email {
         return Err(unavailable("share_changed"));
     }
-    if let Some(reason) = obstacle(c, &o.share, &o.installation)? {
+    if let Some(reason) = obstacle(c, &o.share, &o.installation, Some(&o.id), o.whole)? {
         return Err(unavailable(reason));
     }
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
@@ -153,7 +176,7 @@ pub(super) fn list(
             json!({}),
         ));
     }
-    if let Some(reason) = obstacle(c, share_id, &share.installation)? {
+    if let Some(reason) = obstacle(c, share_id, &share.installation, None, terms.whole)? {
         return Err(conflict(
             "DAILY_SHARE_NOT_SELLABLE",
             "This Share cannot be sold as daily quota",
@@ -165,8 +188,8 @@ pub(super) fn list(
     let provider = provider_type(share.capability.as_ref());
     c.execute(
         "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
-         total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12,?12)",
+         total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms,whole)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12,?12,?13)",
         params![
             new,
             share_id,
@@ -179,7 +202,8 @@ pub(super) fn list(
             terms.min_daily_usd,
             terms.rate_milli,
             terms.trial_enabled,
-            ts
+            ts,
+            terms.whole
         ],
     )?;
     event(c, &new, &seller.id, "offer_created", detail(terms), ts)?;
@@ -188,7 +212,7 @@ pub(super) fn list(
 
 pub(super) fn detail(terms: &Terms) -> Value {
     json!({"totalDailyUsd": terms.total_daily_usd, "minDailyUsd": terms.min_daily_usd,
-        "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled})
+        "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled, "whole": terms.whole})
 }
 
 pub(super) fn owned(c: &Connection, seller: &str, id: &str) -> Result<Offer> {
@@ -211,6 +235,13 @@ pub(super) fn update(
 ) -> Result<()> {
     let o = owned(c, seller, id)?;
     check(terms, &policy(c)?)?;
+    if o.whole != terms.whole {
+        return Err(conflict(
+            "DAILY_MODE_FIXED",
+            "Close this listing to sell the Share in another way",
+            json!({}),
+        ));
+    }
     if o.status == "closed" {
         return Err(conflict(
             "DAILY_OFFER_CLOSED",
@@ -256,7 +287,7 @@ pub(super) fn set_status(c: &Connection, seller: &str, id: &str, to: &str, ts: i
     }
     if to == "active" {
         require_sales(c)?;
-        if let Some(reason) = obstacle(c, &o.share, &o.installation)? {
+        if let Some(reason) = obstacle(c, &o.share, &o.installation, Some(&o.id), o.whole)? {
             return Err(conflict(
                 "DAILY_SHARE_NOT_SELLABLE",
                 "This Share cannot be sold as daily quota",

@@ -23,7 +23,7 @@ test("notification center labels cover every category and known new kind in both
   // Owner alerts render their localized title from the payload, so the kind
   // label may fall back to the generic account update.
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
-    ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim"].map((kind) => "share_daily_" + kind),
+    ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed"];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);

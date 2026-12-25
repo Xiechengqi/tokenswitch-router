@@ -11,7 +11,8 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
-import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
+import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
 export function useRate(initial: number) {
@@ -23,6 +24,9 @@ export function useRate(initial: number) {
   return { text, setText, rate: valid ? value : null };
 }
 
+type Parts = Omit<Terms, "rateMilli" | "whole">;
+const ENTIRE = { totalDailyUsd: WHOLE, minDailyUsd: WHOLE, trialEnabled: false, whole: true };
+
 export function TermsFields({
   prefix,
   terms,
@@ -33,8 +37,8 @@ export function TermsFields({
   capacity,
 }: {
   prefix: string;
-  terms: Omit<Terms, "rateMilli">;
-  change: (terms: Omit<Terms, "rateMilli">) => void;
+  terms: Parts;
+  change: (terms: Parts) => void;
   rate: ReturnType<typeof useRate>;
   policy: Policy;
   peers: number[];
@@ -178,12 +182,17 @@ export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: It
 function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
-  const sellable = shares.filter((share) => !share.blockedReason);
+  const [whole, setWhole] = React.useState(false);
+  const blocked = (share: Candidate) => (whole ? share.wholeBlockedReason : share.blockedReason);
+  const sellable = shares.filter((share) => !blocked(share));
   const [chosenShare, choose] = React.useState(() => shares.find((share) => share.shareId === focus)?.shareId ?? sellable[0]?.shareId ?? shares[0].shareId);
   const share = shares.find((candidate) => candidate.shareId === chosenShare) ?? shares[0];
   const [terms, setTerms] = React.useState({ totalDailyUsd: 300, minDailyUsd: Math.max(15, policy.minDailyUsd), trialEnabled: true });
   const rate = useRate(50);
-  const peers = shop.filter((item) => !item.own && family(item) === family(share)).map((item) => item.rateMilli);
+  const price = usePrice(null);
+  const set = whole ? price.rate : rate.rate;
+  const rents = shop.filter((item) => item.whole && !item.own && planName(item) === planName(share)).map((item) => item.rateMilli);
+  const peers = shop.filter((item) => !item.whole && !item.own && family(item) === family(share)).map((item) => item.rateMilli);
   const [bps, setBps] = React.useState<number>();
   React.useEffect(() => {
     let active = true;
@@ -195,30 +204,47 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
   const places = Math.floor(total / min);
   const buyers = Math.min(policy.maxBuyers, places);
-  const full = rate.rate === null ? null : cost(total, rate.rate);
+  const full = set === null ? null : cost(whole ? WHOLE : total, set);
   const fee = full !== null && bps !== undefined ? (full * BigInt(bps)) / 10_000n : null;
   const seen = Math.max(30, min);
   const list = () =>
     task.run(async () => {
-      if (rate.rate === null) return;
-      await daily("me/offers", "POST", { shareId: share.shareId, terms: { ...terms, rateMilli: rate.rate } });
+      if (set === null) return;
+      await daily("me/offers", "POST", { shareId: share.shareId, terms: { ...(whole ? ENTIRE : { ...terms, whole }), rateMilli: set } });
       done();
     });
   return (
     <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
       <section className={cn(card, "grid gap-5")} aria-labelledby="daily-create">
-        <h2 id="daily-create" className="text-base font-semibold text-slate-900">{w("挂售一块额度", "Sell a block of quota")}</h2>
+        <h2 id="daily-create" className="text-base font-semibold text-slate-900">{w("挂售一个 Share", "Sell a Share")}</h2>
+        <fieldset className="grid gap-2">
+          <legend className={cn(label, "mb-2")}>{w("怎么卖", "How to sell it")}</legend>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(
+              [
+                [false, w("按每日额度分着卖", "By daily quota"), w("最多 10 个买家，各买一份", "Up to 10 buyers, a part each")],
+                [true, w("整个租出", "Rent it out whole"), w("只给一个人，一次收 30 天", "One buyer, 30 days at once")],
+              ] as const
+            ).map(([value, name, hint]) => (
+              <label key={String(value)} className={cn("grid cursor-pointer gap-0.5 rounded-lg border px-3 py-2.5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring", whole === value ? "border-sky-300 bg-sky-50" : "border-input bg-white hover:border-slate-400")}>
+                <input type="radio" name="daily-mode" className="sr-only" checked={whole === value} onChange={() => setWhole(value)} />
+                <span className="text-sm font-semibold text-slate-900">{name}</span>
+                <span className={sub}>{hint}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
         <div className="grid gap-2">
           <label htmlFor="daily-share" className={label}>{w("用哪个 Share", "Which Share")}</label>
           <select id="daily-share" className={cn(field, "h-10 w-full pr-8")} value={share.shareId} onChange={(event) => choose(event.target.value)}>
             {shares.map((candidate) => (
               <option key={candidate.shareId} value={candidate.shareId}>
-                {planName(candidate)}（{candidate.shareName}）{candidate.blockedReason ? w(" · 暂不能卖", " · not sellable") : ""}
+                {planName(candidate)}（{candidate.shareName}）{blocked(candidate) ? w(" · 暂不能卖", " · not sellable") : ""}
               </option>
             ))}
           </select>
-          {share.blockedReason ? (
-            <p role="status" className="text-xs leading-5 text-amber-800">{shareReason(share.blockedReason, w)}</p>
+          {blocked(share) ? (
+            <p role="status" className="text-xs leading-5 text-amber-800">{shareReason(blocked(share), w)}</p>
           ) : (
             <p className={cn(sub, "[overflow-wrap:anywhere]")}>
               {share.pricedModels.length
@@ -228,11 +254,24 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
             </p>
           )}
         </div>
-        <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={share.capacity} />
-        <p className={sub}>{w("上架后任何人都能直接买。额度不够时，系统会自动给买家退款，从你这天的收入里扣。", "Anyone can buy it right away. If the quota runs short, buyers are refunded automatically out of that day's income.")}</p>
+        {whole ? (
+          <>
+            <PriceField prefix="daily-new" price={price} capacity={share.capacity} />
+            <Rents rents={rents} />
+            <ul className={cn(sub, "grid list-disc gap-1 pl-4")}>
+              <li>{w("租期内，同一个账号的其他 Share、Token 市场和免费开放都会停。", "While it is rented, the account's other Shares, Token Market and free access stop.")}</li>
+              <li>{w("你在 Client 上照常能用。连接和模型测试、查额度、重新登录不计；真实请求每天 $5 以内算自查，租客看得到用量。", "Your Client keeps working. Connection and model tests, quota checks and signing in again do not count; real requests up to $5 a day count as checks, and the renter sees them.")}</li>
+              <li>{w("超过 $5 不会拦你，但那天记一次私用，租客可以退掉剩余天数，次数会公开。在官方应用里用也算。", "Beyond $5 nothing is blocked, but the day is recorded as private use: the renter may leave with a refund and the count is public. The official app counts too.")}</li>
+              <li>{w("中断多久退多久的钱。官方限额用完不算中断。", "Downtime is refunded by its length. A used-up official limit is not downtime.")}</li>
+            </ul>
+          </>
+        ) : (
+          <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={share.capacity} />
+        )}
+        {whole ? null : <p className={sub}>{w("上架后任何人都能直接买。额度不够时，系统会自动给买家退款，从你这天的收入里扣。", "Anyone can buy it right away. If the quota runs short, buyers are refunded automatically out of that day's income.")}</p>}
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
         <div className="flex gap-2">
-          <Button variant="primary" className="min-h-11 flex-1" isDisabled={task.busy || rate.rate === null || !!share.blockedReason} onPress={() => void list()}>
+          <Button variant="primary" className="min-h-11 flex-1" isDisabled={task.busy || set === null || !!blocked(share)} onPress={() => void list()}>
             {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
             {w("上架", "Put on sale")}
           </Button>
@@ -241,17 +280,19 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
       </section>
       <section className={cn(card, "grid gap-4")} aria-labelledby="daily-preview">
         <h2 id="daily-preview" className="text-base font-semibold text-slate-900">{w("卖出后是什么样", "What it looks like when sold")}</h2>
-        <div className="grid gap-1.5">
-          <Block big total={total} sold={Array<number>(buyers).fill(total / buyers)} />
-          <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
-            <span>{w(`最多 ${buyers} 个买家，平均每人 $${Math.round(total / buyers)}/天`, `Up to ${buyers} buyers, $${Math.round(total / buyers)} a day each`)}{places > policy.maxBuyers ? w(`。一个 Share 上限 ${policy.maxBuyers} 人`, `; ${policy.maxBuyers} is the limit per Share`) : ""}</span>
-            <span>{w(`每天共 $${total}`, `$${total} a day`)}</span>
-          </p>
-        </div>
+        {whole ? null : (
+          <div className="grid gap-1.5">
+            <Block big total={total} sold={Array<number>(buyers).fill(total / buyers)} />
+            <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
+              <span>{w(`最多 ${buyers} 个买家，平均每人 $${Math.round(total / buyers)}/天`, `Up to ${buyers} buyers, $${Math.round(total / buyers)} a day each`)}{places > policy.maxBuyers ? w(`。一个 Share 上限 ${policy.maxBuyers} 人`, `; ${policy.maxBuyers} is the limit per Share`) : ""}</span>
+              <span>{w(`每天共 $${total}`, `$${total} a day`)}</span>
+            </p>
+          </div>
+        )}
         <dl className="grid grid-cols-3 gap-3 tabular-nums">
           {(
             [
-              [w("全部卖出，30 天", "All sold, 30 days"), full === null ? "—" : money(full)],
+              [whole ? w("租出 30 天", "Rented for 30 days") : w("全部卖出，30 天", "All sold, 30 days"), full === null ? "—" : money(full)],
               [w("平台佣金", "Platform fee") + (bps === undefined ? "" : ` ${bps / 100}%`), fee === null ? "—" : money(-fee)],
               [w("到手", "You get"), full === null || fee === null ? "—" : money(full - fee)],
             ] as const
@@ -263,18 +304,44 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
           ))}
         </dl>
         <p className={sub}>{w("每天结算一次，结算 7 天后进钱包。", "Settled every day and paid to your wallet 7 days later.")}</p>
-        <div className="grid gap-2">
-          <h3 className="text-xs font-semibold text-slate-600">{w(`买家选 $${seen}/天 时看到的价格`, `What a buyer of $${seen} a day sees`)}</h3>
-          <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-slate-300 px-4 py-3">
-            <Who offered={share} tag={rate.rate === null ? null : <Discount rate={rate.rate} />} />
-            <p className="shrink-0 text-right tabular-nums">
-              <b className="block text-lg font-semibold text-slate-900">{rate.rate === null ? "—" : money(cost(seen, rate.rate))}</b>
-              <span className={sub}>{w("30 天", "30 days")} · {w(`${parallel(seen, policy.maxParallel)} 个同时请求`, `${parallel(seen, policy.maxParallel)} at once`)}</span>
-            </p>
+        {whole ? (
+          <div className="grid gap-2">
+            <h3 className="text-xs font-semibold text-slate-600">{w("租客看到的样子", "What a renter sees")}</h3>
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 px-4 py-3">
+              <Who offered={share} />
+              <Estimate rate={price.rate ?? 1} capacity={price.rate === null ? null : share.capacity} />
+              <p className="shrink-0 text-right tabular-nums">
+                <b className="block text-lg font-semibold text-slate-900">{full === null ? "—" : money(full)}</b>
+                <span className={sub}>{w("30 天", "30 days")}</span>
+              </p>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="grid gap-2">
+            <h3 className="text-xs font-semibold text-slate-600">{w(`买家选 $${seen}/天 时看到的价格`, `What a buyer of $${seen} a day sees`)}</h3>
+            <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-slate-300 px-4 py-3">
+              <Who offered={share} tag={rate.rate === null ? null : <Discount rate={rate.rate} />} />
+              <p className="shrink-0 text-right tabular-nums">
+                <b className="block text-lg font-semibold text-slate-900">{rate.rate === null ? "—" : money(cost(seen, rate.rate))}</b>
+                <span className={sub}>{w("30 天", "30 days")} · {w(`${parallel(seen, policy.maxParallel)} 个同时请求`, `${parallel(seen, policy.maxParallel)} at once`)}</span>
+              </p>
+            </div>
+          </div>
+        )}
       </section>
     </div>
+  );
+}
+
+/** What the same plan rents for elsewhere. */
+function Rents({ rents }: { rents: number[] }) {
+  const w = useWords();
+  if (!rents.length) return <p className={sub}>{w("目前没有同档位的整租可以参考。", "Nobody rents out this plan yet.")}</p>;
+  const [low, high] = [Math.min(...rents), Math.max(...rents)].map((rate) => money(cost(WHOLE, rate)));
+  return (
+    <p className={cn(sub, "tabular-nums")}>
+      {low === high ? w(`同档位有 ${rents.length} 个整租，30 天 ${low}。`, `${rents.length} of this plan for rent at ${low}.`) : w(`同档位有 ${rents.length} 个整租，30 天 ${low}～${high}。`, `${rents.length} of this plan for rent, ${low} to ${high}.`)}
+    </p>
   );
 }
 
@@ -299,6 +366,9 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
       refresh();
     });
   const buyers = (data?.subscriptions ?? []).filter((s) => s.kind === "paid" && s.status !== "ended");
+  const renter = buyers.find((s) => s.status === "active");
+  // The nominal size of a whole Share is nobody's business.
+  const size = (dailyUsd: number) => (offer.whole ? w("整租", "Whole") : `$${dailyUsd}${w("/天", "/day")}`);
   const trials = (data?.subscriptions ?? []).filter((s) => s.kind === "trial" && s.status === "active").length;
   const decide = (s: Subscription, declined: boolean) =>
     task.run(async () => {
@@ -314,10 +384,11 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
           tag={
             offer.status === "closed" ? <Tag tone="idle">{w("已下架", "Closed")}</Tag>
               : offer.status === "paused" ? <Tag tone="warn">{w("已暂停", "Paused")}</Tag>
-                : offer.outage ? <Tag tone="danger">{w("中断中", "Down")}</Tag> : <Tag tone="ok">{w("在售", "On sale")}</Tag>
+                : offer.outage ? <Tag tone="danger">{w("中断中", "Down")}</Tag>
+                  : offer.whole && offer.buyers ? <Tag tone="ok">{w("已整租出去", "Rented")}</Tag> : <Tag tone="ok">{offer.whole ? w("整租待租", "For rent") : w("在售", "On sale")}</Tag>
           }
         >
-          {offer.shareName} · {discountText(offer.rateMilli, w)} · {w(`最低 $${offer.minDailyUsd}/天`, `from $${offer.minDailyUsd} a day`)}
+          {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${offer.minDailyUsd}/天`, `from $${offer.minDailyUsd} a day`)}</>}
           {offer.uptimeMilli === null ? null : ` · ${w("近 7 天可用", "7-day uptime")} ${percent(offer.uptimeMilli)}`}
         </Who>
         {offer.status === "closed" ? null : (
@@ -330,13 +401,17 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
           </div>
         )}
       </header>
-      <div className="mt-4 grid gap-1.5">
-        <Block big total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} />
-        <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
-          <span>{w("已售 ", "Sold ")}<b className="font-semibold text-slate-900">${offer.soldDailyUsd}</b>{w(`/天，${offer.buyers} 个买家`, ` a day to ${offer.buyers} buyers`)}{trials ? w(`，${trials} 人试用中`, `, ${trials} trying`) : ""}</span>
-          <span>{w(`还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
-        </p>
-      </div>
+      {offer.whole ? (
+        renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>
+      ) : (
+        <div className="mt-4 grid gap-1.5">
+          <Block big total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} />
+          <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
+            <span>{w("已售 ", "Sold ")}<b className="font-semibold text-slate-900">${offer.soldDailyUsd}</b>{w(`/天，${offer.buyers} 个买家`, ` a day to ${offer.buyers} buyers`)}{trials ? w(`，${trials} 人试用中`, `, ${trials} trying`) : ""}</span>
+            <span>{w(`还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
+          </p>
+        </div>
+      )}
       <dl className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-200 pt-3 tabular-nums">
         {(
           [
@@ -365,10 +440,10 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
                   <tr key={s.id} className="border-b border-slate-200 last:border-b-0">
                     <td className="max-w-56 truncate py-2.5 pr-4" title={s.buyerEmail}>{s.buyerEmail}</td>
                     <td className="py-2.5 pr-4 text-right">
-                      {s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 $${s.pending.dailyUsd}/天`, `$${s.pending.dailyUsd} a day from ${clock.day(s.pending.firstDay * DAY)}`) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : `$${s.currentDailyUsd}${w("/天", "/day")}`}
+                      {s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 `, `From ${clock.day(s.pending.firstDay * DAY)}: `) + size(s.pending.dailyUsd) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : size(s.currentDailyUsd)}
                     </td>
                     <td className="py-2.5 pr-4 text-right">
-                      {s.status === "pending" ? "—" : s.nextDailyUsd === 0 || s.renewal?.declined || s.status === "closing" ? w("不续订", "Ends") : `$${s.nextDailyUsd}${w("/天", "/day")}`}
+                      {s.status === "pending" ? "—" : s.nextDailyUsd === 0 || s.renewal?.declined || s.status === "closing" ? w("不续订", "Ends") : size(s.nextDailyUsd)}
                     </td>
                     <td className="whitespace-nowrap py-2.5 pr-4 text-right">{s.periodEndMs ? clock.day(s.periodEndMs) : "—"}</td>
                     <td className="py-2.5 pr-4 text-right">{money(s.refundedUnits)}</td>
@@ -387,14 +462,14 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
         </div>
       ) : null}
       {task.error ? <Alert status="danger" className="mt-3">{task.error}</Alert> : null}
-      {editing && policy ? <Edit offer={offer} policy={policy} peers={shop.filter((item) => item.id !== offer.id && family(item) === family(offer)).map((item) => item.rateMilli)} close={() => edit(false)} done={() => { edit(false); refresh(); }} /> : null}
+      {editing && policy ? <Edit offer={offer} policy={policy} peers={shop.filter((item) => !item.whole && item.id !== offer.id && family(item) === family(offer)).map((item) => item.rateMilli)} close={() => edit(false)} done={() => { edit(false); refresh(); }} /> : null}
       <ConfirmAlertDialog
         open={closing}
         busy={task.busy}
-        title={w("下架这块额度？", "Close this listing?")}
+        title={offer.whole ? w("下架这个整租？", "Close this listing?") : w("下架这块额度？", "Close this listing?")}
         description={
           offer.buyers
-            ? w(`不再接新订单。${offer.buyers} 个买家用到各自到期为止，之后不续订。下架后不能恢复，只能重新上架。`, `No new orders. ${offer.buyers} buyers keep it until their period ends and it does not renew. This cannot be undone.`)
+            ? w(`不再接新订单。${offer.whole ? "租客用到到期为止" : `${offer.buyers} 个买家用到各自到期为止`}，之后不续订。下架后不能恢复，只能重新上架。`, `No new orders. ${offer.buyers} buyers keep it until their period ends and it does not renew. This cannot be undone.`)
             : w("不再接新订单。下架后不能恢复，只能重新上架。", "No new orders. This cannot be undone; you can list it again.")
         }
         confirmLabel={w("下架", "Close")}
@@ -416,11 +491,33 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
   );
 }
 
+/** How much of the allowance for checks is left today, before it matters. */
+function SelfUse({ s }: { s: Subscription }) {
+  const w = useWords();
+  const clock = useClock();
+  const rental = s.account!;
+  return (
+    <div className="mt-4 grid gap-1 rounded-lg bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
+      <p className="tabular-nums">
+        {w("你今天自查用了 ", "Your own checks today: ")}
+        <b className="font-semibold text-slate-900">{selfUse(rental, w)}</b>
+        {rental.today ? w(`；租客今天用了 $${used(rental.today.renterPicos).toFixed(2)}`, `; the renter used $${used(rental.today.renterPicos).toFixed(2)}`) : ""}
+      </p>
+      <p className={sub}>{w("超出会记一次私用，租客可以退掉剩余天数。连接和模型测试、查额度、重新登录不计。", "Going over is recorded as private use and lets the renter leave with a refund. Connection and model tests, quota checks and signing in again do not count.")}</p>
+      {rental.violations.length ? (
+        <p className="text-xs leading-5 text-amber-800">{w("本次租期已记：", "Recorded during this rental: ")}{rental.violations.map((v) => `${clock.day(v.day * DAY)} ${violationText(v.source, w)}`).join(w("、", ", "))}</p>
+      ) : null}
+    </div>
+  );
+}
+
 function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [terms, setTerms] = React.useState({ totalDailyUsd: offer.totalDailyUsd, minDailyUsd: offer.minDailyUsd, trialEnabled: offer.trialEnabled });
   const rate = useRate(offer.rateMilli);
+  const price = usePrice(offer.rateMilli);
+  const set = offer.whole ? price.rate : rate.rate;
   return (
     <Dialog
       title={w("修改挂售", "Edit the listing")}
@@ -432,18 +529,24 @@ function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Pol
           <Button
             variant="primary"
             className="min-h-11 px-5"
-            isDisabled={task.busy || rate.rate === null}
-            onPress={() => void task.run(async () => { await daily("me/offers/" + offer.id, "PATCH", { terms: { ...terms, rateMilli: rate.rate }, revision: offer.revision }); done(); })}
+            isDisabled={task.busy || set === null}
+            onPress={() => void task.run(async () => { await daily("me/offers/" + offer.id, "PATCH", { terms: { ...(offer.whole ? ENTIRE : { ...terms, whole: false }), rateMilli: set }, revision: offer.revision }); done(); })}
           >
             {w("保存", "Save")}
           </Button>
         </>
       }
     >
-      <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={offer.capacity} />
+      {offer.whole ? (
+        <PriceField prefix="daily-edit" price={price} capacity={offer.capacity} />
+      ) : (
+        <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={offer.capacity} />
+      )}
       <p className={sub}>
-        {w("新条件只影响新订单。已有买家本期不变，下期按到期前 72 小时的价格续订；涨价要买家确认，不确认就到期结束。", "New terms apply to new orders. Existing buyers keep this period and renew at the price that stands 72 hours before it ends; a rise needs their consent.")}
-        {terms.totalDailyUsd < offer.soldDailyUsd ? w(` 已售 $${offer.soldDailyUsd}/天，高于新的总额，已有买家不受影响，只是不再接新订单。`, ` $${offer.soldDailyUsd} a day is already sold; those buyers keep it.`) : ""}
+        {offer.whole
+          ? w("新价格只影响新订单。现在的租客本期不变，下期按到期前 72 小时的价格续订；涨价要对方确认，不确认就到期结束。", "The new price applies to new orders. The present renter keeps this period and renews at the price that stands 72 hours before it ends; a rise needs their consent.")
+          : w("新条件只影响新订单。已有买家本期不变，下期按到期前 72 小时的价格续订；涨价要买家确认，不确认就到期结束。", "New terms apply to new orders. Existing buyers keep this period and renew at the price that stands 72 hours before it ends; a rise needs their consent.")}
+        {!offer.whole && terms.totalDailyUsd < offer.soldDailyUsd ? w(` 已售 $${offer.soldDailyUsd}/天，高于新的总额，已有买家不受影响，只是不再接新订单。`, ` $${offer.soldDailyUsd} a day is already sold; those buyers keep it.`) : ""}
       </p>
       {task.error ? <Alert status="danger">{task.error}</Alert> : null}
     </Dialog>

@@ -4,6 +4,8 @@ use super::*;
 use crate::market_wallet as wallet;
 use orders::Buyer;
 
+mod whole_share;
+
 /// 10:00 UTC on some day.
 const T: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS + 10 * HOUR_MS;
 const USD: i64 = 8_640_000;
@@ -13,6 +15,7 @@ const TERMS: offers::Terms = offers::Terms {
     min_daily_usd: 30,
     rate_milli: 50,
     trial_enabled: true,
+    whole: false,
 };
 /// $30 a day at 0.05, for 30 days.
 const MONTH: i64 = 45 * USD;
@@ -78,7 +81,7 @@ fn market() -> (Connection, String) {
          UPDATE share_daily_policy SET sales_enabled=1;",
     )
     .unwrap();
-    usage::supported_tx(&c, "client-a", T).unwrap();
+    usage::supported_tx(&c, "client-a", true, T).unwrap();
     alive(&c, T);
     let seller = offers::Seller {
         id: "seller".into(),
@@ -144,8 +147,10 @@ fn client(c: &Connection, applied: bool, ts: i64) -> Vec<String> {
             atomic(c, |c| control::finished_tx(c, &id, ts)).unwrap();
             let limit = policy.map(|policy| {
                 let policy: ShareUserPolicy = serde_json::from_str(&policy).unwrap();
-                assert!(policy.daily_quota);
-                policy.value_quota.unwrap().limit_usd_micros
+                assert_eq!(policy.daily_quota, policy.value_quota.is_some());
+                policy
+                    .value_quota
+                    .map_or("unlimited".into(), |quota| quota.limit_usd_micros)
             });
             limit.map_or(action, |limit| format!("upsert {limit}"))
         })
@@ -995,7 +1000,7 @@ fn a_share_has_one_product_at_a_time() {
     )
     .unwrap();
     assert_eq!(
-        offers::obstacle(&c, "share-b", "client-a").unwrap(),
+        offers::obstacle(&c, "share-b", "client-a", None, false).unwrap(),
         Some("seat_listing")
     );
     let id = subscribed(&c, &buyer("ann"), &offer, 30, T);

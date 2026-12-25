@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, refusal, remaining, replacements, sorted, used, type Item, type Pool, type Subscription } from "./model";
+import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, sorted, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
   subscriptionLevel: null, models: [], totalDailyUsd: 300, availableDailyUsd: 120, soldParts: [60, 120],
-  minDailyUsd: 30, rateMilli: 40, maxParallel: 10, maxBuyers: 10, uptimeMilli: 1000, uptimeDays: [],
+  minDailyUsd: 30, rateMilli: 40, whole: false, capacity: null, privateDays: 0, maxParallel: 10, maxBuyers: 10, uptimeMilli: 1000, uptimeDays: [],
   steady: true, blockedReason: null, trial: true, own: false, subscriptionId: null, ...over,
 });
 
@@ -89,7 +89,7 @@ test("time and concurrency", () => {
 });
 
 test("a replacement works with the same agent and is the same product if possible", () => {
-  const from = { offerId: "a", appType: "codex", providerType: "codex_oauth", providerIdentity: null } as Subscription;
+  const from = { offerId: "a", appType: "codex", providerType: "codex_oauth", providerIdentity: null, whole: false } as Subscription;
   const items = [
     item(),
     item({ id: "other-product", providerType: "grok", rateMilli: 10 }),
@@ -98,6 +98,7 @@ test("a replacement works with the same agent and is the same product if possibl
     item({ id: "other-agent", appType: "claude" }),
     item({ id: "mine", own: true }),
     item({ id: "held", subscriptionId: "s" }),
+    item({ id: "all-of-it", whole: true, availableDailyUsd: 10, minDailyUsd: 10, soldParts: [] }),
     item({ id: "small", availableDailyUsd: 30 }),
     item({ id: "down", blockedReason: "outage" }),
   ];
@@ -139,4 +140,26 @@ test("a group is full by buyers or by quota, and its minimum keeps the target in
 test("time left counts days once there are two", () => {
   const zh = (text: string) => text;
   assert.deepEqual([remaining(47 * HOUR, zh), remaining(51 * HOUR, zh), remaining(3 * DAY, zh)], ["47 小时", "2 天 3 小时", "3 天"]);
+});
+
+test("a whole Share has one price, stored by the day", () => {
+  assert.deepEqual([rateOfMonth("45"), rateOfMonth("300"), rateOfMonth("0.3"), rateOfMonth("0.29")], [150, 1000, 1, 1]);
+  assert.deepEqual([rateOfMonth("300.01"), rateOfMonth("0.1"), rateOfMonth(""), rateOfMonth("1.234")], [null, null, null, null]);
+  assert.equal(monthPrice(150), 45);
+  assert.equal(money(cost(WHOLE, 150)), "$45.00");
+  // $1.50 a day for about $300 of usage is half a percent of the price.
+  assert.equal(valueRate(150, { dailyUsd: 300, windowDays: 7, usedMilli: 500, observedMs: 0 }), 5);
+  const whole = item({ whole: true, totalDailyUsd: 10, availableDailyUsd: 10, soldParts: [], minDailyUsd: 10, maxBuyers: 1 });
+  assert.equal(refusal(whole, WHOLE), null);
+  assert.equal(refusal({ ...whole, soldParts: [10], availableDailyUsd: 0 }, WHOLE), "buyers_full");
+  const from = { offerId: "x", appType: "codex", providerType: "codex_oauth", providerIdentity: null, whole: true } as Subscription;
+  assert.deepEqual(replacements([whole, item({ id: "parts" })], from, WHOLE).map((found) => found.id), ["a"]);
+});
+
+test("the limit that opens last is the one to name", () => {
+  const week = { name: "seven_day", usedMilli: 990, resetsAtMs: 5 * DAY };
+  const hours = { name: "five_hour", usedMilli: 1000, resetsAtMs: DAY };
+  assert.equal(usedUp([hours, week], 0), week);
+  assert.equal(usedUp([hours], 2 * DAY), undefined);
+  assert.equal(usedUp([{ ...week, usedMilli: 900 }], 0), undefined);
 });

@@ -94,16 +94,19 @@ pub(super) fn down_since(spans: &[Span], now: i64) -> Option<i64> {
 pub(super) struct Exit {
     pub continuous_ms: i64,
     pub week_ms: i64,
+    /// A reason that does not depend on downtime, only for whole Shares.
+    pub breach: Option<&'static str>,
 }
 impl Exit {
     pub fn new(spans: &[Span], since: i64, now: i64) -> Self {
         Self {
             continuous_ms: down_since(spans, now).map_or(0, |start| now - start.max(since)),
             week_ms: down_ms(spans, since.max(now - WEEK_MS), now),
+            breach: None,
         }
     }
     pub fn allowed(&self) -> bool {
-        self.continuous_ms >= EXIT_MS || self.week_ms >= EXIT_MS
+        self.breach.is_some() || self.continuous_ms >= EXIT_MS || self.week_ms >= EXIT_MS
     }
 }
 

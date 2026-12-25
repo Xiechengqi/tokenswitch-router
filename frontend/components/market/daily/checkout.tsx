@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { Block, daily, discountText, Facts, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
 import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
+import { Estimate } from "./whole";
 
 export const FOOTER = "min-h-11 px-5";
 
@@ -106,7 +107,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
   const requestKey = React.useRef({ quote: "", key: "" });
   const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
   const rate = quote?.rateMilli ?? item.rateMilli;
-  const title = w(`购买 ${planName(item)}`, `Buy ${planName(item)}`);
+  const title = item.whole ? w(`整租 ${planName(item)}`, `Rent the whole ${planName(item)}`) : w(`购买 ${planName(item)}`, `Buy ${planName(item)}`);
 
   if (ordered) return <Progress id={ordered} amount={total} close={() => done(ordered)} />;
   if (pay.topup && quote)
@@ -151,18 +152,29 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
         </>
       }
     >
-      <div className="grid gap-2">
-        <p className={label}>{w("每日额度", "Daily quota")}</p>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <Stepper id="daily-buy" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} options={options} onChange={setAmount} />
+      {item.whole ? (
+        <div className="grid gap-1">
+          <p className={label}>{w("整个 Share 归你，不设每日额度", "The whole Share, without a daily quota")}</p>
+          <Estimate rate={rate} capacity={item.capacity} />
           <span className={cn(sub, "tabular-nums")}>
-            {quote ? w(`最多 ${quote.parallelLimit} 个请求同时进行`, `Up to ${quote.parallelLimit} requests at once`) : null}
-            <br />
-            {w(`这个订阅可买 $${options[0]}～$${options.at(-1)}`, `$${options[0]} to $${options.at(-1)} available`)}
+            {item.maxParallel === null ? w("同时请求数不限。", "Any number of requests at once.") : w(`最多 ${item.maxParallel} 个请求同时进行。`, `Up to ${item.maxParallel} requests at once.`)}
+            {w("实际能用多少由官方限额决定。", " The provider's own limits decide how much you can use.")}
           </span>
         </div>
-        <Block total={item.totalDailyUsd} sold={item.soldParts} mine={amount} />
-      </div>
+      ) : (
+        <div className="grid gap-2">
+          <p className={label}>{w("每日额度", "Daily quota")}</p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <Stepper id="daily-buy" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} options={options} onChange={setAmount} />
+            <span className={cn(sub, "tabular-nums")}>
+              {quote ? w(`最多 ${quote.parallelLimit} 个请求同时进行`, `Up to ${quote.parallelLimit} requests at once`) : null}
+              <br />
+              {w(`这个订阅可买 $${options[0]}～$${options.at(-1)}`, `$${options[0]} to $${options.at(-1)} available`)}
+            </span>
+          </div>
+          <Block total={item.totalDailyUsd} sold={item.soldParts} mine={amount} />
+        </div>
+      )}
       <fieldset className="grid gap-2">
         <legend className={cn(label, "mb-2")}>{w("什么时候开始", "When to start")}</legend>
         <div className="grid gap-2 sm:grid-cols-2">
@@ -178,7 +190,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
       <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
         <Facts
           rows={[
-            [`$${amount}${w("/天", "/day")} × ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
+            [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} × ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
             [w("天数", "Days"), "× " + PERIOD],
             [<span key="t" className="font-semibold text-slate-900">{w("一次付清", "Pay once")}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
           ]}
@@ -186,11 +198,17 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
         <Balance quote={quote} amount={total} />
       </div>
       <Points>
-        {[
+        {(item.whole ? [
+          w("租期内这个账号不会再卖给别人，也不对外免费开放。", "For the whole time nobody else can buy or use the account."),
+          w("中断多久退多久的钱，每天自动结算。官方限额用完不算中断。", "Downtime is refunded by its length, day by day. A used-up official limit is not downtime."),
+          w("车主每天最多自查 $5，用量对你公开；超出算私用，你可以退掉剩余天数。", "The seller may check the account with up to $5 a day, and you see it. Beyond that you can leave and get the remaining days back."),
+          w("累计 48 小时用不了，或账号降了档，也可以退掉剩余天数。", "The same after 48 hours of downtime, or if the plan is downgraded."),
+          w("到期自动续订，涨价要你确认，随时可以取消。", "It renews by itself; a higher price needs your consent. Cancel at any time."),
+        ] : [
           w("用不了的时间，按没用完的额度自动退款，每天结算。", "Downtime is refunded automatically for the quota you did not use, day by day."),
           w("连续 48 小时，或 7 天内累计 48 小时用不了，可以退掉剩余天数。", "After 48 hours of downtime, in a row or within 7 days, you can leave and get the remaining days back."),
           w("到期自动续订，涨价要你确认。随时可以扩容、缩容或取消。", "It renews by itself; a higher price needs your consent. Grow, shrink or cancel at any time."),
-        ]}
+        ])}
       </Points>
       {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}
     </Dialog>

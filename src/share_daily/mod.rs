@@ -34,6 +34,7 @@ mod switch;
 mod tests;
 pub(crate) mod usage;
 mod views;
+pub(crate) mod whole;
 pub(crate) mod worker;
 
 use money::*;
@@ -185,10 +186,12 @@ struct Offer {
     trial: bool,
     status: String,
     revision: i64,
+    /// The Share as a whole; `total` and `min` are then nominal.
+    whole: bool,
 }
 
 const OFFER: &str = "id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,\
-    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision";
+    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole";
 
 fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
     Ok(Offer {
@@ -205,6 +208,7 @@ fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
         trial: r.get(10)?,
         status: r.get(11)?,
         revision: r.get(12)?,
+        whole: r.get(13)?,
     })
 }
 
@@ -216,6 +220,17 @@ fn offer(c: &Connection, id: &str) -> Result<Offer> {
     )
     .optional()?
     .ok_or_else(|| missing("offer"))
+}
+
+impl Offer {
+    /// The least one buyer can take.
+    fn least(&self, policy: &Policy) -> i64 {
+        if self.whole {
+            self.min
+        } else {
+            self.min.max(policy.min_daily_usd)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -245,12 +260,13 @@ struct Sub {
     end_reason: Option<String>,
     revision: i64,
     created: i64,
+    whole: bool,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
     entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
-    exit_notice_ms,end_reason,revision,created_ms";
+    exit_notice_ms,end_reason,revision,created_ms,whole";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -279,6 +295,7 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         end_reason: r.get(22)?,
         revision: r.get(23)?,
         created: r.get(24)?,
+        whole: r.get(25)?,
     })
 }
 
@@ -441,9 +458,14 @@ fn units(value: i64) -> String {
     value.to_string()
 }
 
-/// True while this Share sells, or still owes, daily quota. Seats and the
-/// Token Market stay out until the last buyer is gone.
+/// True while this Share sells, or still owes, daily quota, or its account is
+/// rented out as a whole. Seats and the Token Market stay out until the last
+/// buyer is gone.
 pub(crate) fn occupies_share_tx(c: &Connection, share: &str) -> Result<bool> {
+    Ok(whole::occupies(c, share)? || sells(c, share)?)
+}
+
+fn sells(c: &Connection, share: &str) -> Result<bool> {
     exists(
         c,
         "SELECT EXISTS(SELECT 1 FROM share_daily_offers WHERE share_id=?1 AND status!='closed')

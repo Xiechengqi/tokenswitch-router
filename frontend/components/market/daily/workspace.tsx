@@ -12,7 +12,7 @@ import { isHistorySubscription } from "@/components/dashboard/share-market/subsc
 import { loginRequested, useDaily, useWords } from "./common";
 import { Buy, Trial } from "./checkout";
 import { Manage } from "./manage";
-import type { Catalog, Item, Pools, Subscription } from "./model";
+import { WHOLE, type Catalog, type Item, type Pools, type Subscription } from "./model";
 import { Groups } from "./pools";
 import { viewOf, type View } from "./route";
 import { Selling } from "./selling";
@@ -33,6 +33,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [starting, start] = React.useState(false);
   const seats = useSeats(authed);
   const [wanted, want] = React.useState(30);
+  const [whole, rentWhole] = React.useState(false);
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
   const [focus, setFocus] = React.useState(params.get("daily") ?? "");
@@ -80,7 +81,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     catalog: w("选好每天要用多少，直接比 30 天的价格。", "Say how much you need a day and compare what 30 days cost."),
     pools: w("凑够人，车主才去买账号。没成团或没按时上线，冻结的钱全额退回。", "The seller buys the account once enough buyers have joined. If it does not happen, all reserved money is released."),
     mine: w("看用量，改额度，用不了的时间自动退款。", "Watch your usage, change the quota. Downtime is refunded by itself."),
-    selling: w("把一个 Share 每天的额度整块挂出来，买家按需拿走一份。", "Offer a Share's daily quota as one block; buyers take the part they need."),
+    selling: w("把一个 Share 每天的额度分着卖，或者整个租给一个人。", "Sell a Share's daily quota in parts, or rent all of it to one buyer."),
     manage: w("开关、上限和申诉。", "The switch, the limits and claims."),
   };
   const legacy = (href: string, text: string) => (
@@ -113,8 +114,10 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           error={catalog.error}
           refresh={catalog.refresh}
           authed={authed}
-          wanted={wanted}
-          want={want}
+          wanted={whole ? WHOLE : wanted}
+          whole={whole}
+          want={(daily) => { rentWhole(false); want(daily); }}
+          rentWhole={() => rentWhole(true)}
           buy={buy}
           tryOut={tryOut}
           openMine={(id) => show("mine", id)}

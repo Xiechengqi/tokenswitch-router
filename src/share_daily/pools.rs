@@ -94,6 +94,16 @@ impl Plan {
     }
 }
 
+/// Both plans are of one family and `a` gives less. They are listed from the
+/// largest to the smallest.
+pub(super) fn smaller(a: &str, b: &str) -> bool {
+    let place = |id: &str| PLANS.iter().position(|plan| plan.id == id);
+    match (place(a), place(b)) {
+        (Some(a), Some(b)) => a > b && PLANS[a].family == PLANS[b].family,
+        _ => false,
+    }
+}
+
 /// The plan a Share could deliver, for offering it in the right place.
 pub(super) fn plan_of(share: &crate::share_market::daily::DailyShare) -> Option<&'static str> {
     PLANS
@@ -142,6 +152,7 @@ fn pool_row(r: &Row<'_>) -> crate::db::Result<Pool> {
             min_daily_usd: r.get(5)?,
             rate_milli: r.get(6)?,
             trial_enabled: r.get(7)?,
+            whole: false,
         },
         target: r.get(8)?,
         status: r.get(9)?,
@@ -247,6 +258,13 @@ pub(super) fn create(
     let policy = require_sales(c)?;
     let plan = plan(&input.plan)?;
     let terms = &input.terms;
+    if terms.whole {
+        return Err(invalid(
+            "DAILY_POOL_TERMS_INVALID",
+            "A group shares one Share; it cannot be rented as a whole",
+            json!({}),
+        ));
+    }
     offers::check(terms, &policy)?;
     if input.target_daily_usd % STEP_USD != 0
         || !(terms.min_daily_usd..=terms.total_daily_usd).contains(&input.target_daily_usd)

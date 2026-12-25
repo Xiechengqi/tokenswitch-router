@@ -23,6 +23,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   const task = useTask();
   const [ordered, setOrdered] = React.useState("");
   const requestKey = React.useRef({ quote: "", key: "" });
+  const { whole } = from;
   const title = w("换一个 Share", "Switch to another Share");
   const total = quote ? BigInt(quote.amountUnits) : chosen ? cost(amount, chosen.rateMilli) : 0n;
   const refund = BigInt(quote?.refundUnits ?? 0);
@@ -67,10 +68,12 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
         </>
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <p className={label}>{w("每日额度", "Daily quota")}</p>
-        <Stepper id="daily-switch" size="sm" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} min={policy?.minDailyUsd} onChange={setAmount} />
-      </div>
+      {whole ? null : (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <p className={label}>{w("每日额度", "Daily quota")}</p>
+          <Stepper id="daily-switch" size="sm" name={w("每日额度，美元", "Daily quota in dollars")} value={amount} min={policy?.minDailyUsd} onChange={setAmount} />
+        </div>
+      )}
       {options.length ? (
         <fieldset className="grid min-w-0 gap-2">
           <legend className={cn(label, "mb-2")}>{w("换到哪个", "Switch to")}</legend>
@@ -88,7 +91,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
                   {item.shareName} · {item.uptimeMilli === null ? w("刚上架", "New") : w(`近 7 天可用 ${percent(item.uptimeMilli)}`, `${percent(item.uptimeMilli)} uptime`)}
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">
-                  <Discount rate={item.rateMilli} />
+                  {whole ? null : <Discount rate={item.rateMilli} />}
                   <b className="text-sm font-semibold text-slate-900">{money(cost(amount, item.rateMilli))}</b>
                 </span>
               </label>
@@ -98,11 +101,13 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       ) : (
         <Empty>
           <p>
-            {near
+            {whole
+              ? w("现在没有别的 Share 可以整租。可以先退出并退款，再按每日额度买。", "No other whole Share is for rent right now. You can leave with a refund and buy a daily quota instead.")
+              : near
               ? w(`现在没有别的 Share 能提供 $${amount}/天。`, `No other Share offers $${amount} a day right now.`)
               : w("现在没有别的 Share 可以换。可以先退出并退款，或继续用。", "There is no other Share to switch to right now. You can leave with a refund, or stay.")}
           </p>
-          {near ? <Button size="sm" variant="outline" className="mt-3 h-9 tabular-nums" onPress={() => setAmount(near)}>{w(`看看 $${near}/天 的`, `Show $${near} a day`)}</Button> : null}
+          {near && !whole ? <Button size="sm" variant="outline" className="mt-3 h-9 tabular-nums" onPress={() => setAmount(near)}>{w(`看看 $${near}/天 的`, `Show $${near} a day`)}</Button> : null}
         </Empty>
       )}
       {chosen ? (
@@ -110,7 +115,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
             <Facts
               rows={[
-                [w(`新的 30 天，$${amount}/天`, `30 new days at $${amount} a day`), money(total)],
+                [whole ? w("新的 30 天，整租", "30 new days, the whole Share") : w(`新的 30 天，$${amount}/天`, `30 new days at $${amount} a day`), money(total)],
                 [w("现在这个退给你", "Refund for the current one"), quote ? money(-refund) : "…"],
                 [
                   <span key="t" className="font-semibold text-slate-900">{due >= 0n ? w("实际付", "To pay") : w("多出的回到钱包", "Back to your wallet")}</span>,

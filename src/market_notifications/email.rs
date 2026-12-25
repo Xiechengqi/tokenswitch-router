@@ -392,6 +392,22 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Renewal decision changed by the seller",
             "The seller decided whether this subscription may continue after the current period. The current period is unaffected.",
         ),
+        "share_daily_exit_available" if field(p, "reason") == Some("private_use") => (
+            "You can leave this subscription with a refund",
+            "The seller used the account you rented as a whole for themselves beyond what checking it needs. You may end the subscription now and get the remaining days back, or stay.",
+        ),
+        "share_daily_exit_available" if field(p, "reason") == Some("downgraded") => (
+            "You can leave this subscription with a refund",
+            "The account you rented as a whole now runs on a smaller plan. You may end the subscription now and get the remaining days back, or stay.",
+        ),
+        "share_daily_self_use" => (
+            "Today's own use of a rented Share is nearly used up",
+            "You may use up to $5 a day of a Share you rented out as a whole to check it. More than that is recorded as own use, and the buyer may then leave with a refund.",
+        ),
+        "share_daily_private_use" => (
+            "Own use of a rented Share was recorded",
+            "Your own use of a Share you rented out as a whole went beyond checking it. The buyer may leave with a refund, and buyers see the number of such days before they rent from you.",
+        ),
         "share_daily_exit_available" => (
             "You can leave this subscription with a refund",
             "This Share was unavailable for a long time. You may end the subscription now and get the remaining days back.",

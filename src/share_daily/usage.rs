@@ -177,11 +177,11 @@ pub(crate) fn new_scope_tx(
 }
 
 /// A Client that enforces and reports daily quota said so in a signed request.
-pub(crate) fn supported_tx(c: &Connection, installation: &str, ts: i64) -> Result<()> {
+pub(crate) fn supported_tx(c: &Connection, installation: &str, whole: bool, ts: i64) -> Result<()> {
     c.execute(
-        "INSERT INTO share_daily_clients(installation_id,seen_ms) VALUES(?1,?2)
-         ON CONFLICT(installation_id) DO UPDATE SET seen_ms=excluded.seen_ms",
-        params![installation, ts],
+        "INSERT INTO share_daily_clients(installation_id,seen_ms,whole) VALUES(?1,?2,?3)
+         ON CONFLICT(installation_id) DO UPDATE SET seen_ms=excluded.seen_ms,whole=excluded.whole",
+        params![installation, ts, whole],
     )?;
     Ok(())
 }
@@ -232,6 +232,17 @@ pub(crate) fn capacity_tx(c: &Connection, installation: &str, item: &Capacity) -
             item.observed_ms
         ],
     )?;
+    if changed > 0
+        && let Ok(metered) = crate::share_value_pricing::unsigned_decimal(&item.metered_picos)
+    {
+        whole::reconcile(
+            c,
+            &item.share_id,
+            item.used_milli,
+            metered,
+            item.observed_ms,
+        )?;
+    }
     Ok(changed > 0)
 }
 

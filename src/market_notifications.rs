@@ -157,6 +157,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每日额度申诉有更新",
     },
     NotificationKind {
+        kind: "share_daily_self_use",
+        mandatory: false,
+        subject_en: "Today's own use of a rented Share is nearly used up",
+        subject_zh: "整租 Share 今日自查额度快用完",
+    },
+    NotificationKind {
+        kind: "share_daily_private_use",
+        mandatory: true,
+        subject_en: "Own use of a rented Share was recorded",
+        subject_zh: "整租 Share 被记录私用",
+    },
+    NotificationKind {
         kind: "share_pool_reached",
         mandatory: false,
         subject_en: "Group buying target met",

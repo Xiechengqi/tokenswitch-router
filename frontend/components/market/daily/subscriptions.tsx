@@ -15,6 +15,7 @@ import { Switch } from "./switch";
 import { card, daily, discountText, Facts, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason } from "./messages";
 import { cost, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, used, type Detail, type Item, type Policy, type Subscription } from "./model";
+import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
   items,
@@ -165,6 +166,7 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
   const [adjusting, adjust] = React.useState(false);
   const [leaving, leave] = React.useState(false);
   const [switching, swap] = React.useState(false);
+  const [cancelling, cancel] = React.useState(false);
   const task = useTask();
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
@@ -179,6 +181,13 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
     task.run(async () => {
       await daily(`me/subscriptions/${s.id}/${path}`, "POST", body);
       leave(false);
+      refresh();
+    });
+  /** Of a whole Share only the next period can be changed: it comes or not. */
+  const keep = (dailyUsd: number) =>
+    task.run(async () => {
+      await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd, revision: s.revision });
+      cancel(false);
       refresh();
     });
   const active = s.status === "active";
@@ -206,10 +215,16 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
   return (
     <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <Who offered={s} tag={<Tag tone={state.tone}>{state.text}</Tag>} />
+        <Who offered={s} tag={<><Tag tone={state.tone}>{state.text}</Tag>{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>} />
         <div className="flex flex-wrap gap-2">
           <Connect s={s} />
-          {active || s.status === "renewing" ? (
+          {s.whole && (active || s.status === "renewing") ? (
+            s.nextDailyUsd === 0 ? (
+              <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => void keep(s.currentDailyUsd)}>{w("恢复续订", "Renew after all")}</Button>
+            ) : (
+              <Button size="sm" variant="outline" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => cancel(true)}>{w("到期取消", "Cancel at the end")}</Button>
+            )
+          ) : active || s.status === "renewing" ? (
             <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => adjust(true)}>{w("调整额度", "Change quota")}</Button>
           ) : null}
         </div>
@@ -217,7 +232,9 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
 
       {active && s.exit?.allowed ? (
         <Notice
-          title={w(
+          title={s.exit.reason === "private_use" ? w("车主私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
+            : s.exit.reason === "downgraded" ? w("账号降了档，你可以提前退出", "The account's plan was downgraded: you can leave early")
+            : w(
             `${s.exit.continuousMs >= s.exit.requiredMs ? `已连续 ${duration(s.exit.continuousMs, w)}` : `最近 7 天有 ${duration(s.exit.weekMs, w)}`}用不了，你可以提前退出`,
             `${duration(Math.max(s.exit.continuousMs, s.exit.weekMs), w)} of downtime: you can leave early`,
           )}
@@ -228,7 +245,9 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
             </div>
           }
         >
-          {w("用不了的那些天已经按规则退款。也可以继续用，额度照常。", "Those days are refunded already. You can also stay; nothing changes.")}
+          {!s.exit.reason || s.exit.reason === "outage"
+            ? w("用不了的那些天已经按规则退款。也可以继续用，照常不变。", "Those days are refunded already. You can also stay; nothing changes.")
+            : w("剩余的整天全额退款。也可以继续用，照常不变。", "All full days left are refunded. You can also stay; nothing changes.")}
         </Notice>
       ) : null}
       {active && next > 0 && renewal?.needsConfirmation && !renewal.declined ? (
@@ -240,7 +259,7 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
           action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli })}>{w("同意新价格", "Accept the price")}</Button>}
         >
           {w(
-            `车主把折扣从 ${discountText(s.lockedRateMilli ?? 0, w)} 调到 ${discountText(renewal.rateMilli, w)}。不确认的话，${clock.at(end)} 到期后结束，不会扣款。`,
+            `${s.whole ? "车主涨了价。" : `车主把折扣从 ${discountText(s.lockedRateMilli ?? 0, w)} 调到 ${discountText(renewal.rateMilli, w)}。`}不确认的话，${clock.at(end)} 到期后结束，不会扣款。`,
             `If you do not accept, it ends ${clock.at(end)} and nothing is charged.`,
           )}
         </Notice>
@@ -251,7 +270,7 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
           action={s.outage ? null : <a className="button button--primary h-9 text-sm" href={walletTopupHref(renewal?.amountUnits ?? "0", "/share-market/?view=mine")}>{w("去充值", "Top up")}</a>}
         >
           {w(
-            `额度先替你留着，${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""} 前${s.outage ? "没恢复" : "没充够"}就结束，不扣款。暂停期间不能用，也不收钱。`,
+            `${s.whole ? "这个 Share" : "额度"}先替你留着，${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""} 前${s.outage ? "没恢复" : "没充够"}就结束，不扣款。暂停期间不能用，也不收钱。`,
             `Your quota is kept until ${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""}. The pause is not charged.`,
           )}
         </Notice>
@@ -265,14 +284,22 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
       ) : null}
       {s.pending?.scheduled ? (
         <p className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
-          {w(`每天 $${s.pending.dailyUsd}，共 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `$${s.pending.dailyUsd} a day for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`)}
+          {s.whole ? w(`整租 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `The whole Share for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`) : w(`每天 $${s.pending.dailyUsd}，共 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `$${s.pending.dailyUsd} a day for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`)}
         </p>
       ) : null}
 
       {s.periodStartMs ? (
         <div className="mt-5 grid min-w-0 gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
           <div className="grid min-w-0 content-start gap-2">
-            {active ? (
+            {s.whole && s.account ? (
+              <>
+                <p className="flex items-baseline gap-1.5 tabular-nums">
+                  <b className="text-3xl font-semibold text-slate-900">${used(s.usedTodayPicos).toFixed(2)}</b>
+                  <span className="text-sm text-slate-600">{w("今天用量，不限额", "used today, no quota")}</span>
+                </p>
+                <Limits rental={s.account} now={now} />
+              </>
+            ) : active ? (
               <>
                 <Meter spent={used(s.usedTodayPicos)} quota={s.currentDailyUsd} caption={w("今日额度", "today")} />
                 <p className={cn(sub, "tabular-nums")}>
@@ -286,7 +313,13 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
             <div className="mt-2">
               <Facts
                 rows={[
-                  [w("同时请求", "At once"), w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
+                  ...(s.whole && s.account
+                    ? ([
+                        [w("卖家今日自查", "Seller's checks today"), selfUse(s.account, w)],
+                        ...(s.account.violations.length ? [[w("卖家私用记录", "Private use on record"), s.account.violations.map((v) => `${clock.day(v.day * DAY)} ${violationText(v.source, w)}`).join(w("、", ", "))]] : []),
+                      ] as [React.ReactNode, React.ReactNode][])
+                    : []),
+                  [w("同时请求", "At once"), s.parallelLimit === null ? w("不限", "No limit") : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
                   [w("本期到", "Period ends"), clock.at(end)],
                   [
                     w("下期", "Next period"),
@@ -298,8 +331,8 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
                         (renewal?.needsConfirmation
                           ? w("等你确认新价格", "Waiting for you to accept the price")
                           : dearer
-                            ? w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
-                          : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`))),
+                            ? s.whole ? w(`车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `Now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`) : w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
+                          : s.whole ? w(`自动续订，扣 ${money(renewal?.amountUnits ?? 0)}`, `Renews, ${money(renewal?.amountUnits ?? 0)} charged`) : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`))),
                   ],
                   ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                 ]}
@@ -312,6 +345,16 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
       {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
       {adjusting ? <Adjust sub={s} close={() => adjust(false)} done={() => { adjust(false); refresh(); }} /> : null}
       {switching ? <Switch from={s} shop={offers} policy={policy} close={() => swap(false)} done={(id) => { swap(false); refresh(); open(id); }} /> : null}
+      <ConfirmAlertDialog
+        open={cancelling}
+        busy={task.busy}
+        title={w("到期后不再续订？", "Stop renewing?")}
+        description={w(`${clock.at(end)} 到期后结束，不再扣 ${priceOf(renewal?.amountUnits ?? "0", w)}。在那之前照常使用，也可以随时恢复。`, `It ends ${clock.at(end)} and ${priceOf(renewal?.amountUnits ?? "0", w)} is not charged again. It works as usual until then and you can change your mind.`)}
+        confirmLabel={w("到期取消", "Cancel at the end")}
+        cancelLabel={w("继续续订", "Keep renewing")}
+        onConfirm={() => void keep(0)}
+        onOpenChange={cancel}
+      />
       <ConfirmAlertDialog
         open={leaving}
         busy={task.busy}
@@ -342,10 +385,13 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
   const today = Math.floor(now / DAY);
   const settled = new Map(s.days.map((day) => [day.day, day]));
   const usage = new Map(s.usage.map((day) => [day.day, used(day.usedPicos)]));
+  const own = new Map(s.usage.map((day) => [day.day, used(day.selfPicos)]));
+  // Without a quota the fullest day sets the scale.
+  const peak = Math.max(s.capacity?.dailyUsd ?? 0, 1, ...usage.values());
   const days = Array.from({ length: PERIOD }, (_, index) => {
     const day = first + index;
     const bill = settled.get(day);
-    return { day, bill, future: day > today, used: usage.get(day) ?? 0, quota: bill?.quotaUsd || s.currentDailyUsd, down: bill ? bill.downSeconds * 1000 : downOn(s.outages, day, now) };
+    return { day, bill, future: day > today, used: usage.get(day) ?? 0, quota: s.whole ? peak : bill?.quotaUsd || s.currentDailyUsd, down: bill ? bill.downSeconds * 1000 : downOn(s.outages, day, now) };
   });
   const seen = days.filter((day) => !day.future);
   const [chosenDay, choose] = React.useState<number>();
@@ -379,7 +425,7 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
               key={day.day}
               type="button"
               aria-pressed={shown.day === day.day}
-              aria-label={`${clock.day(day.day * DAY)}: $${day.used.toFixed(2)} / $${day.quota}` + (day.down >= 60_000 ? w(`，中断 ${duration(day.down, w)}`, `, down ${duration(day.down, w)}`) : "")}
+              aria-label={`${clock.day(day.day * DAY)}: $${day.used.toFixed(2)}` + (s.whole ? "" : ` / $${day.quota}`) + (day.down >= 60_000 ? w(`，中断 ${duration(day.down, w)}`, `, down ${duration(day.down, w)}`) : "")}
               onClick={() => choose(day.day)}
               className={cn(
                 "relative h-9 overflow-hidden rounded-md bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -395,7 +441,9 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
       </div>
       <p aria-live="polite" className={cn(sub, "tabular-nums")}>
         <b className="font-semibold text-slate-900">{clock.day(shown.day * DAY)}</b>{" "}
-        {w(`用了 $${shown.used.toFixed(2)} / $${shown.quota}。`, `$${shown.used.toFixed(2)} of $${shown.quota} used.`)} {text}{" "}
+        {s.whole
+          ? w(`用了 $${shown.used.toFixed(2)}，卖家自查 $${(own.get(shown.day) ?? 0).toFixed(2)}。`, `$${shown.used.toFixed(2)} used; the seller's checks $${(own.get(shown.day) ?? 0).toFixed(2)}.`)
+          : w(`用了 $${shown.used.toFixed(2)} / $${shown.quota}。`, `$${shown.used.toFixed(2)} of $${shown.quota} used.`)} {text}{" "}
         {bill?.claimable && !claimed && bill.claimableUntilMs > now ? (
           <button type="button" className="rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => claim(true)}>
             {w("这天有问题", "Something was wrong")}
@@ -403,7 +451,7 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
         ) : null}
       </p>
       <div aria-hidden className={cn(sub, "flex flex-wrap gap-x-4")}>
-        {([["bg-[#93b4ff]", w("已用额度", "Used")], ["bg-rose-600", w("当天有中断", "Down that day")], ["border border-slate-300 bg-white", w("还没到", "To come")]] as const).map(([color, name]) => (
+        {([["bg-[#93b4ff]", s.whole ? w("用量", "Used") : w("已用额度", "Used")], ["bg-rose-600", w("当天有中断", "Down that day")], ["border border-slate-300 bg-white", w("还没到", "To come")]] as const).map(([color, name]) => (
           <span key={name} className="inline-flex items-center gap-1.5"><i className={cn("size-2.5 rounded-sm", color)} />{name}</span>
         ))}
       </div>

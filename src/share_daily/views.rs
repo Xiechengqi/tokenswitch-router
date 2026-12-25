@@ -47,7 +47,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
 
 /// The reason this many dollars cannot be bought here, if any.
 fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Option<&'static str> {
-    let min = o.min.max(policy.min_daily_usd);
+    let min = o.least(policy);
     if full {
         Some("buyers_full")
     } else if left < min {
@@ -64,7 +64,7 @@ fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Op
 }
 
 fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
-    orders::choices(o.min.max(policy.min_daily_usd), left)
+    orders::choices(o.least(policy), left)
         .into_iter()
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
@@ -96,6 +96,8 @@ pub(super) fn catalog(
         if provider.is_some_and(|provider| provider != o.provider_type) {
             continue;
         }
+        // Only one amount can be chosen of a whole Share.
+        let wanted = if o.whole { o.total } else { wanted };
         let parts = sold_parts(c, &o.share)?;
         let left = (o.total - parts.iter().sum::<i64>()).max(0);
         let taken = buyers(c, &o.share)?;
@@ -171,14 +173,18 @@ pub(super) fn catalog(
             "totalDailyUsd": o.total,
             "availableDailyUsd": left,
             "soldParts": parts,
-            "minDailyUsd": o.min.max(policy.min_daily_usd),
+            "whole": o.whole,
+            // The provider's limits are all there is, so the buyer sees them.
+            "capacity": if o.whole { usage::capacity(c, &o.share, ts)? } else { Value::Null },
+            "privateDays": if o.whole { whole::record(c, &o.seller, ts)? } else { 0 },
+            "minDailyUsd": o.least(&policy),
             "rateMilli": o.rate,
             "buyers": taken,
             "maxBuyers": policy.max_buyers,
             "monthlyUnits": units(day_fee(wanted, o.rate) * PERIOD_DAYS),
             // At any size: the smaller of the platform's and the Share's limit.
-            "maxParallel": parallel(i64::MAX, policy.max_parallel, limit),
-            "parallelLimit": parallel(wanted, policy.max_parallel, limit),
+            "maxParallel": orders::concurrency(o.whole, i64::MAX, &policy, limit),
+            "parallelLimit": orders::concurrency(o.whole, wanted, &policy, limit),
             "uptimeMilli": uptime,
             "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
             "steady": uptime.is_none_or(|uptime| uptime >= STEADY),
@@ -204,7 +210,13 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let shown = shown(c, &s.share)?;
     let today = day_of(ts);
-    let used = usage::on(c, &s.id, today)?;
+    let used = usage::on(c, &s.id, today)?.map(|(used, _)| used.to_string());
+    let account = if s.whole {
+        whole::view(c, s, ts)?
+    } else {
+        Value::Null
+    };
+    let used = used.or_else(|| Some(account["today"]["renterPicos"].as_str()?.to_owned()));
     let open = open_lot(c, &s.id)?;
     let clock = settle::exit_view(c, s, ts)?;
     let rate = s.renewal_rate.unwrap_or(o.rate);
@@ -236,12 +248,15 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
         "nextDailyUsd": s.next(),
         "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
         "lockedRateMilli": s.locked_rate,
-        "parallelLimit": parallel(s.current, policy.max_parallel, limit),
+        "parallelLimit": orders::concurrency(s.whole, s.current, &policy, limit),
         "periodSeq": s.seq,
         "periodStartMs": s.first_day.map(|day| day * DAY_MS),
         "periodEndMs": s.period_end().map(|day| day * DAY_MS),
         "resetsAtMs": (today + 1) * DAY_MS,
-        "usedTodayPicos": used.map(|(used, _)| used.to_string()),
+        "usedTodayPicos": used,
+        "whole": s.whole,
+        "account": account,
+        "capacity": if s.whole { usage::capacity(c, &s.share, ts)? } else { Value::Null },
         "renewal": (!s.trial).then(|| json!({
             "rateMilli": rate,
             "priced": s.renewal_rate.is_some(),
@@ -261,7 +276,7 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
             "deadlineMs": lot.deadline,
         })),
         // What growing right away would cost, and how far it can go.
-        "expansion": (s.status == "active" && !s.trial && o.status == "active" && policy.sales_enabled).then(|| json!({
+        "expansion": (s.status == "active" && !s.trial && !s.whole && o.status == "active" && policy.sales_enabled).then(|| json!({
             "availableDailyUsd": left,
             "rateMilli": s.locked_rate.unwrap_or(o.rate).min(o.rate),
             "days": s.period_end().map_or(0, |end| end - today),
@@ -269,6 +284,7 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
         "outage": outage::open(c, &s.share)?,
         "exit": clock.map(|clock| json!({
             "allowed": clock.allowed(),
+            "reason": clock.breach.unwrap_or("outage"),
             "continuousMs": clock.continuous_ms,
             "weekMs": clock.week_ms,
             "requiredMs": EXIT_MS,
@@ -340,6 +356,7 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
             )
         },
     )?;
+    let usage = if s.whole { whole::days(c, s)? } else { usage };
     let outages = rows(
         c,
         "SELECT started_ms,ended_ms,reason FROM share_daily_outages WHERE share_id=?1
@@ -421,7 +438,8 @@ pub(super) fn candidates(
                 "offerId": listed,
                 "capacity": usage::capacity(c, &id, ts)?,
                 "plan": pools::plan_of(&share),
-                "blockedReason": offers::obstacle(c, &id, &share.installation)?,
+                "blockedReason": offers::obstacle(c, &id, &share.installation, None, false)?,
+                "wholeBlockedReason": offers::obstacle(c, &id, &share.installation, None, true)?,
                 "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
             }),
             share: id,
@@ -484,6 +502,8 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "models": shown.models,
         "status": o.status,
         "revision": o.revision,
+        "whole": o.whole,
+        "privateDays": whole::record(c, &o.seller, ts)?,
         "totalDailyUsd": o.total,
         "minDailyUsd": o.min,
         "rateMilli": o.rate,
@@ -543,6 +563,7 @@ pub(super) fn admin(c: &Connection) -> Result<Value> {
     Ok(json!({
         "policy": policy(c)?,
         "claims": claims,
+        "privateUse": whole::admin(c)?,
         "activeOffers": count("SELECT COUNT(*) FROM share_daily_offers WHERE status='active'")?,
         "paidSubscriptions": count("SELECT COUNT(*) FROM share_daily_subscriptions WHERE kind='paid' AND status!='ended'")?,
         "openOutages": count("SELECT COUNT(*) FROM share_daily_outages WHERE ended_ms IS NULL")?,

@@ -29,7 +29,7 @@ pub(super) fn start_period(
          renewal_confirmed=0,renewal_deadline_ms=NULL,exit_notice_ms=NULL,revision=revision+1,updated_ms=?7 WHERE id=?1",
         params![s.id, daily, rate, min, seq, first, ts],
     )?;
-    Ok(())
+    whole::keep_plan(c, s)
 }
 
 /// No more periods. Money of days already sold keeps settling on its own.

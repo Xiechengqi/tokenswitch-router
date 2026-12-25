@@ -14,9 +14,14 @@ use std::{
 const GAP_MS: i64 = 2 * MINUTE_MS;
 const REQUESTS: &str = "requests_failing";
 
+#[derive(Default)]
+struct Watched {
+    buyers: HashSet<String>,
+    /// Rented as a whole: the provider's limits belong to the renter.
+    whole: bool,
+}
 /// Buyers whose requests count, by Share. Refreshed by the worker.
-static WATCHED: LazyLock<RwLock<HashMap<String, HashSet<String>>>> =
-    LazyLock::new(Default::default);
+static WATCHED: LazyLock<RwLock<HashMap<String, Watched>>> = LazyLock::new(Default::default);
 static SEEN: LazyLock<Mutex<HashMap<String, Evidence>>> = LazyLock::new(Default::default);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,6 +94,16 @@ fn verdict(status: u16, terminal: Option<&str>, code: Option<&str>) -> Option<bo
     }
 }
 
+/// The account ran into one of its provider's limits, or the renter into the
+/// Share's own ceiling on concurrent requests.
+fn limited(status: u16, code: Option<&str>) -> bool {
+    let code = code.unwrap_or_default().to_ascii_lowercase();
+    matches!(status, 402 | 429)
+        || ["rate_limit", "usage_limit", "quota"]
+            .iter()
+            .any(|part| code.contains(part))
+}
+
 static RULE: RwLock<(usize, i64)> = RwLock::new((3, 5 * MINUTE_MS));
 
 /// Called at the end of every model request. Costs one map lookup for
@@ -101,12 +116,14 @@ pub(crate) fn observe(
     code: Option<&str>,
 ) {
     let Some(email) = email else { return };
-    let bought = WATCHED.read().is_ok_and(|watched| {
+    let whole = WATCHED.read().ok().and_then(|watched| {
         watched
             .get(share)
-            .is_some_and(|buyers| buyers.contains(email))
+            .filter(|watched| watched.buyers.contains(email))
+            .map(|watched| watched.whole)
     });
-    if !bought {
+    let Some(whole) = whole else { return };
+    if whole && limited(status, code) {
         return;
     }
     let Some(worked) = verdict(status, terminal, code) else {
@@ -131,14 +148,22 @@ pub(super) fn refresh(c: &Connection) -> Result<Vec<String>> {
             policy.outage_minutes * MINUTE_MS,
         );
     }
-    let mut buyers: HashMap<String, HashSet<String>> = HashMap::new();
-    for (share, email) in rows(
+    let mut buyers: HashMap<String, Watched> = HashMap::new();
+    for (share, email, whole) in rows(
         c,
-        "SELECT share_id,buyer_email FROM share_daily_subscriptions WHERE kind='paid' AND status='active'",
+        "SELECT share_id,buyer_email,whole FROM share_daily_subscriptions WHERE kind='paid' AND status='active'",
         [],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        },
     )? {
-        buyers.entry(share).or_default().insert(email);
+        let watched = buyers.entry(share).or_default();
+        watched.buyers.insert(email);
+        watched.whole |= whole;
     }
     if let Ok(mut seen) = SEEN.lock() {
         seen.retain(|share, _| buyers.contains_key(share));
@@ -201,7 +226,12 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
         .optional()?;
     let Some(app) = app else { return Ok(()) };
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
-    let reported = crate::share_market::daily::blocking_reason_tx(c, share, &app, at)?;
+    let mut reported = crate::share_market::daily::blocking_reason_tx(c, share, &app, at)?;
+    if let Some(reason) = &reported
+        && whole::limit_reached(c, share, reason, ts)?
+    {
+        reported = None;
+    }
     let probe: Option<i64> = c.query_row(
         "SELECT MAX(last_success_at)*1000 FROM share_model_health_state WHERE share_id=?1",
         params![share],
@@ -362,7 +392,7 @@ pub(super) fn notice(c: &Connection, id: &str, ts: i64) -> Result<()> {
         "share_daily_exit_available",
         &s,
         &ts.to_string(),
-        json!({"continuousMs": clock.continuous_ms, "weekMs": clock.week_ms}),
+        json!({"continuousMs": clock.continuous_ms, "weekMs": clock.week_ms, "reason": clock.breach.unwrap_or("outage")}),
         ts,
     )
 }
@@ -399,6 +429,13 @@ mod tests {
         seen.worked(window * 10);
         assert_eq!(seen.since(3), None);
         assert_eq!(seen.success, window * 10);
+    }
+
+    #[test]
+    fn the_providers_limits_are_no_outage_for_a_whole_share() {
+        assert!(limited(429, None) && limited(402, None));
+        assert!(limited(200, Some("upstream_usage_limit_reached")));
+        assert!(!limited(502, None) && !limited(503, Some("upstream_overloaded")));
     }
 
     #[test]

@@ -3885,6 +3885,8 @@ impl AppStore {
                 // `POST /v1/shares/daily-statements` and
                 // `POST /v1/shares/daily-capacity`.
                 crate::share_daily::CAPABILITY.into(),
+                // `POST /v1/shares/self-use` for Shares rented as a whole.
+                crate::share_daily::whole::CAPABILITY.into(),
             ],
         };
         if pending_filters {
@@ -9828,6 +9830,9 @@ impl AppStore {
         let c = self.conn.lock().await;
         if share_protection::blocked(&c, share_id, email)? {
             return Err(share_protection::denied());
+        }
+        if crate::share_daily::whole::refused_tx(&c, share_id, email)? {
+            return Err(crate::share_daily::whole::refused_error());
         }
         Ok(())
     }
@@ -32888,7 +32893,24 @@ fn inspect_share_access(
         .optional()
         .map_err(|e| AppError::Internal(format!("inspect model route target failed: {e}")))?;
     let (record, scope) = record.unzip();
-    Ok((classify_model_route_target(record, email, app_type), scope))
+    let access = classify_model_route_target(record, email, app_type);
+    Ok((unless_rented(conn, access, share_id, email)?, scope))
+}
+
+/// An account that is rented out as a whole serves nobody but its renter and
+/// its owner. Their usual access is untouched and returns afterwards.
+fn unless_rented(
+    conn: &Connection,
+    access: ModelRouteTargetAccess,
+    share_id: &str,
+    email: &str,
+) -> Result<ModelRouteTargetAccess, AppError> {
+    if matches!(access, ModelRouteTargetAccess::Eligible { .. })
+        && crate::share_daily::whole::refused_tx(conn, share_id, email)?
+    {
+        return Ok(ModelRouteTargetAccess::Unauthorized);
+    }
+    Ok(access)
 }
 
 /// Loads the ordered failover candidates for one route, each live-validated
@@ -33019,8 +33041,9 @@ fn select_layered_model_route(
     // The primary target is settled above; now load the route's ordered
     // failover candidates so the proxy can advance without another query.
     let candidates = load_route_candidates(conn, &route_id, email, app_type)?;
+    let access = classify_model_route_target(target, email, app_type);
     let (subdomain, primary_unavailable) =
-        match classify_model_route_target(target, email, app_type) {
+        match unless_rented(conn, access, &target_share_id, email)? {
             ModelRouteTargetAccess::Eligible { subdomain } => (subdomain, None),
             ModelRouteTargetAccess::Missing => {
                 (String::new(), Some(ModelRoutePrimaryUnavailable::Missing))
@@ -33180,7 +33203,8 @@ fn load_route_candidates(
     for row in rows {
         let (target_share_id, target, priority) =
             row.map_err(|e| AppError::Internal(format!("read route candidates failed: {e}")))?;
-        let (subdomain, unavailable) = match classify_model_route_target(target, email, app_type) {
+        let access = classify_model_route_target(target, email, app_type);
+        let (subdomain, unavailable) = match unless_rented(conn, access, &target_share_id, email)? {
             ModelRouteTargetAccess::Eligible { subdomain } => (subdomain, None),
             ModelRouteTargetAccess::Missing => {
                 (String::new(), Some(ModelRoutePrimaryUnavailable::Missing))

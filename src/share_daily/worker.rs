@@ -72,11 +72,12 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
             "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 LIMIT 500",
             ts,
         ),
-        // Only Shares with recent trouble, or a notice to take back.
+        // Only Shares with recent trouble, a notice to take back, or a renter
+        // who may leave for other reasons as well.
         Job::Exit => ids(
             c,
             "SELECT id FROM share_daily_subscriptions s WHERE kind='paid' AND status='active'
-             AND (exit_notice_ms IS NOT NULL OR EXISTS(SELECT 1 FROM share_daily_outages o WHERE o.share_id=s.share_id
+             AND (exit_notice_ms IS NOT NULL OR whole=1 OR EXISTS(SELECT 1 FROM share_daily_outages o WHERE o.share_id=s.share_id
                 AND (o.ended_ms IS NULL OR o.ended_ms>?1))) LIMIT 500",
             ts - WEEK_MS,
         ),

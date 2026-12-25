@@ -622,6 +622,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0194_agent_fingerprints_only.sql"),
     ),
     (195, include_str!("../schema/0195_share_daily_pools.sql")),
+    (196, include_str!("../schema/0196_share_daily_whole.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1572,7 +1573,8 @@ mod tests {
     // Migration 192 sells daily quota on Shares.
     // Migration 193 keeps what an account can roughly serve.
     // Migration 195 keeps group buying: the groups and their members.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 410;
+    // Migration 196 rents out whole Shares: self-use, private use, readings.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 413;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

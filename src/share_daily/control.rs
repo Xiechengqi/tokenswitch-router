@@ -49,6 +49,16 @@ fn terms(c: &Connection, s: &Sub, daily: i64) -> Result<ShareUserPolicy> {
     let policy = policy(c)?;
     let share =
         crate::share_market::daily::share_tx(c, &s.share)?.ok_or_else(|| missing("Share"))?;
+    if s.whole {
+        // No quota at all: the provider's limits and the Share's own ceiling
+        // on concurrent requests apply, and any model works.
+        return Ok(ShareUserPolicy {
+            token_period: ShareTokenPeriod::Lifetime,
+            allowed_apps: crate::share_market::daily::daily_apps(),
+            allowed_operations: share.adopted.then(Vec::new),
+            ..ShareUserPolicy::default()
+        });
+    }
     let (micros, period) = if s.trial {
         (policy.trial_usd_micros, ShareTokenPeriod::Lifetime)
     } else {

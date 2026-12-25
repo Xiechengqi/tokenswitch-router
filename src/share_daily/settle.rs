@@ -91,11 +91,14 @@ pub(super) fn exit_view(c: &Connection, s: &Sub, ts: i64) -> Result<Option<Exit>
     let Some(since) = since else {
         return Ok(None);
     };
-    Ok(Some(Exit::new(
-        &outage::spans(c, &s.share, since.max(ts - 60 * DAY_MS))?,
-        since,
-        ts,
-    )))
+    Ok(Some(Exit {
+        breach: whole::breach(c, s)?,
+        ..Exit::new(
+            &outage::spans(c, &s.share, since.max(ts - 60 * DAY_MS))?,
+            since,
+            ts,
+        )
+    }))
 }
 
 pub(super) fn exit(c: &Connection, buyer: &orders::Buyer, id: &str, ts: i64) -> Result<()> {
@@ -151,6 +154,9 @@ fn settle_day(
     let quota = quota_on(c, &s.id, day)?;
     let (used, source) = if down == 0 {
         (None, "not_needed")
+    } else if s.whole {
+        // Without a quota only the time counts.
+        (Some(0), "none")
     } else {
         match usage::on(c, &s.id, day)? {
             Some((used, true)) => (Some(used), "final"),

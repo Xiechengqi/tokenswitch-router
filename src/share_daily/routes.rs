@@ -60,6 +60,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/admin/share-daily/policy", put(set_policy))
         .route("/v1/admin/share-daily/subscriptions/:id", get(evidence))
         .route("/v1/admin/share-daily/claims/:id/resolve", post(resolve))
+        .route(
+            "/v1/admin/share-daily/private-use/:id/decide",
+            post(decide_private_use),
+        )
 }
 
 type Answer = Result<Json<Value>>;
@@ -481,7 +485,10 @@ async fn create(
     Json(input): Json<CreateInput>,
 ) -> Answer {
     let who = session(&state, &headers).await?;
-    require_priced(&state, &who, &input.share_id).await?;
+    // Nothing of a whole Share is metered against a quota.
+    if !input.terms.whole {
+        require_priced(&state, &who, &input.share_id).await?;
+    }
     let id = write(&state, |c| {
         offers::create(c, &seller(&who), &input.share_id, &input.terms, now())
     })
@@ -744,5 +751,27 @@ async fn resolve(
     })
     .await?;
     let c = state.store.conn.lock().await;
+    Ok(Json(views::admin(&c)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PrivateUseInput {
+    confirm: bool,
+    #[serde(default)]
+    note: String,
+}
+
+async fn decide_private_use(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<PrivateUseInput>,
+) -> Answer {
+    let who = crate::api::require_admin_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    atomic(&c, |c| {
+        whole::decide(c, &who.user_id, &id, input.confirm, &input.note, now())
+    })?;
     Ok(Json(views::admin(&c)?))
 }

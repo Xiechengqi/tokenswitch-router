@@ -628,6 +628,16 @@ pub const KINDS: &[NoticeKind] = &[
         Some("处理申诉前，请对照该 Client 的请求日志核对用量。"),
     ),
     attention(
+        "market_share_daily_private_use",
+        NO_FLAP,
+        "A rented account may be used by its seller",
+        "整租账号疑似被卖家私用",
+        "Share {shareId}: {percent}% of the provider's window is not explained by metered requests",
+        "Share {shareId}：官方已用比例中有 {percent}% 找不到对应的请求",
+        Some("Ask the seller, then confirm or ignore it under Share Market, Manage. A confirmation lets the buyer leave with a refund."),
+        Some("请先问卖家，再到「Share 市场 → 管理」确认或忽略。确认后买家可以退出并退款。"),
+    ),
+    attention(
         "market_client_compensation_dispute",
         NO_FLAP,
         "Client termination compensation needs review",

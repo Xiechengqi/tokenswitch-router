@@ -32,6 +32,10 @@ export function shareReason(reason: string | null | undefined, w: Words) {
       return w("已对所有人免费开放，先关闭免费访问", "It is open to everyone for free; turn that off first");
     case "seat_listing":
       return w("还有旧车位在租或在售，先下架", "It still has seats listed or rented");
+    case "account_rented":
+      return w("同一个账号已经整个租出", "Its account is rented out as a whole");
+    case "account_in_use":
+      return w("同一个账号还有别的 Share 在卖或有人在用，先停掉", "Its account is still on sale or in use through another Share");
     case "client_lease":
       return w("所在的 Client 已出租", "Its Client is rented out");
     case "token_market":
@@ -117,7 +121,10 @@ export function explain(reason: unknown, w: Words): string {
       return w("你已经订阅了它，请在“我的订阅”里加额度", "You already subscribe to it; add quota under My subscriptions");
     case "DAILY_QUOTA_INVALID":
       return w("额度要是 $5 的倍数，并且不低于最低购买", "The quota must be a multiple of $5 and not below the minimum");
+    case "DAILY_MODE_FIXED":
+      return w("整租和按额度卖不能互相改，请下架后重新上架", "A listing cannot switch between whole and by quota; close it and list again");
     case "DAILY_CAPACITY_CHANGED":
+      if (details.availableDailyUsd === 0) return w("已经被别人买走", "Somebody else has just bought it");
       return w(`只剩 ${dollars("availableDailyUsd")}/天，请改小一点`, `Only ${dollars("availableDailyUsd")} a day is left`);
     case "DAILY_REMAINDER_TOO_SMALL":
       return w("这样买会剩下一小块没人能买，请换个额度", "This would leave a rest nobody can buy; pick another amount");
@@ -166,7 +173,7 @@ export function explain(reason: unknown, w: Words): string {
     case "DAILY_SHARE_UNAVAILABLE":
       return shareReason(String(details.reason ?? ""), w);
     case "DAILY_TERMS_INVALID":
-      return w("请检查每天总额、最低购买和折扣", "Check the daily total, the minimum and the discount");
+      return w("请检查填的额度和价格", "Check the amounts and the price");
     case "DAILY_POLICY_INVALID":
       return w("有一项超出允许范围", "A setting is outside its allowed range");
     case "DAILY_CLAIM_EXISTS":

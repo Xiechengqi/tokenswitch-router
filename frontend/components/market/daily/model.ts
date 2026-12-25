@@ -6,6 +6,9 @@ export const DAY = 86_400_000;
 export const HOUR = 3_600_000;
 export const STEP = 5;
 export const PERIOD = 30;
+/** A whole Share is stored as one part of this size, so every rule about money
+ * holds for it as well. Nobody ever sees the figure. */
+export const WHOLE = 10;
 /** Ledger units for one dollar of daily quota at a rate of 0.001, per day. */
 const UNITS = 8_640n;
 const DOLLAR = 8_640_000n;
@@ -40,7 +43,13 @@ export type Item = Offered & {
   soldParts: number[];
   minDailyUsd: number;
   rateMilli: number;
-  maxParallel: number;
+  /** Rented out as one, without a daily quota. */
+  whole: boolean;
+  capacity: Capacity | null;
+  /** Days in the last 90 on which the seller used rented accounts privately. */
+  privateDays: number;
+  /** Null when the Share has no limit of its own. */
+  maxParallel: number | null;
   maxBuyers: number;
   /** Thousandths of the last seven days; null while it is too new to say. */
   uptimeMilli: number | null;
@@ -61,11 +70,26 @@ export type Quote = {
   firstDay: number;
   days: number;
   amountUnits: string;
-  parallelLimit: number;
+  parallelLimit: number | null;
   expiresMs: number;
   funding: Funding;
   /** Only when switching: what the old subscription gives back. */
   refundUnits?: string;
+};
+/** One of the provider's own limits. */
+export type Window = { name: string; usedMilli: number; resetsAtMs: number | null };
+/** What else runs on a rented account. */
+export type Rental = {
+  today: {
+    selfPicos: string;
+    selfRequests: number;
+    renterPicos: string;
+    renterRequests: number;
+    windows: Window[];
+    receivedMs: number;
+  } | null;
+  allowancePicos: string;
+  violations: { day: number; source: string; gapMilli: number | null }[];
 };
 export type Subscription = Offered & {
   id: string;
@@ -78,7 +102,10 @@ export type Subscription = Offered & {
   nextDailyUsd: number;
   nextMinDailyUsd: number;
   lockedRateMilli: number | null;
-  parallelLimit: number;
+  whole: boolean;
+  account: Rental | null;
+  capacity: Capacity | null;
+  parallelLimit: number | null;
   periodStartMs: number | null;
   periodEndMs: number | null;
   resetsAtMs: number;
@@ -102,7 +129,7 @@ export type Subscription = Offered & {
   } | null;
   expansion: { availableDailyUsd: number; rateMilli: number; days: number } | null;
   outage: boolean;
-  exit: { allowed: boolean; continuousMs: number; weekMs: number; requiredMs: number } | null;
+  exit: { allowed: boolean; reason: "outage" | "private_use" | "downgraded" | null; continuousMs: number; weekMs: number; requiredMs: number } | null;
   trialEndsMs: number | null;
   endReason: string | null;
   createdMs: number;
@@ -143,11 +170,11 @@ export type Detail = Subscription & {
     createdMs: number;
   }[];
   days: SettledDay[];
-  usage: { day: number; usedPicos: string }[];
+  usage: { day: number; usedPicos: string; selfPicos?: string }[];
   outages: { startedMs: number; endedMs: number | null; reason: string }[];
   claims: Claim[];
 };
-export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean };
+export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; whole: boolean };
 export type Offer = Offered &
   Terms & {
     id: string;
@@ -173,6 +200,8 @@ export type Candidate = Offered & {
   /** The group plan this Share could deliver, if any. */
   plan: string | null;
   blockedReason: string | null;
+  /** The same question for renting all of it out. */
+  wholeBlockedReason: string | null;
   currentIssue: string | null;
   pricedModels: string[];
 };
@@ -281,6 +310,22 @@ export function refusal(item: Item, wanted: number) {
   return null;
 }
 
+/** A whole Share is priced by the day in cents, which makes steps of 30 cents. */
+export const MONTH_USD_MAX = 300;
+export const monthPrice = (rate: number) => (rate * PERIOD) / 100;
+export function rateOfMonth(text: string) {
+  if (!/^\d{1,3}(\.\d{0,2})?$/.test(text)) return null;
+  const rate = Math.round((Number(text) * 100) / PERIOD);
+  return rate >= 1 && Number(text) <= MONTH_USD_MAX ? rate : null;
+}
+/** The price as a share of the official one, for a renter who uses it all. */
+export const valueRate = (rate: number, capacity: Capacity) => Math.max(1, Math.round((WHOLE * rate) / capacity.dailyUsd));
+/** The limit that keeps the account closed the longest, if one does. */
+export const usedUp = (windows: Window[], now: number) =>
+  windows
+    .filter((window) => window.usedMilli >= 980 && (window.resetsAtMs ?? Infinity) > now)
+    .sort((a, b) => (b.resetsAtMs ?? 0) - (a.resetsAtMs ?? 0))[0];
+
 export type Sort = "price" | "uptime" | "left";
 /** Cheapest first, but what breaks down often comes last whatever it costs. */
 export function sorted(items: Item[], by: Sort) {
@@ -300,7 +345,7 @@ export function lowest(items: Item[]) {
 }
 
 const others = (items: Item[], from: Subscription) =>
-  items.filter((item) => item.appType === from.appType && item.id !== from.offerId && !item.own && !item.subscriptionId);
+  items.filter((item) => item.whole === from.whole && item.appType === from.appType && item.id !== from.offerId && !item.own && !item.subscriptionId);
 /** The closest amount somebody else can offer when nobody has the wanted one. */
 export const nearestReplacement = (items: Item[], from: Subscription, wanted: number) =>
   nearest(others(items, from).flatMap((item) => choices(item).filter((daily) => refusal(item, daily) === null)), wanted);

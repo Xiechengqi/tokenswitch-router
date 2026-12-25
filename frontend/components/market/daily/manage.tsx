@@ -15,6 +15,24 @@ type Overview = {
   paidSubscriptions: number;
   openOutages: number;
   mismatches: string[];
+  privateUse: PrivateUse[];
+};
+/** A seller who may have used an account somebody rented. */
+type PrivateUse = {
+  id: string;
+  subscriptionId: string;
+  shareId: string;
+  shareName: string | null;
+  day: number;
+  source: string;
+  gapMilli: number | null;
+  status: "suspected" | "confirmed" | "dismissed";
+  note: string | null;
+  createdMs: number;
+  decidedMs: number | null;
+  buyerEmail: string;
+  sellerEmail: string;
+  selfPicos: string | null;
 };
 
 export function Manage({ changed }: { changed: () => void }) {
@@ -62,6 +80,7 @@ export function Manage({ changed }: { changed: () => void }) {
           </ul>
         ) : <Empty>{w("没有待处理的申诉。", "No open claims.")}</Empty>}
       </section>
+      <PrivateUses items={data.privateUse} refresh={refresh} />
       <Settings key={data.policy.version} policy={data.policy} saved={saved} setSaved={setSaved} refresh={refresh} />
       {decided.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-decided">
@@ -80,6 +99,53 @@ export function Manage({ changed }: { changed: () => void }) {
       ) : null}
       {deciding ? <Decide claim={deciding} close={() => decide(undefined)} done={() => { decide(undefined); refresh(); }} /> : null}
     </div>
+  );
+}
+
+function PrivateUses({ items, refresh }: { items: PrivateUse[]; refresh: () => void }) {
+  const w = useWords();
+  const clock = useClock();
+  const task = useTask();
+  const waiting = items.filter((item) => item.status === "suspected").length;
+  if (!items.length) return null;
+  const decide = (id: string, confirm: boolean) =>
+    task.run(async () => {
+      await daily(`admin/private-use/${id}/decide`, "POST", { confirm, note: "" });
+      refresh();
+    });
+  return (
+    <section className="grid min-w-0 gap-2" aria-labelledby="daily-private">
+      <h3 id="daily-private" className={cn(heading, waiting && "text-amber-700")}>
+        {w("整租期间的私用", "Private use of rented accounts")}{waiting ? <span className="ml-1.5 tabular-nums text-amber-600">{waiting}</span> : null}
+      </h3>
+      <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
+        {items.map((item) => (
+          <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0">
+            <div className="min-w-0 flex-1 basis-64 text-sm">
+              <p className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
+                <Tag tone={item.status === "suspected" ? "warn" : item.status === "confirmed" ? "danger" : "idle"}>
+                  {item.status === "suspected" ? w("待确认", "To check") : item.status === "confirmed" ? w("已记违规", "Recorded") : w("已忽略", "Dismissed")}
+                </Tag>
+                {item.gapMilli !== null
+                  ? w(`官方已用比例比本机记录多 ${(item.gapMilli / 10).toFixed(1)}% 周额度`, `The official percentage is ${(item.gapMilli / 10).toFixed(1)}% of a week above the recorded use`)
+                  : w(`自用 $${used(item.selfPicos).toFixed(2)}，超过自查额度`, `Used $${used(item.selfPicos).toFixed(2)}, beyond the allowance`)}
+              </p>
+              <p className={cn(sub, "tabular-nums [overflow-wrap:anywhere]")}>
+                {clock.day(item.day * DAY)} · {item.shareName ?? item.shareId} · {w("卖家", "Seller")} {item.sellerEmail} · {w("租客", "Renter")} {item.buyerEmail}{item.note ? " · " + item.note : ""}
+              </p>
+            </div>
+            {item.status === "suspected" ? (
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => void decide(item.id, false)}>{w("忽略", "Dismiss")}</Button>
+                <Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void decide(item.id, true)}>{w("确认私用", "Confirm")}</Button>
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {waiting ? <p className={sub}>{w("比例只是估算。先问过卖家再确认；确认后租客可以退掉剩余天数，卖家的私用次数会公开。", "The percentage is an estimate. Ask the seller first: once confirmed the renter may leave with a refund and the count is public.")}</p> : null}
+      {task.error ? <Alert status="danger">{task.error}</Alert> : null}
+    </section>
   );
 }
 
@@ -116,7 +182,7 @@ function Decide({ claim, close, done }: { claim: Overview["claims"][number]; clo
           rows={[
             [w("日期", "Day"), clock.day(claim.day * DAY)],
             [w("买家", "Buyer"), data.buyerEmail],
-            [w("用量", "Used"), `$${used(spent?.usedPicos).toFixed(2)} / $${day?.quotaUsd ?? data.currentDailyUsd}`],
+            [w("用量", "Used"), `$${used(spent?.usedPicos).toFixed(2)}` + (data.whole ? "" : ` / $${day?.quotaUsd ?? data.currentDailyUsd}`)],
             [w("系统记录的中断", "Recorded downtime"), day?.downSeconds ? duration(day.downSeconds * 1000, w) : w("没有", "None")],
             [w("当天费用", "Fee"), money(day?.feeUnits ?? 0)],
             [w("已自动退款", "Already refunded"), money(day?.refundUnits ?? 0)],

@@ -35,7 +35,8 @@ pub(super) struct Quote {
     pub first_day: i64,
     pub days: i64,
     pub amount_units: String,
-    pub parallel_limit: i64,
+    /// None: as many as the upstream account takes.
+    pub parallel_limit: Option<i64>,
     pub expires_ms: i64,
     pub funding: Value,
 }
@@ -131,7 +132,7 @@ pub(super) fn choices(min: i64, left: i64) -> Vec<i64> {
 
 fn fits(c: &Connection, o: &Offer, policy: &Policy, daily: i64) -> Result<()> {
     fits_in(
-        o.min.max(policy.min_daily_usd),
+        o.least(policy),
         o.total - sold(c, &o.share)?,
         buyers(c, &o.share)?,
         policy,
@@ -297,6 +298,20 @@ fn admit_expansion(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<()> {
     )
 }
 
+/// A whole Share runs as many requests as it could for its seller.
+pub(super) fn concurrency(
+    whole: bool,
+    daily: i64,
+    policy: &Policy,
+    share: Option<i64>,
+) -> Option<i64> {
+    if whole {
+        share.filter(|limit| *limit > 0)
+    } else {
+        Some(parallel(daily, policy.max_parallel, share))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn save_quote(
     c: &Connection,
@@ -325,7 +340,7 @@ fn save_quote(
         first_day: first,
         days,
         amount_units: units(amount),
-        parallel_limit: parallel(total, policy.max_parallel, share_limit),
+        parallel_limit: concurrency(o.whole, total, policy, share_limit),
         expires_ms: ts + QUOTE_MS,
         funding: funding(c, &buyer.id, amount, ts)?,
     };
@@ -667,8 +682,8 @@ fn insert_sub(c: &Connection, o: &Offer, buyer: &Buyer, trial: bool, ts: i64) ->
     let new = id(if trial { "sdt" } else { "sds" });
     c.execute(
         "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
-         provider_user_id,entitlement_id,status,created_ms,updated_ms)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10)",
+         provider_user_id,entitlement_id,status,created_ms,updated_ms,whole)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10,?11)",
         params![
             new,
             if trial { "trial" } else { "paid" },
@@ -679,7 +694,8 @@ fn insert_sub(c: &Connection, o: &Offer, buyer: &Buyer, trial: bool, ts: i64) ->
             buyer.email,
             o.seller,
             Uuid::new_v4().to_string(),
-            ts
+            ts,
+            o.whole
         ],
     )?;
     sub(c, &new)
