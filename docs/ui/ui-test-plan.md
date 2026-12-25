@@ -187,23 +187,23 @@ location.reload();
 
 ## 5.1 模型中枢(MH)
 
-覆盖 `client-board.tsx`、`model-hub-panel.tsx`、`share-card.tsx` 与 `lib/model-routing.ts`。统一入口是可选增强；所有用例都必须同时确认 Share 直连未被替代。
+覆盖 `client-board.tsx`、`model-hub-*.tsx`、`share-card.tsx` 与 `lib/model-routing.ts`、`lib/model-routing-view.ts`。统一入口是可选增强；所有用例都必须同时确认 Share 直连未被替代。
 
 | ID | 前置 | 步骤 | 预期 |
 |---|---|---|---|
-| MH-01 | 已登录 | 从顶部导航进入「网关」(`/gateway/`) | 页面无可见标题/副标题(只有屏幕阅读器标题)，直接显示统一入口、API Key、协议标签和规则；`/clients/?tab=mine` 只显示 Share 卡片的路由摘要，不再嵌入编辑器 |
+| MH-01 | 已登录 | 从顶部导航进入「网关」(`/gateway/`) | 页面无可见标题/副标题(只有屏幕阅读器标题)，顶部是「路由 / 请求」切换、入口和 Key，下面左侧是默认规则与工具列表，右侧是所选工具的规则；手机上先列表后详情；`/clients/?tab=mine` 只显示 Share 卡片的路由摘要，不再嵌入编辑器 |
 | MH-02 | 匿名且关闭鉴权旁路 | 打开 `/clients/?tab=mine` 与 `/gateway/` | 前者降级到公开 Clients 视图；顶部导航无「网关」；直接打开 `/gateway/` 只显示登录提示和登录按钮，不加载用户 Key / 路由 |
-| MH-03 | 用户没有 route | 查看网关页和有权限的 Share 卡片 | 显示区域统一 URL、API Key、revision 0、空路由；Share 直连 URL 仍可复制且调用行为不变 |
+| MH-03 | 用户没有 route | 查看网关页和有权限的 Share 卡片 | 显示区域统一 URL、API Key 和「用现有的 Share 生成默认规则」（没有 Share 时改为去 Share 市场 / 我的 Client）；Share 直连 URL 仍可复制且调用行为不变 |
 | MH-04 | 同时拥有 Owner、有效 ShareTo、Free、已过期/撤销 grant 的 Shares | 打开「我的」 | Owner 与有效 ShareTo Client 属于「我的」；Free Share 只有被该用户显式映射时才扩展「我的」集合；失效 grant 和不可访问 route 不扩展集合 |
-| MH-05 | 至少一个可选 Share | 新增 route，选择 App、填写模型并保存 | 保存整组草稿，revision +1；刷新后精确恢复 `(App, model) → Share`，对应 Share 卡片出现映射摘要 |
-| MH-06 | 多个 Share 支持不同 App | 修改 route 的 App | 目标 Share 同步切到支持新 App 的可选项；下拉只列出当前有权限且开启该 App 的 Share，不留下不兼容目标 |
+| MH-05 | 至少一个可选 Share | 点「给某个模型单独选 Share」，填写模型并保存 | 保存条列出改动，保存整组草稿，revision +1；刷新后精确恢复 `(App, model) → Share`，对应 Share 卡片出现映射摘要 |
+| MH-06 | 多个 Share 支持不同 App | 切换接口标签并点「添加 Share」 | 清单只列出当前有权限且开启该 App 的 Share；搜索、勾选、排序和移除立即进入草稿 |
 | MH-07 | 已有 `codex/GPT-X` | 再添加 `codex/GPT-X` 与 `codex/gpt-x` | 完全相同键在前端阻止保存；仅大小写不同允许保存并保持两个独立 route |
 | MH-08 | 任意 | 输入空白模型/空目标、超过 200 字符或尝试第 101 条 | 前后端分别拒绝；已保存配置不发生部分更新 |
-| MH-09 | 两个浏览器窗口载入同一 revision | A 保存后 B 保存 | B 收到 revision conflict，本地草稿保留；revision 标签提示版本，可显式重新加载最新配置 |
+| MH-09 | 两个浏览器窗口载入同一 revision | A 保存后 B 保存 | B 收到 revision conflict，本地草稿保留；保存条提示并禁用保存，确认后重新加载最新配置 |
 | MH-10 | route 的 Share 被删除、ACL 撤销或 App 关闭 | 重新打开并编辑其他 route 后保存 | 旧目标以「不可用」保持可见且可删除；不允许把新/变更 route 指向它；原样保留旧 route 时其他修改仍可原子保存 |
 | MH-11 | 有 eligible Share ID | 点 Share 卡片「添加路由」，或打开旧链接 `/clients/?tab=mine&shareId=<id>&action=add-route` | 跳到 `/gateway/?action=add-route&shareId=<id>`，自动新增指向该 Share 的草稿并切到对应协议，只消费 `shareId/action`；有未保存草稿时点站内链接或头像菜单项先弹确认 |
 | MH-12 | Key 可见 | 显示/隐藏、复制并执行重置 | 默认脱敏；复制值可调用；重置前明确提示统一和所有 Share 直连都会失效，确认后旧 Key 立即 401、新 Key 生效，route 不变化 |
-| MH-13 | 分别配置 Claude/Codex/Gemini route | 查看并复制 curl | 示例使用区域统一 URL、对应认证 header/path/body 和精确模型；切换/新增 route 后示例与首条完整 route 一致 |
+| MH-13 | 分别配置 Claude/Codex/Gemini route | 打开「测试」，查看并复制 curl | 示例使用区域统一 URL、对应认证 header/path/body 和所填模型 |
 | MH-14 | 无任何 route，但用户仍有 Share 权限 | 分别调用统一 URL 与 Share 直连 URL | 统一入口返回 `404 user_model_route_not_configured`；Share 直连继续成功，不创建隐式 route |
 | MH-15 | route 指向在线 Share | 用 bearer、`x-api-key`、`x-goog-api-key` 分别调用适配协议 | 三种 Key 形式均解析为同一用户；请求进入精确目标 Share，模型名不被 Router 改写 |
 | MH-16 | 同模型在多个有权限 Share 上可用，但只映射 A | 让 A 离线/限流/上游失败后调用 | 返回 A 对应失败；不请求 B，不 fallback，不跨 Share retry；恢复 A 后仍走 A |
@@ -211,6 +211,10 @@ location.reload();
 | MH-18 | 三个 App 都有 route | 调用各模型列表路径及未知 GET/POST 路径 | 模型列表只返回该 App 已配置模型的供应商兼容 envelope；未知路径不落回 Dashboard/Client/Share Web，返回统一入口 typed error |
 | MH-19 | 浏览器 Origin 跨域 | 对推理路径发 OPTIONS，再发成功与失败请求 | 预检 204 并允许请求 headers；成功、路由错误和目标 Share 响应均有一致 CORS origin，公开 request/error headers 可读 |
 | MH-20 | 完成一次统一调用 | 查看首页地图、Share 侧边栏、request log、usage/账务 | 只在目标 Share 层出现一次记录和归因；没有独立“统一入口 Share”、重复计量或用户级地图节点 |
+| MH-21 | 某工具沿用默认规则 | 切到「单独设置」，改动后保存，再切回「沿用默认规则」 | 切换复制默认规则且只算一处改动；保存后该工具不再参考默认规则；切回后只读显示默认规则 |
+| MH-22 | 首选 Share 在冷却或离线 | 查看工具列表和该工具的规则 | 标题说明现在走哪个 Share、首选为何跳过；队列行显示重试时间或离线 |
+| MH-23 | 最近 15 分钟有请求 | 打开「请求」，按工具筛选、只看有失败的，展开一条 | 路径按实际尝试顺序显示；展开说明工具识别、命中规则、每次尝试和耗时，「打开规则」跳到对应规则；展开期间新请求只提示数量，列表不移动 |
+| MH-24 | 任一工具 | 打开「接入」和「测试」 | 接入示例只用标准入口，复制内容带完整 Key 而界面脱敏；「看会走哪里」不发请求；有未保存改动时说明测试按已保存规则走 |
 
 ---
 
@@ -741,7 +745,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `announcement/*` | A-16~A-19 |
 | `dashboard/live-map.tsx` | C-02~C-06 |
 | `dashboard/client-board.tsx` | C-07~C-16, C-22, MH-01~MH-06, MH-11, H-20, H-31, H-32 |
-| `dashboard/model-hub-panel.tsx`、`dashboard/gateway-page.tsx` | MH-01~MH-13 |
+| `dashboard/model-hub-panel.tsx`、`dashboard/gateway-page.tsx` | MH-01~MH-13, MH-21~MH-24 |
 | `dashboard/share-card.tsx` | C-17~C-20, MH-03~MH-06 |
 | `dashboard/drawer-panels.tsx` | C-13, C-18, D-05, S-47~S-53, S-58 |
 | `app/(dashboard)/markets/page.tsx` | L-01 |
@@ -899,3 +903,4 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | 2026-09-14 | Client 升级失败闩不再写入 sessionStorage；同 tab 仅在 live commit 相对失败快照变化且隧道在线时静默清除。新增 D-08b~D-08d。 |
 | 2026-11-26 | 同步 Client 上架、选购、零价自租、租户独占与交还的验收条件。补充供给状态、出口网段、旧列表兼容和有效签名迁移用例。本轮未运行 UI 验收。 |
 | 2026-12-15 | Share 编辑和查看弹窗按权限展示异常历史或最近 3 条记录。补充状态码筛选、翻页、租约失效和归属变化用例（S-59~S-71）。 |
+| 2026-12-25 | 网关页改为「工具列表 + 规则编辑」与独立的「请求」视图，更新 MH-01~MH-13，新增 MH-21~MH-24。 |

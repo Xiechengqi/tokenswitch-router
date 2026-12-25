@@ -312,9 +312,10 @@ export class ModelRoutingSession {
     if (!this.active || !this.visible || !this.state.rawToken) return;
     this.patch({ showToken: typeof value === "function" ? value(this.state.showToken) : value });
   };
-  save = async (): Promise<void> => {
+  /** Resolves to whether the Router accepted the draft. */
+  save = async (): Promise<boolean> => {
     const { profile, routes } = this.state;
-    if (!this.active || !this.visible || !profile || this.state.busy || this.state.loading || this.state.conflict) return;
+    if (!this.active || !this.visible || !profile || this.state.busy || this.state.loading || this.state.conflict) return false;
     // Layer drafts are saved only when the Router returned layers.
     const agentLayers = profile.agentLayers ? this.state.agentLayers : null;
     const checked = validateModelRoutingLayers(routes, agentLayers);
@@ -323,7 +324,7 @@ export class ModelRoutingSession {
         ...profile, routes: profile.agentLayers?.find(saved => saved.agentKey === layer.agentKey)?.routes || [],
       }))?.agentKey || null;
     const validation = checked?.error || (unavailable ? "target_unavailable" : null);
-    if (validation) { this.patch({ validation, validationLayer: checked?.layer || unavailable }); return; }
+    if (validation) { this.patch({ validation, validationLayer: checked?.layer || unavailable }); return false; }
     const epoch = this.epoch;
     const write = ++this.writeSequence;
     const input = {
@@ -335,7 +336,9 @@ export class ModelRoutingSession {
     this.patch({ busy: true, error: "", validation: null });
     try {
       const updated = await this.services.replaceRouting(input);
-      if (current()) this.receive(updated, true);
+      if (!current()) return false;
+      this.receive(updated, true);
+      return true;
     } catch (error) {
       if (current()) {
         this.failure(error);
@@ -344,6 +347,7 @@ export class ModelRoutingSession {
           this.patch({ conflict: true });
         }
       }
+      return false;
     } finally {
       if (current()) this.finishWrite();
     }

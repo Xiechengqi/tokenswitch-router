@@ -202,12 +202,6 @@ export function defaultModelRoutingProtocol(
   return "codex";
 }
 
-export function defaultTestModelForProtocol(
-  slot: Pick<ModelRoutingProtocolSlot, "exact">,
-) {
-  return slot.exact.find((route) => route.requestedModel.trim())?.requestedModel.trim() || "";
-}
-
 export function groupModelRoutesByProtocol(
   routes: DraftModelRoute[],
 ): ModelRoutingProtocolSlot[] {
@@ -503,6 +497,9 @@ export type ModelRouteCommand =
   | { kind: "append_targets" | "remove_targets"; clientId: string; shareIds: string[] }
   | { kind: "move_target"; clientId: string; from: number; to: number }
   | { kind: "set_strategy"; clientId: string; strategy: ModelRouteStrategy }
+  /** Swaps every rule of one protocol at once: a tool taking its own rules,
+   * going back to the default ones, or undoing either. */
+  | { kind: "replace_protocol"; appType: ModelRoutingApp; routes: DraftModelRoute[] }
   | { kind: "restore_change"; changeId: string; baseRevision: number; draftFingerprint: string };
 export type ModelRouteCommandError = "route_missing" | "unsupported_protocol" | "invalid_index"
   | "too_many_routes" | "too_many_targets" | "duplicate_target" | "target_unavailable"
@@ -547,6 +544,24 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
 }): ModelRouteCommandResult {
   const unchanged = (code?: ModelRouteCommandError): ModelRouteCommandResult => ({ routes, changed: false,
     ...(code ? { error: { code, ...("clientId" in command ? { clientId: command.clientId } : {}) } } : {}) });
+  if (command.kind === "replace_protocol") {
+    if (!MODEL_ROUTING_PROTOCOLS.includes(command.appType as ModelRoutingProtocol)
+      || command.routes.some(route => route.appType !== command.appType)) return unchanged("unsupported_protocol");
+    const replaced = [...routes.filter(route => route.appType !== command.appType), ...command.routes];
+    if (modelRoutesDraftFingerprint(replaced) === modelRoutesDraftFingerprint(routes)) return unchanged();
+    if (replaced.length > MAX_USER_MODEL_ROUTES) return unchanged("too_many_routes");
+    const models = command.routes.map(route => route.requestedModel.trim());
+    if (new Set(models).size !== models.length) return unchanged("duplicate_model");
+    const eligible = new Set(sharesForProtocol(context.eligibleShares, command.appType).map(share => share.shareId));
+    for (const route of command.routes) {
+      const ids = modelRouteTargets(route);
+      const saved = context.savedRoutes.find(item => item.clientId === route.clientId);
+      if (ids.length > MAX_MODEL_ROUTE_TARGETS) return unchanged("too_many_targets");
+      if (new Set(ids).size !== ids.length) return unchanged("duplicate_target");
+      if (ids.some(id => !eligible.has(id) && !modelRouteTargets(saved).includes(id))) return unchanged("target_unavailable");
+    }
+    return { routes: replaced, changed: true };
+  }
   let next = routes;
   let affectedId = "clientId" in command ? command.clientId : "";
   let restoring = false;
@@ -667,13 +682,6 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
   }
   return { routes: next, changed: true, focus: { clientId: affectedId, shareId, control: focusControl } };
 }
-
-/** Only request-side evidence is offered; fixed actualModel values are not. */
-export function modelRoutingSuggestions(profile: UserModelRoutingResponse, app: ModelRoutingApp, routes: DraftModelRoute[]): string[] {
-  void profile; void app; void routes;
-  return [];
-}
-
 
 export function patchDraftModelRoute(
   routes: DraftModelRoute[],
@@ -916,17 +924,6 @@ export const AGENT_PROTOCOLS: Record<AgentKey, readonly ModelRoutingProtocol[]> 
 
 export function layerProtocols(layer: ModelRoutingLayer): readonly ModelRoutingProtocol[] {
   return layer === DEFAULT_MODEL_ROUTING_LAYER ? MODEL_ROUTING_PROTOCOLS : AGENT_PROTOCOLS[layer];
-}
-
-/** The drawer tests the current protocol. Keep explicitly saved exceptions
- * reachable, just like the protocol tabs in the editor. */
-export function routingTestLayers(
-  layers: readonly { agentKey: AgentKey; routes: readonly { appType: ModelRoutingProtocol }[] }[],
-  app: ModelRoutingProtocol,
-): ModelRoutingLayer[] {
-  return supportedRoutingLayers(layers).filter(key =>
-    layerProtocols(key).includes(app) ||
-    layers.some(layer => layer.agentKey === key && layer.routes.some(route => route.appType === app)));
 }
 
 export type DraftAgentLayer = {

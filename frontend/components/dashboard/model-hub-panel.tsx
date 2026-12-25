@@ -1,428 +1,145 @@
 "use client";
 
-import { ModelHubRecentResult } from "./model-hub-recent-result";
-import { ModelHubTraffic } from "./model-hub-traffic";
-import { agentTrafficCounts, routeShareTraffic } from "@/lib/model-routing-traffic";
-import { useModelRoutingTraffic } from "@/lib/use-model-routing-traffic";
-
-import { Button, toast } from "@heroui/react";
-import {
-  ChevronDown,
-  Copy,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Loader2,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  Undo2,
-} from "lucide-react";
+// The gateway page: tools on the left, the rules of the selected tool on the
+// right, and the request log as a second view. This file lays the parts out and
+// turns their actions into draft commands.
 import * as React from "react";
+import { Button, toast } from "@heroui/react";
+import { ChevronLeft, Copy, Eye, EyeOff, ListTree, Loader2, Play, Plug, Plus, RotateCcw, Activity } from "lucide-react";
+import Link from "next/link";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
-import { InfoHint } from "@/components/common/info-hint";
-import { SegmentedControl } from "@/components/common/segmented-control";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import {
-  getUserApiToken,
-  getUserModelRouting,
-  replaceUserModelRouting,
-  resetUserApiToken,
-} from "@/lib/api";
-import type {
-  ModelRoutingApp,
-  UserApiTokenStatus,
-  UserModelRoutingResponse,
-} from "@/lib/types";
-import {
-  AGENT_DISPLAY_NAMES,
-  DEFAULT_MODEL_ROUTING_LAYER,
-  MAX_TOTAL_MODEL_ROUTES,
-  diffModelRoutingLayers,
-  draftAgentLayers,
-  inheritedRoutes,
-  isAgentKey,
-  isModelRoutingLayer,
-  layerModelRoutes,
-  layerProtocols,
-  modelRoutingErrorMessageKey,
-  totalModelRouteCount,
-  type DraftAgentLayer,
-  type ModelRoutingLayer,
-  type ModelRoutingLayerChange,
-  defaultModelRoutingProtocol,
-  defaultTestModelForProtocol,
-  diffModelRoutes,
-  groupModelRoutesByProtocol,
-  MAX_USER_MODEL_ROUTES,
-  MODEL_ROUTING_PROTOCOLS,
-  modelRoutesDraftFingerprint,
-  preferredModelRoutingApp,
-  protocolHasAttention,
-  protocolSlotMode,
-  sharesForProtocol,
-  type DraftModelRoute,
-  type ModelRoutingProtocol,
-  type ModelRoutingProtocolMode,
-  type ModelRouteCommand,
-  type ModelRouteCommandResult,
-} from "@/lib/model-routing";
-import { ModelRoutingSession, routingDrafts, routingDraftIsDirty } from "@/lib/model-routing-session";
-import { usePersistentState } from "@/lib/use-persistent-state";
-import { useLoginContextKey } from "@/lib/use-login-context";
-import { cn } from "@/lib/utils";
-import { ModelHubRuleEditor, modelRouteEditorId } from "./model-hub-rule-editor";
-import { ModelHubTestDrawer } from "./model-hub-test-drawer";
 import type { MessageKey } from "@/lib/i18n";
-import type { AgentKey } from "@/lib/types";
 import {
-  ModelHubAgentAccess,
-  ModelHubAgentToolbar,
-  ModelHubInheritedRoutes,
-  ModelHubLayerEmpty,
-  ModelHubLayerTabs,
-  modelHubLayerName,
-} from "./model-hub-agent-layer";
+  DEFAULT_MODEL_ROUTING_LAYER, MAX_TOTAL_MODEL_ROUTES, MAX_USER_MODEL_ROUTES, MODEL_ROUTING_PROTOCOLS, defaultModelRoutingProtocol,
+  draftAgentLayers, isModelRoutingLayer, isWildcardModel, layerModelRoutes, modelRouteTargets, modelRoutesDraftFingerprint, sharesForProtocol,
+  supportedRoutingLayers, totalModelRouteCount, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingProtocol,
+} from "@/lib/model-routing";
+import { routingDrafts } from "@/lib/model-routing-session";
+import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
+import {
+  copyRulesForLayer, findRuleLayer, firstRoutingProblem, protocolOutlet, requestHadFailure, requestTool, requestedModelSuggestions,
+  routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets, visibleLayerProtocols,
+  type ProtocolOutlet, type RoutingDraft, type RoutingEdit,
+} from "@/lib/model-routing-view";
+import type { ModelRoutingApp } from "@/lib/types";
+import { useModelRoutingTraffic } from "@/lib/use-model-routing-traffic";
+import { usePersistentState } from "@/lib/use-persistent-state";
+import { cn } from "@/lib/utils";
+import { ModelHubAddShare } from "./model-hub-add-share";
+import { ModelHubConnectDrawer } from "./model-hub-connect-drawer";
+import type { ModelRoutingController } from "./model-hub-controller";
+import { ModelHubRequests } from "./model-hub-requests";
+import { ModelHubRuleEditor, modelRouteEditorId } from "./model-hub-rule-editor";
+import { ModelHubSaveBar } from "./model-hub-save-bar";
+import { targetReason, type QueueAction } from "./model-hub-share-queue";
+import { ModelHubTestDrawer } from "./model-hub-test-drawer";
+import { ModelHubLayerLogo, ModelHubToolList, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
 
-const PROTOCOL_TITLE_KEYS: Record<ModelRoutingProtocol, MessageKey> = {
-  claude: "modelHub.protocol.claude",
-  codex: "modelHub.protocol.codex",
-  gemini: "modelHub.protocol.gemini",
+type T = ReturnType<typeof useLocaleText>["t"];
+type View = "routes" | "requests";
+const PROTOCOL_KEYS: Record<ModelRoutingProtocol, MessageKey> = {
+  claude: "modelHub.protocol.claude", codex: "modelHub.protocol.codex", gemini: "modelHub.protocol.gemini",
 };
-function protocolLabel(app: ModelRoutingApp, t: (key: MessageKey) => string) {
-  return MODEL_ROUTING_PROTOCOLS.includes(app as ModelRoutingProtocol) ? t(PROTOCOL_TITLE_KEYS[app as ModelRoutingProtocol]) : app;
-}
-const PROTOCOL_STATUS_KEYS: Record<ModelRoutingProtocolMode, MessageKey> = {
-  empty: "modelHub.status.empty",
-  passthrough: "modelHub.status.passthrough",
-  exact: "modelHub.status.exact",
-  mixed: "modelHub.status.mixed",
-};
-const LIST_MODE_KEYS: Record<ModelRoutingProtocolMode, MessageKey> = {
-  empty: "modelHub.listMode.empty",
-  passthrough: "modelHub.listMode.passthrough",
-  exact: "modelHub.listMode.exact",
-  mixed: "modelHub.listMode.mixed",
-};
+const isProtocol = (app: unknown): app is ModelRoutingProtocol => MODEL_ROUTING_PROTOCOLS.includes(app as ModelRoutingProtocol);
+const newRuleId = () => `new:${crypto.randomUUID()}`;
+const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
+  on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
+const emptyBox = "grid justify-items-center gap-3 rounded-lg border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500";
 
-export type ModelRoutingController = {
-  actorKey: string;
-  profile: UserModelRoutingResponse | null;
-  /** Default-layer drafts. */
-  routes: DraftModelRoute[];
-  /** Agent-layer drafts; null when the Router has no Agent layers. */
-  agentLayers: DraftAgentLayer[] | null;
-  loading: boolean;
-  busy: boolean;
-  error: string;
-  refreshError: string;
-  conflict: boolean;
-  dirty: boolean;
-  rawToken: string;
-  token: UserApiTokenStatus | null;
-  showToken: boolean;
-  setShowToken: React.Dispatch<React.SetStateAction<boolean>>;
-  load: () => Promise<void>;
-  discardChanges: () => Promise<boolean>;
-  /** Restores the saved routing in every layer. */
-  revert: () => Promise<boolean>;
-  refresh: () => Promise<void>;
-  save: () => Promise<void>;
-  resetToken: () => Promise<boolean>;
-  addRouteForShare: (shareId: string) => ModelRoutingApp | undefined;
-  /** Every editing call targets the default layer unless `layer` says otherwise. */
-  addExactRoute: (appType: ModelRoutingApp, shareId?: string, layer?: ModelRoutingLayer) => void;
-  /** Returns whether the draft accepted the new queue. */
-  setPassthroughTargets: (appType: ModelRoutingApp, shareIds: string[], options?: ModelRoutingCommandOptions) => boolean;
-  removeRoute: (clientId: string, layer?: ModelRoutingLayer) => void;
-  /** `focus: false` leaves focus with the caller, e.g. the Transfer list that
-   * already keeps it on the moved row or its own arrow buttons. */
-  command: (command: ModelRouteCommand, options?: ModelRoutingCommandOptions) => ModelRouteCommandResult | undefined;
-};
-export type ModelRoutingCommandOptions = { focus?: boolean; layer?: ModelRoutingLayer };
-
-export function useModelRoutingController(active: boolean, viewerKey: string): ModelRoutingController {
-  const { t } = useLocaleText();
-  const loginContext = useLoginContextKey();
-  const session = React.useMemo(() => new ModelRoutingSession({
-    getRouting: getUserModelRouting, getToken: getUserApiToken,
-    replaceRouting: replaceUserModelRouting, resetToken: resetUserApiToken,
-  }), [viewerKey, loginContext]);
-  const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-
+/** `#requests` keeps the request log reachable by link and across reloads. */
+function useGatewayView() {
+  const [view, setView] = React.useState<View>("routes");
   React.useEffect(() => {
-    session.start();
-    return () => session.stop();
-  }, [session]);
-
-  React.useEffect(() => {
-    if (!active) { session.suspend(); return; }
-    const resume = () => {
-      if (document.visibilityState === "visible") void session.resume();
-      else session.suspend();
-    };
-    resume();
-    const refresh = () => {
-      if (document.visibilityState === "visible") void session.refresh();
-    };
-    const timer = window.setInterval(refresh, 15_000);
-    document.addEventListener("visibilitychange", resume);
-    window.addEventListener("focus", resume);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("focus", resume);
-      session.suspend();
-    };
-  }, [active, session]);
-
-  const dirty = routingDraftIsDirty(state);
-  React.useEffect(() => {
-    if (!dirty) return;
-    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [dirty]);
-
-  const runCommand = React.useCallback((command: ModelRouteCommand, options?: ModelRoutingCommandOptions) => {
-    const result = session.command(command, options?.layer);
-    if (result?.changed && result.focus && command.kind !== "set_model" && options?.focus !== false) {
-      const focus = result.focus;
-      const applyFocus = (retry = true) => {
-        const section = document.getElementById(modelRouteEditorId(focus.clientId));
-        if (!section && focus.control !== "add" && retry) {
-          requestAnimationFrame(() => applyFocus(false));
-          return;
-        }
-        const target = section && Array.from(section.querySelectorAll<HTMLElement>("[data-model-route-target]"))
-          .find(node => node.dataset.modelRouteTarget === focus.shareId);
-        const node = focus.control === "add" ? document.querySelector<HTMLElement>("[data-add-model-route]")
-          : focus.control === "model" ? section?.querySelector<HTMLElement>("input") || section
-          : target || section;
-        node?.focus();
-      };
-      requestAnimationFrame(() => applyFocus());
-    }
-    return result;
-  }, [session]);
-  const addExactRoute = React.useCallback((appType: ModelRoutingApp, shareId?: string, layer?: ModelRoutingLayer) => {
-    runCommand({ kind: "add_exact", clientId: `new:${crypto.randomUUID()}`, appType, shareId }, layer ? { layer } : undefined);
-  }, [session, runCommand]);
-  const addRouteForShare = React.useCallback((shareId: string) => {
-    const share = session.getSnapshot().profile?.eligibleShares.find(item => item.shareId === shareId);
-    if (!share) return;
-    const app = preferredModelRoutingApp(share);
-    addExactRoute(app, shareId);
-    return app;
-  }, [addExactRoute, session]);
-  const setPassthroughTargets = React.useCallback((app: ModelRoutingApp, ids: string[], options?: ModelRoutingCommandOptions) =>
-    !!runCommand({ kind: "set_default_targets", appType: app, clientId: `new:${crypto.randomUUID()}`, shareIds: ids }, options)?.changed,
-  [runCommand]);
-  const removeRoute = React.useCallback((clientId: string, layer?: ModelRoutingLayer) => {
-    runCommand({ kind: "remove_rule", clientId }, layer ? { layer } : undefined);
-  }, [runCommand]);
-
-  const validationKeys: Record<NonNullable<typeof state.validation>, MessageKey> = {
-    required: "modelHub.validationRequired", duplicate: "modelHub.validationDuplicate",
-    too_many: "modelHub.validationTooMany", pattern: "modelHub.validationPattern",
-    too_many_candidates: "modelHub.validationTooManyCandidates",
-    duplicate_candidate: "modelHub.validationDuplicateCandidate",
-    target_unavailable: "modelHub.targetUnavailable",
-    too_many_total: "modelHub.agent.validation.tooManyTotal",
-  };
-  // Agent-layer errors are translated; every other Router error keeps its text.
-  const errorKey = state.errorInfo ? modelRoutingErrorMessageKey(state.errorInfo.code, state.errorInfo.details) : null;
-  const errorAgent = state.errorInfo?.details?.agentKey;
-  const translatedError = errorKey ? t(errorKey, {
-    agent: isAgentKey(errorAgent) ? AGENT_DISPLAY_NAMES[errorAgent] : typeof errorAgent === "string" ? errorAgent : "",
-    limit: typeof state.errorInfo?.details?.limit === "number" ? state.errorInfo.details.limit : 100,
-  }) : "";
-  const validationLayer = state.agentLayers && state.validationLayer && state.validationLayer !== DEFAULT_MODEL_ROUTING_LAYER
-    ? state.validationLayer : null;
-  const validationMessage = state.validation ? t(validationKeys[state.validation]) : "";
-  return {
-    ...state,
-    actorKey: JSON.stringify([viewerKey, loginContext]),
-    error: translatedError || state.error || (validationMessage && validationLayer
-      ? t("modelHub.agent.validation.inLayer", { layer: AGENT_DISPLAY_NAMES[validationLayer], message: validationMessage }) : validationMessage)
-      || (state.commandError ? t(`modelHub.command.${state.commandError}` as MessageKey) : ""),
-    dirty: routingDraftIsDirty(state),
-    setShowToken: session.setShowToken,
-    load: async () => { await session.load(); },
-    discardChanges: () => session.load(true),
-    revert: session.revert,
-    refresh: session.refresh,
-    save: session.save,
-    resetToken: session.resetToken,
-    addExactRoute, addRouteForShare, setPassthroughTargets, removeRoute,
-    command: runCommand,
-  };
+    const read = () => setView(window.location.hash === "#requests" ? "requests" : "routes");
+    read();
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+  const show = React.useCallback((next: View) => {
+    setView(next);
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, "", `${pathname}${search}${next === "requests" ? "#requests" : ""}`);
+  }, []);
+  return [view, show] as const;
 }
 
-function protocolStatusLabel(
-  mode: ModelRoutingProtocolMode,
-  exactCount: number,
-  t: ReturnType<typeof useLocaleText>["t"],
-  candidateCount = 0,
-) {
-  const base =
-    mode === "exact" || mode === "mixed"
-      ? t(PROTOCOL_STATUS_KEYS[mode], { count: exactCount })
-      : t(PROTOCOL_STATUS_KEYS[mode]);
-  if (candidateCount > 0) {
-    return `${base} · ${t("modelHub.candidates", { count: candidateCount })}`;
-  }
-  return base;
-}
-
-export function ModelHubPanel({
-  controller,
-  focusRequest = 0,
-  focusProtocol = null,
-}: {
+export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = null }: {
   controller: ModelRoutingController;
   /** Bumped by each deep link so the same protocol can be focused again. */
   focusRequest?: number;
   focusProtocol?: ModelRoutingProtocol | null;
 }) {
   const { locale, t } = useLocaleText();
-  const [resetConfirmOpen, setResetConfirmOpen] = React.useState(false);
-  const [reloadConfirmOpen, setReloadConfirmOpen] = React.useState(false);
-  const [persistedProtocol, setPersistedProtocol, protocolHydrated] = usePersistentState<ModelRoutingProtocol | null>(
-    "tokenswitch_router_model_hub_protocol_v1",
-    null,
-  );
-  const [persistedLayer, setPersistedLayer, layerHydrated] = usePersistentState<ModelRoutingLayer>(
-    "tokenswitch_router_model_hub_layer_v1",
-    DEFAULT_MODEL_ROUTING_LAYER,
-  );
-  const [selectedProtocol, setActiveProtocolState] = React.useState<ModelRoutingProtocol>("codex");
-  const [selectedLayer, setSelectedLayerState] = React.useState<ModelRoutingLayer>(DEFAULT_MODEL_ROUTING_LAYER);
-  const [testModels, setTestModels] = React.useState<Record<ModelRoutingProtocol, string>>({
-    claude: "",
-    codex: "",
-    gemini: "",
-  });
-  const [testOpen, setTestOpen] = React.useState(false);
-  const protocolInitializedRef = React.useRef(false);
-  const lastFocusRequestRef = React.useRef<{ protocol: ModelRoutingProtocol; request: number } | null>(null);
+  const { profile, routes, agentLayers } = controller;
+  const [view, showView] = useGatewayView();
+  const [savedProtocol, setSavedProtocol] = usePersistentState<ModelRoutingProtocol | null>("tokenswitch_router_model_hub_protocol_v1", null);
+  const [savedLayer, setSavedLayer] = usePersistentState<ModelRoutingLayer>("tokenswitch_router_model_hub_layer_v1", DEFAULT_MODEL_ROUTING_LAYER);
+  /** Phones show either the tool list or one tool. */
+  const [detail, setDetail] = React.useState(false);
+  const [openRules, setOpenRules] = React.useState<Record<string, boolean>>({});
+  /** A rule the save bar led to; its problem shows even while the name is empty. */
+  const [flagged, setFlagged] = React.useState("");
+  const [drawer, setDrawer] = React.useState<"connect" | "test" | null>(null);
+  const [confirm, setConfirm] = React.useState<"reset" | "reload" | null>(null);
+  const [testModels, setTestModels] = React.useState<Record<string, string>>({});
+  /** Own rules a tool had before it went back to the default ones. */
+  const ownRules = React.useRef(new Map<string, DraftModelRoute[]>());
 
-  // Wrap setters to also persist user choices. One-shot overrides (the
-  // focusProtocol deep link) call the raw state setters so they do not
-  // overwrite the stored preference.
-  const setActiveProtocol = React.useCallback(
-    (value: ModelRoutingProtocol) => {
-      setActiveProtocolState(value);
-      setPersistedProtocol(value);
-    },
-    [setPersistedProtocol],
-  );
-  const setActiveLayer = React.useCallback(
-    (value: ModelRoutingLayer) => {
-      setSelectedLayerState(value);
-      setPersistedLayer(value);
-    },
-    [setPersistedLayer],
-  );
-  const layerHydratedRef = React.useRef(false);
+  const draft = React.useMemo<RoutingDraft>(() => ({ routes, agentLayers }), [routes, agentLayers]);
+  const saved = React.useMemo<RoutingDraft>(() => ({
+    routes: profile ? routingDrafts(profile) : [], agentLayers: profile ? draftAgentLayers(profile) : null,
+  }), [profile]);
+  // Agent layers exist only when the Router returned them; without them the
+  // page is the default rules alone.
+  const layered = !!agentLayers && !!profile?.agentLayers;
+  const layers = React.useMemo<ModelRoutingLayer[]>(() => layered ? supportedRoutingLayers(agentLayers) : [DEFAULT_MODEL_ROUTING_LAYER], [layered, agentLayers]);
+  const layer = isModelRoutingLayer(savedLayer) && layers.includes(savedLayer) ? savedLayer : DEFAULT_MODEL_ROUTING_LAYER;
+  const agentKey = layer === DEFAULT_MODEL_ROUTING_LAYER ? null : layer;
+  const protocols = visibleLayerProtocols(draft, layer);
+  const wanted = isProtocol(savedProtocol) ? savedProtocol : profile ? defaultModelRoutingProtocol(routes, profile.eligibleShares) : "codex";
+  const app = protocols.includes(wanted) ? wanted : protocols[0];
+  const protocolLabel = (value: ModelRoutingApp) => isProtocol(value) ? t(PROTOCOL_KEYS[value]) : value;
+
+  // A deep link adds a default rule, so show where it went.
   React.useEffect(() => {
-    if (!layerHydrated || layerHydratedRef.current) return;
-    layerHydratedRef.current = true;
-    if (isModelRoutingLayer(persistedLayer)) setSelectedLayerState(persistedLayer);
-  }, [layerHydrated, persistedLayer]);
+    if (!focusRequest || !focusProtocol) return;
+    setSavedLayer(DEFAULT_MODEL_ROUTING_LAYER);
+    setSavedProtocol(focusProtocol);
+    setDetail(true);
+    showView("routes");
+  }, [focusRequest, focusProtocol, setSavedLayer, setSavedProtocol, showView]);
 
-  // Restore persisted protocol before the default-protocol effect runs.
-  React.useEffect(() => {
-    if (!protocolHydrated || protocolInitializedRef.current) return;
-    if (persistedProtocol && MODEL_ROUTING_PROTOCOLS.includes(persistedProtocol)) setActiveProtocolState(persistedProtocol);
-  }, [protocolHydrated, persistedProtocol]);
+  const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
+  const events = traffic.events;
+  const requestStats = React.useMemo(() => {
+    const stats: Partial<Record<ModelRoutingLayer, ToolRequestStats>> = {};
+    for (const event of events) {
+      const entry = stats[requestTool(event) || DEFAULT_MODEL_ROUTING_LAYER] ??= { count: 0, live: false };
+      entry.count++;
+      entry.live ||= !trafficEnded(event);
+    }
+    return stats;
+  }, [events]);
+  const troubled = React.useMemo(() => events.filter(requestHadFailure).length, [events]);
 
-  const profile = controller.profile;
-  // Agent layers exist only when the Router returned them (plan §7.2); without
-  // them the hub is the single default layer it has always been.
-  const layered = !!controller.agentLayers && !!profile?.agentLayers;
-  const activeLayer: ModelRoutingLayer = layered && controller.agentLayers?.some(layer => layer.agentKey === selectedLayer)
-    ? selectedLayer : DEFAULT_MODEL_ROUTING_LAYER;
-  const activeAgent: AgentKey | null = activeLayer === DEFAULT_MODEL_ROUTING_LAYER ? null : activeLayer;
-  const agentLayer = activeAgent ? controller.agentLayers?.find(layer => layer.agentKey === activeAgent) || null : null;
-  const layerRoutes = React.useMemo(
-    () => layerModelRoutes(controller.routes, controller.agentLayers, activeLayer),
-    [controller.routes, controller.agentLayers, activeLayer],
-  );
-  // An Agent layer offers the protocols that Agent speaks, plus any protocol
-  // that already holds rules so they stay reachable.
-  const visibleProtocols = React.useMemo<readonly ModelRoutingProtocol[]>(() => {
-    if (activeLayer === DEFAULT_MODEL_ROUTING_LAYER) return MODEL_ROUTING_PROTOCOLS;
-    const own = layerProtocols(activeLayer);
-    return [...own, ...MODEL_ROUTING_PROTOCOLS.filter(app => !own.includes(app) && layerRoutes.some(route => route.appType === app))];
-  }, [activeLayer, layerRoutes]);
-  const activeProtocol = visibleProtocols.includes(selectedProtocol) ? selectedProtocol : visibleProtocols[0];
-  const defaultSlots = React.useMemo(
-    () => groupModelRoutesByProtocol(controller.routes),
-    [controller.routes],
-  );
-  const slots = React.useMemo(
-    () => activeLayer === DEFAULT_MODEL_ROUTING_LAYER ? defaultSlots : groupModelRoutesByProtocol(layerRoutes),
-    [activeLayer, defaultSlots, layerRoutes],
-  );
-  const tabSlots = activeLayer === DEFAULT_MODEL_ROUTING_LAYER ? slots
-    : visibleProtocols.flatMap(app => slots.filter(slot => slot.appType === app));
-  const activeSlot = slots.find((slot) => slot.appType === activeProtocol) || slots[1];
-  const savedDrafts = React.useMemo(() => profile ? routingDrafts(profile) : [], [profile]);
-  const savedAgentLayers = React.useMemo(() => profile ? draftAgentLayers(profile) : null, [profile]);
-  const changes = React.useMemo<ModelRoutingLayerChange[]>(() => layered
-    ? diffModelRoutingLayers({ routes: savedDrafts, agentLayers: savedAgentLayers }, { routes: controller.routes, agentLayers: controller.agentLayers })
-    : diffModelRoutes(savedDrafts, controller.routes).map(change => ({
-      layer: DEFAULT_MODEL_ROUTING_LAYER, key: change.changeId, type: "route" as const, change,
-    })), [layered, savedDrafts, savedAgentLayers, controller.routes, controller.agentLayers]);
-  /** Editor calls carry the layer only when the Router has layers. */
-  const inLayer = (options?: { focus?: boolean }): ModelRoutingCommandOptions | undefined =>
-    layered ? { ...options, layer: activeLayer } : options;
-  const editLayer = layered ? activeLayer : undefined;
+  const busy = controller.busy || controller.loading;
+  const edits = React.useMemo(() => routingEdits(saved, draft), [saved, draft]);
+  const problem = React.useMemo(() => firstRoutingProblem(draft), [draft]);
+  const outlets = (target: ModelRoutingLayer) => visibleLayerProtocols(draft, target).map(item => protocolOutlet(profile, draft, target, item));
+  const outlet = protocolOutlet(profile, draft, layer, app);
+  const layerRoutes = layerModelRoutes(routes, agentLayers, layer);
+  const full = layerRoutes.length >= MAX_USER_MODEL_ROUTES || totalModelRouteCount(routes, agentLayers) >= MAX_TOTAL_MODEL_ROUTES;
+  const suggested = suggestedRouteTargets(profile, app);
+  const editLayer = layered ? { layer } : {};
   const maskedToken = controller.rawToken
-    ? `${controller.rawToken.slice(0, 8)}${"*".repeat(16)}${controller.rawToken.slice(-4)}`
-    : controller.token?.prefix
-      ? `${controller.token.prefix}${"*".repeat(16)}`
-      : "-";
-  const testModel = testModels[activeProtocol] || "";
+    ? `${controller.rawToken.slice(0, 8)}${"•".repeat(8)}${controller.rawToken.slice(-4)}`
+    : controller.token?.prefix ? `${controller.token.prefix}${"•".repeat(8)}` : "-";
+  const nameOf = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), id);
 
-  React.useEffect(() => {
-    if (focusProtocol && (lastFocusRequestRef.current?.protocol !== focusProtocol || lastFocusRequestRef.current.request !== focusRequest)) {
-      // Deep links add default-layer rules, so show that layer.
-      setSelectedLayerState(DEFAULT_MODEL_ROUTING_LAYER);
-      setActiveProtocolState(focusProtocol);
-      lastFocusRequestRef.current = { protocol: focusProtocol, request: focusRequest };
-      protocolInitializedRef.current = true;
-      return;
-    }
-    if (!profile || protocolInitializedRef.current || !protocolHydrated) return;
-    // No one-shot override: honor the persisted tab if the user picked one
-    // before, otherwise fall back to the computed default.
-    setActiveProtocolState(persistedProtocol && MODEL_ROUTING_PROTOCOLS.includes(persistedProtocol)
-      ? persistedProtocol : defaultModelRoutingProtocol(controller.routes, profile.eligibleShares));
-    protocolInitializedRef.current = true;
-  }, [controller.routes, focusProtocol, focusRequest, profile, protocolHydrated, persistedProtocol]);
-
-  React.useEffect(() => {
-    if (!profile) {
-      protocolInitializedRef.current = false;
-      return;
-    }
-    const saved = groupModelRoutesByProtocol(routingDrafts(profile));
-    const draft = groupModelRoutesByProtocol(controller.routes);
-    const layer = layerRoutes === controller.routes ? [] : groupModelRoutesByProtocol(layerRoutes);
-    setTestModels((current) => {
-      const next = { ...current };
-      for (const slot of [...saved, ...draft, ...layer]) {
-        if (!next[slot.appType]) next[slot.appType] = defaultTestModelForProtocol(slot);
-      }
-      return next;
-    });
-  }, [controller.routes, layerRoutes, profile]);
-
-  const copy = React.useCallback(async (_kind: "endpoint" | "token" | "curl" | "snippet", value: string) => {
+  const copy = async (value: string) => {
     if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
@@ -430,267 +147,303 @@ export function ModelHubPanel({
     } catch {
       toast.danger(t("common.copyFailed"));
     }
-  }, [t]);
-
-  // Plan P5-1: polled while the gateway page shows a profile; a new viewer starts empty.
-  const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
-  const trafficFor = (routeId?: string) => trafficStatus === "ready" && routeId && !routeId.startsWith("new:")
-    ? routeShareTraffic(traffic.events, routeId, Date.now()) : undefined;
-  const cooldownsFor = (routeId?: string) => routeId
-    ? profile?.routeCooldowns?.filter(item => item.routeId === routeId) : undefined;
-  const recentByAgent = React.useMemo(
-    () => layered && trafficStatus === "ready" ? agentTrafficCounts(traffic.events) : {},
-    [layered, trafficStatus, traffic.events],
-  );
-  // Opens a read-only inherited rule where it lives: the default layer.
-  const openDefaultRoute = (route: DraftModelRoute) => {
-    setActiveLayer(DEFAULT_MODEL_ROUTING_LAYER);
-    if (MODEL_ROUTING_PROTOCOLS.includes(route.appType as ModelRoutingProtocol)) setActiveProtocol(route.appType as ModelRoutingProtocol);
-    const focus = (retry: boolean) => {
-      const node = document.getElementById(modelRouteEditorId(route.clientId));
-      if (node) node.focus();
-      else if (retry) requestAnimationFrame(() => focus(false));
+  };
+  const selectTool = (next: ModelRoutingLayer) => {
+    setSavedLayer(next);
+    setDetail(true);
+    // On phones the tool replaces the list, so start at its top.
+    if (!detail && window.matchMedia("(max-width: 47.99rem)").matches) window.scrollTo(0, 0);
+  };
+  const openRule = (target: ModelRoutingLayer, protocol: ModelRoutingApp, clientId: string) => {
+    setSavedLayer(target);
+    if (isProtocol(protocol)) setSavedProtocol(protocol);
+    setOpenRules(current => ({ ...current, [clientId]: true }));
+    setDetail(true);
+    showView("routes");
+    const focus = (tries: number) => {
+      const node = document.getElementById(modelRouteEditorId(clientId));
+      if (!node) { if (tries) requestAnimationFrame(() => focus(tries - 1)); return; }
+      node.scrollIntoView({ block: "center" });
+      node.focus({ preventScroll: true });
     };
-    requestAnimationFrame(() => focus(true));
+    requestAnimationFrame(() => focus(3));
+  };
+  const followDefault = () => {
+    ownRules.current.set(`${layer}:${app}`, layerRoutes.filter(route => route.appType === app));
+    controller.replaceProtocol(app, [], layer);
+  };
+  const useOwnRules = () => {
+    const before = ownRules.current.get(`${layer}:${app}`)
+      || layerModelRoutes(saved.routes, saved.agentLayers, layer).filter(route => route.appType === app);
+    if (before.length && controller.replaceProtocol(app, before, layer)) { toast.success(t("gateway.source.restored")); return; }
+    const copied = copyRulesForLayer(outlet.rules, profile?.eligibleShares || [], newRuleId);
+    if (copied.length ? controller.replaceProtocol(app, copied, layer) : suggested.length && controller.setPassthroughTargets(app, suggested, { layer, focus: false })) {
+      if (copied.length) toast.success(t("gateway.source.copied"));
+    } else toast.danger(t("gateway.source.nothingToCopy"));
+  };
+  const createDefaults = () => {
+    for (const item of MODEL_ROUTING_PROTOCOLS) {
+      const ids = suggestedRouteTargets(profile, item);
+      if (ids.length) controller.setPassthroughTargets(item, ids, { focus: false });
+    }
+  };
+  const undo = (edit: RoutingEdit) => {
+    if (edit.kind !== "rule") {
+      controller.replaceProtocol(edit.app, layerModelRoutes(saved.routes, saved.agentLayers, edit.layer).filter(route => route.appType === edit.app), edit.layer);
+      return;
+    }
+    controller.command({
+      kind: "restore_change", changeId: edit.change!.changeId, baseRevision: profile!.revision,
+      draftFingerprint: modelRoutesDraftFingerprint(layerModelRoutes(routes, agentLayers, edit.layer)),
+    }, { focus: false, ...(layered ? { layer: edit.layer } : {}) });
+  };
+  const save = async () => {
+    if (await controller.save()) { setFlagged(""); toast.success(t("gateway.save.saved")); }
   };
 
-  if (controller.loading && !profile) {
-    return (
-      <section id="model-hub" className="flex min-h-32 items-center justify-center rounded-2xl border border-border bg-card px-4 py-6 text-sm text-muted-foreground">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden />
-        {t("common.loading")}
-      </section>
-    );
+  if (!profile) {
+    return <section id="model-hub" className="grid min-h-40 place-items-center rounded-xl border border-slate-200 bg-white px-4 py-8 text-sm text-slate-500">
+      {controller.error && !controller.loading ? <div className="grid justify-items-center gap-3 text-center">
+        <p role="alert" className="text-rose-700">{controller.error}</p>
+        <Button size="sm" variant="outline" className="h-9" onPress={() => void controller.load()}>{t("common.reload")}</Button>
+      </div> : <span className="inline-flex items-center gap-2"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}</span>}
+    </section>;
   }
 
-  const mode = activeSlot ? protocolSlotMode(activeSlot) : "empty";
-  const shares = sharesForProtocol(profile?.eligibleShares || [], activeProtocol);
-  const totalRoutes = layered ? totalModelRouteCount(controller.routes, controller.agentLayers) : controller.routes.length;
-  const layerFull = layerRoutes.length >= MAX_USER_MODEL_ROUTES;
-  const addBlocked = layerFull || (layered && totalRoutes >= MAX_TOTAL_MODEL_ROUTES);
-  const addBlockedMessage = layerFull ? t("modelHub.validationTooMany") : t("modelHub.agent.validation.tooManyTotal");
-  const inherited = activeAgent ? inheritedRoutes(controller.routes, controller.agentLayers, activeAgent, activeProtocol) : [];
-  const layerLabel = layered ? modelHubLayerName(activeLayer, t) : undefined;
+  const inherited = outlet.inherited;
+  // The default rules serve every tool; under one tool only its requests count.
+  const ownEvents = inherited ? events.filter(event => requestTool(event) === layer) : events;
+  const exact = outlet.rules.filter(rule => rule !== outlet.wildcard);
+  const ruleCard = (rule: DraftModelRoute) => {
+    const fallback = rule === outlet.wildcard;
+    const model = rule.requestedModel.trim();
+    const wrong = inherited ? null : ruleProblem(rule, layerRoutes);
+    // An untouched new rule is not an error yet.
+    const shown = wrong && (model || flagged === rule.clientId) ? wrong : null;
+    const live = trafficStatus === "ready" ? ownEvents.filter(event => event.routeId === rule.clientId) : [];
+    const answering = new Set(live.filter(event => !trafficEnded(event)).flatMap(event => {
+      const last = event.attempts.at(-1);
+      return last?.outcome === "response" ? [last.targetShareId] : [];
+    }));
+    const open = openRules[rule.clientId] ?? (fallback || outlet.rules.length === 1 || rule.clientId.startsWith("new:") || !!shown);
+    const act = (action: QueueAction) => !!controller.command({ ...action, clientId: rule.clientId }, { focus: false, ...editLayer })?.changed;
+    const ids = sharesForProtocol(profile.eligibleShares, app).map(share => share.shareId);
+    const targets = routeTargetViews(profile, rule);
+    return <ModelHubRuleEditor key={rule.clientId} route={rule} fallback={fallback} appLabel={protocolLabel(app)} targets={targets}
+      open={open} onToggle={() => setOpenRules(current => ({ ...current, [rule.clientId]: !open }))}
+      readOnly={inherited} disabled={busy} problem={shown}
+      traffic={live.length ? routeShareTraffic(live, rule.clientId, Date.now()) : undefined} answering={answering}
+      suggestions={fallback || inherited ? [] : requestedModelSuggestions(events, draft, app, layerRoutes.filter(other => other.appType === app).map(other => other.requestedModel))}
+      addShare={<ModelHubAddShare isDisabled={busy} app={app} model={model} keepLast={fallback} onAction={act} selected={modelRouteTargets(rule)}
+        options={ids.length ? routeTargetViews(profile, { ...rule, targetShareId: ids[0], candidates: ids.slice(1) }) : []} />}
+      onAction={act}
+      onStrategy={strategy => controller.command({ kind: "set_strategy", clientId: rule.clientId, strategy }, { focus: false, ...editLayer })}
+      // A lone `*` is the "all other models" rule, which has its own card.
+      onModel={value => { if (!isWildcardModel(value)) controller.command({ kind: "set_model", clientId: rule.clientId, value }, { focus: false, ...editLayer }); }}
+      onRemove={() => controller.removeRoute(rule.clientId, layered ? layer : undefined)} locale={locale} t={t} />;
+  };
 
-  const busy = controller.busy || controller.loading;
-  const iconAction = "inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-secondary hover:text-foreground disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring pointer-coarse:size-11";
-  const field = "flex h-9 min-w-0 items-center gap-1 rounded-md border border-slate-200 bg-white pl-2.5 pr-0.5 shadow-sm pointer-coarse:h-12";
-  const fieldLabel = "flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500";
+  const noShares = !profile.eligibleShares.length;
+  const nothingYet = !routes.length && !agentKey;
+  const detection = profile.agentDetection?.mode || null;
+  const modelIdeas = requestedModelSuggestions(agentKey ? events.filter(event => requestTool(event) === agentKey) : events, draft, app, [], 4);
+  const testKey = `${layer}:${app}`;
+  const testModel = testModels[testKey] ?? modelIdeas[0] ?? "";
 
-  return (
-    <section id="model-hub" className="grid min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-card shadow-sm">
-      {/* Connection strip: the one endpoint and key every client points at, plus the page actions. */}
-      <div className="grid min-w-0 gap-3 px-4 py-4 sm:px-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] lg:items-end">
-        <div className="grid min-w-0 gap-1.5">
-          <span className={fieldLabel}>{t("modelHub.endpoint")}</span>
-          <div className={field}>
-            <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground" title={profile?.apiBaseUrl}>{profile?.apiBaseUrl || "-"}</code>
-            <button type="button" className={iconAction} title={t("common.copy")} aria-label={t("common.copy")} onClick={() => void copy("endpoint", profile?.apiBaseUrl || "")}>
-              <Copy className="size-3.5" aria-hidden />
-            </button>
-          </div>
+  const editor = (
+    <div className={cn("grid min-w-0 content-start gap-[1.125rem] p-5 max-sm:p-3.5", layers.length > 1 && !detail && "max-md:hidden")}>
+      <header className="flex min-w-0 flex-wrap items-center gap-3">
+        {layers.length > 1 ? <button type="button" onClick={() => setDetail(false)} aria-label={t("gateway.tools.back")}
+          className={cn("inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 md:hidden", focusRing)}>
+          <ChevronLeft className="size-5" aria-hidden />
+        </button> : null}
+        <ModelHubLayerLogo layer={layer} />
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate text-lg font-semibold leading-snug tracking-[-0.01em] text-slate-900">{modelHubLayerName(layer, t)}</h2>
+          <p className="text-[13px] leading-5 text-slate-600"><OutletSentence outlet={outlet} t={t} /></p>
         </div>
-        <div className="grid min-w-0 gap-1.5">
-          <span className={fieldLabel}><KeyRound className="size-3.5" aria-hidden />{t("modelHub.apiKey")}</span>
-          <div className={field}>
-            <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{controller.showToken && controller.rawToken ? controller.rawToken : maskedToken}</code>
-            <button type="button" disabled={!controller.rawToken} className={iconAction} title={controller.showToken ? t("account.apiKeys.hideToken") : t("account.apiKeys.showToken")} aria-label={controller.showToken ? t("account.apiKeys.hideToken") : t("account.apiKeys.showToken")} onClick={() => controller.setShowToken(value => !value)}>
-              {controller.showToken ? <EyeOff className="size-3.5" aria-hidden /> : <Eye className="size-3.5" aria-hidden />}
-            </button>
-            <button type="button" disabled={!controller.rawToken} className={iconAction} title={t("common.copy")} aria-label={t("common.copy")} onClick={() => void copy("token", controller.rawToken)}>
-              <Copy className="size-3.5" aria-hidden />
-            </button>
-            <button type="button" disabled={busy || !profile} className={cn(iconAction, "text-rose-600 hover:bg-rose-50 hover:text-rose-700")} title={t("account.apiKeys.reset")} aria-label={t("account.apiKeys.reset")} onClick={() => setResetConfirmOpen(true)}>
-              <RotateCcw className="size-3.5" aria-hidden />
-            </button>
-          </div>
+        <div className="flex gap-2 max-sm:w-full max-sm:[&>*]:flex-1">
+          {agentKey ? <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("connect")}>
+            <Plug className="size-4" aria-hidden />{t("gateway.connect.open")}</Button> : null}
+          <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("test")}>
+            <Play className="size-4" aria-hidden />{t("gateway.test.open")}</Button>
         </div>
-        <div className="flex items-center justify-end gap-2">
-          <Button size="sm" variant="outline" isIconOnly className="h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11" isDisabled={busy}
-            aria-label={t("common.reload")} onClick={() => void controller.load()}>
-            <RefreshCw className={cn("size-4", controller.loading && "animate-spin")} aria-hidden />
-          </Button>
-          {controller.dirty ? (
-            <Button variant="outline" size="sm" className="h-9 pointer-coarse:h-11" isDisabled={busy} onClick={() => void controller.revert()}>
-              <Undo2 className="size-4" aria-hidden />
-              {t("common.revert")}
-            </Button>
-          ) : null}
-          <Button variant={controller.dirty ? "primary" : "outline"} size="sm" className="h-9 pointer-coarse:h-11"
-            isDisabled={!controller.dirty || busy || controller.conflict} onClick={() => void controller.save()}>
-            {controller.busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Save className="size-4" aria-hidden />}
-            {t("common.save")}
-            {changes.length ? <span className="rounded-full bg-slate-100 px-1.5 text-[11px] tabular-nums text-slate-600">{changes.length}</span> : null}
-          </Button>
-        </div>
-      </div>
+      </header>
 
-      {controller.error || controller.conflict || controller.refreshError || changes.length ? (
-        <div className="grid min-w-0 gap-2 border-t border-border px-4 py-3 sm:px-5">
-          {controller.error ? (
-            <div className="rounded-lg border-l-2 border-rose-500 bg-rose-50 px-3 py-2 text-sm text-rose-700" role="alert">{controller.error}</div>
-          ) : null}
-          {controller.conflict ? (
-            <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              <span>{t("modelHub.remoteChanged")}</span>
-              <Button size="sm" variant="outline" isDisabled={busy} onClick={() => setReloadConfirmOpen(true)}>{t("common.reload")}</Button>
-            </div>
-          ) : null}
-          {controller.refreshError ? <p role="status" className="text-xs text-muted-foreground">{t("modelHub.refreshFailed")}</p> : null}
-          {changes.length ? <details className="group min-w-0 rounded-lg border border-primary/20 bg-primary/[0.03] px-3 text-xs">
-            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-              <span className="size-1.5 rounded-full bg-primary" aria-hidden />
-              {t("modelHub.changes.title", { count: changes.length })}
-              <ChevronDown className="ml-auto size-4 text-muted-foreground transition-transform duration-200 group-open:rotate-180" aria-hidden />
-            </summary>
-            <ul className="grid gap-1 pb-2">{changes.map(item => <li key={item.key} className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-primary/10 pt-1">
-              <span className="min-w-0 break-words text-muted-foreground [overflow-wrap:anywhere]">
-                {layered ? <>{modelHubLayerName(item.layer, t)} · </> : null}
-                <span className="font-medium text-foreground">{t(`modelHub.changes.${item.change.kind}`)}</span> · {protocolLabel((item.change.after || item.change.before)!.appType, t)} · <span className="font-mono">{(item.change.after || item.change.before)?.requestedModel || "—"}</span>
-              </span>
-              <Button size="sm" variant="ghost" className="min-h-11 whitespace-nowrap" isDisabled={busy || controller.conflict}
-                onClick={() => controller.command({ kind: "restore_change", changeId: item.change.changeId, baseRevision: profile!.revision,
-                  draftFingerprint: modelRoutesDraftFingerprint(layerModelRoutes(controller.routes, controller.agentLayers, item.layer)) },
-                layered ? { layer: item.layer } : undefined)}>{t("modelHub.changes.restore")}</Button>
-            </li>)}</ul>
-          </details> : null}
-        </div>
-      ) : null}
+      {agentKey && detection && detection !== "route" ? <p role="note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
+        {t(detection === "off" ? "modelHub.agent.detection.off" : "modelHub.agent.detection.observe")}</p> : null}
 
-      <div className="grid min-w-0 gap-6 border-t border-border px-4 py-5 sm:px-5">
-        {layered ? <div className="grid min-w-0 gap-3">
-          <ModelHubLayerTabs value={activeLayer} onChange={setActiveLayer} defaultCount={controller.routes.length}
-            layers={controller.agentLayers || []} recent={recentByAgent} t={t} />
-          {agentLayer ? <ModelHubAgentToolbar layer={agentLayer}
-            protocols={layerProtocols(agentLayer.agentKey).map(app => t(PROTOCOL_TITLE_KEYS[app]))}
-            detectionMode={profile?.agentDetection?.mode || null} t={t} /> : null}
-        </div> : null}
-        <SegmentedControl
-          value={activeProtocol}
-          onChange={setActiveProtocol}
-          ariaLabel={t("modelHub.protocolTabs")}
-          fullWidth
-          size="lg"
-          items={tabSlots.map((slot) => {
-            const slotMode = protocolSlotMode(slot);
-            const slotAttention = protocolHasAttention(layerRoutes, profile?.eligibleShares || [], slot.appType);
-            const slotCandidates =
-              (slot.passthrough?.candidates?.length || 0) +
-              slot.exact.reduce((sum, route) => sum + (route.candidates?.length || 0), 0);
-            return {
-              id: slot.appType,
-              label: (
-                <span className="inline-flex min-w-0 items-center justify-center gap-1.5">
-                  <ShareAppLogo app={slot.appType} size={14} />
-                  <span className="truncate">{t(PROTOCOL_TITLE_KEYS[slot.appType])}</span>
-                  <span className={cn(
-                    "hidden rounded-full px-1.5 py-px text-[10px] font-medium sm:inline",
-                    slotAttention ? "bg-amber-100 text-amber-800" : slotMode === "empty" ? "text-slate-400" : "bg-primary/10 text-primary",
-                  )}>
-                    {slotAttention ? t("modelHub.status.attention") : protocolStatusLabel(slotMode, slot.exact.length, t, slotCandidates)}
-                  </span>
-                </span>
-              ),
-              title: `${t(PROTOCOL_TITLE_KEYS[slot.appType])} · ${slotAttention ? t("modelHub.status.attention") : protocolStatusLabel(slotMode, slot.exact.length, t)}`,
-              className: slotAttention ? "text-amber-700" : undefined,
-            };
+      {noShares && !layerRoutes.length ? <div className={emptyBox}>
+        <strong className="font-semibold text-slate-900">{t("gateway.noShare.title")}</strong>
+        <p className="max-w-md">{t("gateway.noShare.description")}</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <LinkButton href="/share-market/">{t("gateway.noShare.market")}</LinkButton>
+          <LinkButton href="/clients/?tab=mine" quiet>{t("gateway.noShare.client")}</LinkButton>
+        </div>
+      </div> : nothingYet ? <div className={emptyBox}>
+        <strong className="font-semibold text-slate-900">{t("gateway.start.title")}</strong>
+        <p className="max-w-md">{t("gateway.start.description")}</p>
+        <ul className="grid min-w-0 gap-2 text-left text-[13px] text-slate-700">
+          {MODEL_ROUTING_PROTOCOLS.map(item => ({ item, ids: suggestedRouteTargets(profile, item) })).filter(({ ids }) => ids.length).map(({ item, ids }) =>
+            <li key={item} className="grid min-w-0 grid-cols-[5.5rem_minmax(0,1fr)] gap-2">
+              <span className="text-slate-500">{protocolLabel(item)}</span>
+              <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{ids.map(nameOf).join(" › ")}</span>
+            </li>)}
+        </ul>
+        <Button variant="primary" size="sm" className="h-9 pointer-coarse:h-11" isDisabled={busy || !MODEL_ROUTING_PROTOCOLS.some(item => suggestedRouteTargets(profile, item).length)}
+          onPress={createDefaults}>{t("gateway.start.action")}</Button>
+        <p className="text-xs">{t("gateway.start.hint")}</p>
+      </div> : <>
+        {protocols.length > 1 ? <div role="tablist" aria-label={t("gateway.protocols")} className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {protocols.map(item => {
+            const on = item === app;
+            const state = protocolOutlet(profile, draft, layer, item);
+            const bad = state.wildcard && !state.ready;
+            return <button key={item} type="button" role="tab" aria-selected={on} className={chip(on)} onClick={() => setSavedProtocol(item)}>
+              <ShareAppLogo app={item} size={14} />{protocolLabel(item)}
+              {agentKey && !state.inherited ? <span className={cn("text-[11px] font-normal", on ? "text-sky-700" : "text-slate-500")}>{t("gateway.protocol.own")}</span> : null}
+              {bad ? <span className="model-route-dot bg-rose-500"><span className="sr-only">{t("gateway.tools.noneReady")}</span></span> : null}
+            </button>;
           })}
-        />
+        </div> : null}
 
-        {mode === "empty" && agentLayer ? (
-          <ModelHubLayerEmpty agentKey={agentLayer.agentKey} t={t} />
-        ) : mode === "empty" ? (
-          <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">{t("modelHub.emptyProtocol")}</p>
-        ) : null}
+        {agentKey ? <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <div role="group" aria-label={t("gateway.source.label")} className="inline-flex rounded-lg bg-slate-100 p-[3px]">
+            {([true, false] as const).map(follow => <button key={String(follow)} type="button" aria-pressed={inherited === follow} disabled={busy}
+              onClick={() => { if (inherited !== follow) (follow ? followDefault : useOwnRules)(); }}
+              className={cn("h-[1.875rem] rounded-md px-3 text-xs transition-colors duration-200 disabled:cursor-not-allowed pointer-coarse:h-10", focusRing,
+                inherited === follow ? "bg-white font-semibold text-slate-900 shadow-sm" : "font-medium text-slate-600 hover:text-slate-900")}>
+              {t(follow ? "gateway.source.inherit" : "gateway.source.own")}
+            </button>)}
+          </div>
+          {inherited ? <button type="button" onClick={() => { setSavedLayer(DEFAULT_MODEL_ROUTING_LAYER); setSavedProtocol(app); }}
+            className={cn("rounded text-xs font-medium text-primary hover:underline pointer-coarse:min-h-11", focusRing)}>{t("gateway.source.editDefault")}</button> : null}
+        </div> : null}
 
-        <section className="grid min-w-0 gap-3" aria-labelledby="model-hub-traffic-heading">
-          <RouteBlockHeading id="model-hub-traffic-heading" label={t("modelHub.traffic.title")} hint={t("modelHub.traffic.scope")}
-            live={trafficStatus === "ready" && traffic.events.some(event => event.appType === activeProtocol && (event.phase === "routing" || event.phase === "streaming"))} />
-          <ModelHubTraffic events={traffic.events} app={activeProtocol} shares={profile?.eligibleShares || []}
-            status={trafficStatus} locale={locale} t={t}
-            showAgent={layered} captureUntil={profile?.agentCapture?.until ?? null} />
-        </section>
+        <div className="grid min-w-0 gap-3">
+          {outlet.rules.length && !outlet.wildcard ? <div role="note" className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 py-2 pl-3 pr-2 text-xs text-amber-800">
+            <span className="min-w-0 flex-1 basis-56">{t(agentKey && !inherited ? "gateway.rule.missingOthersOwn" : "gateway.rule.missingOthers")}</span>
+            {inherited ? null : <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" isDisabled={busy || full || !suggested.length}
+              onPress={() => controller.setPassthroughTargets(app, suggested, { focus: false, ...editLayer })}>{t("gateway.rule.setOthers")}</Button>}
+          </div> : null}
+          {exact.map(ruleCard)}
+          {outlet.wildcard ? ruleCard(outlet.wildcard) : null}
+          {outlet.rules.length ? null : <div className={emptyBox}>
+            <p>{t(suggested.length ? "gateway.rule.emptyProtocol" : "gateway.rule.noShares", { protocol: protocolLabel(app) })}</p>
+            {suggested.length && !inherited ? <Button size="sm" variant="primary" className="h-9 pointer-coarse:h-11" isDisabled={busy || full}
+              onPress={() => controller.setPassthroughTargets(app, suggested, { focus: false, ...editLayer })}>{t("gateway.rule.set")}</Button> : null}
+          </div>}
+        </div>
 
-        <section className="grid min-w-0 gap-3" aria-labelledby="model-hub-default-heading">
-          <RouteBlockHeading id="model-hub-default-heading" label={t("modelHub.passthrough")} hint={t("modelHub.passthroughHint.none")} live={!!activeSlot?.passthrough} />
-          <ModelHubRuleEditor kind="default" route={activeSlot?.passthrough} app={activeProtocol} appLabel={t(PROTOCOL_TITLE_KEYS[activeProtocol])} shares={shares}
-            disabled={busy || !profile} traffic={trafficFor(activeSlot?.passthrough?.clientId)}
-            cooldowns={cooldownsFor(activeSlot?.passthrough?.clientId)}
-            onStrategy={strategy => { if (activeSlot?.passthrough) controller.command({ kind: "set_strategy", clientId: activeSlot.passthrough.clientId, strategy }, inLayer({ focus: false })); }}
-            addBlockedReason={!activeSlot?.passthrough && addBlocked ? addBlockedMessage : undefined}
-            onAction={action => {
-              if (activeSlot?.passthrough) return !!controller.command({ ...action, clientId: activeSlot.passthrough.clientId }, inLayer({ focus: false }))?.changed;
-              return action.kind === "append_targets" && controller.setPassthroughTargets(activeProtocol, action.shareIds, inLayer({ focus: false }));
-            }} onTargets={ids => controller.setPassthroughTargets(activeProtocol, ids, inLayer())} locale={locale} t={t} />
-          {activeSlot?.passthrough ? <ModelHubRecentResult profile={controller.dirty ? null : profile} routeId={activeSlot.passthrough.clientId} layerLabel={layerLabel} locale={locale} t={t} /> : null}
-          {!activeSlot?.passthrough && shares.length === 1 ? <Button variant="outline" className="min-h-11 w-fit whitespace-nowrap"
-            isDisabled={busy || (layered && addBlocked)} onClick={() => controller.setPassthroughTargets(activeProtocol, [shares[0].shareId], inLayer())}>{t("modelHub.setDefault")}</Button> : null}
-        </section>
+        {inherited || !outlet.rules.length ? null : <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
+          <Button size="sm" variant="ghost" className="-ml-2 h-9 pointer-coarse:h-11" isDisabled={busy || full || !suggested.length} data-add-model-route
+            onPress={() => controller.addExactRoute(app, suggested[0], layered ? layer : undefined)}>
+            <Plus className="size-4" aria-hidden />{t("gateway.rule.addExact")}</Button>
+          <p className="text-xs text-slate-500">{full ? t(layerRoutes.length >= MAX_USER_MODEL_ROUTES ? "modelHub.validationTooMany" : "modelHub.agent.validation.tooManyTotal") : t("gateway.rule.addExactHint")}</p>
+        </div>}
+      </>}
+    </div>
+  );
 
-        <section className="grid min-w-0 gap-3" aria-labelledby="model-hub-exact-heading">
-          <RouteBlockHeading id="model-hub-exact-heading" label={t("modelHub.exactModels")} count={activeSlot?.exact.length || 0}
-            live={!!activeSlot?.exact.length}
-            action={<Button size="sm" variant="outline" isDisabled={busy || !profile || addBlocked}
-              data-add-model-route onClick={() => controller.addExactRoute(activeProtocol, undefined, editLayer)}>
-              <Plus className="size-3.5" aria-hidden />{t("modelHub.addRoute")}
-            </Button>} />
-          {activeSlot?.exact.length ? <div className="grid min-w-0 gap-3">{activeSlot.exact.map((route, index) => (
-            <div key={route.clientId} className="grid min-w-0 gap-2 rounded-xl border border-border bg-secondary/30 p-3 sm:p-4">
-              <ModelHubRuleEditor kind="exact" position={index + 1} route={route} app={activeProtocol} appLabel={t(PROTOCOL_TITLE_KEYS[activeProtocol])} shares={shares}
-                disabled={busy} traffic={trafficFor(route.clientId)} cooldowns={cooldownsFor(route.clientId)}
-                onStrategy={strategy => controller.command({ kind: "set_strategy", clientId: route.clientId, strategy }, inLayer({ focus: false }))}
-                duplicate={!!route.requestedModel.trim() && layerRoutes.some(other => other.clientId !== route.clientId && other.appType === route.appType && other.requestedModel.trim() === route.requestedModel.trim())}
-                onAction={action => !!controller.command({ ...action, clientId: route.clientId }, inLayer({ focus: false }))?.changed}
-                onTargets={shareIds => controller.command({ kind: "set_targets", clientId: route.clientId, shareIds }, inLayer())}
-                onModel={value => controller.command({ kind: "set_model", clientId: route.clientId, value }, inLayer())}
-                onRemove={() => controller.removeRoute(route.clientId, editLayer)} locale={locale} t={t} />
-              <ModelHubRecentResult profile={controller.dirty ? null : profile} routeId={route.clientId} layerLabel={layerLabel} locale={locale} t={t} />
-            </div>
-          ))}</div> : <p className="rounded-xl border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">{t("modelHub.exactEmpty")}</p>}
-        </section>
-
-        {activeAgent ? <ModelHubInheritedRoutes agentKey={activeAgent} routes={inherited} shares={profile?.eligibleShares || []}
-          onOpen={openDefaultRoute} t={t} /> : null}
-        {activeAgent && profile?.apiBaseUrl ? <ModelHubAgentAccess agentKey={activeAgent} apiBaseUrl={profile.apiBaseUrl}
-          onCopy={value => void copy("snippet", value)} t={t} /> : null}
-
-        <footer className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-          <p className="min-w-0 flex-1 text-[11px] leading-5 text-muted-foreground">{t(LIST_MODE_KEYS[mode])}</p>
-          <Button variant="outline" className="min-h-11 whitespace-nowrap" isDisabled={!profile || controller.loading}
-            onClick={() => setTestOpen(true)}>{t("modelHub.test.open")}</Button>
-        </footer>
+  const iconAction = cn("inline-flex size-8 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors duration-200 hover:bg-slate-100 hover:text-slate-900 disabled:pointer-events-none disabled:opacity-40 pointer-coarse:size-11", focusRing);
+  const field = "flex h-9 min-w-0 items-center gap-1 rounded-lg border border-slate-300 bg-white pl-2.5 pr-0.5 pointer-coarse:h-11";
+  return (
+    <section id="model-hub" aria-busy={busy || undefined} className={cn("grid min-w-0 gap-4", controller.dirty && "pb-24 max-sm:pb-36")}>
+      <div className="grid min-w-0 gap-2 md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] md:gap-3">
+        <div role="group" aria-label={t("gateway.view.label")} className="flex gap-1 max-md:[&>*]:flex-1 max-md:[&>*]:justify-center">
+          <button type="button" aria-pressed={view === "routes"} className={chip(view === "routes")} onClick={() => showView("routes")}>
+            <ListTree className="size-4" aria-hidden />{t("gateway.view.routes")}
+          </button>
+          <button type="button" aria-pressed={view === "requests"} className={chip(view === "requests")} onClick={() => showView("requests")}>
+            <Activity className="size-4" aria-hidden />{t("gateway.view.requests")}
+            {events.length ? <span className={cn("tabular-nums", view === "requests" ? "text-sky-600" : "text-slate-400")}>{events.length}</span> : null}
+            {troubled ? <span className="model-route-dot bg-amber-500" title={t("gateway.view.trouble", { count: troubled })}><span className="sr-only">{t("gateway.view.trouble", { count: troubled })}</span></span> : null}
+          </button>
+        </div>
+        <div className={cn(field, detail && view === "routes" && "max-md:hidden")}>
+          <span className="shrink-0 text-xs text-slate-500">{t("gateway.endpoint")}</span>
+          <code className="min-w-0 flex-1 truncate pl-1 font-mono text-xs text-slate-900" title={profile.apiBaseUrl}>{profile.apiBaseUrl || "-"}</code>
+          <button type="button" className={iconAction} title={t("gateway.copyEndpoint")} aria-label={t("gateway.copyEndpoint")} onClick={() => void copy(profile.apiBaseUrl)}>
+            <Copy className="size-3.5" aria-hidden />
+          </button>
+        </div>
+        <div className={cn(field, detail && view === "routes" && "max-md:hidden")}>
+          <span className="shrink-0 text-xs text-slate-500">{t("gateway.key")}</span>
+          <code className="min-w-0 flex-1 truncate pl-1 font-mono text-xs text-slate-900">{controller.showToken && controller.rawToken ? controller.rawToken : maskedToken}</code>
+          <button type="button" disabled={!controller.rawToken} className={iconAction} aria-label={t(controller.showToken ? "account.apiKeys.hideToken" : "account.apiKeys.showToken")}
+            title={t(controller.showToken ? "account.apiKeys.hideToken" : "account.apiKeys.showToken")} onClick={() => controller.setShowToken(value => !value)}>
+            {controller.showToken ? <EyeOff className="size-3.5" aria-hidden /> : <Eye className="size-3.5" aria-hidden />}
+          </button>
+          <button type="button" disabled={!controller.rawToken} className={iconAction} title={t("gateway.copyKey")} aria-label={t("gateway.copyKey")} onClick={() => void copy(controller.rawToken)}>
+            <Copy className="size-3.5" aria-hidden />
+          </button>
+          <button type="button" disabled={busy} className={iconAction} title={t("account.apiKeys.reset")} aria-label={t("account.apiKeys.reset")} onClick={() => setConfirm("reset")}>
+            <RotateCcw className="size-3.5" aria-hidden />
+          </button>
+        </div>
       </div>
-      <ModelHubTestDrawer open={testOpen} onOpenChange={setTestOpen} actorKey={controller.actorKey} app={activeProtocol}
-        profile={profile} disabled={controller.dirty || controller.conflict || controller.busy || controller.loading}
-        model={testModel} onModel={value => setTestModels(current => ({ ...current, [activeProtocol]: value }))} onComplete={controller.refresh}
-        layer={activeLayer} />
 
-      <ConfirmAlertDialog open={resetConfirmOpen} title={t("account.apiKeys.resetConfirmTitle")} description={t("modelHub.resetKeyImpact")} confirmLabel={t("account.apiKeys.resetConfirmAction")} cancelLabel={t("common.cancel")} tone="danger" busy={controller.busy} onConfirm={() => void controller.resetToken().then((reset) => reset && setResetConfirmOpen(false))} onOpenChange={(open) => !controller.busy && setResetConfirmOpen(open)} />
-      <ConfirmAlertDialog open={reloadConfirmOpen} title={t("modelHub.unsavedTitle")}
-        description={t("modelHub.reloadDiscardDescription")} confirmLabel={t("common.reload")} cancelLabel={t("common.cancel")}
-        tone="warning" busy={controller.loading || controller.busy}
-        onConfirm={() => void controller.discardChanges().then(loaded => loaded && setReloadConfirmOpen(false))}
-        onOpenChange={setReloadConfirmOpen} />
+      {/* With unsaved edits the save bar shows the error, next to its button. */}
+      {controller.error && !edits.length ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-700">{controller.error}</p> : null}
+      {controller.refreshError ? <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-1.5 text-xs text-slate-600">
+        <span className="min-w-0 flex-1">{t("modelHub.refreshFailed")}</span>
+        <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" isDisabled={busy} onPress={() => void controller.refresh()}>{t("common.reload")}</Button>
+      </div> : null}
+
+      {view === "requests" ? <ModelHubRequests key={controller.actorKey} events={events} shares={profile.eligibleShares} status={trafficStatus} captureUntil={profile.agentCapture?.until ?? null}
+        protocolLabel={protocolLabel} ruleExists={id => !!findRuleLayer(draft, id)} onOpenRule={id => {
+          const found = findRuleLayer(draft, id);
+          if (found) openRule(found.layer, found.route.appType, id);
+        }} locale={locale} t={t} />
+        : <div className={cn("grid min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm", layers.length > 1 && "md:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[19rem_minmax(0,1fr)]")}>
+          {layers.length > 1 ? <div className={cn("min-w-0 border-slate-200 md:border-r", detail && "max-md:hidden")}>
+            <ModelHubToolList layers={layers} value={layer} outlets={outlets} requests={trafficStatus === "ready" ? requestStats : {}} onSelect={selectTool} t={t} />
+          </div> : null}
+          {editor}
+        </div>}
+
+      {edits.length ? <ModelHubSaveBar edits={edits} problem={problem} error={controller.error} conflict={controller.conflict} busy={busy}
+        protocolLabel={protocolLabel} shareName={nameOf} onUndo={undo} onUndoAll={() => controller.conflict ? setConfirm("reload") : void controller.revert()}
+        onSave={() => void save()} onReload={() => setConfirm("reload")}
+        onFix={item => { setFlagged(item.clientId); openRule(item.layer, item.app, item.clientId); }} /> : null}
+
+      {agentKey ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
+        apiBaseUrl={profile.apiBaseUrl} rawToken={controller.rawToken} maskedToken={maskedToken} model={modelIdeas[0] || ""}
+        requests={trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
+      <ModelHubTestDrawer open={drawer === "test"} onOpenChange={open => setDrawer(open ? "test" : null)} actorKey={controller.actorKey}
+        app={app} protocol={protocolLabel(app)} layer={layer} profile={profile} blocked={controller.conflict} disabled={busy} unsaved={!!edits.length}
+        model={testModel} suggestions={modelIdeas} onModel={value => setTestModels(current => ({ ...current, [testKey]: value }))}
+        onComplete={controller.refresh} onCopy={value => void copy(value)} />
+
+      <ConfirmAlertDialog open={confirm === "reset"} title={t("account.apiKeys.resetConfirmTitle")} description={t("modelHub.resetKeyImpact")}
+        confirmLabel={t("account.apiKeys.resetConfirmAction")} cancelLabel={t("common.cancel")} tone="danger" busy={controller.busy}
+        onConfirm={() => void controller.resetToken().then(reset => reset && setConfirm(null))}
+        onOpenChange={open => !controller.busy && setConfirm(open ? "reset" : null)} />
+      <ConfirmAlertDialog open={confirm === "reload"} title={t("modelHub.unsavedTitle")} description={t("modelHub.reloadDiscardDescription")}
+        confirmLabel={t("common.reload")} cancelLabel={t("common.cancel")} tone="warning" busy={busy}
+        onConfirm={() => void controller.discardChanges().then(loaded => loaded && setConfirm(null))}
+        onOpenChange={open => setConfirm(open ? "reload" : null)} />
     </section>
   );
 }
 
-/** Quiet dashboard section heading; the dot pulses once the block routes traffic.
- * Its explanation waits behind an ⓘ instead of sitting under the heading. */
-function RouteBlockHeading({ id, label, hint, count, live, action }: {
-  id: string; label: string; hint?: string; count?: number; live: boolean; action?: React.ReactNode;
-}) {
-  return (
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-      <div className="flex min-w-0 items-center gap-1">
-        <h2 id={id} className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-slate-500">
-          <span className={cn("model-route-dot", live ? "bg-primary model-route-dot-live" : "bg-slate-300")} aria-hidden />
-          {label}
-          {count ? <span className="tabular-nums text-slate-400">{count}</span> : null}
-        </h2>
-        {hint ? <InfoHint>{hint}</InfoHint> : null}
-      </div>
-      {action}
-    </div>
-  );
+function LinkButton({ href, quiet = false, children }: { href: string; quiet?: boolean; children: React.ReactNode }) {
+  return <Link href={href} className={cn("inline-flex h-9 items-center rounded-lg border px-3 text-[13px] font-medium text-slate-900 transition-colors duration-200 hover:bg-slate-50 pointer-coarse:h-11", focusRing,
+    quiet ? "border-slate-200" : "border-slate-300 bg-white shadow-sm hover:border-slate-400")}>{children}</Link>;
+}
+
+/** Where requests go right now, as one sentence with the Share name in bold. */
+function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: T }) {
+  const { rules, wildcard, targets, current, balanced, ready } = outlet;
+  if (!rules.length) return t("gateway.now.noRules");
+  if (!wildcard) return t("gateway.now.exactOnly");
+  if (!current) return t("gateway.now.noneReady");
+  if (balanced && targets.length > 1) return t("gateway.now.balanced", { count: ready });
+  const first = targets[0];
+  const mark = "\u0000";
+  const text = current !== first
+    ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t) })
+    : t(targets.length > 1 ? "gateway.now.withBackup" : "gateway.now.single", { name: mark });
+  const [before, after] = text.split(mark);
+  return <>{before}<strong className="font-mono font-semibold text-slate-900">{shareDisplayName(current.share, current.shareId)}</strong>{after}</>;
 }

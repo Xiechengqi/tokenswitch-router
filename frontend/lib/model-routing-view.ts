@@ -1,0 +1,255 @@
+// What the gateway page shows about a routing draft: where each tool's requests
+// go now, which targets are held back, and how pending edits read as sentences.
+// Pure helpers only; nothing here changes a draft or calls the Router.
+import { normalizeCompactTierLabel, countdownStr } from "@/components/dashboard/share-dashboard-utils";
+import type { AppLocale } from "@/lib/i18n";
+import {
+  DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
+  agentLayerFor, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets, sharesForProtocol,
+  type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
+} from "@/lib/model-routing";
+import { trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
+import type {
+  AgentKey, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
+  UserModelRoutingShareCapability,
+} from "@/lib/types";
+
+export type RoutingDraft = { routes: DraftModelRoute[]; agentLayers: DraftAgentLayer[] | null };
+type RoutingProfile = Pick<UserModelRoutingResponse, "eligibleShares" | "routes" | "agentLayers" | "routeCooldowns">;
+
+export function shareDisplayName(share: UserModelRoutingShare | undefined, shareId: string) {
+  return share?.subdomain || share?.shareName || shareId;
+}
+
+export function shareCapability(share: UserModelRoutingShare | undefined, app: ModelRoutingApp): UserModelRoutingShareCapability | undefined {
+  return share?.apps.includes(app) ? share.appCapabilities?.find(item => item.app === app) : undefined;
+}
+
+// ---- Targets and the current outlet ----
+
+/** `unavailable`: revoked, deleted or no longer serving this protocol. */
+export type RouteTargetState = "ready" | "cooling" | "offline" | "unavailable";
+export type RouteTargetView = {
+  shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
+};
+
+/** The breaker holding `shareId` back for this rule. An account-level cooldown
+ * covers every rule of the protocol, so an unsaved rule sees it too. */
+export function targetCooldown(profile: RoutingProfile | null, app: ModelRoutingApp, routeId: string, shareId: string) {
+  const held = profile?.routeCooldowns?.filter(item => item.targetShareId === shareId) || [];
+  const own = held.find(item => item.routeId === routeId);
+  if (own || !held.length) return own;
+  const saved = [...profile!.routes, ...(profile!.agentLayers || []).flatMap(layer => layer.routes)];
+  return held.find(item => item.scope === "account" && saved.some(route => route.id === item.routeId && route.appType === app));
+}
+
+export function routeTargetViews(profile: RoutingProfile | null, route: DraftModelRoute): RouteTargetView[] {
+  return modelRouteTargets(route).map(shareId => {
+    const share = profile?.eligibleShares.find(item => item.shareId === shareId && item.apps.includes(route.appType));
+    if (!share) return { shareId, state: "unavailable" };
+    if (!share.isOnline) return { shareId, share, state: "offline" };
+    const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
+    return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
+  });
+}
+
+export type ProtocolOutlet = {
+  app: ModelRoutingProtocol;
+  /** This layer has no rule for the protocol and shows the default layer's. */
+  inherited: boolean;
+  rules: DraftModelRoute[];
+  /** The rule every unlisted model uses. */
+  wildcard: DraftModelRoute | null;
+  targets: RouteTargetView[];
+  balanced: boolean;
+  /** Where a new session starts; the balanced strategy has no single answer. */
+  current: RouteTargetView | null;
+  ready: number;
+};
+
+export function protocolOutlet(
+  profile: RoutingProfile | null, draft: RoutingDraft, layer: ModelRoutingLayer, app: ModelRoutingProtocol,
+): ProtocolOutlet {
+  const own = layer === DEFAULT_MODEL_ROUTING_LAYER ? null : agentLayerFor(draft.agentLayers, layer);
+  const entries = effectiveModelRoutes(draft.routes, own, app);
+  const rules = entries.map(entry => entry.route);
+  // A second `*` typed into an exact rule is an error to repair, not the fallback.
+  const wildcard = rules.find(route => isWildcardModel(route.requestedModel)) || null;
+  const targets = wildcard ? routeTargetViews(profile, wildcard) : [];
+  const ready = targets.filter(target => target.state === "ready");
+  return {
+    app, rules, wildcard, targets, ready: ready.length,
+    inherited: layer !== DEFAULT_MODEL_ROUTING_LAYER && !own?.routes.some(route => route.appType === app),
+    balanced: modelRouteStrategy(wildcard) === "balanced",
+    current: ready[0] || null,
+  };
+}
+
+/** Protocols a layer shows: the ones its tool speaks, then any other protocol
+ * that already holds rules, so those stay reachable. */
+export function visibleLayerProtocols(draft: RoutingDraft, layer: ModelRoutingLayer): ModelRoutingProtocol[] {
+  const own = layerProtocols(layer);
+  if (layer === DEFAULT_MODEL_ROUTING_LAYER) return [...own];
+  const routes = layerModelRoutes(draft.routes, draft.agentLayers, layer);
+  return [...own, ...MODEL_ROUTING_PROTOCOLS.filter(app => !own.includes(app) && routes.some(route => route.appType === app))];
+}
+
+// ---- Quota ----
+
+export type QuotaMeter = { label: string; remaining: number; resetsIn: string };
+const MAX_METERS = 3;
+
+/** Remaining percentage per quota window. Credit packages are counted in units,
+ * not windows, and keep their text line instead. */
+export function quotaMeters(quota: UserModelRoutingShareCapability["quota"], locale: AppLocale, now = Date.now()): QuotaMeter[] {
+  const tiers = (quota?.tiers || []).filter(tier => typeof tier.utilization === "number" && Number.isFinite(tier.utilization)
+    && !tier.buddyCreditBoundary && !/^credits?$/i.test(tier.unit?.trim() || ""));
+  return tiers.slice(0, MAX_METERS).map(tier => ({
+    label: normalizeCompactTierLabel(tier.label || tier.name, locale),
+    remaining: Math.round(Math.min(100, Math.max(0, 100 - tier.utilization!))),
+    resetsIn: countdownStr(tier.resetsAt, now),
+  }));
+}
+
+/** The upstream model a fixed-model Share always answers with, when it is not
+ * the model this rule asks for. Null for pass-through Shares. */
+export function fixedAnswerModel(share: UserModelRoutingShare | undefined, app: ModelRoutingApp, requestedModel: string) {
+  const policy = shareCapability(share, app)?.modelPolicy;
+  const model = policy?.mode === "single" ? policy.upstreamModel.trim() : "";
+  return model && model !== requestedModel.trim() ? model : null;
+}
+
+// ---- Starting points ----
+
+/** Up to `limit` Shares for a new rule: online ones that pass the model name
+ * through come first, then the ones with the most quota left. */
+export function suggestedRouteTargets(profile: RoutingProfile | null, app: ModelRoutingApp, limit = 3): string[] {
+  const shares = sharesForProtocol(profile?.eligibleShares || [], app).filter(share => share.isOnline);
+  const score = (share: UserModelRoutingShare) => {
+    const capability = shareCapability(share, app);
+    const meters = quotaMeters(capability?.quota, "en");
+    return {
+      held: targetCooldown(profile, app, "", share.shareId) ? 1 : 0,
+      fixed: capability?.modelPolicy?.mode === "single" ? 1 : 0,
+      // Without quota data it ranks behind Shares known to have some left.
+      left: meters.length ? Math.min(...meters.map(meter => meter.remaining)) : 10,
+    };
+  };
+  return shares.map(share => ({ id: share.shareId, ...score(share) }))
+    .sort((a, b) => a.held - b.held || a.fixed - b.fixed || b.left - a.left)
+    .slice(0, limit).map(item => item.id);
+}
+
+/** Default-layer rules as a tool's own starting point. Targets the viewer can
+ * no longer use are left out: a new rule may not introduce them. */
+export function copyRulesForLayer(rules: DraftModelRoute[], eligibleShares: UserModelRoutingShare[], newId: () => string): DraftModelRoute[] {
+  return rules.flatMap(rule => {
+    const eligible = new Set(sharesForProtocol(eligibleShares, rule.appType).map(share => share.shareId));
+    const [targetShareId, ...candidates] = modelRouteTargets(rule).filter(id => eligible.has(id));
+    if (!targetShareId) return [];
+    return [{
+      clientId: newId(), appType: rule.appType, requestedModel: rule.requestedModel, targetShareId, candidates,
+      ...(modelRouteStrategy(rule) === "balanced" && candidates.length ? { strategy: "balanced" as const } : {}),
+    }];
+  });
+}
+
+/** Model names clients really asked for on this protocol, most used first, then
+ * names other rules already use. Upstream names of Shares are never offered:
+ * they are what an account answers with, not what a client sends. */
+export function requestedModelSuggestions(
+  events: ModelRouteTrafficEvent[], draft: RoutingDraft, app: ModelRoutingApp, taken: string[], limit = 6,
+): string[] {
+  const seen = new Map<string, number>();
+  for (const event of events) if (event.appType === app) seen.set(event.requestedModel, (seen.get(event.requestedModel) || 0) + 1);
+  for (const route of [...draft.routes, ...(draft.agentLayers || []).flatMap(layer => layer.routes)]) {
+    const model = route.requestedModel.trim();
+    if (route.appType === app && !seen.has(model)) seen.set(model, 0);
+  }
+  const used = new Set(taken.map(model => model.trim()));
+  return [...seen].filter(([model]) => model && !model.includes(WILDCARD_MODEL) && !used.has(model))
+    .sort((a, b) => b[1] - a[1]).slice(0, limit).map(([model]) => model);
+}
+
+// ---- Pending edits ----
+
+export type RoutingEdit = {
+  key: string; layer: ModelRoutingLayer; app: ModelRoutingApp;
+  /** `own` / `inherit`: the tool stopped or started following the default rules. */
+  kind: "own" | "inherit" | "rule";
+  change?: ModelRoutingLayerChange["change"];
+};
+
+/** Pending edits as the user made them: switching a tool between the default
+ * rules and its own counts once, however many rules it copied or dropped. */
+export function routingEdits(saved: RoutingDraft, draft: RoutingDraft): RoutingEdit[] {
+  const edits: RoutingEdit[] = [];
+  const switched = new Set<string>();
+  const holds = (source: RoutingDraft, layer: ModelRoutingLayer, app: ModelRoutingApp) =>
+    layerModelRoutes(source.routes, source.agentLayers, layer).some(route => route.appType === app);
+  for (const { layer, key, change } of diffModelRoutingLayers(saved, draft)) {
+    const app = (change.after || change.before)!.appType;
+    if (layer !== DEFAULT_MODEL_ROUTING_LAYER) {
+      const before = holds(saved, layer, app), after = holds(draft, layer, app);
+      if (before !== after) {
+        const group = `${layer}:${app}`;
+        if (!switched.has(group)) edits.push({ key: group, layer, app, kind: after ? "own" : "inherit" });
+        switched.add(group);
+        continue;
+      }
+    }
+    edits.push({ key, layer, app, kind: "rule", change });
+  }
+  return edits;
+}
+
+export type RoutingProblem = {
+  layer: ModelRoutingLayer; app: ModelRoutingApp; clientId: string; kind: "model" | "pattern" | "duplicate" | "target";
+};
+
+export function ruleProblem(route: DraftModelRoute, layerRoutes: DraftModelRoute[]): RoutingProblem["kind"] | null {
+  const model = route.requestedModel.trim();
+  if (!model) return "model";
+  if (model !== WILDCARD_MODEL && model.includes(WILDCARD_MODEL)) return "pattern";
+  if (layerRoutes.some(other => other !== route && other.appType === route.appType && other.requestedModel.trim() === model)) return "duplicate";
+  return route.targetShareId ? null : "target";
+}
+
+/** The first rule that would stop a save, so the save bar can lead to it. */
+export function firstRoutingProblem(draft: RoutingDraft): RoutingProblem | null {
+  const layers: Array<[ModelRoutingLayer, DraftModelRoute[]]> = [
+    [DEFAULT_MODEL_ROUTING_LAYER, draft.routes],
+    ...(draft.agentLayers || []).map(layer => [layer.agentKey, layer.routes] as [ModelRoutingLayer, DraftModelRoute[]]),
+  ];
+  for (const [layer, routes] of layers) for (const route of routes) {
+    const kind = ruleProblem(route, routes);
+    if (kind) return { layer, app: route.appType, clientId: route.clientId, kind };
+  }
+  return null;
+}
+
+export function findRuleLayer(draft: RoutingDraft, routeId: string): { layer: ModelRoutingLayer; route: DraftModelRoute } | null {
+  const route = draft.routes.find(item => item.clientId === routeId);
+  if (route) return { layer: DEFAULT_MODEL_ROUTING_LAYER, route };
+  for (const layer of draft.agentLayers || []) {
+    const own = layer.routes.find(item => item.clientId === routeId);
+    if (own) return { layer: layer.agentKey, route: own };
+  }
+  return null;
+}
+
+// ---- Requests ----
+
+/** The tool a request is listed under; null when none was recognised. */
+export function requestTool(event: ModelRouteTrafficEvent): AgentKey | null {
+  const info = trafficAgentInfo(event);
+  return info.conflict ? null : info.agentKey;
+}
+
+const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
+
+/** Ended badly, or needed more than one Share. */
+export function requestHadFailure(event: ModelRouteTrafficEvent) {
+  return event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode)
+    || event.attempts.some(attempt => attempt.outcome === "response" && !!attempt.statusCode && !is2xx(attempt.statusCode));
+}

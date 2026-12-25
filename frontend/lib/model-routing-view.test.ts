@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { DraftModelRoute } from "./model-routing";
+import {
+  copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
+  requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, visibleLayerProtocols, type RoutingDraft,
+} from "./model-routing-view";
+import type { ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
+
+const share = (shareId: string, extra: Partial<UserModelRoutingShare> = {}): UserModelRoutingShare => ({
+  shareId, shareName: shareId, subdomain: shareId, directApiUrl: "", access: "owner", freeAccess: false, isOnline: true, apps: ["codex"], ...extra,
+});
+const left = (percent: number, upstreamModel?: string) => ({ appCapabilities: [{ app: "codex", kind: "x",
+  quota: { status: "ok", tiers: [{ name: "five_hour", utilization: 100 - percent }] },
+  ...(upstreamModel ? { modelPolicy: { mode: "single", upstreamModel } } : {}) }] }) as unknown as Partial<UserModelRoutingShare>;
+const rule = (clientId: string, requestedModel: string, targetShareId: string, candidates: string[] = []): DraftModelRoute =>
+  ({ clientId, appType: "codex", requestedModel, targetShareId, candidates });
+const profile = (eligibleShares: UserModelRoutingShare[], extra: Partial<UserModelRoutingResponse> = {}) =>
+  ({ enabled: true, revision: 1, apiBaseUrl: "", routes: [], agentLayers: [], eligibleShares, ...extra }) as UserModelRoutingResponse;
+const event = (extra: Partial<ModelRouteTrafficEvent>) => ({ sequence: "1", appType: "codex", requestedModel: "m", startedAt: new Date().toISOString(),
+  phase: "complete", statusCode: 200, matchedWildcard: false, continuedSearch: false, attempts: [], ...extra }) as ModelRouteTrafficEvent;
+
+test("an account cooldown covers every rule of its protocol, a route cooldown only its own", () => {
+  const routes = [{ id: "r", appType: "codex" as const, requestedModel: "*", targetShareId: "a", createdAt: "", updatedAt: "" }];
+  const at = (scope: "account" | "route") => profile([share("a")], { routes, routeCooldowns: [{ routeId: "r", targetShareId: "a", remainingSecs: 60, scope }] });
+  assert.ok(targetCooldown(at("account"), "codex", "new:1", "a"));
+  assert.equal(targetCooldown(at("account"), "claude", "new:1", "a"), undefined);
+  assert.equal(targetCooldown(at("route"), "codex", "new:1", "a"), undefined);
+  assert.ok(targetCooldown(at("route"), "codex", "r", "a"));
+});
+
+test("a tool follows the default rules per API until it has its own", () => {
+  const data = profile([share("a"), share("b", { isOnline: false }), share("c")]);
+  const draft: RoutingDraft = { routes: [rule("d", "*", "b", ["a"])], agentLayers: [{ agentKey: "codex", routes: [rule("o", "gpt", "c")] }] };
+  const grok = protocolOutlet(data, draft, "grok", "codex");
+  assert.equal(grok.inherited, true);
+  assert.equal(grok.current?.shareId, "a", "the offline first choice is passed over");
+  const codex = protocolOutlet(data, draft, "codex", "codex");
+  assert.equal(codex.inherited, false);
+  assert.deepEqual([codex.rules.length, codex.wildcard, codex.current], [1, null, null], "own rules never fall back to the default ones");
+});
+
+test("a tool lists the APIs it speaks plus any other that already holds rules", () => {
+  const draft = (routes: DraftModelRoute[]): RoutingDraft => ({ routes: [], agentLayers: [{ agentKey: "workbuddy", routes }] });
+  assert.deepEqual(visibleLayerProtocols(draft([]), "workbuddy"), ["codex"]);
+  assert.deepEqual(visibleLayerProtocols(draft([{ ...rule("g", "*", "a"), appType: "gemini" }]), "workbuddy"), ["codex", "gemini"]);
+  assert.deepEqual(visibleLayerProtocols(draft([]), "default"), ["claude", "codex", "gemini"]);
+});
+
+test("suggested Shares are online, pass the model through and have the most quota", () => {
+  const data = profile([share("low", left(5)), share("high", left(90)), share("fixed", left(99, "x")), share("off", { ...left(100), isOnline: false }), share("unknown"), share("claude", { apps: ["claude"] })]);
+  assert.deepEqual(suggestedRouteTargets(data, "codex", 9), ["high", "unknown", "low", "fixed"]);
+  assert.deepEqual(suggestedRouteTargets(null, "codex"), []);
+});
+
+test("quota meters are percentages left; credit packages are not windows", () => {
+  const meters = quotaMeters({ tiers: [{ name: "five_hour", utilization: 82.4 }, { name: "weekly", utilization: 140 }, { name: "pack", utilization: 10, unit: "credits" }] } as never, "en");
+  assert.deepEqual(meters.map(meter => meter.remaining), [18, 0]);
+  assert.equal(quotaMeters(undefined, "en").length, 0);
+});
+
+test("a fixed-model Share is named only when it differs from the asked model", () => {
+  const fixed = share("a", left(50, "up"));
+  assert.equal(fixedAnswerModel(fixed, "codex", "gpt"), "up");
+  assert.equal(fixedAnswerModel(fixed, "codex", "up "), null);
+  assert.equal(fixedAnswerModel(share("b"), "codex", "gpt"), null);
+});
+
+test("copying rules drops Shares the viewer lost and rules left without any", () => {
+  let id = 0;
+  const copied = copyRulesForLayer([{ ...rule("1", "*", "gone", ["a", "b"]), strategy: "balanced" }, rule("2", "gpt", "gone")], [share("a"), share("b")], () => `new:${++id}`);
+  assert.deepEqual(copied, [{ clientId: "new:1", appType: "codex", requestedModel: "*", targetShareId: "a", candidates: ["b"], strategy: "balanced" }]);
+});
+
+test("model suggestions are names clients sent, most used first, never ones already routed", () => {
+  const events = [event({ requestedModel: "often" }), event({ requestedModel: "often" }), event({ requestedModel: "once" }), event({ requestedModel: "taken" }),
+    event({ requestedModel: "other", appType: "claude" })];
+  const draft: RoutingDraft = { routes: [rule("d", "*", "a"), rule("e", "elsewhere", "a")], agentLayers: null };
+  assert.deepEqual(requestedModelSuggestions(events, draft, "codex", ["taken"]), ["often", "once", "elsewhere"]);
+});
+
+test("switching a tool between default and own rules is one edit", () => {
+  const own = [rule("new:1", "*", "a"), rule("new:2", "gpt", "a")];
+  const base: RoutingDraft = { routes: [rule("d", "*", "a")], agentLayers: [{ agentKey: "codex", routes: [] }] };
+  const switched: RoutingDraft = { ...base, agentLayers: [{ agentKey: "codex", routes: own }] };
+  assert.deepEqual(routingEdits(base, switched).map(edit => [edit.kind, edit.layer]), [["own", "codex"]]);
+  assert.deepEqual(routingEdits(switched, base).map(edit => edit.kind), ["inherit"]);
+  assert.deepEqual(routingEdits(base, { ...base, routes: [rule("d", "*", "b")] }).map(edit => [edit.kind, edit.change?.kind]), [["rule", "targets"]]);
+  assert.deepEqual(routingEdits(base, { ...base, routes: [] }).map(edit => edit.kind), ["rule"], "the default layer has nothing to inherit");
+});
+
+test("the first blocking rule is found in any layer", () => {
+  const at = (routes: DraftModelRoute[]) => firstRoutingProblem({ routes: [rule("d", "*", "a")], agentLayers: [{ agentKey: "codex", routes }] });
+  assert.equal(at([rule("o", "gpt", "a")]), null);
+  assert.deepEqual(at([rule("o", " ", "a")]), { layer: "codex", app: "codex", clientId: "o", kind: "model" });
+  assert.equal(at([rule("o", "gpt-*", "a")])?.kind, "pattern");
+  assert.equal(at([rule("o", "gpt", "a"), rule("p", "gpt ", "a")])?.kind, "duplicate");
+  assert.equal(at([rule("o", "gpt", "")])?.kind, "target");
+  assert.equal(findRuleLayer({ routes: [], agentLayers: [{ agentKey: "pi", routes: [rule("x", "*", "a")] }] }, "x")?.layer, "pi");
+  assert.equal(findRuleLayer({ routes: [], agentLayers: null }, "x"), null);
+});
+
+test("requests are filed under a tool only when exactly one matched", () => {
+  assert.equal(requestTool(event({ agentKey: "codex" })), "codex");
+  assert.equal(requestTool(event({ agentKey: "codex", conflict: true })), null);
+  assert.equal(requestTool(event({})), null);
+  const tried = (statusCode: number) => ({ targetShareId: "a", position: 0, outcome: "response" as const, statusCode, durationMs: 1 });
+  assert.equal(requestHadFailure(event({ attempts: [tried(200)] })), false);
+  assert.equal(requestHadFailure(event({ attempts: [tried(429), tried(200)] })), true);
+  assert.equal(requestHadFailure(event({ phase: "interrupted" })), true);
+  assert.equal(requestHadFailure(event({ phase: "streaming", statusCode: 200, attempts: [tried(200)] })), false);
+});

@@ -73,16 +73,15 @@ test("capability loss clears diagnostics without replaying or allowing an overla
   await primary;
 });
 
-test("drawer lifecycle resets unavailable diagnostics and translates fixed states", async () => {
+test("the drawer never sends on its own and drops results when what it tests changes", async () => {
   const { readFileSync } = await import("node:fs");
   const drawer = readFileSync(new URL("../components/dashboard/model-hub-test-drawer.tsx", import.meta.url), "utf8");
-  const fallback = drawer.match(/React\.useEffect\(\(\) => \{\s*if \(!supportsDiagnostic[\s\S]*?\}, \[supportsDiagnostic, mode, session\]\)/)?.[0];
-  assert.ok(fallback);
-  assert.match(fallback, /session\.invalidate\(\); setMode\("primary"\)/);
-  assert.doesNotMatch(fallback, /session\.run/);
-  // Switching the tested Agent invalidates a pending run too.
-  assert.match(drawer, /\[session, app, model, profile\?\.revision, disabled, open, agent\]/);
-  assert.match(drawer, /t\(`modelHub\.attempt\.\$\{attempt\.outcome\}`\)/);
+  assert.match(drawer, /const mode = supportsDiagnostic \? "saved_route" : "primary"/, "Routers without diagnostics still get a request test");
+  // Switching the tool, model or saved revision invalidates a pending run too.
+  const reset = drawer.match(/React\.useEffect\(\(\) => \{\s*session\.invalidate\(\);\s*clearResolve\(\);\s*\}, \[[^\]]*\]\)/)?.[0] || "";
+  for (const input of ["app", "model", "mode", "profile?.revision", "blocked", "open", "agentKey"]) assert.ok(reset.includes(` ${input}`), input);
+  for (const effect of drawer.matchAll(/React\.useEffect\([\s\S]*?\]\);/g)) assert.doesNotMatch(effect[0], /session\.run|runResolve|runRequest/);
+  assert.match(drawer, /t\(`gateway\.why\.skip\.\$\{attempt\.outcome\}`\)/);
   assert.match(drawer, /t\("modelHub\.test\.snapshotMismatch"\)/);
   assert.match(drawer, /session\.run\(profile, app, model, mode, agentKey\)\.then\(onComplete\)/);
 });

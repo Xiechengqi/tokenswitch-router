@@ -55,18 +55,15 @@ export function applyTrafficSnapshot(state: ModelRouteTrafficState, snapshot: Mo
   return { instanceId: snapshot.instanceId, cursor: snapshot.cursor, events: pruneTraffic([...merged.values()], nowMs) };
 }
 
-export function trafficRuleKind(event: ModelRouteTrafficEvent): "default" | "exact" | "unmatched" {
-  return !event.routeId ? "unmatched" : event.matchedWildcard ? "default" : "exact";
-}
-
 const is2xx = (status?: number) => !!status && status >= 200 && status < 300;
 
 export type ProtocolTrafficSummary = { total: number; ended: number; succeeded: number; continued: number; inflight: number };
 
-export function protocolTrafficSummary(events: ModelRouteTrafficEvent[], app: ModelRoutingApp): ProtocolTrafficSummary {
+/** Without `app` every protocol counts. */
+export function protocolTrafficSummary(events: ModelRouteTrafficEvent[], app?: ModelRoutingApp): ProtocolTrafficSummary {
   const summary = { total: 0, ended: 0, succeeded: 0, continued: 0, inflight: 0 };
   for (const event of events) {
-    if (event.appType !== app) continue;
+    if (app && event.appType !== app) continue;
     summary.total += 1;
     if (event.continuedSearch) summary.continued += 1;
     if (!trafficEnded(event)) { summary.inflight += 1; continue; }
@@ -141,14 +138,4 @@ export function trafficAgentInfo(event: ModelRouteTrafficEvent): TrafficAgentInf
 /** Only unambiguous fingerprints in route mode select an Agent layer. */
 export function trafficAgentRouted(info: TrafficAgentInfo) {
   return !!info.agentKey && !info.observed && !info.conflict;
-}
-
-/** Requests per Agent in the recent window, counting only ones the Agent routed. */
-export function agentTrafficCounts(events: ModelRouteTrafficEvent[]): Record<AgentKey, number> {
-  const counts = Object.fromEntries(AGENT_KEYS.map(key => [key, 0])) as Record<AgentKey, number>;
-  for (const event of events) {
-    const info = trafficAgentInfo(event);
-    if (trafficAgentRouted(info)) counts[info.agentKey!] += 1;
-  }
-  return counts;
 }
