@@ -1,15 +1,15 @@
 "use client";
 
-import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
-import { SegmentedControl } from "@/components/common/segmented-control";
+import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
+import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
-import { useData, useWords, type Catalog, type Model } from "./common";
+import { useData, useWords, type Catalog, type Model, type Words } from "./common";
 import { Keys, ModelConnection } from "./keys";
 import { Manage } from "./manage";
 import { Orders } from "./orders";
@@ -18,10 +18,21 @@ import type { SettingsDraft } from "./settings";
 
 type View = "catalog" | "keys" | "usage" | "selling" | "manage";
 type Usage = { mode: "usage"; receipt?: string; keyId?: string } | { mode: "earnings" };
+const page = publicPages["/token-market/"];
+const titleOf = (w: Words) => w(page.zhName, page.name);
+/** Search engines and visitors read what the market is before anything else. */
+const descriptionOf = (w: Words) => w(page.zhDescription, page.description);
+
 export function TokenMarket() {
   const { session, loading } = useAuth();
   const actor = useLoginContextKey();
-  if (loading) return <main aria-busy className="mx-auto min-h-48 w-full max-w-7xl px-4 sm:px-6"><PublicIntro path="/token-market/" /></main>;
+  const w = useWords();
+  if (loading)
+    return (
+      <main aria-busy className={marketPage + " min-h-48"}>
+        <MarketHeader title={titleOf(w)} intro={descriptionOf(w)} view="catalog" items={[]} show={() => {}} />
+      </main>
+    );
   return <Workspace key={actor} authed={!!session?.authenticated} owner={!!session?.canManageFinance} />;
 }
 
@@ -104,9 +115,25 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       : undefined);
   const balance = unavailable ? undefined : wallet?.availableUnits;
   const low = balance !== undefined && BigInt(balance) < 864000n;
+  const intro: Record<View, string> = {
+    catalog: w("比价格和可用率，用多少付多少。", "Compare price and uptime. Pay for what you use."),
+    keys: w("创建 Key，限定额度和模型，再接入你的工具。", "Create a key, cap its spending and models, then connect your tools."),
+    usage: w("看每次请求花了多少，有问题可以提交争议。", "See what each request cost, and dispute the ones that went wrong."),
+    selling: w("用闲置账号接单，按实际用量收款。", "Let idle accounts take orders and get paid for actual usage."),
+    manage: w("查全站订单，处理风险，设置供应商和售价。", "Review orders, handle risk, and set suppliers and prices."),
+  };
   return (
-    <main className="mx-auto grid w-full min-w-0 max-w-7xl gap-4 px-4 pb-12 sm:px-6">
-      <PublicIntro path="/token-market/" />
+    <main className={marketPage}>
+      <MarketHeader<View>
+        title={titleOf(w)}
+        intro={authed ? intro[view] : descriptionOf(w)}
+        view={view}
+        items={items}
+        show={(next) => {
+          if (next !== view || usage.mode === "earnings") changeView(next);
+        }}
+        signIn={authed ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
+      />
       {!authed && requested === "selling" && params.has("share") && (
         <Alert status="accent">
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -127,20 +154,6 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           </div>
         </Alert>
       )}
-      {authed ? (
-        <div className="border-b border-slate-200 pb-3">
-          <div className="-m-1 min-w-0 max-w-full overflow-x-auto p-1">
-            <SegmentedControl<View>
-              value={view}
-              ariaLabel={w("Token 市场", "Token Market")}
-              items={items}
-              onChange={(next) => {
-                if (next !== view || usage.mode === "earnings") changeView(next);
-              }}
-            />
-          </div>
-        </div>
-      ) : null}
       {catalog.error ? (
         <Alert status="danger">
           <div className="flex w-full flex-wrap items-center justify-between gap-2">

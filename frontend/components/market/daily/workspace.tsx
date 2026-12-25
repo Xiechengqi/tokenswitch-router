@@ -1,15 +1,15 @@
 "use client";
 
 import * as React from "react";
-import { Alert, Button } from "@heroui/react";
+import { Alert } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
-import { SegmentedControl } from "@/components/common/segmented-control";
+import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { publicPages } from "@/lib/public-pages";
 import { getShareMarketOwnedListings, getShareMarketSubscriptions } from "@/lib/api";
 import { shareMarketHref } from "@/lib/dashboard-nav";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { isHistorySubscription } from "@/components/dashboard/share-market/subscription-utils";
-import { loginRequested, useDaily, useWords } from "./common";
+import { useDaily, useWords } from "./common";
 import { Buy, Trial } from "./checkout";
 import { Manage } from "./manage";
 import { WHOLE, type Catalog, type Item, type Pools, type Subscription } from "./model";
@@ -91,17 +91,15 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     </p>
   );
   return (
-    <main className="mx-auto grid w-full min-w-0 max-w-7xl gap-5 px-1 pb-12">
-      <header className="flex min-w-0 flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="min-w-0">
-          <h1 className="text-lg font-semibold text-slate-900">{w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}</h1>
-          <p className="text-sm leading-5 text-slate-600">{intro[view]}</p>
-        </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <SegmentedControl<View> value={view} size="md" ariaLabel={w("Share 市场", "Share Market")} items={items} onChange={(next) => next !== view && show(next)} />
-          {authed ? null : <Button size="sm" variant="outline" className="h-9" onPress={loginRequested}>{w("登录后购买或挂售", "Sign in to buy or sell")}</Button>}
-        </div>
-      </header>
+    <main className={marketPage}>
+      <MarketHeader<View>
+        title={w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}
+        intro={intro[view]}
+        view={view}
+        items={items}
+        show={(next) => next !== view && show(next)}
+        signIn={authed ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
+      />
       {catalog.data && !selling ? (
         <Alert status="warning">
           {w("销售还没有开启，这些页面目前只有管理员能看到。其他人看到的还是原来的 Share 市场。", "Sales are off: only administrators see these pages. Everyone else sees the seat market.")}
