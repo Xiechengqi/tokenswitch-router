@@ -26,6 +26,7 @@ pub fn router() -> Router<ServerState> {
         )
         .route("/v1/shares/value-quota-watermarks", post(watermarks))
         .route("/v1/shares/daily-statements", post(daily_statements))
+        .route("/v1/shares/daily-capacity", post(daily_capacity))
         .route("/v1/shares/:share_id/value-quota-status", get(status))
         .route("/v1/shares/:share_id/value-quota-breakdown", get(breakdown))
         .route(
@@ -729,6 +730,18 @@ async fn daily_statements(
         state
             .store
             .signed_value_operation("share_daily_statements", input)
+            .await?,
+    ))
+}
+/// What the accounts behind this Client's Shares can serve; the seller sees it.
+async fn daily_capacity(
+    State(state): State<ServerState>,
+    Json(input): Json<SignedValueRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(
+        state
+            .store
+            .signed_value_operation("share_daily_capacity", input)
             .await?,
     ))
 }

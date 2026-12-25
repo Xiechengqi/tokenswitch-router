@@ -433,7 +433,12 @@ fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<SavedQu
 }
 
 /// The order an earlier delivery of this very request created.
-fn repeated(c: &Connection, buyer: &str, key: &str, quote: &str) -> Result<Option<String>> {
+pub(super) fn repeated(
+    c: &Connection,
+    buyer: &str,
+    key: &str,
+    quote: &str,
+) -> Result<Option<String>> {
     if !(8..=100).contains(&key.len()) || key.starts_with("router:") {
         return Err(invalid(
             "DAILY_REQUEST_KEY_INVALID",

@@ -3882,7 +3882,8 @@ impl AppStore {
                 // `clientFamily` / `clientVersion`.
                 "shareRequestClientIdentityV1".into(),
                 // `policy.dailyQuota`, `ownerPricedModels` in the tariff answer
-                // and `POST /v1/shares/daily-statements`.
+                // `POST /v1/shares/daily-statements` and
+                // `POST /v1/shares/daily-capacity`.
                 crate::share_daily::CAPABILITY.into(),
             ],
         };

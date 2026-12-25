@@ -731,6 +731,125 @@ fn two_bad_days_let_the_buyer_go_with_the_rest_of_the_money() {
     sound(&c);
 }
 
+/// A second Share of the same seller, $30 a day for $36 a month.
+fn another(c: &Connection, ts: i64) -> String {
+    share(c, "share-b");
+    alive(c, ts);
+    let seller = offers::Seller {
+        id: "seller".into(),
+        email: "seller@example.org".into(),
+    };
+    let terms = offers::Terms {
+        rate_milli: 40,
+        ..TERMS
+    };
+    atomic(c, |c| offers::create(c, &seller, "share-b", &terms, ts)).unwrap()
+}
+
+#[test]
+fn switching_pays_for_the_new_share_with_the_refund_of_the_broken_one() {
+    let (c, offer) = market();
+    user(&c, "cat", T);
+    fund(&c, "cat", 50);
+    let cat = buyer("cat");
+    let start = day_of(T) * DAY_MS;
+    let old = subscribed(&c, &cat, &offer, 30, start);
+    pass(&c, start + 5 * DAY_MS);
+    let broken = start + 5 * DAY_MS;
+    down(&c, broken, None);
+    let better = another(&c, broken);
+    assert_eq!(
+        code(switch::quote(
+            &c,
+            &cat,
+            &old,
+            &better,
+            30,
+            broken + 47 * HOUR_MS
+        )),
+        "DAILY_EXIT_NOT_ALLOWED"
+    );
+    let at = broken + 48 * HOUR_MS;
+    alive(&c, at);
+    // 23 days at $1.50 come back; with the $5 left that covers $36.
+    let asked = switch::quote(&c, &cat, &old, &better, 30, at).unwrap();
+    let back = MONTH / 30 * 23;
+    assert_eq!(asked.refund_units, units(back));
+    assert_eq!(asked.quote.amount_units, units(36 * USD));
+    assert_eq!(asked.quote.funding["shortfallUnits"], "0");
+    assert_eq!(asked.quote.funding["availableUnits"], units(5 * USD + back));
+    // Asking changed nothing.
+    assert_eq!(status(&c, &old), "active");
+    assert_eq!(wallet_of(&c, "cat"), (5 * USD, 0));
+    let key = "key-switch-1";
+    let order = |ts| {
+        atomic(&c, |c| {
+            switch::order(c, &cat, &old, &asked.quote.id, key, ts)
+        })
+    };
+    let new = order(at).unwrap();
+    assert_eq!(status(&c, &old), "closing");
+    assert_eq!(status(&c, &new), "pending");
+    assert_eq!(wallet_of(&c, "cat"), (5 * USD + back - 36 * USD, 36 * USD));
+    assert_eq!(order(at + 1).unwrap(), new);
+    // Two Shares, two queues: either may answer first.
+    let mut done = client(&c, true, at + 1000);
+    done.sort();
+    assert_eq!(done, ["revoke", "upsert 30000000"]);
+    assert_eq!(status(&c, &old), "ended");
+    assert_eq!(status(&c, &new), "active");
+    assert_eq!(wallet_of(&c, "cat"), (5 * USD + back - 36 * USD, 0));
+    sound(&c);
+}
+
+#[test]
+fn a_switch_that_cannot_be_ordered_leaves_the_old_subscription_alone() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let start = day_of(T) * DAY_MS;
+    let old = subscribed(&c, &ann, &offer, 30, start);
+    let broken = start + 5 * DAY_MS;
+    pass(&c, broken);
+    down(&c, broken, None);
+    let better = another(&c, broken);
+    let at = broken + 48 * HOUR_MS;
+    alive(&c, at);
+    let before = wallet_of(&c, "ann");
+    assert_eq!(
+        code(switch::quote(&c, &ann, &old, &offer, 30, at)),
+        "DAILY_SHARE_UNAVAILABLE"
+    );
+    let asked = switch::quote(&c, &ann, &old, &better, 30, at).unwrap();
+    c.execute(
+        "UPDATE share_daily_offers SET revision=revision+1 WHERE id=?1",
+        params![better],
+    )
+    .unwrap();
+    assert_eq!(
+        code(atomic(&c, |c| switch::order(
+            c,
+            &ann,
+            &old,
+            &asked.quote.id,
+            "key-switch-2",
+            at
+        ))),
+        "DAILY_QUOTE_STALE"
+    );
+    assert_eq!(status(&c, &old), "active");
+    assert_eq!(wallet_of(&c, "ann"), before);
+    // A Client that never answers costs nothing either: all of it is back.
+    let asked = switch::quote(&c, &ann, &old, &better, 30, at).unwrap();
+    let new = atomic(&c, |c| {
+        switch::order(c, &ann, &old, &asked.quote.id, "key-switch-3", at)
+    })
+    .unwrap();
+    client(&c, false, at + 1000);
+    assert!(matches!(status(&c, &new).as_str(), "closing" | "ended"));
+    assert_eq!(wallet_of(&c, "ann"), (before.0 + MONTH / 30 * 23, 0));
+    sound(&c);
+}
+
 #[test]
 fn a_deleted_share_returns_every_day_that_was_not_delivered() {
     let (c, offer) = market();
@@ -1042,4 +1161,32 @@ fn new_seats_stop_while_daily_quota_is_on_sale() {
     c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
         .unwrap();
     ensure_seats_open_tx(&c).unwrap();
+}
+
+#[test]
+fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
+    let (c, _) = market();
+    let report = |installation: &str, used_milli, observed_ms| {
+        let item = usage::Capacity {
+            share_id: SHARE.into(),
+            window_days: 7,
+            used_milli,
+            // $840 for 40 % of a week: $300 a day.
+            metered_picos: quota_picos(840).to_string(),
+            observed_ms,
+        };
+        usage::capacity_tx(&c, installation, &item).unwrap()
+    };
+    let at = now();
+    assert!(!report("someone-else", 400, at));
+    assert!(!report("client-a", 0, at));
+    assert!(!report("client-a", 400, at + 2 * HOUR_MS));
+    assert_eq!(usage::capacity(&c, SHARE, at).unwrap(), Value::Null);
+    assert!(report("client-a", 400, at));
+    assert_eq!(usage::capacity(&c, SHARE, at).unwrap()["dailyUsd"], 300);
+    // An old figure says nothing about the account today.
+    assert_eq!(
+        usage::capacity(&c, SHARE, at + 4 * DAY_MS).unwrap(),
+        Value::Null
+    );
 }

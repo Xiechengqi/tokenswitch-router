@@ -119,6 +119,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             policy={catalog.data?.policy}
             focus={focus || undefined}
             changed={changed}
+            offers={catalog.data?.items ?? []}
+            open={(id) => show("mine", id)}
             shop={() => show("catalog")}
             buy={(offerId) => {
               const item = catalog.data?.items.find((found) => found.id === offerId);

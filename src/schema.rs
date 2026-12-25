@@ -616,6 +616,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0191_token_market_api_lists.sql"),
     ),
     (192, include_str!("../schema/0192_share_daily_quota.sql")),
+    (
+        193,
+        include_str!("../schema/0193_share_daily_capacity.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1564,7 +1568,8 @@ mod tests {
     // Migration 188 adds private approvals, receipts and the source epoch.
     // Migration 189 stores seller-confirmed listings and endpoint rules.
     // Migration 192 sells daily quota on Shares.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 407;
+    // Migration 193 keeps what an account can roughly serve.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 408;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

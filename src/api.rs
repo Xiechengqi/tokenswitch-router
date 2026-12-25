@@ -2509,6 +2509,7 @@ fn dashboard_machine_write_path(path: &str) -> bool {
         "/v1/shares/value-pricing/active",
         "/v1/shares/value-quota-watermarks",
         "/v1/shares/daily-statements",
+        "/v1/shares/daily-capacity",
     ];
     EXACT.contains(&path) || path.starts_with("/_gateway/")
 }

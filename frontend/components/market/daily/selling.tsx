@@ -11,7 +11,7 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
-import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
+import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
 
 /** "0.3 折" is 30 thousandths of the official price. */
 function useRate(initial: number) {
@@ -30,6 +30,7 @@ function TermsFields({
   rate,
   policy,
   peers,
+  capacity,
 }: {
   prefix: string;
   terms: Omit<Terms, "rateMilli">;
@@ -37,6 +38,7 @@ function TermsFields({
   rate: ReturnType<typeof useRate>;
   policy: Policy;
   peers: number[];
+  capacity?: Capacity | null;
 }) {
   const w = useWords();
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
@@ -52,6 +54,16 @@ function TermsFields({
           <Stepper size="sm" id={prefix + "-min"} name={w("最低购买额度，美元", "Smallest purchase in dollars")} value={min} min={policy.minDailyUsd} max={total} onChange={(value) => change({ ...terms, minDailyUsd: value })} />
         </div>
       </div>
+      {capacity ? (
+        <p className={cn(sub, "tabular-nums")}>
+          {w("参考：这个账号每天大约有 ", "For reference: this account can serve about ")}
+          <b className="font-semibold text-slate-900">${capacity.dailyUsd.toLocaleString("en-US")}</b>
+          {w(
+            ` 额度。按本期 ${capacity.windowDays} 天已用 ${percent(capacity.usedMilli)}、经过你 Client 的用量推算；别处也在用这个账号的话，实际会更多。`,
+            ` a day, judging by what your Client used of the current ${capacity.windowDays} days (${percent(capacity.usedMilli)}). If the account is also used elsewhere, it has more.`,
+          )}
+        </p>
+      ) : null}
       <div className="grid gap-2">
         <label htmlFor={prefix + "-rate"} className={label}>{w("按官方价几折卖", "Share of the official price")}</label>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -210,7 +222,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
             </p>
           )}
         </div>
-        <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} />
+        <TermsFields prefix="daily-new" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={share.capacity} />
         <p className={sub}>{w("上架后任何人都能直接买。额度不够时，系统会自动给买家退款，从你这天的收入里扣。", "Anyone can buy it right away. If the quota runs short, buyers are refunded automatically out of that day's income.")}</p>
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
         <div className="flex gap-2">
@@ -422,7 +434,7 @@ function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Pol
         </>
       }
     >
-      <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} />
+      <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={offer.capacity} />
       <p className={sub}>
         {w("新条件只影响新订单。已有买家本期不变，下期按到期前 72 小时的价格续订；涨价要买家确认，不确认就到期结束。", "New terms apply to new orders. Existing buyers keep this period and renew at the price that stands 72 hours before it ends; a rise needs their consent.")}
         {terms.totalDailyUsd < offer.soldDailyUsd ? w(` 已售 $${offer.soldDailyUsd}/天，高于新的总额，已有买家不受影响，只是不再接新订单。`, ` $${offer.soldDailyUsd} a day is already sold; those buyers keep it.`) : ""}

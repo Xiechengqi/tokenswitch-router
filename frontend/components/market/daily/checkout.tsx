@@ -11,9 +11,9 @@ import { suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import { Block, daily, discountText, Facts, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
-import { choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
+import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
 
-const FOOTER = "min-h-11 px-5";
+export const FOOTER = "min-h-11 px-5";
 
 /** Asks for a price whenever the order changes, and drops answers to old
  * questions. `null` asks for nothing. */
@@ -72,16 +72,17 @@ export function TopUp({ quote, purpose, onFunded }: { quote: Quote; purpose: str
     <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} suggestedAmount={suggestedTopupAmount(quote.funding.shortfallUnits)} idPrefix="daily-topup" onFunded={onFunded} />
   );
 }
-export function Balance({ quote, amount }: { quote?: Quote; amount: bigint }) {
+/** `refund` arrives with the order, so it is not part of the balance yet. */
+export function Balance({ quote, amount, refund = 0n }: { quote?: Quote; amount: bigint; refund?: bigint }) {
   const w = useWords();
   if (!quote) return <p className={cn(sub, "min-h-5")}>{w("正在核对余额…", "Checking your balance…")}</p>;
   const available = BigInt(quote.funding.availableUnits);
   const short = BigInt(quote.funding.shortfallUnits);
   return (
     <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
-      <span>{w("钱包余额", "Balance")} {money(available)}</span>
+      <span>{w("钱包余额", "Balance")} {money(available - refund)}</span>
       {short > 0n ? (
-        <strong className="font-semibold text-rose-700">{w(`还差 ${money(short)}`, `${money(short)} short`)}</strong>
+        <strong className="font-semibold text-rose-700">{w(`还差 ${charge(short)}`, `${charge(short)} short`)}</strong>
       ) : (
         <span>{w(`付款后剩 ${money(available - amount)}`, `${money(available - amount)} after paying`)}</span>
       )}
@@ -111,7 +112,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className={FOOTER} onPress={pay.closeTopup}>{w("返回订单", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`这笔订单还差 ${money(pay.short)}`, `This order is ${money(pay.short)} short`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`这笔订单还差 ${charge(pay.short)}`, `This order is ${charge(pay.short)} short`)} onFunded={pay.funded} />
       </Dialog>
     );
   const order = () =>
@@ -140,7 +141,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
         <>
           <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
           {pay.short > 0n ? (
-            <Button variant="primary" className={FOOTER} onPress={pay.openTopup}>{w(`充值 ${money(pay.short)}`, `Add ${money(pay.short)}`)}</Button>
+            <Button variant="primary" className={FOOTER} onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
           ) : (
             <Button variant="primary" className={FOOTER} isDisabled={!quote || task.busy} onPress={() => void order()}>
               {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}

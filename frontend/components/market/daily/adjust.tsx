@@ -6,7 +6,7 @@ import { Dialog } from "@/components/market/token/common";
 import { cn } from "@/lib/utils";
 import { Balance, TopUp, usePayment, useQuote } from "./checkout";
 import { choice, chosen, daily, discountText, label, other, Stepper, sub, Tag, useClock, useTask, useWords } from "./common";
-import { cost, money, planName, STEP, type Subscription } from "./model";
+import { charge, cost, money, planName, STEP, type Subscription } from "./model";
 
 /** One control for three things: up grows now, down shrinks the next period,
  * zero ends it. The picture shows both periods before anything is confirmed. */
@@ -35,7 +35,7 @@ export function Adjust({ sub: s, close, done }: { sub: Subscription; close: () =
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className="min-h-11 px-5" onPress={pay.closeTopup}>{w("返回", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`这次扩容还差 ${money(pay.short)}`, `Growing is ${money(pay.short)} short`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`这次扩容还差 ${charge(pay.short)}`, `Growing is ${charge(pay.short)} short`)} onFunded={pay.funded} />
       </Dialog>
     );
 
@@ -88,7 +88,7 @@ export function Adjust({ sub: s, close, done }: { sub: Subscription; close: () =
         <>
           <Button variant="ghost" className="min-h-11 px-5" onPress={close}>{w("先不改", "Not now")}</Button>
           {grows && pay.short > 0n ? (
-            <Button variant="primary" className="min-h-11 px-5" onPress={pay.openTopup}>{w(`充值 ${money(pay.short)}`, `Add ${money(pay.short)}`)}</Button>
+            <Button variant="primary" className="min-h-11 px-5" onPress={pay.openTopup}>{w(`充值 ${charge(pay.short)}`, `Add ${charge(pay.short)}`)}</Button>
           ) : (
             <Button variant="primary" className="min-h-11 px-5" isDisabled={unchanged || task.busy || (grows && !quote)} onPress={() => void save()}>{action}</Button>
           )}

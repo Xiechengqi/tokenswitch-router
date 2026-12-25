@@ -32,6 +32,11 @@ pub(crate) fn router() -> Router<ServerState> {
             post(confirm),
         )
         .route("/v1/share-daily/me/subscriptions/:id/exit", post(exit))
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/switch-quotes",
+            post(switch_quote),
+        )
+        .route("/v1/share-daily/me/subscriptions/:id/switch", post(switch))
         .route("/v1/share-daily/me/subscriptions/:id/claims", post(claim))
         .route(
             "/v1/share-daily/me/subscriptions/:id/decline-renewal",
@@ -289,6 +294,46 @@ async fn exit(
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| settle::exit(c, &who, &id, now())).await?;
     subscription(&state, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SwitchInput {
+    offer_id: String,
+    daily_usd: i64,
+}
+
+async fn switch_quote(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<SwitchInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let c = state.store.conn.lock().await;
+    Ok(Json(json!(switch::quote(
+        &c,
+        &who,
+        &id,
+        &input.offer_id,
+        input.daily_usd,
+        now(),
+    )?)))
+}
+
+/// Answers with the new subscription.
+async fn switch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Order>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let new = write(&state, |c| {
+        switch::order(c, &who, &id, &input.quote_id, &input.request_key, now())
+    })
+    .await?;
+    subscription(&state, &new).await
 }
 
 #[derive(Deserialize)]

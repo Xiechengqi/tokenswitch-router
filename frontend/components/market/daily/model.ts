@@ -22,6 +22,8 @@ export type Policy = {
   trialUsdMicros: number;
   trialHours: number;
 };
+/** What the account behind a Share can roughly serve. A hint for the seller. */
+export type Capacity = { dailyUsd: number; windowDays: number; usedMilli: number; observedMs: number };
 export type Offered = {
   shareName: string | null;
   appType: string;
@@ -62,6 +64,8 @@ export type Quote = {
   parallelLimit: number;
   expiresMs: number;
   funding: Funding;
+  /** Only when switching: what the old subscription gives back. */
+  refundUnits?: string;
 };
 export type Subscription = Offered & {
   id: string;
@@ -154,6 +158,7 @@ export type Offer = Offered &
     soldParts: number[];
     availableDailyUsd: number;
     buyers: number;
+    capacity: Capacity | null;
     uptimeMilli: number | null;
     outage: boolean;
     refundedUnits: string;
@@ -164,6 +169,7 @@ export type Offer = Offered &
 export type Candidate = Offered & {
   shareId: string;
   offerId: string | null;
+  capacity: Capacity | null;
   blockedReason: string | null;
   currentIssue: string | null;
   pricedModels: string[];
@@ -185,6 +191,10 @@ export function money(units: bigint | string | number) {
   if (!mills) return `${sign}<$0.001`;
   return `${sign}$0.${String(mills).padStart(3, "0").replace(/0$/, "")}`;
 }
+
+/** What someone still has to pay, rounded up to a cent: `money` rounds down, so
+ * a price less a refund would come out a cent short of its own line items. */
+export const charge = (units: bigint) => money(units <= 0n ? 0n : ((units * 100n + DOLLAR - 1n) / DOLLAR) * (DOLLAR / 100n));
 
 /** Quota used, in dollars with two decimals. */
 export const used = (picos: string | null | undefined) => Number(BigInt(picos ?? 0) / 10_000_000_000n) / 100;
@@ -234,6 +244,20 @@ export function sorted(items: Item[], by: Sort) {
 export function lowest(items: Item[]) {
   const steady = items.filter((item) => item.steady);
   return Math.min(...(steady.length ? steady : items).map((item) => item.rateMilli));
+}
+
+const others = (items: Item[], from: Subscription) =>
+  items.filter((item) => item.appType === from.appType && item.id !== from.offerId && !item.own && !item.subscriptionId);
+/** The closest amount somebody else can offer when nobody has the wanted one. */
+export const nearestReplacement = (items: Item[], from: Subscription, wanted: number) =>
+  nearest(others(items, from).flatMap((item) => choices(item).filter((daily) => refusal(item, daily) === null)), wanted);
+
+/** Where a buyer could go instead: the same kind of agent, or the setup would
+ * no longer work, and the same product first. */
+export function replacements(items: Item[], from: Subscription, wanted: number) {
+  const open = others(items, from).filter((item) => refusal(item, wanted) === null);
+  const same = (item: Item) => family(item) === family(from);
+  return [...sorted(open.filter(same), "price"), ...sorted(open.filter((item) => !same(item)), "price")];
 }
 
 /** Buyers look for the product, not for the company behind it. */

@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, nearest, nextReset, parallel, planName, refusal, sorted, used, type Item } from "./model";
+import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, nearest, nearestReplacement, nextReset, parallel, planName, refusal, replacements, sorted, used, type Item, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
   subscriptionLevel: null, models: [], totalDailyUsd: 300, availableDailyUsd: 120, soldParts: [60, 120],
   minDailyUsd: 30, rateMilli: 40, maxParallel: 10, maxBuyers: 10, uptimeMilli: 1000, uptimeDays: [],
   steady: true, blockedReason: null, trial: true, own: false, subscriptionId: null, ...over,
+});
+
+test("a price less a refund adds up on screen", () => {
+  const total = cost(60, 28), refund = 285_437_000n;
+  assert.deepEqual([money(total), money(refund), charge(total - refund)], ["$50.40", "$33.03", "$17.37"]);
+  assert.deepEqual([charge(cost(30, 50)), charge(1n), charge(0n)], ["$45.00", "$0.01", "$0.00"]);
 });
 
 test("prices match the ledger to the unit", () => {
@@ -80,4 +86,23 @@ test("time and concurrency", () => {
   const outages = [{ startedMs: DAY - HOUR, endedMs: DAY + HOUR, reason: "" }, { startedMs: DAY + 5 * HOUR, endedMs: null, reason: "" }];
   assert.equal(downOn(outages, 1, DAY + 7 * HOUR), 3 * HOUR);
   assert.equal(downOn(outages, 0, DAY + 7 * HOUR), HOUR);
+});
+
+test("a replacement works with the same agent and is the same product if possible", () => {
+  const from = { offerId: "a", appType: "codex", providerType: "codex_oauth", providerIdentity: null } as Subscription;
+  const items = [
+    item(),
+    item({ id: "other-product", providerType: "grok", rateMilli: 10 }),
+    item({ id: "flaky", rateMilli: 20, steady: false }),
+    item({ id: "good", rateMilli: 60 }),
+    item({ id: "other-agent", appType: "claude" }),
+    item({ id: "mine", own: true }),
+    item({ id: "held", subscriptionId: "s" }),
+    item({ id: "small", availableDailyUsd: 30 }),
+    item({ id: "down", blockedReason: "outage" }),
+  ];
+  assert.deepEqual(replacements(items, from, 60).map((found) => found.id), ["good", "flaky", "other-product"]);
+  assert.deepEqual(replacements(items, from, 200), []);
+  assert.equal(nearestReplacement(items, from, 200), 120);
+  assert.equal(nearestReplacement([item()], from, 200), undefined);
 });

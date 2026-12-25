@@ -11,9 +11,10 @@ import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { walletTopupHref } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import { Adjust } from "./adjust";
+import { Switch } from "./switch";
 import { card, daily, discountText, Facts, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason } from "./messages";
-import { cost, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, used, type Detail, type Policy, type Subscription } from "./model";
+import { cost, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, used, type Detail, type Item, type Policy, type Subscription } from "./model";
 
 export function Subscriptions({
   items,
@@ -22,8 +23,10 @@ export function Subscriptions({
   policy,
   focus,
   changed,
+  offers,
   shop,
   buy,
+  open,
 }: {
   items?: Subscription[];
   loading: boolean;
@@ -31,8 +34,10 @@ export function Subscriptions({
   policy?: Policy;
   focus?: string;
   changed: () => void;
+  offers: Item[];
   shop: () => void;
   buy: (offerId: string) => void;
+  open: (id: string) => void;
 }) {
   const w = useWords();
   const clock = useClock();
@@ -55,7 +60,7 @@ export function Subscriptions({
           <Button variant="outline" size="sm" className="mt-3 h-9" onPress={shop}>{w("去选购", "Go to the shop")}</Button>
         </Empty>
       ) : null}
-      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} />))}
+      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} />))}
       {past.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-past">
           <div className="flex items-center gap-2">
@@ -150,7 +155,7 @@ function Notice({ title, children, action }: { title: string; children: React.Re
   );
 }
 
-function Card({ s, focused, changed }: { s: Subscription; focused: boolean; changed: () => void }) {
+function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -159,6 +164,7 @@ function Card({ s, focused, changed }: { s: Subscription; focused: boolean; chan
   const { data: detail } = useDaily<Detail>("me/subscriptions/" + s.id, version + s.revision, 60_000);
   const [adjusting, adjust] = React.useState(false);
   const [leaving, leave] = React.useState(false);
+  const [switching, swap] = React.useState(false);
   const task = useTask();
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
@@ -215,7 +221,12 @@ function Card({ s, focused, changed }: { s: Subscription; focused: boolean; chan
             `${s.exit.continuousMs >= s.exit.requiredMs ? `已连续 ${duration(s.exit.continuousMs, w)}` : `最近 7 天有 ${duration(s.exit.weekMs, w)}`}用不了，你可以提前退出`,
             `${duration(Math.max(s.exit.continuousMs, s.exit.weekMs), w)} of downtime: you can leave early`,
           )}
-          action={<Button size="sm" variant="primary" className="h-9" onPress={() => leave(true)}>{w("退出并退款", "Leave and get a refund")}</Button>}
+          action={
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" className="h-9" onPress={() => leave(true)}>{w("退出并退款", "Leave and get a refund")}</Button>
+              {policy?.salesEnabled ? <Button size="sm" variant="primary" className="h-9" onPress={() => swap(true)}>{w("换一个", "Switch")}</Button> : null}
+            </div>
+          }
         >
           {w("用不了的那些天已经按规则退款。也可以继续用，额度照常。", "Those days are refunded already. You can also stay; nothing changes.")}
         </Notice>
@@ -300,6 +311,7 @@ function Card({ s, focused, changed }: { s: Subscription; focused: boolean; chan
       ) : null}
       {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
       {adjusting ? <Adjust sub={s} close={() => adjust(false)} done={() => { adjust(false); refresh(); }} /> : null}
+      {switching ? <Switch from={s} shop={offers} policy={policy} close={() => swap(false)} done={(id) => { swap(false); refresh(); open(id); }} /> : null}
       <ConfirmAlertDialog
         open={leaving}
         busy={task.busy}

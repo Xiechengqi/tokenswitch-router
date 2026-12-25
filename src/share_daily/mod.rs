@@ -28,6 +28,7 @@ pub(crate) mod outage;
 mod renewal;
 mod routes;
 mod settle;
+mod switch;
 #[cfg(test)]
 mod tests;
 pub(crate) mod usage;
@@ -369,9 +370,6 @@ impl Lot {
     }
 }
 
-/// Dollars a day already promised to someone: what running subscriptions hold
-/// and what is being bought right now. A cancelled period still counts until
-/// the Client has confirmed that the access is gone.
 /// What each buyer holds or is about to hold, in the order they came.
 fn sold_parts(c: &Connection, share: &str) -> Result<Vec<i64>> {
     rows(
@@ -387,6 +385,9 @@ fn sold_parts(c: &Connection, share: &str) -> Result<Vec<i64>> {
     )
 }
 
+/// Dollars a day already promised to someone: what running subscriptions hold
+/// and what is being bought right now. A cancelled period still counts until
+/// the Client has confirmed that the access is gone.
 fn sold(c: &Connection, share: &str) -> Result<i64> {
     Ok(sold_parts(c, share)?.iter().sum())
 }

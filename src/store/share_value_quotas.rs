@@ -403,11 +403,17 @@ enum ValueOperation {
     Watermark(WatermarkPayload),
     Watermarks(Vec<Result<WatermarkPayload, RejectedWatermark>>),
     DailyStatements(Vec<crate::share_daily::usage::Statement>),
+    DailyCapacity(Vec<crate::share_daily::usage::Capacity>),
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DailyStatementsPayload {
     items: Vec<crate::share_daily::usage::Statement>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DailyCapacityPayload {
+    items: Vec<crate::share_daily::usage::Capacity>,
 }
 fn bad_payload(error: serde_json::Error) -> AppError {
     AppError::BadRequest(error.to_string())
@@ -473,6 +479,15 @@ fn parse_value_operation(
                 return Err(AppError::BadRequest("invalid daily statement batch".into()));
             }
             Ok(ValueOperation::DailyStatements(items))
+        }
+        "share_daily_capacity" => {
+            let items = DailyCapacityPayload::deserialize(payload)
+                .map_err(bad_payload)?
+                .items;
+            if items.is_empty() || items.len() > crate::share_daily::usage::MAX_STATEMENTS {
+                return Err(AppError::BadRequest("invalid capacity batch".into()));
+            }
+            Ok(ValueOperation::DailyCapacity(items))
         }
         _ => Err(AppError::BadRequest(
             "unsupported value quota action".into(),
@@ -856,6 +871,7 @@ impl AppStore {
                 | "share_value_quota_watermark"
                 | "share_value_quota_watermarks"
                 | "share_daily_statements"
+                | "share_daily_capacity"
         ) {
             return Err(AppError::BadRequest(
                 "unsupported value quota action".into(),
@@ -1228,6 +1244,17 @@ fn apply_value_operation(
                 results.push(result);
             }
             Ok(ValueOutcome::Ready(serde_json::json!({"items":results})))
+        }
+        ValueOperation::DailyCapacity(items) => {
+            let mut kept = 0;
+            for item in &items {
+                kept += i64::from(crate::share_daily::usage::capacity_tx(
+                    tx,
+                    installation_id,
+                    item,
+                )?);
+            }
+            Ok(ValueOutcome::Ready(serde_json::json!({"kept":kept})))
         }
         ValueOperation::DailyStatements(items) => {
             let mut results = Vec::with_capacity(items.len());

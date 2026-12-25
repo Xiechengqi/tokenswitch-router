@@ -194,3 +194,65 @@ pub(crate) fn unsupported_tx(c: &Connection, installation: &str) -> Result<()> {
     )?;
     Ok(())
 }
+
+/// What the account behind a Share can serve, as its Client metered it. Only
+/// shown to the seller; nothing is refused or limited by it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Capacity {
+    pub share_id: String,
+    pub window_days: i64,
+    /// How much of the provider's window is used, in thousandths.
+    pub used_milli: i64,
+    /// What that part cost at platform prices.
+    pub metered_picos: String,
+    pub observed_ms: i64,
+}
+
+/// True when it was kept. A figure that makes no sense is dropped, not an error.
+pub(crate) fn capacity_tx(c: &Connection, installation: &str, item: &Capacity) -> Result<bool> {
+    let sane = (1..=31).contains(&item.window_days)
+        && (1..=1000).contains(&item.used_milli)
+        && (1..=now() + HOUR_MS).contains(&item.observed_ms)
+        && crate::share_value_pricing::unsigned_decimal(&item.metered_picos).is_ok();
+    if !sane {
+        return Ok(false);
+    }
+    let changed = c.execute(
+        "INSERT INTO share_daily_capacity(share_id,window_days,used_milli,metered_picos,observed_ms)
+         SELECT share_id,?3,?4,?5,?6 FROM shares WHERE share_id=?1 AND installation_id=?2
+         ON CONFLICT(share_id) DO UPDATE SET window_days=excluded.window_days,used_milli=excluded.used_milli,
+            metered_picos=excluded.metered_picos,observed_ms=excluded.observed_ms",
+        params![
+            item.share_id,
+            installation,
+            item.window_days,
+            item.used_milli,
+            item.metered_picos,
+            item.observed_ms
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Whole dollars a day, or nothing without a recent figure.
+pub(super) fn capacity(c: &Connection, share: &str, ts: i64) -> Result<Value> {
+    let row: Option<(i64, i64, String, i64)> = c
+        .query_row(
+            "SELECT window_days,used_milli,metered_picos,observed_ms FROM share_daily_capacity
+             WHERE share_id=?1 AND observed_ms>?2",
+            params![share, ts - 3 * DAY_MS],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(row
+        .and_then(|(days, used, metered, observed)| {
+            let metered: i128 = metered.parse().ok()?;
+            let daily = metered.checked_mul(1000)? / i128::from(used * days) / quota_picos(1);
+            (daily > 0).then(|| {
+                json!({"dailyUsd": i64::try_from(daily).ok(), "windowDays": days,
+                    "usedMilli": used, "observedMs": observed})
+            })
+        })
+        .unwrap_or(Value::Null))
+}
