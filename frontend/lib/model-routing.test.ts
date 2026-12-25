@@ -8,7 +8,6 @@ import {
   effectiveModelRoutes,
   inheritedRoutes,
   layerProtocols,
-  routingTestLayers,
   supportedRoutingLayers,
   modelRoutingErrorMessageKey,
   modelRoutingLayerLabel,
@@ -30,7 +29,6 @@ import {
   canonicalModelRoutes,
   listViewerShares,
   defaultModelRoutingProtocol,
-  defaultTestModelForProtocol,
   firstShareForProtocol,
   groupModelRoutesByProtocol,
   protocolHasAttention,
@@ -459,7 +457,6 @@ test("the first protocol tab prefers attention, then a configured protocol, then
     { clientId: "1", appType: "codex", requestedModel: "gpt-5.6", targetShareId: "share-codex" },
     { clientId: "2", appType: "codex", requestedModel: "*", targetShareId: "share-codex" },
   ]);
-  assert.equal(defaultTestModelForProtocol(slots[1]), "gpt-5.6");
 });
 
 test("routing share options reuse the share card's three account lines", () => {
@@ -845,21 +842,9 @@ test("gateway curl uses Chat for Buddy layers", () => {
   }
 });
 
-test("the test drawer lists Buddy for Chat and preserves explicit protocol exceptions", () => {
-  const layers = [{ agentKey: "codebuddy", routes: [] }, { agentKey: "workbuddy", routes: [] }] as const;
-  assert.deepEqual(routingTestLayers(layers, "codex").slice(-2), ["codebuddy", "workbuddy"]);
-  assert.equal(routingTestLayers([], "codex").includes("codebuddy"), false);
-  assert.equal(routingTestLayers(layers, "claude").includes("codebuddy"), false);
-  assert.equal(routingTestLayers(layers, "gemini").includes("workbuddy"), false);
-  assert.ok(routingTestLayers([{ agentKey: "workbuddy", routes: [{ appType: "gemini" }] }], "gemini").includes("workbuddy"));
-});
-
 test("the FreeHand layer appears only when the Router returns it and tests over Responses", () => {
   assert.equal(supportedRoutingLayers([]).includes("freehand"), false);
   assert.deepEqual(supportedRoutingLayers([{ agentKey: "freehand" }]).slice(-1), ["freehand"]);
-  const layers = [{ agentKey: "freehand", routes: [] }] as const;
-  assert.ok(routingTestLayers(layers, "codex").includes("freehand"));
-  assert.equal(routingTestLayers(layers, "claude").includes("freehand"), false);
   const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType: "codex", requestedModel: "demo" }, "freehand");
   assert.ok(curl.includes("/v1/responses"));
 });

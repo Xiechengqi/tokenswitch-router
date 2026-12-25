@@ -424,7 +424,8 @@ function ClientChatDock({
       </button>
     );
     return (
-      <div className="fixed right-5 z-40" style={dockStyle} data-client-chat-dock>
+      // On narrow screens a page's own bottom bar pushes the button up, off its actions.
+      <div className="fixed right-5 z-40" style={{ bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }} data-client-chat-dock>
         {showUnreadReminders && totalUnread > 0 ? (
           <Badge color="danger" aria-label={t("chat.unread", { count: totalUnread })}>
             <Badge.Anchor>{button}</Badge.Anchor>

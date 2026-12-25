@@ -6,7 +6,8 @@ import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { PageSkeleton } from "@/components/common/page-skeleton";
-import { ModelHubPanel, useModelRoutingController, type ModelRoutingController } from "@/components/dashboard/model-hub-panel";
+import { useModelRoutingController, type ModelRoutingController } from "@/components/dashboard/model-hub-controller";
+import { ModelHubPanel } from "@/components/dashboard/model-hub-panel";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ROUTER_BEFORE_NAVIGATE_EVENT, type RouterBeforeNavigateDetail } from "@/lib/dashboard-nav";
 import {

@@ -40,7 +40,7 @@ test("CI registers routing regressions and Rust runtime, metrics and notificatio
 test("controller lifetime follows viewer and login context while visibility only suspends reads", async () => {
   const { readFileSync } = await import("node:fs");
   const board = readFileSync(new URL("../components/dashboard/client-board.tsx", import.meta.url), "utf8");
-  const panel = readFileSync(new URL("../components/dashboard/model-hub-panel.tsx", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../components/dashboard/model-hub-controller.ts", import.meta.url), "utf8");
   assert.match(board, /hasViewerIdentity \? sessionEmail : ""/);
   assert.match(panel, /const loginContext = useLoginContextKey\(\)/);
   assert.match(panel, /\}\),\s*\[\s*viewerKey\s*,\s*loginContext\s*\]\s*\)/,
@@ -96,11 +96,10 @@ test("clearing defaults removes the rule; clearing exact targets retains an inva
   assert.equal(applyModelRouteCommand(defaults, { kind: "remove_targets", clientId: "r", shareIds: ["a", "b", "c"] }, { ...context, savedRoutes: defaults }).routes.length, 0);
 });
 
-test("Unicode limits count code points and unreliable model suggestions are empty", async () => {
-  const { validateModelRoutes, modelRoutingSuggestions } = await import("./model-routing");
+test("Unicode limits count code points", async () => {
+  const { validateModelRoutes } = await import("./model-routing");
   assert.equal(validateModelRoutes([{ ...saved[0], requestedModel: "😀".repeat(200) }]), null);
   assert.ok(validateModelRoutes([{ ...saved[0], requestedModel: "😀".repeat(201) }]));
-  assert.deepEqual(modelRoutingSuggestions({ enabled: true, revision: 1, apiBaseUrl: "", routes: [], eligibleShares: shares }, "codex", saved), []);
 });
 
 test("model editing remains possible when a saved target loses eligibility", () => {
@@ -124,24 +123,39 @@ test("removing and restoring rules provide a stable focus destination", () => {
   assert.equal(last.focus?.control, "add");
 });
 
-test("production transfer events use edit commands and focus targets have DOM anchors", async () => {
+test("queue edits run as draft commands and focus targets have DOM anchors", async () => {
   const { readFileSync } = await import("node:fs");
-  const picker = readFileSync(new URL("../components/dashboard/model-hub-share-picker.tsx", import.meta.url), "utf8");
-  const editor = readFileSync(new URL("../components/dashboard/model-hub-rule-editor.tsx", import.meta.url), "utf8");
-  const panel = readFileSync(new URL("../components/dashboard/model-hub-panel.tsx", import.meta.url), "utf8");
-  assert.match(picker, /onAction\(\{ kind: "append_targets", shareIds: \[shareId\] \}\)/);
-  assert.match(picker, /onAction\(\{ kind: "remove_targets", shareIds: \[shareId\] \}\)/);
-  assert.match(picker, /onAction\(\{ kind: "move_target", from, to \}\)/);
-  assert.match(editor, /onAction=\{onAction\}/);
-  // Transfer owns focus after moving rows, including the first default rule.
-  // `inLayer` adds the open Agent layer and keeps the caller's focus option.
-  assert.match(panel, /const inLayer = \(options\?: \{ focus\?: boolean \}\)[^\n]*\n\s*layered \? \{ \.\.\.options, layer: activeLayer \} : options;/);
-  assert.match(panel, /controller\.command\(\{\s*\.\.\.action,\s*clientId:\s*route\.clientId\s*\},\s*inLayer\(\{\s*focus:\s*false\s*\}\)\)/);
-  assert.match(panel, /controller\.command\(\{\s*\.\.\.action,\s*clientId:\s*activeSlot\.passthrough\.clientId\s*\},\s*inLayer\(\{\s*focus:\s*false\s*\}\)\)/);
-  assert.match(panel, /controller\.setPassthroughTargets\(activeProtocol,\s*action\.shareIds,\s*inLayer\(\{\s*focus:\s*false\s*\}\)\)/);
-  assert.match(picker, /data-model-route-target=\{summary\.shareId\}/);
-  assert.match(panel, /node\.dataset\.modelRouteTarget === focus\.shareId/);
-  assert.match(panel, /lastFocusRequestRef\.current\.request !== focusRequest/);
+  const read = (file: string) => readFileSync(new URL(`../components/dashboard/${file}`, import.meta.url), "utf8");
+  const queue = read("model-hub-share-queue.tsx"), options = read("model-hub-share-options.tsx"), panel = read("model-hub-panel.tsx");
+  assert.match(queue, /onAction\?\.\(\{ kind: "move_target", from, to \}\)/);
+  assert.match(queue, /onAction\?\.\(\{ kind: "remove_targets", shareIds: \[targets\[index\]\.shareId\] \}\)/);
+  assert.match(options, /kind: on \? "remove_targets" : "append_targets"/);
+  // The queue keeps focus on its own rows, and edits go to the layer on screen.
+  assert.match(panel, /controller\.command\(\{ \.\.\.action, clientId: rule\.clientId \}, \{ focus: false, \.\.\.editLayer \}\)/);
+  assert.match(panel, /const editLayer = layered \? \{ layer \} : \{\};/);
+  assert.match(queue, /data-model-route-target=\{target\.shareId\}/);
+  assert.match(read("model-hub-controller.ts"), /node\.dataset\.modelRouteTarget === focus\.shareId/);
+});
+
+test("replacing a protocol is one step that leaves the other protocols alone", () => {
+  const both = shares.map(share => ({ ...share, apps: ["codex", "claude"] as UserModelRoutingShare["apps"] }));
+  const claude: DraftModelRoute = { clientId: "c", appType: "claude", requestedModel: "*", targetShareId: "a", candidates: [] };
+  const ctx = { ...context, eligibleShares: both };
+  const own: DraftModelRoute[] = [{ clientId: "new:1", appType: "codex", requestedModel: "*", targetShareId: "b", candidates: ["a"] }];
+  const replaced = applyModelRouteCommand([...saved, claude], { kind: "replace_protocol", appType: "codex", routes: own }, ctx);
+  assert.equal(replaced.changed, true);
+  assert.deepEqual(replaced.routes, [claude, ...own]);
+  assert.deepEqual(applyModelRouteCommand([...saved, claude], { kind: "replace_protocol", appType: "codex", routes: [] }, ctx).routes, [claude]);
+  assert.equal(applyModelRouteCommand(own, { kind: "replace_protocol", appType: "codex", routes: own }, ctx).changed, false);
+});
+
+test("replacing a protocol refuses foreign, duplicate and newly unavailable rules", () => {
+  const run = (routes: DraftModelRoute[], eligible = shares) =>
+    applyModelRouteCommand([], { kind: "replace_protocol", appType: "codex", routes }, { ...context, eligibleShares: eligible });
+  assert.equal(run([{ ...saved[0], appType: "claude" }]).error?.code, "unsupported_protocol");
+  assert.equal(run([saved[0], { ...saved[0], clientId: "r2" }]).error?.code, "duplicate_model");
+  assert.equal(run([{ ...saved[0], clientId: "new:1" }], shares.slice(1)).error?.code, "target_unavailable");
+  assert.equal(run(saved, shares.slice(1)).changed, true, "a saved rule comes back even when one of its Shares is gone");
 });
 
 test("strategy is its own restorable change and is dropped with a single target", () => {

@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { messages, type AppLocale, type MessageKey } from "@/lib/i18n";
+import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
+import { protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
+import type { UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
+import { ModelHubRuleEditor } from "./model-hub-rule-editor";
+import { ModelHubShareOptions } from "./model-hub-share-options";
+import { ModelHubToolList } from "./model-hub-tool-list";
+
+// Static markup only: no browser, screenshots or UI automation.
+function translator(locale: AppLocale) {
+  return (key: MessageKey, params?: Record<string, string | number>) =>
+    Object.entries(params || {}).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), messages[locale][key]);
+}
+const share = (id: string, extra: Partial<UserModelRoutingShare> = {}): UserModelRoutingShare => ({
+  shareId: id, shareName: id, subdomain: `${id}-share`, directApiUrl: "", access: "owner", freeAccess: false, isOnline: true, apps: ["codex"], ...extra,
+});
+const shares = [
+  share("a", { appCapabilities: [{ app: "codex", kind: "official_oauth", accountEmail: "p***t@example.test", modelPolicy: { mode: "single", upstreamModel: "fixed-model" },
+    quota: { status: "ok", tiers: [{ name: "five_hour", utilization: 90 }] } }] as UserModelRoutingShare["appCapabilities"] }),
+  share("b"), share("off", { isOnline: false }),
+];
+const rule: DraftModelRoute = { clientId: "r", appType: "codex", requestedModel: "*", targetShareId: "a", candidates: ["b", "off", "gone"] };
+const profile = {
+  enabled: true, revision: 1, apiBaseUrl: "https://api.example.test", eligibleShares: shares, agentLayers: [],
+  routes: [{ id: "r", appType: "codex", requestedModel: "*", targetShareId: "a", candidates: ["b", "off", "gone"], createdAt: "", updatedAt: "" }],
+  routeCooldowns: [{ routeId: "r", targetShareId: "a", remainingSecs: 540, scope: "account" }],
+} as unknown as UserModelRoutingResponse;
+const never = () => { throw new Error("static render must not mutate"); };
+
+for (const locale of ["en", "zh-CN"] as const) {
+  const t = translator(locale);
+  const editor = (route: DraftModelRoute, props: Partial<Parameters<typeof ModelHubRuleEditor>[0]> = {}) => renderToStaticMarkup(
+    <ModelHubRuleEditor route={route} fallback={route.requestedModel === "*"} appLabel="OpenAI" targets={routeTargetViews(profile, route)} open onToggle={never}
+      onAction={never} onStrategy={never} onModel={never} onRemove={never} locale={locale} t={t} {...props} />);
+
+  test(`${locale}: the queue says which Share is used and why others are passed over`, () => {
+    const html = editor(rule);
+    assert.match(html, /a-share[\s\S]*b-share[\s\S]*off-share[\s\S]*gone/, "failover order");
+    assert.ok(html.includes(t("modelHub.cooldown.minutes", { n: 9 })));
+    assert.equal(html.split(t("gateway.queue.current")).length - 1, 1, "one Share in use: the first one ready");
+    assert.ok(html.includes(t("gateway.reason.offline")) && html.includes(t("gateway.reason.unavailable")));
+    assert.ok(html.includes(t("gateway.queue.fixedModel", { model: "fixed-model" })));
+    assert.ok(html.includes(t("gateway.queue.left", { percent: 10 })));
+    assert.ok(html.includes(`aria-label="${t("gateway.queue.remove", { name: "gone" })}"`), "a missing target stays removable");
+    assert.doesNotMatch(html, />[^<]*p\*\*\*t@example.test/, "account identity stays in the tooltip");
+    assert.equal([...html.matchAll(/data-model-route-target=/g)].length, 4);
+    for (const button of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) assert.doesNotMatch(button[0].slice(7), /<button\b/);
+  });
+
+  test(`${locale}: inherited rules show live state without any way to edit`, () => {
+    const html = editor(rule, { readOnly: true });
+    assert.ok(html.includes("a-share"));
+    assert.doesNotMatch(html, /data-model-route-target|<input/);
+    assert.ok(!html.includes(t("modelHub.strategy.balanced")));
+    assert.equal([...html.matchAll(/<button\b/g)].length, 1, "only the fold button");
+  });
+
+  test(`${locale}: the last Share of "all other models" cannot be removed`, () => {
+    const single = { ...rule, candidates: [] };
+    assert.doesNotMatch(editor(single), /data-model-route-target/);
+    assert.match(editor({ ...single, requestedModel: "gpt" }), /data-model-route-target="a"/);
+  });
+
+  test(`${locale}: a model rule keeps its name field, explains problems and offers known names`, () => {
+    const html = editor({ ...rule, requestedModel: "" }, { problem: "model", suggestions: ["gpt-seen"] });
+    const described = html.match(/<input\b[^>]*aria-invalid="true"[^>]*aria-describedby="([^"]+)"/)?.[1];
+    assert.ok(described && html.includes(`id="${described}"`));
+    assert.ok(html.includes(t("gateway.save.problem.model")));
+    assert.ok(html.includes(">gpt-seen</button>"));
+    assert.doesNotMatch(editor({ ...rule, requestedModel: "gpt" }, { suggestions: ["gpt-seen"] }), /gpt-seen/);
+    assert.doesNotMatch(editor(rule), /<input/, "the fallback rule has no name to edit");
+  });
+
+  test(`${locale}: a folded rule still names its Shares`, () => {
+    const html = editor({ ...rule, requestedModel: "gpt" }, { open: false });
+    assert.match(html, /aria-expanded="false"[\s\S]*gpt[\s\S]*a-share[\s\S]*b-share/);
+    assert.doesNotMatch(html, /<input|<ol/);
+  });
+
+  test(`${locale}: the Share checklist locks what cannot change`, () => {
+    const render = (selected: string[], props = {}) => renderToStaticMarkup(<ModelHubShareOptions options={routeTargetViews(profile, { ...rule, candidates: ["b", "off"] })}
+      selected={selected} app="codex" model="*" onAction={never} locale={locale} t={t} {...props} />);
+    const box = (html: string, name: string) => [...html.matchAll(/<button\b[^>]*role="checkbox"[\s\S]*?<\/button>/g)].find(match => match[0].includes(name))![0];
+    assert.match(box(render(["a"]), "a-share"), /aria-checked="true"/);
+    assert.match(box(render(["a"], { keepLast: true }), "a-share"), /disabled=""/);
+    const full = render(["1", "2", "3", "4", "5", "a"]);
+    assert.match(box(full, "b-share"), /disabled=""/, "a full queue takes no more");
+    assert.doesNotMatch(box(full, "a-share"), /disabled=""/, "but its Shares can still be unticked");
+  });
+
+  test(`${locale}: every tool shows where it goes now and whose rules it uses`, () => {
+    const draft: RoutingDraft = { routes: [rule], agentLayers: [{ agentKey: "codex", routes: [{ ...rule, clientId: "own", targetShareId: "b", candidates: [] }] }] };
+    const html = renderToStaticMarkup(<ModelHubToolList layers={[DEFAULT_MODEL_ROUTING_LAYER, "codex", "grok"]} value="codex"
+      outlets={layer => visibleLayerProtocols(draft, layer).map(app => protocolOutlet(profile, draft, layer, app))}
+      requests={{ codex: { count: 3, live: true } }} onSelect={never} t={t} />);
+    const row = (name: string) => [...html.matchAll(/<button\b[\s\S]*?<\/button>/g)].map(match => match[0]).find(item => item.includes(`>${name}<`))!;
+    assert.match(row("Codex"), /aria-current="true"/);
+    assert.ok(row("Codex").includes("b-share") && row("Codex").includes(t("gateway.tools.own")) && row("Codex").includes(t("gateway.tools.count", { count: 3 })));
+    assert.ok(row("Grok").includes(t("gateway.tools.inherited")));
+    assert.ok(row("Grok").includes("b-share"), "the first choice is cooling down, so the second one is named");
+  });
+}

@@ -80,7 +80,7 @@ import { ClientLinkButton } from "@/components/dashboard/client-link-button";
 import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 import { ClientSubdomainChangeDialog } from "@/components/dashboard/client-subdomain-change-dialog";
 import { ClientLogsDialog } from "@/components/dashboard/client-logs-dialog";
-import { useModelRoutingController } from "@/components/dashboard/model-hub-panel";
+import { useModelRoutingController } from "@/components/dashboard/model-hub-controller";
 import {
   clientListTabFromQuery,
   listViewerShares,

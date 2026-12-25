@@ -1,111 +1,111 @@
 "use client";
 
-// Hallmark · component: rule editor · modern-minimal · existing Router tokens
-// Pre-emit critique: P4 H4 E4 S5 R5 V4. Keyboard actions complement dragging.
+// One rule: which model it is for, its Share queue and how new sessions pick
+// from it. Collapsed, it still says where the requests go. HeroUI controls come
+// in through `addShare`: @heroui/react cannot load in the static-markup tests.
 import * as React from "react";
-import { Clock3, Trash2 } from "lucide-react";
-import { SharePoolPicker, type PickerAction } from "./model-hub-share-picker";
-import { modelRouteStrategy, modelRouteTargets, type DraftModelRoute } from "@/lib/model-routing";
-import type { ModelRouteCooldown, ModelRouteStrategy, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
+import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
+import { MAX_MODEL_ROUTE_TARGETS, modelRouteStrategy, type DraftModelRoute } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
+import { shareDisplayName, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
+import type { ModelRouteStrategy } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { ModelHubShareQueue, type QueueAction } from "./model-hub-share-queue";
 
+type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 export function modelRouteEditorId(clientId: string) { return `model-route-${encodeURIComponent(clientId)}`; }
-export function ModelHubRuleEditor({ kind, position = 1, route, app, appLabel, shares, disabled, addBlockedReason, duplicate = false, traffic, cooldowns, onAction, onTargets, onStrategy, onModel, onRemove, locale, t }: {
-  /** Fixed by the slot that renders the row, never inferred from its value:
-   * an exact row whose draft model is `*` must keep its input and delete button. */
-  kind: "default" | "exact"; position?: number;
-  route?: DraftModelRoute | null; app: ModelRoutingApp; appLabel: string; shares: UserModelRoutingShare[];
-  disabled: boolean; addBlockedReason?: string; duplicate?: boolean; traffic?: Map<string, ShareRouteTraffic>;
-  /** Saved-route breaker state for this rule, from the last profile load. */
-  cooldowns?: ModelRouteCooldown[];
-  onAction: (action: PickerAction) => boolean;
-  onTargets: (ids: string[]) => void; onStrategy?: (strategy: ModelRouteStrategy) => void;
+
+const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, onToggle, readOnly = false, disabled = false, problem = null, traffic, answering, suggestions = [], addShare, onAction, onStrategy, onModel, onRemove, locale, t }: {
+  route: DraftModelRoute;
+  /** The "all other models" rule: no name to edit, and it keeps one Share. */
+  fallback: boolean;
+  appLabel: string; targets: RouteTargetView[];
+  open: boolean; onToggle: () => void;
+  readOnly?: boolean; disabled?: boolean;
+  /** What stops this rule from being saved, once worth showing. */
+  problem?: RoutingProblem["kind"] | null;
+  traffic?: Map<string, ShareRouteTraffic>; answering?: ReadonlySet<string>;
+  suggestions?: string[]; addShare?: React.ReactNode;
+  onAction?: (action: QueueAction) => boolean; onStrategy?: (strategy: ModelRouteStrategy) => void;
   onModel?: (model: string) => void; onRemove?: () => void;
-  locale: AppLocale; t: (key: MessageKey, params?: Record<string, string | number>) => string;
+  locale: AppLocale; t: T;
 }) {
-  const errorId = React.useId();
-  const exact = kind === "exact" && !!route;
-  const ruleLabel = kind === "default" ? t("modelHub.passthrough") : route?.requestedModel.trim() || t("modelHub.unnamedRule", { order: position });
-  return <section id={modelRouteEditorId(route?.clientId || `default:${app}`)} tabIndex={-1}
-    className="grid min-w-0 gap-3 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
-    aria-label={`${appLabel} · ${ruleLabel}`}>
-    {exact ? <div className="flex min-w-0 items-end gap-2">
-      <label className="grid min-w-0 flex-1 gap-1.5 font-mono text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
-        {t("modelHub.model")}
-        <input value={route.requestedModel} disabled={disabled} aria-required="true"
-          aria-invalid={duplicate || !route.requestedModel.trim() || !route.targetShareId ? true : undefined} aria-describedby={errorId}
-          onChange={event => onModel?.(Array.from(event.target.value).slice(0, 200).join(""))}
-          className="h-11 min-w-0 rounded-lg border border-input bg-card px-3 font-mono text-sm normal-case tracking-normal text-foreground transition-colors duration-200 placeholder:text-muted-foreground/50 hover:border-primary/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring aria-[invalid=true]:border-red-300 disabled:opacity-50"
-          placeholder={t("modelHub.modelPlaceholder")} />
-      </label>
-      {/* Native control, like the Transfer list: @heroui/react is ESM-only and
-          would stop the server-rendered editor tests from loading under tsx. */}
-      <button type="button" disabled={disabled} aria-label={t("modelHub.removeRoute")} onClick={onRemove}
-        className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-danger transition-colors duration-200 hover:bg-red-50 active:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40">
-        <Trash2 className="size-4" aria-hidden />
-      </button>
-    </div> : null}
-    <SharePoolPicker shares={shares} selected={modelRouteTargets(route)} app={app} routeKey={route?.clientId || `default:${app}`}
-      disabled={disabled} addBlockedReason={addBlockedReason} traffic={traffic} onChange={onTargets} onAction={onAction} locale={locale} t={t} />
-    {route && onStrategy && modelRouteTargets(route).length > 1
-      ? <RouteStrategyToggle value={modelRouteStrategy(route)} disabled={disabled} onChange={onStrategy} t={t} /> : null}
-    {route && cooldowns?.length ? <RouteCooldowns cooldowns={cooldowns} targets={modelRouteTargets(route)} shares={shares} t={t} /> : null}
-    <p id={errorId} className="text-xs text-danger empty:hidden" role="status">{duplicate ? t("modelHub.validationDuplicate") : exact && (!route.requestedModel.trim() || !route.targetShareId) ? t("modelHub.validationRequired") : ""}</p>
-  </section>;
-}
-
-const STRATEGIES: Array<{ value: ModelRouteStrategy; label: MessageKey; hint: MessageKey }> = [
-  { value: "priority", label: "modelHub.strategy.priority", hint: "modelHub.strategy.priorityHint" },
-  { value: "balanced", label: "modelHub.strategy.balanced", hint: "modelHub.strategy.balancedHint" },
-];
-
-/** How new client sessions pick a target. Same chips as the Share filters. */
-function RouteStrategyToggle({ value, disabled, onChange, t }: {
-  value: ModelRouteStrategy; disabled: boolean; onChange: (strategy: ModelRouteStrategy) => void;
-  t: (key: MessageKey, params?: Record<string, string | number>) => string;
-}) {
-  const hintId = React.useId();
-  const current = STRATEGIES.find(item => item.value === value) || STRATEGIES[0];
-  return <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
-    <div role="group" aria-label={t("modelHub.strategy.label")} aria-describedby={hintId} className="flex shrink-0 items-center gap-1">
-      {STRATEGIES.map(item => {
-        const on = item.value === value;
-        return <button key={item.value} type="button" aria-pressed={on} disabled={disabled}
-          onClick={() => { if (!on) onChange(item.value); }}
-          className={`inline-flex h-9 shrink-0 items-center rounded-lg px-2.5 text-xs transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${
-            on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900"}`}>
-          {t(item.label)}
-        </button>;
-      })}
-    </div>
-    <p id={hintId} className="min-w-0 flex-1 basis-48 text-xs leading-5 text-slate-500">{t(current.hint)}</p>
-  </div>;
-}
-
-function cooldownText(seconds: number, t: (key: MessageKey, params?: Record<string, string | number>) => string) {
-  if (seconds <= 0) return t("modelHub.cooldown.probe");
-  if (seconds < 60) return t("modelHub.cooldown.seconds", { n: seconds });
-  return t("modelHub.cooldown.minutes", { n: Math.ceil(seconds / 60) });
-}
-
-/** Targets the failover breaker is skipping, as of the last refresh. */
-function RouteCooldowns({ cooldowns, targets, shares, t }: {
-  cooldowns: ModelRouteCooldown[]; targets: string[]; shares: UserModelRoutingShare[];
-  t: (key: MessageKey, params?: Record<string, string | number>) => string;
-}) {
-  const shown = cooldowns.filter(item => targets.includes(item.targetShareId));
-  if (!shown.length) return null;
-  return <ul className="grid min-w-0 gap-1" aria-label={t("modelHub.cooldown.label")}>
-    {shown.map(item => {
-      const name = shares.find(share => share.shareId === item.targetShareId)?.shareName || item.targetShareId;
-      return <li key={item.targetShareId} className="flex min-w-0 items-center gap-1.5 text-xs text-amber-700">
-        <Clock3 className="size-3.5 shrink-0" aria-hidden />
-        <span className="min-w-0 truncate font-medium">{name}</span>
-        <span className="shrink-0 tabular-nums">
-          {t(item.scope === "account" ? "modelHub.cooldown.account" : "modelHub.cooldown.route")} · {cooldownText(item.remainingSecs, t)}
-        </span>
-      </li>;
-    })}
-  </ul>;
+  const noteId = React.useId();
+  const section = React.useRef<HTMLElement>(null);
+  const model = route.requestedModel.trim();
+  const name = fallback ? t("gateway.rule.others") : model || t("gateway.rule.newExact");
+  const balanced = modelRouteStrategy(route) === "balanced";
+  const editable = !readOnly && !disabled;
+  const modelProblem = problem && problem !== "target" ? t(`gateway.save.problem.${problem}`, { model }) : "";
+  const hint = targets.length >= MAX_MODEL_ROUTE_TARGETS ? t("gateway.queue.hintFull", { max: MAX_MODEL_ROUTE_TARGETS })
+    : targets.length < 2 ? targets.length ? t("gateway.queue.hintSingle") : ""
+      : t(balanced ? "gateway.queue.hintBalanced" : "gateway.queue.hintPriority");
+  return (
+    <section ref={section} id={modelRouteEditorId(route.clientId)} tabIndex={-1} aria-label={`${appLabel} · ${name}`}
+      className={cn("min-w-0 scroll-mt-28 rounded-xl border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        readOnly ? "border-slate-200 bg-slate-50" : problem ? "border-amber-300 bg-white" : "border-slate-300 bg-white")}>
+      <div className="flex min-h-[3.25rem] items-center gap-1 pr-2">
+        <h3 className="min-w-0 flex-1">
+          <button type="button" aria-expanded={open} onClick={onToggle}
+            className={cn("flex min-h-[3.25rem] w-full min-w-0 items-center gap-2.5 rounded-xl pl-3.5 pr-2 text-left", focusRing)}>
+            <ChevronDown aria-hidden className={cn("size-4 shrink-0 text-slate-400 transition-transform duration-200", open && "rotate-180")} />
+            {/* An open rule shows its model in the field below, so the heading does not repeat it. */}
+            <span className={cn("min-w-0 truncate text-[13px] font-semibold text-slate-900", !fallback && model && (!open || readOnly) && "font-mono font-medium")}>
+              {!fallback && open && !readOnly ? t("gateway.rule.exact") : name}
+            </span>
+            {open ? null : <span className="ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden text-xs text-slate-500 max-sm:hidden">
+              {targets.length ? targets.map((target, index) => <React.Fragment key={target.shareId}>
+                {index ? balanced ? <Plus className="size-3 shrink-0" aria-hidden /> : <ChevronRight className="size-3 shrink-0" aria-hidden /> : null}
+                <span className={cn("truncate font-mono", target.state !== "ready" && "text-slate-400 line-through")}>{shareDisplayName(target.share, target.shareId)}</span>
+              </React.Fragment>) : t("gateway.rule.noTargets")}
+            </span>}
+          </button>
+        </h3>
+        {readOnly || !onRemove ? null : <button type="button" disabled={!editable} onClick={onRemove}
+          aria-label={t("gateway.rule.delete", { model: name })} title={t("gateway.rule.delete", { model: name })}
+          className={cn("inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors duration-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:size-11", focusRing)}>
+          <Trash2 className="size-4" aria-hidden />
+        </button>}
+      </div>
+      {open ? <div className="grid min-w-0 gap-3 px-3.5 pb-3.5 max-sm:px-2.5">
+        {fallback || readOnly ? null : <div className="grid min-w-0 gap-2">
+          <input value={route.requestedModel} disabled={disabled} aria-label={t("gateway.rule.modelLabel")} aria-required="true"
+            aria-invalid={modelProblem ? true : undefined} aria-describedby={noteId} autoComplete="off" autoCapitalize="off" spellCheck={false}
+            onChange={event => onModel?.(Array.from(event.target.value).slice(0, 200).join(""))}
+            placeholder={t("gateway.rule.modelPlaceholder")}
+            className="h-9 w-full min-w-0 rounded-lg border border-input bg-white px-3 font-mono text-[13px] text-slate-900 transition-colors duration-200 placeholder:font-sans placeholder:!text-slate-500 hover:border-slate-400 aria-[invalid=true]:border-amber-400 disabled:opacity-50 pointer-coarse:h-11 pointer-coarse:text-base" />
+          {suggestions.length && (!model || modelProblem) ? <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="text-xs text-slate-500">{t("gateway.rule.suggestions")}</span>
+            {suggestions.map(item => <button key={item} type="button" disabled={disabled} onClick={() => {
+              onModel?.(item);
+              // The chips go away once a name is set; keep focus in the rule.
+              section.current?.querySelector("input")?.focus();
+            }} className={cn("inline-flex h-7 max-w-full items-center truncate rounded-md bg-slate-100 px-2 font-mono text-xs text-slate-600 transition-colors duration-200 hover:bg-slate-200 hover:text-slate-900 pointer-coarse:h-9", focusRing)}>{item}</button>)}
+          </div> : null}
+          <p id={noteId} role="status" className="text-xs text-amber-700 empty:hidden">{modelProblem}</p>
+        </div>}
+        {targets.length ? <ModelHubShareQueue routeKey={route.clientId} label={t("gateway.queue.label", { rule: name })} targets={targets} app={route.appType}
+          model={model} balanced={balanced} readOnly={readOnly} disabled={disabled} keepLast={fallback} traffic={traffic} answering={answering}
+          onAction={onAction} onEmptied={() => section.current?.querySelector<HTMLElement>("[data-model-route-add]")?.focus()} locale={locale} t={t} />
+          : <p className="rounded-lg border border-dashed border-slate-300 px-4 py-5 text-center text-xs text-slate-500">{t("gateway.rule.noTargetsHint")}</p>}
+        {readOnly ? null : <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2.5">
+          {addShare}
+          {targets.length > 1 && onStrategy ? <div role="group" aria-label={t("modelHub.strategy.label")} className="inline-flex shrink-0 rounded-lg bg-slate-100 p-[3px]">
+            {(["priority", "balanced"] as const).map(value => {
+              const on = balanced === (value === "balanced");
+              return <button key={value} type="button" aria-pressed={on} disabled={disabled} onClick={() => { if (!on) onStrategy(value); }}
+                className={cn("h-[1.875rem] rounded-md px-3 text-xs transition-colors duration-200 disabled:cursor-not-allowed pointer-coarse:h-10", focusRing,
+                  on ? "bg-white font-semibold text-slate-900 shadow-sm" : "font-medium text-slate-600 hover:text-slate-900")}>
+                {t(value === "balanced" ? "modelHub.strategy.balanced" : "modelHub.strategy.priority")}
+              </button>;
+            })}
+          </div> : null}
+          {hint ? <p className="min-w-0 flex-1 basis-56 text-xs leading-5 text-slate-500">{hint}</p> : null}
+        </div>}
+      </div> : null}
+    </section>
+  );
 }
