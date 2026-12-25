@@ -460,8 +460,8 @@ function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void 
   // Far-off Share dates stand for "permanent".
   const shareEnd = last && last < Date.now() + 5 * 365 * 86400000 ? date(last) : "";
   const modes = [
-    ...(reason ? [["auto", reason] as const] : []),
     ["never", w("不自动下架", "Keep listed")] as const,
+    ...(reason ? [["auto", reason] as const] : []),
     ["at", w("指定时间", "Pick a time")] as const,
   ];
   return (
@@ -1348,8 +1348,8 @@ export function Selling({
             </li>
             <li>
               {w(
-                "默认只卖本期额度，上游额度重置时自动下架。想一直卖，可在挂售设置中选「不自动下架」。",
-                "By default a listing sells this quota period and ends at the upstream reset. Choose “Keep listed” to go on.",
+                "挂售后一直接单，直到你下架或 Share 到期。只想卖本期额度，可在挂售设置中选「上游额度重置时」自动下架。",
+                "A listing stays up until you unlist it or the Share expires. To sell only this quota period, end it at the upstream reset.",
               )}
             </li>
           </ul>
@@ -1529,6 +1529,8 @@ function Limits({
             if (!rows.length) return null;
             const on = rows.filter((r) => chosen.includes(targetId(r))).length;
             const following = follow.includes(api);
+            // One API of a Share has one supplier behind it.
+            const supplier = providerName(rows[0].supplier!, w);
             return (
               <div key={api} role="group" aria-label={apiNames[api]} className="grid min-w-0 gap-2">
                 <div className="flex min-w-0 items-baseline gap-2">
@@ -1569,7 +1571,7 @@ function Limits({
                     checked={following}
                     onChange={(e) => setFollow(e.target.checked ? [...follow, api] : follow.filter((x) => x !== api))}
                   />
-                  {w("以后新增的模型也自动挂售", "Also sell models added later")}
+                  {w(`以后「${supplier}」新增的模型也自动挂售`, `Also sell models added to ${supplier} later`)}
                 </label>
               </div>
             );

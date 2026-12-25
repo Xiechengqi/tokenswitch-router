@@ -1,6 +1,6 @@
 import type { Supply, Words } from "./common";
 
-/** When a listing ends by itself: at the suggested time, never, or at a time
+/** When a listing ends by itself: never, at the suggested time, or at a time
  * the seller typed (`at`, local wall clock). */
 export type End = { mode: "auto" | "never" | "at"; at: string };
 type Source = Pick<Supply, "policy" | "defaultExpiresAt" | "resetMs" | "shareExpiresAt" | "serverNowMs">;
@@ -19,9 +19,8 @@ export function endOf(s: Source): End {
   const auto = suggested(s);
   const saved = s.policy?.expiresAt;
   const end = { at: saved || auto ? localInput(saved || auto!) : "" };
-  // A new listing, or one that already ended, starts from the suggestion.
-  if (!s.policy || (saved && saved <= nowOf(s)))
-    return { mode: auto ? "auto" : "never", at: auto ? localInput(auto) : "" };
+  // A new listing, or one that already ended, stays listed unless the seller picks an end.
+  if (saved && saved <= nowOf(s)) return { mode: "never", at: auto ? localInput(auto) : "" };
   if (!saved) return { ...end, mode: "never" };
   return { ...end, mode: saved === auto ? "auto" : "at" };
 }
@@ -36,7 +35,7 @@ export function endMs(s: Source, end: End): number | null | undefined {
   return at > nowOf(s) ? at : null;
 }
 
-/** Why the suggested time was picked. */
+/** What the suggested time stands for. */
 export function suggestionText(w: Words, s: Source) {
   const at = suggested(s);
   if (at === undefined) return "";

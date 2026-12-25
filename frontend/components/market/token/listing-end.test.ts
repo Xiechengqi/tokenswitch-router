@@ -12,10 +12,11 @@ const base = {
   shareExpiresAt: now + 900 * hour,
 };
 
-test("a new listing ends at the upstream quota reset", () => {
+test("a new listing stays listed and the upstream quota reset is a choice", () => {
   const end = endOf(base);
-  assert.equal(end.mode, "auto");
-  assert.equal(endMs(base, end), now + 20 * hour);
+  assert.equal(end.mode, "never");
+  assert.equal(endMs(base, end), undefined);
+  assert.equal(endMs(base, { ...end, mode: "auto" }), now + 20 * hour);
   assert.equal(suggestionText(zh, base), "上游额度重置时");
   assert.equal(suggestionText(zh, { ...base, resetMs: null, defaultExpiresAt: now + 24 * hour }), "24 小时后");
   assert.equal(suggestionText(zh, { ...base, defaultExpiresAt: now + 5 * hour }), "上游订阅到期时");
@@ -37,7 +38,7 @@ test("a saved time is kept to the second and an ended listing starts over", () =
   assert.equal(endMs(s, { mode: "at", at: "2020-01-01T00:00" }), null);
   assert.equal(endMs(s, { mode: "at", at: "" }), null);
   assert.equal(endOf({ ...base, policy: { tokenPeriod: "lifetime" } }).mode, "never");
-  assert.equal(endOf({ ...base, policy: { tokenPeriod: "lifetime", expiresAt: now - hour } }).mode, "auto");
+  assert.equal(endOf({ ...base, policy: { tokenPeriod: "lifetime", expiresAt: now - hour } }).mode, "never");
 });
 
 test("the wait is readable", () => {

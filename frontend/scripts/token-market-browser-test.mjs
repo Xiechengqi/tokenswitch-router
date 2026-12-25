@@ -749,17 +749,17 @@ try {
   // Defaults are visible next to the button and can be edited in place.
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
   await button("设置并挂售").click();
+  await connection.getByLabel("以后「OpenAI OAuth」新增的模型也自动挂售").waitFor();
   await connection.getByText(/额度\s*不限 · 并发\s*1/).waitFor();
   await connection.getByText(/额度\s*不限 · 并发\s*1/).click();
   await page.getByLabel("并发", { exact: true }).fill("3");
   await connection.getByText(/额度\s*不限 · 并发\s*3/).waitFor();
   // The end of a listing is spelled out, and never blocks on a hidden rule.
   const ends = connection.getByRole("group", { name: "自动下架", exact: true });
-  await connection.getByText(/ 自动下架$/).click();
-  await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
+  await connection.locator("summary", { hasText: "不自动下架" }).click();
+  await ends.getByRole("button", { name: "不自动下架", pressed: true }).waitFor();
   // Only one group of settings is open at a time.
   await connection.getByLabel("并发", { exact: true }).waitFor({ state: "hidden" });
-  await ends.getByRole("button", { name: "不自动下架" }).click();
   await connection.getByText("一直接单，直到你手动下架").waitFor();
   await ends.getByRole("button", { name: "指定时间" }).click();
   await connection.getByLabel("自动下架时间").fill("2001-01-01T00:00");
@@ -795,11 +795,10 @@ try {
   await page.reload();
   await page.getByText("已自动下架", { exact: true }).waitFor();
   await button("重新挂售").click();
-  await connection.getByText(/ 自动下架$/).click();
-  await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
+  await connection.locator("summary", { hasText: "不自动下架" }).waitFor();
   await connection.getByRole("button", { name: "重新挂售", exact: true }).click();
   await connection.waitFor({ state: "hidden" });
-  assert.equal(listed.policy.expiresAt, expiry);
+  assert.equal(listed.policy.expiresAt, undefined);
   assert.equal(listed.selected.length, 1);
   ended = false;
   listed = first;
