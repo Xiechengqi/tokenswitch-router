@@ -10,7 +10,6 @@ import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-ut
 import { formatTokenMillions } from "@/lib/token-units";
 import { cn } from "@/lib/utils";
 import {
-  CopyValue,
   date,
   heading,
   modelName,
@@ -18,15 +17,17 @@ import {
   Provider,
   tab,
   Tariff,
+  useStatusNames,
   useWords,
   type Api,
   type Catalog,
   type Model,
   type Price,
 } from "./common";
-import { apiNames, samplePath, sampleRequest } from "./endpoints";
+import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
 import { estimate100M, priceBadge } from "./pricing";
+import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
 
 const DOTS: Record<OfferStatus, string> = {
@@ -36,17 +37,6 @@ const DOTS: Record<OfferStatus, string> = {
   unpriced: "bg-slate-400",
   paused: "bg-slate-400",
 };
-
-export function useStatusNames(): Record<OfferStatus, string> {
-  const w = useWords();
-  return {
-    ready: w("可用", "Available"),
-    busy: w("繁忙", "Busy"),
-    offline: w("暂不可用", "Unavailable"),
-    unpriced: w("暂无报价", "No quote"),
-    paused: w("市场暂停", "Paused"),
-  };
-}
 
 export function StatusDot({ status }: { status: OfferStatus }) {
   return <span aria-hidden className={"size-1.5 shrink-0 rounded-full " + DOTS[status]} />;
@@ -189,23 +179,23 @@ function Availability({ m }: { m: Model }) {
         <span className="text-sm font-semibold tabular-nums text-slate-900">{readyPercent(m)}</span>
       </p>
       <HourBars m={m} className="h-6" />
-      <div className={"flex flex-wrap gap-x-3 gap-y-1 tabular-nums " + muted}>
-        <span>
-          {w("供给在线", "Online")} {percent(m.availableMinutes)}
-        </span>
-        <span>
-          {w("全忙", "Fully busy")} {percent(m.busyMinutes)}
-        </span>
-        <span>
-          {w("采样分钟", "Minutes sampled")} {m.sampleMinutes}/1440
-        </span>
-        <span className="basis-full">
-          {w(
-            "可用率为采样时间内可接单的比例。绿色可接单，黄色全忙，红色无供给，灰色未采样。",
-            "Availability is the share of sampled minutes ready to serve. Green means ready, amber busy, red offline and gray unsampled.",
-          )}
-        </span>
-      </div>
+      <ul className={"flex flex-wrap gap-x-4 gap-y-1 tabular-nums " + muted}>
+        {[
+          { color: "bg-emerald-500", label: w("可接单", "Ready"), value: readyPercent(m) },
+          { color: "bg-amber-400", label: w("全忙", "Busy"), value: percent(m.busyMinutes) },
+          { color: "bg-rose-400", label: w("无供给", "Offline"), value: percent(m.sampleMinutes - m.availableMinutes) },
+          {
+            color: "bg-slate-200",
+            label: w("未采样", "Not sampled"),
+            value: Math.max(0, 1440 - m.sampleMinutes).toLocaleString() + w(" 分钟", " min"),
+          },
+        ].map((part) => (
+          <li key={part.label} className="inline-flex items-center gap-1.5">
+            <span aria-hidden className={"size-2 shrink-0 rounded-[3px] " + part.color} />
+            {part.label} <span className="text-slate-900">{part.value}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -305,8 +295,8 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
   );
 }
 
-/** Name, discount, estimate and availability, aligned across suppliers. */
-const COLUMNS = "grid-cols-[minmax(0,1fr)_3.75rem_5rem_3.5rem] sm:grid-cols-[minmax(0,1fr)_5rem_7rem_5rem]";
+/** Name, discount, estimate and availability, aligned across suppliers. A phone puts the last under the name. */
+const COLUMNS = "grid-cols-[minmax(0,1fr)_3.75rem_5rem] sm:grid-cols-[minmax(0,1fr)_5rem_7rem_5rem]";
 
 type Pane = "price" | "connect" | "try";
 
@@ -411,7 +401,7 @@ export function ModelDrawer({
                 </h4>
                 <span className="text-right text-xs text-slate-500">{w("折扣", "Discount")}</span>
                 <span className="text-right text-xs text-slate-500">{w("每 1 亿 Token", "Per 100M")}</span>
-                <span className="text-right text-xs text-slate-500">{w("24h 可用", "24h up")}</span>
+                <span className="hidden text-right text-xs text-slate-500 sm:block">{w("24h 可用", "24h up")}</span>
               </div>
               <div role="group" aria-label={w("选择供应商", "Choose a supplier")} className="grid gap-1.5">
                 {group.offers.map((v) => {
@@ -437,13 +427,14 @@ export function ModelDrawer({
                         <span className="flex items-center gap-1.5 text-[11px] leading-4 text-slate-600">
                           <StatusDot status={status} />
                           {names[status]}
+                          <span className="tabular-nums sm:hidden">· 24h {readyPercent(v)}</span>
                         </span>
                       </span>
                       <span className="text-right">{v.price ? <Discount ppm={v.coefficientPpm} /> : "—"}</span>
                       <span className="text-right text-sm font-semibold tabular-nums text-slate-900">
                         {total?.now ?? "—"}
                       </span>
-                      <span className="text-right tabular-nums text-slate-700">{readyPercent(v)}</span>
+                      <span className="hidden text-right tabular-nums text-slate-700 sm:block">{readyPercent(v)}</span>
                     </button>
                   );
                 })}
@@ -516,9 +507,18 @@ export function ModelDrawer({
             ) : null}
             {pane === "connect" ? (
               <div role="tabpanel" aria-label={w("接入", "Connect")} className="grid min-w-0 gap-4">
-                {apis}
-                {catalog.baseUrl ? <CopyValue label={w("API 地址", "API address")} value={catalog.baseUrl} /> : null}
-                <Examples baseUrl={catalog.baseUrl} model={m.model} protocol={m.api} />
+                {catalog.baseUrl ? (
+                  <SetupGuide
+                    baseUrl={catalog.baseUrl}
+                    model={m.model}
+                    apis={endpoints.map((v) => v.api ?? "responses")}
+                    api={m.api ?? "responses"}
+                    setApi={setApi}
+                    statusOf={(id) =>
+                      offerStatus(endpoints.find((v) => (v.api ?? "responses") === id) ?? m, catalog.open)
+                    }
+                  />
+                ) : null}
                 <DetailRows>
                   <DetailDisclosure
                     icon={Wrench}
@@ -595,43 +595,5 @@ export function ModelDrawer({
         </Drawer.Dialog>
       </Drawer.Content>
     </Drawer.Backdrop>
-  );
-}
-
-export function Examples({
-  baseUrl,
-  model,
-  protocol = "responses",
-}: {
-  baseUrl: string;
-  model: string;
-  protocol?: Api;
-}) {
-  const w = useWords();
-  const body = JSON.stringify(sampleRequest(protocol, model, "Hello")).replaceAll("'", "'\\''");
-  const curl =
-    "curl -N '" +
-    baseUrl +
-    samplePath(protocol, model) +
-    "' -H \"Authorization: Bearer $TOKEN_MARKET_KEY\" -H 'Content-Type: application/json' -d '" +
-    body +
-    "'";
-  const codex = [
-    `model = ${JSON.stringify(model)}`,
-    'model_provider = "tokenswitch"',
-    "",
-    "[model_providers.tokenswitch]",
-    'name = "TokenSwitch"',
-    `base_url = ${JSON.stringify(baseUrl + "/v1")}`,
-    'env_key = "TOKEN_MARKET_KEY"',
-    'wire_api = "responses"',
-  ].join("\n");
-  return (
-    <div className="grid gap-3">
-      {protocol === "responses" && (
-        <CopyValue label={w("Codex 配置 ~/.codex/config.toml", "Codex ~/.codex/config.toml")} value={codex} />
-      )}
-      <CopyValue label={"curl · " + apiNames[protocol]} value={curl} />
-    </div>
   );
 }

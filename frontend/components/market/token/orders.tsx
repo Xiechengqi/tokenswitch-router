@@ -214,7 +214,7 @@ export function Orders({
         ) : (
           <h3 className={heading}>{admin ? w("全站概览", "Overview") : w("消费概览", "Overview")}</h3>
         )}
-        <span className={"ml-auto " + muted}>UTC</span>
+        <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
         <MarketRefreshButton busy={res.loading} onRefresh={refresh} />
       </div>
       {res.error || lookup.error ? <Alert status="danger">{res.error || lookup.error}</Alert> : null}

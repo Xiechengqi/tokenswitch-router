@@ -108,9 +108,6 @@ export function allowsOffer(m: Offers["models"][number], scope: KeyScope | null,
   return !!m.price && (cap == null || m.coefficientPpm <= cap) && (!scope || list === null || !!list?.includes(m.model));
 }
 
-export const callable = (catalog: Offers, scope: KeyScope | null, cap?: number | null, model?: string) =>
-  catalog.models.find((m) => (!model || m.model === model) && allowsOffer(m, scope, cap))?.model;
-
 type ScopeStatus = "listed" | "retired" | "capped";
 export type ScopeTag = {
   model: string | null;

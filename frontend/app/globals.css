@@ -314,6 +314,9 @@
    is drawn inside the border. Drawn outside, any overflow container (a modal
    body with overflow-y-auto, a scroll list) cuts off its sides. */
 :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):focus-visible {
+  /* The browser's own outline is near black. A field without `outline-none`
+     would draw it over the blue ring. */
+  outline-color: rgb(var(--router-ring));
   outline-offset: -2px;
   --tw-ring-inset: inset;
 }

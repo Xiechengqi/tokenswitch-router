@@ -35,7 +35,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const items: { id: View; label: string }[] = [{ id: "catalog", label: w("模型广场", "Models") }];
   if (authed)
     items.push(
-      { id: "keys", label: "API Key" },
+      { id: "keys", label: w("API Key", "API keys") },
       { id: "usage", label: w("我的用量", "My usage") },
       { id: "selling", label: w("挂售", "Sell") },
     );

@@ -2,15 +2,19 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { CirclePause, KeyRound, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { CirclePause, KeyRound, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
+import { CompactSelect } from "@/components/common/compact-select";
 import { InfoHint } from "@/components/common/info-hint";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { QuotaMeter, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
-import { Examples } from "./model-drawer";
+import { apiIds } from "./endpoints";
+import { modelGroups, offerStatus } from "./model-groups";
+import { firstApi } from "./setup";
+import { SetupGuide } from "./setup-guide";
 import { ThirdPartyRisk } from "./trial";
-import { allowsOffer, callable, scopeTags, type ScopeTag } from "./pricing";
+import { allowsOffer, scopeTags, type ScopeTag } from "./pricing";
 import {
   api,
   CopyValue,
@@ -33,6 +37,7 @@ import {
   useAction,
   useData,
   useWords,
+  type Api,
   type Catalog,
   type KeyInfo,
   type KeyRules,
@@ -261,7 +266,7 @@ export function Keys({
     <>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h3 className={heading}>
-          API Key
+          {w("API Key", "API keys")}
           {items.length ? <span className="ml-1.5 tabular-nums text-slate-400">{items.length}</span> : null}
         </h3>
         <div className="ml-auto flex items-center gap-2">
@@ -282,14 +287,19 @@ export function Keys({
       {items.length >= KEY_LIMIT && <Alert status="warning">{limitMessage(w)}</Alert>}
       {keys.error ? <Alert status="danger">{keys.error}</Alert> : null}
       {catalog.baseUrl ? (
-        <div className="grid gap-1 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <CopyValue label={w("API 地址，所有 Key 共用", "API address, shared by all keys")} value={catalog.baseUrl} />
-          <p className={muted}>
-            {w(
-              "带不带 /v1 都可以。这里的 Key 会从钱包扣款，与「网关」的 Key 不通用。",
-              "Works with or without /v1. These keys charge your wallet and are separate from Gateway keys.",
-            )}
-          </p>
+        <div className="grid items-center gap-x-6 gap-y-2 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm md:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
+          <div className="min-w-0">
+            <h4 className="text-sm font-medium leading-5 text-slate-900">
+              {w("API 地址，所有 Key 共用", "API address, shared by all keys")}
+            </h4>
+            <p className={muted}>
+              {w(
+                "带不带 /v1 都可以。这里的 Key 会从钱包扣款，与「网关」的 Key 不通用。",
+                "Works with or without /v1. These keys charge your wallet and are separate from Gateway keys.",
+              )}
+            </p>
+          </div>
+          <CopyValue hideLabel label={w("API 地址", "API address")} value={catalog.baseUrl} />
         </div>
       ) : null}
       {items.length ? (
@@ -357,19 +367,19 @@ function KeyDialog({
     access.initialKey ? null : "me/keys/" + encodeURIComponent(access.id) + "/reveal",
   );
   const value = access.initialKey ?? data?.key;
-  const exampleModel = offer ? offer.model : callable(catalog, access.scope, access.maxCoefficientPpm);
-  const protocols = [
-    ...new Set(
-      catalog.models
-        .filter(
-          (m) =>
-            m.model === exampleModel &&
-            (!offer || (offer.supplier === m.supplier && offer.api === m.api)) &&
-            allowsOffer(m, access.scope, access.maxCoefficientPpm),
-        )
-        .map((m) => m.api ?? "responses"),
-    ),
-  ];
+  const [picked, pick] = React.useState(offer?.model);
+  const [wantedApi, setApi] = React.useState<Api | undefined>(offer?.api);
+  const usable = catalog.models.filter((m) => allowsOffer(m, access.scope, access.maxCoefficientPpm));
+  const groups = modelGroups(usable, catalog.open);
+  const models = groups.map((g) => g.model);
+  const group = groups.find((g) => g.model === picked) ?? groups.find((g) => g.status === "ready") ?? groups.at(0);
+  const model = group?.model;
+  const apis = apiIds.filter((id) => group?.offers.some((m) => (m.api ?? "responses") === id));
+  // Offers come best first, so the first one tells whether the API can be called.
+  const statusOf = (id: Api) =>
+    offerStatus(group!.offers.find((m) => (m.api ?? "responses") === id) ?? group!.offers[0], catalog.open);
+  const api =
+    wantedApi && apis.includes(wantedApi) ? wantedApi : firstApi(model ?? "", apis, (id) => statusOf(id) === "ready");
   return (
     <Dialog
       title={access.label}
@@ -412,74 +422,51 @@ function KeyDialog({
           )}
         </Alert>
       ) : null}
-      {catalog.baseUrl ? <CopyValue label={w("API 地址", "API address")} value={catalog.baseUrl} /> : null}
-      {exampleModel ? <CopyValue label={w("模型 ID", "Model ID")} value={exampleModel} /> : null}
-      <DetailRows>
-        <DetailDisclosure
-          icon={Terminal}
-          title={w("怎么使用", "How to use it")}
-          hint={w("按 API 查看示例", "Examples by API")}
-        >
-          {exampleModel && protocols.length > 0 && catalog.baseUrl ? (
-            <div className="grid gap-3">
-              {protocols.map((a) => (
-                <Examples key={a} baseUrl={catalog.baseUrl} model={exampleModel} protocol={a} />
-              ))}
-            </div>
+      {value ? (
+        <section aria-labelledby="tm-setup" className="grid min-w-0 gap-3 border-t border-slate-200 pt-4">
+          <div className="flex min-w-0 items-center justify-between gap-3">
+            <h4 id="tm-setup" className="shrink-0 text-sm font-semibold text-slate-900">
+              {w("接入", "Connect")}
+            </h4>
+            {model && models.length > 1 ? (
+              <CompactSelect
+                ariaLabel={w("模型", "Model")}
+                className="max-w-64"
+                value={model}
+                onChange={pick}
+                options={models.map((id) => ({ value: id, label: modelName(id) }))}
+              />
+            ) : model ? (
+              <span className="truncate text-xs text-slate-600">{modelName(model)}</span>
+            ) : null}
+          </div>
+          {model && catalog.baseUrl ? (
+            <SetupGuide
+              baseUrl={catalog.baseUrl}
+              model={model}
+              apis={apis}
+              api={api}
+              setApi={setApi}
+              secret={value}
+              statusOf={statusOf}
+            />
           ) : (
             <p className={muted}>
               {w("当前没有符合此 Key 的授权范围和限价的模型。", "No listed model fits this key’s scope and price cap.")}
             </p>
           )}
-        </DetailDisclosure>
-      </DetailRows>
+        </section>
+      ) : null}
     </Dialog>
   );
 }
 
-/** A recurring budget follows the ledger's UTC window. A lifetime budget
- * only has a finite time span when the key itself expires. */
-function TimeMeter({ k, nowMs }: { k: KeyInfo; nowMs: number }) {
-  const w = useWords();
-  const lifetime = k.limitPeriod === "total";
-  const start = lifetime ? k.createdMs : k.periodStartMs;
-  const end = lifetime ? k.expiresMs : k.resetsMs;
-  const caption = "flex flex-wrap items-baseline justify-between gap-x-2 text-xs tabular-nums text-slate-600";
-  if (lifetime && end == null) {
-    const detail = w("长期有效 · 不重置", "No expiry or reset");
-    return (
-      <>
-        <p className={caption}>
-          <span>{w("时间", "Time")}</span>
-          <span>{detail}</span>
-        </p>
-        <div
-          role="progressbar"
-          aria-label={w("有效期", "Key lifetime")}
-          aria-valuetext={detail}
-          className="h-1.5 rounded-full bg-[repeating-linear-gradient(120deg,#cbd5e1_0_3px,#f1f5f9_3px_6px)]"
-        />
-      </>
-    );
-  }
-  if (start == null || end == null || end < start) return null;
-  const percent = nowMs >= end ? 100 : Math.max(0, ((nowMs - start) * 100) / (end - start));
-  // Keep the fractional fill, but don't label a running cycle as complete.
-  const whole = Math.floor(percent);
-  const label = lifetime ? w("有效期已过", "Key lifetime elapsed") : w("额度周期已过", "Quota period elapsed");
-  return (
-    <>
-      <p className={caption} title={date(start) + " – " + date(end)}>
-        <span>
-          {w("时间", "Time")} <b className="font-semibold text-sky-800">{percent > 0 && !whole ? "<1" : whole}%</b>
-        </span>
-        <span className="ml-auto">
-          {lifetime ? w("到期", "Expiry") : w("重置", "Reset")} {date(end)}
-        </span>
-      </p>
-      <QuotaMeter label={label} percent={whole} parts={[{ percent, tone: "info" }]} />
-    </>
-  );
+/** "7 days" until a moment. The exact time belongs in a title. */
+function timeLeft(w: Words, ms: number) {
+  const minutes = Math.max(1, Math.ceil(ms / 60_000));
+  if (minutes < 60) return minutes + w(" 分钟", " min");
+  if (minutes < 48 * 60) return Math.round(minutes / 60) + w(" 小时", " h");
+  return Math.round(minutes / 1440) + w(" 天", " days");
 }
 
 const scopeTagClass =
@@ -570,7 +557,6 @@ function Row({
   const share = (units: bigint) => (limit ? Math.min(100, Number((units * 10000n) / limit) / 100) : 0);
   const used = share(spent);
   const allowed = k.scope ? scopeTags(k.scope, catalog, k.maxCoefficientPpm) : [];
-  const expiring = k.expiresMs != null && k.state !== "expired" && (limit === undefined || k.limitPeriod !== "total");
   // Even the smallest dispatch reserves $0.10.
   const notice =
     k.state === "exhausted" && limit !== undefined
@@ -582,7 +568,7 @@ function Row({
           .join(" · ")
       : "";
   return (
-    <li className="grid min-w-0 gap-3 px-4 py-4 md:grid-cols-[minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(12.5rem,1.2fr)_11.5rem] md:items-center lg:gap-x-6">
+    <li className="grid min-w-0 gap-3 px-4 py-4 md:grid-cols-[minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(12.5rem,1.2fr)_13rem] md:items-center lg:gap-x-6">
       <div className="min-w-0">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <h4 className="truncate text-sm font-semibold text-slate-900" title={k.label}>
@@ -598,9 +584,9 @@ function Row({
           <p className="text-xs leading-5 text-rose-800">
             {w("登录密码已变更，换新后可继续使用。", "Your password changed. Replace the key to keep using it.")}
           </p>
-        ) : expiring ? (
+        ) : k.expiresMs != null ? (
           <p className={muted}>
-            {w("有效期至", "Expires")} {date(k.expiresMs!)}
+            {k.state === "expired" ? w("到期于", "Expired") : w("有效期至", "Expires")} {date(k.expiresMs)}
           </p>
         ) : null}
       </div>
@@ -631,7 +617,12 @@ function Row({
                 {w("用量", "Used")} <b className="text-sm font-semibold tabular-nums text-slate-900">{money(spent)}</b>{" "}
                 / {money(limit)}
               </span>
-              <span className="ml-auto">{periodText(w, k.limitPeriod)}</span>
+              <span className="ml-auto" title={k.resetsMs ? w("重置于 ", "Resets ") + date(k.resetsMs) : undefined}>
+                {periodText(w, k.limitPeriod)}
+                {k.resetsMs && k.resetsMs > nowMs
+                  ? w(" · ", " · resets in ") + timeLeft(w, k.resetsMs - nowMs) + w("后重置", "")
+                  : null}
+              </span>
             </p>
             <QuotaMeter
               label={w("已用额度", "Limit used")}
@@ -644,7 +635,6 @@ function Row({
                 { percent: Math.min(100 - used, share(BigInt(k.heldUnits))), tone: "info", soft: true },
               ]}
             />
-            <TimeMeter k={k} nowMs={nowMs} />
             {notice ? <p className={muted}>{notice}</p> : null}
           </>
         ) : (
@@ -676,6 +666,9 @@ function Row({
   );
 }
 
+/** A list this long gets a search field. */
+const SEARCHABLE = 8;
+
 /** Suppliers with their models. A checked supplier stands for all of them. */
 function ScopePicker({
   catalog,
@@ -696,61 +689,90 @@ function ScopePicker({
     const { [supplier]: _, ...rest } = scope;
     set(list && !list.length ? rest : { ...rest, [supplier]: list });
   };
+  const [filter, setFilter] = React.useState("");
+  const terms = filter.toLowerCase().split(/\s+/).filter(Boolean);
+  const groups = [...new Set([...suppliersOf(catalog.models), ...Object.keys(saved)])].map((id) => {
+    const offers = catalog.models.filter((m) => m.supplier === id);
+    const models = [...new Set([...offers.map((m) => m.model), ...(saved[id] ?? [])])];
+    const matches = models.filter((model) => {
+      const text = [model, modelName(model), providerName(id, w)].join(" ").toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+    return { id, offers, models, matches };
+  });
+  const found = groups.filter((g) => g.matches.length);
   return (
-    <div className="mt-2 max-h-72 divide-y divide-slate-200 overflow-y-auto rounded-lg border border-slate-300">
-      {[...new Set([...suppliersOf(catalog.models), ...Object.keys(saved)])].map((id) => {
-        const offers = catalog.models.filter((m) => m.supplier === id);
-        const models = [...new Set([...offers.map((m) => m.model), ...(saved[id] ?? [])])];
-        const list = scope[id];
-        const chosen = list === null ? models : (list ?? []);
-        return (
-          <div key={id} role="group" aria-label={providerName(id, w)} className="p-1.5">
-            <label className={row + " font-semibold"}>
-              <input
-                type="checkbox"
-                className="shrink-0 outline-none"
-                checked={list === null}
-                ref={(el) => {
-                  if (el) el.indeterminate = !!list?.length;
-                }}
-                onChange={() => put(id, list === null ? [] : null)}
-              />
-              <Provider id={id} />
-              <span className="ml-auto shrink-0 font-normal text-slate-600">
-                {list === null
-                  ? w("全部，含以后新增", "All, including new ones")
-                  : list
-                    ? list.length + " / " + models.length
-                    : ""}
-              </span>
-            </label>
-            {models.map((model) => {
-              const offer = offers.find((m) => m.model === model);
-              const base = offer?.price?.rates["standard/base"];
-              return (
-                <label key={model} className={row + " pl-8"}>
-                  <input
-                    type="checkbox"
-                    className="shrink-0 outline-none"
-                    checked={chosen.includes(model)}
-                    onChange={(e) => put(id, e.target.checked ? [...chosen, model] : chosen.filter((x) => x !== model))}
-                  />
-                  <span className="min-w-0 truncate" title={model}>
-                    {modelName(model)}
-                  </span>
-                  <span className="ml-auto shrink-0 tabular-nums text-slate-600">
-                    {!offer
-                      ? w("已下架", "Retired")
-                      : base
-                        ? rate(base.input, offer.coefficientPpm) + " / " + rate(base.output, offer.coefficientPpm)
-                        : ""}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        );
-      })}
+    <div className="mt-2 grid min-w-0 gap-2">
+      {groups.reduce((n, g) => n + g.models.length, 0) > SEARCHABLE ? (
+        <input
+          type="search"
+          className={field}
+          aria-label={w("搜索供应商或模型", "Search suppliers or models")}
+          placeholder={w("搜索供应商或模型", "Search suppliers or models")}
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      ) : null}
+      <div className="max-h-72 divide-y divide-slate-200 overflow-y-auto rounded-lg border border-slate-300">
+        {found.length ? null : (
+          <p role="status" className="px-3 py-6 text-center text-xs text-slate-600">
+            {w("没有符合的模型", "No matching models")}
+          </p>
+        )}
+        {found.map(({ id, offers, models, matches }) => {
+          const list = scope[id];
+          const chosen = list === null ? models : (list ?? []);
+          return (
+            <div key={id} role="group" aria-label={providerName(id, w)} className="p-1.5">
+              <label className={row + " font-semibold"}>
+                <input
+                  type="checkbox"
+                  className="shrink-0 outline-none"
+                  checked={list === null}
+                  ref={(el) => {
+                    if (el) el.indeterminate = !!list?.length;
+                  }}
+                  onChange={() => put(id, list === null ? [] : null)}
+                />
+                <Provider id={id} />
+                <span className="ml-auto shrink-0 font-normal text-slate-600">
+                  {list === null
+                    ? w("全部，含以后新增", "All, including new ones")
+                    : list
+                      ? list.length + " / " + models.length
+                      : ""}
+                </span>
+              </label>
+              {matches.map((model) => {
+                const offer = offers.find((m) => m.model === model);
+                const base = offer?.price?.rates["standard/base"];
+                return (
+                  <label key={model} className={row + " pl-8"}>
+                    <input
+                      type="checkbox"
+                      className="shrink-0 outline-none"
+                      checked={chosen.includes(model)}
+                      onChange={(e) =>
+                        put(id, e.target.checked ? [...chosen, model] : chosen.filter((x) => x !== model))
+                      }
+                    />
+                    <span className="min-w-0 truncate" title={model}>
+                      {modelName(model)}
+                    </span>
+                    <span className="ml-auto shrink-0 tabular-nums text-slate-600">
+                      {!offer
+                        ? w("已下架", "Retired")
+                        : base
+                          ? rate(base.input, offer.coefficientPpm) + " / " + rate(base.output, offer.coefficientPpm)
+                          : ""}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -779,7 +801,16 @@ function Editor({
   const w = useWords();
   const { run, busy, error } = useAction();
   const [label, setLabel] = React.useState(saved?.label ?? (offer ? modelName(offer.model).slice(0, 60) : ""));
-  const [all, setAll] = React.useState(!saved?.scope);
+  // Every supplier but the custom sources. Offered only when both kinds are listed.
+  const own = suppliersOf(catalog.models).filter((id) => id !== "router_verified");
+  const mixed = own.length > 0 && catalog.models.some((m) => m.supplier === "router_verified");
+  const [mode, setMode] = React.useState<"all" | "own" | "pick">(() => {
+    if (!saved?.scope) return "all";
+    const entries = Object.entries(saved.scope);
+    const same = entries.length === own.length && entries.every(([id, list]) => list === null && own.includes(id));
+    return mixed && same ? "own" : "pick";
+  });
+  const all = mode === "all";
   const [picked, pick] = React.useState<KeyScope>(saved?.scope ?? {});
   const [period, setPeriod] = React.useState<KeyRules["limitPeriod"] | "none">(
     saved ? (saved.limitUnits == null ? "none" : saved.limitPeriod) : "month",
@@ -801,6 +832,7 @@ function Editor({
   const shared =
     new Set(reachable.map((m) => m.model)).size <
     new Set(reachable.map((m) => JSON.stringify([m.supplier, m.model]))).size;
+  const tooLow = ceiling != null && !reachable.some((m) => m.coefficientPpm <= ceiling);
   const minor = parseNonNegativeUsdMinor(amount);
   const badAmount = period !== "none" && (minor === null || minor < 10 || minor > 1_000_000_000);
   const now = Date.now();
@@ -915,64 +947,52 @@ function Editor({
           <fieldset className="min-w-0">
             <legend className={legend}>{w("可用范围", "What it can use")}</legend>
             <div className="flex flex-wrap gap-1">
-              <button type="button" className={tab(all)} aria-pressed={all} onClick={() => setAll(true)}>
-                {w("全部，含以后新增", "All, including new ones")}
+              <button type="button" className={tab(all)} aria-pressed={all} onClick={() => setMode("all")}>
+                {w("全部", "All")}
               </button>
-              <button type="button" className={tab(!all)} aria-pressed={!all} onClick={() => setAll(false)}>
+              {mixed ? (
+                <button
+                  type="button"
+                  className={tab(mode === "own")}
+                  aria-pressed={mode === "own"}
+                  onClick={() => {
+                    setMode("own");
+                    pick(Object.fromEntries(own.map((id) => [id, null])));
+                  }}
+                >
+                  {w("不含自定义来源", "Without custom sources")}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={tab(mode === "pick")}
+                aria-pressed={mode === "pick"}
+                onClick={() => setMode("pick")}
+              >
                 {w("指定供应商和模型", "Selected suppliers and models")}
               </button>
             </div>
-            {catalog.models.some((m) => m.supplier === "router_verified") &&
-              catalog.models.some((m) => m.supplier !== "router_verified") && (
-                <button
-                  type="button"
-                  className="min-h-9 rounded-md text-xs font-medium text-sky-800 underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  onClick={() => {
-                    setAll(false);
-                    pick(
-                      Object.fromEntries(
-                        catalog.models.filter((m) => m.supplier !== "router_verified").map((m) => [m.supplier, null]),
-                      ),
-                    );
-                  }}
-                >
-                  {w("排除自定义来源", "Leave out custom sources")}
-                </button>
-              )}
-            {all ? null : <ScopePicker catalog={catalog} saved={saved?.scope ?? {}} scope={picked} set={pick} />}
-            {shared ? (
+            {mode === "pick" ? (
+              <ScopePicker catalog={catalog} saved={saved?.scope ?? {}} scope={picked} set={pick} />
+            ) : (
               <p className={"mt-1.5 " + muted}>
+                {all
+                  ? w("所有供应商和模型，以后新增的也可用。", "Every supplier and model, including ones added later.")
+                  : w(
+                      `现有 ${own.length} 家供应商的全部模型。以后新增的供应商需手动勾选。`,
+                      `All models of the ${own.length} current suppliers. Add later suppliers yourself.`,
+                    )}
+              </p>
+            )}
+            {shared ? (
+              <p className={(mode === "pick" ? "mt-1.5 " : "") + muted}>
                 {w(
-                  "同一模型先选可用的最低价，同价优先复用会话。需要时可在下方限价。",
-                  "The lowest available price wins. Ties favor your current session. Set a cap below if needed.",
+                  "同一模型先选可用的最低价，同价优先复用会话。",
+                  "The lowest available price wins. Ties favor your current session.",
                 )}
               </p>
             ) : null}
           </fieldset>
-          <div>
-            <label className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-medium text-slate-900">
-                {w("最高价格倍率", "Maximum price multiplier")}
-              </span>
-              <span className={"ml-auto " + muted}>{w("官方价", "List price")} ×</span>
-              <input
-                className={field + " w-28 tabular-nums"}
-                inputMode="decimal"
-                maxLength={12}
-                value={cap}
-                placeholder={w("不限", "No cap")}
-                aria-invalid={badCap}
-                onChange={(e) => setCap(e.target.value)}
-              />
-            </label>
-            <p className={"mt-1.5 " + (badCap ? "text-xs leading-5 text-rose-800" : muted)}>
-              {badCap
-                ? w("请输入 0.000001 至 100，最多六位小数。", "Enter 0.000001 to 100, with up to six decimals.")
-                : ceiling != null && !reachable.some((m) => m.coefficientPpm <= ceiling)
-                  ? w("所选范围内暂时没有符合限价的模型。", "No selected model currently fits this price cap.")
-                  : w("0.1 即最多付官方价的一折。", "0.1 pays at most 10% of list.")}
-            </p>
-          </div>
         </>
       )}
       <fieldset className="min-w-0">
@@ -986,7 +1006,7 @@ function Editor({
               aria-pressed={period === p}
               onClick={() => setPeriod(p)}
             >
-              {p === "none" ? w("不限", "None") : periodText(w, p)}
+              {p === "none" ? w("不限", "None") : periodText(w, p).replace(/^./, (c) => c.toUpperCase())}
             </button>
           ))}
           {period !== "none" ? (
@@ -1014,40 +1034,103 @@ function Editor({
                 )}
         </p>
       </fieldset>
-      <fieldset className="min-w-0">
-        <legend className={legend}>{w("有效期", "Expiry")}</legend>
-        <div className="flex flex-wrap items-center gap-1">
-          {(["never", "30", "90", "date"] as const).map((v) => (
-            <button
-              key={v}
-              type="button"
-              className={tab(expiry === v)}
-              aria-pressed={expiry === v}
-              onClick={() => setExpiry(v)}
-            >
-              {v === "never" ? w("长期", "Never") : v === "date" ? w("指定日期", "Date") : v + " " + w("天", "days")}
-            </button>
-          ))}
-          {expiry === "date" ? (
-            <input
-              type="date"
-              className={field + " ml-auto"}
-              aria-label={w("到期日期", "Expiry date")}
-              aria-invalid={badDay}
-              min={today}
-              max={lastDay}
-              value={day}
-              onChange={(e) => setDay(e.target.value)}
-            />
-          ) : null}
-        </div>
-        {badDay && (
-          <p className="mt-1.5 text-xs text-rose-800">
-            {w("请选择今天至 ", "Select a date from today through ")}
-            {lastDay}
-          </p>
-        )}
-      </fieldset>
+      <DetailRows>
+        <DetailDisclosure
+          icon={SlidersHorizontal}
+          title={w("更多限制", "More limits")}
+          hint={
+            badCap || badDay ? (
+              <span className="text-rose-800">
+                {badCap ? w("限价填写有误", "Check the price cap") : w("到期日期有误", "Check the expiry date")}
+              </span>
+            ) : (
+              [
+                offer
+                  ? ""
+                  : ceiling == null
+                    ? w("不限价", "No price cap")
+                    : w("限价为官方价 × ", "Cap: list × ") +
+                      multiple(ceiling) +
+                      (tooLow ? w("（暂无符合的模型）", " (no model fits)") : ""),
+                expiry === "never"
+                  ? w("长期有效", "Never expires")
+                  : expiry === "date"
+                    ? w("有效期至 ", "Until ") + day
+                    : expiry + w(" 天后到期", " days"),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            )
+          }
+        >
+          <div className="grid gap-4">
+            {offer ? null : (
+              <div>
+                <label className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-slate-700">
+                    {w("最高价格倍率", "Maximum price multiplier")}
+                  </span>
+                  <span className={"ml-auto " + muted}>{w("官方价", "List price")} ×</span>
+                  <input
+                    className={field + " w-28 tabular-nums"}
+                    inputMode="decimal"
+                    maxLength={12}
+                    value={cap}
+                    placeholder={w("不限", "No cap")}
+                    aria-invalid={badCap}
+                    onChange={(e) => setCap(e.target.value)}
+                  />
+                </label>
+                <p className={"mt-1.5 " + (badCap ? "text-xs leading-5 text-rose-800" : muted)}>
+                  {badCap
+                    ? w("请输入 0.000001 至 100，最多六位小数。", "Enter 0.000001 to 100, with up to six decimals.")
+                    : tooLow
+                      ? w("所选范围内暂时没有符合限价的模型。", "No selected model currently fits this price cap.")
+                      : w("0.1 即最多付官方价的一折。", "0.1 pays at most 10% of list.")}
+                </p>
+              </div>
+            )}
+            <fieldset className="min-w-0">
+              <legend className={legend}>{w("有效期", "Expiry")}</legend>
+              <div className="flex flex-wrap items-center gap-1">
+                {(["never", "30", "90", "date"] as const).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={tab(expiry === v)}
+                    aria-pressed={expiry === v}
+                    onClick={() => setExpiry(v)}
+                  >
+                    {v === "never"
+                      ? w("长期", "Never")
+                      : v === "date"
+                        ? w("指定日期", "Date")
+                        : v + " " + w("天", "days")}
+                  </button>
+                ))}
+                {expiry === "date" ? (
+                  <input
+                    type="date"
+                    className={field + " ml-auto"}
+                    aria-label={w("到期日期", "Expiry date")}
+                    aria-invalid={badDay}
+                    min={today}
+                    max={lastDay}
+                    value={day}
+                    onChange={(e) => setDay(e.target.value)}
+                  />
+                ) : null}
+              </div>
+              {badDay && (
+                <p className="mt-1.5 text-xs text-rose-800">
+                  {w("请选择今天至 ", "Select a date from today through ")}
+                  {lastDay}
+                </p>
+              )}
+            </fieldset>
+          </div>
+        </DetailDisclosure>
+      </DetailRows>
       {saved ? (
         <DetailRows>
           <DetailRow

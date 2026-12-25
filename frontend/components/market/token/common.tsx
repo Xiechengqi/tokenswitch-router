@@ -9,6 +9,7 @@ import { authFetch, readAuthState } from "@/lib/auth";
 import { formatWalletUnits, walletTopupHref } from "@/lib/market-wallet-money";
 import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
+import type { OfferStatus } from "./model-groups";
 import { rate, type EstimateMix } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
 export { providerName } from "./suppliers";
@@ -17,6 +18,17 @@ export type Words = (zh: string, en: string) => string;
 export function useWords(): Words {
   const { locale } = useLocaleText();
   return (zh, en) => (locale === "zh-CN" ? zh : en);
+}
+
+export function useStatusNames(): Record<OfferStatus, string> {
+  const w = useWords();
+  return {
+    ready: w("可用", "Available"),
+    busy: w("繁忙", "Busy"),
+    offline: w("暂不可用", "Unavailable"),
+    unpriced: w("暂无报价", "No quote"),
+    paused: w("市场暂停", "Paused"),
+  };
 }
 export const field =
   "h-9 min-w-0 rounded-lg border border-input bg-white px-2.5 text-sm text-slate-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -378,7 +390,7 @@ export function Tariff({
           <tr className="text-slate-500">
             <th className="w-[41%] font-normal">{w("每 100 万 Token", "Per 1M tokens")}</th>
             <th className="text-right font-normal">{w("常规", "Standard")}</th>
-            {extended ? <th className="text-right font-normal">{w("长上下文", "Long")}</th> : null}
+            {extended ? <th className="text-right font-normal">{w("长上下文", "Long context")}</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -399,7 +411,7 @@ export function Tariff({
       {extended ? (
         <p className={muted}>
           {w("长上下文：总输入", "Long context: total input")} {price.longContextInclusive ? "≥ " : "> "}
-          {price.longContextThreshold?.toLocaleString()} Token
+          {price.longContextThreshold?.toLocaleString()} {w("Token", "tokens")}
         </p>
       ) : null}
     </div>
@@ -555,22 +567,38 @@ export function Risk({ children, more }: { children: React.ReactNode; more: Reac
     </details>
   );
 }
-export function CopyValue({ label, value, secret }: { label: string; value: string; secret?: "hidden" | "visible" }) {
+/** Enough of a key to tell it from another one. */
+export const maskKey = (key: string) => key.slice(0, 8) + "••••" + key.slice(-6);
+export function CopyValue({
+  label,
+  hideLabel = false,
+  value,
+  secret,
+  masked,
+}: {
+  label: string;
+  /** The label is already next to the box. */
+  hideLabel?: boolean;
+  value: string;
+  secret?: "hidden" | "visible";
+  /** Shown instead of the value until a copy fails and the reader needs the real one. */
+  masked?: string;
+}) {
   const [copied, setCopied] = React.useState(false);
   const [error, setError] = React.useState(false);
-  const [hidden, hide] = React.useState(secret === "hidden");
+  const [hidden, hide] = React.useState(secret === "hidden" || masked !== undefined);
   const w = useWords();
   return (
     <div className="grid min-w-0 gap-1">
-      <label className={muted}>{label}</label>
-      <div className="flex min-w-0 items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2">
+      {hideLabel ? null : <span className={muted}>{label}</span>}
+      <div className="flex min-w-0 items-start gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2">
         <code
           className={
-            "min-w-0 flex-1 whitespace-pre-wrap py-2 text-xs [overflow-wrap:anywhere] " +
+            "min-w-0 flex-1 whitespace-pre-wrap py-2.5 text-xs [overflow-wrap:anywhere] " +
             (hidden ? "select-none" : "select-all")
           }
         >
-          {hidden ? value.slice(0, 8) + "••••" + value.slice(-6) : value}
+          {hidden ? (masked ?? maskKey(value)) : value}
         </code>
         {secret ? (
           <Button

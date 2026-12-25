@@ -425,12 +425,16 @@ try {
     await connection.locator(".modal__close-trigger, .drawer__close-trigger").click();
     await connection.waitFor({ state: "hidden" });
   };
-  // A card is one model; its rows are the suppliers.
+  // A card is one model. Its drawer lists the suppliers.
   const card = (model) =>
     page.getByRole("article").filter({ has: page.getByRole("button", { name: model, exact: true }) });
-  const offerRow = (model, supplier) => card(model).getByRole("button", { name: new RegExp("^" + supplier) });
+  const sellers = connection.getByRole("group", { name: "选择供应商" });
+  const openOffer = async (model, supplier) => {
+    await card(model).getByRole("button", { name: model, exact: true }).click();
+    await sellers.getByRole("button", { name: new RegExp("^" + supplier) }).click();
+  };
   const connect = async (model, supplier) => {
-    await offerRow(model, supplier).click();
+    await openOffer(model, supplier);
     await button("获取 API Key").click();
   };
   await page.evaluate(() => {
@@ -464,6 +468,7 @@ try {
   await connection.getByLabel("额度金额（美元）").fill("10000000.01");
   assert.equal(await button("创建").isDisabled(), true);
   await connection.getByLabel("额度金额（美元）").fill("10");
+  await connection.getByText("更多限制").click();
   await button("指定日期").click();
   await connection.getByLabel("到期日期").fill("2001-01-01");
   assert.equal(await button("创建").isDisabled(), true);
@@ -479,6 +484,7 @@ try {
     expiresMs: null,
   });
   assert.equal(created.acceptPaidThirdParty, true);
+  await button("其他工具").click();
   await button("复制 模型 ID").click();
   assert.equal(await page.evaluate(() => window.copiedKey), "gpt-6.1-other");
   await dismiss();
@@ -497,11 +503,18 @@ try {
   await connection.getByRole("button", { name: "查看" }).click();
   await connection.getByText(issuedKey, { exact: true }).waitFor();
   assert.equal(reveals, 1);
-  await connection.getByText("怎么使用").click();
-  await button("复制 curl · Responses").click();
-  const sample = await page.evaluate(() => window.copiedKey);
+  // Paste-ready commands carry the key. The screen shows it once, above them.
+  const copied = async (name) => {
+    await button(name).click();
+    return page.evaluate(() => window.copiedKey);
+  };
+  assert.ok(!(await copied("复制 1. 写入 ~/.codex/config.toml")).includes(issuedKey));
+  assert.ok((await copied("复制 2. 在终端运行")).includes("TOKEN_MARKET_KEY='" + issuedKey + "'"));
+  await button("curl").click();
+  const sample = await copied("复制 在终端运行");
   assert.match(sample, /"model":"gpt-6.1-other"/);
-  assert.ok(!sample.includes(issuedKey));
+  assert.ok(sample.includes("Bearer " + issuedKey));
+  assert.equal(await connection.getByText(issuedKey).count(), 1);
   await page.evaluate(() => {
     localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ loginEpoch: "second-login" }));
     window.dispatchEvent(new Event("router-auth-changed"));
@@ -541,17 +554,14 @@ try {
   await page.reload();
   await button("只看可用").click();
   assert.equal(await page.getByRole("article").count(), 2);
-  // The busy supplier leaves the card, the model stays.
-  assert.equal(await offerRow("fixture", "OpenRouter").count(), 0);
   await page.getByLabel("搜索模型").fill("other OpenAI");
   assert.equal(await page.getByRole("article").count(), 1);
   await page.getByLabel("搜索模型").fill("missing");
   await button("清空筛选").click();
   assert.equal(await page.getByRole("article").count(), 2);
   assert.equal(await page.getByLabel("搜索模型").inputValue(), "");
-  await offerRow("fixture", "OpenRouter").getByText("繁忙", { exact: true }).waitFor();
-  await offerRow("fixture", "OpenRouter").click();
-  const sellers = connection.getByRole("group", { name: "选择供应商" });
+  await openOffer("fixture", "OpenRouter");
+  await sellers.getByRole("button", { name: /^OpenRouter[^]*繁忙/, pressed: true }).waitFor();
   const send = button("同意并付费体验");
   await button("体验").click();
   await connection.getByText(/当前供应商繁忙/).waitFor();
@@ -805,6 +815,7 @@ try {
   const create = dialog.getByRole("button", { name: "创建", exact: true });
   assert.equal(await create.isDisabled(), true, "consent is required");
   await dialog.getByText("同意由第三方处理").click();
+  await dialog.getByText("更多限制").click();
   const cap = dialog.getByLabel(/最高价格倍率/);
   await cap.fill("0.0000001");
   assert.equal(await create.isDisabled(), true, "price cap accepts up to six decimals");
@@ -850,10 +861,7 @@ try {
     row
       .getByRole("progressbar")
       .evaluateAll((bars) => bars.map((bar) => [bar.getAttribute("aria-label"), bar.getAttribute("aria-valuenow")]));
-  assert.deepEqual(await progress(page), [
-    ["已用额度", "10"],
-    ["额度周期已过", "50"],
-  ]);
+  assert.deepEqual(await progress(page), [["已用额度", "10"]]);
   assert.equal(await page.getByRole("progressbar", { name: "已用额度" }).locator("span").count(), 2);
   assert.equal(reveals, 0, "the list never fetches raw keys");
   const usageKey = page.getByRole("button", { name: /API Key/ });
@@ -975,28 +983,13 @@ try {
   };
   await page.reload();
   await keyRow("Daily").getByText("剩余不足 $0.10").waitFor();
-  assert.deepEqual(await progress(keyRow("Daily")), [
-    ["已用额度", "100"],
-    ["额度周期已过", "50"],
-  ]);
+  assert.deepEqual(await progress(keyRow("Daily")), [["已用额度", "100"]]);
   assert.equal((await keyRow("Daily").innerText()).match(/重置/g)?.length, 1);
-  assert.deepEqual(await progress(keyRow("Finite")), [
-    ["已用额度", "10"],
-    ["有效期已过", "25"],
-  ]);
-  assert.deepEqual(await progress(keyRow("Expired")), [
-    ["已用额度", "10"],
-    ["有效期已过", "100"],
-  ]);
-  assert.deepEqual(await progress(keyRow("Ongoing")), [
-    ["已用额度", "10"],
-    ["有效期", null],
-  ]);
-  await keyRow("Ongoing").getByText("长期有效 · 不重置").waitFor();
+  await keyRow("Finite").getByText(/^有效期至/).waitFor();
+  await keyRow("Expired").getByText(/^到期于/).waitFor();
+  assert.equal(await keyRow("Ongoing").getByText(/有效期|到期|重置/).count(), 0);
   await keyRow("Unlimited").getByText("不限额度").waitFor();
   assert.deepEqual(await progress(keyRow("Unlimited")), []);
-  await keyRow("Early").getByText("<1%", { exact: true }).waitFor();
-  await keyRow("Late").getByText("99%", { exact: true }).waitFor();
   // Include a wildcard supplier only if it offers that model. A supplier
   // outside this key's scope must not contribute to the count.
   await keyRow("Finite").getByTitle("OpenAI OAuth · 全部模型").waitFor();
@@ -1034,14 +1027,12 @@ try {
   // This isolated React fixture has no Tailwind sheet. Empty bars have no
   // intrinsic height. Check the slots and the visible value next to the bar.
   const fixture = card("fixture");
-  const unsampled = offerRow("fixture", "OpenAI OAuth");
-  assert.equal(await unsampled.getByRole("img").locator(":scope > span").count(), 24);
-  await unsampled.getByText("—", { exact: true }).waitFor();
+  assert.equal(await fixture.getByRole("img").locator(":scope > span").count(), 24);
+  await fixture.getByText("—", { exact: true }).waitFor();
   await fixture.getByText("$1.62", { exact: true }).waitFor();
-  assert.deepEqual(
-    await fixture.getByRole("listitem").getByText(/折$/).allInnerTexts(),
-    ["1 折", "3 折"],
-  );
+  // Only the offer a request would use. The rest is one line.
+  await fixture.getByText("1 折", { exact: true }).waitFor();
+  await fixture.getByText("另有 1 家，3 折起").waitFor();
   await other.getByRole("button", { name: "复制模型 ID gpt-6.1-other" }).click();
   assert.equal(await page.evaluate(() => window.copiedKey), "gpt-6.1-other");
   assert.equal(await page.getByRole("dialog").count(), 0);
@@ -1070,7 +1061,7 @@ try {
   await suppliers.getByRole("button", { name: "OpenRouter" }).click();
   await count(1);
   assert.match(await fixture.innerText(), /\$4\.86[^]*输入 \$0\.60/);
-  await offerRow("fixture", "OpenRouter").click();
+  await openOffer("fixture", "OpenRouter");
   // The drawer still compares every supplier of the model.
   assert.equal(await sellers.getByRole("button").count(), 2);
   await sellers.getByRole("button", { name: /^OpenRouter/, pressed: true }).waitFor();
@@ -1120,7 +1111,7 @@ try {
   await Promise.all([page.waitForResponse((r) => r.url().endsWith("/me/orders?id=" + id)), page.reload()]);
   await page.getByText("正在核对用量与费用…").waitFor();
   // An unfinished request stands in for the form, so it is never paid twice.
-  await offerRow("fixture", "OpenRouter").click();
+  await openOffer("fixture", "OpenRouter");
   await button("体验").click();
   await dialog.getByText("上次付费体验").waitFor();
   await dialog.getByText("正在核对用量与费用…").waitFor();

@@ -11,6 +11,7 @@ import {
   muted,
   providerName,
   Risk,
+  tab,
   useAction,
   useData,
   useWords,
@@ -254,6 +255,19 @@ export function TrialPane({
             placeholder={w("输入测试内容", "Enter a test message")}
             onChange={(e) => setPrompt(e.target.value)}
           />
+          {!prompt && !busy && !finished ? (
+            <div role="group" aria-label={w("示例", "Examples")} className="flex flex-wrap gap-1">
+              {[
+                w("用三句话解释什么是缓存命中", "Explain a cache hit in three sentences"),
+                w("写一个 Python 快速排序", "Write quicksort in Python"),
+                w("把“明天上午十点开会”翻译成英文", "Translate “See you tomorrow at ten” into French"),
+              ].map((text) => (
+                <button key={text} type="button" className={tab(false)} onClick={() => setPrompt(text)}>
+                  {text}
+                </button>
+              ))}
+            </div>
+          ) : null}
           {reason && !busy && !finished ? (
             <p role="status" className="text-xs leading-5 text-amber-800">
               {reason}

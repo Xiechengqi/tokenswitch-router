@@ -1152,7 +1152,7 @@ export function Selling({
       {notice ? <Alert status="accent">{notice}</Alert> : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <SellingTabs earnings={false} choose={(earnings) => earnings && openEarnings()} />
-        <span className={"ml-auto " + muted}>UTC</span>
+        <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
         <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
       </div>
       <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">

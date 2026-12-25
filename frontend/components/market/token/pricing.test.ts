@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Price, Rates } from "./common";
-import { callable, estimate100M, multiple, parseMultiple, priceBadge, rate, scopeTags } from "./pricing";
+import { allowsOffer, estimate100M, multiple, parseMultiple, priceBadge, rate, scopeTags } from "./pricing";
 
 test("Token Market prices round-trip in integer millionths and reject out-of-range values", () => {
   for (const rate of [1, 9, 100_000, 230_001, 1_000_000, 99_999_999, 100_000_000]) {
@@ -135,10 +135,12 @@ const catalog = { models: [
 ] };
 
 test("a key example never proposes an unpriced, disallowed or over-cap model", () => {
-  assert.equal(callable(catalog, null, 100_000), "only-a");
-  assert.equal(callable(catalog, { b: null }, 100_000), undefined);
-  assert.equal(callable(catalog, { b: null }, null), "shared");
-  assert.equal(callable(catalog, { a: ["shared"] }, 100_000), "shared");
+  const callable = (...rules: [scope: Record<string, string[] | null> | null, cap: number | null]) =>
+    catalog.models.filter((m) => allowsOffer(m, ...rules)).map((m) => m.model);
+  assert.deepEqual(callable(null, 100_000), ["only-a", "shared"]);
+  assert.deepEqual(callable({ b: null }, 100_000), []);
+  assert.deepEqual(callable({ b: null }, null), ["shared"]);
+  assert.deepEqual(callable({ a: ["shared"] }, 100_000), ["shared"]);
 });
 
 test("a merged model retains capped and retired suppliers without expanding the key", () => {

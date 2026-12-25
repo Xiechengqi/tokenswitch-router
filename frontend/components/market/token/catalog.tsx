@@ -19,23 +19,16 @@ import {
   rate,
   suppliersOf,
   tab,
+  useStatusNames,
   useWords,
   type Api,
   type Catalog,
   type Model,
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
-import {
-  CopyId,
-  Discount,
-  estimates,
-  HourBars,
-  ModelDrawer,
-  StatusDot,
-  Supplier,
-  useStatusNames,
-} from "./model-drawer";
+import { CopyId, Discount, estimates, HourBars, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
 import { modelGroups, offerStatus, readyPercent, type ModelGroup } from "./model-groups";
+import { priceBadge } from "./pricing";
 import { Recovery } from "./trial";
 
 const idOf = (m: Model) => m.supplier + "/" + m.model;
@@ -123,14 +116,22 @@ export function Models({
   const ready = groups.filter((g) => g.status === "ready");
   const rest = groups.filter((g) => g.status !== "ready");
   const split = ready.length > 0 && rest.length > 0;
-  // The drawer compares every supplier, whatever the list is filtered by.
+  // The drawer and the card's last line cover every supplier, whatever the list is filtered by.
+  const everything = modelGroups(offersByApi(data.models, ""), data.open);
   const [, wanted] = /^[^/]+\/(.+)$/.exec(selection.id) ?? [];
-  const selected = modelGroups(offersByApi(data.models, ""), data.open).find((g) => g.model === wanted);
+  const selected = everything.find((g) => g.model === wanted);
   const filtered = !!(filter || from || selectedApi || readyOnly);
   const grid = (items: ModelGroup[]) => (
     <div className={cards}>
       {items.map((group) => (
-        <ModelCard key={group.model} group={group} open={data.open} choose={(m) => selection.select(idOf(m))} />
+        <ModelCard
+          key={group.model}
+          group={group}
+          others={(everything.find((g) => g.model === group.model)?.offers ?? []).filter(
+            (m) => m.supplier !== group.offers[0].supplier,
+          )}
+          choose={(m) => selection.select(idOf(m))}
+        />
       ))}
     </div>
   );
@@ -260,22 +261,20 @@ export function Models({
   );
 }
 
-/** Suppliers shown on a card. The drawer lists them all. */
-const SHOWN = 3;
-
-function ModelCard({ group, open, choose }: { group: ModelGroup; open: boolean; choose: (offer: Model) => void }) {
+/** The offer a request would use. The drawer compares the rest. */
+function ModelCard({ group, others, choose }: { group: ModelGroup; others: Model[]; choose: (offer: Model) => void }) {
   const w = useWords();
   const names = useStatusNames();
   const [lead] = group.offers;
   const total = estimates(lead);
   const base = lead.price?.rates["standard/base"];
-  const more = group.offers.length - SHOWN;
+  const from = Math.min(...others.filter((m) => m.price).map((m) => m.coefficientPpm));
   return (
     <article className="@container relative isolate flex min-w-0 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm transition-[border-color,box-shadow] duration-200 hover:border-slate-300 hover:shadow-md">
       <header className="min-w-0">
         <div className="flex min-w-0 items-start justify-between gap-2">
           <h4 className="min-w-0 text-base font-semibold leading-6 tracking-tight text-slate-900">
-            {/* The whole card opens the cheapest supplier. Rows and the copy button sit above it. */}
+            {/* The whole card is one button. Only the copy button sits above it. */}
             <button
               className="max-w-full cursor-pointer text-left outline-none [overflow-wrap:anywhere] after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
               aria-haspopup="dialog"
@@ -318,45 +317,40 @@ function ModelCard({ group, open, choose }: { group: ModelGroup; open: boolean; 
       ) : (
         <p className={muted}>{w("标准价格暂缺", "Tariff unavailable")}</p>
       )}
-      <ul className="-mx-1.5 -mb-1.5 grid border-t border-slate-200 pt-1.5">
-        {group.offers.slice(0, SHOWN).map((m) => {
-          const status = offerStatus(m, open);
-          return (
-            <li key={m.supplier} className="min-w-0">
-              <button
-                aria-haspopup="dialog"
-                onClick={() => choose(m)}
-                className="relative z-10 grid w-full min-w-0 cursor-pointer gap-1.5 rounded-lg px-1.5 py-2 text-left outline-none transition-colors hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <span className="flex min-w-0 items-center gap-2 text-[13px] leading-5">
-                  <span
-                    className={
-                      "flex min-w-0 flex-1 items-center font-medium " +
-                      (status === "ready" ? "text-slate-900" : "text-slate-600")
-                    }
-                  >
-                    <Supplier id={m.supplier} />
-                  </span>
-                  {status === "busy" ? <span className="shrink-0 text-xs text-amber-800">{names.busy}</span> : null}
-                  {m.price ? <Discount ppm={m.coefficientPpm} /> : null}
-                </span>
-                <span className="flex min-w-0 items-center gap-2 pl-6">
-                  <HourBars m={m} className="h-2 flex-1" />
-                  <span className="w-11 shrink-0 text-right text-[11px] leading-4 tabular-nums text-slate-600">
-                    {readyPercent(m)}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-        {more > 0 ? (
-          <li className="flex items-center justify-between gap-2 px-1.5 py-1.5 text-xs text-slate-600">
-            {w(`还有 ${more} 家供应商`, `${more} more suppliers`)}
-            <ChevronRight aria-hidden className="size-3.5 text-slate-500" />
-          </li>
-        ) : null}
-      </ul>
+      <div className="mt-auto grid gap-1.5 border-t border-slate-200 pt-3">
+        <p className="flex min-w-0 items-center gap-2 text-[13px] leading-5">
+          <span className="flex min-w-0 flex-1 items-center font-medium text-slate-900">
+            <Supplier id={lead.supplier} />
+          </span>
+          {lead.price ? <Discount ppm={lead.coefficientPpm} /> : null}
+        </p>
+        <div className="flex min-w-0 items-center gap-2 pl-6">
+          <HourBars m={lead} className="h-2 flex-1" />
+          <span className="w-11 shrink-0 text-right text-[11px] leading-4 tabular-nums text-slate-600">
+            {readyPercent(lead)}
+          </span>
+        </div>
+        <p className="mt-1 flex h-5 min-w-0 items-center gap-1.5 text-xs text-slate-600">
+          {others.length ? (
+            <>
+              <span className="truncate">
+                {w(`另有 ${others.length} 家`, `${others.length} more`)}
+                {Number.isFinite(from)
+                  ? w("，", from < 1_000_000 ? ", up to " : ", from ") + priceBadge(from, w) + w("起", "")
+                  : ""}
+              </span>
+              <span aria-hidden className="ml-auto flex shrink-0 items-center gap-1.5">
+                {others.slice(0, 4).map((m) => (
+                  <Provider key={m.supplier} id={m.supplier} logoOnly />
+                ))}
+                <ChevronRight className="size-3.5 text-slate-500" />
+              </span>
+            </>
+          ) : (
+            w("仅此一家供应商", "Only supplier")
+          )}
+        </p>
+      </div>
     </article>
   );
 }
