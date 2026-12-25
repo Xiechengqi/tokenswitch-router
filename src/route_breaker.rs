@@ -1,6 +1,6 @@
 //! Process-local, bounded circuit breakers for explicit model-route candidates.
-//! Only routed attempts drive it: a real response, or a tunnel found offline at
-//! dispatch time. Share health probes never do. Saves publish the new
+//! Routed attempts open and close it. A verified limit reset can only advance
+//! a probe. Share health probes never do. Saves publish the new
 //! configuration under the Store connection (Store connection -> registry,
 //! never the reverse); results are checked against it and written under one
 //! registry lock (`record_fenced`), without the Store connection.
@@ -11,6 +11,7 @@
 //! revoked credentials, rate limits — that every route of the same user and
 //! app should learn from at once. A failed half-open probe doubles the next
 //! cooldown, so a rate-limited target is not re-probed every minute.
+pub(crate) mod claude;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -41,6 +42,10 @@ struct BreakerState {
     last_touched_at: Instant,
     /// Failed half-open probes since the target last answered successfully.
     open_streak: u32,
+    reason: &'static str,
+    opened_at_ms: i64,
+    shared_limit: Option<claude::Rejection>,
+    last_reset_ms: i64,
 }
 impl BreakerState {
     fn new(now: Instant) -> Self {
@@ -51,6 +56,10 @@ impl BreakerState {
             probe: None,
             last_touched_at: now,
             open_streak: 0,
+            reason: "failure",
+            opened_at_ms: 0,
+            shared_limit: None,
+            last_reset_ms: 0,
         }
     }
 }
@@ -114,6 +123,7 @@ pub struct ProbePermitGuard {
     key: BreakerKey,
     generation: u64,
     armed: bool,
+    pub(crate) reset_probe: bool,
 }
 impl Drop for ProbePermitGuard {
     fn drop(&mut self) {
@@ -151,8 +161,24 @@ pub enum BreakerOutcome {
     DefinitiveFailure {
         retry_after: Option<Duration>,
     },
+    RateLimited {
+        retry_after: Option<Duration>,
+        shared: Option<claude::Rejection>,
+    },
+    Offline,
     Neutral,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cooldown {
+    pub remaining_secs: u64,
+    pub scope: &'static str,
+    pub reason: &'static str,
+    pub opened_at_ms: i64,
+    pub window: Option<&'static str>,
+    pub rejecting: bool,
+}
+
 /// What a result must still match when it is written.
 #[derive(Debug, Clone, Copy)]
 pub enum RecordFence<'a> {
@@ -259,6 +285,7 @@ impl RouteBreakerRegistry {
                 key,
                 generation,
                 armed: true,
+                reset_probe: state.last_reset_ms > 0 && state.shared_limit.is_some(),
             }),
         }
     }
@@ -266,7 +293,10 @@ impl RouteBreakerRegistry {
     pub fn needs_record(&self, route: &str, target: &str, outcome: BreakerOutcome) -> bool {
         match outcome {
             BreakerOutcome::Neutral => false,
-            BreakerOutcome::Failure { .. } | BreakerOutcome::DefinitiveFailure { .. } => true,
+            BreakerOutcome::Failure { .. }
+            | BreakerOutcome::DefinitiveFailure { .. }
+            | BreakerOutcome::RateLimited { .. }
+            | BreakerOutcome::Offline => true,
             BreakerOutcome::Success => self
                 .inner
                 .read()
@@ -381,9 +411,16 @@ impl RouteBreakerRegistry {
         state.last_touched_at = now;
         state.probe = None;
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        let (retry_after, definitive) = match outcome {
-            BreakerOutcome::Failure { retry_after } => (retry_after, false),
-            BreakerOutcome::DefinitiveFailure { retry_after } => (retry_after, true),
+        let (retry_after, definitive, reason, shared) = match outcome {
+            BreakerOutcome::Failure { retry_after } => (retry_after, false, "failure", None),
+            BreakerOutcome::DefinitiveFailure { retry_after } => {
+                (retry_after, true, "unauthorized", None)
+            }
+            BreakerOutcome::RateLimited {
+                retry_after,
+                shared,
+            } => (retry_after, retry_after.is_some(), "rate_limited", shared),
+            BreakerOutcome::Offline => (None, false, "offline", None),
             BreakerOutcome::Success | BreakerOutcome::Neutral => unreachable!(),
         };
         let probe_failed = state.phase == BreakerPhase::HalfOpen;
@@ -392,6 +429,9 @@ impl RouteBreakerRegistry {
                 state.open_streak = state.open_streak.saturating_add(1);
             }
             state.phase = BreakerPhase::Open;
+            state.reason = reason;
+            state.shared_limit = shared;
+            state.opened_at_ms = chrono::Utc::now().timestamp_millis();
             state.open_until = Some(now + cooldown(retry_after, state.open_streak));
         }
     }
@@ -476,6 +516,58 @@ impl RouteBreakerRegistry {
         )
     }
 
+    /// Avoid loading a user's saved routes on ordinary dashboard refreshes.
+    /// The database remains authoritative for which rules still exist.
+    pub(crate) fn has_cooldowns_for(&self, user: &str, target: Option<&str>) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if inner.states.is_empty() {
+            return false;
+        }
+        let prefix = target_scope(user, "");
+        inner.states.iter().any(|(key, state)| {
+            state.phase != BreakerPhase::Closed
+                && target.is_none_or(|id| key.target_share_id == id)
+                && (key.route_id.starts_with(&prefix)
+                    || inner
+                        .routes
+                        .get(&key.route_id)
+                        .is_some_and(|route| route.user_id == user))
+        })
+    }
+
+    /// Read both scopes together without claiming the next half-open permit.
+    /// A live rejection wins over a free probe, then the longest wait wins.
+    pub(crate) fn scoped_cooldown(
+        &self,
+        route: &str,
+        account: &str,
+        target: &str,
+    ) -> Option<Cooldown> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        [(route, "route"), (account, "account")]
+            .into_iter()
+            .filter_map(|(id, scope)| {
+                let state = inner.states.get(&BreakerKey::new(id, target))?;
+                if state.phase == BreakerPhase::Closed {
+                    return None;
+                }
+                let remaining = state
+                    .open_until
+                    .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+                Some(Cooldown {
+                    scope,
+                    remaining_secs: remaining.as_secs_f64().ceil() as u64,
+                    reason: state.reason,
+                    opened_at_ms: state.opened_at_ms,
+                    window: state.shared_limit.map(|s| s.window),
+                    rejecting: !remaining.is_zero() || state.probe.is_some(),
+                })
+            })
+            .max_by_key(|c| (c.rejecting, c.remaining_secs))
+    }
+
+    #[cfg(test)]
     /// Seconds left before this scope lets the target through again, or
     /// `None` when it is closed. Read-only.
     pub fn cooldown_remaining(&self, route: &str, target: &str) -> Option<Duration> {

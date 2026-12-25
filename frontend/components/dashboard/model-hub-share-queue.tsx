@@ -13,7 +13,8 @@ import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { modelRouteDragAnnouncements, modelRoutingShareAccountView } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
 import { fixedAnswerModel, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
-import type { ModelRouteCooldown, ModelRoutingApp } from "@/lib/types";
+import type { ModelRoutingApp } from "@/lib/types";
+import { cooldownText } from "./share-gateway-cooldown";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { cn } from "@/lib/utils";
 
@@ -25,13 +26,6 @@ const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible
 const iconButton = cn("inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:size-11", focusRing);
 const LAYOUT_TRANSITION = { layout: { duration: 0.28, ease: [0.16, 1, 0.3, 1] as const } };
 const LOW_QUOTA = 20;
-
-export function cooldownText(cooldown: ModelRouteCooldown, t: T) {
-  const seconds = cooldown.remainingSecs;
-  if (seconds <= 0) return t("modelHub.cooldown.probe");
-  if (seconds < 60) return t("modelHub.cooldown.seconds", { n: seconds });
-  return t("modelHub.cooldown.minutes", { n: Math.ceil(seconds / 60) });
-}
 
 /** Why a target is passed over, as a clause: "account limited, retry in 9 min". */
 export function targetReason(target: RouteTargetView, t: T) {

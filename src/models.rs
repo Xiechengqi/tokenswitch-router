@@ -563,6 +563,11 @@ pub struct UserModelRoutingResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRouteCooldown {
+    pub app_type: String,
+    pub reason: &'static str,
+    pub opened_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<&'static str>,
     pub route_id: String,
     pub target_share_id: String,
     /// Seconds until the target is tried again; 0 while it waits for a probe.
@@ -2352,6 +2357,9 @@ pub struct ShareEditAvailableEvent {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareSyncOperation {
+    // Signed control-plane evidence. Never persisted in the Share descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_limit_recovery: Option<crate::route_breaker::claude::Recovery>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_id: Option<String>,
@@ -5069,6 +5077,9 @@ impl Default for ShareModelHealthStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareView {
+    /// This viewer's gateway only. Direct Share connections use independent health.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gateway_cooldowns: Vec<ModelRouteCooldown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_verification: Option<serde_json::Value>,
     #[serde(default)]

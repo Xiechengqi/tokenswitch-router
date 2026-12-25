@@ -1522,11 +1522,23 @@ fn model_route_breaker_outcomes_split_account_and_route_failures() {
     );
     assert_eq!(
         model_route_breaker_outcomes(StatusCode::TOO_MANY_REQUESTS, true, false, wait),
-        (DefinitiveFailure { retry_after: wait }, Neutral)
+        (
+            RateLimited {
+                retry_after: wait,
+                shared: None
+            },
+            Neutral
+        )
     );
     assert_eq!(
         model_route_breaker_outcomes(StatusCode::TOO_MANY_REQUESTS, true, false, None),
-        (Failure { retry_after: None }, Neutral)
+        (
+            RateLimited {
+                retry_after: None,
+                shared: None
+            },
+            Neutral
+        )
     );
     assert_eq!(
         model_route_breaker_outcomes(StatusCode::FORBIDDEN, true, false, None),
@@ -1587,4 +1599,201 @@ fn model_route_detects_streaming_requests() {
         "/v1beta/models/m:streamGenerateContent",
         b""
     ));
+}
+
+#[tokio::test]
+async fn model_route_preview_and_retry_after_match_account_cooldown() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let account = f.target_scope().await;
+    for i in 0..6 {
+        f.state.store.route_breakers.record(
+            &account,
+            &format!("queue-{i}"),
+            None,
+            crate::route_breaker::BreakerOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(600 + i)),
+                shared: None,
+            },
+        );
+    }
+    let preview = crate::api::resolve_my_model_routing(
+        State(f.state.clone()),
+        f.session_headers().await,
+        axum::Json(crate::models::UserModelRoutingResolveRequest {
+            app_type: "codex".into(),
+            agent_key: None,
+            model: "fixture-model".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let body = axum::body::to_bytes(preview.into_body(), 16384)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["candidates"][0]["status"], "circuit_open");
+    let response = f.request().await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let wait = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((590..=600).contains(&wait));
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["details"]["retryAfterSeconds"], wait);
+    assert_eq!(json["details"]["cause"], "rate_limited");
+    assert_eq!(json["details"]["scope"], "account");
+    assert_eq!(f.counts(), vec![0; 6]);
+}
+
+#[test]
+fn model_route_claude_model_and_request_limits_do_not_block_other_models() {
+    use crate::route_breaker::{BreakerOutcome, claude::Limit};
+    let legacy = BreakerOutcome::RateLimited {
+        retry_after: Some(Duration::from_secs(60)),
+        shared: None,
+    };
+    for scope in ["request", "model"] {
+        assert_eq!(
+            scoped_rate_limit(legacy, Limit::parse(scope).as_ref()),
+            BreakerOutcome::Neutral
+        );
+    }
+    for invalid in ["model:bad", "5h:1:short", "7d:0:bad", "untrusted"] {
+        assert_eq!(
+            scoped_rate_limit(legacy, Limit::parse(invalid).as_ref()),
+            legacy
+        );
+    }
+    let shared = Limit::parse(&format!("both:42:{}", "a".repeat(64))).unwrap();
+    assert!(matches!(
+        scoped_rate_limit(legacy, Some(&shared)),
+        BreakerOutcome::RateLimited {
+            shared: Some(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn model_route_claude_limit_private_signal_and_post_reset_probe() {
+    use crate::route_breaker::claude::{HEADER, Recovery};
+    let binding = "a".repeat(64);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HEADER,
+        HeaderValue::from_str(&format!("5h:100:{binding}")).unwrap(),
+    );
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1800"));
+    let f =
+        QueueFixture::with_primary_headers([true; 6], [StatusCode::TOO_MANY_REQUESTS; 6], headers)
+            .await;
+    {
+        let conn = f.state.store.conn.lock().await;
+        // Queue tests only require a registered installation. Dashboard
+        // views also require an activated Client and its bindings snapshot.
+        conn.execute(
+            "UPDATE installations SET client_activated_at=created_at",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE shares SET enabled_claude=1, bindings_json=?1 WHERE share_id='queue-0'",
+            crate::db::params![r#"{"claude":"fixture-provider","codex":"fixture-provider"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO share_bindings (share_id, app_type, provider_id)
+            VALUES ('queue-0', 'claude', 'fixture-provider')",
+            [],
+        )
+        .unwrap();
+    }
+    let routes = f
+        .state
+        .store
+        .replace_user_model_routing(
+            &f.config,
+            "owner@example.com",
+            1,
+            vec![UserModelRouteInput {
+                strategy: Default::default(),
+                app_type: "claude".into(),
+                requested_model: "*".into(),
+                target_share_id: "queue-0".into(),
+                candidates: vec![],
+            }],
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+    let user = f
+        .state
+        .store
+        .ensure_user_by_email("owner@example.com")
+        .await
+        .unwrap();
+    let account = crate::route_breaker::target_scope(&user.id, "claude");
+    let breakers = &f.state.store.route_breakers;
+    let send = || f.send_with_headers("/v1/messages", &[]);
+    let limited = send().await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!limited.headers().contains_key(HEADER));
+    assert_eq!(send().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.counts()[0], 1);
+    assert!(breakers.has_cooldowns_for(&user.id, Some("queue-0")));
+    assert!(!breakers.has_cooldowns_for("someone-else", None));
+    let view = f
+        .state
+        .store
+        .share_view_for_share_url(
+            "queue-0",
+            &HashSet::new(),
+            &HashMap::new(),
+            Some("owner@example.com"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.gateway_cooldowns[0].window, Some("5h"));
+    assert!(!serde_json::to_string(&view).unwrap().contains(&binding));
+    let anonymous = f
+        .state
+        .store
+        .share_view_for_share_url("queue-0", &HashSet::new(), &HashMap::new(), None)
+        .await
+        .unwrap();
+    assert!(anonymous.gateway_cooldowns.is_empty());
+
+    let proof = HashMap::from([(
+        "queue-0".into(),
+        Recovery {
+            provider_id: "fixture-provider".into(),
+            binding,
+            reset_at_ms: 200,
+            queried_at_ms: 201,
+            five_hour: true,
+            seven_day: false,
+        },
+    )]);
+    breakers.recover_claude_limits(&proof);
+    f.primary_status.store(502, AtomicOrdering::SeqCst);
+    assert_eq!(send().await.status(), StatusCode::BAD_GATEWAY);
+    breakers.recover_claude_limits(&proof);
+    assert!(breakers.rejects(&account, "queue-0"));
+    assert_eq!(send().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.counts()[0], 2);
+    breakers.end_cooldown(&account, "queue-0");
+    f.primary_status.store(200, AtomicOrdering::SeqCst);
+    assert_eq!(send().await.status(), StatusCode::OK);
+    assert!(
+        breakers
+            .scoped_cooldown(&routes.routes[0].id, &account, "queue-0")
+            .is_none()
+    );
+    assert_eq!(f.counts()[0], 3);
 }

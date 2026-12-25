@@ -3870,6 +3870,7 @@ impl AppStore {
                 "buddyCreditBoundaryV1".into(),
                 "devinPlanPeriodV1".into(),
                 "claudeLimitResetsV1".into(),
+                "claudeLimitRecoveryV1".into(),
                 // Unpriced owner-managed usage is metered at $0 and reported
                 // through the optional `unpriced*` value quota status fields.
                 "valueQuotaUnpricedV1".into(),
@@ -9669,7 +9670,26 @@ impl AppStore {
         let route_checks = list_health_checks(&conn, Some(share_id), health_now.timestamp())?
             .remove(share_id)
             .unwrap_or_default();
+        let gateway_cooldowns = if can_connect
+            && let Some(email) = viewer_email
+            && let Some(user) = get_user_by_email(&conn, email)?
+            && self
+                .route_breakers
+                .has_cooldowns_for(&user.id, Some(share_id))
+        {
+            model_route_cooldowns(
+                &self.route_breakers,
+                &user.id,
+                &list_user_model_routes(&conn, &user.id)?,
+            )
+            .into_iter()
+            .filter(|entry| entry.target_share_id == share_id)
+            .collect()
+        } else {
+            Vec::new()
+        };
         let mut view = ShareView {
+            gateway_cooldowns,
             market_verification: crate::token_market::admission::badges(
                 &conn,
                 &self.market_email,
@@ -12496,12 +12516,21 @@ impl AppStore {
             .filter_map(|op| op.share.as_ref().map(|share| share.share_id.clone()))
             .collect::<HashSet<_>>();
         let mut acks = Vec::new();
+        let mut recoveries = HashMap::new();
         for op in input.ops {
             match op.kind.as_str() {
                 "upsert" => {
                     let mut share = op.share.ok_or_else(|| {
                         AppError::BadRequest("share is required for upsert".into())
                     })?;
+                    // Last operation wins, including deletion or a changed binding.
+                    recoveries.remove(&share.share_id);
+                    if strict_descriptors
+                        && let Some(proof) = op.claude_limit_recovery
+                        && proof.valid_for(&share, input.timestamp_ms)
+                    {
+                        recoveries.insert(share.share_id.clone(), proof);
+                    }
                     let descriptor_applied = if strict_descriptors {
                         validate_strict_share_descriptor_tx(&tx, &share)?
                     } else {
@@ -12560,6 +12589,7 @@ impl AppStore {
                         &input.installation_id,
                         &share_id,
                     )?;
+                    recoveries.remove(&share_id);
                     retire_share_tx(&tx, &share_id, &input.installation_id)?;
                 }
                 "delete_all" => {
@@ -12578,6 +12608,9 @@ impl AppStore {
         }
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit batch sync failed: {e}")))?;
+        // Still under the Store connection. Failed signatures, stale descriptors
+        // and rolled-back batches must never shorten a breaker.
+        self.route_breakers.recover_claude_limits(&recoveries);
         Ok(acks)
     }
 
@@ -14345,6 +14378,18 @@ impl AppStore {
         }
         installation_views.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
 
+        let mut gateway_cooldowns = HashMap::<String, Vec<_>>::new();
+        if let Some(user_id) = viewer_id
+            && self.route_breakers.has_cooldowns_for(user_id, None)
+        {
+            let routes = list_user_model_routes(&*self.conn.lock().await, user_id)?;
+            for item in model_route_cooldowns(&self.route_breakers, user_id, &routes) {
+                gateway_cooldowns
+                    .entry(item.target_share_id.clone())
+                    .or_default()
+                    .push(item);
+            }
+        }
         let share_views = shares
             .into_iter()
             .map(|(installation_id, share)| {
@@ -14438,6 +14483,13 @@ impl AppStore {
                     _ => share.owner_email.clone(),
                 };
                 let mut view = ShareView {
+                    gateway_cooldowns: if can_connect {
+                        gateway_cooldowns
+                            .remove(&share.share_id)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
                     market_verification: verification_badges
                         .get(&share.share_id)
                         .filter(|_| !user_blocked)
@@ -32569,7 +32621,7 @@ struct ModelRoutingAgentContext {
 }
 
 /// Every target of the user's rules that a breaker scope is holding back.
-/// The account scope wins when both hold the same target.
+/// The longest active wait wins. An account cooldown wins ties.
 fn model_route_cooldowns(
     breakers: &crate::route_breaker::RouteBreakerRegistry,
     user_id: &str,
@@ -32579,20 +32631,18 @@ fn model_route_cooldowns(
     for route in routes {
         let account = crate::route_breaker::target_scope(user_id, &route.app_type);
         for target in std::iter::once(&route.target_share_id).chain(&route.candidates) {
-            let (remaining, scope) = match (
-                breakers.cooldown_remaining(&account, target),
-                breakers.cooldown_remaining(&route.id, target),
-            ) {
-                (Some(account), Some(route)) if route > account => (route, "route"),
-                (Some(account), _) => (account, "account"),
-                (None, Some(route)) => (route, "route"),
-                (None, None) => continue,
+            let Some(info) = breakers.scoped_cooldown(&route.id, &account, target) else {
+                continue;
             };
             cooldowns.push(crate::models::ModelRouteCooldown {
                 route_id: route.id.clone(),
                 target_share_id: target.clone(),
-                remaining_secs: remaining.as_secs_f64().ceil() as u64,
-                scope,
+                app_type: route.app_type.clone(),
+                remaining_secs: info.remaining_secs,
+                scope: info.scope,
+                reason: info.reason,
+                opened_at_ms: info.opened_at_ms,
+                window: info.window,
             });
         }
     }
@@ -40159,6 +40209,7 @@ pub(crate) mod tests {
         saved.descriptor_fingerprint = "b".repeat(64);
         saved.config_revision = 2;
         let ops = vec![crate::models::ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share_id: None,
             share: Some(saved),
@@ -47639,6 +47690,7 @@ pub(crate) mod tests {
             });
             let request = |share: ShareDescriptor| {
                 let ops = vec![ShareSyncOperation {
+                    claude_limit_recovery: None,
                     kind: "upsert".into(),
                     share: Some(share),
                     share_id: None,
@@ -57191,6 +57243,7 @@ pub(crate) mod tests {
             supported_user_token_periods: legacy_supported_user_token_periods(),
         };
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(share.clone()),
             share_id: None,
@@ -57250,6 +57303,7 @@ pub(crate) mod tests {
         assert_eq!(synced.4, 0);
 
         let tampered_ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(ShareDescriptor {
                 market_source: None,
@@ -57270,6 +57324,7 @@ pub(crate) mod tests {
                         "inst-batch",
                         "share_batch_sync",
                         &vec![ShareSyncOperation {
+                            claude_limit_recovery: None,
                             kind: "upsert".into(),
                             share: Some(ShareDescriptor {
                                 market_source: None,
@@ -57302,6 +57357,139 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn claude_limit_recovery_only_after_signed_descriptor_commit() {
+        use crate::route_breaker::{
+            BreakerOutcome,
+            claude::{Limit, Recovery},
+            target_scope,
+        };
+        let (store, config) = setup_store("claude-limit-recovery").await;
+        let installation = "inst-limit-test";
+        let key = insert_signed_installation(&store, installation).await;
+        insert_client_tunnel(
+            &store,
+            installation,
+            "owner@example.com",
+            TEST_CLIENT_SUBDOMAIN,
+        )
+        .await;
+        let now = Utc::now().timestamp_millis();
+        let share_id = "share-claude-limit";
+        let account = target_scope("user", "claude");
+        let binding = "b".repeat(64);
+        let Some(Limit::Shared(rejection)) = Limit::parse(&format!("5h:{}:{binding}", now - 5000))
+        else {
+            panic!()
+        };
+        store.route_breakers.record(
+            &account,
+            share_id,
+            None,
+            BreakerOutcome::RateLimited {
+                retry_after: Some(std::time::Duration::from_secs(600)),
+                shared: Some(rejection),
+            },
+        );
+        let mut share = test_share_descriptor(share_id, &test_share_host("claude-limit"));
+        share.app_type = "claude".into();
+        share.bindings = BTreeMap::from([("claude".into(), "provider-test".into())]);
+        share.support.claude = true;
+        share.support.codex = false;
+        share.config_revision = 1;
+        share.descriptor_generation = 1;
+        share.descriptor_fingerprint = "a".repeat(64);
+        share.app_providers.claude.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"provider-test","name":"Claude","app":"claude","enabled":true,"isCurrent":true,
+                "providerType":"claude_oauth","quotaBlocked":false,
+                "quota":{"status":"ok","availability":"available","queriedAt":now-1000,
+                    "tiers":[{"label":"5h","scope":"account","unit":"percent","utilization":0.0}]}
+            }))
+            .unwrap(),
+        );
+        let proof = Recovery {
+            provider_id: "provider-test".into(),
+            binding,
+            reset_at_ms: now - 2000,
+            queried_at_ms: now - 1000,
+            five_hour: true,
+            seven_day: false,
+        };
+        assert!(proof.valid_for(&share, now));
+        assert!(
+            !Recovery {
+                provider_id: "other".into(),
+                ..proof.clone()
+            }
+            .valid_for(&share, now)
+        );
+        assert!(
+            !Recovery {
+                seven_day: true,
+                ..proof.clone()
+            }
+            .valid_for(&share, now)
+        );
+        assert!(!proof.valid_for(&share, now + 1_800_000));
+        let make = |bad_tail: bool| {
+            let mut ops = vec![ShareSyncOperation {
+                kind: "upsert".into(),
+                share_id: None,
+                share: Some(share.clone()),
+                claude_limit_recovery: Some(proof.clone()),
+            }];
+            if bad_tail {
+                ops.push(ShareSyncOperation {
+                    kind: "invalid".into(),
+                    share_id: None,
+                    share: None,
+                    claude_limit_recovery: None,
+                });
+            }
+            let nonce = Uuid::new_v4().to_string();
+            let signature = sign_test_payload(
+                &key,
+                installation,
+                "share_descriptor_batch_sync",
+                &ops,
+                now,
+                &nonce,
+            );
+            ShareBatchSyncRequest::from_ops(installation, now, &nonce, &signature, ops)
+        };
+        let meta = || ClientMetadata {
+            ip: None,
+            country_code: None,
+        };
+        let mut bad = make(false);
+        bad.signature.clear();
+        assert!(
+            store
+                .batch_sync_share_descriptors(bad, meta())
+                .await
+                .is_err()
+        );
+        assert!(store.route_breakers.rejects(&account, share_id));
+        assert!(
+            store
+                .batch_sync_share_descriptors(make(true), meta())
+                .await
+                .is_err()
+        );
+        assert!(store.route_breakers.rejects(&account, share_id));
+        store
+            .batch_sync_share_descriptors(make(false), meta())
+            .await
+            .unwrap();
+        assert!(!store.route_breakers.rejects(&account, share_id));
+        assert_eq!(
+            store.route_breakers.cooldown_remaining(&account, share_id),
+            Some(std::time::Duration::ZERO)
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
     async fn strict_share_descriptor_sync_is_monotonic_and_blocks_legacy_overwrite() {
         let (store, config) = setup_store("strict-share-descriptor-sync").await;
         let installation_id = "inst-strict-descriptor";
@@ -57316,6 +57504,7 @@ pub(crate) mod tests {
 
         let make_request = |share: ShareDescriptor, action: &str| {
             let ops = vec![ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(share),
                 share_id: None,
@@ -57456,6 +57645,7 @@ pub(crate) mod tests {
             },
         );
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(share),
             share_id: None,
@@ -57552,6 +57742,7 @@ pub(crate) mod tests {
             ..ShareUpstreamProvider::default()
         });
         let ops_value = serde_json::to_value(vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(share),
             share_id: None,
@@ -57684,6 +57875,7 @@ pub(crate) mod tests {
             },
         );
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(next),
             share_id: None,
@@ -57777,6 +57969,7 @@ pub(crate) mod tests {
             .expect("claim share before legacy sync");
 
         let ops_json = ops_json_with_explicit_omitted_share_defaults(&[ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(claimed.clone()),
             share_id: None,
@@ -58039,6 +58232,7 @@ pub(crate) mod tests {
             );
             share.subdomain = invalid_subdomain;
             let ops = vec![ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(share),
                 share_id: None,
@@ -58188,11 +58382,13 @@ pub(crate) mod tests {
 
         let ops = vec![
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "delete_all".into(),
                 share: None,
                 share_id: None,
             },
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(test_share_descriptor(
                     "share-current-after-delete-all",
@@ -58340,11 +58536,13 @@ pub(crate) mod tests {
 
         let ops = vec![
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "delete_all".into(),
                 share: None,
                 share_id: None,
             },
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(test_share_descriptor(
                     "share-protected-upsert",
@@ -58505,6 +58703,7 @@ pub(crate) mod tests {
             .expect("delete old share lifecycle");
 
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(test_share_descriptor(share_id, "rebuild-lifecycle-sub")),
             share_id: None,
@@ -59376,11 +59575,13 @@ pub(crate) mod tests {
         .await;
         let ops = vec![
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(test_share_descriptor("share-one", "one-sub")),
                 share_id: None,
             },
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".into(),
                 share: Some(test_share_descriptor("share-two", "two-sub")),
                 share_id: None,
@@ -61878,6 +62079,7 @@ pub(crate) mod tests {
         assert_eq!(cleanup.deleted_shares, 1);
 
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share: Some(test_share_descriptor(share_id, "stale-edit-lifecycle-sub")),
             share_id: None,

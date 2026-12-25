@@ -12,6 +12,7 @@ import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { codexAccessConfig } from "@/lib/agent-access";
 import { ApiError, getZenTestProbes, recoverShareAccountRateLimit, refreshShareUsage, testShareConnection } from "@/lib/api";
+import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 import { SHARE_APP_LABELS } from "@/lib/share-app";
 import { buildShareProbeCurl, codexImageTestModelLabel, zenTestChoices } from "@/lib/share-model-probe";
 import { allowedChatImageModel, type resolveImageTest } from "@/lib/share-onboarding";
@@ -709,6 +710,7 @@ export function ShareConnectionTestRow({
       ) : null}
       {localOpenFailed && !localDialogOpen ? <p role="alert" className="text-xs text-danger">{t("dashboard.connectDialog.localTest.openFailed")}</p> : null}
 
+      {authenticated && canExecute && <ShareGatewayCooldown items={share.gatewayCooldowns} app={app} t={t} />}
       {operation === "text" && probe ? (
         <p className="text-xs leading-5 text-slate-500">
           {modelPolicyDescription(runtime, t)}{" "}
@@ -785,7 +787,7 @@ export function ShareConnectionTestRow({
           {result.response ? (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
               <span className={`font-semibold ${statusColor}`}>
-                {result.response.statusCode} {result.response.statusText}
+                {t("gateway.limit.direct")} · {result.response.statusCode} {result.response.statusText}
               </span>
               <span className="text-slate-400">·</span>
               <span className="text-slate-500">

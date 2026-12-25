@@ -8,6 +8,7 @@ import type { UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/type
 import { ModelHubRuleEditor } from "./model-hub-rule-editor";
 import { ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList } from "./model-hub-tool-list";
+import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 
 // Static markup only: no browser, screenshots or UI automation.
 function translator(locale: AppLocale) {
@@ -103,3 +104,22 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(row("Grok").includes("b-share"), "the first choice is cooling down, so the second one is named");
   });
 }
+
+test("gateway cooldowns distinguish direct tests, deduplicate rules and isolate protocols", () => {
+  const shared = { routeId: "r1", targetShareId: "s", appType: "claude", remainingSecs: 930,
+    reason: "rate_limited", window: "7d", scope: "account" } as const;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const t = translator(locale);
+    const html = renderToStaticMarkup(<ShareGatewayCooldown items={[
+      shared, { ...shared, routeId: "r2" }, { ...shared, appType: "codex" },
+    ]} app="claude" t={t} />);
+    assert.equal(html.split("7d").length, 2);
+    assert.ok(html.includes(t("modelHub.cooldown.minutes", { n: 16 })));
+    assert.ok(html.includes(t("gateway.limit.hint")));
+    assert.ok(!html.includes("Codex"));
+    const halfOpen = renderToStaticMarkup(<ShareGatewayCooldown items={[{ ...shared, remainingSecs: 0 }]} t={t} />);
+    assert.ok(halfOpen.includes(t("modelHub.cooldown.probe")));
+    assert.ok(!halfOpen.includes(t("gateway.limit.hint")));
+    assert.equal(renderToStaticMarkup(<ShareGatewayCooldown t={t} />), "");
+  }
+});

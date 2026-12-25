@@ -46,7 +46,7 @@ impl QueueFixture {
         f
     }
 
-    async fn send_with_headers(&self, uri: &str, extra: &[(&str, &str)]) -> Response {
+    pub(super) async fn send_with_headers(&self, uri: &str, extra: &[(&str, &str)]) -> Response {
         let mut builder = Request::builder()
             .method("POST")
             .uri(uri)

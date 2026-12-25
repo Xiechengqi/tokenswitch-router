@@ -3517,14 +3517,38 @@ fn model_route_breaker_outcomes(
     }
     match status {
         StatusCode::UNAUTHORIZED => (DefinitiveFailure { retry_after }, Neutral),
-        StatusCode::TOO_MANY_REQUESTS if retry_after.is_some() => {
-            (DefinitiveFailure { retry_after }, Neutral)
-        }
-        StatusCode::TOO_MANY_REQUESTS => (Failure { retry_after }, Neutral),
+        StatusCode::TOO_MANY_REQUESTS => (
+            RateLimited {
+                retry_after,
+                shared: None,
+            },
+            Neutral,
+        ),
         // Any other answer proves the account is reachable and not limited.
         StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT => (Success, Failure { retry_after }),
         _ if status.is_client_error() => (Neutral, Neutral),
         _ => (Success, Failure { retry_after }),
+    }
+}
+
+/// Client enforces model and Fable cooldowns against the resolved upstream
+/// model. Never promote these to an account or wildcard route failure.
+fn scoped_rate_limit(
+    outcome: crate::route_breaker::BreakerOutcome,
+    signal: Option<&crate::route_breaker::claude::Limit>,
+) -> crate::route_breaker::BreakerOutcome {
+    use crate::route_breaker::{BreakerOutcome, claude::Limit};
+    match (outcome, signal) {
+        (BreakerOutcome::RateLimited { .. }, Some(Limit::Model | Limit::Request)) => {
+            BreakerOutcome::Neutral
+        }
+        (BreakerOutcome::RateLimited { retry_after, .. }, Some(Limit::Shared(shared))) => {
+            BreakerOutcome::RateLimited {
+                retry_after,
+                shared: Some(*shared),
+            }
+        }
+        _ => outcome,
     }
 }
 
@@ -3786,7 +3810,7 @@ async fn execute_resolved_model_route(
                     app_type,
                     target_share_id,
                     guard,
-                    BreakerOutcome::Failure { retry_after: None },
+                    BreakerOutcome::Offline,
                     BreakerOutcome::Neutral,
                 )
                 .await;
@@ -3881,6 +3905,23 @@ async fn execute_resolved_model_route(
         } else {
             model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
         };
+        let mut target_outcome = if app_type == "claude" {
+            scoped_rate_limit(target_outcome, response.extensions().get())
+        } else {
+            target_outcome
+        };
+        // A reset advances just one probe. A real upstream failure (e.g.
+        // 403 or 5xx) must back off again. Local refusals, redirects and
+        // model-only limits cannot confirm account recovery.
+        if !status.is_success()
+            && target_outcome == BreakerOutcome::Success
+            && guard.as_ref().is_some_and(|(_, g)| g.reset_probe)
+        {
+            target_outcome = match route_outcome {
+                BreakerOutcome::Failure { .. } => route_outcome,
+                _ => BreakerOutcome::Neutral,
+            };
+        }
         state
             .store
             .record_user_model_route_outcomes(
@@ -3922,6 +3963,39 @@ async fn execute_resolved_model_route(
     let (response, target_share_id, position) =
         if let Some((response, target, position)) = last_response {
             (response, Some(target), Some(position))
+        } else if let Some((target, cooldown)) = trace
+            .iter()
+            .filter(|a| a.outcome == "breaker_open")
+            .filter_map(|a| {
+                state
+                    .store
+                    .route_breakers
+                    .scoped_cooldown(&resolution.route_id, &target_scope, &a.target_share_id)
+                    .map(|c| (&a.target_share_id, c))
+            })
+            .min_by_key(|(_, c)| c.remaining_secs)
+        {
+            let retry = cooldown.remaining_secs.max(1);
+            let mut response = unified_api_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "user_model_route_target_unavailable",
+                &format!(
+                    "Gateway {} cooldown ({}). Retry in {retry}s.",
+                    cooldown.scope, cooldown.reason
+                ),
+                serde_json::json!({
+                    "targetShareId": target,
+                    "reason": "breaker_open",
+                    "scope": cooldown.scope,
+                    "cause": cooldown.reason,
+                    "window": cooldown.window,
+                    "retryAfterSeconds": retry,
+                }),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+            (response, None, None)
         } else if !runtime_unavailable && model_blocked {
             (
                 requested_model_blocked_response(app_type, requested_model),
@@ -6549,6 +6623,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     let upstream_status = upstream.status();
     let mut response_headers = upstream.headers().clone();
+    let limit = response_headers
+        .remove(crate::route_breaker::claude::HEADER)
+        .filter(|_| route.is_share() && upstream_status == StatusCode::TOO_MANY_REQUESTS)
+        .and_then(|v| crate::route_breaker::claude::Limit::parse(v.to_str().ok()?));
     let confirmed = response_headers
         .remove(OPENAI_PERSISTENT_HEADER)
         .is_some_and(|v| v == "1")
@@ -6769,6 +6847,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     copy_upstream_response_headers(&response_headers, response.headers_mut());
     if let Some(signal) = signal {
         response.extensions_mut().insert(signal);
+    }
+    if let Some(limit) = limit {
+        response.extensions_mut().insert(limit);
     }
     if is_dashboard_test
         && let Some(id) = live_request_id

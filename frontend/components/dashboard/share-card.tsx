@@ -59,6 +59,7 @@ import {
 } from "@/lib/share-app";
 import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
+import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 
@@ -388,6 +389,7 @@ export const ShareCard = React.memo(function ShareCard({
         </div>
 
         <ShareProviderStatusPanel view={providerPanelView} wrapPrimaryLine />
+        <ShareGatewayCooldown items={share.gatewayCooldowns} t={t} />
 
         <div className="grid gap-2 text-[11px]">
           <div className="grid grid-cols-2 gap-2">

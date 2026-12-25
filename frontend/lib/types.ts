@@ -561,6 +561,7 @@ export type ShareAvailability = {
 
 export type MarketVerification = { models:string[]; explanation:string; expiresMs:number };
 export type ShareView = {
+  gatewayCooldowns?: ModelRouteCooldown[];
   marketVerification?: MarketVerification;
   availability24h?: ShareAvailability;
   installationId?: string;
@@ -775,6 +776,10 @@ export type ModelRouteStrategy = "priority" | "balanced";
 
 /** A target the failover breaker is holding back on this Router process. */
 export type ModelRouteCooldown = {
+  appType?: ModelRoutingApp;
+  reason?: "rate_limited" | "unauthorized" | "offline" | "failure";
+  window?: "5h" | "7d" | "both";
+  openedAtMs?: number;
   routeId: string;
   targetShareId: string;
   /** Seconds until it is tried again; 0 while it waits for a probe. */

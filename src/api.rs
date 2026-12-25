@@ -4571,7 +4571,7 @@ fn parse_routing_agent_key(
 /// app and model would use right now. Shares the layered selection with real
 /// requests and `/test` (plan §5.4 item 6), but sends nothing upstream, takes
 /// no breaker probe and records no observation.
-async fn resolve_my_model_routing(
+pub(crate) async fn resolve_my_model_routing(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(input): Json<crate::models::UserModelRoutingResolveRequest>,
@@ -4636,6 +4636,7 @@ async fn resolve_my_model_routing(
             candidate.unavailable,
         )
     }));
+    let account = crate::route_breaker::target_scope(&resolution.user_id, &app_type);
     for (target_share_id, subdomain, position, unavailable) in targets {
         let status = match unavailable {
             Some(crate::store::ModelRoutePrimaryUnavailable::Missing) => "missing",
@@ -4644,7 +4645,8 @@ async fn resolve_my_model_routing(
             None if state
                 .store
                 .route_breakers
-                .rejects(&resolution.route_id, &target_share_id) =>
+                .scoped_cooldown(&resolution.route_id, &account, &target_share_id)
+                .is_some_and(|c| c.rejecting) =>
             {
                 "circuit_open"
             }

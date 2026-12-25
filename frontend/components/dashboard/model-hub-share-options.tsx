@@ -10,7 +10,8 @@ import { MAX_MODEL_ROUTE_TARGETS } from "@/lib/model-routing";
 import { fixedAnswerModel, quotaMeters, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { cooldownText, targetReason, type QueueAction } from "./model-hub-share-queue";
+import { cooldownText } from "./share-gateway-cooldown";
+import { targetReason, type QueueAction } from "./model-hub-share-queue";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 const RANK = { ready: 0, cooling: 1, offline: 2, unavailable: 3 } as const;

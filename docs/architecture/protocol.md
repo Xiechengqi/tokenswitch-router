@@ -344,6 +344,7 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - quota 的 `tiers` 只承载真实上游数值；`unobservedTiers` 每项携带 `name`、`label`、`scope`、`capacityPool`、可选 `modelFamily` / `relativeWeeklyCapacity`、`source` 与 `reason`，不包含 utilization/reset。相同 `capacityPool` 或规范化 tier 身份的真实 `tiers` 项必须覆盖展示提示，不得把未观测状态渲染为 `0%`。
 - v7 quota 可选携带 `bankedReset`（仅 Codex OAuth）：`availableCount` 为已知且大于零的可用次数，`detailsAvailable` 标识到期明细是否可信，`expiresAt` 至多三个去重后的未来到期时间。该字段只供 Share 私有额度摘要显示，不属于 `tiers`，不得影响调度、限流、容量评分或公开 Share Market DTO；不得传 credit ID、workspace ID 或消费操作。Router 的 quota 解析拒绝未知字段，部署时须先升级 Router，再升级写出该字段的 Server。
 - Router 在安装 heartbeat 宣告 `claudeLimitResetsV1` 且 reader ≥ 7 后，Client 可在 `claude_oauth` 的 `quota.claudeLimitResets` 发送最多 32 项只读摘要。每项包含 `kind`（full、fiveHour、weekly、fable、other）、`remaining`（1 到 10000）、`state`（ready、needsLimit、cooldown、blocked、stale）、`freshUntilMs` 和可选 `expiresAtMs`。时间为 UTC 毫秒。订阅首行显示 Limit Reset 剩余次数和最多三个不同的到期倒计时，过期的机会自动移除。缓存过时标注缓存，次数不代表可立即使用。不得发送权益或组织 ID。摘要只用于订阅行展示，不参与调度、结算及授权。
+- 当安装 heartbeat 的 reader ≥ 7 且宣告 `claudeLimitRecoveryV1` 时，Client 可在 `POST /v1/shares/descriptor-batch-sync` 的单个 upsert 操作中加入 `claudeLimitRecovery`。该对象包含 `providerId`、`binding`、`resetAtMs`、`queriedAtMs`、`fiveHour`、`sevenDay`。`binding` 是按 Share、供应商和账号身份代次隔离的 64 位小写十六进制摘要。`resetAtMs` 取成功兑换的发起时间，`queriedAtMs` 取兑换完成后再次查询普通配额的时间，均为 UTC 毫秒。两个布尔值只标明回执已清除且查询确认可用的共享窗口。该对象随 `ops` 整体签名，仅用于本次同步，不写入 Share 描述、指纹或公开视图。旧版批量同步省略该对象。
 - Router 在安装 heartbeat 宣告 `devinPlanPeriodV1` 后，Client 可在 Devin OAuth 的 `quota.planPeriodEndAt` 发送当前计划周期的 RFC 3339 结束时间。签名 descriptor 与运行时快照使用同一个字段，Share 额度摘要按它显示 `expire in 29d3h`。已结束或缺少日期的周期省略倒计时。市场租期校验继续读取 `subscriptionPeriodEnd` 等到期字段。
 - 缺价扩展 `valueQuotaUnpricedV1`：heartbeat 声明后 Server 才可在 `ValueQuotaStatus` 写出可选 `unpricedRequests/unpricedTokens/unpricedModels`（模型至多 20、排序）。自有授权缺价按 $0 计量并标记，带 entitlement 的市场席位/试用仍严格拒绝。Share 拥有者价格只为全局目录解析不到的模型补价（目录已定价则拒绝 `catalog_priced`，目录后来定价则目录价生效、拥有者价格惰性），使有生效价格的 installation 获得独立叠加 revision（无价格者仍为全局 revision），替换生效时刻按 installation 计 now+60s，ACK 仅接受全局或签发给本 installation 的 revision。市场席位门槛将 `state:"unpriced"` 视为阻断。
 - 缺价策略扩展 `valueQuotaUnpricedPolicyV1`：heartbeat 声明后 Server 才在 descriptor 的 `policy.valueQuota`／`pendingValueQuota.policy.valueQuota` 写出可选 `unpricedUsage`（`zero`｜`reject`，缺省 `zero` 不序列化，既有载荷与签名凭证不变）。`reject` 让普通授权的缺价模型／tier／资源在发网前以 400 `price_unavailable` 拒绝；Market 席位不论取值始终拒绝。未声明能力时，若存在生效或排期 reject 策略，Server 拒绝发布该 descriptor 并保留本地策略；禁止删字段投影造成后续编辑将 reject 降级为 zero。Router 编辑写入该字段需先升级 Server（旧 Server 严格解析会拒绝该编辑）。
@@ -970,7 +971,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
-| `routeCooldowns[]` | 仅在有目标被熔断跳过时出现：`{routeId, targetShareId, remainingSecs, scope}`。`scope` 为 `account`（账号级，覆盖该用户同协议全部规则）或 `route`（仅此规则）；两者都在时取账号级，除非规则级剩余更久。`remainingSecs` 为 0 表示等待下一次半开探测。来自本 Router 进程内存，重启后为空 |
+| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，优先显示仍在拒绝的层级，剩余时间长者优先，同等条件取账号级。`reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`。`remainingSecs` 为 0 表示等待或正在进行半开探测。数据来自当前 Router 进程，无冷却时省略。 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
@@ -980,7 +981,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 
 **Agent 层**——`PUT` body 可选携带 `agentLayers: [{agentKey, routes}]`。携带时整体替换全部 Agent 层（每个 `agentKey` 至多出现一次，未出现的 Agent 视为无规则；层对象带其他字段（如旧版的 `enabled`、`strict`）返回 400），与默认层在同一事务内保存；不携带时只替换默认层，Agent 层的规则、route ID 与熔断状态原样保留。每层规则沿用默认层的键、校验和 `*` 语义，每层最多 100 条，所有层合计最多 500 条。未知或重复的 `agentKey` 返回 `400 model_routing_agent_invalid` `{agentKey}`，超过上限返回 `400 model_routing_layer_limit` `{agentKey, limit}`（合计超限时 `agentKey` 为 null）。审计快照在存在 Agent 层时记录 `{routes, agentLayers}`，否则仍是旧的 routes 数组。
 
-`POST /v1/me/model-routing/resolve` 是只读演练：body `{agentKey?, appType, model}`，按 9.2 的同一套分层规则返回 `{agentKey, appType, model, revision, strict, matched, matchedLayer, inherited, routeId, ruleModel, matchedWildcard, candidates[], error}`，`strict` 为 true 表示该 Agent 层在此协议下有自己的规则、不使用默认层。`candidates[]` 给出每个目标的 `position` 与 `status`（`eligible` / `offline` / `circuit_open` / `missing` / `app_unavailable` / `unauthorized`）；未命中时 `error` 为对应 9.3 错误（如 `user_model_route_not_configured`）。它不转发、不登记最近结果、不领取半开探测，也不触发 fail-closed 错误。`POST /v1/me/model-routing/test` 可选携带 `agentKey`，测试该 Agent 请求实际命中的规则，响应附 `agentKey`、`matchedLayer`、`inherited`。
+`POST /v1/me/model-routing/resolve` 是只读演练：body `{agentKey?, appType, model}`，按 9.2 的同一套分层规则返回 `{agentKey, appType, model, revision, strict, matched, matchedLayer, inherited, routeId, ruleModel, matchedWildcard, candidates[], error}`，`strict` 为 true 表示该 Agent 层在此协议下有自己的规则、不使用默认层。`candidates[]` 给出每个目标的 `position` 与 `status`（`eligible` / `offline` / `circuit_open` / `missing` / `app_unavailable` / `unauthorized`）；未命中时 `error` 为对应 9.3 错误（如 `user_model_route_not_configured`）。预览同时检查账号级与规则级熔断。任一级仍在冷却或探测已被占用时返回 `circuit_open`。它不转发、不登记最近结果、不领取半开探测，也不触发 fail-closed 错误。`POST /v1/me/model-routing/test` 可选携带 `agentKey`，测试该 Agent 请求实际命中的规则，响应附 `agentKey`、`matchedLayer`、`inherited`。
 
 `requestedModel` 另接受保留值 `*`，表示该 `appType` 下**用户显式声明的全量路由**：任何未被精确映射命中的模型名都转发到该 Share。每个 `appType` 至多一条 `*`（由 `(appType, requestedModel)` 唯一键天然保证），`*` 与精确映射共用同一份 100 条上限。除恰好等于 `*` 外，`requestedModel` 不得包含 `*` 字符——`gpt-*`、`*-turbo`、`a*b` 一律返回 `400 user_model_route_model_pattern_unsupported`。Router 不提供前缀、后缀、通配段或正则匹配，`*` 是全量路由的唯一表示法。每次有效替换保存完整审计快照，并按用户只保留最近 100 个 revision，避免控制面反复保存造成无界存储增长。
 
@@ -1041,7 +1042,13 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 实际转发后收到 HTTP 400 或 403、`x-tokenswitch-error-scope: request`，并且错误码为 `tokenswitch_devin_content_policy_blocked` 或 `tokenswitch_devin_tool_configuration_rejected` 时，Router 返回该 Share 的响应，记录请求级拒绝并将熔断结果记为中性。Claude Messages 对明确的请求拒绝使用 400，OpenAI 接口和旧版 Client 使用 403。模型权限错误 `tokenswitch_devin_model_access_denied`、原因未明的 `tokenswitch_devin_upstream_forbidden` 及账号会话失效的 `tokenswitch_devin_upstream_unauthenticated` 按各自的 403 或 401 执行候选切换。流已开始时，Router 在 Anthropic 和 OpenAI 错误终帧中识别同样的请求级信号，用于服务统计。
 
-熔断分两级。账号级键是（用户、协议、Share ID），同一用户同协议的所有规则共享，记录离线、401 和 429：401 和带 `Retry-After` 的 429 立即开启，离线和无 `Retry-After` 的 429 连续 3 次开启。规则级键是路由 ID 与 Share ID，记录 403、408 和 5xx，连续 3 次开启；这些响应在账号级记为成功。成功响应两级都记成功。未实际转发到 Share 的 Router 本地响应（隧道重连、请求取消等）两级都记中性。请求先过账号级再过规则级，任一级开启即跳过；账号级探测许可在规则级仍拒绝时放弃，不越过规则级。冷却默认 60 秒，`Retry-After`（秒数或 HTTP 日期）最长 1800 秒；之后仅允许一个半开探测，探测失败立即重新开启，冷却按连续失败探测次数翻倍，最长 30 分钟，成功后清零。会话已有健康粘性目标的请求不领取其他目标的探测；粘性目标冷却中时，会话按新会话重新分配。结果写入时在同一把锁内核对：规则级要求规则 revision 与目标仍是当前配置，账号级要求该用户仍有规则列出该目标，因此保存后迟到的结果不会复活已移除的键。账号级状态不随保存清除。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。离线跳过记账号级失败；除 401/403/408/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
+熔断分两级。账号级键是（用户、协议、Share ID），同一用户同协议的所有规则共享，记录离线、401 和账号级 429。401 和带 `Retry-After` 的 429 立即开启，离线和无 `Retry-After` 的 429 连续 3 次开启。规则级键是路由 ID 与 Share ID，记录 403、408 和 5xx，连续 3 次开启；这些响应在普通请求中视为账号可达。成功响应两级都记成功。未实际转发到 Share 的 Router 本地响应（隧道重连、请求取消等）两级都记中性。请求先过账号级再过规则级，任一级开启即跳过；账号级探测许可在规则级仍拒绝时放弃，不越过规则级。冷却默认 60 秒，`Retry-After`（秒数或 HTTP 日期）最长 1800 秒；之后仅允许一个半开探测，探测失败立即重新开启，冷却按连续失败探测次数翻倍，最长 30 分钟，成功后清零。会话已有健康粘性目标的请求不领取其他目标的探测；粘性目标冷却中时，会话按新会话重新分配。结果写入时在同一把锁内核对：规则级要求规则 revision 与目标仍是当前配置，账号级要求该用户仍有规则列出该目标，因此保存后迟到的结果不会复活已移除的键。账号级状态不随保存清除。每个请求最多实际转发一次半开探测：已探测过的请求遇到其他冷却已结束的目标时将其延后到队尾，不改变熔断状态，下一请求可领取该探测；离线或本地拒绝的探测未实际转发，不占这一次。离线跳过记账号级失败；除 401/403/408/429 外的请求侧 4xx 为中性结果，不重置或增加计数。模型禁用在队列层提前跳过，底层再次检查以防竞态，本地拒绝不当作上游 403。取消、超时或中性探测会通过不可复制的代次许可释放占用，不会永久卡在半开。
+
+**Claude OAuth 手动重置与统一入口**
+
+- 对经过验证的 Share 推理请求，Client 可在 429 响应中附带内部头 `x-tokenswitch-internal-claude-limit`。共享窗口的格式为 `<5h|7d|both>:<observedMs>:<binding>`。本地拒绝沿用原始观测时间。`model` 表示由 Client 按实际模型或独立容量池冷却，`request` 表示请求权益受限。后两者在统一入口的两级熔断中均记为中性。Router 仅对 Claude 路由采用此分类，并从外部响应中剥离该头。缺失或无效的标记沿用普通 429 策略。
+- Router 验证安装签名、Share 归属、描述版本和对应的 Claude OAuth 绑定。配额须可用，查询时间晚于重置，重置发起至签名最多 30 分钟。回执须覆盖被拒的所有共享窗口，对应 `5h`、`1w` 账号额度均须低于 100%。只有整批事务提交后，才将同一 Share、相同绑定、观测时间早于本次重置的账号限流提前转为半开。重复回执无法再次放行。认证、离线、其他窗口及独立规则冷却各自保留。
+- 下一次符合条件的真实请求或 `saved_route` 测试可领取唯一探测许可。成功后关闭熔断，明确的账号限流、认证失败、离线或 403、408、5xx 等探测失败重新退避。请求级拒绝和被取消的探测不确认恢复。旧版缺少绑定或恢复证据时，保持原有冷却与到期探测。
 
 内存熔断状态最多 16384 个键；纯成功请求不建记录。Closed 空闲一小时清除；Open/HalfOpen 必须空闲及冷却结束均满一小时，且无在途许可才可清除。每 10 分钟清理，满额先清过期键，不驱逐有效状态；仍满时新键暂不跟踪并限频告警。保存成功后只移除删除规则/移除目标的键，单纯调序保留；旧 revision 回包不能复活配置已移除的键：Router 在内存中记录每条规则当前 revision 与目标，结果按内存判定，不再查库。重启清空，跨实例不共享。
 
@@ -1092,7 +1099,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |
-| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效；或仍有资格的目标全部离线、熔断，且没有可返回的真实上游响应 |
+| 503 | `user_model_route_target_unavailable` | 首选 Share 已删除且所有备选失效；或仍有资格的目标全部离线、熔断，且没有可返回的真实上游响应。有熔断记录时附 `Retry-After`，`details` 提供 `reason=breaker_open`、`scope`、`cause`、`window`、`targetShareId` 与 `retryAfterSeconds`。按最早可重试的候选计算，最少 1 秒。 |
 
 Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语义），`nested.api...`、后缀拼接域名或不同端口都不能进入该分支。该 host 不提供 Dashboard、Session 控制面、Share Web、Client Web、`/_ctl/*` 或 `/_share-router/*`；未知路径不得落回静态 UI/catch-all。
 
@@ -1104,6 +1111,8 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 
 
 ### 9.4 模型路由测试与最近结果
+
+Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口冷却，字段与 `routeCooldowns[]` 相同。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
 
 `GET /v1/me/model-routing` 通过 `testCapabilities` 协商测试能力。没有能力字段时，前端仅发送旧的 `{appType, requestedModel}` 首选测试请求，不自动降级或重放诊断请求。`POST /v1/me/model-routing/test` 的 `mode` 缺省为 `primary`；`saved_route` 必须带 `expectedRevision`，并与生产请求共用候选执行器和熔断状态。版本校验和选路读取同一快照，冲突返回外层 409，不调用上游。saved_route 每用户每实例 60 秒最多 3 次，限流返回 429 和 `Retry-After`，最多保留 4096 个窗口。
 
