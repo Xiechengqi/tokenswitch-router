@@ -112,9 +112,11 @@ fn circuit(c: &Connection, key: &str) -> Result<Circuit> {
 
 use load::Load;
 pub(super) use load::{batch as loads, observe};
+mod group;
 mod home;
 mod load;
-use home::{Absence, Home};
+pub(super) use group::Limits;
+use home::Absence;
 
 #[cfg(test)]
 pub(super) fn load(c: &Connection, o: &Offer, model: &str, now: i64) -> Result<Load> {
@@ -216,6 +218,8 @@ pub(super) struct Options<'a> {
     pub waited_ms: i64,
     pub class: &'static str,
     pub trace: Option<&'a Trace>,
+    /// No further accounts for this buyer, who is suspected of losing some.
+    pub closed: bool,
 }
 
 /// Every Share looked at in one decision. It outlives a rollback, because a
@@ -238,6 +242,8 @@ pub(super) struct Candidate {
     pub model_active: i64,
     pub capacity: Option<i64>,
     pub sticky: bool,
+    /// One of the few accounts this buyer is normally spread over.
+    pub member: bool,
 }
 
 impl Candidate {
@@ -254,6 +260,7 @@ impl Candidate {
             model_active: load.in_flight,
             capacity: load.capacity,
             sticky: false,
+            member: false,
         }
     }
     /// Not even offered: offline, unhealthy, out of quota and the like.
@@ -295,6 +302,7 @@ pub(super) fn survey(
             offer,
             binding: String::new(),
             distance: 2,
+            tier: 0,
             rate: offer.coefficient_ppm,
             load,
         })
@@ -336,6 +344,8 @@ struct Choice<'a> {
     /// 0 for the Share this conversation lives on, 1 for another Share of the
     /// same account, 2 for everything else.
     distance: u8,
+    /// 0 within the buyer's own accounts, then the order of borrowing.
+    tier: usize,
     load: Load,
     rate: i64,
 }
@@ -346,12 +356,13 @@ impl Choice<'_> {
         pressure: bool,
         quality: bool,
         oldest: i64,
-    ) -> (u8, i64, bool, i64, bool, i64, i64, &str) {
+    ) -> (u8, i64, usize, bool, i64, bool, i64, i64, &str) {
         let l = &self.load;
         (
             // A running conversation does not follow the price.
             self.distance,
             self.rate,
+            self.tier,
             pressure && l.pressure,
             l.in_flight,
             quality && l.quality && l.turn > oldest,
@@ -395,6 +406,20 @@ pub(super) fn select_tx(
     let mut full_home = false;
     let rates = billing::Rates::read(c, order)?;
     let loads = load::batch(c, offers, &model, Some(&buyer), Some(options.class), now)?;
+    let limits = Limits::read();
+    let group = group::read(
+        c,
+        &buyer,
+        offers
+            .iter()
+            .zip(&loads)
+            .filter(|(_, load)| !load.blocked)
+            .map(|(o, _)| o),
+        limits,
+        options.closed,
+        now,
+    )?;
+    let mut full_member: Option<i64> = None;
     let mut choices = Vec::new();
     let mut rejected = std::collections::BTreeMap::<&str, usize>::new();
     let mut retry = None;
@@ -410,9 +435,9 @@ pub(super) fn select_tx(
     let mut available = HashSet::new();
     let note = |o: &Offer, load: &Load, rate: i64, state: &'static str| {
         if let Some(trace) = options.trace {
-            trace
-                .borrow_mut()
-                .push(Candidate::new(o, load, rate, state));
+            let mut x = Candidate::new(o, load, rate, state);
+            x.member = limits.group > 0 && !load.blocked && group.tier(&o.pool) == 0;
+            trace.borrow_mut().push(x);
         }
     };
     let mark = |share: &str, state: &'static str, sticky: bool| {
@@ -446,6 +471,12 @@ pub(super) fn select_tx(
             *rejected.entry("tried").or_default() += 1;
             continue;
         }
+        if group.refuses(o) {
+            note(o, &load, rate, "reach");
+            *rejected.entry("reach").or_default() += 1;
+            continue;
+        }
+        let tier = group.tier(&o.pool);
         if rates.cap.is_some_and(|cap| rate > cap) {
             if load.until == 0 && !load.busy {
                 over = Some(rate)
@@ -465,6 +496,9 @@ pub(super) fn select_tx(
         if load.busy {
             if load.reason.as_deref() != Some("probing") {
                 full_home |= at_home;
+                if tier == 0 {
+                    full_member = Some(full_member.map_or(rate, |x: i64| x.min(rate)));
+                }
                 busy_rate = Some(busy_rate.map_or(rate, |x: i64| x.min(rate)));
             }
             note(o, &load, rate, "busy");
@@ -484,6 +518,7 @@ pub(super) fn select_tx(
             offer: o,
             load,
             distance,
+            tier,
             binding,
         });
     }
@@ -521,6 +556,10 @@ pub(super) fn select_tx(
     if options.may_wait
         && !settled
         && (full_home
+            // Borrowing widens the circle, so its own accounts get a moment.
+            || chosen
+                .as_ref()
+                .is_some_and(|x| x.tier > 0 && full_member.is_some_and(|rate| x.rate >= rate))
             || busy_rate.is_some_and(|rate| chosen.as_ref().is_none_or(|x| x.rate > rate)))
     {
         return Err(AppError::Coded {
@@ -534,6 +573,7 @@ pub(super) fn select_tx(
         offer,
         load,
         distance,
+        tier,
         binding,
         rate,
     }) = chosen
@@ -558,7 +598,7 @@ pub(super) fn select_tx(
     mark(&offer.share, "chosen", sticky);
     let decision = json!({
         "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
-        "sticky":sticky,"coefficientPpm":rate,"lowestPpm":lowest,"waitedMs":options.waited_ms,
+        "sticky":sticky,"borrowed":tier>0,"coefficientPpm":rate,"lowestPpm":lowest,"waitedMs":options.waited_ms,
         "pressure":load.pressure,"degraded":load.quality,"modelActive":load.in_flight,"poolActive":load.total,"capacity":load.capacity,
         "policy":if quality{"quality"}else if pressure{"balanced"}else{"shadow"},
         "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
@@ -566,6 +606,7 @@ pub(super) fn select_tx(
     });
     let (terms, reserve) =
         billing::quote_tx(c, order, &rates, offer.binding.supplier(), rate, now)?;
+    group::touch(c, &buyer, offer, now)?;
     let id = Uuid::new_v4().to_string();
     for (i, scope) in scopes(&offer.pool, &model, offer.binding.api)
         .iter()

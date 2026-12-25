@@ -6,13 +6,15 @@ export type Candidate = {
   share: string;
   supplier?: string | null;
   ppm?: number | null;
-  state: "chosen" | "ready" | "busy" | "cooldown" | "price" | "tried" | "blocked" | "seller" | "excluded";
+  state: "chosen" | "ready" | "busy" | "cooldown" | "price" | "tried" | "blocked" | "seller" | "excluded" | "reach";
   reason?: string | null;
   until?: number | null;
   active: number;
   modelActive: number;
   capacity?: number | null;
   sticky: boolean;
+  /** One of the few accounts this buyer is normally spread over. */
+  member?: boolean;
 };
 export type Hop = {
   id: string;
@@ -358,7 +360,23 @@ export type AccountRow = {
   events: number;
   partners: Partner[];
 };
+/** Someone who was on more lost accounts than chance explains, or on one at all. */
+export type Suspect = {
+  id: string;
+  level: "low" | "medium" | "high";
+  used: number;
+  lost: number;
+  allUsed: number;
+  allLost: number;
+  chance: number;
+  attempts: number;
+  accounts: string[];
+};
 export type AccountEvent = {
+  /** Who used the account in the week before, the most suspect first. */
+  buyers: number;
+  attempts: number;
+  partners: Pick<Partner, "id" | "attempts">[];
   id: number;
   pool: string;
   share: string;
@@ -376,6 +394,9 @@ export type AccountEvent = {
   recoveredMs: number | null;
 };
 export type AffinityData = {
+  /** Accounts per buyer and supplier. A group of 0 means no limit. */
+  limits: { group: number; daily: number };
+  suspects: Suspect[];
   stats: {
     requests: number;
     tagged: number;

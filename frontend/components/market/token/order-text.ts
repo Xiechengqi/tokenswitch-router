@@ -133,6 +133,7 @@ export function names(w: Words): Record<string, string> {
     content_refusal: w("内容拒绝", "Refusal"),
     no_supply: w("供给不足", "No supply"),
     model_temporarily_unavailable: w("暂无可用 Share", "No Share available"),
+    reach: w("用户账号数已达上限", "Buyer's account limit"),
     token_market_price_limit: w("超出 Key 限价", "Over the key's price cap"),
     token_market_key_limit: w("Key 额度用完", "Key limit reached"),
     token_market_key_paused: w("Key 已暂停", "Key paused"),

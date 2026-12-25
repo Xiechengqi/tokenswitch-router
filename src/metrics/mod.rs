@@ -1,6 +1,7 @@
 pub mod collector;
 pub mod market_accounts;
 pub mod market_routes;
+pub mod market_suspects;
 pub mod models;
 pub mod store;
 mod writer;
@@ -116,6 +117,8 @@ pub struct MetricsRegistry {
     writer: writer::Writer,
     routes: market_routes::RouteLog,
     accounts: market_accounts::SignalLog,
+    /// Buyers who get no further accounts, by the latest evidence.
+    closed_buyers: std::sync::RwLock<std::collections::HashSet<String>>,
     llm_inflight: AtomicU64,
     proxy_inflight: AtomicU64,
     proxy_requests_total: AtomicU64,
@@ -180,6 +183,7 @@ impl MetricsRegistry {
             writer: Default::default(),
             routes: Default::default(),
             accounts: Default::default(),
+            closed_buyers: Default::default(),
             llm_inflight: AtomicU64::new(0),
             proxy_inflight: AtomicU64::new(0),
             proxy_requests_total: AtomicU64::new(0),
@@ -814,10 +818,40 @@ impl MetricsRegistry {
         }
     }
 
+    /// Weigh the latest events again. Fresh evidence applies from the next
+    /// request on, and a dismissed event stops counting just as soon.
+    pub async fn review_buyers(&self, now_ms: i64) -> Result<(), AppError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let events = self
+            .store
+            .account_events(now_ms - market_suspects::WINDOW_MS)
+            .await?;
+        let found = self.store.account_evidence(events, now_ms).await?;
+        *self
+            .closed_buyers
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = found
+            .suspects
+            .into_iter()
+            .filter(|s| s.level == market_suspects::Level::High)
+            .map(|s| s.id)
+            .collect();
+        Ok(())
+    }
+    pub fn closed_buyer(&self, id: &str) -> bool {
+        self.closed_buyers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
     pub async fn prune_routes(&self, now_ms: i64) -> Result<(), AppError> {
         if self.enabled {
             self.store.prune_routes(now_ms).await?;
             self.store.prune_accounts(now_ms).await?;
+            self.store.prune_account_use(now_ms).await?;
         }
         Ok(())
     }

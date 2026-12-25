@@ -514,6 +514,8 @@ fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
     super::market_routes::upgrade(conn).map_err(metrics_error)?;
     conn.execute_batch(super::market_accounts::SCHEMA)
         .map_err(metrics_error)?;
+    conn.execute_batch(super::market_suspects::SCHEMA)
+        .map_err(metrics_error)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS metrics_projection_state(

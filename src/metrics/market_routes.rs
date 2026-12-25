@@ -171,6 +171,9 @@ fn insert(conn: &mut Connection, items: &[RouteDecision]) -> rusqlite::Result<()
             part("pool"),
             part("supplier"),
         ])?;
+        if let Some(pool) = part("pool") {
+            super::market_suspects::count(&tx, d.at_ms, &d.buyer, pool, part("supplier"))?;
+        }
     }
     tx.commit()
 }

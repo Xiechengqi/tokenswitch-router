@@ -43,11 +43,10 @@ import {
   type Conversation,
   type Names,
   type Partner,
+  type Suspect,
 } from "./route-model";
 import { nameOf, whenOf } from "./route-text";
 
-/** What one buyer should stay within. Not enforced yet, only counted. */
-const DAILY_ACCOUNTS = 5;
 const KINDS = ["banned", "login_lost", "denied"] as const;
 const panel = "divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-300 bg-white text-sm";
 const link =
@@ -80,6 +79,13 @@ function kindText(w: Words, kind: string) {
       denied: w("拒绝访问", "Access denied"),
     }[kind] ?? kind
   );
+}
+
+const LEVELS: Record<Suspect["level"], RentalTone> = { high: "danger", medium: "warn", low: "idle" };
+function levelText(w: Words, level: Suspect["level"]) {
+  return { high: w("高度可疑", "Highly suspect"), medium: w("可疑", "Suspect"), low: w("证据不足", "Inconclusive") }[
+    level
+  ];
 }
 
 export function Affinity({
@@ -319,17 +325,21 @@ function Partners({
   total,
   count,
   names,
+  suspects,
   pick,
 }: {
-  rows: Partner[];
+  rows: Pick<Partner, "id" | "attempts">[];
   total: number;
   count: number;
   names: Names;
+  /** Marks those the evidence points to. */
+  suspects?: Suspect[];
   pick: (id: string) => void;
 }) {
   const w = useWords();
   const [all, showAll] = React.useState(false);
   const shown = all ? rows : rows.slice(0, 5);
+  const flagged = (id: string) => suspects?.find((s) => s.id === id && s.level !== "low")?.level;
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
       {shown.map((p) => (
@@ -337,9 +347,15 @@ function Partners({
           key={p.id}
           type="button"
           onClick={() => pick(p.id)}
-          title={nameOf(names, p.id) + " · " + p.attempts.toLocaleString()}
+          title={nameOf(names, p.id) + " · " + p.attempts.toLocaleString() + w(" 次请求", " requests")}
           className="inline-flex min-h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md bg-slate-100 px-2 text-slate-900 outline-none transition-colors hover:bg-slate-200 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
+          {flagged(p.id) ? (
+            <TriangleAlert
+              aria-label={levelText(w, flagged(p.id)!)}
+              className={"size-3.5 shrink-0 " + (flagged(p.id) === "high" ? "text-rose-600" : "text-amber-600")}
+            />
+          ) : null}
           <span className="max-w-44 truncate">{nameOf(names, p.id)}</span>
           <span className="shrink-0 tabular-nums text-slate-600">{percent(p.attempts, total)}</span>
         </button>
@@ -361,7 +377,8 @@ function Partners({
 
 function Buyers({ data, trace }: { data: AffinityData; trace: Trace }) {
   const w = useWords();
-  const over = data.buyers.filter((b) => b.peakDay > DAILY_ACCOUNTS).length;
+  const { group, daily } = data.limits;
+  const suspect = data.suspects.filter((s) => s.level !== "low").length;
   return (
     <>
       <Stats
@@ -376,16 +393,19 @@ function Buyers({ data, trace }: { data: AffinityData; trace: Trace }) {
             icon: Shuffle,
             label: w("单日最多账号", "Most accounts in a day"),
             value: String(data.buyers[0]?.peakDay ?? 0),
-            hint: w("一人在同一供应商一天内", "One buyer, one supplier"),
+            hint: group
+              ? w(`每家 ${group} 个，一天最多 ${daily}`, `${group} per supplier, ${daily} a day at most`)
+              : w("未限制每个用户的账号数", "No limit per buyer"),
           },
           {
             icon: TriangleAlert,
-            label: w(`单日超过 ${DAILY_ACCOUNTS} 个账号`, `Over ${DAILY_ACCOUNTS} accounts a day`),
-            value: over.toLocaleString(),
-            hint: w("目前只统计，未限制", "Counted only, not limited yet"),
+            label: w("可疑用户", "Suspect buyers"),
+            value: suspect.toLocaleString(),
+            hint: w("最近 30 天，按账号出事的关联", "Last 30 days, by lost accounts"),
           },
         ]}
       />
+      {data.suspects.length ? <Suspects data={data} trace={trace} /> : null}
       <section aria-labelledby="buyer-list" className="grid min-w-0 gap-2">
         <Heading
           id="buyer-list"
@@ -433,7 +453,7 @@ function Buyers({ data, trace }: { data: AffinityData; trace: Trace }) {
                   <span className="font-medium text-slate-900">
                     {b.accounts} {w("个账号", b.accounts === 1 ? "account" : "accounts")}
                   </span>
-                  <span className={b.peakDay > DAILY_ACCOUNTS ? "font-medium text-amber-800" : ""}>
+                  <span className={group && b.peakDay > daily ? "font-medium text-amber-800" : ""}>
                     {w("单日最多 ", "Up to ")}
                     {b.peakDay}
                     {w("", " a day")}
@@ -447,6 +467,67 @@ function Buyers({ data, trace }: { data: AffinityData; trace: Trace }) {
         )}
       </section>
     </>
+  );
+}
+
+/** Evidence, not a verdict: how far each buyer's losses are from chance. */
+function Suspects({ data, trace }: { data: AffinityData; trace: Trace }) {
+  const w = useWords();
+  const [all, showAll] = React.useState(false);
+  const clear = data.suspects.filter((s) => s.level !== "low");
+  const rows = all ? data.suspects : clear;
+  const rate = (part: number, whole: number) => percent(part, whole);
+  return (
+    <section aria-labelledby="suspect-list" className="grid min-w-0 gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h3 id="suspect-list" className={clear.length ? heading.replace("text-slate-500", "text-amber-700") : heading}>
+          {w("嫌疑排名", "Suspects")}
+          {clear.length ? <span className="ml-1.5 tabular-nums text-amber-600">{clear.length}</span> : null}
+        </h3>
+        {data.suspects.length > clear.length ? (
+          <button type="button" aria-pressed={all} className={tab(all) + " ml-auto"} onClick={() => showAll(!all)}>
+            {w("包括证据不足的", "Include inconclusive")}
+          </button>
+        ) : null}
+      </div>
+      {rows.length ? (
+        <ul className={panel}>
+          {rows.map((s) => (
+            <li
+              key={s.id}
+              className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 px-3 py-2.5 sm:px-4 lg:grid-cols-[17rem_minmax(0,1fr)] lg:items-center"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <StatusChip tone={LEVELS[s.level]}>{levelText(w, s.level)}</StatusChip>
+                <button
+                  type="button"
+                  className={link}
+                  onClick={() => trace({ kind: "buyer", id: s.id, name: data.names[s.id] })}
+                >
+                  {nameOf(data.names, s.id)}
+                </button>
+              </span>
+              <span className="grid min-w-0 gap-0.5 text-xs text-slate-600">
+                <span className="text-slate-900">
+                  {w(
+                    `用过 ${s.used} 个账号，${s.lost} 个随后出事（${rate(s.lost, s.used)}）。同类账号整体 ${rate(s.allLost, s.allUsed)}`,
+                    `${s.lost} of ${s.used} accounts used were lost soon after (${rate(s.lost, s.used)}), against ${rate(s.allLost, s.allUsed)} overall`,
+                  )}
+                </span>
+                <span className="[overflow-wrap:anywhere]">
+                  {s.accounts.map((id) => nameOf(data.names, id)).join(w("、", ", "))}
+                  {s.level === "high" && data.limits.group
+                    ? w(" · 已停止为其补充新账号", " · gets no further accounts")
+                    : ""}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <Empty>{w("出事的账号没有指向某个用户", "The lost accounts do not point to anyone")}</Empty>
+      )}
+    </section>
   );
 }
 
@@ -573,6 +654,19 @@ function Accounts({ data, trace, refresh }: { data: AffinityData; trace: Trace; 
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
+                  {e.partners.length ? (
+                    <span className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                      <span className="text-slate-600">{w("此前 7 天的用户", "Buyers in the week before")}</span>
+                      <Partners
+                        rows={e.partners}
+                        total={e.attempts}
+                        count={e.buyers}
+                        names={data.names}
+                        suspects={data.suspects}
+                        pick={(id) => trace({ kind: "buyer", id, name: data.names[id] })}
+                      />
+                    </span>
+                  ) : null}
                 </li>
               );
             })}

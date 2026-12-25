@@ -8,6 +8,7 @@ use crate::{
     metrics::{
         market_accounts::{AccountEvent, Affinity},
         market_routes::{RETENTION_MS, RouteDecision, RouteFilter, RouteRefusal},
+        market_suspects::{Evidence, WINDOW_MS},
     },
 };
 use axum::{
@@ -317,8 +318,6 @@ pub(super) async fn overview(
 /// Longest list of buyers or accounts sent at once, and of partners in a row.
 const MOST_ROWS: usize = 100;
 const MOST_PARTNERS: usize = 12;
-/// How far back account events are shown.
-const EVENT_WINDOW_MS: i64 = 30 * 86_400_000;
 
 /// The same traffic from both ends: the accounts behind each buyer and the
 /// buyers behind each account. `spent` is what each buyer paid in that time.
@@ -431,7 +430,11 @@ pub(super) async fn affinity(
     let from = q.from(ts)?;
     let store = state.metrics.store();
     let view = store.affinity(from).await?;
-    let events = store.account_events(ts - EVENT_WINDOW_MS).await?;
+    let events = store.account_events(ts - WINDOW_MS).await?;
+    let Evidence {
+        mut suspects,
+        buyers: mut present,
+    } = store.account_evidence(events.clone(), ts).await?;
     let c = state.store.conn.lock().await;
     let spent = c
         .prepare(
@@ -450,6 +453,16 @@ pub(super) async fn affinity(
         )?;
         let mut v = json!(e);
         v["recoveredMs"] = json!(recovered);
+        // The most suspect first, then the heaviest.
+        let mut on = present.remove(&e.id).unwrap_or_default();
+        on.sort_by_key(|b| {
+            let place = suspects.iter().position(|s| s.id == b.id);
+            (place.unwrap_or(usize::MAX), std::cmp::Reverse(b.attempts))
+        });
+        v["buyers"] = json!(on.len());
+        v["attempts"] = json!(on.iter().map(|b| b.attempts).sum::<i64>());
+        on.truncate(MOST_PARTNERS);
+        v["partners"] = json!(on);
         listed.push(v);
     }
     let mut ids = BTreeSet::new();
@@ -462,19 +475,34 @@ pub(super) async fn affinity(
             ids.extend(x.as_str());
         }
     }
-    for e in &events {
-        ids.extend([e.pool.as_str(), e.share.as_str()]);
+    for e in &listed {
+        ids.extend(
+            [&e["pool"], &e["share"]]
+                .into_iter()
+                .filter_map(Value::as_str),
+        );
+        for x in e["partners"].as_array().into_iter().flatten() {
+            ids.extend(x["id"].as_str());
+        }
+    }
+    suspects.truncate(MOST_ROWS);
+    for s in &suspects {
+        ids.insert(&s.id);
+        ids.extend(s.accounts.iter().map(String::as_str));
     }
     for x in &view.conversations {
         ids.insert(&x.buyer);
         ids.extend(x.moves.iter().flat_map(|m| [m.from.as_str(), &m.to]));
     }
     let names = names(&c, ids)?;
-    Ok(Json(json!({"stats":{
+    let limits = scheduler::Limits::read();
+    Ok(Json(
+        json!({"limits":{"group":limits.group,"daily":limits.daily},"suspects":suspects,"stats":{
             "requests":view.requests,"tagged":view.tagged,"sessions":view.sessions,"continued":view.continued,
             "settled":view.settled,"moves":view.moves,"buyers":view.buyers.len(),
             "accounts":view.pairs.iter().map(|p| &p.pool).collect::<BTreeSet<_>>().len()},
-        "conversations":view.conversations,"buyers":buyers,"accounts":accounts,"events":listed,"names":names,"nowMs":ts})))
+        "conversations":view.conversations,"buyers":buyers,"accounts":accounts,"events":listed,"names":names,"nowMs":ts}),
+    ))
 }
 
 /// What the Router owner may say about an account.

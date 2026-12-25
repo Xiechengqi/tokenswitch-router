@@ -1660,6 +1660,7 @@ async fn action(
             if !store.dismiss_account_event(id, Some(now())).await? {
                 return Err(invalid("unknown account event"));
             }
+            s.metrics.review_buyers(now()).await?;
         }
         _ => {}
     }

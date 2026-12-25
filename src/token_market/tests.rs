@@ -2,6 +2,7 @@ use super::*;
 use crate::{market_wallet as wallet, share_value_pricing::ValueTokens};
 use billing::*;
 use scheduler::*;
+use std::collections::BTreeSet;
 
 const T: i64 = 1_800_000_000_000;
 const MODEL: &str = "gpt-6.3-astra";
@@ -405,13 +406,14 @@ fn retries_keep_one_hold_and_cross_model_limits() {
         offer("4", "d"),
     ];
     offers[0].concurrency = 1;
-    let mut a = start(&c, &t, &offers, T).unwrap();
+    let mut a = start(&c, &t, &offers[..1], T).unwrap();
     assert!(load(&c, &offers[0], "other", T).unwrap().busy);
     let mut dupe = offer("1", "another");
     dupe.share_limit = 1;
     assert!(load(&c, &dupe, "other", T).unwrap().busy);
+    let mut used = BTreeSet::new();
     for i in 1..=3 {
-        assert_eq!(a.offer.pool, i.to_string());
+        assert!(used.insert(a.offer.pool.clone()));
         assert_eq!(
             wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
             MINIMUM
@@ -3652,4 +3654,81 @@ fn buyers_and_accounts_show_the_same_traffic_from_both_ends() {
     assert_eq!(accounts[0]["shares"], json!(["z"]));
     assert_eq!(accounts[1]["shares"], json!(["a", "b"]));
     assert_eq!(accounts[1]["partners"][0]["id"], "v");
+}
+
+#[test]
+fn a_buyer_stays_within_a_few_accounts() {
+    let c = memory(500);
+    let t = terms(&c);
+    let ask = |offers: &[Offer], at: i64, may_wait: bool, closed: bool| {
+        atomic(&c, |c| {
+            let order = pending(c, &t, at)?;
+            let options = Options {
+                may_wait,
+                closed,
+                ..Default::default()
+            };
+            let a = select_tx(c, &order, offers, None, at, options, &any)?;
+            finish_tx(c, &a.id, Effect::Neutral, "x", None, 0, at)?;
+            settle_tx(c, &order, Outcome::Failed("x"), at)?;
+            Ok(a.offer.pool)
+        })
+    };
+    let all: Vec<_> = (0..9)
+        .map(|i| offer(&i.to_string(), &i.to_string()))
+        .collect();
+    let spread = |offers: &[Offer], at| {
+        (0..12)
+            .map(|_| ask(offers, at, false, false).unwrap())
+            .collect::<BTreeSet<_>>()
+    };
+    let own = spread(&all[..8], T);
+    assert_eq!(own.len(), 3);
+    // A new account on the market changes nothing for an active buyer.
+    assert_eq!(spread(&all, T), own);
+    let without = |gone: &BTreeSet<String>| {
+        all.iter()
+            .filter(|o| !gone.contains(&o.pool))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let crowd = |busy: &BTreeSet<String>| {
+        let mut list = all.clone();
+        for o in list.iter_mut().filter(|o| busy.contains(&o.pool)) {
+            o.router_active = o.share_limit;
+        }
+        list
+    };
+    // All full: a moment of patience, then a borrowed one, always the same.
+    let wait = ask(&crowd(&own), T, true, false).unwrap_err();
+    assert_eq!(wait.code(), Some(scheduler::WAIT));
+    let fourth = ask(&crowd(&own), T, false, false).unwrap();
+    assert!(!own.contains(&fourth));
+    assert_eq!(ask(&crowd(&own), T, false, false).unwrap(), fourth);
+    assert_eq!(spread(&all, T), own);
+    // Suspects get nobody new for an account they lost.
+    let mut met = own.clone();
+    met.insert(fourth);
+    assert!(ask(&without(&met), T, false, true).is_err());
+    met.insert(ask(&without(&met), T, false, false).unwrap());
+    assert_eq!(met.len(), 5);
+    let trace = Trace::default();
+    let refused = atomic(&c, |c| {
+        let id = pending(c, &t, T)?;
+        let options = Options {
+            trace: Some(&trace),
+            ..Default::default()
+        };
+        select_tx(c, &id, &without(&met), None, T, options, &any)
+    });
+    assert_eq!(
+        refused.unwrap_err().code(),
+        Some("model_temporarily_unavailable")
+    );
+    assert!(trace.borrow().iter().all(|x| x.state == "reach"));
+    // Another supplier has its own count, and a day later it starts afresh.
+    let mut other = offer("other", "other");
+    other.binding.provider_type = "codex".into();
+    assert_eq!(ask(&[other], T, false, false).unwrap(), "other");
+    assert!(ask(&without(&met), T + 86_400_001, false, false).is_ok());
 }

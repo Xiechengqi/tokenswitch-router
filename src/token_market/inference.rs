@@ -608,6 +608,7 @@ async fn execute(
                         waited_ms,
                         class: traffic(&request),
                         trace: Some(&trace),
+                        closed: state.metrics.closed_buyer(&b.uid),
                     },
                     &|offer| supply::confirm_seller(c, offer, ts),
                 )?;
@@ -993,6 +994,7 @@ async fn forward(
                                         waited_ms,
                                         class: traffic(&input),
                                         trace: Some(&trace),
+                                        closed: state.metrics.closed_buyer(&b.uid),
                                     },
                                     &|offer| supply::confirm_seller(c, offer, ts),
                                 )

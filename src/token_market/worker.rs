@@ -289,6 +289,9 @@ pub(crate) fn start(state: ServerState) {
             if let Err(e) = metrics.metrics.prune_routes(now()).await {
                 tracing::warn!(error=%e,"market route history was not pruned");
             }
+            if let Err(e) = metrics.metrics.review_buyers(now()).await {
+                tracing::warn!(error=%e,"market account evidence was not reviewed");
+            }
             if let Err(e) = maintain(&metrics).await {
                 tracing::error!(error=%e,"token market sampling or review reminder failed");
             }

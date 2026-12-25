@@ -371,8 +371,32 @@ try {
     if (pathname === "/v1/admin/token-market/routes/affinity") {
       const at = 1_799_999_940_000;
       const event = { pool: "pool-a", share: "share-a", supplier: "openrouter", firstMs: at, lastMs: at, signals: 2 };
-      const empty = { orderId: null, http: null, code: null, note: null, dismissedMs: null, recoveredMs: null };
+      const empty = {
+        buyers: 1,
+        attempts: 15,
+        partners: [{ id: "buyer", attempts: 15 }],
+        orderId: null,
+        http: null,
+        code: null,
+        note: null,
+        dismissedMs: null,
+        recoveredMs: null,
+      };
       return json({
+        limits: { group: 3, daily: 5 },
+        suspects: [
+          {
+            id: "buyer",
+            level: "high",
+            used: 3,
+            lost: 2,
+            allUsed: 50,
+            allLost: 2,
+            chance: 0.0024,
+            attempts: 20,
+            accounts: ["pool-a", "pool-b"],
+          },
+        ],
         stats: {
           requests: 20,
           tagged: 15,
@@ -855,12 +879,18 @@ try {
   assert.ok(routeQueries.at(-1).includes("session=abcdef0123456789"), routeQueries.at(-1));
   await page.getByRole("tab", { name: "用户" }).click();
   await page.getByText("单日最多 6").waitFor();
+  const ranked = page.getByRole("region", { name: /嫌疑排名/ }).getByRole("listitem");
+  assert.match(
+    await ranked.innerText(),
+    /高度可疑[^]*用过 3 个账号，2 个随后出事（67%）。同类账号整体 4%[^]*已停止为其补充新账号/,
+  );
   await page.getByRole("button", { name: /^beta--home\s*25%/ }).click();
   await page.getByRole("button", { name: "取消筛选 beta--home" }).waitFor();
   assert.ok(routeQueries.at(-1).includes("account=pool-b"), routeQueries.at(-1));
   await page.getByRole("tab", { name: "账号", exact: true }).click();
   const incidents = page.getByRole("region", { name: /风控事件/ });
   await incidents.getByText("账号被封").waitFor();
+  await incidents.getByRole("button", { name: /高度可疑\s*b@x\.test\s*100%/ }).waitFor();
   assert.equal(await incidents.getByRole("listitem").count(), 1);
   await incidents.getByRole("button", { name: "包括已恢复和误报" }).click();
   await incidents.getByText("已恢复", { exact: true }).waitFor();
@@ -1069,11 +1099,11 @@ try {
   await group("OpenAI OAuth")
     .getByRole("checkbox", { name: /OpenAI OAuth/ })
     .check();
-  await dialog.getByText("同价优先复用会话").waitFor({ state: "detached" });
+  await dialog.getByText("会话进行中不换供应商").waitFor({ state: "detached" });
   await group("OpenRouter")
     .getByRole("checkbox", { name: /^fixture/ })
     .check();
-  await dialog.getByText("同价优先复用会话").waitFor();
+  await dialog.getByText("会话进行中不换供应商").waitFor();
   await group("OpenAI OAuth").getByRole("checkbox", { name: /Other/ }).uncheck();
   await group("OpenAI OAuth").getByText("1 / 2").waitFor();
   const create = dialog.getByRole("button", { name: "创建", exact: true });

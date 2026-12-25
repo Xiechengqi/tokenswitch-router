@@ -94,6 +94,8 @@ function stateText(w: Words, labels: Labels, c: Candidate, now: number): { tone:
       return { tone: "warn", text: [w("冷却", "Resting"), left, why].filter(Boolean).join(" · ") };
     case "price":
       return { tone: "idle", text: w("超出限价", "Over the price cap") };
+    case "reach":
+      return { tone: "idle", text: w("此用户的账号数已达上限", "Over this buyer's account limit") };
     case "tried":
       return { tone: "idle", text: w("本单已试过", "Already tried") };
     case "blocked":
@@ -429,6 +431,7 @@ function Row({
       busy: why || w("并发已满", "Full"),
       price: w("超出限价", "Over the price cap"),
       tried: w("已试过", "Already tried"),
+      reach: w("用户账号数已达上限", "Buyer's account limit"),
       blocked: w("平台已暂停", "Suspended"),
       seller: w("卖家资格未通过", "Seller not eligible"),
       ready: w("可用", "Ready"),
@@ -610,6 +613,14 @@ function CandidateRow({
             {mark}
           </span>
         ) : null}
+        {c.member ? (
+          <span
+            className="shrink-0 rounded bg-slate-100 px-1.5 text-[11px] font-medium leading-4 text-slate-700"
+            title={w("此用户平时固定使用的账号", "One of this buyer's usual accounts")}
+          >
+            {w("固定", "Usual")}
+          </span>
+        ) : null}
       </span>
       <span className="text-right tabular-nums text-slate-600">{c.ppm == null ? "" : "× " + multiple(c.ppm)}</span>
       <span className={"flex min-w-0 items-center gap-1.5 " + INK[state.tone]}>
@@ -757,7 +768,9 @@ function Step({
   const w = useWords();
   const state = hop && hopText(w, labels, hop, now);
   const rank = (c: Candidate) =>
-    ["chosen", "ready", "busy", "cooldown", "price", "tried", "seller", "blocked", "excluded"].indexOf(c.state);
+    ["chosen", "ready", "busy", "cooldown", "price", "reach", "tried", "seller", "blocked", "excluded"].indexOf(
+      c.state,
+    );
   const candidates = [...(decision?.candidates ?? [])].sort(
     (a, b) => rank(a) - rank(b) || (a.ppm ?? Infinity) - (b.ppm ?? Infinity),
   );
