@@ -1,4 +1,12 @@
 mod client_connection;
+mod responses_ws;
+
+#[derive(Clone)]
+struct UnifiedIdentity {
+    hash: String,
+    actor: UserApiTokenPrincipal,
+}
+
 pub(crate) mod client_lifecycle;
 pub(crate) mod diagnostic;
 pub(crate) mod image_previews;
@@ -2994,9 +3002,12 @@ pub async fn user_model_proxy_handler(
     mut req: Request,
 ) -> Response {
     let context = BodyContext::attach(&mut req, peer);
-    context.finish(with_unified_api_cors(
-        user_model_proxy_handler_inner(state, peer, req).await,
-    ))
+    let response = if responses_ws::requested(&req) {
+        responses_ws::upgrade(state, peer, req, true).await
+    } else {
+        user_model_proxy_handler_inner(state, peer, req).await
+    };
+    context.finish(with_unified_api_cors(response))
 }
 
 async fn user_model_proxy_handler_inner(
@@ -3040,10 +3051,17 @@ async fn user_model_proxy_handler_inner(
         return response;
     }
 
-    let principal = match authenticate_user_model_request(&state, &parts.headers, &user_ip).await {
-        Ok(principal) => principal,
+    let verified = match authenticate_user_model_request(&state, &parts.headers, &user_ip).await {
+        Ok(identity) => identity,
         Err(response) => return response,
     };
+
+    body_context.stage("unified_auth", None);
+    if parts.extensions.get::<responses_ws::Probe>().is_some() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let principal = verified.actor.clone();
+    parts.extensions.insert(verified);
 
     // Agent detection (plan §4): after authentication, before any routing.
     // Discard the retired routing header before capture or forwarding.
@@ -3214,6 +3232,7 @@ async fn user_model_proxy_handler_inner(
         Ok(body) => body,
         Err(error) => return body_context.error_response(&error, true),
     };
+    body_context.stage("body_received", None);
     let decoded = match inspect_proxy_request_body(
         &state,
         &body_context,
@@ -4051,15 +4070,17 @@ async fn forward_to_selected_share(
     // unified inference host is API-key-only, so never let an explicitly
     // credentialed browser request carry that session into a selected Share.
     parts.headers.remove(header::COOKIE);
-    let request = Request::from_parts(parts, body);
-    proxy_handler(State(state), ConnectInfo(peer), request).await
+    let mut request = Request::from_parts(parts, body);
+    let context = BodyContext::attach(&mut request, peer);
+    context.stage("share_selected", None);
+    context.finish(proxy_handler_inner(state, peer, request).await)
 }
 
 async fn authenticate_user_model_request(
     state: &ServerState,
     headers: &HeaderMap,
     client_ip: &str,
-) -> Result<UserApiTokenPrincipal, Response> {
+) -> Result<UnifiedIdentity, Response> {
     let Some(token) = crate::api::extract_router_api_token(headers) else {
         record_router_auth_failure(state, client_ip).await;
         return Err(unified_api_error_response(
@@ -4069,12 +4090,13 @@ async fn authenticate_user_model_request(
             serde_json::json!({}),
         ));
     };
+    let hash = crate::store::hash_token(token.trim());
     match state
         .store
-        .resolve_user_api_token(token, "share:invoke")
+        .resolve_user_api_token_hash(&hash, "share:invoke")
         .await
     {
-        Ok(Some(principal)) => Ok(principal),
+        Ok(Some(actor)) => Ok(UnifiedIdentity { actor, hash }),
         Ok(None) => {
             record_router_auth_failure(state, client_ip).await;
             Err(unified_api_error_response(
@@ -4870,6 +4892,9 @@ pub async fn proxy_handler(
     mut req: Request,
 ) -> Response {
     let context = BodyContext::attach(&mut req, peer);
+    if responses_ws::requested(&req) {
+        return context.finish(responses_ws::upgrade(state, peer, req, false).await);
+    }
     context.finish(proxy_handler_inner(state, peer, req).await)
 }
 
@@ -5153,6 +5178,19 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let is_direct_share_web_request = route.is_share() && is_allowed_direct_share_web_path(&path);
     let skips_share_edge_auth =
         share_route_skips_edge_auth(is_internal_share_router_path, is_direct_share_web_request);
+    if let Some(turn) = parts.extensions.get::<responses_ws::Turn>()
+        && (!route.is_share()
+            || skips_share_edge_auth
+            || route.share_id.is_none()
+            || (turn.0.is_some() && turn.0 != responses_ws::DirectBinding::from_route(&route)))
+    {
+        return simple_response(StatusCode::CONFLICT, "websocket-share-binding-changed");
+    }
+    if parts.extensions.get::<responses_ws::Probe>().is_some()
+        && (!route.is_share() || skips_share_edge_auth || route.share_id.is_none())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if route.is_share() && !is_allowed_direct_share_request(method.as_str(), &path) {
         debug!(
             method = %method,
@@ -5645,6 +5683,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 record_router_auth_failure(&state, &user_ip).await;
                 return simple_response(StatusCode::UNAUTHORIZED, "missing-router-api-token");
             };
+            let verified = parts
+                .extensions
+                .get::<UnifiedIdentity>()
+                .filter(|v| v.hash == crate::store::hash_token(user_token.trim()));
             let resolution = if user_token.starts_with(diagnostic::PREFIX) {
                 if method != axum::http::Method::POST
                     || parts.headers.contains_key("content-encoding")
@@ -5681,6 +5723,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     .store
                     .resolve_user_api_token_hash(&grant.parent, "share:invoke")
                     .await
+            } else if let Some(verified) = verified {
+                Ok(Some(verified.actor.clone()))
             } else {
                 client_connection::invocation_principal(&state, &route, share_id, user_token).await
             };
@@ -5711,11 +5755,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             };
             let access = state
                 .store
-                .share_invocation_access(
+                .share_invocation_access_checked(
                     &principal.email,
                     share_id,
                     infer_share_request_app_with_headers(&path_and_query, &parts.headers)
                         .as_deref(),
+                    verified.map(|v| (v.hash.as_str(), &v.actor)),
                 )
                 .await;
             if let Ok((_, scope)) = &access {
@@ -5760,6 +5805,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     }
                     return simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user");
                 }
+                Err(err @ AppError::Unauthorized(_)) => return err.into_response(),
                 Err(err) => {
                     warn!(
                         method = %method,
@@ -5816,6 +5862,17 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         return client_banned_response(remaining, "share", Some(&capture));
+    }
+    body_context.stage("share_access", None);
+    if parts.extensions.get::<responses_ws::Probe>().is_some() {
+        if api_user_email.is_some()
+            && let Some(binding) = responses_ws::DirectBinding::from_route(&route)
+        {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response.extensions_mut().insert(binding);
+            return response;
+        }
+        return StatusCode::FORBIDDEN.into_response();
     }
     // Model discovery shares only the Client-approved catalog after edge auth and bans.
     if method == axum::http::Method::GET
@@ -6040,6 +6097,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     for (name, value) in &parts.headers {
         let n = name.as_str();
         if n.eq_ignore_ascii_case("host")
+            || n.eq_ignore_ascii_case(responses_ws::HEADER)
             || n.eq_ignore_ascii_case(web_capacity::HEADER)
             || is_hop_by_hop_header(n)
             || connection_listed_headers.contains(n)
@@ -6073,6 +6131,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // tunnel transport itself is the only authority that we are speaking on
     // behalf of this share.
     if let Some(ref share_id) = route.share_id {
+        if parts.extensions.get::<responses_ws::Turn>().is_some() {
+            builder = builder.header(responses_ws::HEADER, "1");
+        }
         builder = builder.header("X-TokenSwitch-Share-Id", share_id.as_str());
     }
     builder = builder.header("X-TokenSwitch-Share-Subdomain", route.subdomain.as_str());
@@ -6126,6 +6187,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             Ok(body) => body,
             Err(error) => return body_context.error_response(&error, false),
         };
+    if model_route_dispatch.is_none() {
+        body_context.stage("body_received", None);
+    }
     let share_permit = if skips_share_edge_auth {
         None
     } else if let Some(share_id) = route.share_id.as_deref() {
@@ -6511,6 +6575,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         d.sent.store(true, Ordering::Relaxed);
     }
+    body_context.stage("tunnel_send", live_request_id.as_deref());
     let upstream = match send_proxy_upstream_request(
         builder.body(body),
         header_timeout,
@@ -6621,6 +6686,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if let Some(permit) = share_permit.as_ref() {
         permit.mark_response_headers_received();
     }
+    body_context.stage("tunnel_headers", live_request_id.as_deref());
     let upstream_status = upstream.status();
     let mut response_headers = upstream.headers().clone();
     let limit = response_headers
@@ -6780,8 +6846,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let body_stream = proxy_response_body_stream(
         upstream.bytes_stream().inspect({
             let capture = debug_capture.clone();
+            let mut timing = body_context.stream_timing(live_request_id.as_deref());
             move |chunk| {
                 if let Ok(bytes) = chunk {
+                    if let Some(timing) = timing.as_mut() {
+                        timing.first();
+                    }
                     capture.chunk("client-response", bytes);
                 } else {
                     capture.incomplete("client_read_error");
@@ -6890,6 +6960,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             client_country = %user_country,
             client_asn = %user_asn,
             user_agent = %user_agent,
+            ingress_id = %body_context.request_id,
+            request_id = live_request_id.as_deref(),
             "proxy request completed"
         );
     }

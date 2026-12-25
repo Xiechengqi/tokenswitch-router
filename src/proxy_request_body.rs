@@ -208,7 +208,11 @@ impl BodyBudget {
         self.failures[index].fetch_add(1, Ordering::Relaxed);
     }
 
-    fn reserve(self: &Arc<Self>, amount: usize, limit: usize) -> Result<Lease, FailureKind> {
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        amount: usize,
+        limit: usize,
+    ) -> Result<Lease, FailureKind> {
         self.limit.store(limit, Ordering::Relaxed);
         let previous = self
             .used
@@ -225,7 +229,7 @@ impl BodyBudget {
 }
 
 #[derive(Debug)]
-struct Lease {
+pub(crate) struct Lease {
     budget: Arc<BodyBudget>,
     amount: usize,
 }
@@ -235,7 +239,7 @@ impl Drop for Lease {
     }
 }
 
-struct Buffer {
+pub(crate) struct Buffer {
     data: Vec<u8>,
     _lease: Lease,
 }
@@ -245,7 +249,7 @@ impl AsRef<[u8]> for Buffer {
     }
 }
 impl Buffer {
-    fn new(
+    pub(crate) fn new(
         budget: &Arc<BodyBudget>,
         capacity: usize,
         memory_limit: usize,
@@ -268,7 +272,7 @@ impl Buffer {
         })
     }
 
-    fn append(
+    pub(crate) fn append(
         &mut self,
         bytes: &[u8],
         maximum: usize,
@@ -295,6 +299,10 @@ impl Buffer {
         Ok(())
     }
 
+    pub(crate) fn discard_prefix(&mut self, n: usize) {
+        self.data.drain(..n);
+    }
+
     fn bytes(self) -> Bytes {
         Bytes::from_owner(self)
     }
@@ -316,7 +324,45 @@ pub struct BodyContext {
     last_progress: OnceLock<Instant>,
 }
 
+// Never keep the ingress body or its memory lease alive for a long stream.
+pub(crate) struct StreamTiming {
+    started: Instant,
+    ingress_id: String,
+    request_id: String,
+    first_seen: bool,
+}
+
+impl StreamTiming {
+    pub(crate) fn first(&mut self) {
+        if !self.first_seen {
+            self.first_seen = true;
+            self.report("tunnel_first_chunk");
+        }
+    }
+    fn report(&self, phase: &'static str) {
+        tracing::info!(ingress_id=%self.ingress_id, request_id=%self.request_id,phase,elapsed_us=self.started.elapsed().as_micros() as u64,"Responses ingress timing");
+    }
+}
+
+impl Drop for StreamTiming {
+    fn drop(&mut self) {
+        self.report("tunnel_stream_end");
+    }
+}
+
 impl BodyContext {
+    pub(crate) fn stream_timing(&self, id: Option<&str>) -> Option<StreamTiming> {
+        if self.endpoint != "responses" {
+            return None;
+        }
+        Some(StreamTiming {
+            started: self.started,
+            ingress_id: self.request_id.clone(),
+            request_id: id?.to_string(),
+            first_seen: false,
+        })
+    }
+
     pub fn attach(req: &mut Request<Body>, peer: SocketAddr) -> Arc<Self> {
         if let Some(context) = req.extensions().get::<Arc<Self>>() {
             return context.clone();
@@ -355,6 +401,13 @@ impl BodyContext {
         });
         req.extensions_mut().insert(context.clone());
         context
+    }
+
+    pub(super) fn stage(&self, phase: &'static str, request: Option<&str>) {
+        if self.endpoint == "responses" {
+            tracing::info!(ingress_id = %self.request_id, request_id = request, phase,
+                elapsed_us = self.started.elapsed().as_micros() as u64, "Responses ingress timing");
+        }
     }
 
     pub fn finish(&self, mut response: Response) -> Response {

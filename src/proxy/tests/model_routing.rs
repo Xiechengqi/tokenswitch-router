@@ -142,6 +142,31 @@ impl QueueFixture {
                     if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
                         return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();
                     }
+                    if req.headers().contains_key("x-tokenswitch-responses-websocket") {
+                        assert_eq!(req.method(), "POST");
+                        assert!(!req.headers().contains_key("upgrade"));
+                        assert_eq!(req.headers().get("accept-encoding").unwrap(), "identity");
+                        let body:Value=serde_json::from_slice(&axum::body::to_bytes(req.into_body(),4096).await.unwrap()).unwrap();
+                        assert_eq!(body["stream"],true);
+                        assert!(body.get("type").is_none());
+                        assert!(body.get("generate").is_none());
+                        if body["input"].is_array() {
+                            assert_eq!(body["input"], serde_json::json!(["prepare", "continue"]));
+                            assert!(body.get("previous_response_id").is_none());
+                        }
+                        if body["input"] == "hold" {
+                            let chunks = async_stream::stream! {
+                                yield Ok::<_, std::io::Error>("data: {\"type\":\"response.created\"}\n\n");
+                                std::future::pending::<()>().await;
+                            };
+                            return ([("content-type","text/event-stream")], Body::from_stream(chunks)).into_response();
+                        }
+                        let chunks = futures_util::stream::iter([
+                            Ok::<_,std::io::Error>("data: {\"type\":\"response.created\"}\r"),
+                            Ok("\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\"}}\n\n")
+                        ]);
+                        return ([("content-type","text/event-stream")],Body::from_stream(chunks)).into_response();
+                    }
                     if index == 0 {
                         let status =
                             StatusCode::from_u16(primary_status.load(AtomicOrdering::SeqCst))
@@ -1796,4 +1821,217 @@ async fn model_route_claude_limit_private_signal_and_post_reset_probe() {
             .is_none()
     );
     assert_eq!(f.counts()[0], 3);
+}
+
+#[tokio::test]
+async fn responses_socket_authenticates_each_turn_on_both_hosts() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    for unified in [true, false] {
+        let app = if unified {
+            axum::Router::new().fallback(any(user_model_proxy_handler))
+        } else {
+            axum::Router::new().fallback(any(proxy_handler))
+        }
+        .with_state(f.state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let path = if unified { "responses" } else { "v1/responses" };
+        let host = if unified { "api" } else { "queue-0" };
+        let mut req = format!("ws://{addr}/{path}").into_client_request().unwrap();
+        req.headers_mut().insert(
+            header::HOST,
+            format!("{host}.{}", f.config.tunnel_domain)
+                .parse()
+                .unwrap(),
+        );
+        let denied = tokio_tungstenite::connect_async(req.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(denied,tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status()==401),
+            "{denied:?}"
+        );
+        let token = f
+            .state
+            .store
+            .get_default_api_token("owner@example.com")
+            .await
+            .unwrap()
+            .api_token
+            .unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let (mut socket, handshake) = tokio_tungstenite::connect_async(req).await.unwrap();
+        assert_eq!(handshake.status(), 101);
+        let before = f.counts()[0];
+        let mut warm_id = Value::Null;
+        for n in 0..3 {
+            let payload = match n {
+                0 => {
+                    serde_json::json!({"type":"response.create","model":"test","input":["prepare"],"generate":false})
+                }
+                1 => {
+                    serde_json::json!({"type":"response.create","response":{"model":"test","previous_response_id":warm_id,"input":["continue"]}})
+                }
+                _ => {
+                    serde_json::json!({"type":"response.create","model":"test","input":"again","previous_response_id":"resp_ok"})
+                }
+            };
+            socket
+                .send(Message::Text(payload.to_string()))
+                .await
+                .unwrap();
+            for expected in ["response.created", "response.completed"] {
+                let msg = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let event: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+                assert_eq!(event["type"], expected, "{event}");
+                if n == 0 {
+                    warm_id = event["response"]["id"].clone();
+                    assert!(warm_id.as_str().unwrap().starts_with("resp_warm_"));
+                }
+            }
+            assert_eq!(f.counts()[0], before + n);
+        }
+        for (payload, status) in [
+            (
+                serde_json::json!({"type":"response.create","model":"test","previous_response_id":warm_id,"input":[]}),
+                Some(400),
+            ),
+            (
+                serde_json::json!({"type":"response.create","model":"test","input":"hold"}),
+                None,
+            ),
+            (
+                serde_json::json!({"type":"response.create","model":"test","input":"parallel"}),
+                Some(409),
+            ),
+            (serde_json::json!({"type":"response.cancel"}), Some(499)),
+        ] {
+            socket
+                .send(Message::Text(payload.to_string()))
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if let Some(status) = status {
+                assert_eq!(event["status"], status, "{event}");
+            } else {
+                assert_eq!(event["type"], "response.created");
+            }
+        }
+        assert_eq!(f.counts()[0], before + 3);
+        f.state.dynamic.write().await.security.ip_blacklist =
+            crate::dynamic_settings::parse_ip_blacklist("127.0.0.1");
+        socket
+            .send(Message::Text(
+                r#"{"type":"response.create","model":"test","input":"blocked"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event: Value = serde_json::from_slice(&blocked.into_data()).unwrap();
+        assert_eq!(event["status"], 403);
+        assert_eq!(f.counts()[0], before + 3);
+        f.state.dynamic.write().await.security.ip_blacklist.clear();
+        f.state
+            .store
+            .reset_default_api_token("owner@example.com")
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"type":"response.create","model":"test","input":"revoked"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+        assert_eq!(event["status"], 401, "{event}");
+        assert_eq!(f.counts()[0], before + 3);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn unified_key_is_touched_once_and_rechecked_after_selection() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    {
+        let conn = f.state.store.conn.lock().await;
+        conn.execute_batch("CREATE TEMP TABLE touches(used TEXT); CREATE TEMP TRIGGER key_used AFTER UPDATE OF last_used_at ON user_api_tokens BEGIN INSERT INTO touches VALUES(NEW.last_used_at); END;").unwrap();
+    }
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("host", format!("api.{}", f.config.tunnel_domain))
+        .header("authorization", format!("Bearer {}", f.token))
+        .header("content-type", "application/json")
+        .header("x-tokenswitch-responses-websocket", "1")
+        .body(Body::from(r#"{"model":"test","input":"foo"}"#))
+        .unwrap();
+    let headers = req.headers().clone();
+    let response = user_model_proxy_handler(
+        State(f.state.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+        req,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        f.state
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row("SELECT count(*) FROM touches", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let verified = authenticate_user_model_request(&f.state, &headers, "127.0.0.1")
+        .await
+        .unwrap();
+    f.state
+        .store
+        .reset_default_api_token("owner@example.com")
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.state
+            .store
+            .share_invocation_access_checked(
+                &verified.actor.email,
+                "queue-0",
+                Some("codex"),
+                Some((&verified.hash, &verified.actor))
+            )
+            .await,
+        Err(AppError::Unauthorized(_))
+    ));
 }

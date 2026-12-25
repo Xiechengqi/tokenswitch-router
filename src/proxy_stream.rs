@@ -456,7 +456,7 @@ fn sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
-fn next_event_boundary(buffer: &[u8], scan_from: usize) -> Option<(usize, usize)> {
+pub(crate) fn next_event_boundary(buffer: &[u8], scan_from: usize) -> Option<(usize, usize)> {
     for index in scan_from.min(buffer.len())..buffer.len() {
         if buffer.get(index..index + 2) == Some(b"\n\n") {
             return Some((index, 2));

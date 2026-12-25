@@ -492,6 +492,14 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 旧 Server 不识别新的设置补丁时会明确拒绝。已有不带 `editContext` 的普通历史编辑仍按原契约处理。含 App 选择的历史编辑等支持独立 App 设置的 Client 领取。
 
+### Responses WebSocket
+
+统一 API 和直连 Share 允许在 `/v1/responses` 或 `/responses` 通过 GET 升级 WebSocket。握手校验密钥，直连同时检查 Share 权限和绑定。每个 `response.create` 使用新的请求编号，将顶层参数或 `response` 对象送进原有的 `POST /v1/responses` 流式流程。Router 从每个完整 SSE 事件提取 JSON 并发回一个 WebSocket 消息。每轮重新验证身份、路由、权限、并发和计费。统一入口的一次请求只更新时间戳一次，在 Share 权限检查时复核密钥仍有效。
+
+同一连接一次只允许一轮生成。并发提交第二轮会返回 409，已接受的一轮继续执行。`generate:false` 仅预热连接，临时输入只可由紧接的同模型请求引用一次。正常续轮可传 `previous_response_id`，取决于 Client 的缓存和身份绑定。`response.cancel` 或断开连接会释放该次请求。每条入站消息上限为当前请求体上限与 8 MiB 中较小者，空闲等待 120 秒，单次写出超时 30 秒。Router 最多同时维护 64 个此类连接。
+
+Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 仍用签名 HTTP 和 SSE，上游连接复用和输入计费遵循原 HTTP 路径。需同时升级 Client 才能执行该开关。
+
 ### 供应商模型策略与 Share 请求准入
 
 Client 在已绑定的供应商上发布 `modelPolicyScope`、`modelPolicySource` 和 `modelPolicy`。同一 Bundle 的全局规则适用于支持该模式的接口，独立规则按 App 生效。模板锁定透传的接口也可以配置名单。Router 的 Share 编辑器按签名绑定的 Bundle ID 分组。每个接口行显示 Owner 的开放选择和供应商的有效策略。全局共用在组内编辑一份策略，独立模式在接口行内编辑。只读及离线视图显示 Client 最近上报的值。每个 Bundle 复用一个 Client 表单，共用同一份供应商草稿、控制台票据和工作区权限。供应商按自身版本保存，再独立提交 Share 设置补丁。
@@ -882,6 +890,8 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 心跳能力 `codexImagesV1` 允许 Client 向 `appProviders` 附加 `codexImagePolicy`。`api` 可为 `disabled`、`images` 或 `images-bridge`，`chat` 可为 `disabled`、`explicit` 或 `auto`，`driver` 表示兼容生图的文本驱动。旧 Client 未发送策略时不提供这些新测试。
 
 绑定的 Codex 供应商已启用且带有图片策略时，Router 在浏览器的 `ShareView` 中返回 `codexImageTestModel`。生成和编辑测试显示该模型，兼容模式同时显示 `driver`，对话测试使用去掉推理后缀的 `modelProbe.wireModel` 作为初始值。透传时可以另选本次测试的文本模型，固定时锁定上游模型。旧 Router 缺少该字段时，页面省略图片模型名。该字段仅用于展示，不写入 Client 签名载荷。
+
+请求日志批次按双方结构序列化后的 JSON 字节签名。含图片摘要时，新版 Client 将 `imageSummary` 放在记录首位。Router 也接受旧 Client 将该字段放在末尾的序列化顺序。两种格式都验证完整批次、时间和防重放随机数。Client 按请求编号和用量版本确认投递，失败时只写重试元数据，整批失败后退避。
 
 请求主记录可带 `imageSummary`。其中 `entry`、`transport`、`trigger` 和 `action` 描述调用方式，`status`、`outputCount`、`referenceCount`、`width`、`height`、`format`、`bytes` 反映结果。可选的 `subscriptionCredits` 表示订阅积分估算。上游请求标识和订阅估算只向授权管理视图展示。摘要不承载提示词、图片、访问 URL 或凭据。缺少回执时保留未知，实际扣费仍从同一请求的计费明细读取。
 

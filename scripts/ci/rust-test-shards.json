@@ -25,6 +25,7 @@
     "ssh::": [],
     "notification_kinds::tests": [],
     "proxy_request_body::tests": [],
+    "proxy::responses_ws::tests": [],
     "config::tests::request_body_": [],
     "admin::settings::tests::request_body_settings_": [],
     "proxy::tests::model_routing::request_body": []
@@ -62,6 +63,8 @@
     "share_account_identity": [],
     "share_error_history": [],
     "share_request_error_snapshots": [],
+    "signed_log_page": [],
+    "batch_sync_share_request_logs": [],
     "sse_error_stream": [],
     "browser_share_cors": [],
     "value_usage_initialization_tests": []

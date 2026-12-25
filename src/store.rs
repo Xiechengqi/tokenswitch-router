@@ -9876,12 +9876,45 @@ impl AppStore {
         share_id: &str,
         app_type: Option<&str>,
     ) -> Result<(bool, Option<i64>), AppError> {
+        self.share_invocation_access_checked(user_email, share_id, app_type, None)
+            .await
+    }
+
+    pub(crate) async fn share_invocation_access_checked(
+        &self,
+        user_email: &str,
+        share_id: &str,
+        app_type: Option<&str>,
+        verified: Option<(&str, &UserApiTokenPrincipal)>,
+    ) -> Result<(bool, Option<i64>), AppError> {
         let email = normalize_email(user_email)?;
         let Some(app_type) = app_type else {
             return Ok((false, None));
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
+        // The unified request already resolved and touched this key. Check
+        // revocation and unchanged identity/scope under the ACL lock, even
+        // after a slow upload or a failover. Never cache authorization.
+        if let Some((hash, actor)) = verified {
+            let active = conn
+                .query_row(
+                    "SELECT t.scopes_json FROM user_api_tokens t JOIN users u ON u.id=t.user_id
+                 WHERE t.token_hash=?1 AND t.user_id=?2 AND u.email_normalized=?3
+                   AND u.status='active' AND t.revoked_at IS NULL",
+                    params![hash, actor.user_id, email],
+                    |row| parse_scopes_json(row.get(0)?),
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("check unified key failed: {e}")))?;
+            if active.as_ref() != Some(&actor.scopes)
+                || !actor.scopes.iter().any(|s| s == "share:invoke")
+            {
+                return Err(AppError::Unauthorized(
+                    "unified API key is no longer active".into(),
+                ));
+            }
+        }
         let (access, scope) = inspect_share_access(&conn, &email, share_id, &app_type)?;
         Ok((
             matches!(access, ModelRouteTargetAccess::Eligible { .. }),
@@ -13876,16 +13909,7 @@ impl AppStore {
         let Some(installation) = installation else {
             return Err(AppError::Unauthorized("installation not found".into()));
         };
-        verify_signed_share_request(
-            &conn,
-            &installation.public_key,
-            &input.installation_id,
-            "share_request_logs_batch_sync",
-            &input.logs,
-            input.timestamp_ms,
-            &input.nonce,
-            &input.signature,
-        )?;
+        verify_log_batch(&conn, &installation.public_key, &input)?;
         let should_refresh_geo =
             should_refresh_installation_geo(&installation, metadata.ip.as_deref());
         touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
@@ -30740,6 +30764,57 @@ fn verify_detached_signature(
     verifying_key
         .verify(payload, &signature)
         .map_err(|_| AppError::Unauthorized("signature verification failed".into()))
+}
+
+// Old Clients serialized imageSummary last. Only this typed, lossless
+// permutation is accepted in addition to the canonical signed payload.
+fn verify_log_batch(
+    conn: &Connection,
+    public_key: &str,
+    input: &ShareRequestLogBatchSyncRequest,
+) -> Result<(), AppError> {
+    const ACTION: &str = "share_request_logs_batch_sync";
+    let result = verify_signed_share_request(
+        conn,
+        public_key,
+        &input.installation_id,
+        ACTION,
+        &input.logs,
+        input.timestamp_ms,
+        &input.nonce,
+        &input.signature,
+    );
+    if !matches!(&result, Err(AppError::Unauthorized(reason)) if reason == "signature verification failed")
+        || !input.logs.iter().any(|row| row.image_summary.is_some())
+    {
+        return result;
+    }
+    #[derive(Serialize)]
+    struct LegacyEntry {
+        #[serde(flatten)]
+        entry: ShareRequestLogEntry,
+        #[serde(rename = "imageSummary", skip_serializing_if = "Option::is_none")]
+        image: Option<crate::models::ImageSummary>,
+    }
+    let legacy = input
+        .logs
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            let image = entry.image_summary.take();
+            LegacyEntry { entry, image }
+        })
+        .collect::<Vec<_>>();
+    verify_signed_share_request(
+        conn,
+        public_key,
+        &input.installation_id,
+        ACTION,
+        &legacy,
+        input.timestamp_ms,
+        &input.nonce,
+        &input.signature,
+    )
 }
 
 fn verify_signed_share_request<T: Serialize>(
@@ -59630,6 +59705,58 @@ pub(crate) mod tests {
         assert_eq!(share_ids, vec!["share-existing", "share-one", "share-two"]);
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn signed_log_page_accepts_both_orders_exactly_once() {
+        let (store, _config) = setup_store("mixed-signed-log-page").await;
+        let key = insert_signed_installation(&store, "inst-logs").await;
+        let public =
+            base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+        let conn = store.conn.lock().await;
+        let canonical = include_str!("../tests/fixtures/signed-share-log-page.json").trim();
+        for wire in [
+            canonical,
+            include_str!("../tests/fixtures/signed-share-log-legacy.json").trim(),
+        ] {
+            let nonce = Uuid::new_v4().to_string();
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let mut input = ShareRequestLogBatchSyncRequest {
+                installation_id: "inst-logs".into(),
+                signature: sign_test_payload_json(
+                    &key,
+                    "inst-logs",
+                    "share_request_logs_batch_sync",
+                    wire,
+                    timestamp_ms,
+                    &nonce,
+                ),
+                logs: serde_json::from_str(wire).unwrap(),
+                nonce,
+                timestamp_ms,
+            };
+            assert_eq!(serde_json::to_string(&input.logs).unwrap(), canonical);
+            input.logs[1]
+                .image_summary
+                .as_mut()
+                .unwrap()
+                .status
+                .push('x');
+            assert_eq!(
+                signed_request_rejection_kind(
+                    &verify_log_batch(&conn, &public, &input).unwrap_err()
+                ),
+                SignedRequestRejectionKind::Signature
+            );
+            input.logs[1].image_summary.as_mut().unwrap().status.pop();
+            verify_log_batch(&conn, &public, &input).unwrap();
+            assert_eq!(
+                signed_request_rejection_kind(
+                    &verify_log_batch(&conn, &public, &input).unwrap_err()
+                ),
+                SignedRequestRejectionKind::Replay
+            );
+        }
     }
 
     #[tokio::test]
