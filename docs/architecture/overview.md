@@ -419,6 +419,7 @@ Router 从不改写 Server 返回的 descriptor,只做校验;若客户端只部�
 | `Share model health` | 30s 唤醒 | 按 UTC 半小时槽领取并执行模型健康探测；槽内已有成功请求的 Share 不探测，已预热的 epoch 延后到槽开始 20 分钟后才领取（[请求验证](protocol.md#81-连通性与模型健康是两套信号)） |
 | `Share model health retention` | 启动后 15s，随后每小时 | 与路由检查错峰，清理过期槽位、探测记录和不再被引用的观测，保留 400 天历史和 7 天实时观测 |
 | `Share listing usage rollup` | 1h | 重建 Share 挂牌用量汇总 |
+| `Subscription usage` | 1min | 重算日志有变化的小时，更新各订阅近 7 天和近 30 天的用量。见[订阅用量与额度](../share/subscription-usage.md) |
 | `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
 | `Share request log recovery` | 15s | 从在线 Client 补拉缺失的 Share 请求日志 |
 | `Resend usage refresh` | 10min | Resend 配额轮询 |

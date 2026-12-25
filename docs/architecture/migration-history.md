@@ -328,3 +328,4 @@ separate and is not versioned here.
 | 0194 | `0194_agent_fingerprints_only.sql` | Captured signatures keep only what a fingerprint proves: labels from paths and headers are cleared and their two source columns dropped |
 | 0195 | `0195_share_daily_pools.sql` | Group buying: groups, their members' reservations, and the reconciliation view that also covers them |
 | 0196 | `0196_share_daily_whole.sql` | Whole Shares rented to one buyer: the mode on offers and subscriptions, what the seller's side used per day, private-use records, and the provider's percentage next to metered usage |
+| 0197 | `0197_subscription_usage.sql` | Subscription value per tier and hourly token sums per Share, with triggers that mark changed hours. Display only |

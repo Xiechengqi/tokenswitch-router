@@ -127,6 +127,7 @@ pub enum SettingsPanel {
     MapDisplay,
     Announcement,
     ModelPrices,
+    SubscriptionBudgets,
     MarketOrders,
     RentalTerms,
     ProviderCommission,
@@ -246,6 +247,13 @@ pub const SETTINGS_SECTIONS: &[SettingsSection] = &[
         "Model prices",
         &[],
         &[SettingsPanel::ModelPrices],
+    ),
+    section(
+        "subscription_budgets",
+        SettingsCategory::Marketplace,
+        "Subscription value",
+        &[],
+        &[SettingsPanel::SubscriptionBudgets],
     ),
     section(
         "rental_terms",

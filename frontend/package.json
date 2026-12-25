@@ -21,6 +21,8 @@
     "test:token-market": "tsx --test components/market/token/*.test.ts",
     "test:share-daily": "tsx --test components/market/daily/*.test.ts",
     "test:token-market-browser": "node scripts/token-market-browser-test.mjs",
+    "test:subscription-usage": "tsx --test lib/subscription-usage.test.ts",
+    "test:subscription-usage-browser": "node scripts/subscription-usage-browser-test.mjs",
     "test:usd-micros": "tsx --test lib/usd-micros.test.ts",
     "test:market-wallet": "tsx --test lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts",
     "test:voucher-market": "tsx --test lib/market-vouchers.test.ts",

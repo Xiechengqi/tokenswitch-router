@@ -620,6 +620,8 @@ export type ShareView = {
   appRuntimes?: ShareAppRuntimes;
   appProviders?: ShareAppProviders;
   codexImageTestModel?: string;
+  /** Only sent to the Share's owner and Router admins. */
+  subscriptionUsage?: import("@/lib/subscription-usage").SubscriptionUsage[];
   modelHealth?: ShareModelHealthSummary;
   modelHealthStatus?: ShareModelHealthStatus;
   liveModelHealthStatus?: ShareModelHealthStatus;
@@ -1840,6 +1842,7 @@ export type SettingsPanelId =
   | "announcement"
   | "provision_key"
   | "model_prices"
+  | "subscription_budgets"
   | "market_orders"
   | "rental_terms"
   | "provider_commission"
@@ -3691,6 +3694,8 @@ export type ShareMarketListing = {
     commissionUnits: string;
   };
   providerIdentity?: PublicProviderIdentity;
+  /** Only sent to the Share's owner. */
+  subscriptionUsage?: import("@/lib/subscription-usage").SubscriptionUsage[];
   id: string;
   marketProviderId?: string;
   rankState?: "ranked" | "collecting" | "unranked" | string;

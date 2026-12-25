@@ -629,6 +629,22 @@ export async function getAdminModelPrices() {
   );
 }
 
+export async function getSubscriptionBudgets() {
+  return parseJson<import("@/lib/subscription-usage").SubscriptionBudgets>(
+    await authFetch("/v1/admin/subscription-budgets", { cache: "no-store" }),
+  );
+}
+
+export async function saveSubscriptionBudget(edit: import("@/lib/subscription-usage").SubscriptionBudgetEdit) {
+  return parseJson<import("@/lib/subscription-usage").SubscriptionBudgets>(
+    await authFetch("/v1/admin/subscription-budgets", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(edit),
+    }),
+  );
+}
+
 export async function getAdminModelPriceHistory(modelKey: string) {
   return parseJson<import("@/lib/types").AdminModelPriceHistoryItem[]>(
     await authFetch(`/v1/admin/model-prices/${encodeURIComponent(modelKey)}/history`, { cache: "no-store" }),

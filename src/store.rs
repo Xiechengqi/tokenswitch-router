@@ -1098,6 +1098,8 @@ pub struct AppStore {
     requested_model_blocks: Arc<StdRwLock<Arc<RequestedModelBlockSnapshot>>>,
     /// Throttles request health evidence writes (see `store::request_health`).
     request_health: Arc<request_health::RequestHealthCache>,
+    /// Use of each upstream subscription over the last 7 and 30 days.
+    pub(crate) subscription_usage: Arc<crate::subscription_usage::Book>,
 }
 
 type RequestedModelBlockSnapshot = HashMap<String, HashMap<String, HashSet<String>>>;
@@ -1953,6 +1955,7 @@ impl AppStore {
             pricing_catalog: Arc::new(StdRwLock::new(pricing_catalog)),
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(requested_model_blocks))),
             request_health: Arc::default(),
+            subscription_usage: Arc::default(),
         })
     }
 
@@ -2240,6 +2243,7 @@ impl AppStore {
             ))),
             requested_model_blocks: Arc::new(StdRwLock::new(Arc::new(HashMap::new()))),
             request_health: Arc::default(),
+            subscription_usage: Arc::default(),
         })
     }
 
@@ -9697,6 +9701,7 @@ impl AppStore {
             )?
             .remove(share_id)
             .filter(|_| !user_blocked),
+            subscription_usage: Vec::new(),
             codex_image_test_model: share.app_providers.codex_image_test_model(&share.bindings),
             grant_capability_policy: share.contract_version
                 >= crate::models::GRANT_CAPABILITY_CONTRACT_VERSION,
@@ -14518,6 +14523,7 @@ impl AppStore {
                         .get(&share.share_id)
                         .filter(|_| !user_blocked)
                         .cloned(),
+                    subscription_usage: Vec::new(),
                     codex_image_test_model: share
                         .app_providers
                         .codex_image_test_model(&share.bindings),
@@ -14605,6 +14611,15 @@ impl AppStore {
                 };
                 (view.operational_summary, view.service_readiness) =
                     share_operational_evaluation(&view, active_edit.as_ref(), Utc::now());
+                if view.can_manage || viewer_is_admin {
+                    view.subscription_usage = self.subscription_usage.of_share(
+                        &view.share_id,
+                        &view.created_at,
+                        &view.bindings,
+                        &view.app_runtimes,
+                        &view.app_providers,
+                    );
+                }
                 crate::share_account_identity::project_share(&mut view);
                 view
             })
@@ -19873,6 +19888,13 @@ fn delete_share_auxiliary_rows_tx(conn: &Connection, share_id: &str) -> Result<(
         params![share_id],
     )
     .map_err(|e| AppError::Internal(format!("delete share request logs failed: {e}")))?;
+    for table in ["share_usage_hours", "share_usage_dirty_hours"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE share_id = ?1"),
+            params![share_id],
+        )
+        .map_err(|e| AppError::Internal(format!("delete {table} failed: {e}")))?;
+    }
     conn.execute(
         "DELETE FROM share_request_error_snapshots WHERE share_id = ?1",
         params![share_id],
@@ -20193,7 +20215,7 @@ pub(crate) fn retire_share_tx(
     Ok(true)
 }
 
-fn upsert_share_request_log_tx(
+pub(crate) fn upsert_share_request_log_tx(
     conn: &Connection,
     installation_id: &str,
     log: ShareRequestLogEntry,
@@ -34531,7 +34553,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn setup_store(name: &str) -> (AppStore, Config) {
+    pub(crate) async fn setup_store(name: &str) -> (AppStore, Config) {
         let config = test_config(name);
         let store = AppStore::new(&config).expect("create store");
         (store, config)
@@ -35592,7 +35614,7 @@ pub(crate) mod tests {
         .expect("insert test notification event");
     }
 
-    async fn insert_installation(store: &AppStore, installation_id: &str) {
+    pub(crate) async fn insert_installation(store: &AppStore, installation_id: &str) {
         let now = Utc::now().to_rfc3339();
         let conn = store.conn.lock().await;
         conn.execute(
@@ -35703,7 +35725,7 @@ pub(crate) mod tests {
         format!("{slug}--{TEST_CLIENT_SUBDOMAIN}")
     }
 
-    async fn insert_share(
+    pub(crate) async fn insert_share(
         store: &AppStore,
         installation_id: &str,
         share_id: &str,
@@ -41754,7 +41776,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn test_share_request_log_entry(
+    pub(crate) fn test_share_request_log_entry(
         request_id: &str,
         share_id: &str,
         created_at: i64,

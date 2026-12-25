@@ -6,6 +6,7 @@ import { ShareAvailabilityMetric } from "@/components/dashboard/share-availabili
 import * as React from "react";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import { ShareCardLinkButton } from "../share-card-link-button";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
@@ -414,6 +415,7 @@ export function MarketShareCard({
             />
           </dl>
         </div>
+        {workspace === "listing" ? <SubscriptionUsageMeters usage={listing.subscriptionUsage} className="mt-2" /> : null}
         <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
       <div className="grid min-w-0 content-start">

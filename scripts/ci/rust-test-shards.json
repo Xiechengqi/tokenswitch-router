@@ -57,6 +57,7 @@
     "same_key_restores_original_identity_domain_and_notification_epoch": [],
     "historical_identity_repair_": [],
     "share_value": [],
+    "subscription_usage::": [],
     "share_capabilities": [],
     "share_contract_reader": [],
     "share_user": [],

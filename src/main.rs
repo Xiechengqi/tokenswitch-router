@@ -104,6 +104,7 @@ mod share_value_quotas;
 mod ssh;
 mod startup_config;
 mod store;
+mod subscription_usage;
 mod telegram;
 #[cfg(test)]
 mod test_support;
@@ -432,6 +433,8 @@ async fn main() -> Result<()> {
     let runtime_traffic = state.recent_traffic.clone();
     let model_health_store = state.store.clone();
     let usage_rollup_store = state.store.clone();
+    let subscription_usage_store = state.store.clone();
+    let subscription_usage_retention = config.request_log_retention_days;
     let model_health_proxy = state.proxy.clone();
     let model_health_config = config.clone();
     let request_log_recovery_store = state.store.clone();
@@ -814,6 +817,26 @@ async fn main() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         },
     );
+    let subscription_usage_task = spawn_background_task(
+        "Subscription usage",
+        background_shutdown_rx.clone(),
+        async move {
+            let mut worker = subscription_usage::Worker::default();
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if let Err(error) = worker
+                    .run(&subscription_usage_store, subscription_usage_retention)
+                    .await
+                {
+                    tracing::warn!(error = %error, "Subscription usage refresh failed");
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        },
+    );
     let market_provider_rank_task = spawn_background_task(
         "Market Provider rank",
         background_shutdown_rx.clone(),
@@ -1139,6 +1162,7 @@ async fn main() -> Result<()> {
         ("Share model health retention", model_retention_task),
         ("Share request log recovery", request_log_recovery_task),
         ("Share listing usage rollup", usage_rollup_task),
+        ("Subscription usage", subscription_usage_task),
         ("Market Provider rank", market_provider_rank_task),
         ("Resend usage refresh", resend_usage_task),
         ("metrics collector", metrics_task),
