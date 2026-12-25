@@ -35,11 +35,9 @@ export function shareReason(reason: string | null | undefined, w: Words) {
     case "account_rented":
       return w("同一个账号已经整个租出", "Its account is rented out as a whole");
     case "account_in_use":
-      return w("同一个账号还有别的 Share 在卖或有人在用，先停掉", "Its account is still on sale or in use through another Share");
+      return w("整租要独占账号，先停掉它的额度商品、Token 市场挂售和现有买家", "Renting it out needs the whole account: stop its quota listings, Token Market listings and buyers first");
     case "client_lease":
       return w("所在的 Client 已出租", "Its Client is rented out");
-    case "token_market":
-      return w("正在 Token 市场接单，先停止", "It is selling on Token Market; stop that first");
     case "required_app_disabled":
       return w("没有开启对应的 Agent", "The matching agent is turned off");
     case "not_for_you":

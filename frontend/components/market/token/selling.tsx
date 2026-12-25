@@ -168,7 +168,7 @@ export function supplyState(w: Words, reason: string): State {
     rental: {
       tone: "idle",
       label: w("出租中", "Rented"),
-      fix: w("租约结束并下架拼车后可接单。", "Available after the rental ends and its listing closes."),
+      fix: w("整租、车位或 Client 租约结束并下架后可接单。", "Available after the rental ends and its listing closes."),
     },
     free_share: {
       tone: "idle",

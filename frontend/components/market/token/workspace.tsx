@@ -192,7 +192,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           openEarnings={() => changeView("selling", { mode: "earnings" })}
         />
       ) : view === "manage" ? (
-        <Manage initial={params.get("tab")} draft={draft} setDraft={setDraft} version={version} refresh={bump} />
+        <Manage draft={draft} setDraft={setDraft} version={version} refresh={bump} />
       ) : view === "usage" ? (
         <Orders
           mode="usage"

@@ -15,24 +15,34 @@ import { TokenMarketSettings, type SettingsDraft } from "./settings";
 
 const SECTIONS = ["audit", "routes", "risk", "settings"] as const;
 type Section = (typeof SECTIONS)[number];
+const SECTION_KEY = "tokenswitch_token_market_manage_tab_v1";
+
+/** A link to one section wins; otherwise the one this browser showed last. */
+function firstSection(): Section {
+  const linked = new URLSearchParams(window.location.search).get("tab");
+  if (linked === "admission") return "settings";
+  let last: string | null = null;
+  try {
+    last = window.localStorage.getItem(SECTION_KEY);
+  } catch {
+    // Storage can be blocked; the page then opens on its first section.
+  }
+  return SECTIONS.find((s) => s === linked) ?? SECTIONS.find((s) => s === last) ?? "audit";
+}
 
 export function Manage({
-  initial,
   draft,
   setDraft,
   version,
   refresh,
 }: {
-  initial: string | null;
   draft?: SettingsDraft;
   setDraft: (draft?: SettingsDraft) => void;
   version: number;
   refresh: () => void;
 }) {
   const w = useWords();
-  const [section, setSection] = React.useState<Section>(() =>
-    initial === "admission" ? "settings" : (SECTIONS.find((s) => s === initial) ?? "audit"),
-  );
+  const [section, setSection] = React.useState<Section>(firstSection);
   const [pages, setPages] = React.useState<string[]>([]);
   const [category, setCategory] = React.useState("all");
   const risk = useData<Ledger>(
@@ -52,6 +62,11 @@ export function Manage({
   const list = React.useRef<HTMLDivElement>(null);
   const choose = (next: Section) => {
     setSection(next);
+    try {
+      window.localStorage.setItem(SECTION_KEY, next);
+    } catch {
+      // The choice still holds until the page is left.
+    }
     replaceCurrentSearch((query) => query.set("tab", next));
   };
   return (

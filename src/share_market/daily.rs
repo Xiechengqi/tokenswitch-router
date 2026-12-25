@@ -284,7 +284,8 @@ pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<Daily
 }
 
 /// Conditions that do not depend on the moment: a healthy Share that fails
-/// one of these can never be sold.
+/// one of these can never be sold. The Token Market is not one of them: the
+/// seller may list the same Share there as well.
 pub(crate) fn unsellable_reason_tx(
     conn: &Connection,
     share_id: &str,
@@ -314,9 +315,6 @@ pub(crate) fn unsellable_reason_tx(
                     WHERE share_id = ?1 AND status NOT IN ('released', 'grant_failed')) THEN 1
                 WHEN EXISTS(SELECT 1 FROM online_client_leases lease JOIN shares ON shares.share_id = ?1
                     WHERE lease.installation_id = shares.installation_id AND lease.released_at IS NULL) THEN 2
-                WHEN EXISTS(SELECT 1 FROM shares, json_each(COALESCE(user_grants_json, '{}')) grant
-                    WHERE share_id = ?1 AND json_extract(grant.value, '$.role') = 'token_market'
-                      AND json_extract(grant.value, '$.active')) THEN 3
                 ELSE 0 END",
             params![share_id],
             |row| row.get::<_, i64>(0),
@@ -324,7 +322,6 @@ pub(crate) fn unsellable_reason_tx(
         .map(|kind| match kind {
             1 => Some("seat_listing"),
             2 => Some("client_lease"),
-            3 => Some("token_market"),
             _ => None,
         })
         .map_err(map_db("check other products on a daily Share"))?;

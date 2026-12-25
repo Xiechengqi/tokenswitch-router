@@ -987,7 +987,26 @@ fn a_disputed_day_is_not_paid_out_until_someone_decides() {
 }
 
 #[test]
-fn a_share_has_one_product_at_a_time() {
+fn daily_quota_sells_next_to_the_token_market_but_a_whole_share_does_not() {
+    let (c, offer) = market();
+    c.execute(
+        "UPDATE shares SET user_grants_json=json_object('market@example.org',
+            json_object('email','market@example.org','role','token_market','active',json('true'))) WHERE share_id=?1",
+        params![SHARE],
+    )
+    .unwrap();
+    let obstacle = |offer: Option<&str>, whole: bool| {
+        offers::obstacle(&c, SHARE, "client-a", offer, whole).unwrap()
+    };
+    assert_eq!(obstacle(Some(&offer), false), None);
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    assert!(!whole::occupies(&c, SHARE).unwrap(), "both keep selling");
+    assert_eq!(obstacle(None, true), Some("account_in_use"));
+    sound(&c);
+}
+
+#[test]
+fn seats_and_daily_quota_exclude_each_other() {
     let (c, offer) = market();
     assert!(occupies_share_tx(&c, SHARE).unwrap());
     share(&c, "share-b");

@@ -76,7 +76,9 @@ pub(super) fn conflict(
     Ok(busy.then_some("account_in_use"))
 }
 
-pub(super) fn occupies(c: &Connection, share: &str) -> Result<bool> {
+/// The account belongs to one renter, or is listed for one. Daily quota, in
+/// contrast, may be sold next to the Token Market.
+pub(crate) fn occupies(c: &Connection, share: &str) -> Result<bool> {
     rented(c, share, "")
 }
 

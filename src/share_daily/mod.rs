@@ -459,8 +459,7 @@ fn units(value: i64) -> String {
 }
 
 /// True while this Share sells, or still owes, daily quota, or its account is
-/// rented out as a whole. Seats and the Token Market stay out until the last
-/// buyer is gone.
+/// rented out as a whole. Seats stay out until the last buyer is gone.
 pub(crate) fn occupies_share_tx(c: &Connection, share: &str) -> Result<bool> {
     Ok(whole::occupies(c, share)? || sells(c, share)?)
 }
