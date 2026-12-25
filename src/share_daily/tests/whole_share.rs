@@ -242,6 +242,16 @@ fn only_lost_time_is_refunded_and_the_providers_limit_is_not_lost_time() {
 #[test]
 fn the_seller_may_check_the_account_but_not_work_with_it() {
     let (c, offer, id) = rented();
+    let down = |from: i64, to: i64| {
+        c.execute(
+            "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason) VALUES('pro',?1,?2,'test')",
+            params![from, to],
+        )
+        .unwrap();
+    };
+    // Trouble before the rental, or a short drop, excuses nothing.
+    down(T - 5 * HOUR_MS, T - 1);
+    down(T + HOUR_MS / 2, T + HOUR_MS / 2 + 20_000);
     assert_eq!(
         report(&c, &id, 0.8, vec![], T + HOUR_MS)["countedPicos"],
         dollars(0.8)
@@ -250,11 +260,7 @@ fn the_seller_may_check_the_account_but_not_work_with_it() {
     assert_eq!(today["selfPicos"], dollars(0.8));
     assert_eq!(today["renterPicos"], dollars(70.0));
     // What was needed to repair an outage does not count.
-    c.execute(
-        "INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason) VALUES('pro',?1,?2,'test')",
-        params![T + 2 * HOUR_MS, T + 3 * HOUR_MS],
-    )
-    .unwrap();
+    down(T + 2 * HOUR_MS, T + 3 * HOUR_MS);
     assert_eq!(
         report(&c, &id, 6.8, vec![], T + 3 * HOUR_MS)["countedPicos"],
         dollars(0.8)
@@ -286,8 +292,13 @@ fn the_seller_may_check_the_account_but_not_work_with_it() {
     assert_eq!(item["privateDays"], 1, "everyone sees it");
     leave(&c, T + 8 * HOUR_MS).unwrap();
     client(&c, true, T + 8 * HOUR_MS);
-    // The 29 other days come back, and of today's 8 hours the one it was down.
-    assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - COST / 30 / 8 * 7);
+    // The 29 other days come back, and of today's 8 hours what it was down.
+    let lost = HOUR_MS + 20_000;
+    let refund = i128::from(COST / 30) * i128::from(lost) / i128::from(8 * HOUR_MS);
+    assert_eq!(
+        wallet_of(&c, "ann").0,
+        1000 * USD - COST / 30 + i64::try_from(refund).unwrap()
+    );
     sound(&c);
     // A stranger's Client, a finished rental or an old day change nothing.
     assert_eq!(report(&c, &id, 1.0, vec![], T + 9 * HOUR_MS)["ok"], false);

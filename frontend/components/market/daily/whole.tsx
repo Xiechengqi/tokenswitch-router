@@ -26,7 +26,7 @@ export function PrivateRecord({ days }: { days: number }) {
 }
 
 export const windowName = (name: string, w: Words) =>
-  name === "five_hour" ? w("5 小时", "5-hour") : name === "seven_day" ? w("每周", "weekly") : w("每月", "monthly");
+  name === "five_hour" ? w(" 5 小时", "5-hour") : name === "seven_day" ? w("每周", "weekly") : w("每月", "monthly");
 
 /** The provider's own limits: nobody can go past them, so they are no fault. */
 export function Limits({ rental, now }: { rental: Rental; now: number }) {

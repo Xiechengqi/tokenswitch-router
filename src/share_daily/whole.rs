@@ -185,10 +185,12 @@ pub(super) fn self_use(
             *warned,
             *since,
         ),
-        None => (0, 0, None, report.day * DAY_MS),
+        None => (0, 0, None, s.created.max(report.day * DAY_MS)),
     };
-    // What the seller tried while nothing worked was meant to repair it.
-    let repairing = down_ms(&outage::spans(c, &s.share, since)?, since, ts) > 0;
+    // What the seller tried while nothing worked was meant to repair it. A
+    // short drop since the last report excuses nothing.
+    let down = down_ms(&outage::spans(c, &s.share, since)?, since, ts);
+    let repairing = down > 0 && down * 2 >= ts - since;
     let fresh = (own - seen).max(0);
     let total = counted + if repairing { 0 } else { fresh };
     let warn = warned.is_none() && total >= WARN_PICOS;

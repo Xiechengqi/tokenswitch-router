@@ -350,10 +350,14 @@ pub(crate) fn tariff_tx(
 
 /// Sends what was just queued now instead of at the worker's next pass. The
 /// worker is the safety net, so a failure here costs seconds, not the order.
-pub(crate) async fn deliver(state: &ServerState) {
-    if let Err(error) = run_once(state).await {
-        tracing::warn!(%error, "immediate daily grant delivery failed");
-    }
+/// Kept on the heap: every order ends here, and what it takes to reach a
+/// Client would otherwise be part of the frame of each caller above it.
+pub(crate) fn deliver(state: &ServerState) -> futures_util::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        if let Err(error) = run_once(state).await {
+            tracing::warn!(%error, "immediate daily grant delivery failed");
+        }
+    })
 }
 
 pub(crate) fn daily_apps() -> Vec<String> {
