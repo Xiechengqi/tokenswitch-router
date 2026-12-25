@@ -408,7 +408,10 @@ try {
         ],
         items: [
           { ...row, model: "gpt-6.1-other", paidUnits: "10800000", dueUnits: "10800000",
-            usage: { freshInput: 10_000, output: 1_000 } },
+            usage: { freshInput: 10_000, output: 1_000 },
+            price: { ...order.price, commissionBps: 1000, price: {
+              rates: { "standard/base": { input: "1000000000", output: "2500000000" } },
+              longContextThreshold: null, longContextInclusive: false } } },
           { ...row, id: "tm_" + "c".repeat(32), status: "failed", startedMs: Date.now() - day },
         ],
       });
@@ -598,15 +601,26 @@ try {
   }
   // The owner's audit, risk and settings are pages of one tab.
   await page.getByRole("tab", { name: "管理", exact: true }).click();
-  for (const [label, meaning] of [
-    ["短收", "实收低于应收"],
-    ["账差", "未通过对账"],
-    ["待处理争议", "买家已提交争议"],
+  const audited = async (action) => {
+    const [request] = await Promise.all([page.waitForRequest((r) => r.url().includes("/orders?")), action()]);
+    return new URL(request.url()).searchParams;
+  };
+  for (const [label, meaning, flag] of [
+    ["短收", "实收低于应收", "shortfall"],
+    ["账差", "未通过对账", "mismatch"],
+    ["待处理争议", "买家已提交争议", "claimed"],
   ]) {
-    await button(label + "说明").tap();
-    await page.getByRole("tooltip").filter({ hasText: meaning }).waitFor();
-    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: /状态/ }).first().tap();
+    const option = page.getByRole("option").filter({ hasText: meaning });
+    const query = await audited(() => option.click());
+    assert.equal(query.get(flag), "true", label);
+    assert.equal(query.has("status"), false);
   }
+  // One box finds an order, a person or a failure by the name on screen.
+  await page.getByLabel("搜索订单").fill("上游超时");
+  const byFailure = await audited(async () => {});
+  assert.equal(byFailure.get("q"), "上游超时");
+  assert.equal(byFailure.get("codes"), "upstream_timeout");
   for (const [label, section, marker] of [
     ["风控", "risk", "没有待复核订单"],
     ["设置", "settings", "GPT-6.1 Fixture"],
@@ -888,26 +902,35 @@ try {
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
   await page.getByRole("tab", { name: "我的用量", exact: true }).click();
   await usageKey.getByText("所有 Key").waitFor();
-  // Thirty days by model. Arrow keys read a day, a model filters the orders.
+  // A week by model until something is older. Arrow keys read a day, a model filters the orders.
   const chart = page.getByRole("figure");
-  await chart.getByRole("group", { name: /近 30 天实付/ }).focus();
+  await chart.getByRole("group", { name: /近 7 天实付/ }).focus();
   await page.keyboard.press("ArrowLeft");
   const tooltip = chart.getByRole("status");
-  await tooltip.getByText("$1.50", { exact: true }).waitFor();
+  await tooltip.getByText("$1.5000", { exact: true }).waitFor();
   await tooltip.getByText("GPT-6.1 Other").waitFor();
   await tooltip.getByText("3 次请求").waitFor();
   await page.keyboard.press("ArrowLeft");
   await tooltip.getByText("0 次请求").waitFor();
   await page.keyboard.press("Escape");
   await tooltip.waitFor({ state: "detached" });
+  await chart.getByRole("button", { name: "30 天" }).click();
+  await chart.getByRole("group", { name: /近 30 天实付/ }).waitFor({ state: "attached" });
   const byModel = await ordersQuery(() => chart.getByRole("button", { name: "GPT-6.1 Other" }).click());
   assert.equal(byModel.get("model"), "gpt-6.1-other");
   const bought = page.getByRole("region", { name: "消费记录" });
   assert.equal(await bought.getByRole("listitem").count(), 2);
   const [newest] = await bought.getByRole("listitem").allInnerTexts();
-  assert.match(newest.replace(/\s+/g, " "), /GPT-6\.1 Other.*\$1\.25.*CI.*1\.1万.*成功/);
+  assert.match(newest.replace(/\s+/g, " "), /GPT-6\.1 Other.*\$1\.2500.*CI.*1\.1万.*成功/);
   await bought.getByRole("listitem").first().getByRole("button").click();
   await page.getByRole("dialog").getByText("$1.25", { exact: true }).first().waitFor();
+  // The bill multiplies out to what was paid.
+  const bill = page.getByRole("dialog").getByRole("region", { name: "账单" });
+  assert.deepEqual(await bill.getByRole("cell").allTextContents(), [
+    ...["10,000", "$100.00", "$1.00"],
+    ...["1,000", "$250.00", "$0.25"],
+    "$1.25",
+  ]);
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   ledger = false;

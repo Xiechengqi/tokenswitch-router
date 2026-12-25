@@ -6,7 +6,7 @@ import { Check, ChevronRight, Copy, Eye, EyeOff, TriangleAlert } from "lucide-re
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { authFetch, readAuthState } from "@/lib/auth";
-import { formatWalletUnits, walletTopupHref } from "@/lib/market-wallet-money";
+import { formatWalletUnits, roundWalletUnits, walletTopupHref } from "@/lib/market-wallet-money";
 import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import type { OfferStatus } from "./model-groups";
@@ -235,7 +235,14 @@ export type Order = {
   keyLabel?: string | null;
   seller?: string;
   buyer?: string;
-  price: { coefficientPpm: number; priceRevision: string; priceKey: string; commissionBps: number; price: Price };
+  price: {
+    coefficientPpm: number;
+    priceRevision: string;
+    priceKey: string;
+    commissionBps: number;
+    tier?: string;
+    price: Price;
+  };
   usage?: Record<string, number>;
   ceilingPpm?: number | null;
   lowestPpm?: number | null;
@@ -340,6 +347,13 @@ export type Ledger = {
   circuits?: { scope: string; failures: number; reason: string; until: number }[];
 };
 export const money = (v: bigint | string | number = 0) => formatWalletUnits(String(v));
+/** For totals read at a glance. Put `money` in the title. */
+export const money2 = (v: bigint | string | number = 0) => roundWalletUnits(String(v), 2);
+/** For a column of small amounts, so that the decimal points line up. */
+/** "1 request", "2 requests". */
+export const requestText = (w: Words, n: number) =>
+  n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
+export const money4 = (v: bigint | string | number = 0) => roundWalletUnits(String(v), 4);
 export const date = (ms?: number) =>
   ms ? new Date(ms).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "—";
 export const sum = (

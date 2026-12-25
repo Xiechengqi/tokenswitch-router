@@ -57,10 +57,12 @@ export function MeterLegend({ tone, soft, label, value }: { tone: RentalTone; so
 }
 
 /** A number worth reading at a glance. Lay several out in `RentalStats`. */
-export function RentalStat({ icon: Icon, label, value, unit, hint }: {
+export function RentalStat({ icon: Icon, label, value, exact, unit, hint }: {
   icon: LucideIcon;
   label: string;
   value: string;
+  /** The unrounded value, on hover. */
+  exact?: string;
   unit?: string;
   hint?: string;
 }) {
@@ -70,7 +72,7 @@ export function RentalStat({ icon: Icon, label, value, unit, hint }: {
         <Icon aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{label}</span>
       </dt>
       <dd className="min-w-0">
-        <strong className="text-base font-semibold tabular-nums text-slate-900 sm:text-lg">{value}</strong>
+        <strong title={exact} className="text-base font-semibold tabular-nums text-slate-900 sm:text-lg">{value}</strong>
         {unit ? <span className="ml-1 text-xs text-slate-600">/ {unit}</span> : null}
         {hint ? <span className="block truncate text-[11px] leading-4 text-slate-600" title={hint}>{hint}</span> : null}
       </dd>

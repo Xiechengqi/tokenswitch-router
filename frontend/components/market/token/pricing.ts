@@ -30,7 +30,7 @@ export function rate(s: string | null | undefined, ppm: number, netBps = 10000) 
 }
 
 const fields = ["freshInput", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWriteUnknown", "output"] as const;
-type Field = typeof fields[number];
+export type Field = typeof fields[number];
 type Usage = Record<Field, number>;
 export type EstimateMix = { asOfMs: number; base: Usage; long: Usage };
 
@@ -41,7 +41,7 @@ const defaults = {
   long: empty,
 };
 
-function tariff(rates: Rates, field: Field) {
+export function tariff(rates: Rates, field: Field) {
   if (field === "freshInput") return rates.input;
   if (field !== "cacheWriteUnknown") return rates[field];
   // The settlement policy prices an unspecified TTL at the highest available write rate.

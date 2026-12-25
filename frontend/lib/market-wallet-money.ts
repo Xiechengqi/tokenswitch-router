@@ -24,6 +24,17 @@ export function formatWalletUnits(raw: string, currencySymbol = "$", locale = "e
   return `${negative ? "−" : ""}${currencySymbol}${whole.toLocaleString(locale)}.${decimals}`;
 }
 
+/** Rounded for a glance or an aligned column. Too small to show reads as "<$0.01". */
+export function roundWalletUnits(raw: string, decimals: 2 | 4, mode: "nearest" | "down" = "nearest") {
+  const units = BigInt(raw);
+  const absolute = units < 0n ? -units : units;
+  const step = 10n ** BigInt(decimals);
+  const steps = (absolute * step + (mode === "nearest" ? UNITS_PER_DOLLAR / 2n : 0n)) / UNITS_PER_DOLLAR;
+  const sign = units < 0n ? "−" : "";
+  if (absolute > 0n && steps === 0n) return `${sign}<$0.${"1".padStart(decimals, "0")}`;
+  return `${sign}$${(steps / step).toLocaleString("en-US")}.${(steps % step).toString().padStart(decimals, "0")}`;
+}
+
 export function parseUsdMinor(raw: string): number | null {
   const value = raw.trim();
   if (!/^(?:0|[1-9]\d{0,3})(?:\.\d{1,2})?$/.test(value)) return null;

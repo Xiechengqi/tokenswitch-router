@@ -7,7 +7,7 @@ import { ChevronRight } from "lucide-react";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { replaceCurrentSearch } from "@/lib/url-search";
-import { date, Empty, heading, modelName, money, muted, tab, useData, useWords, type Ledger } from "./common";
+import { date, Empty, heading, modelName, money2, money4, muted, tab, useData, useWords, type Ledger } from "./common";
 import { names } from "./order-text";
 import { Details, OperationDialog, Orders, type Operation } from "./orders";
 import { TokenMarketSettings, type SettingsDraft } from "./settings";
@@ -168,7 +168,7 @@ function RiskControl({
                 {w("复核逾期", "Overdue")} {data.review.overdue}
               </strong>
             ) : null}
-            {data?.review ? w("待付总额 ", "Pending ") + money(data.review.units) : null}
+            {data?.review ? w("待付总额 ", "Pending ") + money2(data.review.units) : null}
           </span>
           <MarketRefreshButton busy={busy} onRefresh={refresh} />
         </div>
@@ -235,12 +235,12 @@ function RiskControl({
                         </>
                       ) : o.unlockMs && !o.paidOutMs ? (
                         <>
-                          · {w("成熟时间", "Matures")} {date(o.unlockMs)}
+                          · {w("预计到账", "Pays out")} {date(o.unlockMs)}
                         </>
                       ) : null}
                     </span>
                   </span>
-                  <span className="shrink-0 font-medium tabular-nums">{money(o.paidUnits)}</span>
+                  <span className="shrink-0 font-medium tabular-nums">{money4(o.paidUnits)}</span>
                   <ChevronRight className="size-4 shrink-0 text-slate-500" />
                 </button>
               </li>

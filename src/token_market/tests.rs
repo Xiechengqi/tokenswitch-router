@@ -2543,6 +2543,33 @@ fn the_daily_chart_shows_each_side_its_own_money_for_thirty_days() {
 }
 
 #[test]
+fn the_owner_finds_orders_by_id_account_or_failure() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    let ts = T + 3000;
+    evidence::settle(&c, &a.order, ts).unwrap();
+    let found = |role: &str, uid: &str, filter: Value| {
+        control::inspect_ledger(&c, uid, role, filter, ts).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let owner = |filter: Value| found("admin", "owner", filter);
+    for q in [&a.order[..], "s", "b", "Seller@Example", "completed"] {
+        assert_eq!(owner(json!({ "q": q })), 1, "{q}");
+    }
+    assert_eq!(owner(json!({"q":"正常","codes":"truncated,completed"})), 1);
+    // Two letters would match almost every address.
+    for q in ["se", "nobody@example.org", "%"] {
+        assert_eq!(owner(json!({ "q": q })), 0, "{q}");
+    }
+    // Only the owner can look for people. The others keep their own list.
+    assert_eq!(found("buyer", "b", json!({"q":"nobody"})), 1);
+    assert_eq!(found("seller", "s", json!({"q":"nobody"})), 1);
+}
+
+#[test]
 fn review_categories_count_each_liability_once_and_redact_private_fields() {
     let c = memory(500);
     let a = strict_attempt(&c);

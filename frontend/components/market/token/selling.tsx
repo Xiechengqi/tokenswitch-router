@@ -41,7 +41,9 @@ import {
   modelName,
   More,
   money,
+  money2,
   muted,
+  requestText,
   providerName,
   sum,
   tab,
@@ -646,6 +648,13 @@ const COLUMNS =
   "lg:grid lg:grid-cols-[minmax(0,1.7fr)_7rem_minmax(0,1fr)_9rem_12.5rem_2.25rem] lg:items-center lg:gap-x-4";
 const rowsBox = "divide-y divide-slate-200 overflow-hidden rounded-xl border bg-white ";
 
+/** An earlier listing that has to be confirmed again, even when nothing is edited. */
+const mustRenew = (s: Supply) =>
+  s.authorized &&
+  ((!!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now())) || s.schedule?.confirmed === false);
+/** What this Share can sell now, at a price the seller has seen. */
+const offersOf = (list: Supply[]) => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote);
+
 function ListedRow({
   list,
   totals,
@@ -672,11 +681,14 @@ function ListedRow({
   const syncing = s.reason === "syncing" || !!s.stopped;
   const disputed = totals ? sum(totals, "disputedUnits") : 0n;
   const requests = totals?.reduce((n, t) => n + t.todayRequests, 0);
-  const income = totals ? money(sum(totals, "todayUnits")) : "—";
+  const earned = totals && sum(totals, "todayUnits");
+  const income = earned === undefined ? "—" : money2(earned);
   const quota = useRemaining(s, email, version);
   const now = s.serverNowMs ?? Date.now();
   const ends = s.policy?.expiresAt;
   const plan = s.schedule?.plan;
+  // With nothing to sell, only a confirmed listing can still change its limits or hours.
+  const settable = offersOf(list).length > 0 || (!!s.schedule?.confirmed && s.authorized && !s.needsConsent);
   // Offers the seller left out are no problem of this listing.
   const chosen = list.filter((x) => x.selected);
   const hint = s.stopped
@@ -726,15 +738,18 @@ function ListedRow({
           </p>
         </div>
         <div className="grid min-w-0 max-lg:hidden">
-          <span className="text-sm font-semibold tabular-nums text-slate-900">{income}</span>
+          <span
+            title={earned === undefined ? undefined : money(earned)}
+            className="text-sm font-semibold tabular-nums text-slate-900"
+          >
+            {income}
+          </span>
           {disputed > 0n ? (
             <span className="truncate text-xs leading-5 tabular-nums text-amber-800">
               {w("冻结 ", "Held ") + money(disputed)}
             </span>
           ) : (
-            <span className={"tabular-nums " + muted}>
-              {requests ?? "—"} {w("次请求", "requests")}
-            </span>
+            <span className={"tabular-nums " + muted}>{requests === undefined ? "—" : requestText(w, requests)}</span>
           )}
         </div>
         <div className="grid min-w-0 gap-1.5 text-xs tabular-nums max-lg:hidden">
@@ -774,21 +789,23 @@ function ListedRow({
             "flex items-center justify-end gap-1 max-lg:-mr-11 max-lg:mt-2" + (stuck || open ? "" : " max-lg:hidden")
           }
         >
-          <Button
-            className="h-9 max-lg:flex-1"
-            size="sm"
-            variant={stuck || s.needsConsent ? "primary" : "outline"}
-            isDisabled={busy || syncing}
-            onPress={() => edit(s, false)}
-          >
-            {s.needsConsent
-              ? w("重新授权", "Confirm again")
-              : ["grant_expired", "listing_ended", "reconfirm"].includes(s.reason)
-                ? w("重新挂售", "List again")
+          {settable ? (
+            <Button
+              className="h-9 max-lg:flex-1"
+              size="sm"
+              variant={stuck || s.needsConsent ? "primary" : "outline"}
+              isDisabled={busy || syncing}
+              onPress={() => edit(s, false)}
+            >
+              {s.needsConsent
+                ? w("重新授权", "Confirm again")
                 : s.reason === "schedule_ended"
                   ? w("重新设置", "Reschedule")
-                  : w("挂售设置", "Listing settings")}
-          </Button>
+                  : mustRenew(s) || ["grant_expired", "listing_ended", "reconfirm"].includes(s.reason)
+                    ? w("重新挂售", "List again")
+                    : w("挂售设置", "Listing settings")}
+            </Button>
+          ) : null}
           <Button
             className="h-9"
             size="sm"
@@ -1170,18 +1187,21 @@ export function Selling({
         <RentalStat
           icon={Coins}
           label={w("今日净收益", "Net today")}
-          value={totals ? money(sum(totals, "todayUnits")) : "—"}
-          hint={today === undefined ? undefined : today + " " + w("次请求", "requests")}
+          value={totals ? money2(sum(totals, "todayUnits")) : "—"}
+          exact={totals && money(sum(totals, "todayUnits"))}
+          hint={today === undefined ? undefined : requestText(w, today)}
         />
         <RentalStat
           icon={Wallet}
           label={w("本月净收益", "Net this month")}
-          value={totals ? money(sum(totals, "monthUnits")) : "—"}
+          value={totals ? money2(sum(totals, "monthUnits")) : "—"}
+          exact={totals && money(sum(totals, "monthUnits"))}
         />
         <RentalStat
           icon={Hourglass}
           label={w("待到账", "Pending")}
-          value={totals ? money(sum(totals, "pendingUnits")) : "—"}
+          value={totals ? money2(sum(totals, "pendingUnits")) : "—"}
+          exact={totals && money(sum(totals, "pendingUnits"))}
           hint={w("成交 7 天后入钱包", "Paid after 7 days")}
         />
       </dl>
@@ -1361,12 +1381,10 @@ function Limits({
   const schedule = useSchedule(s.shareId, s.schedule, s.serverNowMs ?? Date.now(), policy?.expiresAt, !remove);
   const different = JSON.stringify(draft) !== JSON.stringify(draftOf(s));
   // Keep the exact displayed quotes until the seller closes or confirms.
-  const [offers] = React.useState(() => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote));
+  const [offers] = React.useState(() => offersOf(list));
   const [version] = React.useState(revision);
-  // A listing that ended is confirmed again even when nothing was edited. It
-  // starts from what it sold before, or from everything when none of that is left.
-  const expired = !!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now());
-  const renew = s.authorized && (expired || s.schedule?.confirmed === false);
+  // Starts from what it sold before, or from everything when none of that is left.
+  const renew = mustRenew(s);
   const sold = offers.filter(
     (r) =>
       r.selected ||

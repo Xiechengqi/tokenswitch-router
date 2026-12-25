@@ -159,9 +159,14 @@ export function names(w: Words): Record<string, string> {
     revoke_paid_key: w("撤销 Key", "Key revoked"),
   };
 }
+/** The codes whose name contains what someone typed, such as "超时" for every timeout. */
+export function codesLike(labels: Record<string, string>, text: string) {
+  const wanted = text.toLowerCase();
+  return Object.keys(labels).filter((code) => labels[code].toLowerCase().includes(wanted));
+}
 export function keyText(w: Words, o: Order) {
   return o.keyId === "web" ? w("网页体验", "Web preview") : o.keyLabel || w("已删除的 Key", "Removed key");
 }
-export function net(o: Order, seller: boolean) {
-  return money(BigInt(o.paidUnits) - (seller ? BigInt(o.feeUnits) : 0n));
+export function net(o: Order, seller: boolean, show: (units: bigint) => string = money) {
+  return show(BigInt(o.paidUnits) - (seller ? BigInt(o.feeUnits) : 0n));
 }

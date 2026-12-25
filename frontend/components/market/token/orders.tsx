@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { ApiError } from "@/lib/api";
+import { roundWalletUnits } from "@/lib/market-wallet-money";
 import { Alert, Button } from "@heroui/react";
 import {
   CalendarDays,
@@ -20,7 +21,6 @@ import {
 } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
-import { InfoHint } from "@/components/common/info-hint";
 import { RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import {
@@ -34,9 +34,11 @@ import {
   LowBalance,
   modelName,
   money,
+  money2,
   multiple,
   providerName,
   muted,
+  requestText,
   sum,
   tab,
   Tariff,
@@ -48,9 +50,10 @@ import {
   type Order,
   type SchedulingStats,
 } from "./common";
+import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
 import { ModelTotals, OrderTable } from "./order-table";
-import { claimText, estimated, keyText, names, net, TONES } from "./order-text";
+import { claimText, codesLike, estimated, keyText, names, net, TONES } from "./order-text";
 import { seriesOf, trend } from "./trend";
 import { UsageChart } from "./usage-chart";
 
@@ -91,7 +94,9 @@ export function SellingTabs({ earnings, choose }: { earnings: boolean; choose: (
   );
 }
 
-const FILTERS = { id: "", model: "", key: "", status: "", seller: "", reason: "" };
+/** `status` also takes one of the flags below. */
+const FILTERS = { search: "", model: "", key: "", status: "" };
+/** What the owner should look into. The API has a switch for each. */
 const FLAGS = ["shortfall", "mismatch", "claimed"] as const;
 type Flag = (typeof FLAGS)[number];
 
@@ -126,22 +131,30 @@ export function Orders({
   const admin = mode === "audit";
   const seller = mode === "earnings";
   const [filters, setFilters] = React.useState({ ...FILTERS, key: keyId });
-  const [flags, setFlags] = React.useState<Flag[]>([]);
   const [offset, setOffset] = React.useState(0);
   const change = (next: Partial<typeof FILTERS>) => {
     setFilters((old) => ({ ...old, ...next }));
     setOffset(0);
   };
-  const typed = useSettled(JSON.stringify([filters.id, filters.seller, filters.reason].map((v) => v.trim())));
+  const search = useSettled(filters.search.trim());
   const query = React.useMemo(() => {
-    const [id, sellerId, reason] = JSON.parse(typed) as string[];
     const p = new URLSearchParams();
-    const values = { ...filters, id, seller: sellerId, reason };
-    for (const [name, value] of Object.entries(values)) if (value) p.set(name, value);
-    for (const flag of flags) p.set(flag, "true");
+    const { model, key, status } = filters;
+    for (const [name, value] of Object.entries({ model, key })) if (value) p.set(name, value);
+    if (status)
+      p.set(
+        ...(((FLAGS as readonly string[]).includes(status) ? [status, "true"] : ["status", status]) as [
+          string,
+          string,
+        ]),
+      );
+    if (search) p.set(admin ? "q" : "id", search);
+    // Failures are shown by name, so look them up by name too.
+    const codes = admin && search.length > 1 ? codesLike(names(w), search) : [];
+    if (codes.length) p.set("codes", codes.join());
     return p.toString();
-  }, [filters, flags, typed]);
-  const filtered = flags.length > 0 || Object.values(filters).some((v) => v.trim());
+  }, [admin, filters, search, w]);
+  const filtered = Object.values(filters).some((v) => v.trim());
   const [selected, setSelected] = React.useState(receipt);
   const select = (id: string) => {
     if (receipt && receipt !== id) dismissReceipt();
@@ -172,7 +185,10 @@ export function Orders({
   );
   const keys = useData<{ items: KeyInfo[] }>(admin || seller ? null : "me/keys", version);
   const order = listed ?? lookup.data?.items[0];
-  const today = rows.reduce((n, r) => n + r.todayRequests, 0) + w(" 次请求", " requests");
+  const today = requestText(
+    w,
+    rows.reduce((n, r) => n + r.todayRequests, 0),
+  );
   const disputed = sum(rows, "disputedUnits");
   const short = sum(rows, "shortfallUnits");
   const series = React.useMemo(() => seriesOf(data?.summary ?? []), [data?.summary]);
@@ -186,22 +202,19 @@ export function Orders({
   const hints: Record<Flag, [string, string]> = {
     shortfall: [
       w("短收", "Shortfall"),
-      w(
-        "实收低于应收。可在订单中查看未收金额。",
-        "The amount collected was less than the amount due. Open the order to see the difference.",
-      ),
+      w("买家余额不足，实收低于应收。", "The buyer ran out of balance, so less was collected than due."),
     ],
     mismatch: [
       w("账差", "Mismatch"),
       w(
-        "订单已结算，但尚未通过对账或存在未关闭的账务异常。",
-        "A settled order has not passed reconciliation or has an open accounting issue.",
+        "已结算，但尚未通过对账或有未关闭的账务异常。",
+        "Settled, but not reconciled or with an open accounting issue.",
       ),
     ],
     claimed: [
       w("待处理争议", "Open dispute"),
       w(
-        "买家已提交争议，尚未结案。可在风控页复核。",
+        "买家已提交争议，尚未结案。请到风控页复核。",
         "A buyer filed a dispute that is still open. Review it under Risk.",
       ),
     ],
@@ -239,41 +252,56 @@ export function Orders({
             <RentalStat
               icon={Coins}
               label={seller ? w("今日净收益", "Net today") : w("今日实付", "Paid today")}
-              value={money(sum(rows, "todayUnits"))}
+              value={money2(sum(rows, "todayUnits"))}
+              exact={money(sum(rows, "todayUnits"))}
               hint={today}
             />
             <RentalStat
               icon={CalendarDays}
               label={seller ? w("本月净收益", "Net this month") : w("本月实付", "Paid this month")}
-              value={money(sum(rows, "monthUnits"))}
+              value={money2(sum(rows, "monthUnits"))}
+              exact={money(sum(rows, "monthUnits"))}
             />
             {seller ? (
               <RentalStat
                 icon={Hourglass}
                 label={w("待到账", "Pending")}
-                value={money(sum(rows, "pendingUnits"))}
+                value={money2(sum(rows, "pendingUnits"))}
+                exact={money(sum(rows, "pendingUnits"))}
                 hint={w("成交 7 天后入钱包", "Paid after 7 days")}
               />
             ) : (
               <RentalStat
                 icon={Hourglass}
                 label={w("在途冻结", "Held for orders")}
-                value={money(sum(rows, "heldUnits"))}
+                value={money2(sum(rows, "heldUnits"))}
+                exact={money(sum(rows, "heldUnits"))}
                 hint={w("进行中的请求", "Requests in progress")}
               />
             )}
             {data.wallet ? (
-              <RentalStat icon={Wallet} label={w("可用余额", "Available")} value={money(data.wallet.availableUnits)} />
+              <RentalStat
+                icon={Wallet}
+                label={w("可用余额", "Available")}
+                value={roundWalletUnits(data.wallet.availableUnits, 2, "down")}
+                exact={money(data.wallet.availableUnits)}
+              />
             ) : (
               <RentalStat
                 icon={CircleMinus}
                 label={w("累计短收", "Total shortfall")}
-                value={money(short)}
+                value={money2(short)}
+                exact={money(short)}
                 hint={w("买家余额不足未收", "Buyers ran out of balance")}
               />
             )}
             {(admin || seller) && disputed > 0n ? (
-              <RentalStat icon={ShieldAlert} label={w("收益冻结", "Payout on hold")} value={money(disputed)} />
+              <RentalStat
+                icon={ShieldAlert}
+                label={w("收益冻结", "Payout on hold")}
+                value={money2(disputed)}
+                exact={money(disputed)}
+              />
             ) : null}
           </dl>
           {days && rows.length ? (
@@ -282,7 +310,7 @@ export function Orders({
               series={series}
               model={filters.model}
               choose={(model) => change({ model })}
-              label={seller ? w("近 30 天净收益", "Net income, 30 days") : w("近 30 天实付", "Paid, 30 days")}
+              label={seller ? w("净收益", "Net income") : w("实付", "Paid")}
               note={filters.key ? "· " + (keyName ?? w("所选 Key", "selected key")) : undefined}
             />
           ) : null}
@@ -343,45 +371,41 @@ export function Orders({
               onChange={(status) => change({ status })}
               options={[
                 { value: "", label: w("所有状态", "All statuses") },
+                ...(admin
+                  ? FLAGS.map((flag) => ({
+                      value: flag,
+                      label: hints[flag][0],
+                      summarizeContent: true,
+                      content: (
+                        <span className="grid min-w-0 max-w-64 gap-0.5">
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
+                            <span aria-hidden className="size-1.5 rounded-full bg-amber-500" />
+                            {hints[flag][0]}
+                          </span>
+                          <span className="whitespace-normal text-[11px] leading-4 text-slate-600">
+                            {hints[flag][1]}
+                          </span>
+                        </span>
+                      ),
+                    }))
+                  : []),
                 ...STATUSES.map((s) => ({ value: s, label: labels[s] })),
               ]}
             />
-            {Object.entries({
-              id: w("订单 ID", "Order ID"),
-              ...(admin ? { seller: w("卖家 ID", "Seller ID"), reason: w("故障码", "Reason code") } : {}),
-            }).map(([name, label]) => (
-              <label
-                key={name}
-                className="flex h-9 min-w-0 items-center gap-1.5 rounded-lg border border-input bg-white px-2.5 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring max-sm:flex-1 max-sm:basis-full sm:w-36"
-              >
-                <Search aria-hidden className="size-3.5 shrink-0 text-slate-500" />
-                <input
-                  type="search"
-                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
-                  aria-label={label}
-                  placeholder={label}
-                  value={filters[name as keyof typeof FILTERS]}
-                  onChange={(e) => change({ [name]: e.target.value })}
-                />
-              </label>
-            ))}
-            {admin
-              ? FLAGS.map((flag) => (
-                  <span key={flag} className="inline-flex items-center gap-0.5">
-                    <button
-                      className={tab(flags.includes(flag))}
-                      aria-pressed={flags.includes(flag)}
-                      onClick={() => {
-                        setFlags(flags.includes(flag) ? flags.filter((f) => f !== flag) : [...flags, flag]);
-                        setOffset(0);
-                      }}
-                    >
-                      {hints[flag][0]}
-                    </button>
-                    <InfoHint label={hints[flag][0] + w("说明", " details")}>{hints[flag][1]}</InfoHint>
-                  </span>
-                ))
-              : null}
+            <label
+              className="flex h-9 min-w-0 items-center gap-1.5 rounded-lg border border-input bg-white px-2.5 focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring max-sm:flex-1 max-sm:basis-full sm:w-36 data-[wide=true]:sm:w-60"
+              data-wide={admin}
+            >
+              <Search aria-hidden className="size-3.5 shrink-0 text-slate-500" />
+              <input
+                type="search"
+                className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                aria-label={admin ? w("搜索订单", "Search orders") : w("订单 ID", "Order ID")}
+                placeholder={admin ? w("订单 ID、邮箱或故障", "Order ID, email or failure") : w("订单 ID", "Order ID")}
+                value={filters.search}
+                onChange={(e) => change({ search: e.target.value })}
+              />
+            </label>
             {filtered ? (
               <Button
                 size="sm"
@@ -389,7 +413,6 @@ export function Orders({
                 variant="ghost"
                 onPress={() => {
                   setFilters(FILTERS);
-                  setFlags([]);
                   setOffset(0);
                 }}
               >
@@ -596,8 +619,6 @@ export function Details({
     labels = names(w);
   // Filled in after the page rendered; the server checks the deadline again.
   const [openedAt] = React.useState(() => Date.now());
-  const shortfall = BigInt(o.dueUnits) - BigInt(o.paidUnits);
-  const usage = Object.entries(o.usage ?? {}).filter(([, v]) => v > 0);
   const billing = [
     ...(o.evidence && !o.evidence.shadow
       ? [
@@ -636,21 +657,12 @@ export function Details({
         ]
       : []),
     ...(o.paidOutMs ? [[w("到账 / 退款时间", "Payout or refund"), date(o.paidOutMs)]] : []),
-    [estimated(o) ? w("应收（估算）", "Due (estimate)") : w("应收", "Due"), money(o.dueUnits)],
-    [w("实付", "Paid"), money(o.paidUnits)],
-    ...(shortfall > 0n ? [[w("余额不足未收", "Not collected"), money(shortfall)]] : []),
-    ...(o.payout === "refunded" ? [[w("已退款", "Refunded"), money(o.paidUnits)]] : []),
     ...(seller || admin
       ? [
-          [w("服务费", "Fee"), money(o.feeUnits)],
-          [w("净收益", "Net"), net(o, true)],
           [w("收益状态", "Payout"), labels[o.payout ?? ""]],
-          [w("原定成熟时间", "Scheduled maturity"), o.unlockMs ? date(o.unlockMs) : ""],
+          [w("预计到账", "Scheduled payout"), o.unlockMs ? date(o.unlockMs) : ""],
         ]
       : []),
-    ...(!seller && !admin ? [["API Key", keyText(w, o)]] : []),
-    [w("供应商", "Supplier"), o.supplier ? providerName(o.supplier, w) : ""],
-    [w("售价折扣", "Discount"), w("官方价", "list") + " × " + multiple(o.price.coefficientPpm)],
     ...(o.ceilingPpm ? [[w("本单最高倍率", "Order price cap"), "× " + multiple(o.ceilingPpm)]] : []),
     ...(o.lowestPpm && o.lowestPpm < o.price.coefficientPpm
       ? [
@@ -781,35 +793,21 @@ export function Details({
           {w("复核期限", "Review by")} {date(h.reviewMs)}
         </div>
       ))}
-      {usage.length ? (
-        <section aria-labelledby="tm-usage" className="grid gap-2">
-          <h3 id="tm-usage" className={heading}>
-            {w("Token 用量", "Token usage")}
-            {estimated(o) ? <span className="ml-1.5 text-slate-600">{w("估算", "Estimate")}</span> : null}
-          </h3>
-          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {usage.map(([k, v]) => (
-              <div key={k} className="min-w-0 rounded-xl border border-slate-300 px-3 py-2">
-                <dt className="truncate text-xs text-slate-600">{labels[k] ?? k}</dt>
-                <dd className="break-all font-semibold tabular-nums">{v.toLocaleString()}</dd>
-              </div>
-            ))}
-          </dl>
-          {estimated(o) && o.referenceId ? (
-            <p className={muted}>
-              {(o.stopRule ?? o.rule) === 2
-                ? w(
-                    "按最近 7 天可比实付、本次估算和停止费上限中的最低值收费。",
-                    "Charged the minimum of the comparable payment within seven days, the estimate and the stop cap.",
-                  )
-                : w(
-                    "应收金额取本次估算与参考订单实付中的较高者。",
-                    "The amount due is the higher of the estimate and the payment on the reference order.",
-                  )}
-            </p>
-          ) : null}
-        </section>
-      ) : null}
+      <BillTable o={o} seller={seller} admin={admin}>
+        {estimated(o) && o.referenceId ? (
+          <p className={muted}>
+            {(o.stopRule ?? o.rule) === 2
+              ? w(
+                  "按最近 7 天可比实付、本次估算和停止费上限中的最低值收费。",
+                  "Charged the minimum of the comparable payment within seven days, the estimate and the stop cap.",
+                )
+              : w(
+                  "应收金额取本次估算与参考订单实付中的较高者。",
+                  "The amount due is the higher of the estimate and the payment on the reference order.",
+                )}
+          </p>
+        ) : null}
+      </BillTable>
       <DetailRows>
         {admin && o.reviewHistory?.length ? (
           <DetailDisclosure
@@ -838,7 +836,7 @@ export function Details({
         ) : null}
         <DetailDisclosure
           icon={ReceiptText}
-          title={w("计费明细", "Billing")}
+          title={w("结算记录", "Settlement")}
           hint={o.settledMs ? w("结算于", "Settled") + " " + date(o.settledMs) : w("尚未结算", "Not settled yet")}
         >
           <dl className="mb-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">

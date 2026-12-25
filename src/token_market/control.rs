@@ -646,6 +646,11 @@ struct Filter {
     seller: Option<String>,
     status: Option<String>,
     reason: Option<String>,
+    /// The owner's one search box: an order ID, an account ID, part of a
+    /// buyer's or seller's email, or a failure code.
+    q: Option<String>,
+    /// Failure codes whose displayed text matches `q`, separated by commas.
+    codes: Option<String>,
     key: Option<String>,
     shortfall: Option<bool>,
     mismatch: Option<bool>,
@@ -884,7 +889,10 @@ fn ledger_tx(
         ",'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
-    let query=format!("{REVIEW_QUEUE} SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
+    let query=format!("{REVIEW_QUEUE}, people(id) AS (
+        SELECT id FROM users WHERE id=?17 OR (length(?17)>2 AND instr(email_normalized,lower(?17))>0)
+        UNION SELECT ?17 WHERE ?17 IS NOT NULL)
+      SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
       'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
       'rule',coalesce((SELECT version FROM token_market_contracts WHERE order_id=o.id),1),
@@ -899,6 +907,9 @@ fn ledger_tx(
       AND (NOT ?10 OR EXISTS(SELECT 1 FROM token_market_claims k WHERE k.order_id=o.id AND k.resolved_ms IS NULL))
       AND (?11 IS NULL OR o.key_id=?11)
       AND ?16 IS NOT NULL
+      AND (?17 IS NULL OR o.id=?17 OR o.buyer IN (SELECT id FROM people) OR o.seller IN (SELECT id FROM people)
+        OR o.reason IN (SELECT value FROM json_each(?18))
+        OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND a.result IN (SELECT value FROM json_each(?18))))
       AND (NOT ?12 OR CASE ?15
        WHEN 'claim' THEN o.id IN (SELECT order_id FROM token_market_claims WHERE resolved_ms IS NULL)
        WHEN 'frozen' THEN o.payout='disputed'
@@ -912,6 +923,14 @@ fn ledger_tx(
        ELSE o.id IN (SELECT id FROM queue) END)
       AND (?13 IS NULL OR (coalesce(o.unlock_ms,o.started_ms),o.id)>(?13,?14))
       ORDER BY CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id LIMIT 51 OFFSET ?9");
+    let search = f.q.filter(|q| admin && !q.is_empty());
+    let codes = search.as_deref().map_or_else(Vec::new, |q| {
+        f.codes
+            .iter()
+            .flat_map(|c| c.split(','))
+            .chain([q])
+            .collect()
+    });
     // A seller never learns which key bought the request.
     let key = f.key.filter(|_| role != "seller");
     let daily = if reviewing {
@@ -942,7 +961,9 @@ fn ledger_tx(
                 f.cursor_ms.filter(|_| reviewing),
                 f.cursor_id,
                 category,
-                now.timestamp_millis()
+                now.timestamp_millis(),
+                search,
+                json!(codes).to_string()
             ],
         )?
     };

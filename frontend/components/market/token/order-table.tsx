@@ -4,7 +4,18 @@ import * as React from "react";
 import { ChevronRight } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
-import { date, modelName, money, muted, Provider, useWords, type Ledger, type Order, type Summary } from "./common";
+import {
+  date,
+  modelName,
+  money,
+  money4,
+  muted,
+  Provider,
+  useWords,
+  type Ledger,
+  type Order,
+  type Summary,
+} from "./common";
 import { apiNames } from "./endpoints";
 import { claimText, keyText, net, TONES } from "./order-text";
 
@@ -73,7 +84,7 @@ export function OrderTable({
         <span>{w("时间", "Time")}</span>
         <span>{w("模型", "Model")}</span>
         <span>{admin ? w("买家 → 卖家", "Buyer → seller") : seller ? "Share" : "Key"}</span>
-        <span className="text-right">Token</span>
+        <span className="text-right">{w("Token", "Tokens")}</span>
         <span>{w("状态", "Status")}</span>
         <span className="text-right">{seller ? w("净收益", "Net") : w("实付", "Paid")}</span>
         <span />
@@ -109,8 +120,11 @@ export function OrderTable({
                         {apiNames[o.api ?? "responses"]}
                       </span>
                     </span>
-                    <span className="text-right font-medium tabular-nums text-slate-900 md:order-6">
-                      {o.settledMs ? net(o, seller) : "—"}
+                    <span
+                      className="text-right font-medium tabular-nums text-slate-900 md:order-6"
+                      title={o.settledMs ? net(o, seller) : undefined}
+                    >
+                      {o.settledMs ? net(o, seller, money4) : "—"}
                       {o.verified === 0 && o.settledMs ? (
                         <small className="block text-[11px] leading-4 text-rose-700">{w("账差", "Mismatch")}</small>
                       ) : null}
@@ -169,9 +183,10 @@ export function ModelTotals({ rows, mode, names }: { rows: Summary[]; mode: Mode
   const w = useWords();
   const seller = mode !== "usage";
   const percent = (part: number, whole: number) => (whole ? ((100 * part) / whole).toFixed(1) + "%" : "—");
+  const amount = (units: string) => <span title={money(units)}>{money4(units)}</span>;
   const columns: [string, (r: Summary) => React.ReactNode][] = [
-    [w("今日", "Today"), (r) => money(r.todayUnits)],
-    [w("本月", "Month"), (r) => money(r.monthUnits)],
+    [w("今日", "Today"), (r) => amount(r.todayUnits)],
+    [w("本月", "Month"), (r) => amount(r.monthUnits)],
     [w("请求", "Requests"), (r) => r.requests.toLocaleString()],
     [w("成功率", "Success"), (r) => percent(r.successes, r.requests)],
     [w("缓存命中", "Cache hits"), (r) => percent(r.cacheReads, r.inputs)],

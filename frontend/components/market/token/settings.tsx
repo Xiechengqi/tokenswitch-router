@@ -304,6 +304,9 @@ export function TokenMarketSettings({
   );
 }
 
+/** Model, price, supply, edit. A phone labels each value instead. */
+const COLUMNS = "items-center gap-x-4 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_3.5rem]";
+
 function Unsaved() {
   const w = useWords();
   return <StatusChip tone="warn">{w("未保存", "Unsaved")}</StatusChip>;
@@ -370,6 +373,17 @@ function SupplierGroup({
         </div>
       </header>
       {products.length ? (
+        <div
+          aria-hidden
+          className={"hidden border-b border-slate-200 px-4 py-2 text-xs text-slate-500 md:grid " + COLUMNS}
+        >
+          <span>{w("模型", "Model")}</span>
+          <span>{w("买家价 输入 / 输出", "Buyer price in / out")}</span>
+          <span>{w("可用 / 已挂售供给", "Available / listed supply")}</span>
+          <span />
+        </div>
+      ) : null}
+      {products.length ? (
         <ul className="divide-y divide-slate-200">
           {products.map((p) => (
             <ProductRow
@@ -424,7 +438,7 @@ function ProductRow({
   const cell = "text-sm font-semibold tabular-nums text-slate-900";
   const supplied = preview.filter((v) => v.authorized || v.potential);
   return (
-    <li className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 px-4 py-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
+    <li className={"grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-y-3 px-4 py-3 " + COLUMNS}>
       <div className="grid min-w-0 gap-0.5">
         <span className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
           <span className="min-w-0 break-all">{modelName(p.model)}</span>
@@ -443,7 +457,7 @@ function ProductRow({
       </Button>
       <div className="col-span-2 grid grid-cols-2 gap-4 md:contents">
         <div className="min-w-0">
-          <div className={muted}>{w("买家价 输入 / 输出", "Buyer price in / out")}</div>
+          <div className={"md:sr-only " + muted}>{w("买家价 输入 / 输出", "Buyer price in / out")}</div>
           {preview.length && !base ? (
             <div className="text-sm font-medium text-amber-800">{w("缺少官方价", "No list price")}</div>
           ) : (
@@ -451,7 +465,7 @@ function ProductRow({
           )}
         </div>
         <div className="min-w-0">
-          <div className={muted}>{w("可用 / 已挂售供给", "Available / listed supply")}</div>
+          <div className={"md:sr-only " + muted}>{w("可用 / 已挂售供给", "Available / listed supply")}</div>
           {supplied.length ? (
             supplied.map((v) => (
               <div key={v.api} className={cell}>

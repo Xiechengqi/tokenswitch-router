@@ -2,6 +2,10 @@
 export type DailyRow = { day: number; model: string; requests: number; units: string };
 
 export const DAYS = 30;
+/** What the chart can show. */
+export const RANGES = [7, 30] as const;
+/** A week, until there is something older to see. */
+export const rangeFor = (days: Day[]) => (days.slice(0, -7).some((d) => d.total > 0n) ? 30 : 7);
 /** Fixed order: neighbours in a stack stay apart for color-blind readers too. */
 export const PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"];
 export const REST_COLOR = "#94a3b8";

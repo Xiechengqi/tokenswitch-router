@@ -26,6 +26,7 @@ import {
   LowBalance,
   modelName,
   money,
+  money2,
   multiple,
   parseMultiple,
   muted,
@@ -614,8 +615,11 @@ function Row({
           <>
             <p className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs text-slate-600">
               <span className="min-w-0 break-words">
-                {w("用量", "Used")} <b className="text-sm font-semibold tabular-nums text-slate-900">{money(spent)}</b>{" "}
-                / {money(limit)}
+                {w("用量", "Used")}{" "}
+                <b className="text-sm font-semibold tabular-nums text-slate-900" title={money(spent)}>
+                  {money2(spent)}
+                </b>{" "}
+                / {money2(limit)}
               </span>
               <span className="ml-auto" title={k.resetsMs ? w("重置于 ", "Resets ") + date(k.resetsMs) : undefined}>
                 {periodText(w, k.limitPeriod)}
@@ -640,7 +644,9 @@ function Row({
         ) : (
           <p className="flex items-baseline justify-between gap-2 text-xs text-slate-600">
             <span>
-              <b className="text-sm font-semibold tabular-nums text-slate-900">{money(k.monthUnits)}</b>{" "}
+              <b className="text-sm font-semibold tabular-nums text-slate-900" title={money(k.monthUnits)}>
+                {money2(k.monthUnits)}
+              </b>{" "}
               {w("本月", "this month")}
             </span>
             <span>{w("不限额度", "No limit")}</span>
