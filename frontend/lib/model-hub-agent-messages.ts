@@ -1,6 +1,7 @@
 // Model Hub Agent layers (plan §7): layer tabs, toolbar, inheritance, access
 // snippets, dry run, traffic Agent column and Router error codes. Spread into lib/i18n.ts.
 export const modelHubAgentMessagesEn = {
+  "modelHub.agent.test.curlHint": "The test checks the selected layer. This curl example uses the standard endpoint and normally matches the default layer.",
   "modelHub.agent.layer.tabs": "Rule layer",
   "modelHub.agent.layer.default": "Default",
   "modelHub.agent.layer.recent": "{count} recent requests identified",
@@ -10,8 +11,8 @@ export const modelHubAgentMessagesEn = {
   "modelHub.agent.toolbar.ruleNote": "If a protocol has rules here, {agent} uses only these on it. Protocols without rules here use the Default layer.",
   "modelHub.agent.detection.observeShort": "Detection: observe only",
   "modelHub.agent.detection.offShort": "Detection off",
-  "modelHub.agent.detection.observe": "Automatic detection only observes. Only requests that declare their Agent use this layer.",
-  "modelHub.agent.detection.off": "Only requests that declare their Agent (path prefix or header) use this layer.",
+  "modelHub.agent.detection.observe": "Detection is in observe mode. Requests use the default layer.",
+  "modelHub.agent.detection.off": "Detection is off. Requests use the default layer.",
 
   "modelHub.agent.empty.inherit": "No {agent} rules yet. {agent} requests route by the default rules.",
 
@@ -22,19 +23,16 @@ export const modelHubAgentMessagesEn = {
   "modelHub.agent.inherited.open": "Edit {model} in the Default layer",
 
   "modelHub.agent.access.title": "Connect",
-  "modelHub.agent.access.hint": "Path prefix recommended; a header also works",
-  "modelHub.agent.access.form.path": "Path prefix (recommended)",
-  "modelHub.agent.access.form.header": "Declaration header",
+  "modelHub.agent.access.hint": "Use the standard gateway address. The Router detects the client automatically.",
   "modelHub.agent.access.shell": "Shell environment",
   "modelHub.agent.access.baseUrl": "Base URL",
   "modelHub.agent.access.copy": "Copy the {variant} config",
   "modelHub.agent.access.note.buddyChat": "Use OpenAI Chat Completions with your gateway API key and a model from this layer. Enter the base URL including /v1.",
-  "modelHub.agent.access.note.freehandGateway": "Keep /v1 at the end. Responses and Chat Completions calls are also recognised without this prefix. Models with claude- in the name use the Messages API, follow the Default layer and are recognised only through this prefix.",
+  "modelHub.agent.access.note.freehandGateway": "Keep /v1. FreeHand supports detection for Responses and Chat Completions. Messages calls use the default layer.",
   "modelHub.agent.access.note.noVersion": "Do not add /v1: this CLI appends the version path itself.",
   "modelHub.agent.access.note.noVersionPi": "Do not add /v1: pi's anthropic-messages API appends /v1/messages itself, so a base ending in /v1 fails.",
   "modelHub.agent.access.note.v1beta": "The Gemini protocol uses /v1beta, not /v1.",
   "modelHub.agent.access.note.httpsOnly": "The gateway URL must use HTTPS unless it points at localhost.",
-  "modelHub.agent.access.note.agyGeminiSettings": "Gemini API key mode cannot send custom headers, so the path prefix is the only way to reach this layer.",
 
 
   "modelHub.agent.validation.tooManyTotal": "At most 500 rules are allowed across all layers.",
@@ -63,12 +61,9 @@ export const modelHubAgentMessagesEn = {
   "modelHub.agent.resolve.status.app_unavailable": "Skipped: protocol not served",
   "modelHub.agent.resolve.status.unauthorized": "Skipped: not authorized",
 
-  "modelHub.agent.source.path": "path",
-  "modelHub.agent.source.header": "header",
   "modelHub.agent.source.fingerprint": "detected",
-  "modelHub.agent.source.none": "none",
   "modelHub.agent.traffic.conflict": "Detection conflict",
-  "modelHub.agent.traffic.conflictHint": "Two detection rules matched, or the path prefix and header disagreed (the prefix wins).",
+  "modelHub.agent.traffic.conflictHint": "Multiple client fingerprints matched. The request used the default layer.",
   "modelHub.agent.traffic.unidentified": "Unidentified",
   "modelHub.agent.traffic.observed": "observe only",
   "modelHub.agent.traffic.observedHint": "Detected automatically, but detection only observes for now, so the default rules were used.",
@@ -77,14 +72,13 @@ export const modelHubAgentMessagesEn = {
   "modelHub.agent.traffic.layerDefault": "Default",
   "modelHub.agent.capture.notice": "A Router admin is capturing request header traits to improve Agent detection. Credentials and request content are not included. Ends {time}.",
 
-  "modelHub.agent.error.agentUnknownPath": "Unknown Agent in the path prefix. Use one of claude-code, codex, grok, agy, opencode, pi, codebuddy, workbuddy or freehand.",
-  "modelHub.agent.error.agentUnknownHeader": "Unknown Agent in the x-tokenswitch-agent header. Use one of claude-code, codex, grok, agy, opencode, pi, codebuddy, workbuddy or freehand.",
   "modelHub.agent.error.layerNotConfigured": "This Agent has its own rules for this protocol, but none of them match. The default rules are not used.",
   "modelHub.agent.error.agentInvalid": "The Router does not recognize the Agent “{agent}”. Reload and try again.",
   "modelHub.agent.error.layerLimit": "The {agent} layer can hold at most {limit} rules.",
 } as const;
 
 export const modelHubAgentMessagesZh = {
+  "modelHub.agent.test.curlHint": "测试会检查所选路由层。此 curl 示例使用标准入口，普通 curl 请求通常会命中默认层。",
   "modelHub.agent.layer.tabs": "规则层",
   "modelHub.agent.layer.default": "默认通用",
   "modelHub.agent.layer.recent": "最近识别到 {count} 次请求",
@@ -94,8 +88,8 @@ export const modelHubAgentMessagesZh = {
   "modelHub.agent.toolbar.ruleNote": "某协议在本层有规则时，{agent} 只用本层规则；没有规则的协议沿用默认通用。",
   "modelHub.agent.detection.observeShort": "自动识别：仅观察",
   "modelHub.agent.detection.offShort": "自动识别已关闭",
-  "modelHub.agent.detection.observe": "自动识别只观察、不参与选路；只有显式声明 Agent 的请求按本层路由。",
-  "modelHub.agent.detection.off": "只有显式声明 Agent（路径前缀或请求头）的请求按本层路由。",
+  "modelHub.agent.detection.observe": "当前仅记录识别结果，请求使用默认层。",
+  "modelHub.agent.detection.off": "自动识别已关闭，请求使用默认层。",
 
   "modelHub.agent.empty.inherit": "未配置 {agent} 规则，{agent} 请求按默认通用路由",
 
@@ -106,19 +100,16 @@ export const modelHubAgentMessagesZh = {
   "modelHub.agent.inherited.open": "在默认通用层编辑 {model}",
 
   "modelHub.agent.access.title": "接入方式",
-  "modelHub.agent.access.hint": "推荐路径前缀，也可用请求头声明",
-  "modelHub.agent.access.form.path": "路径前缀（推荐）",
-  "modelHub.agent.access.form.header": "请求头声明",
+  "modelHub.agent.access.hint": "使用标准网关地址，Router 会自动识别客户端。",
   "modelHub.agent.access.shell": "Shell 环境变量",
   "modelHub.agent.access.baseUrl": "Base URL",
   "modelHub.agent.access.copy": "复制 {variant} 配置",
   "modelHub.agent.access.note.buddyChat": "选择 OpenAI Chat Completions，填写网关 API Key 和本层模型名。自定义模型的基础地址需保留 /v1。",
-  "modelHub.agent.access.note.freehandGateway": "地址需以 /v1 结尾。Responses 和 Chat Completions 请求不加此前缀也能自动识别。名称含 claude- 的模型走 Messages 接口，按默认层选路，只有经此前缀才能识别为 FreeHand。",
+  "modelHub.agent.access.note.freehandGateway": "地址需以 /v1 结尾。可自动识别 Responses 和 Chat Completions，Messages 请求走默认层。",
   "modelHub.agent.access.note.noVersion": "不要加 /v1：该 CLI 会自行拼接版本路径。",
   "modelHub.agent.access.note.noVersionPi": "不要加 /v1：pi 的 anthropic-messages 会自行拼接 /v1/messages，base 以 /v1 结尾会出错。",
   "modelHub.agent.access.note.v1beta": "Gemini 协议使用 /v1beta，不是 /v1。",
   "modelHub.agent.access.note.httpsOnly": "网关地址除 localhost 外必须使用 HTTPS。",
-  "modelHub.agent.access.note.agyGeminiSettings": "Gemini API key 模式无法添加自定义请求头，只能用路径前缀进入本层。",
 
 
   "modelHub.agent.validation.tooManyTotal": "所有层合计最多 500 条规则。",
@@ -147,12 +138,9 @@ export const modelHubAgentMessagesZh = {
   "modelHub.agent.resolve.status.app_unavailable": "跳过：不提供该协议",
   "modelHub.agent.resolve.status.unauthorized": "跳过：未授权",
 
-  "modelHub.agent.source.path": "路径",
-  "modelHub.agent.source.header": "请求头",
   "modelHub.agent.source.fingerprint": "自动识别",
-  "modelHub.agent.source.none": "无",
   "modelHub.agent.traffic.conflict": "识别冲突",
-  "modelHub.agent.traffic.conflictHint": "命中了两条识别规则，或路径前缀与请求头声明不一致（以前缀为准）。",
+  "modelHub.agent.traffic.conflictHint": "多个客户端指纹同时匹配，请求使用默认层。",
   "modelHub.agent.traffic.unidentified": "未识别",
   "modelHub.agent.traffic.observed": "仅观察",
   "modelHub.agent.traffic.observedHint": "自动识别到了 Agent，但自动识别目前只观察，本次按默认通用路由。",
@@ -161,8 +149,6 @@ export const modelHubAgentMessagesZh = {
   "modelHub.agent.traffic.layerDefault": "默认通用",
   "modelHub.agent.capture.notice": "Router 管理员正在采集请求头特征，用于改进 Agent 识别，不包含凭据和请求内容，{time} 结束",
 
-  "modelHub.agent.error.agentUnknownPath": "路径前缀中的 Agent 无法识别，请使用 claude-code、codex、grok、agy、opencode、pi、codebuddy、workbuddy 或 freehand。",
-  "modelHub.agent.error.agentUnknownHeader": "x-tokenswitch-agent 请求头中的 Agent 无法识别，请使用 claude-code、codex、grok、agy、opencode、pi、codebuddy、workbuddy 或 freehand。",
   "modelHub.agent.error.layerNotConfigured": "该 Agent 在本层为此协议配置了规则，但没有匹配的规则（不会回退到默认通用）",
   "modelHub.agent.error.agentInvalid": "Router 不认识 Agent“{agent}”，请重新加载后再试。",
   "modelHub.agent.error.layerLimit": "{agent} 层最多 {limit} 条规则。",

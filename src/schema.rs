@@ -616,9 +616,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0191_token_market_api_lists.sql"),
     ),
     (192, include_str!("../schema/0192_share_daily_quota.sql")),
+    (193, include_str!("../schema/0193_share_daily_capacity.sql")),
     (
-        193,
-        include_str!("../schema/0193_share_daily_capacity.sql"),
+        194,
+        include_str!("../schema/0194_agent_fingerprints_only.sql"),
     ),
 ];
 
@@ -7431,6 +7432,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn migration_194_keeps_fingerprint_labels_and_users_without_source_columns() {
+        let conn = memory_connection();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        install_schema_through(&conn, 193);
+        conn.execute_batch("
+          INSERT INTO users (id,email_normalized,created_at,last_login_at) VALUES ('u','u@example.com','t','t');
+          INSERT INTO agent_capture_sessions (id,created_by,created_at,reason,scope_kind,filter,sample_rate_percent,max_signatures,expires_at)
+            VALUES ('a','u','t','check','all','all',100,100,'t');
+          INSERT INTO agent_capture_signatures (session_id,signature,method,path_template,headers_json,detected_agent,detection_source,ruleset,first_seen_at,last_seen_at,label)
+            VALUES ('a',hex(zeroblob(32)),'POST','/v1/responses','[]','codex','fingerprint','v1','t','t','codex'),
+                   ('a',hex(randomblob(32)),'POST','/v1/responses','[]','pi','header','v1','t','t','other');
+          INSERT INTO agent_capture_signature_users SELECT session_id,signature,'u' FROM agent_capture_signatures;
+        ").unwrap();
+        apply(&conn).unwrap();
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_capture_signatures s
+            JOIN agent_capture_signature_users u USING(session_id, signature)
+            WHERE u.user_id='u' AND ((s.label='codex' AND s.detected_agent='codex')
+                OR (s.label='other' AND s.detected_agent IS NULL))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 2);
+        let removed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('agent_capture_signatures')
+            WHERE name IN ('path_agent_key','detection_source')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(removed, 0);
     }
 
     #[test]

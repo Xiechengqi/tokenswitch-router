@@ -8744,8 +8744,8 @@ impl AppStore {
 
     /// Resolves the rule an inference request hits (plan §5.4).
     ///
-    /// `agent` is only the Agent that picks the layer: an explicit declaration,
-    /// or a fingerprint in `route` mode. `None` behaves exactly like the
+    /// Live requests pass a unique fingerprint match in `route` mode.
+    /// Management probes may test a layer directly. `None` behaves like the
     /// pre-layer resolver. `Ok(None)` means no rule matched; the caller builds
     /// the 404 and, for an Agent layer, adds `agentKey` and `strict`.
     pub async fn resolve_agent_model_route(

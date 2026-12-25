@@ -3,7 +3,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -36,7 +35,6 @@
     ],
     "expected": {
       "agent": "pi",
-      "source": "fingerprint",
       "variant": "node"
     }
   },
@@ -44,7 +42,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83; Stainless internal/detect-platform (@anthropic-ai/sdk, openai JS): X-Stainless-Runtime is node|deno|edge|browser:*|unknown",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -65,7 +62,6 @@
     ],
     "expected": {
       "agent": "pi",
-      "source": "fingerprint",
       "variant": "bun"
     },
     "note": "Stainless reports node under Bun"
@@ -74,7 +70,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83; Stainless internal/detect-platform (@anthropic-ai/sdk, openai JS): X-Stainless-Runtime is node|deno|edge|browser:*|unknown",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -91,7 +86,6 @@
     ],
     "expected": {
       "agent": "pi",
-      "source": "fingerprint",
       "variant": "bun"
     }
   },
@@ -99,7 +93,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -139,7 +132,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -163,7 +155,6 @@
     "source": "clients/pi@31f506b8b574:packages/ai/src/utils/identity.ts:66-83",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",

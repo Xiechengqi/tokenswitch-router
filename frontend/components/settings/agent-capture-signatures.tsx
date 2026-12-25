@@ -488,7 +488,6 @@ function SignatureRow({
           <span className="ml-1.5 font-mono text-slate-500">{item.method}</span>
         </p>
         <p className="truncate font-mono text-[11px] text-slate-500" title={item.pathTemplate}>
-          {item.pathAgentKey ? <span className="text-slate-400">/agent/{item.pathAgentKey}</span> : null}
           {item.pathTemplate}
         </p>
       </div>
@@ -499,11 +498,12 @@ function SignatureRow({
           </span>
           <span className={cn("shrink-0 text-[11px]", VERDICT_TONE[verdict])}>{t(`operations.agentDetection.sig.verdict.${verdict}`)}</span>
         </p>
-        <p className="truncate text-[11px] text-slate-500">
-          {t(`operations.agentDetection.sig.source.${item.detectionSource}` as MessageKey)}
-          {item.variant ? <span> · {item.variant}</span> : null}
-          {item.conflict ? <span className="font-medium text-amber-700"> · {t("operations.agentDetection.sig.conflict")}</span> : null}
-        </p>
+        {(item.variant || item.conflict) && (
+          <p className="truncate text-[11px] text-slate-500">
+            {item.variant}
+            {item.conflict && <span className="font-medium text-amber-700">{t("operations.agentDetection.sig.conflict")}</span>}
+          </p>
+        )}
       </div>
       {/* Hits and users share one line on narrow screens and become two columns on md+. */}
       <div className="flex gap-4 text-xs tabular-nums text-slate-700 max-md:col-span-2 max-md:col-start-2 md:contents">
@@ -589,12 +589,6 @@ function SignatureRow({
                 <>
                   <dt className="text-slate-400">{t("operations.agentDetection.sig.variant")}</dt>
                   <dd className="break-all font-mono">{item.variant}</dd>
-                </>
-              ) : null}
-              {item.pathAgentKey ? (
-                <>
-                  <dt className="text-slate-400">{t("operations.agentDetection.sig.pathAgent")}</dt>
-                  <dd>{agentDisplayName(item.pathAgentKey)}</dd>
                 </>
               ) : null}
               {item.users.length ? (

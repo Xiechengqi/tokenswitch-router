@@ -164,14 +164,13 @@ pub fn query_names(query: Option<&str>) -> Vec<String> {
     names
 }
 
-/// SHA-256 (hex) over the protocol, method, path template, path-prefix key,
+/// SHA-256 (hex) over the protocol, method, path template,
 /// query parameter names and the sorted redacted header list. Fields are
 /// length-prefixed so no two different inputs share an encoding.
 pub fn signature(
     app_type: &str,
     method: &str,
     path_template: &str,
-    path_agent_key: &str,
     query_names: &[String],
     headers: &[(String, String)],
 ) -> String {
@@ -180,11 +179,10 @@ pub fn signature(
         hasher.update((value.len() as u64).to_be_bytes());
         hasher.update(value.as_bytes());
     };
-    field("agent-capture-v1");
+    field("agent-capture-v2");
     field(app_type);
     field(method);
     field(path_template);
-    field(path_agent_key);
     field(&query_names.join("&"));
     for (name, value) in headers {
         field(name);

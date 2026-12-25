@@ -4,7 +4,7 @@
 //! never read the database: the snapshot is loaded at startup, replaced right
 //! after a local write and re-read every 10 seconds by `version`, so several
 //! instances sharing one database converge within that interval.
-use super::{AGENT_DETECT_RULESET, AgentDetection, AgentKey, DetectionSource};
+use super::{AGENT_DETECT_RULESET, AgentDetection, AgentKey};
 use crate::market_wallet_policy::db_error;
 use crate::{
     ServerState,
@@ -28,11 +28,11 @@ pub const REFRESH_INTERVAL_SECS: u64 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectionMode {
-    /// Fingerprint rules do not run. Explicit declarations still route.
+    /// Fingerprint rules do not run.
     Off,
     /// Fingerprints run and are recorded, but never pick a layer.
     Observe,
-    /// Fingerprint results pick the Agent layer too.
+    /// A unique fingerprint match selects the Agent layer.
     Route,
 }
 
@@ -68,17 +68,14 @@ struct Counters {
     total: u64,
     unidentified: u64,
     conflicts: u64,
-    /// Per Agent: path, header, fingerprint.
-    by_agent: [[u64; 3]; AgentKey::ALL.len()],
+    by_agent: [u64; AgentKey::ALL.len()],
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCount {
     pub agent_key: AgentKey,
-    pub path: u64,
-    pub header: u64,
-    pub fingerprint: u64,
+    pub detected: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,29 +123,15 @@ impl AgentDetectRuntime {
         }
     }
 
-    /// The Agent that picks the routing layer: an explicit declaration in any
-    /// mode, a fingerprint only in `route` mode.
-    pub fn routing_agent(&self, detection: &AgentDetection) -> Option<AgentKey> {
-        routing_agent(self.mode(), detection)
-    }
-
     pub fn record(&self, detection: &AgentDetection) {
         let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         counters.total += 1;
         if detection.conflict {
             counters.conflicts += 1;
-        }
-        let column = match detection.source {
-            DetectionSource::Path => 0,
-            DetectionSource::Header => 1,
-            DetectionSource::Fingerprint => 2,
-            DetectionSource::None => {
-                counters.unidentified += 1;
-                return;
-            }
-        };
-        if let Some(agent) = detection.agent {
-            counters.by_agent[agent.index()][column] += 1;
+        } else if let Some(agent) = detection.agent {
+            counters.by_agent[agent.index()] += 1;
+        } else {
+            counters.unidentified += 1;
         }
     }
 
@@ -161,14 +144,9 @@ impl AgentDetectRuntime {
             conflicts: counters.conflicts,
             by_agent: AgentKey::ALL
                 .into_iter()
-                .map(|agent| {
-                    let [path, header, fingerprint] = counters.by_agent[agent.index()];
-                    AgentCount {
-                        agent_key: agent,
-                        path,
-                        header,
-                        fingerprint,
-                    }
+                .map(|agent| AgentCount {
+                    agent_key: agent,
+                    detected: counters.by_agent[agent.index()],
                 })
                 .collect(),
         }
@@ -176,10 +154,10 @@ impl AgentDetectRuntime {
 }
 
 pub fn routing_agent(mode: DetectionMode, detection: &AgentDetection) -> Option<AgentKey> {
-    match detection.source {
-        DetectionSource::Path | DetectionSource::Header => detection.agent,
-        DetectionSource::Fingerprint if mode == DetectionMode::Route => detection.agent,
-        DetectionSource::Fingerprint | DetectionSource::None => None,
+    if mode == DetectionMode::Route {
+        detection.agent
+    } else {
+        None
     }
 }
 

@@ -1,20 +1,19 @@
 # 网关 Agent 专门路由
 
-当前规则集为 `2026-12-18.1`。原六款客户端的规则来源见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。本页记录后续版本与指纹变更。
+当前规则集为 `2026-12-25.1`。原六款客户端的规则来源见[归档方案 §3](../history/model-hub-agent-routing-plan.md)。本页记录后续版本与指纹变更。
 
 ## 接入和选路
 
-在网关选择 CodeBuddy 或 WorkBuddy，在对应层设置模型和目标 Share。两款客户端使用 OpenAI Chat Completions，对应内部协议 `codex`。可以复制 CodeBuddy CLI 环境变量或 WorkBuddy 的 Base URL，填入自己的网关密钥和模型名。
+统一网关只根据客户端原生请求指纹识别 Agent。所有客户端共用网关入口，按各自 SDK 的要求保留版本后缀。Claude Code 使用网关根地址，Codex、CodeBuddy、WorkBuddy 和 FreeHand 使用 `/v1`。其他协议的版本后缀以接入示例为准。
 
-| 客户端 | 网关域名后的 Base URL 路径 | 可选声明头 `x-tokenswitch-agent` |
-| --- | --- | --- |
-| CodeBuddy | `/agent/codebuddy/v1` | `codebuddy` |
-| WorkBuddy | `/agent/workbuddy/v1` | `workbuddy` |
-| FreeHand | `/agent/freehand/v1` | `freehand`（FreeHand 不能自定义请求头，只能用路径） |
+1. 鉴权后，Router 按协议、标准路径模板和原生请求头匹配指纹。`route` 模式下唯一命中才选用对应的 Agent 层。未识别或多条规则冲突时使用默认层。`observe` 仅记录结果，`off` 跳过检测，两者都使用默认层。
+2. 同一协议下，空层继承默认规则。专门层有规则时先匹配精确模型，再匹配本层的 `*`，未匹配时返回 404。
+3. 管理界面的规则测试可指定目标层。复制的 curl 使用标准网关入口，普通 curl 请求通常命中默认层。验证客户端识别时使用真实客户端，或在审计中用脱敏样本重放指纹规则。
+4. 指纹仅影响当前用户的路由偏好。每次请求都需鉴权，Share 权限、计费和直连 Share 的路由行为保持不变。
 
-1. 专用路径优先于声明头。两者均未提供时，`route` 模式使用指纹，`observe` 仅记录指纹，`off` 跳过指纹。多种产品指纹冲突时走默认层。显式声明在三种模式下都有效。
-2. 空层继承默认规则。已有专门规则时优先精确模型，再匹配该层的 `*`。未匹配时不会跨层回退。可用网关的测试按钮验证命中结果。
-3. 转发前剥离专用路径前缀和声明头。声明和指纹均可由调用者设置，仅用于选路。原有身份验证、Share 权限和计费继续生效。直接调用 Share 域名时，日志中的客户端分类不触发网关选路。
+## 指纹审计
+
+迁移 0194 移除路径声明和识别来源列。原有签名 ID、人工标注与用户关联保留。新签名使用 `agent-capture-v2`，只包含协议、方法、路径模板、查询参数名和脱敏请求头。相同请求在升级前后的签名可能不同。当前检测结果包含 Agent、变体、信号与冲突状态。
 
 ## 指纹版本表
 
@@ -39,7 +38,7 @@
 
 ## FreeHand
 
-FreeHand（`microsoft/FreeHand`，MIT）层只开放内部协议 `codex`。接入时在 `~/.freehand/config.json` 的 `gateway.api_base` 填 `/agent/freehand/v1`，`api_key_env` 指向保存网关密钥的环境变量。不加前缀时，以下 OpenAI 兼容请求也会被自动识别。
+FreeHand（`microsoft/FreeHand`，MIT）层只开放内部协议 `codex`。接入时在 `~/.freehand/config.json` 的 `gateway.api_base` 填 `/v1`，`api_key_env` 指向保存网关密钥的环境变量。以下 OpenAI 兼容请求可自动识别。
 
 | FreeHand 调用 | 路径 | 请求头特征 | 来源（`clients/freehand@f0e2395f46d0`） |
 | --- | --- | --- | --- |
@@ -47,7 +46,7 @@ FreeHand（`microsoft/FreeHand`，MIT）层只开放内部协议 `codex`。接�
 | Chat Completions（模型名含 `gemini-`） | `POST /v1/chat/completions` | 同上，不带会话头 | `runtime/providers.py:1038-1047`、`session.py:205-218` |
 | 模型列表 | `GET /v1/models` | UA 为 `freehand/<版本>` 或不带版本的 `freehand`，`Accept: application/json` | `session.py:441-442`、`runtime/auth.py:36-40,122-123` |
 
-规则要求协议为 `codex` 且没有任何 `x-stainless-*` 头。`session_id` 只作附加信号，不是必要条件。名称含 `claude-` 的模型走 Messages 接口，经 Anthropic Python SDK 发出，请求头与普通 SDK 调用方相同，因此不自动识别：未加前缀时按默认层选路；加前缀时识别为 FreeHand，但该层没有 `claude` 规则，同样沿用默认层。回归样本见 `tests/fixtures/agent_detect/freehand/0.1.5.json`。
+规则要求协议为 `codex` 且没有任何 `x-stainless-*` 头。`session_id` 只作附加信号，不是必要条件。名称含 `claude-` 的模型走 Messages 接口，经 Anthropic Python SDK 发出，请求头与普通 SDK 调用方相同，因此无法自动识别，使用默认层。回归样本见 `tests/fixtures/agent_detect/freehand/0.1.5.json`。
 
 请求记录优先显示 Client 上报的客户端；Client 未上报或上报为 `other` 时，显示 Router 识别的 Agent。Client 侧同样按 `freehand/<版本>` 记录客户端 `freehand`。
 

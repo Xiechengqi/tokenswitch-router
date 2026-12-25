@@ -927,7 +927,7 @@ export type ModelRouteTrafficEvent = {
   attempts: ModelRouteAttempt[]; headersMs?: number; durationMs?: number;
   /** Agent-aware Routers always send the fields below; older ones omit them
    * (see `normalizeTrafficEvent`). `agentKey` is set even when only observed. */
-  agentKey?: AgentKey | null; detectionSource?: AgentDetectionSource; variant?: string | null;
+  agentKey?: AgentKey | null; variant?: string | null;
   conflict?: boolean; matchedLayer?: ModelRoutingMatchedLayer | null; inherited?: boolean;
   ruleset?: string;
   /** A fingerprint found an Agent, but the Owner mode is not `route`, so it did not pick the layer. */
@@ -2021,20 +2021,17 @@ export type AdminAuditResponse = {
 // Agent detection (admin)
 // Owner mode, detection counters and capture audit (plan §4.6, §10; API contract
 // sections "A0 — Owner mode" and "A1 — capture audit"). All endpoints live under
-// /v1/admin/agent-detection. `AgentKey` and `AgentDetectionSource` are shared with
+// /v1/admin/agent-detection. `AgentKey` is shared with
 // the user-side Model Hub types.
 // ---------------------------------------------------------------------------
 
 export type AgentKey = "claude-code" | "codex" | "grok" | "agy" | "opencode" | "pi" | "codebuddy" | "workbuddy" | "freehand";
-export type AgentDetectionSource = "path" | "header" | "fingerprint" | "none";
 /** off = fingerprints not run; observe = run but never route; route = fingerprints pick the layer. */
 export type DetectionMode = "off" | "observe" | "route";
 
 export type AgentDetectionAgentCounter = {
   agentKey: AgentKey;
-  path: number;
-  header: number;
-  fingerprint: number;
+  detected: number;
 };
 
 /** In-process counters since `since` (process start or last reset). Counts only, no request data. */
@@ -2115,14 +2112,11 @@ export type CaptureSignature = {
   appType: string;
   method: string;
   pathTemplate: string;
-  /** "" when the request had no /agent/<key> prefix. */
-  pathAgentKey: string;
   queryNames: string[];
   /** Redacted, ordered; value "" for credential headers. */
   headers: Array<[string, string]>;
   truncated: boolean;
   detectedAgent: AgentKey | null;
-  detectionSource: AgentDetectionSource;
   variant: string | null;
   conflict: boolean;
   signals: string[];
@@ -2186,7 +2180,6 @@ export type CaptureFixture = {
   ruleset: string;
   appType: string | null;
   path: string;
-  pathAgentKey: string | null;
   headers: Array<[string, string]>;
   expected: { agent: AgentKey | null };
   note: string | null;

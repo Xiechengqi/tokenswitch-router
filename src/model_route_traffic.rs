@@ -2,7 +2,7 @@
 //! (plan P5-1). Facts the executor already computed: matched rule, attempts,
 //! final target and stream phase. No credentials, bodies, IPs or emails, and no
 //! schema: a restart or another Router instance starts empty.
-use crate::agent_detect::{AGENT_DETECT_RULESET, AgentDetection, AgentKey, DetectionSource};
+use crate::agent_detect::{AGENT_DETECT_RULESET, AgentDetection, AgentKey};
 use crate::models::ModelRouteAttempt;
 use axum::body::{Body, Bytes};
 use chrono::{DateTime, Utc};
@@ -87,7 +87,6 @@ pub struct ModelRouteTrafficSnapshot {
 pub struct ModelRouteTrafficAgent {
     /// The detected Agent, even when it only was observed.
     pub agent_key: Option<AgentKey>,
-    pub detection_source: DetectionSource,
     pub variant: Option<String>,
     pub conflict: bool,
     /// `agent` or `default`; `None` when no rule matched.
@@ -103,7 +102,6 @@ impl Default for ModelRouteTrafficAgent {
     fn default() -> Self {
         Self {
             agent_key: None,
-            detection_source: DetectionSource::None,
             variant: None,
             conflict: false,
             matched_layer: None,
@@ -119,7 +117,6 @@ impl ModelRouteTrafficAgent {
     pub fn new(detection: &AgentDetection, routing_agent: Option<AgentKey>) -> Self {
         Self {
             agent_key: detection.agent,
-            detection_source: detection.source,
             variant: detection.variant.clone(),
             conflict: detection.conflict,
             matched_layer: None,
@@ -939,7 +936,7 @@ mod tests {
         let event = ModelRouteTraffic::event(1, start(None), ModelRouteTrafficPhase::Complete);
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["agentKey"], serde_json::Value::Null);
-        assert_eq!(value["detectionSource"], "none");
+        assert!(value.get("detectionSource").is_none());
         assert_eq!(value["variant"], serde_json::Value::Null);
         assert_eq!(value["conflict"], false);
         assert_eq!(value["matchedLayer"], serde_json::Value::Null);
@@ -949,7 +946,6 @@ mod tests {
 
         let detection = AgentDetection {
             agent: Some(AgentKey::Grok),
-            source: DetectionSource::Fingerprint,
             variant: Some("grok-cli".into()),
             conflict: false,
             signals: vec!["x-grok-client-identifier".into()],
@@ -971,7 +967,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value["agentKey"], "grok");
-        assert_eq!(value["detectionSource"], "fingerprint");
+        assert!(value.get("detectionSource").is_none());
         assert_eq!(value["variant"], "grok-cli");
         assert_eq!(value["matchedLayer"], "default");
         assert_eq!(value["inherited"], true);

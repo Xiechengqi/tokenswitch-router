@@ -1,9 +1,7 @@
 // Plan §8: how each CLI reaches the unified entry for its Agent layer.
 //
 // Every snippet is built from the Router's `apiBaseUrl` and uses placeholders
-// for the API key and model, never the user's real key. The recommended form
-// is the `/agent/<key>` path prefix; the `x-tokenswitch-agent` header form is
-// offered only where the CLI can send custom headers on every request.
+// for the API key and model. Each CLI supplies its own request fingerprint.
 //
 // The version segment is where these configs most often go wrong, so every
 // snippet records it, and the ones that must NOT end in `/v1` say so.
@@ -16,24 +14,21 @@ import type { ModelRoutingProtocol } from "@/lib/model-routing";
  * version segment. Adding `/v1` here would also break the `genai` mode.
  */
 export const AGY_OPENAI_GATEWAY_BASE_SUFFIX = "" as "" | "/v1";
-export const AGENT_DECLARATION_HEADER = "x-tokenswitch-agent";
 /** Placeholders shown in snippets; the user substitutes their own values. */
 export const AGENT_ACCESS_API_KEY_ENV = "TOKENSWITCH_API_KEY";
 export const AGENT_ACCESS_API_KEY_PLACEHOLDER = "<YOUR_API_KEY>";
 export const AGENT_ACCESS_MODEL_PLACEHOLDER = "<MODEL>";
 export const AGENT_ACCESS_PROVIDER_ID = "tokenswitch";
 
-export type AgentAccessForm = "path" | "header";
 export type AgentAccessVersionSegment = "none" | "v1" | "v1beta";
 export type AgentAccessLanguage = "shell" | "toml" | "json" | "text";
 /** Notes the UI translates (`modelHub.agent.access.note.*`). */
-export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "agyGeminiSettings" | "buddyChat" | "freehandGateway";
+export type AgentAccessNote = "noVersion" | "noVersionPi" | "v1beta" | "httpsOnly" | "buddyChat" | "freehandGateway";
 
 export type AgentAccessSnippet = {
-  /** Stable across renders, e.g. `pi:path:anthropic-messages`. */
+  /** Stable across renders, e.g. `pi:anthropic-messages`. */
   id: string;
   agentKey: AgentKey;
-  form: AgentAccessForm;
   protocol: ModelRoutingProtocol;
   /** Technical name of the variant (wire protocol, npm package, env mode). */
   variant: string;
@@ -52,11 +47,6 @@ export function agentEntryBase(apiBaseUrl: string): string {
   return apiBaseUrl.trim().replace(/\/+$/, "");
 }
 
-/** `<entry>/agent/<key>`: the prefix the Router strips before routing. */
-export function agentPathBase(apiBaseUrl: string, agentKey: AgentKey): string {
-  return `${agentEntryBase(apiBaseUrl)}/agent/${agentKey}`;
-}
-
 function withVersion(base: string, segment: AgentAccessVersionSegment) {
   return segment === "none" ? base : `${base}/${segment}`;
 }
@@ -70,24 +60,19 @@ type Spec = Omit<AgentAccessSnippet, "id" | "agentKey" | "baseUrl" | "code" | "n
 };
 
 function claudeCodeSpecs(): Spec[] {
-  const env = (baseUrl: string, header: boolean) => [
+  const env = (baseUrl: string) => [
     `export ANTHROPIC_BASE_URL=${tomlString(baseUrl)}`,
     `export ANTHROPIC_AUTH_TOKEN=${tomlString(AGENT_ACCESS_API_KEY_PLACEHOLDER)}`,
-    // A shell variable, not settings.json: routing headers from project or
-    // managed settings need the user's confirmation in Claude Code.
-    ...(header ? [`export ANTHROPIC_CUSTOM_HEADERS=${tomlString(`${AGENT_DECLARATION_HEADER}: claude-code`)}`] : []),
     "claude",
   ].join("\n");
   return [
-    { form: "path", protocol: "claude", variant: "ANTHROPIC_BASE_URL", file: null, language: "shell",
-      versionSegment: "none", notes: ["noVersion"], render: baseUrl => env(baseUrl, false) },
-    { form: "header", protocol: "claude", variant: "ANTHROPIC_CUSTOM_HEADERS", file: null, language: "shell",
-      versionSegment: "none", notes: ["noVersion"], render: baseUrl => env(baseUrl, true) },
+    { protocol: "claude", variant: "ANTHROPIC_BASE_URL", file: null, language: "shell",
+      versionSegment: "none", notes: ["noVersion"], render: env },
   ];
 }
 
-/** `baseUrl` includes the inference /v1 path, with any unified Agent prefix. */
-export function codexAccessConfig(baseUrl: string, declareAgent = false): string {
+/** `baseUrl` includes the inference /v1 path. */
+export function codexAccessConfig(baseUrl: string): string {
   return [
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
     'web_search = "disabled"',
@@ -98,62 +83,53 @@ export function codexAccessConfig(baseUrl: string, declareAgent = false): string
     `model_catalog_url = ${tomlString(`${baseUrl}/models`)}`,
     `wire_api = "responses"`,
     `env_key = ${tomlString(AGENT_ACCESS_API_KEY_ENV)}`,
-    ...(declareAgent ? [`http_headers = { ${tomlString(AGENT_DECLARATION_HEADER)} = "codex" }`] : []),
   ].join("\n");
 }
 
 function codexSpecs(): Spec[] {
   return [
-    { form: "path", protocol: "codex", variant: "responses", file: "~/.codex/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => codexAccessConfig(baseUrl) },
-    { form: "header", protocol: "codex", variant: "http_headers", file: "~/.codex/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => codexAccessConfig(baseUrl, true) },
+    { protocol: "codex", variant: "responses", file: "~/.codex/config.toml", language: "toml",
+      versionSegment: "v1", render: codexAccessConfig },
   ];
 }
 
 function grokSpecs(): Spec[] {
   // Grok joins `messages` (not `v1/messages`) onto the base, so the Messages
   // backend keeps `/v1` like the OpenAI-compatible ones.
-  const toml = (baseUrl: string, backend: "responses" | "messages", header: boolean) => [
+  const toml = (baseUrl: string, backend: "responses" | "messages") => [
     `[model_providers.${AGENT_ACCESS_PROVIDER_ID}]`,
     `base_url = ${tomlString(baseUrl)}`,
     `api_backend = ${tomlString(backend)}`,
     `env_key = ${tomlString(AGENT_ACCESS_API_KEY_ENV)}`,
-    ...(header ? [`extra_headers = { ${tomlString(AGENT_DECLARATION_HEADER)} = "grok" }`] : []),
     "",
     `[model.${AGENT_ACCESS_PROVIDER_ID}]`,
     `model = ${tomlString(AGENT_ACCESS_MODEL_PLACEHOLDER)}`,
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
   ].join("\n");
   return [
-    { form: "path", protocol: "codex", variant: "responses", file: "~/.grok/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => toml(baseUrl, "responses", false) },
-    { form: "path", protocol: "claude", variant: "messages", file: "~/.grok/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => toml(baseUrl, "messages", false) },
-    { form: "header", protocol: "codex", variant: "extra_headers", file: "~/.grok/config.toml", language: "toml",
-      versionSegment: "v1", render: baseUrl => toml(baseUrl, "responses", true) },
+    { protocol: "codex", variant: "responses", file: "~/.grok/config.toml", language: "toml",
+      versionSegment: "v1", render: baseUrl => toml(baseUrl, "responses") },
+    { protocol: "claude", variant: "messages", file: "~/.grok/config.toml", language: "toml",
+      versionSegment: "v1", render: baseUrl => toml(baseUrl, "messages") },
   ];
 }
 
 function agySpecs(): Spec[] {
-  // Path prefix only: Gemini API key mode cannot send custom headers, and the
-  // prefix works in both modes. agy adds its own version segment.
   return [
-    { form: "path", protocol: "gemini", variant: "GEMINI_API_KEY", file: null, language: "shell",
-      versionSegment: "none", notes: ["noVersion", "agyGeminiSettings"], render: baseUrl => [
+    { protocol: "gemini", variant: "GEMINI_API_KEY", file: null, language: "shell",
+      versionSegment: "none", notes: ["noVersion"], render: baseUrl => [
         `export GEMINI_API_KEY=${tomlString(AGENT_ACCESS_API_KEY_PLACEHOLDER)}`,
         `export GOOGLE_GEMINI_BASE_URL=${tomlString(baseUrl)}`,
         "agy",
       ].join("\n") },
-    { form: "path", protocol: "gemini", variant: "gateway genai", file: null, language: "shell",
+    { protocol: "gemini", variant: "gateway genai", file: null, language: "shell",
       versionSegment: "none", notes: ["noVersion", "httpsOnly"], render: baseUrl => [
         `export AGY_LLM_GATEWAY_URL=${tomlString(baseUrl)}`,
         `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
         `export AGY_LLM_GATEWAY_HEADERS=${tomlString(`Authorization: Bearer ${AGENT_ACCESS_API_KEY_PLACEHOLDER}`)}`,
         "agy",
       ].join("\n") },
-    // The suffix is "" or "/v1"; `baseUrl` is `<entry>/agent/agy` plus it.
-    { form: "path", protocol: "codex", variant: "gateway openai", file: null, language: "shell",
+    { protocol: "codex", variant: "gateway openai", file: null, language: "shell",
       versionSegment: AGY_OPENAI_GATEWAY_BASE_SUFFIX === "/v1" ? "v1" : "none",
       notes: AGY_OPENAI_GATEWAY_BASE_SUFFIX ? ["httpsOnly"] : ["noVersion", "httpsOnly"],
       render: baseUrl => [
@@ -172,7 +148,7 @@ const OPENCODE_PACKAGES: Record<ModelRoutingProtocol, { npm: string; segment: Ag
 };
 
 function openCodeSpecs(): Spec[] {
-  const config = (baseUrl: string, npm: string, header: boolean) => json({
+  const config = (baseUrl: string, npm: string) => json({
     $schema: "https://opencode.ai/config.json",
     provider: {
       [AGENT_ACCESS_PROVIDER_ID]: {
@@ -181,7 +157,6 @@ function openCodeSpecs(): Spec[] {
         options: {
           baseURL: baseUrl,
           apiKey: `{env:${AGENT_ACCESS_API_KEY_ENV}}`,
-          ...(header ? { headers: { [AGENT_DECLARATION_HEADER]: "opencode" } } : {}),
         },
         models: { [AGENT_ACCESS_MODEL_PLACEHOLDER]: {} },
       },
@@ -189,11 +164,9 @@ function openCodeSpecs(): Spec[] {
   });
   const specs: Spec[] = (["claude", "codex", "gemini"] as const).map(protocol => {
     const { npm, segment } = OPENCODE_PACKAGES[protocol];
-    return { form: "path", protocol, variant: npm, file: "opencode.json", language: "json", versionSegment: segment,
-      notes: segment === "v1beta" ? ["v1beta"] : [], render: (baseUrl: string) => config(baseUrl, npm, false) } satisfies Spec;
+    return { protocol, variant: npm, file: "opencode.json", language: "json", versionSegment: segment,
+      notes: segment === "v1beta" ? ["v1beta"] : [], render: (baseUrl: string) => config(baseUrl, npm) } satisfies Spec;
   });
-  specs.push({ form: "header", protocol: "claude", variant: "headers", file: "opencode.json", language: "json",
-    versionSegment: "v1", render: baseUrl => config(baseUrl, OPENCODE_PACKAGES.claude.npm, true) });
   return specs;
 }
 
@@ -205,25 +178,22 @@ const PI_APIS: Array<{ api: string; protocol: ModelRoutingProtocol; segment: Age
 ];
 
 function piSpecs(): Spec[] {
-  const config = (baseUrl: string, api: string, header: boolean) => json({
+  const config = (baseUrl: string, api: string) => json({
     providers: {
       [AGENT_ACCESS_PROVIDER_ID]: {
         baseUrl,
         api,
         apiKey: `$${AGENT_ACCESS_API_KEY_ENV}`,
-        ...(header ? { headers: { [AGENT_DECLARATION_HEADER]: "pi" } } : {}),
         models: [{ id: AGENT_ACCESS_MODEL_PLACEHOLDER }],
       },
     },
   });
   const specs: Spec[] = PI_APIS.map(({ api, protocol, segment }) => ({
-    form: "path", protocol, variant: api, file: "~/.pi/agent/models.json", language: "json", versionSegment: segment,
+    protocol, variant: api, file: "~/.pi/agent/models.json", language: "json", versionSegment: segment,
     // pi's own Anthropic example ends in `/v1`, which would build `/v1/v1/messages`.
     notes: segment === "none" ? ["noVersionPi"] : segment === "v1beta" ? ["v1beta"] : [],
-    render: (baseUrl: string) => config(baseUrl, api, false),
+    render: (baseUrl: string) => config(baseUrl, api),
   }) satisfies Spec);
-  specs.push({ form: "header", protocol: "codex", variant: "headers", file: "~/.pi/agent/models.json", language: "json",
-    versionSegment: "v1", render: baseUrl => config(baseUrl, "openai-responses", true) });
   return specs;
 }
 
@@ -235,7 +205,7 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
   opencode: openCodeSpecs,
   pi: piSpecs,
   codebuddy: () => [{
-    form: "path", protocol: "codex", variant: "CodeBuddy CLI", file: null,
+    protocol: "codex", variant: "CodeBuddy CLI", file: null,
     language: "shell", versionSegment: "v1", notes: ["buddyChat"],
     render: base => [
       `export CODEBUDDY_BASE_URL=${JSON.stringify(base)}`,
@@ -244,13 +214,13 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
     ].join("\n"),
   }],
   workbuddy: () => [{
-    form: "path", protocol: "codex", variant: "WorkBuddy", file: "Base URL",
+    protocol: "codex", variant: "WorkBuddy", file: "Base URL",
     language: "text", versionSegment: "v1", notes: ["buddyChat"], render: base => base,
   }],
   // FreeHand's gateway mode (docs/gateway.md upstream): one OpenAI base with
   // `/v1`; it calls `/responses`, `/chat/completions` and `/models` under it.
   freehand: () => [{
-    form: "path", protocol: "codex", variant: "FreeHand gateway", file: "~/.freehand/config.json",
+    protocol: "codex", variant: "FreeHand gateway", file: "~/.freehand/config.json",
     language: "json", versionSegment: "v1", notes: ["freehandGateway"],
     render: base => json({
       gateway: { api_base: base, api_key_env: AGENT_ACCESS_API_KEY_ENV },
@@ -259,17 +229,14 @@ const SPECS: Record<AgentKey, () => Spec[]> = {
   }],
 };
 
-/** Path-prefix snippets first, then the header form where the CLI supports it. */
 export function agentAccessSnippets(agentKey: AgentKey, apiBaseUrl: string): AgentAccessSnippet[] {
   const entry = agentEntryBase(apiBaseUrl);
   if (!entry) return [];
-  const prefix = agentPathBase(entry, agentKey);
   return SPECS[agentKey]().map(({ render, notes, ...spec }) => {
-    const root = spec.form === "path" ? prefix : entry;
-    const baseUrl = withVersion(root, spec.versionSegment);
+    const baseUrl = withVersion(entry, spec.versionSegment);
     return {
       ...spec,
-      id: `${agentKey}:${spec.form}:${spec.variant}`,
+      id: `${agentKey}:${spec.variant}`,
       agentKey,
       baseUrl,
       notes: notes || [],

@@ -410,24 +410,22 @@ pub fn flush(
                     tx.execute(
                         "INSERT INTO agent_capture_signatures
                             (session_id, signature, app_type, method, path_template,
-                             path_agent_key, query_names, headers_json, truncated,
-                             detected_agent, detection_source, variant, conflict,
+                             query_names, headers_json, truncated,
+                             detected_agent, variant, conflict,
                              signals_json, ruleset, hit_count, user_count,
                              first_seen_at, last_seen_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                                 ?14, ?15, ?16, 0, ?17, ?18)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                                 ?12, ?13, ?14, 0, ?15, ?16)",
                         params![
                             session_id,
                             sample.signature,
                             sample.app_type,
                             sample.method,
                             sample.path_template,
-                            sample.path_agent_key,
                             sample.query_names.join("&"),
                             serde_json::to_string(&sample.headers).unwrap_or_else(|_| "[]".into()),
                             sample.truncated,
                             detection.agent.map(AgentKey::as_str),
-                            detection.source.as_str(),
                             detection.variant,
                             detection.conflict,
                             serde_json::to_string(&detection.signals)
@@ -538,7 +536,7 @@ impl VerdictFilter {
                 "(s.label IS NOT NULL AND NOT (COALESCE(s.label = s.detected_agent, 0) OR (s.label IN ('other', 'unknown') AND s.detected_agent IS NULL)))"
             }
             VerdictFilter::Conflict => "s.conflict = 1",
-            VerdictFilter::Unidentified => "s.detected_agent IS NULL",
+            VerdictFilter::Unidentified => "s.detected_agent IS NULL AND s.conflict = 0",
         }
     }
 }
@@ -564,12 +562,10 @@ pub struct SignatureView {
     pub app_type: String,
     pub method: String,
     pub path_template: String,
-    pub path_agent_key: String,
     pub query_names: Vec<String>,
     pub headers: Vec<(String, String)>,
     pub truncated: bool,
     pub detected_agent: Option<String>,
-    pub detection_source: String,
     pub variant: Option<String>,
     pub conflict: bool,
     pub signals: Vec<String>,
@@ -588,49 +584,47 @@ pub struct SignatureView {
 }
 
 const SIGNATURE_SELECT: &str = "SELECT s.signature, s.app_type, s.method, s.path_template,
-        s.path_agent_key, s.query_names, s.headers_json, s.truncated, s.detected_agent,
-        s.detection_source, s.variant, s.conflict, s.signals_json, s.ruleset, s.hit_count,
+        s.query_names, s.headers_json, s.truncated, s.detected_agent,
+        s.variant, s.conflict, s.signals_json, s.ruleset, s.hit_count,
         s.user_count, s.first_seen_at, s.last_seen_at, s.label, s.label_note,
         s.label_revision, COALESCE(lu.email_normalized, s.labeled_by), s.labeled_at
      FROM agent_capture_signatures s
      LEFT JOIN users lu ON lu.id = s.labeled_by";
 
 fn signature_row(row: &Row<'_>) -> crate::db::Result<SignatureView> {
-    let query_names: String = row.get(5)?;
-    let headers_json: String = row.get(6)?;
-    let signals_json: String = row.get(12)?;
-    let detected_agent: Option<String> = row.get(8)?;
-    let label: Option<String> = row.get(18)?;
+    let query_names: String = row.get(4)?;
+    let headers_json: String = row.get(5)?;
+    let signals_json: String = row.get(10)?;
+    let detected_agent: Option<String> = row.get(7)?;
+    let label: Option<String> = row.get(16)?;
     Ok(SignatureView {
         signature: row.get(0)?,
         app_type: row.get(1)?,
         method: row.get(2)?,
         path_template: row.get(3)?,
-        path_agent_key: row.get(4)?,
         query_names: query_names
             .split('&')
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect(),
         headers: serde_json::from_str(&headers_json).unwrap_or_default(),
-        truncated: row.get(7)?,
+        truncated: row.get(6)?,
         verdict: verdict(label.as_deref(), detected_agent.as_deref()),
         detected_agent,
-        detection_source: row.get(9)?,
-        variant: row.get(10)?,
-        conflict: row.get(11)?,
+        variant: row.get(8)?,
+        conflict: row.get(9)?,
         signals: serde_json::from_str(&signals_json).unwrap_or_default(),
-        ruleset: row.get(13)?,
-        hit_count: row.get(14)?,
-        user_count: row.get(15)?,
+        ruleset: row.get(11)?,
+        hit_count: row.get(12)?,
+        user_count: row.get(13)?,
         users: Vec::new(),
-        first_seen_at: row.get(16)?,
-        last_seen_at: row.get(17)?,
+        first_seen_at: row.get(14)?,
+        last_seen_at: row.get(15)?,
         label,
-        label_note: row.get(19)?,
-        label_revision: row.get(20)?,
-        labeled_by: row.get(21)?,
-        labeled_at: row.get(22)?,
+        label_note: row.get(17)?,
+        label_revision: row.get(18)?,
+        labeled_by: row.get(19)?,
+        labeled_at: row.get(20)?,
     })
 }
 
@@ -717,7 +711,7 @@ pub fn list_signatures(
                     COALESCE(SUM({match_sql}), 0),
                     COALESCE(SUM({mismatch}), 0),
                     COALESCE(SUM(s.conflict = 1), 0),
-                    COALESCE(SUM(s.detected_agent IS NULL), 0)
+                    COALESCE(SUM(s.detected_agent IS NULL AND s.conflict = 0), 0)
                  FROM agent_capture_signatures s
                  WHERE s.session_id = ?1 AND {agent_sql}",
                 match_sql = MATCH_SQL,
@@ -845,36 +839,28 @@ struct StoredSample {
     signature: String,
     app_type: String,
     path_template: String,
-    path_agent_key: String,
     headers: Vec<(String, String)>,
-    /// Stored detection: agent, source, variant, conflict, signals JSON.
-    detection: (Option<String>, String, Option<String>, bool, String),
+    /// Stored detection: agent, variant, conflict, signals JSON.
+    detection: (Option<String>, Option<String>, bool, String),
 }
 
 fn stored_samples(conn: &Connection, session_id: &str) -> Result<Vec<StoredSample>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT signature, app_type, path_template, path_agent_key, headers_json,
-                    detected_agent, detection_source, variant, conflict, signals_json
+            "SELECT signature, app_type, path_template, headers_json,
+                    detected_agent, variant, conflict, signals_json
              FROM agent_capture_signatures WHERE session_id = ?1",
         )
         .map_err(db_error("read agent capture samples"))?;
     statement
         .query_map(params![session_id], |row| {
-            let headers_json: String = row.get(4)?;
+            let headers_json: String = row.get(3)?;
             Ok(StoredSample {
                 signature: row.get(0)?,
                 app_type: row.get(1)?,
                 path_template: row.get(2)?,
-                path_agent_key: row.get(3)?,
                 headers: serde_json::from_str(&headers_json).unwrap_or_default(),
-                detection: (
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ),
+                detection: (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
             })
         })
         .map_err(db_error("read agent capture samples"))?
@@ -883,20 +869,17 @@ fn stored_samples(conn: &Connection, session_id: &str) -> Result<Vec<StoredSampl
 }
 
 /// Runs the current rules over a redacted sample, exactly as the proxy would
-/// with fingerprints enabled. An unknown declared Agent counts as none.
+/// with fingerprints enabled.
 pub fn evaluate_sample(
     app_type: &str,
     path_template: &str,
-    path_agent_key: &str,
     headers: &[(String, String)],
 ) -> AgentDetection {
     detect_agent(
-        (!path_agent_key.is_empty()).then_some(path_agent_key),
         (!app_type.is_empty()).then_some(app_type),
         path_template,
         &HeaderPairs(headers),
     )
-    .unwrap_or_else(|_| AgentDetection::none())
 }
 
 /// Re-runs the current rule set over every stored sample of a session.
@@ -905,15 +888,9 @@ pub fn reevaluate(conn: &Connection, session_id: &str) -> Result<(usize, usize),
     let samples = stored_samples(conn, session_id)?;
     let mut changed = 0;
     for sample in &samples {
-        let detection = evaluate_sample(
-            &sample.app_type,
-            &sample.path_template,
-            &sample.path_agent_key,
-            &sample.headers,
-        );
+        let detection = evaluate_sample(&sample.app_type, &sample.path_template, &sample.headers);
         let fresh = (
             detection.agent.map(|agent| agent.as_str().to_string()),
-            detection.source.as_str().to_string(),
             detection.variant.clone(),
             detection.conflict,
             serde_json::to_string(&detection.signals).unwrap_or_else(|_| "[]".into()),
@@ -924,8 +901,8 @@ pub fn reevaluate(conn: &Connection, session_id: &str) -> Result<(usize, usize),
         }
         conn.execute(
             "UPDATE agent_capture_signatures
-             SET detected_agent = ?3, detection_source = ?4, variant = ?5, conflict = ?6,
-                 signals_json = ?7, ruleset = ?8
+             SET detected_agent = ?3, variant = ?4, conflict = ?5,
+                 signals_json = ?6, ruleset = ?7
              WHERE session_id = ?1 AND signature = ?2",
             params![
                 session_id,
@@ -934,7 +911,6 @@ pub fn reevaluate(conn: &Connection, session_id: &str) -> Result<(usize, usize),
                 fresh.1,
                 fresh.2,
                 fresh.3,
-                fresh.4,
                 AGENT_DETECT_RULESET,
             ],
         )
@@ -947,7 +923,7 @@ pub fn reevaluate(conn: &Connection, session_id: &str) -> Result<(usize, usize),
 pub fn fixtures(conn: &Connection, session_id: &str) -> Result<Vec<serde_json::Value>, AppError> {
     let mut statement = conn
         .prepare(
-            "SELECT signature, app_type, path_template, path_agent_key, headers_json,
+            "SELECT signature, app_type, path_template, headers_json,
                     label, label_note, ruleset
              FROM agent_capture_signatures
              WHERE session_id = ?1 AND label IS NOT NULL
@@ -962,9 +938,8 @@ pub fn fixtures(conn: &Connection, session_id: &str) -> Result<Vec<serde_json::V
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })
         .map_err(db_error("export agent capture fixtures"))?
@@ -973,7 +948,7 @@ pub fn fixtures(conn: &Connection, session_id: &str) -> Result<Vec<serde_json::V
     Ok(rows
         .into_iter()
         .map(
-            |(signature, app_type, path, path_agent_key, headers_json, label, note, ruleset)| {
+            |(signature, app_type, path, headers_json, label, note, ruleset)| {
                 let headers: Vec<(String, String)> =
                     serde_json::from_str(&headers_json).unwrap_or_default();
                 let expected = AgentKey::parse(&label).map(AgentKey::as_str);
@@ -982,7 +957,6 @@ pub fn fixtures(conn: &Connection, session_id: &str) -> Result<Vec<serde_json::V
                     "ruleset": ruleset,
                     "appType": (!app_type.is_empty()).then_some(app_type),
                     "path": path,
-                    "pathAgentKey": (!path_agent_key.is_empty()).then_some(path_agent_key),
                     "headers": headers,
                     "expected": { "agent": expected },
                     "note": note,

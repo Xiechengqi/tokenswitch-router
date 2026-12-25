@@ -13,7 +13,7 @@ import {
   type ShareRouteTraffic,
 } from "@/lib/model-routing-traffic";
 import type { ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
-import { AGENT_DISPLAY_NAMES, modelRoutingErrorMessageKey } from "@/lib/model-routing";
+import { AGENT_DISPLAY_NAMES } from "@/lib/model-routing";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -64,10 +64,8 @@ function AttemptChip({ attempt, name, t }: { attempt: ModelRouteAttempt; name: s
 
 function TrafficPath({ event, names, t }: { event: ModelRouteTrafficEvent; names: Map<string, string>; t: T }) {
   if (!event.routeId) {
-    const agentError = event.errorCode === "user_model_route_agent_unknown"
-      ? modelRoutingErrorMessageKey(event.errorCode, { source: trafficAgentInfo(event).detectionSource }) : null;
     return <span className="text-xs text-muted-foreground">{event.errorCode === "user_model_route_not_configured" ? t("modelHub.traffic.noRule")
-      : agentError ? t(agentError) : event.errorCode || "—"}</span>;
+      : event.errorCode || "—"}</span>;
   }
   if (!event.attempts.length) {
     return <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
@@ -106,11 +104,6 @@ function TrafficResult({ event, now, t }: { event: ModelRouteTrafficEvent; now: 
   </span>;
 }
 
-const SOURCE_KEYS = {
-  path: "modelHub.agent.source.path", header: "modelHub.agent.source.header",
-  fingerprint: "modelHub.agent.source.fingerprint", none: "modelHub.agent.source.none",
-} as const satisfies Record<string, MessageKey>;
-
 /** Plan §7.2: who sent the request, how the Router knew, and which layer routed it. */
 export function TrafficAgent({ event, t }: { event: ModelRouteTrafficEvent; t: T }) {
   const info = trafficAgentInfo(event);
@@ -124,7 +117,7 @@ export function TrafficAgent({ event, t }: { event: ModelRouteTrafficEvent; t: T
     </span>;
   }
   if (!info.agentKey) return <span className="truncate text-xs text-slate-400">{t("modelHub.agent.traffic.unidentified")}</span>;
-  const source = t(SOURCE_KEYS[info.detectionSource]);
+  const source = t("modelHub.agent.source.fingerprint");
   if (info.observed) {
     return <span className="flex min-w-0 flex-col" title={t("modelHub.agent.traffic.observedHint")}>
       <span className="truncate text-xs text-slate-400">{name}</span>

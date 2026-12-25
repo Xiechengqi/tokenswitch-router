@@ -8,10 +8,15 @@ mod request_body;
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
 
 #[tokio::test]
-async fn unified_codex_catalog_keeps_agent_path_version_and_provider_bytes() {
+async fn unified_codex_catalog_keeps_version_and_provider_bytes() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let request = Request::builder()
-        .uri("/agent/codex/v1/models?client_version=0.170.0")
+        .uri("/v1/models?client_version=0.170.0")
+        .header("originator", "codex_cli_rs")
+        .header(
+            "user-agent",
+            "codex_cli_rs/0.172.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+        )
         .header("host", format!("api.{}", f.config.tunnel_domain))
         .header("authorization", format!("Bearer {}", f.token))
         .body(Body::empty())
@@ -132,9 +137,7 @@ impl QueueFixture {
                         .path_and_query()
                         .map(|value| value.as_str().to_string())
                         .unwrap_or_default();
-                    let declared = req
-                        .headers()
-                        .contains_key(crate::agent_detect::AGENT_HEADER);
+                    let declared = req.headers().contains_key("x-tokenswitch-agent");
                     seen.lock().unwrap().push((index, path, declared));
                     if req.method() == axum::http::Method::GET && req.uri().path() == "/v1/models" {
                         return ([("etag", "\"fixture\"")], CODEX_CATALOG_BODY).into_response();

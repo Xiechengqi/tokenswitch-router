@@ -2,7 +2,7 @@
 // executions. Everything shown is a fact the Router observed; nothing here
 // predicts where a future request will land.
 import type {
-  AgentDetectionSource, AgentKey, ModelRouteTrafficEvent, ModelRouteTrafficSnapshot, ModelRoutingApp,
+  AgentKey, ModelRouteTrafficEvent, ModelRouteTrafficSnapshot, ModelRoutingApp,
   ModelRoutingMatchedLayer,
 } from "@/lib/types";
 import { AGENT_KEYS, isAgentKey } from "@/lib/agent-detection";
@@ -114,7 +114,6 @@ export function routeShareTraffic(events: ModelRouteTrafficEvent[], routeId: str
 
 export type TrafficAgentInfo = {
   agentKey: AgentKey | null;
-  detectionSource: AgentDetectionSource;
   variant: string | null;
   conflict: boolean;
   matchedLayer: ModelRoutingMatchedLayer | null;
@@ -123,16 +122,13 @@ export type TrafficAgentInfo = {
   observed: boolean;
 };
 
-const DETECTION_SOURCES: readonly AgentDetectionSource[] = ["path", "header", "fingerprint", "none"];
 
 /** Older Routers omit the Agent fields and newer ones may add values this build
- * does not know: anything unexpected reads as null / false / "none". */
+ * does not know: anything unexpected reads as null / false. */
 export function trafficAgentInfo(event: ModelRouteTrafficEvent): TrafficAgentInfo {
-  const source = event.detectionSource;
   const layer = event.matchedLayer;
   return {
     agentKey: isAgentKey(event.agentKey) ? event.agentKey : null,
-    detectionSource: source && DETECTION_SOURCES.includes(source) ? source : "none",
     variant: typeof event.variant === "string" && event.variant ? event.variant : null,
     conflict: event.conflict === true,
     matchedLayer: layer === "agent" || layer === "default" ? layer : null,
@@ -142,10 +138,9 @@ export function trafficAgentInfo(event: ModelRouteTrafficEvent): TrafficAgentInf
   };
 }
 
-/** True when an Agent picked the routing layer (path, header, or a fingerprint in
- * `route` mode). Observed-only and conflicting detections do not count. */
+/** Only unambiguous fingerprints in route mode select an Agent layer. */
 export function trafficAgentRouted(info: TrafficAgentInfo) {
-  return !!info.agentKey && !info.observed && info.detectionSource !== "none";
+  return !!info.agentKey && !info.observed && !info.conflict;
 }
 
 /** Requests per Agent in the recent window, counting only ones the Agent routed. */

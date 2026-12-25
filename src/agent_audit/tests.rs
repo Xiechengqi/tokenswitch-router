@@ -1,7 +1,7 @@
 use super::redact::{self, HeaderClass};
 use super::store::{self, LabelUpdate, NewCapture, VerdictFilter};
 use super::*;
-use crate::agent_detect::{AgentDetection, AgentKey, DetectionSource};
+use crate::agent_detect::{AgentDetection, AgentKey};
 use crate::db::{Connection, params};
 use axum::http::{HeaderName, HeaderValue};
 use chrono::{Duration as ChronoDuration, TimeZone};
@@ -49,11 +49,6 @@ fn new_capture(max_signatures: i64) -> NewCapture {
 fn detection(agent: Option<AgentKey>) -> AgentDetection {
     AgentDetection {
         agent,
-        source: if agent.is_some() {
-            DetectionSource::Fingerprint
-        } else {
-            DetectionSource::None
-        },
         variant: None,
         conflict: false,
         signals: Vec::new(),
@@ -68,7 +63,6 @@ fn sample(session: &str, signature: &str, user: &str, agent: Option<AgentKey>) -
         app_type: "codex".into(),
         method: "POST".into(),
         path_template: "/v1/responses".into(),
-        path_agent_key: String::new(),
         query_names: Vec::new(),
         headers: vec![
             ("originator".into(), "codex_cli_rs".into()),
@@ -176,22 +170,21 @@ fn signature_is_stable_across_header_order_and_values_that_only_differ_in_shape(
         ("user-agent", "codex_cli_rs/0.172.0"),
     ]));
     assert_eq!(a, b);
-    let sign = |headers: &[(String, String)], path: &str, key: &str| {
-        redact::signature("codex", "POST", path, key, &[], headers)
+    let sign = |headers: &[(String, String)], path: &str| {
+        redact::signature("codex", "POST", path, &[], headers)
     };
-    let base = sign(&a.headers, "/v1/responses", "");
-    assert_eq!(base, sign(&b.headers, "/v1/responses", ""));
+    let base = sign(&a.headers, "/v1/responses");
+    assert_eq!(base, sign(&b.headers, "/v1/responses"));
     assert_eq!(base.len(), 64);
     assert!(
         base.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     );
-    assert_ne!(base, sign(&a.headers, "/v1/chat/completions", ""));
-    assert_ne!(base, sign(&a.headers, "/v1/responses", "codex"));
+    assert_ne!(base, sign(&a.headers, "/v1/chat/completions"));
     // Length prefixes keep field boundaries apart.
     assert_ne!(
-        redact::signature("ab", "c", "", "", &[], &[]),
-        redact::signature("a", "bc", "", "", &[], &[])
+        redact::signature("ab", "c", "", &[], &[]),
+        redact::signature("a", "bc", "", &[], &[])
     );
 }
 
@@ -212,11 +205,12 @@ fn capture_filter_accepts_by_detection() {
     let none = detection(None);
     let conflict = AgentDetection {
         conflict: true,
-        ..identified.clone()
+        ..none.clone()
     };
     assert!(CaptureFilter::All.accepts(&identified));
     assert!(!CaptureFilter::Unidentified.accepts(&identified));
     assert!(CaptureFilter::Unidentified.accepts(&none));
+    assert!(!CaptureFilter::Unidentified.accepts(&conflict));
     assert!(CaptureFilter::UnidentifiedOrConflict.accepts(&conflict));
     assert!(!CaptureFilter::UnidentifiedOrConflict.accepts(&identified));
     for filter in [
@@ -253,7 +247,6 @@ fn observe(runtime: &AgentAuditRuntime, user: &str, agent: Option<AgentKey>, ua:
         app_type: Some("codex"),
         method: "POST",
         path_template: "/v1/responses",
-        path_agent_key: None,
         query: Some("a=1"),
         headers: &headers,
         detection: &detection(agent),
@@ -556,7 +549,7 @@ fn labels_use_revisions_and_drive_verdict_filters_and_export() {
         assert_eq!(case["expected"]["agent"], "opencode");
         assert_eq!(case["appType"], "codex");
         assert_eq!(case["path"], "/v1/responses");
-        assert!(case["pathAgentKey"].is_null());
+        assert!(case.get("pathAgentKey").is_none());
         assert!(case["headers"].is_array());
     }
 }
@@ -582,16 +575,12 @@ fn reevaluate_rewrites_stale_detection_with_current_rules() {
     assert_eq!((evaluated, changed), (1, 1));
     let view = store::signature_view(&conn, id, &sig(1)).unwrap().unwrap();
     assert_eq!(view.detected_agent.as_deref(), Some("codex"));
-    assert_eq!(view.detection_source, "fingerprint");
     assert_eq!(view.variant.as_deref(), Some("codex_cli_rs"));
     assert_eq!(store::reevaluate(&conn, id).unwrap(), (1, 0));
 
     // Re-evaluating a redacted sample gives the same answer as the live path.
-    let evaluated = store::evaluate_sample("codex", "/v1/responses", "", &view.headers);
+    let evaluated = store::evaluate_sample("codex", "/v1/responses", &view.headers);
     assert_eq!(evaluated.agent, Some(AgentKey::Codex));
-    // An unknown declared key in a sample counts as unidentified.
-    let unknown = store::evaluate_sample("codex", "/v1/responses", "cursor", &[]);
-    assert_eq!(unknown, AgentDetection::none());
 }
 
 #[test]

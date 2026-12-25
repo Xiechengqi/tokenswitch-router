@@ -12,7 +12,6 @@ import type {
   UserModelRoutingShareCapability,
 } from "@/lib/types";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS, isAgentKey } from "@/lib/agent-detection";
-import { agentPathBase } from "@/lib/agent-access";
 import { shellQuote } from "@/lib/share-model-probe";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import type { Announcements } from "@dnd-kit/core";
@@ -385,7 +384,7 @@ export function buildUnifiedModelCurl(
   route?: Pick<UserModelRouteInput, "appType" | "requestedModel">,
   agent?: AgentKey | null,
 ) {
-  const baseUrl = agent ? agentPathBase(baseUrlValue, agent) : baseUrlValue.replace(/\/+$/, "");
+  const baseUrl = baseUrlValue.replace(/\/+$/, "");
   const apiKey = token || "<YOUR_API_KEY>";
   // A wildcard route has no callable model name of its own — it forwards
   // whatever the client asks for — so the sample stays a placeholder.
@@ -1087,8 +1086,6 @@ export function modelRoutingErrorMessageKey(
   code: string | null | undefined, details?: Record<string, unknown> | null,
 ): MessageKey | null {
   switch (code) {
-    case "user_model_route_agent_unknown":
-      return details?.source === "header" ? "modelHub.agent.error.agentUnknownHeader" : "modelHub.agent.error.agentUnknownPath";
     case "user_model_route_not_configured":
       return details?.strict === true ? "modelHub.agent.error.layerNotConfigured" : null;
     case "model_routing_agent_invalid":

@@ -3,7 +3,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -20,16 +19,14 @@
     ],
     "expected": {
       "agent": "agy",
-      "source": "fingerprint",
       "variant": "gateway"
     },
-    "note": "gateway openai wire protocol, base <entry>/agent/agy"
+    "note": "gateway openai wire protocol, base <entry>"
   },
   {
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "gemini",
     "path": "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -42,7 +39,6 @@
     ],
     "expected": {
       "agent": "agy",
-      "source": "fingerprint",
       "variant": "gateway"
     },
     "note": "gateway genai wire protocol"
@@ -51,7 +47,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "gemini",
     "path": "/v1beta/models?pageSize=1000",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -60,7 +55,6 @@
     ],
     "expected": {
       "agent": "agy",
-      "source": "fingerprint",
       "variant": "gateway"
     },
     "note": "genai model discovery"
@@ -69,7 +63,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "codex",
     "path": "/v1/models",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -78,7 +71,6 @@
     ],
     "expected": {
       "agent": "agy",
-      "source": "fingerprint",
       "variant": "gateway"
     },
     "note": "openai model discovery"
@@ -87,7 +79,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "gemini",
     "path": "/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -96,7 +87,6 @@
     ],
     "expected": {
       "agent": "agy",
-      "source": "fingerprint",
       "variant": "gemini_api_key"
     },
     "note": "Gemini API key mode; path and UA still to confirm with capture samples (plan §8)"
@@ -105,7 +95,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -121,7 +110,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "gemini",
     "path": "/v1beta/models/gemini-3-pro:streamGenerateContent",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -137,7 +125,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -157,7 +144,6 @@
     "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -168,26 +154,5 @@
       "agent": null
     },
     "note": "no auth_method"
-  },
-  {
-    "source": "agy 1.5.20 binary (codeassistclient.userAgent, buildGatewayHTTPRequest, fetchGatewayDiscoveredModels)",
-    "appType": "gemini",
-    "path": "/v1beta/models/gemini-3-pro:streamGenerateContent",
-    "pathAgentKey": "agy",
-    "headers": [
-      [
-        "user-agent",
-        "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; auth_method=gateway)"
-      ],
-      [
-        "x-tokenswitch-agent",
-        "agy"
-      ]
-    ],
-    "expected": {
-      "agent": "agy",
-      "source": "path"
-    },
-    "note": "path prefix plus gateway declaration header"
   }
 ]

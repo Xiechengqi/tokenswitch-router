@@ -101,7 +101,7 @@ export function matchesVerdictFilter(
     case "conflict":
       return signature.conflict === true;
     case "unidentified":
-      return (signature.detectedAgent ?? null) === null;
+      return !signature.conflict && signature.detectedAgent == null;
   }
 }
 
@@ -192,16 +192,13 @@ export function unidentifiedShare(counters: Pick<AgentDetectionCounters, "total"
   return Math.min(1, Math.max(0, counters.unidentified / counters.total));
 }
 
-export type AgentCounterRow = { agentKey: AgentKey; path: number; header: number; fingerprint: number; total: number };
+export type AgentCounterRow = { agentKey: AgentKey; detected: number };
 
-/** Always six rows in the fixed Agent order, zero-filled for Agents the server omitted. */
+/** Rows in the fixed Agent order, zero-filled for Agents the server omitted. */
 export function agentCounterRows(counters: Pick<AgentDetectionCounters, "byAgent"> | null | undefined): AgentCounterRow[] {
   return AGENT_KEYS.map((agentKey) => {
     const entry = counters?.byAgent?.find((item) => item.agentKey === agentKey);
-    const path = Math.max(0, entry?.path ?? 0);
-    const header = Math.max(0, entry?.header ?? 0);
-    const fingerprint = Math.max(0, entry?.fingerprint ?? 0);
-    return { agentKey, path, header, fingerprint, total: path + header + fingerprint };
+    return { agentKey, detected: Math.max(0, entry?.detected ?? 0) };
   });
 }
 

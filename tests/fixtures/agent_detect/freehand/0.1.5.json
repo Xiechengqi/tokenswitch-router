@@ -24,7 +24,6 @@
     ],
     "expected": {
       "agent": "freehand",
-      "source": "fingerprint",
       "variant": "responses",
       "conflict": false
     }
@@ -98,7 +97,6 @@
     ],
     "expected": {
       "agent": "freehand",
-      "source": "fingerprint",
       "variant": "chat",
       "conflict": false
     }
@@ -149,23 +147,6 @@
     "expected": {
       "agent": "freehand",
       "variant": "models"
-    }
-  },
-  {
-    "source": "Derived guard case from FreeHand 0.1.5",
-    "note": "explicit path prefix still wins",
-    "appType": "codex",
-    "path": "/v1/responses",
-    "pathAgentKey": "freehand",
-    "headers": [
-      [
-        "user-agent",
-        "curl/8.5.0"
-      ]
-    ],
-    "expected": {
-      "agent": "freehand",
-      "source": "path"
     }
   },
   {

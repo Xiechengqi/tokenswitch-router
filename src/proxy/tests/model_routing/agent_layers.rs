@@ -1,6 +1,4 @@
-//! Agent layers on the unified entry point (docs/history/model-hub-agent-routing-plan.md
-//! §5): the `/agent/<key>` prefix, the declaration header, fingerprint routing,
-//! unknown keys and the no-fallback 404.
+//! Fingerprint routing on the unified entry point.
 use super::*;
 use crate::models::UserModelRoutingAgentLayerInput;
 
@@ -48,13 +46,6 @@ impl QueueFixture {
         f
     }
 
-    async fn send(&self, uri: &str, agent_header: Option<&str>) -> Response {
-        let headers: Vec<(&str, &str)> = agent_header
-            .map(|agent| vec![(crate::agent_detect::AGENT_HEADER, agent)])
-            .unwrap_or_default();
-        self.send_with_headers(uri, &headers).await
-    }
-
     async fn send_with_headers(&self, uri: &str, extra: &[(&str, &str)]) -> Response {
         let mut builder = Request::builder()
             .method("POST")
@@ -89,54 +80,37 @@ async fn error_json(response: Response) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn agent_path_prefix_picks_the_layer_and_is_stripped_before_forwarding() {
+async fn retired_declarations_cannot_select_a_layer_or_reach_a_share() {
     let f = QueueFixture::with_agent_layers().await;
-    let response = f.send("/agent/codex/v1/responses?trace=1", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    // The upstream sees the plain path with the query kept.
+    let path = "/v1/responses";
+    let res = f.send_with_headers("/agent/codex/v1/responses", &[]).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(f.take_seen().is_empty());
+    for key in ["codex", "unknown"] {
+        let res = f
+            .send_with_headers(path, &[("x-tokenswitch-agent", key)])
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(f.take_seen(), vec![(1, path.into(), false)]);
+    }
+    let res = f
+        .send_with_headers(
+            "/v1/responses?trace=1",
+            &[
+                ("originator", "codex_cli_rs"),
+                (
+                    "user-agent",
+                    "codex_cli_rs/0.172.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+                ),
+                ("x-tokenswitch-agent", "pi"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
         f.take_seen(),
-        vec![(0, "/v1/responses?trace=1".to_string(), false)]
+        vec![(0, "/v1/responses?trace=1".into(), false)]
     );
-    // Key matching is case-insensitive.
-    let response = f.send("/agent/CODEX/v1/responses", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(f.take_seen(), vec![(0, "/v1/responses".to_string(), false)]);
-}
-
-#[tokio::test]
-async fn agent_declaration_header_routes_and_never_reaches_the_upstream() {
-    let f = QueueFixture::with_agent_layers().await;
-    let response = f.send("/v1/responses", Some("codex")).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(f.take_seen(), vec![(0, "/v1/responses".to_string(), false)]);
-    // No declaration and no fingerprint: the default layer.
-    let response = f.send("/v1/responses", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(f.take_seen(), vec![(1, "/v1/responses".to_string(), false)]);
-    // A layer with no rules inherits the default layer.
-    let response = f.send("/agent/agy/v1/responses", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(f.take_seen(), vec![(1, "/v1/responses".to_string(), false)]);
-}
-
-#[tokio::test]
-async fn unknown_agent_keys_fail_before_any_forward() {
-    let f = QueueFixture::with_agent_layers().await;
-    let (status, json) = error_json(f.send("/agent/cursor/v1/responses", None).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["code"], "user_model_route_agent_unknown");
-    assert_eq!(json["details"]["agentKey"], "cursor");
-    assert_eq!(json["details"]["source"], "path");
-
-    let (status, json) = error_json(f.send("/v1/responses", Some("cursor")).await).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json["code"], "user_model_route_agent_unknown");
-    assert_eq!(json["details"]["agentKey"], "cursor");
-    assert_eq!(json["details"]["source"], "header");
-
-    assert!(f.take_seen().is_empty());
-    assert_eq!(f.counts(), vec![0; 6]);
 }
 
 /// A pi CLI pointed straight at `<entry>/v1` carries no declaration; its
@@ -173,7 +147,17 @@ async fn agent_layer_with_rules_never_falls_back_to_the_default_layer() {
     let f = QueueFixture::with_agent_layers().await;
     // Grok has a codex rule, just not for this model: the default `*` is not
     // consulted.
-    let (status, json) = error_json(f.send("/agent/grok/v1/responses", None).await).await;
+    let (status, json) = error_json(
+        f.send_with_headers(
+            "/v1/responses",
+            &[
+                ("x-grok-client-identifier", "grok-shell"),
+                ("user-agent", "grok-shell/0.1.0 (linux; x86_64)"),
+            ],
+        )
+        .await,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(json["code"], "user_model_route_not_configured");
     assert_eq!(json["details"]["agentKey"], "grok");
@@ -184,7 +168,7 @@ async fn agent_layer_with_rules_never_falls_back_to_the_default_layer() {
 }
 
 /// Chat fingerprints observed with CodeBuddy CLI 2.191.3 and WorkBuddy 5.13.1.
-/// Exercise catalog lookup, inference, explicit overrides and the test curl.
+/// Exercise catalog lookup, inference, retired header rejection and the test curl.
 #[tokio::test]
 async fn buddy_agent_layers_route_catalog_and_chat_to_the_same_share() {
     use crate::agent_detect::AgentKey;
@@ -228,23 +212,17 @@ async fn buddy_agent_layers_route_catalog_and_chat_to_the_same_share() {
         assert!(probe.body.contains("messages"));
         assert!(
             unified_model_test_curl("https://example.test/", &probe)
-                .contains(&format!("/agent/{agent}{chat}"))
+                .contains(&format!("https://example.test{chat}"))
         );
     }
     let ua = ("user-agent", "CLI/2.191.3 CodeBuddy/2.191.3");
-    let other = (crate::agent_detect::AGENT_HEADER, "workbuddy");
+    let other = ("x-tokenswitch-agent", "workbuddy");
     f.send_with_headers(chat, &[ua, other]).await;
-    f.send_with_headers("/agent/codebuddy/v1/chat/completions", &[other])
-        .await;
     f.send_with_headers(chat, &[("user-agent", "CLI/2.191.3")])
         .await;
     assert_eq!(
         f.take_seen(),
-        vec![
-            (5, chat.into(), false),
-            (4, chat.into(), false),
-            (1, chat.into(), false)
-        ]
+        vec![(4, chat.into(), false), (1, chat.into(), false)]
     );
 }
 
@@ -283,10 +261,6 @@ async fn freehand_agent_layer_routes_openai_compatible_calls() {
     for (path, extra) in [
         ("/v1/responses", vec![ua, session]),
         ("/v1/chat/completions", vec![ua]),
-        (
-            "/agent/freehand/v1/responses",
-            vec![("user-agent", "curl/8.5.0")],
-        ),
         ("/v1/responses", vec![("user-agent", "freehand")]),
     ] {
         let response = f.send_with_headers(path, &extra).await;
@@ -312,7 +286,6 @@ async fn freehand_agent_layer_routes_openai_compatible_calls() {
         vec![
             (3, "/v1/responses".into(), false),
             (3, "/v1/chat/completions".into(), false),
-            (3, "/v1/responses".into(), false),
             (1, "/v1/responses".into(), false),
             (3, "/v1/models".into(), false),
         ]
@@ -324,6 +297,6 @@ async fn freehand_agent_layer_routes_openai_compatible_calls() {
     assert_eq!(probe.path, "/v1/responses");
     assert!(
         unified_model_test_curl("https://example.test/", &probe)
-            .contains("/agent/freehand/v1/responses")
+            .contains("https://example.test/v1/responses")
     );
 }

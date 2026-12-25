@@ -183,7 +183,6 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   noVersionPi: "modelHub.agent.access.note.noVersionPi",
   v1beta: "modelHub.agent.access.note.v1beta",
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
-  agyGeminiSettings: "modelHub.agent.access.note.agyGeminiSettings",
 };
 
 /** Copyable configs that send this Agent's requests to its layer (plan §8). */
@@ -217,9 +216,6 @@ function AccessSnippet({ snippet, onCopy, t }: { snippet: AgentAccessSnippet; on
     <li className="grid min-w-0 gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-sm font-semibold tracking-[-0.01em] text-slate-900">{snippet.variant}</span>
-        <span className={cn("text-xs", snippet.form === "path" ? "text-sky-700" : "text-slate-500")}>
-          {t(snippet.form === "path" ? "modelHub.agent.access.form.path" : "modelHub.agent.access.form.header")}
-        </span>
         <span className="min-w-0 flex-1 truncate text-xs text-slate-400">{snippet.file || t("modelHub.agent.access.shell")}</span>
         <Button size="sm" variant="outline" className="h-9 shrink-0" onClick={() => onCopy(snippet.code)}
           aria-label={t("modelHub.agent.access.copy", { variant: snippet.variant })}>

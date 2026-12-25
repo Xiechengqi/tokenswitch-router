@@ -70,7 +70,7 @@ async fn released_codex_cli_selects_models_through_wildcard_and_mixed_routes() {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let base = format!("http://{}/agent/codex/v1", listener.local_addr().unwrap());
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let router = axum::Router::new()
         .fallback(user_model_proxy_handler)
         .with_state(fixture.state.clone());

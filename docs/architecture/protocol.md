@@ -863,7 +863,7 @@ Server 通过签名接口 `POST /v1/share-request-logs/batch-sync` 上送同一 
 - Router 按 `requestId` 合并代理观测、签名 Share 日志和 Gateway 观测。终态优先于处理中，低版本重放不能覆盖较新的终态。代理亲自中止请求的超时、传输或协议故障会保留，即使 Server 随后记录到下游断开。
 - `share_request_logs` 接受相同或更高的 `usageRevision`，同版本的 pending 重放不会覆盖已有签名终态。
 - 旧 Server 未发送这些字段时，Router 按 `usageState=observed`、`usageRevision=0` 兼容；新 Server 必须发送明确状态。
-- `agentKey`（`claude-code` / `codex` / `grok` / `agy` / `opencode` / `pi`）只由 Router 写入：统一入口沿用 9.2 的 Agent 识别结果（Owner 模式为 `off` 时只认显式声明，见 9.6），直连 Share 的请求按同一规则（不含路径前缀）尽力识别。它只用于首页地图 ticker 和请求日志展示，不参与选路、计费或容量统计（这些仍读应用族 `requestAgent`）。Server 上送的同名字段被忽略；识别不出时省略，前端不显示图标。
+- `agentKey` 只由 Router 写入：统一入口沿用 9.2 的 Agent 识别结果（Owner 模式为 `off` 时跳过检测，见 9.6），直连 Share 的请求按同一指纹规则尽力识别。它只用于首页地图 ticker 和请求日志展示，不参与选路、计费或容量统计（这些仍读应用族 `requestAgent`）。Server 上送的同名字段被忽略；识别不出时省略，前端不显示图标。
 - Dashboard（`GET /v1/dashboard`）返回的请求日志和 `recentRequestEvents` 中，`userEmail` 只对管理员、该 Share 的管理者和请求者本人保留原值，其余访客（含匿名）看到 `r***r@example.com` 形式的掩码；`sessionId` 规则不变。
 - `GET /v1/dashboard/my-requests`（须登录，否则 401；`no-store`）返回 `{recentRequestEvents}`：当前账号作为请求者的最近 100 条 AI 请求，结构同上，按请求 ID 合并已落盘日志（`user_email` 等于账号邮箱，不含健康检查）与内存中的实时事件（带本人邮箱，或已落盘为本人的请求）。首页地图的「只看我的请求」开关（仅登录可见，按账号记在浏览器）打开时随 Dashboard 刷新调用它（至多每 10 秒一次，失败时保留上次结果并提示），请求列表、飞线、国家圆点的脉冲和左上角的 in-flight 数都只算当前账号；其余统计、热度和国家面板仍是整个 Router。地图收起后的摘要栏没有该开关，始终显示整个 Router。经 Client gateway 转发的请求在进行中尚无请求者身份，写入日志后才出现在该视图，因此不计入飞线和 in-flight 数。
 - `not_applicable` 不代表 token 为零；Image/Video 卡片不得渲染 token grid。`GET /v1/shares/:id/request-logs?requestKind=text|image|video` 在分页前过滤，并排除 `isHealthCheck=true` 记录。Dashboard 侧边栏按 Tab 读取同一接口，每个 Tab 只显示最近 10 条：文字 Tab 固定显示，图片和视频 Tab 仅在保留期内的日志中有过该类请求（含生图连接测试，不含健康检查和未调用的生图工具）时出现，以 `limit=1` 各查一次判断；Image Tab 可用同一个 canonical `requestId` 关联旧图片结果表中的受控预览 URL。
@@ -1016,15 +1016,11 @@ Share 直连 Host 的公开模型 API 与模型列表也提供无 Cookie 的 Bea
 - 模型名可选或根本不存在的端点（`multipart` 音频与图像编辑、`model` 可省略的审核端点）不收录。强行收录只会把直连能成功的请求变成统一入口的 400，反而扩大而非缩小两个入口的差距；
 - Share 的 Web 路径与 `/_share-router/**` 控制面**永不**收录。它们不是推理端点，且统一 Host 是纯 API Key 入口，不得从这里暴露控制面。
 
-**Agent 识别**——鉴权通过后、选路前，Router 按以下顺序确定请求所属的 Agent（规则与依据见 `docs/history/model-hub-agent-routing-plan.md` §4）：
-
-1. 路径前缀 `/agent/<agentKey>/…`：Router 在记录和转发前剥除该前缀（查询串保留），其余路径按上表白名单处理。`agentKey` 不区分大小写；格式合法但不是已知 Agent 时返回 `404 user_model_route_agent_unknown`。
-2. 声明头 `x-tokenswitch-agent: <agentKey>`：未知值返回 `400 user_model_route_agent_unknown`。前缀与声明头不一致时以前缀为准并标记冲突。该头在转发给 Share 前移除。
-3. 请求内置特征（指纹）：只读取白名单请求头，Owner 模式为 `off` 时跳过。两条规则同时命中视为冲突，结果为未识别。
+**Agent 识别**只使用客户端原生指纹。鉴权通过后，Router 根据协议、路径模板、允许读取的请求头值及其他头的存在性进行匹配。多条规则同时命中时标记冲突，Agent 为空。无匹配或冲突的请求使用默认层。
 
 已知 `agentKey` 为 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi`、`codebuddy`、`workbuddy`、`freehand`。后三个的指纹与接入方式见 `docs/architecture/agent-routing.md`；其中 FreeHand 只有 OpenAI 兼容请求（Responses、Chat Completions、模型列表）能按指纹识别。
 
-前缀与声明头总是参与选层；指纹只有在 Owner 模式为 `route` 时才参与选层，`observe` 模式只记录到实时路径（`observed: true`），不改变选路。
+Owner 模式为 `route` 时，唯一匹配的指纹选择对应 Agent 层。`observe` 只记录识别结果，识别成功时实时路径显示 `observed: true`。`off` 跳过检测。后两种模式均走默认层。管理接口的规则测试可选择目标层，生成的 curl 只请求标准网关入口。
 
 Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested model)` 在单次查询内取唯一目标。先按协议选层，层规则是固定的，没有开关：
 
@@ -1059,7 +1055,7 @@ Router 先从协议路径确定 App，再用 `(user_id, agent, app, requested mo
 
 **透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，按第 8.4 节读取目标 Share 的真实目录，并应用 Router 模型限制。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
-Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `models[].slug` 选择模型。生成的连接配置显式指定与推理同源、同 Agent 路径的 `model_catalog_url`，例如 `https://<统一入口>/agent/codex/v1/models`。连接示例使用 `web_search = "disabled"`，纯文本 Share 可直接完成 CLI 请求。需要托管搜索时，可在 Share 已授权该能力后启用。单通配可获得绑定 Share 按策略发布的菜单。直连 Share 的地址为 `https://<Share 主机>/v1/models`。省略版本的 OpenAI SDK 请求仍读取 `data[].id`。
+Codex CLI 在模型目录 URL 上追加非空的 `client_version`，通过 `models[].slug` 选择模型。生成的连接配置显式指定与推理同源、同协议路径的 `model_catalog_url`，例如 `https://<统一入口>/v1/models`。连接示例使用 `web_search = "disabled"`，纯文本 Share 可直接完成 CLI 请求。需要托管搜索时，可在 Share 已授权该能力后启用。单通配可获得绑定 Share 按策略发布的菜单。直连 Share 的地址为 `https://<Share 主机>/v1/models`。省略版本的 OpenAI SDK 请求仍读取 `data[].id`。
 
 **合成模式**——其余所有情况（存在精确路由，或没有 `*` 路由，或 `*` 目标未通过实时校验）。此时没有任何单一上游能代表这个入口，Router 使用供应商兼容 envelope，按下列规则枚举并去重后按名称升序：
 
@@ -1092,8 +1088,6 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 503 | `user_model_route_request_body_memory_budget_exhausted` / `user_model_route_request_body_decode_capacity_exhausted` / `user_model_route_request_body_decode_timeout` | Router 入口资源不足或解压超过预算，附 `Retry-After: 1`；不得归因 Share、切账号或触发其熔断 |
 | 422 | `user_model_route_model_required` | 无法取得非空 requested model |
 | 400 | `user_model_route_model_pattern_unsupported` | 配置的模型名含 `*` 但不等于 `*`；Router 不支持模式匹配 |
-| 404 | `user_model_route_agent_unknown` | 路径前缀 `/agent/<key>` 的 key 不是已知 Agent；`details` 为 `{agentKey, source: "path"}` |
-| 400 | `user_model_route_agent_unknown` | 声明头 `x-tokenswitch-agent` 的值不是已知 Agent；`details` 为 `{agentKey, source: "header"}` |
 | 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true） |
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
@@ -1141,7 +1135,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 
 - `sequence`：与 `routeRecentResults` 共用同一个请求序号。
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
-- Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`detectionSource`（`path` / `header` / `fingerprint` / `none`）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
+- Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
 - 进度：`startedAt`、`phase`，以及最终 `statusCode`、`errorCode`。
 - 落点：`targetShareId`、`position`、`continuedSearch`，以及 `attempts`（与 `/test` saved_route 结构相同，最多 6 项）。
 - 耗时：`headersMs`（到最终响应头）、`durationMs`（到正文结束）。
@@ -1168,7 +1162,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 
 以下接口只接受 Router 管理员（Owner）Session，响应带 `Cache-Control: private, no-store`，设计见 `docs/history/model-hub-agent-routing-plan.md` §4.6、§10。
 
-- `GET /v1/admin/agent-detection` 返回 `{mode, version, updatedBy, updatedAt, ruleset, counters, activeCapture}`。`counters` 是本实例自启动以来按 Agent 与识别来源分组的计数，只在内存中，重启清零。`PUT` body `{mode, expectedVersion}`；版本不符返回 `409 agent_detection_version_conflict`，未知模式返回 `400 agent_detection_mode_invalid`。模式变更由各实例定期重新加载。
+- `GET /v1/admin/agent-detection` 返回 `{mode, version, updatedBy, updatedAt, ruleset, counters, activeCapture}`。`counters` 是本实例自启动以来的计数，`byAgent` 各项为 `{agentKey, detected}`，各 Agent 命中数之和加上 `unidentified` 和 `conflicts` 等于 `total`，只在内存中，重启清零。`PUT` body `{mode, expectedVersion}`；版本不符返回 `409 agent_detection_version_conflict`，未知模式返回 `400 agent_detection_mode_invalid`。模式变更由各实例定期重新加载。
 - 采集会话：`GET/POST /v1/admin/agent-detection/captures`、`POST …/captures/{id}/stop`、`DELETE …/captures/{id}`。同一时间至多一个进行中的会话（`409 agent_capture_active`）；会话按时长（15–1440 分钟）、签名上限（100–5000）或手动停止结束；进行中不可删除（`409 agent_capture_still_active`）。
 - 签名与打标：`GET …/captures/{id}/signatures?verdict=&agent=&offset=&limit=`、`PUT …/signatures/{signature}/label`、`POST …/captures/{id}/labels`（批量，全部成功或全部失败）。标签带乐观版本，冲突返回 `409 agent_capture_label_conflict`。`POST …/reevaluate` 用当前规则集重算已存样本；`GET …/fixtures` 按 `tests/fixtures/agent_detect/` 格式导出已打标样本。
 

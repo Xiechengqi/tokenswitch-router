@@ -59,7 +59,7 @@ impl CaptureFilter {
     pub fn accepts(self, detection: &AgentDetection) -> bool {
         match self {
             CaptureFilter::All => true,
-            CaptureFilter::Unidentified => detection.agent.is_none(),
+            CaptureFilter::Unidentified => detection.agent.is_none() && !detection.conflict,
             CaptureFilter::UnidentifiedOrConflict => {
                 detection.agent.is_none() || detection.conflict
             }
@@ -110,7 +110,6 @@ pub struct CaptureSample {
     pub app_type: String,
     pub method: String,
     pub path_template: String,
-    pub path_agent_key: String,
     pub query_names: Vec<String>,
     pub headers: Vec<(String, String)>,
     pub truncated: bool,
@@ -124,7 +123,6 @@ pub struct ObservedRequest<'a> {
     pub app_type: Option<&'a str>,
     pub method: &'a str,
     pub path_template: &'a str,
-    pub path_agent_key: Option<&'a str>,
     pub query: Option<&'a str>,
     pub headers: &'a HeaderMap,
     pub detection: &'a AgentDetection,
@@ -210,12 +208,10 @@ impl AgentAuditRuntime {
         let redacted = redact::redact_headers(request.headers);
         let query_names = redact::query_names(request.query);
         let app_type = request.app_type.unwrap_or("");
-        let path_agent_key = request.path_agent_key.unwrap_or("");
         let signature = redact::signature(
             app_type,
             request.method,
             request.path_template,
-            path_agent_key,
             &query_names,
             &redacted.headers,
         );
@@ -241,7 +237,6 @@ impl AgentAuditRuntime {
             app_type: app_type.to_string(),
             method: crate::agent_detect::truncate(request.method, 16),
             path_template: crate::agent_detect::truncate(request.path_template, 256),
-            path_agent_key: path_agent_key.to_string(),
             query_names,
             headers: redacted.headers,
             truncated: redacted.truncated,

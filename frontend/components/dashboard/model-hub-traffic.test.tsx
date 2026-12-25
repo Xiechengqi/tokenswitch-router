@@ -62,20 +62,20 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(!plain.includes(t("modelHub.agent.traffic.unidentified")), "no Agent column by default");
     assert.doesNotMatch(plain, /role="note"/, "no capture notice by default");
     const agentEvents: ModelRouteTrafficEvent[] = [
-      { ...events[0], agentKey: "codex", detectionSource: "path", matchedLayer: "default", inherited: true },
+      { ...events[0], agentKey: "codex", matchedLayer: "default", inherited: true },
       ...events.slice(1),
     ];
     const layered = renderToStaticMarkup(<ModelHubTraffic events={agentEvents} app="codex" shares={shares} status="ready" locale={locale} t={t} showAgent />);
     assert.ok(layered.includes("Codex"));
-    assert.ok(layered.includes(t("modelHub.agent.source.path")));
+    assert.ok(layered.includes(t("modelHub.agent.source.fingerprint")));
     assert.ok(layered.includes(t("modelHub.agent.traffic.layerInherited")));
     assert.ok(layered.includes(t("modelHub.agent.traffic.unidentified")), "old events without Agent fields read as unidentified");
 
-    const observed = renderToStaticMarkup(<TrafficAgent event={{ ...events[1], agentKey: "grok", detectionSource: "fingerprint", observed: true }} t={t} />);
+    const observed = renderToStaticMarkup(<TrafficAgent event={{ ...events[1], agentKey: "grok", observed: true }} t={t} />);
     assert.ok(observed.includes("Grok"));
     assert.ok(observed.includes(t("modelHub.agent.traffic.observed")));
     assert.ok(!observed.includes(t("modelHub.agent.traffic.layerAgent")), "observe-only never claims the Agent layer");
-    const conflict = renderToStaticMarkup(<TrafficAgent event={{ ...events[1], agentKey: null, detectionSource: "fingerprint", conflict: true }} t={t} />);
+    const conflict = renderToStaticMarkup(<TrafficAgent event={{ ...events[1], agentKey: null, conflict: true }} t={t} />);
     assert.ok(conflict.includes(t("modelHub.agent.traffic.conflict")));
     assert.ok(conflict.includes(t("modelHub.agent.traffic.conflictHint")));
   });

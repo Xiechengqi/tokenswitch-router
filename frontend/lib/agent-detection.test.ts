@@ -50,9 +50,10 @@ test("verdict filters: mismatch is misdetected plus missed; conflict and unident
   assert.equal(matchesVerdictFilter(sig("codex", "grok"), "mismatch"), true);
   assert.equal(matchesVerdictFilter(sig("codex", null), "mismatch"), true);
   assert.equal(matchesVerdictFilter(sig("codex", "codex"), "mismatch"), false);
-  assert.equal(matchesVerdictFilter(sig(null, "codex", true), "conflict"), true);
+  assert.equal(matchesVerdictFilter(sig(null, null, true), "conflict"), true);
   assert.equal(matchesVerdictFilter(sig(null, "codex", false), "conflict"), false);
   assert.equal(matchesVerdictFilter(sig("codex", null), "unidentified"), true);
+  assert.equal(matchesVerdictFilter(sig("codex", null, true), "unidentified"), false);
   assert.equal(matchesVerdictFilter(sig("codex", "codex"), "unidentified"), false);
   assert.equal(matchesVerdictFilter(sig(null, null), "pending"), true);
   assert.equal(matchesVerdictFilter(sig("codex", "grok"), "all"), true);
@@ -65,11 +66,11 @@ test("verdict filters: mismatch is misdetected plus missed; conflict and unident
 test("signatureCounts and adjustSignatureCounts stay consistent", () => {
   const list = [sig(null, "codex"), sig("codex", "codex"), sig("codex", null, true), sig("pi", "grok")];
   const counts = signatureCounts(list);
-  assert.deepEqual(counts, { all: 4, pending: 1, match: 1, mismatch: 2, conflict: 1, unidentified: 1 });
+  assert.deepEqual(counts, { all: 4, pending: 1, match: 1, mismatch: 2, conflict: 1, unidentified: 0 });
 
   // Labelling the pending codex row as codex moves it from pending to match.
   const adjusted = adjustSignatureCounts(counts, list[0], sig("codex", "codex"));
-  assert.deepEqual(adjusted, { all: 4, pending: 0, match: 2, mismatch: 2, conflict: 1, unidentified: 1 });
+  assert.deepEqual(adjusted, { all: 4, pending: 0, match: 2, mismatch: 2, conflict: 1, unidentified: 0 });
 
   // Never goes below zero, even when the server counts were stale.
   const clamped = adjustSignatureCounts(emptySignatureCounts(), sig(null, null), sig("codex", null));
@@ -200,11 +201,11 @@ test("unidentifiedShare and agentCounterRows", () => {
   assert.equal(unidentifiedShare({ total: 200, unidentified: 50 }), 0.25);
   assert.equal(unidentifiedShare({ total: 10, unidentified: 20 }), 1);
 
-  const rows = agentCounterRows({ byAgent: [{ agentKey: "codex", path: 1, header: 2, fingerprint: 3 }] });
+  const rows = agentCounterRows({ byAgent: [{ agentKey: "codex", detected: 3 }] });
   assert.equal(rows.length, 9);
   assert.deepEqual(rows.map((row) => row.agentKey), ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy", "freehand"]);
-  assert.deepEqual(rows[1], { agentKey: "codex", path: 1, header: 2, fingerprint: 3, total: 6 });
-  assert.equal(rows[0].total, 0);
+  assert.deepEqual(rows[1], { agentKey: "codex", detected: 3 });
+  assert.equal(rows[0].detected, 0);
   assert.equal(agentCounterRows(null).length, 9);
 });
 

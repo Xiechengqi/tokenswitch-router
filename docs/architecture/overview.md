@@ -307,7 +307,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ### Agent 识别
 
-统一模型入口按请求行与请求头识别 Agent CLI（`src/agent_detect/`，已知 Agent 与指纹见 [agent-routing.md](agent-routing.md)）：显式头 `x-tokenswitch-agent`（转发前移除）、保留路径前缀 `/agent/<key>/` 或规则指纹。识别结果只是路由偏好，用于选择同一用户的规则组，不是授权边界；每次请求照常重新鉴权。Owner 模式决定指纹结果是否参与路由，由后台任务每 10 秒刷新。
+统一模型入口只按原生请求指纹识别 Agent CLI（`src/agent_detect/`，详见 [agent-routing.md](agent-routing.md)）。鉴权后，只有 `route` 模式下唯一匹配的指纹能选择同一用户的 Agent 规则组。其他请求使用默认层。各实例每 10 秒刷新 Owner 策略。
 
 ---
 
@@ -359,7 +359,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 认证 | `users`（含用量卡片公开开关与 auth version）、`user_sessions`、`user_api_tokens`、`email_login_challenges`、`user_password_credentials`、`auth_password_attempts`、`auth_password_events`、`auth_password_notifications` |
 | 用户模型路由 | `user_model_routing_profiles`、`user_model_routes`、`user_model_route_candidates`（按 priority 排序的备选 Share）、`user_model_routing_agents`（各 Agent 规则组的开关）、`user_model_route_events` |
 | Share 收藏 | `user_share_favorites`（迁移 176：按会话邮箱保存的 Share 星标，不级联删除，读取时与 `shares` 连接） |
-| Agent 识别审计 | `agent_capture_sessions`、`agent_capture_signatures`、`agent_capture_signature_users`（迁移 138、167） |
+| Agent 识别审计 | `agent_capture_sessions`、`agent_capture_signatures`、`agent_capture_signature_users`（迁移 138、167、174、194） |
 
 ### 账户用量（Provider / Consumer）
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AGENT_KEYS,
   AGENT_PROTOCOLS,
   diffModelRoutingLayers,
   draftAgentLayers,
@@ -816,8 +817,6 @@ test("layer diff lists route changes with their layer", () => {
 });
 
 test("Router error codes map to translated messages", () => {
-  assert.equal(modelRoutingErrorMessageKey("user_model_route_agent_unknown", { agentKey: "x", source: "path" }), "modelHub.agent.error.agentUnknownPath");
-  assert.equal(modelRoutingErrorMessageKey("user_model_route_agent_unknown", { agentKey: "x", source: "header" }), "modelHub.agent.error.agentUnknownHeader");
   assert.equal(modelRoutingErrorMessageKey("user_model_route_not_configured", { strict: true }), "modelHub.agent.error.layerNotConfigured");
   assert.equal(modelRoutingErrorMessageKey("user_model_route_not_configured", { strict: false }), null);
   assert.equal(modelRoutingErrorMessageKey("model_routing_agent_invalid", { agentKey: "x" }), "modelHub.agent.error.agentInvalid");
@@ -828,10 +827,19 @@ test("Router error codes map to translated messages", () => {
   assert.equal(modelRoutingLayerLabel("default", "Default"), "Default");
 });
 
-test("gateway curl uses the selected Agent and Chat for Buddy layers", () => {
+test("gateway curl never declares a client identity for any layer or protocol", () => {
+  for (const agent of AGENT_KEYS) {
+    for (const appType of AGENT_PROTOCOLS[agent]) {
+      const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType, requestedModel: "demo" }, agent);
+      assert.doesNotMatch(curl, /x-tokenswitch-agent|\/agent\//i);
+    }
+  }
+});
+
+test("gateway curl uses Chat for Buddy layers", () => {
   for (const key of ["codebuddy", "workbuddy"] as const) {
     const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType: "codex", requestedModel: "demo" }, key);
-    assert.ok(curl.includes(`/agent/${key}/v1/chat/completions`));
+    assert.ok(curl.includes("https://api.example.test/v1/chat/completions"));
     assert.ok(curl.includes('"messages"'));
     assert.ok(!curl.includes("/responses"));
   }
@@ -853,5 +861,5 @@ test("the FreeHand layer appears only when the Router returns it and tests over 
   assert.ok(routingTestLayers(layers, "codex").includes("freehand"));
   assert.equal(routingTestLayers(layers, "claude").includes("freehand"), false);
   const curl = buildUnifiedModelCurl("https://api.example.test/", "", { appType: "codex", requestedModel: "demo" }, "freehand");
-  assert.ok(curl.includes("/agent/freehand/v1/responses"));
+  assert.ok(curl.includes("/v1/responses"));
 });

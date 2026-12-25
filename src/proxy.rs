@@ -2993,38 +2993,10 @@ pub async fn user_model_proxy_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
 ) -> Response {
-    strip_agent_path_prefix(&mut req);
     let context = BodyContext::attach(&mut req, peer);
     context.finish(with_unified_api_cors(
         user_model_proxy_handler_inner(state, peer, req).await,
     ))
-}
-
-/// Removes a reserved `/agent/<key>/` prefix before anything else reads the
-/// path, so body logs, app inference and the forwarded request all see the
-/// plain API path (plan §4.5). The key travels on as a request extension; it
-/// is validated after authentication so an unauthenticated caller cannot probe
-/// which keys exist. A prefix with nothing after it leaves `/`, which no app
-/// accepts.
-fn strip_agent_path_prefix(req: &mut Request) {
-    let Some((key, rest)) = crate::agent_detect::split_agent_prefix(req.uri().path()) else {
-        return;
-    };
-    let path_and_query = match req.uri().query() {
-        Some(query) => format!("{rest}?{query}"),
-        None => rest,
-    };
-    let mut uri_parts = req.uri().clone().into_parts();
-    let Ok(path_and_query) = axum::http::uri::PathAndQuery::try_from(path_and_query) else {
-        return;
-    };
-    uri_parts.path_and_query = Some(path_and_query);
-    let Ok(uri) = axum::http::Uri::from_parts(uri_parts) else {
-        return;
-    };
-    *req.uri_mut() = uri;
-    req.extensions_mut()
-        .insert(crate::agent_detect::AgentPathPrefix(key));
 }
 
 async fn user_model_proxy_handler_inner(
@@ -3074,10 +3046,8 @@ async fn user_model_proxy_handler_inner(
     };
 
     // Agent detection (plan §4): after authentication, before any routing.
-    let path_agent_key = parts
-        .extensions
-        .get::<crate::agent_detect::AgentPathPrefix>()
-        .map(|prefix| prefix.0.clone());
+    // Discard the retired routing header before capture or forwarding.
+    parts.headers.remove("x-tokenswitch-agent");
     let catalog_app = (method == axum::http::Method::GET)
         .then(|| unified_model_list_app(parts.uri.path_and_query()?.as_str(), &parts.headers))
         .flatten();
@@ -3085,30 +3055,16 @@ async fn user_model_proxy_handler_inner(
         .map(str::to_string)
         .or_else(|| infer_user_model_request_app(&path));
     let request_template = crate::agent_detect::path_template(&path);
-    let detection = match crate::agent_detect::detect_agent_with(
-        path_agent_key.as_deref(),
+    // Use one policy snapshot for detection and layer selection.
+    let mode = state.store.agent_detect.mode();
+    let detection = crate::agent_detect::detect_agent_with(
         detection_app.as_deref(),
         &request_template,
         &parts.headers,
-        state.store.agent_detect.mode() != crate::agent_detect::policy::DetectionMode::Off,
-    ) {
-        Ok(detection) => detection,
-        Err(error) => {
-            let (status, source) = match error.source {
-                crate::agent_detect::DetectionSource::Path => (StatusCode::NOT_FOUND, "path"),
-                _ => (StatusCode::BAD_REQUEST, "header"),
-            };
-            return unified_api_error_response(
-                status,
-                "user_model_route_agent_unknown",
-                "unknown agent key",
-                serde_json::json!({ "agentKey": error.agent_key, "source": source }),
-            );
-        }
-    };
+        mode != crate::agent_detect::policy::DetectionMode::Off,
+    );
     state.store.agent_detect.record(&detection);
-    // Carried to the selected Share's proxy path for the ticker, which no longer
-    // sees the stripped prefix or the removed declaration header.
+    // Carry the same detection into the selected Share for display.
     parts
         .extensions
         .insert(crate::agent_detect::DetectedAgent(detection.agent));
@@ -3120,12 +3076,11 @@ async fn user_model_proxy_handler_inner(
             app_type: detection_app.as_deref(),
             method: method.as_str(),
             path_template: &request_template,
-            path_agent_key: path_agent_key.as_deref(),
             query: parts.uri.query(),
             headers: &parts.headers,
             detection: &detection,
         });
-    let routing_agent = state.store.agent_detect.routing_agent(&detection);
+    let routing_agent = crate::agent_detect::policy::routing_agent(mode, &detection);
 
     let observation_sequence = state.store.model_route_runtime.next_sequence();
 
@@ -4022,9 +3977,6 @@ async fn forward_to_selected_share(
     // unified inference host is API-key-only, so never let an explicitly
     // credentialed browser request carry that session into a selected Share.
     parts.headers.remove(header::COOKIE);
-    // The Agent declaration is a Router-level routing hint; the Share sees the
-    // same request a direct connection would send.
-    parts.headers.remove(crate::agent_detect::AGENT_HEADER);
     let request = Request::from_parts(parts, body);
     proxy_handler(State(state), ConnectInfo(peer), request).await
 }
@@ -4369,10 +4321,7 @@ fn shell_quote_for_curl(value: &str) -> String {
 
 pub fn unified_model_test_curl(base_url: &str, probe: &UserModelRouteTestProbe) -> String {
     let base = base_url.trim_end_matches('/');
-    let url = match probe.agent {
-        Some(agent) => format!("{base}/agent/{agent}{}", probe.path),
-        None => format!("{base}{}", probe.path),
-    };
+    let url = format!("{base}{}", probe.path);
     let auth = match probe.app_type.as_str() {
         "claude" => "x-api-key: <YOUR_API_KEY>",
         "gemini" => "x-goog-api-key: <YOUR_API_KEY>",

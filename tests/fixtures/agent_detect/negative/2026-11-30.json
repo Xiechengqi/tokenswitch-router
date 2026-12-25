@@ -3,7 +3,6 @@
     "source": "Stainless internal/detect-platform (@anthropic-ai/sdk, openai JS): X-Stainless-Runtime is node|deno|edge|browser:*|unknown",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -43,7 +42,6 @@
     "source": "Stainless internal/detect-platform (@anthropic-ai/sdk, openai JS): X-Stainless-Runtime is node|deno|edge|browser:*|unknown",
     "appType": "codex",
     "path": "/v1/chat/completions",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -83,7 +81,6 @@
     "source": "google-genai SDK x-goog-api-client",
     "appType": "gemini",
     "path": "/v1beta/models/gemini-3-pro:generateContent",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -103,7 +100,6 @@
     "source": "plan §4.2 conflict rule",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -139,62 +135,5 @@
       "conflict": true
     },
     "note": "two fingerprint rules match: unidentified, conflict"
-  },
-  {
-    "source": "plan §4.2 explicit declaration",
-    "appType": "codex",
-    "path": "/v1/responses",
-    "pathAgentKey": null,
-    "headers": [
-      [
-        "user-agent",
-        "curl/8.5.0"
-      ],
-      [
-        "x-tokenswitch-agent",
-        "codex"
-      ]
-    ],
-    "expected": {
-      "agent": "codex",
-      "source": "header"
-    }
-  },
-  {
-    "source": "plan §4.2 path beats header",
-    "appType": "codex",
-    "path": "/v1/responses",
-    "pathAgentKey": "opencode",
-    "headers": [
-      [
-        "x-tokenswitch-agent",
-        "pi"
-      ]
-    ],
-    "expected": {
-      "agent": "opencode",
-      "source": "path",
-      "conflict": true
-    }
-  },
-  {
-    "source": "plan §4.2 explicit beats fingerprint",
-    "appType": "claude",
-    "path": "/v1/messages",
-    "pathAgentKey": "pi",
-    "headers": [
-      [
-        "user-agent",
-        "claude-cli/2.1.329 (external, cli)"
-      ],
-      [
-        "x-app",
-        "cli"
-      ]
-    ],
-    "expected": {
-      "agent": "pi",
-      "source": "path"
-    }
   }
 ]

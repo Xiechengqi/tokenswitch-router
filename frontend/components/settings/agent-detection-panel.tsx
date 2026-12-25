@@ -426,18 +426,8 @@ function CountersSection({ status, baseId }: { status: AgentDetectionStatus; bas
           <li key={row.agentKey} className="grid min-w-0 gap-2 rounded-xl border border-slate-200 bg-white p-4">
             <div className="flex items-baseline justify-between gap-2">
               <span className="truncate text-sm font-semibold tracking-tight text-slate-900">{agentDisplayName(row.agentKey)}</span>
-              <span className="text-lg font-semibold tabular-nums text-slate-900">{number(row.total)}</span>
+              <span className="text-lg font-semibold tabular-nums text-slate-900">{number(row.detected)}</span>
             </div>
-            <dl className="grid grid-cols-3 gap-2 text-xs tabular-nums">
-              {(["path", "header", "fingerprint"] as const).map((source) => (
-                <div key={source} className="grid min-w-0">
-                  <dt className="truncate text-slate-400">{t(`operations.agentDetection.counters.${source}`)}</dt>
-                  <dd className={cn("text-slate-700", source === "fingerprint" && status.mode !== "route" ? "text-slate-500" : null)}>
-                    {number(row[source])}
-                  </dd>
-                </div>
-              ))}
-            </dl>
           </li>
         ))}
       </ul>

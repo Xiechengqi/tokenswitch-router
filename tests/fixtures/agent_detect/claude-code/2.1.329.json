@@ -3,7 +3,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/messages?beta=true",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -56,7 +55,6 @@
     ],
     "expected": {
       "agent": "claude-code",
-      "source": "fingerprint",
       "variant": "cli"
     },
     "note": "interactive CLI"
@@ -65,7 +63,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/messages/count_tokens",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -106,7 +103,6 @@
     ],
     "expected": {
       "agent": "claude-code",
-      "source": "fingerprint",
       "variant": "cli"
     },
     "note": "count_tokens before a request; x-app alone is the second signal"
@@ -115,7 +111,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -156,7 +151,6 @@
     ],
     "expected": {
       "agent": "claude-code",
-      "source": "fingerprint",
       "variant": "agent-sdk"
     },
     "note": "Claude Agent SDK host"
@@ -165,7 +159,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -182,7 +175,6 @@
     ],
     "expected": {
       "agent": "claude-code",
-      "source": "fingerprint",
       "variant": "cli"
     },
     "note": "background request"
@@ -191,7 +183,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/models?limit=1000",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",
@@ -207,8 +198,7 @@
       ]
     ],
     "expected": {
-      "agent": "claude-code",
-      "source": "fingerprint"
+      "agent": "claude-code"
     },
     "note": "gateway model discovery"
   },
@@ -216,7 +206,6 @@
     "source": "claude-code 2.1.329 binary strings (UA builder, x-app, X-Claude-Code-Session-Id)",
     "appType": "claude",
     "path": "/v1/messages",
-    "pathAgentKey": null,
     "headers": [
       [
         "user-agent",

@@ -122,6 +122,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, profile,
         {resolve.error ? <p role="alert" className="text-sm text-danger">{resolve.error}</p> : null}
         {resolve.result ? <ResolveResult result={resolve.result} profile={profile} t={t} /> : null}
         <details className="min-w-0"><summary className="min-h-11 cursor-pointer py-3 text-sm focus-visible:outline-2 focus-visible:outline-ring">{t("modelHub.test.curl")}</summary>
+          {agentKey && <p className="text-xs text-slate-600">{t("modelHub.agent.test.curlHint")}</p>}
           <Button variant="outline" className="min-h-11" onClick={() => void navigator.clipboard.writeText(curl).then(() => setCopied(true), () => setCopied(false))}>{t(copied ? "account.apiKeys.copied" : "common.copy")}</Button>
           <pre className="max-h-60 max-w-full overflow-auto whitespace-pre-wrap break-all py-3 text-xs">{curl}</pre>
         </details>

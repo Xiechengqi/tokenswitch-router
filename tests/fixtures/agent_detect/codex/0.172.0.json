@@ -3,7 +3,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166; clients/codex@f0f10409318a:codex-rs/codex-api/src/requests/headers.rs:27",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
@@ -32,7 +31,6 @@
     ],
     "expected": {
       "agent": "codex",
-      "source": "fingerprint",
       "variant": "codex_cli_rs"
     }
   },
@@ -40,7 +38,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
@@ -53,7 +50,6 @@
     ],
     "expected": {
       "agent": "codex",
-      "source": "fingerprint",
       "variant": "codex-tui"
     },
     "note": "first-party originator without session headers"
@@ -62,7 +58,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
@@ -83,7 +78,6 @@
     ],
     "expected": {
       "agent": "codex",
-      "source": "fingerprint",
       "variant": "codex_vscode"
     }
   },
@@ -91,7 +85,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166",
     "appType": "codex",
     "path": "/v1/models?client_version=0.172.0",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
@@ -119,8 +112,7 @@
       ]
     ],
     "expected": {
-      "agent": "codex",
-      "source": "fingerprint"
+      "agent": "codex"
     },
     "note": "custom provider model catalog"
   },
@@ -128,7 +120,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
@@ -156,7 +147,6 @@
     "source": "clients/codex@f0f10409318a:codex-rs/login/src/auth/default_client.rs:141-166",
     "appType": "codex",
     "path": "/v1/responses",
-    "pathAgentKey": null,
     "headers": [
       [
         "originator",
