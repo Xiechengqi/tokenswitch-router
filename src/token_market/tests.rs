@@ -3366,7 +3366,7 @@ fn the_panel_pages_and_filters_requests() {
     let c = memory(500);
     let t = terms(&c);
     let list = |filter: Value| {
-        panel::orders(&c, &decode(&filter.to_string()).unwrap(), T + 60_000)
+        panel::orders(&c, &decode(&filter.to_string()).unwrap(), None, T + 60_000)
             .unwrap()
             .into_iter()
             .map(|v| v["id"].as_str().unwrap().to_owned())
@@ -3420,7 +3420,16 @@ fn the_panel_pages_and_filters_requests() {
     let page = |id: &str| json!({"before":format!("{}-{id}",T+1)});
     assert_eq!(list(page(&moved.order)), [good.order.clone()]);
     assert_eq!(list(page("r7")), [good.order.clone()]);
-    assert!(panel::orders(&c, &decode(r#"{"before":"x"}"#).unwrap(), T).is_err());
+    assert!(panel::orders(&c, &decode(r#"{"before":"x"}"#).unwrap(), None, T).is_err());
+    assert_eq!(list(json!({"account":"b"})), list(json!({"share":"b"})));
+    assert!(list(json!({"buyer":"nobody"})).is_empty());
+    let one = panel::orders(
+        &c,
+        &panel::Filter::default(),
+        Some(&[good.order.clone()]),
+        T,
+    );
+    assert_eq!(one.unwrap().len(), 1);
 
     let (stats, flows) = panel::traffic(&c, T).unwrap();
     assert_eq!(stats["orders"], 3);
@@ -3441,4 +3450,92 @@ fn the_panel_pages_and_filters_requests() {
         (&share("b")["attempts"], &share("b")["active"]),
         (&json!(2), &json!(2))
     );
+}
+
+#[test]
+fn buyers_and_accounts_show_the_same_traffic_from_both_ends() {
+    use crate::metrics::market_accounts::{AccountEvent, Affinity, BuyerTotals, Pair};
+    let pair = |buyer: &str, pool: &str, share: &str, attempts| Pair {
+        buyer: buyer.into(),
+        pool: pool.into(),
+        share: share.into(),
+        supplier: Some("codex".into()),
+        attempts,
+        first_ms: T,
+        last_ms: T + attempts,
+    };
+    let view = Affinity {
+        // One account may back two Shares.
+        pairs: vec![
+            pair("u", "p", "a", 5),
+            pair("u", "p", "b", 2),
+            pair("u", "q", "c", 1),
+            pair("v", "p", "a", 9),
+        ],
+        buyers: [
+            (
+                "u".to_owned(),
+                BuyerTotals {
+                    requests: 8,
+                    peak_day: 2,
+                    ..Default::default()
+                },
+            ),
+            (
+                "v".to_owned(),
+                BuyerTotals {
+                    requests: 9,
+                    peak_day: 1,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let event = |pool: &str, dismissed_ms| AccountEvent {
+        id: 1,
+        pool: pool.into(),
+        kind: "banned".into(),
+        source: "order".into(),
+        first_ms: T,
+        last_ms: T,
+        signals: 1,
+        share: "z".into(),
+        supplier: None,
+        order_id: None,
+        http: None,
+        code: None,
+        note: None,
+        dismissed_ms,
+    };
+    let events = [event("gone", None), event("q", Some(T))];
+    let (buyers, accounts) = panel::people(&view, &events, &[("u".into(), "7".into())].into());
+    assert_eq!(
+        (
+            &buyers[0]["id"],
+            &buyers[0]["accounts"],
+            &buyers[0]["paidUnits"]
+        ),
+        (&json!("u"), &json!(2), &json!("7"))
+    );
+    assert_eq!(
+        buyers[0]["partners"][0],
+        json!({"id":"p","attempts":7,"lastMs":T+5})
+    );
+    let seen: Vec<_> = accounts
+        .iter()
+        .map(|a| {
+            (
+                a["id"].as_str().unwrap(),
+                a["users"].as_i64().unwrap(),
+                a["events"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    // Trouble first, even without traffic. A false alarm does not count.
+    assert_eq!(seen, [("gone", 0, 1), ("p", 2, 0), ("q", 1, 0)]);
+    assert_eq!(accounts[0]["shares"], json!(["z"]));
+    assert_eq!(accounts[1]["shares"], json!(["a", "b"]));
+    assert_eq!(accounts[1]["partners"][0]["id"], "v");
 }

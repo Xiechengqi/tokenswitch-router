@@ -71,6 +71,10 @@ pub(crate) fn router() -> Router<ServerState> {
             "/v1/admin/token-market/routes/overview",
             get(panel::overview),
         )
+        .route(
+            "/v1/admin/token-market/routes/affinity",
+            get(panel::affinity),
+        )
         .route("/v1/admin/token-market/routes/:id", get(panel::detail))
         .route("/v1/admin/token-market/actions", post(action))
         .layer(axum::middleware::map_response(
@@ -1620,10 +1624,17 @@ async fn action(
         return Err(invalid("subject and reason required"));
     }
     let c = s.store.conn.lock().await;
+    let mut share = String::new();
     let response = atomic(&c, |c| {
         let ts = now();
         auth::require_live_session_tx(c, &u, &time(ts)?)?;
         match a.action.as_str(){
+            // These only touch the observation database, after the audit.
+            "mark_account" if a.kind.as_deref().is_some_and(|k|panel::KINDS.contains(&k))=>{
+                share=c.query_row("SELECT share_id FROM shares WHERE capacity_pool_id=?1 ORDER BY share_id LIMIT 1",params![a.subject],|r|r.get(0))
+                    .optional()?.ok_or_else(||invalid("unknown account"))?;
+            }
+            "dismiss_account_event" if a.subject.parse::<i64>().is_ok()=>{}
             "disputed"|"refunded"|"pending"|"risk_hold"|"dismiss_claim"|"resolve_exception"=>return review::operate(c,&u.user_id,&a.subject,&a.action,&a.reason,a.hold.as_deref(),a.operation,a.revision,ts),
             "block"|"unblock" if matches!(a.kind.as_deref(),Some("seller"|"buyer"|"share"))=>{
                 if a.action=="block"{c.execute("INSERT INTO token_market_blocks VALUES(?1,?2,?3) ON CONFLICT(kind,subject) DO UPDATE SET reason=?3",params![a.kind,a.subject,a.reason])?;}
@@ -1637,6 +1648,21 @@ async fn action(
         audit(c, &u.user_id, &a.action, &a.subject, json!(a), ts)?;
         Ok(json!({"ok":true}))
     })?;
+    drop(c);
+    match a.action.as_str() {
+        "mark_account" => {
+            let kind = a.kind.as_deref().unwrap_or_default();
+            panel::mark(&s, &a.subject, share, kind, a.reason.trim()).await?;
+        }
+        "dismiss_account_event" => {
+            let id = a.subject.parse().unwrap_or_default();
+            let store = s.metrics.store();
+            if !store.dismiss_account_event(id, Some(now())).await? {
+                return Err(invalid("unknown account event"));
+            }
+        }
+        _ => {}
+    }
     Ok(Json(response))
 }
 

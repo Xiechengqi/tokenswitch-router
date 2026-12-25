@@ -226,15 +226,20 @@ Router 发送前复核登录或 Key、买卖双方、商品、授权、余额预
 
 公开目录的 `readyMinutes` 表示至少一池可接单的采样分钟。`busyMinutes` 表示有供给但全部繁忙。`availableMinutes` 和旧字段 `hours` 保留含全忙的供给在线口径。模型卡片的「24 小时可用率」为 `readyMinutes / sampleMinutes`，无采样时显示「—」。按 `windows` 分小时展示可接单、全忙、无供给和未采样。详情另列 1,440 分钟中的采样覆盖量。
 
-「管理 → 链路」只供 Owner 只读查看路由，不改变任何调度。三个接口如下，均为 `GET /v1/admin/token-market/` 下的路径。
+「管理 → 链路」只供 Owner 只读查看路由，不改变任何调度。接口如下，均为 `GET /v1/admin/token-market/` 下的路径。
 
 | 路径 | 内容 |
 | --- | --- |
 | `routes/overview?range=quarter\|day\|week` | 请求、成功率、换池救回和未接单的合计，按模型、供应商、Share 汇总的尝试，各模型的 Share 按新会话选择顺序排列的当前状态，以及没有 Share 挂售的模型 |
-| `routes?model&supplier&share&problem&before` | 每笔请求依次经过的 Share，每页 50 条，最早到 7 天前。`problem=true` 只留非买家原因的失败与中断、换过 Share、超过 30 秒没有响应的订单，以及未接单的请求 |
+| `routes?model&supplier&share&account&buyer&session&problem&before` | 每笔请求依次经过的 Share，每页 50 条，最早到 7 天前。`problem=true` 只留非买家原因的失败与中断、换过 Share、超过 30 秒没有响应的订单，以及未接单的请求 |
 | `routes/:id` | 一笔请求每次选路时全部候选的倍率、并发、冷却和排除原因。`id` 为订单号，未接单时为列表中的 `r{seq}` |
+| `routes/affinity?range=quarter\|day\|week` | 会话换 Share 的次数与原因，每个买家用过的账号，每个账号服务过的买家，以及最近 30 天的账号事件 |
 
 订单与尝试来自主库。候选明细和未接单的请求写在观测库 `tokenswitch-router-metrics.db` 的 `token_route_decisions` 表，保留 7 天。同一买家、Key、模型、API 与原因的未接单请求在一分钟内合为一行并计数。写入先进内存队列，每 500 毫秒落盘一次，最多积压 4,096 条，超出时丢弃最早的，因此异常重启或磁盘长时间阻塞会缺少少量明细，不影响下单与结算。未知模型名由调用方任意填写，不予记录。成功率不计买家自己取消、断开或请求有误的订单。
+
+会话标识不落库。每条决策只存 `sha256(scope_secret, 买家, 原始标识)` 的前 24 位，不含 Key 与模型，因此同一会话换 Key 或换模型仍算同一个。没有会话标识的请求单独计入，不参与会话统计。「换 Share 的原因」取自换走那一刻原 Share 在候选中的状态：原 Share 仍为 `ready` 时，记为 `cheaper`（新的更便宜）、`model`、`key` 或 `unpinned`，这四种可以避免；其余为 `busy`、`cooldown`、`price`、`failover`（同一请求内被拒后换）、`unsupported`、`unavailable`。
+
+账号以 `capacity_pool_id` 区分，多个 Share 可以共用一个账号。账号事件写在同一观测库的 `token_account_events`，保留 180 天，清空观测数据时不删除。分三类：`banned` 账号被封，`login_lost` 登录失效，`denied` 没有说明原因的 403。来源有三种：订单被上游拒绝时按状态码、固定错误码和 Anthropic 的停用语句识别；每分钟读取一次 Client 上报的 provider health；Owner 手动标记。额度用完、限流、内容拒绝和模型不可用不算。同一账号同类信号间隔不满 24 小时合为一次事件，之后同一 Share 又成功过即视为恢复。`POST /v1/admin/token-market/actions` 的 `mark_account`（`subject` 为账号，`kind` 为类别）与 `dismiss_account_event`（`subject` 为事件号）写入审计。事件只作证据，不影响调度与重试。
 
 Owner 在链路页展开「全站调度」时读取 `GET /v1/admin/token-market/scheduling`。统计最近 24 小时带有决策记录的尝试，按已结束订单计算首试和最终成功率，按实际换池的已结束订单计算挽回率。首次输出 P95 仅包括成功且有可见文本或工具输入时刻的尝试。故障按发生时的供应商归类。均衡和质量差异比较同一候选集，不能证明另一条路线的实际成功率。单笔订单显示候选排除数、报价、负载、等待时间、影响范围和可安全换池标记。未建单的无供给和超限价只按分钟、模型与原因汇总。调试日志可查看初次准入的等锁时间、事务耗时和候选数。
 

@@ -146,6 +146,8 @@ export function names(w: Words): Record<string, string> {
     settings: w("修改设置", "Settings changed"),
     block: w("暂停", "Blocked"),
     unblock: w("恢复", "Unblocked"),
+    mark_account: w("标记账号", "Account marked"),
+    dismiss_account_event: w("标为误报", "False alarm"),
     restore_model: w("恢复探测", "Recovery probe"),
     dismiss_claim: w("驳回争议", "Dispute dismissed"),
     claim: w("买家提交争议", "Dispute submitted"),

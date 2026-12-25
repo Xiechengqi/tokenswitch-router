@@ -86,6 +86,8 @@ export type Decision = {
   reason: string | null;
   requests: number;
   candidates: Candidate[];
+  /** A keyed digest of the conversation, when the caller named one. */
+  session?: string | null;
 };
 export type RouteDetail = { decisions: Decision[]; names: Names; nowMs: number };
 
@@ -315,4 +317,89 @@ export function supplyByModel(supply: SupplyRow[]): Supplied[] {
   return [...models.values()].sort(
     (a, b) => Number(a.ready > 0) - Number(b.ready > 0) || a.model.localeCompare(b.model),
   );
+}
+
+export type Move = { atMs: number; from: string; to: string; why: string };
+export type Conversation = {
+  id: string;
+  buyer: string;
+  requests: number;
+  shares: number;
+  accounts: number;
+  keys: number;
+  models: string[];
+  firstMs: number;
+  lastMs: number;
+  moved: number;
+  /** The latest ones, oldest first. */
+  moves: Move[];
+};
+export type Partner = { id: string; attempts: number; lastMs: number };
+export type BuyerRow = {
+  id: string;
+  requests: number;
+  attempts: number;
+  sessions: number;
+  keys: number;
+  /** Most accounts of one supplier in one day. */
+  peakDay: number;
+  paidUnits: string | null;
+  accounts: number;
+  lastMs: number;
+  partners: Partner[];
+};
+export type AccountRow = {
+  id: string;
+  supplier: string | null;
+  shares: string[];
+  attempts: number;
+  users: number;
+  lastMs: number | null;
+  events: number;
+  partners: Partner[];
+};
+export type AccountEvent = {
+  id: number;
+  pool: string;
+  share: string;
+  supplier: string | null;
+  kind: string;
+  source: string;
+  firstMs: number;
+  lastMs: number;
+  signals: number;
+  orderId: string | null;
+  http: number | null;
+  code: string | null;
+  note: string | null;
+  dismissedMs: number | null;
+  recoveredMs: number | null;
+};
+export type AffinityData = {
+  stats: {
+    requests: number;
+    tagged: number;
+    sessions: number;
+    continued: number;
+    settled: number;
+    moves: Record<string, number>;
+    buyers: number;
+    accounts: number;
+  };
+  conversations: Conversation[];
+  buyers: BuyerRow[];
+  accounts: AccountRow[];
+  events: AccountEvent[];
+  names: Names;
+  nowMs: number;
+};
+/** The last Share could still have taken the request. */
+const AVOIDABLE = new Set(["cheaper", "model", "key", "unpinned"]);
+/** Why conversations moved, the avoidable reasons first. */
+export function moveReasons(moves: Record<string, number>) {
+  const list = Object.entries(moves)
+    .map(([why, n]) => ({ why, n, avoidable: AVOIDABLE.has(why) }))
+    .sort((a, b) => Number(b.avoidable) - Number(a.avoidable) || b.n - a.n || a.why.localeCompare(b.why));
+  const total = list.reduce((n, x) => n + x.n, 0);
+  return { list, total, avoidable: list.reduce((n, x) => n + (x.avoidable ? x.n : 0), 0) };
 }

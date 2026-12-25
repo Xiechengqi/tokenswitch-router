@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  moveReasons,
   band,
   flowLayout,
   hopState,
@@ -107,4 +108,14 @@ test("APIs with the same supply are one list, and a model without any comes firs
       ["a", 1, ["responses+chat", "messages"]],
     ],
   );
+});
+
+test("moves that need not have happened come first", () => {
+  const v = moveReasons({ busy: 9, cheaper: 2, unpinned: 3 });
+  assert.deepEqual(
+    v.list.map((x) => x.why),
+    ["unpinned", "cheaper", "busy"],
+  );
+  assert.deepEqual([v.total, v.avoidable], [14, 5]);
+  assert.equal(moveReasons({}).total, 0);
 });

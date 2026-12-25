@@ -511,6 +511,9 @@ pub fn default_step_label(range_secs: i64) -> String {
 fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(super::market_routes::SCHEMA)
         .map_err(metrics_error)?;
+    super::market_routes::upgrade(conn).map_err(metrics_error)?;
+    conn.execute_batch(super::market_accounts::SCHEMA)
+        .map_err(metrics_error)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS metrics_projection_state(

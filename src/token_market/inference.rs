@@ -364,6 +364,7 @@ fn record(
     position: i64,
     order: Option<&str>,
     result: std::result::Result<&str, &str>,
+    session: Option<&str>,
 ) {
     state
         .metrics
@@ -380,6 +381,25 @@ fn record(
             reason: result.err().map(str::to_owned),
             requests: 1,
             candidates: json!(trace.into_inner()),
+            session: session.map(str::to_owned),
+        });
+}
+/// The upstream refused the account itself. Kept for the Router owner, who
+/// looks for what the banned accounts had in common.
+fn suspect(state: &ServerState, a: &Attempt, http: u16, refusal: failure::Refusal) {
+    state
+        .metrics
+        .record_account(crate::metrics::market_accounts::Signal {
+            at_ms: now(),
+            pool: a.offer.pool.clone(),
+            share: a.offer.share.clone(),
+            supplier: Some(a.offer.binding.supplier().to_owned()),
+            kind: refusal.kind,
+            source: "order",
+            order_id: Some(a.order.clone()),
+            http: Some(http.into()),
+            code: refusal.code,
+            note: None,
         });
 }
 enum Admission {
@@ -413,9 +433,10 @@ async fn execute(
     ] {
         session = session.or(header_text(h, name)?);
     }
-    let session = session
-        .or(request.session.clone())
-        .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
+    let session = session.or(request.session.clone());
+    // One conversation may use several models and Keys.
+    let conversation = session.clone();
+    let session = session.map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
     let marks = if session.is_some() {
         request.marks()
     } else {
@@ -441,6 +462,7 @@ async fn execute(
     let mut ceiling = None;
     let mut budget = wait_budget(deadline);
     let mut waited_ms = 0;
+    let tag = std::cell::OnceCell::<String>::new();
     let admitted = loop {
         let snapshot = supply::Snapshot::new(&state).await;
         let trace = Trace::default();
@@ -481,6 +503,18 @@ async fn execute(
                     .and_then(|p| p.variant(api))
                     .ok_or_else(|| invalid("unknown or disabled Token Market model"))?;
                 known.set(true);
+                let secret: String = c.query_row(
+                    "SELECT scope_secret FROM token_market_settings WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if let Some(raw) = &conversation {
+                    tag.get_or_init(|| {
+                        let mut digest = hash(json!([secret, "session", b.uid, raw]).to_string());
+                        digest.truncate(24);
+                        digest
+                    });
+                }
                 // The signed-in preview spends the wallet directly.
                 let rules = match b.session {
                     Some(_) => None,
@@ -568,11 +602,6 @@ async fn execute(
                     &|offer| supply::confirm_seller(c, offer, ts),
                 )?;
                 c.execute("UPDATE token_market_attempts SET initial_sources=?2 WHERE id=?1 AND position=1",params![attempt.id,encode(&product.sources.keys().collect::<Vec<_>>())?])?;
-                let secret: String = c.query_row(
-                    "SELECT scope_secret FROM token_market_settings WHERE id=1",
-                    [],
-                    |r| r.get(0),
-                )?;
                 Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
             });
             drop(c);
@@ -591,16 +620,24 @@ async fn execute(
             budget = 0;
             continue;
         }
+        let seen = tag.get().map(String::as_str);
         match &result {
-            Ok(Admission::New(a, ..)) => {
-                record(&state, &b, &request, trace, 1, Some(&a.order), Ok(&a.id))
-            }
+            Ok(Admission::New(a, ..)) => record(
+                &state,
+                &b,
+                &request,
+                trace,
+                1,
+                Some(&a.order),
+                Ok(&a.id),
+                seen,
+            ),
             Err(e) if known.get() => {
                 let reason = e.code().unwrap_or(match e {
                     AppError::RateLimited { .. } => "rate_limited",
                     _ => "rejected",
                 });
-                record(&state, &b, &request, trace, 1, None, Err(reason))
+                record(&state, &b, &request, trace, 1, None, Err(reason), seen)
             }
             _ => {}
         }
@@ -639,6 +676,7 @@ async fn execute(
             .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string())),
         request,
         session,
+        tag: tag.into_inner(),
         marks,
         origin,
         deadline,
@@ -675,6 +713,8 @@ struct Generation {
     moderation_session: Option<String>,
     request: request::Request,
     session: Option<String>,
+    /// The same conversation for the panel, whatever the model or Key.
+    tag: Option<String>,
     marks: Vec<String>,
     origin: ClientMetadata,
     deadline: i64,
@@ -697,6 +737,7 @@ async fn forward(
         moderation_session,
         request: input,
         session,
+        tag,
         marks,
         origin,
         deadline,
@@ -857,7 +898,11 @@ async fn forward(
                 reason,
                 retry,
                 after,
+                refusal,
             } = classify(r, from_client, sent.load(Ordering::Relaxed), deadline).await;
+            if let Some(refusal) = refusal {
+                suspect(&state, &a, http, refusal);
+            }
             let mut first = true;
             position += 1;
             let (next, retry_error) = loop {
@@ -963,7 +1008,16 @@ async fn forward(
                                 Err(e.as_ref().and_then(AppError::code).unwrap_or("rejected"))
                             }
                         };
-                        record(&state, &b, &input, trace, position, Some(&a.order), outcome);
+                        record(
+                            &state,
+                            &b,
+                            &input,
+                            trace,
+                            position,
+                            Some(&a.order),
+                            outcome,
+                            tag.as_deref(),
+                        );
                     }
                     break result;
                 }
@@ -1075,6 +1129,8 @@ struct Verdict {
     retry: bool,
     /// Seconds until the seller expects to recover.
     after: i64,
+    /// What it says about the account, for the record. Never changes routing.
+    refusal: Option<failure::Refusal>,
 }
 
 // A returned HTTP status alone does not prove that a generation was
@@ -1113,6 +1169,7 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
         reason,
         retry: retry && proven,
         after,
+        refusal: None,
     };
     if client
         && r.extensions()
@@ -1151,6 +1208,17 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
         }
     }
     let after = failure::recovery_seconds(&document, &after);
+    // The Client's own gates say nothing about the upstream account.
+    let gate = local.as_deref().and_then(failure::local).is_some()
+        || prefiltered
+        || coded.ends_with("_concurrency_limit_exceeded");
+    let refusal = (!gate)
+        .then(|| failure::refusal(status, &document, &coded))
+        .flatten();
+    let verdict = |effect, reason, retry, after| Verdict {
+        refusal: refusal.clone(),
+        ..verdict(effect, reason, retry, after)
+    };
     if let Some(code) = local.as_deref()
         && let Some((effect, reason)) = failure::local(code)
     {

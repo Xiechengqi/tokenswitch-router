@@ -105,3 +105,129 @@ pub(super) fn local(code: &str) -> Option<(Effect, &'static str)> {
         _ => return None,
     })
 }
+
+/// How the upstream turned an account away. Evidence for the Router owner
+/// only: neither the effect of a failure nor a retry depends on it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Refusal {
+    /// `banned`, `login_lost`, or `denied` when it did not say why.
+    pub kind: &'static str,
+    pub code: Option<String>,
+}
+
+pub(super) fn refusal(status: u16, document: &Value, header: &str) -> Option<Refusal> {
+    if !matches!(status, 400..=403) {
+        return None;
+    }
+    let mut codes = vec![code(document)];
+    codes.extend(
+        ["/detail/code", "/error/status"]
+            .iter()
+            .filter_map(|path| document.pointer(path)?.as_str()),
+    );
+    // Google names the reason in a list of typed details.
+    codes.extend(
+        document
+            .pointer("/error/details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x["reason"].as_str()),
+    );
+    codes.push(header);
+    let named = codes.iter().find_map(|code| {
+        let kind = match code.to_ascii_lowercase().as_str() {
+            "account_disabled"
+            | "account_deactivated"
+            | "account_suspended"
+            | "account_banned"
+            | "deactivated_workspace"
+            | "organization_disabled"
+            | "account_state_invalid"
+            | "consumer_suspended"
+            | "tos_violation" => "banned",
+            "token_invalidated"
+            | "token_revoked"
+            | "token_expired"
+            | "invalid_token"
+            | "access_token_expired"
+            | "invalid_api_key"
+            | "authentication_error"
+            | "tokenswitch_auth_error" => "login_lost",
+            _ => return None,
+        };
+        Some((kind, *code))
+    });
+    // Anthropic closes an account with a generic code and this fixed sentence.
+    let closed = document
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("This organization has been disabled"));
+    let (kind, code) = match named {
+        _ if closed => ("banned", "organization_disabled"),
+        Some(found) => found,
+        None if status == 401 => ("login_lost", codes[0]),
+        // An unexplained 403 may be a soft block of the account.
+        None if status == 403 && provider(codes[0], document, Some(status)).is_none() => {
+            ("denied", codes[0])
+        }
+        None => return None,
+    };
+    let code = (!code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then(|| code.to_owned());
+    Some(Refusal { kind, code })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_refused_account_is_told_from_a_refused_request() {
+        let kind = |status, v: Value| refusal(status, &v, "").map(|r| r.kind);
+        assert_eq!(
+            kind(401, json!({"error":{"code":"account_deactivated"}})),
+            Some("banned")
+        );
+        assert_eq!(
+            kind(402, json!({"detail":{"code":"deactivated_workspace"}})),
+            Some("banned")
+        );
+        assert_eq!(
+            kind(
+                400,
+                json!({"error":{"type":"invalid_request_error","message":"This organization has been disabled."}})
+            ),
+            Some("banned")
+        );
+        assert_eq!(
+            kind(
+                403,
+                json!({"error":{"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION"}]}})
+            ),
+            Some("banned")
+        );
+        assert_eq!(
+            kind(401, json!({"error":{"type":"authentication_error"}})),
+            Some("login_lost")
+        );
+        assert_eq!(kind(401, Value::Null), Some("login_lost"));
+        assert_eq!(kind(403, Value::Null), Some("denied"));
+        // Quota, policy and model answers are about something else.
+        for (status, code) in [
+            (402, "insufficient_quota"),
+            (403, "usage_limit_reached"),
+            (403, "content_policy_violation"),
+            (403, "model_access_denied"),
+            (400, "invalid_request_error"),
+            (429, "rate_limit_exceeded"),
+        ] {
+            assert_eq!(kind(status, json!({"error":{"code":code}})), None, "{code}");
+        }
+        let odd = refusal(401, &json!({"error":{"code":"a b"}}), "").unwrap();
+        assert_eq!(odd.code, None);
+    }
+}

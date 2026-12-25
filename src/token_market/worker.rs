@@ -138,6 +138,39 @@ async fn tick(state: &ServerState) -> Result<()> {
     Ok(())
 }
 
+/// Accounts the Client saw refused, on whoever's request.
+pub(super) fn health_signals(
+    s: &crate::models::ShareDescriptor,
+) -> Vec<crate::metrics::market_accounts::Signal> {
+    let mut seen = std::collections::BTreeSet::new();
+    routes::Api::ALL
+        .iter()
+        .filter_map(|api| api.provider(s))
+        .filter(|v| !s.capacity_pool_id.is_empty() && seen.insert(v.id.as_str()))
+        .filter_map(|v| {
+            let health = v.health.as_ref()?;
+            if !crate::share_market::provider_auth_failed(Some(health)) {
+                return None;
+            }
+            let http = health.last_status_code;
+            Some(crate::metrics::market_accounts::Signal {
+                // Without a time it cannot be told from the previous report.
+                at_ms: i64::try_from(health.last_request_at_ms?).ok()?,
+                pool: s.capacity_pool_id.clone(),
+                share: s.share_id.clone(),
+                supplier: v.provider_type.clone(),
+                kind: if http == Some(403) {
+                    "denied"
+                } else {
+                    "login_lost"
+                },
+                source: "health",
+                http: http.map(i64::from),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
 async fn maintain(state: &ServerState) -> Result<()> {
     // Slow tunnel snapshots must not delay payouts, order timeouts or
     // reminders. No connection guard is held while awaiting a snapshot.
@@ -179,6 +212,9 @@ async fn maintain(state: &ServerState) -> Result<()> {
             supply::products(&c)?,
         )
     };
+    for signal in shares.iter().flat_map(|(_, s)| health_signals(s)) {
+        state.metrics.record_account(signal);
+    }
     for (supplier, p) in products
         .iter()
         .filter(|p| p.enabled)

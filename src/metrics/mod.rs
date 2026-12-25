@@ -1,4 +1,5 @@
 pub mod collector;
+pub mod market_accounts;
 pub mod market_routes;
 pub mod models;
 pub mod store;
@@ -114,6 +115,7 @@ pub struct MetricsRegistry {
     alert_router_baseline: Mutex<AlertRouterBaselineState>,
     writer: writer::Writer,
     routes: market_routes::RouteLog,
+    accounts: market_accounts::SignalLog,
     llm_inflight: AtomicU64,
     proxy_inflight: AtomicU64,
     proxy_requests_total: AtomicU64,
@@ -177,6 +179,7 @@ impl MetricsRegistry {
             alert_router_baseline: Mutex::new(AlertRouterBaselineState::default()),
             writer: Default::default(),
             routes: Default::default(),
+            accounts: Default::default(),
             llm_inflight: AtomicU64::new(0),
             proxy_inflight: AtomicU64::new(0),
             proxy_requests_total: AtomicU64::new(0),
@@ -787,9 +790,21 @@ impl MetricsRegistry {
             self.routes.push(decision);
         }
     }
+    pub fn record_account(&self, signal: market_accounts::Signal) {
+        if self.enabled {
+            self.accounts.push(signal);
+        }
+    }
     /// Write what has queued up. A failed batch is lost, never retried: it only
     /// explains past choices.
     pub async fn flush_routes(&self) {
+        let signals = self.accounts.take();
+        if !signals.is_empty()
+            && let Err(err) = self.store.note_accounts(signals).await
+        {
+            self.record_db_error();
+            warn!("market account events not saved: {err}");
+        }
         let items = self.routes.take();
         if !items.is_empty()
             && let Err(err) = self.store.insert_routes(items).await
@@ -802,6 +817,7 @@ impl MetricsRegistry {
     pub async fn prune_routes(&self, now_ms: i64) -> Result<(), AppError> {
         if self.enabled {
             self.store.prune_routes(now_ms).await?;
+            self.store.prune_accounts(now_ms).await?;
         }
         Ok(())
     }

@@ -5,7 +5,10 @@
 use super::*;
 use crate::{
     ServerState,
-    metrics::market_routes::{RETENTION_MS, RouteDecision, RouteFilter, RouteRefusal},
+    metrics::{
+        market_accounts::{AccountEvent, Affinity},
+        market_routes::{RETENTION_MS, RouteDecision, RouteFilter, RouteRefusal},
+    },
 };
 use axum::{
     Json,
@@ -27,6 +30,10 @@ pub(super) struct Filter {
     model: Option<String>,
     supplier: Option<String>,
     share: Option<String>,
+    /// An upstream account, by its pool.
+    account: Option<String>,
+    buyer: Option<String>,
+    session: Option<String>,
     problem: Option<bool>,
     /// `{ms}-{order id}` or `{ms}-r{seq}`, from the last row of a page.
     before: Option<String>,
@@ -36,6 +43,18 @@ pub(super) struct Filter {
 #[serde(deny_unknown_fields)]
 pub(super) struct Window {
     range: Option<String>,
+}
+
+impl Window {
+    fn from(&self, ts: i64) -> Result<i64> {
+        Ok(ts
+            - match self.range.as_deref().unwrap_or("day") {
+                "quarter" => 900_000,
+                "day" => 86_400_000,
+                "week" => RETENTION_MS,
+                _ => return Err(invalid("invalid range")),
+            })
+    }
 }
 
 fn rows(c: &Connection, sql: &str, values: impl crate::db::Params) -> Result<Vec<Value>> {
@@ -52,7 +71,9 @@ fn names(c: &Connection, ids: BTreeSet<&str>) -> Result<BTreeMap<String, String>
     Ok(c.prepare(
         "SELECT share_id,subdomain FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))
          UNION ALL SELECT id,email_normalized FROM users WHERE id IN (SELECT value FROM json_each(?1))
-         UNION ALL SELECT id,label FROM token_market_keys WHERE id IN (SELECT value FROM json_each(?1))",
+         UNION ALL SELECT id,label FROM token_market_keys WHERE id IN (SELECT value FROM json_each(?1))
+         UNION ALL SELECT capacity_pool_id,min(subdomain)||CASE WHEN count(*)>1 THEN ' +'||(count(*)-1) ELSE '' END
+           FROM shares WHERE capacity_pool_id IN (SELECT value FROM json_each(?1)) GROUP BY capacity_pool_id",
     )?
     .query_map(params![encode(&ids)?], |r| Ok((r.get(0)?, r.get(1)?)))?
     .collect::<crate::db::Result<_>>()?)
@@ -68,7 +89,13 @@ fn cursor(before: Option<&str>) -> Result<Option<(i64, &str)>> {
         .transpose()
 }
 
-pub(super) fn orders(c: &Connection, f: &Filter, ts: i64) -> Result<Vec<Value>> {
+/// `only` limits the list to the orders of one conversation.
+pub(super) fn orders(
+    c: &Connection,
+    f: &Filter,
+    only: Option<&[String]>,
+    ts: i64,
+) -> Result<Vec<Value>> {
     // Refusals sort after the orders of the same millisecond, so an order
     // cursor is exact and a refusal cursor has passed all of them.
     let (ms, id) = cursor(f.before.as_deref())?.unzip();
@@ -87,9 +114,10 @@ pub(super) fn orders(c: &Connection, f: &Filter, ts: i64) -> Result<Vec<Value>> 
                  FROM token_market_attempts a WHERE a.order_id=o.id ORDER BY a.position)))
              FROM token_market_orders o
              WHERE o.started_ms>=?9 AND (?1 IS NULL OR (o.started_ms,o.id)<(?1,?2)) AND (?3 IS NULL OR o.model=?3)
-               AND ((?4 IS NULL AND ?5 IS NULL) OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id
+               AND (?10 IS NULL OR o.buyer=?10) AND (?11 IS NULL OR o.id IN (SELECT value FROM json_each(?11)))
+               AND ((?4 IS NULL AND ?5 IS NULL AND ?12 IS NULL) OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id
                  AND (?4 IS NULL OR coalesce(a.binding->'admission'->>'supplier',a.binding->>'providerType')=?4)
-                 AND (?5 IS NULL OR a.share_id=?5)))
+                 AND (?5 IS NULL OR a.share_id=?5) AND (?12 IS NULL OR a.pool=?12)))
                AND (NOT ?6 OR (o.status IN ('failed','interrupted') AND coalesce(o.reason,'') NOT IN ({BUYER_SIDE}))
                  OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND (a.position>1
                    OR (a.finished_ms IS NULL AND a.dispatched_ms IS NULL AND a.started_ms<?7))))
@@ -106,7 +134,10 @@ pub(super) fn orders(c: &Connection, f: &Filter, ts: i64) -> Result<Vec<Value>> 
             PAGE as i64 + 1,
             // As far back as the choices are kept, which also bounds the search
             // for a rare match.
-            ts - RETENTION_MS
+            ts - RETENTION_MS,
+            f.buyer,
+            only.map(|ids| encode(&ids)).transpose()?,
+            f.account
         ],
     )
 }
@@ -149,12 +180,19 @@ pub(super) async fn list(
             model: f.model.clone(),
             supplier: f.supplier.clone(),
             share: f.share.clone(),
+            pool: f.account.clone(),
+            buyer: f.buyer.clone(),
+            session: f.session.clone(),
             limit: PAGE as i64 + 1,
         })
         .await?;
+    let only = match &f.session {
+        Some(id) => Some(state.metrics.store().session_orders(id.clone()).await?),
+        None => None,
+    };
     let c = state.store.conn.lock().await;
     let ts = now();
-    let mut items = orders(&c, &f, ts)?;
+    let mut items = orders(&c, &f, only.as_deref(), ts)?;
     items.extend(refused.iter().map(refusal));
     // Stable: at the same millisecond the orders stay in front.
     items.sort_by_key(|v| std::cmp::Reverse(v["atMs"].as_i64()));
@@ -230,13 +268,7 @@ pub(super) async fn overview(
 ) -> Result<Json<Value>> {
     control::reader(&state, &h, true).await?;
     let ts = now();
-    let from = ts
-        - match q.range.as_deref().unwrap_or("day") {
-            "quarter" => 900_000,
-            "day" => 86_400_000,
-            "week" => RETENTION_MS,
-            _ => return Err(invalid("invalid range")),
-        };
+    let from = q.from(ts)?;
     let refused = state.metrics.store().refused_route_counts(from).await?;
     let network = Snapshot::new(&state).await;
     let c = state.store.conn.lock().await;
@@ -280,4 +312,197 @@ pub(super) async fn overview(
     Ok(Json(
         json!({"stats":stats,"flows":flows,"refused":refused,"supply":supply,"unlisted":unlisted,"names":names,"nowMs":ts}),
     ))
+}
+
+/// Longest list of buyers or accounts sent at once, and of partners in a row.
+const MOST_ROWS: usize = 100;
+const MOST_PARTNERS: usize = 12;
+/// How far back account events are shown.
+const EVENT_WINDOW_MS: i64 = 30 * 86_400_000;
+
+/// The same traffic from both ends: the accounts behind each buyer and the
+/// buyers behind each account. `spent` is what each buyer paid in that time.
+pub(super) fn people(
+    view: &Affinity,
+    events: &[AccountEvent],
+    spent: &BTreeMap<String, String>,
+) -> (Vec<Value>, Vec<Value>) {
+    struct Side<'a> {
+        attempts: i64,
+        last_ms: i64,
+        supplier: Option<&'a str>,
+        shares: BTreeSet<&'a str>,
+        partners: BTreeMap<&'a str, (i64, i64)>,
+    }
+    fn group<'a>(
+        pairs: impl Iterator<Item = (&'a str, &'a str, &'a crate::metrics::market_accounts::Pair)>,
+    ) -> BTreeMap<&'a str, Side<'a>> {
+        let mut out = BTreeMap::<&str, Side>::new();
+        for (id, partner, p) in pairs {
+            let side = out.entry(id).or_insert(Side {
+                attempts: 0,
+                last_ms: 0,
+                supplier: p.supplier.as_deref(),
+                shares: BTreeSet::new(),
+                partners: BTreeMap::new(),
+            });
+            side.attempts += p.attempts;
+            side.last_ms = side.last_ms.max(p.last_ms);
+            side.shares.insert(&p.share);
+            let link = side.partners.entry(partner).or_default();
+            link.0 += p.attempts;
+            link.1 = link.1.max(p.last_ms);
+        }
+        out
+    }
+    let partners = |side: &Side| {
+        let mut list: Vec<_> = side.partners.iter().collect();
+        list.sort_by_key(|(id, (n, _))| (std::cmp::Reverse(*n), **id));
+        list.iter()
+            .take(MOST_PARTNERS)
+            .map(|(id, (n, last))| json!({"id":id,"attempts":n,"lastMs":last}))
+            .collect::<Vec<_>>()
+    };
+    let accounts = group(
+        view.pairs
+            .iter()
+            .map(|p| (p.pool.as_str(), p.buyer.as_str(), p)),
+    );
+    let mut buyers: Vec<_> = group(
+        view.pairs
+            .iter()
+            .map(|p| (p.buyer.as_str(), p.pool.as_str(), p)),
+    )
+    .into_iter()
+    .map(|(id, side)| {
+        let t = view.buyers.get(id).cloned().unwrap_or_default();
+        (
+            (t.peak_day, side.partners.len(), t.requests),
+            json!({"id":id,"requests":t.requests,"sessions":t.sessions,"keys":t.keys,"peakDay":t.peak_day,
+                "paidUnits":spent.get(id),"attempts":side.attempts,"accounts":side.partners.len(),"lastMs":side.last_ms,"partners":partners(&side)}),
+        )
+    })
+    .collect();
+    buyers.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    buyers.truncate(MOST_ROWS);
+
+    // An account in trouble may no longer serve anyone.
+    let mut troubled = BTreeMap::<&str, Vec<&AccountEvent>>::new();
+    for e in events.iter().filter(|e| e.dismissed_ms.is_none()) {
+        troubled.entry(&e.pool).or_default().push(e);
+    }
+    let ids: BTreeSet<&str> = accounts.keys().chain(troubled.keys()).copied().collect();
+    let mut rows: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let side = accounts.get(id);
+            let own = troubled.get(id);
+            let last = own.and_then(|v| v.first());
+            let users = side.map_or(0, |s| s.partners.len());
+            let attempts = side.map_or(0, |s| s.attempts);
+            let shares = side.map_or_else(
+                || last.map(|e| e.share.as_str()).into_iter().collect(),
+                |s| s.shares.clone(),
+            );
+            (
+                (own.is_some(), users, attempts),
+                json!({"id":id,"supplier":side.map_or_else(|| last.and_then(|e| e.supplier.as_deref()), |s| s.supplier),
+                    "shares":shares,"attempts":attempts,"users":users,"lastMs":side.map(|s| s.last_ms),
+                    "events":own.map_or(0, Vec::len),"partners":side.map(partners).unwrap_or_default()}),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    rows.truncate(MOST_ROWS);
+    let plain = |v: Vec<(_, Value)>| v.into_iter().map(|(_, x)| x).collect();
+    let buyers = buyers.into_iter().map(|(_, x)| x).collect();
+    (buyers, plain(rows))
+}
+
+/// How well conversations stay put, how many accounts each buyer reaches, and
+/// which accounts the upstream turned against.
+pub(super) async fn affinity(
+    State(state): State<ServerState>,
+    Query(q): Query<Window>,
+    h: HeaderMap,
+) -> Result<Json<Value>> {
+    control::reader(&state, &h, true).await?;
+    let ts = now();
+    let from = q.from(ts)?;
+    let store = state.metrics.store();
+    let view = store.affinity(from).await?;
+    let events = store.account_events(ts - EVENT_WINDOW_MS).await?;
+    let c = state.store.conn.lock().await;
+    let spent = c
+        .prepare(
+            "SELECT buyer,cast(sum(paid_units) AS TEXT) FROM token_market_orders WHERE started_ms>=?1 GROUP BY buyer",
+        )?
+        .query_map(params![from], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<crate::db::Result<BTreeMap<String, String>>>()?;
+    let (buyers, accounts) = people(&view, &events, &spent);
+    let mut listed = Vec::new();
+    for e in &events {
+        // It answered again since, so it is back or never was gone.
+        let recovered: Option<i64> = c.query_row(
+            "SELECT min(finished_ms) FROM token_market_attempts WHERE share_id=?1 AND finished_ms>?2 AND effect='success' AND pool=?3",
+            params![e.share, e.last_ms, e.pool],
+            |r| r.get(0),
+        )?;
+        let mut v = json!(e);
+        v["recoveredMs"] = json!(recovered);
+        listed.push(v);
+    }
+    let mut ids = BTreeSet::new();
+    for v in buyers.iter().chain(&accounts) {
+        ids.extend(v["id"].as_str());
+        for x in v["partners"].as_array().into_iter().flatten() {
+            ids.extend(x["id"].as_str());
+        }
+        for x in v["shares"].as_array().into_iter().flatten() {
+            ids.extend(x.as_str());
+        }
+    }
+    for e in &events {
+        ids.extend([e.pool.as_str(), e.share.as_str()]);
+    }
+    for x in &view.conversations {
+        ids.insert(&x.buyer);
+        ids.extend(x.moves.iter().flat_map(|m| [m.from.as_str(), &m.to]));
+    }
+    let names = names(&c, ids)?;
+    Ok(Json(json!({"stats":{
+            "requests":view.requests,"tagged":view.tagged,"sessions":view.sessions,"continued":view.continued,
+            "settled":view.settled,"moves":view.moves,"buyers":view.buyers.len(),
+            "accounts":view.pairs.iter().map(|p| &p.pool).collect::<BTreeSet<_>>().len()},
+        "conversations":view.conversations,"buyers":buyers,"accounts":accounts,"events":listed,"names":names,"nowMs":ts})))
+}
+
+/// What the Router owner may say about an account.
+pub(super) const KINDS: [&str; 3] = ["banned", "login_lost", "denied"];
+
+/// Keep the owner's own mark on an account. The audit is written already.
+pub(super) async fn mark(
+    state: &ServerState,
+    pool: &str,
+    share: String,
+    kind: &str,
+    note: &str,
+) -> Result<()> {
+    let kind = KINDS
+        .into_iter()
+        .find(|k| *k == kind)
+        .ok_or_else(|| invalid("unknown account state"))?;
+    state
+        .metrics
+        .store()
+        .note_accounts(vec![crate::metrics::market_accounts::Signal {
+            at_ms: now(),
+            pool: pool.to_owned(),
+            share,
+            kind,
+            source: "manual",
+            note: Some(note.to_owned()),
+            ..Default::default()
+        }])
+        .await
 }

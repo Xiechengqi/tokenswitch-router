@@ -24,13 +24,33 @@ pub(super) const SCHEMA: &str = "
         buyer TEXT NOT NULL, key_id TEXT NOT NULL,
         model TEXT NOT NULL, api TEXT NOT NULL, class TEXT NOT NULL,
         reason TEXT, requests INTEGER NOT NULL DEFAULT 1,
-        candidates TEXT NOT NULL
+        candidates TEXT NOT NULL,
+        session TEXT, share TEXT, pool TEXT, supplier TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_token_route_order ON token_route_decisions(order_id) WHERE order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_token_route_at ON token_route_decisions(at_ms);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_token_route_refused
         ON token_route_decisions(minute,buyer,key_id,model,api,reason) WHERE order_id IS NULL;
 ";
+
+/// Columns that came later, for a database that already has the table.
+pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
+    for name in ["session", "share", "pool", "supplier"] {
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_route_decisions') WHERE name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE token_route_decisions ADD COLUMN {name} TEXT"
+            ))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_token_route_session
+            ON token_route_decisions(session,at_ms) WHERE session IS NOT NULL",
+    )
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +71,8 @@ pub struct RouteDecision {
     /// The same refusal within one minute is one row.
     pub requests: i64,
     pub candidates: Value,
+    /// Which conversation, as a keyed digest. Never what the caller sent.
+    pub session: Option<String>,
 }
 
 /// A refused request in a listing, without its candidates.
@@ -68,6 +90,9 @@ pub struct RouteFilter {
     pub model: Option<String>,
     pub supplier: Option<String>,
     pub share: Option<String>,
+    pub pool: Option<String>,
+    pub buyer: Option<String>,
+    pub session: Option<String>,
     pub limit: i64,
 }
 
@@ -91,7 +116,7 @@ impl RouteLog {
     }
 }
 
-const COLUMNS: &str = "at_ms,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates,seq";
+const COLUMNS: &str = "at_ms,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates,seq,session";
 
 fn read(r: &Row<'_>) -> rusqlite::Result<(i64, RouteDecision)> {
     Ok((
@@ -109,6 +134,7 @@ fn read(r: &Row<'_>) -> rusqlite::Result<(i64, RouteDecision)> {
             reason: r.get(9)?,
             requests: r.get(10)?,
             candidates: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+            session: r.get(13)?,
         },
     ))
 }
@@ -116,11 +142,16 @@ fn read(r: &Row<'_>) -> rusqlite::Result<(i64, RouteDecision)> {
 fn insert(conn: &mut Connection, items: &[RouteDecision]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     for d in items {
+        let chosen = d
+            .candidates
+            .as_array()
+            .and_then(|list| list.iter().find(|x| x["state"] == "chosen"));
+        let part = |key: &str| chosen.and_then(|x| x[key].as_str());
         tx.prepare_cached(
-            "INSERT INTO token_route_decisions(at_ms,minute,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates)
-             VALUES(?1,?1/60000,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            "INSERT INTO token_route_decisions(at_ms,minute,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates,session,share,pool,supplier)
+             VALUES(?1,?1/60000,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(minute,buyer,key_id,model,api,reason) WHERE order_id IS NULL DO UPDATE SET
-                requests=requests+excluded.requests,at_ms=max(at_ms,excluded.at_ms),candidates=excluded.candidates",
+                requests=requests+excluded.requests,at_ms=max(at_ms,excluded.at_ms),candidates=excluded.candidates,session=excluded.session",
         )?
         .execute(params![
             d.at_ms,
@@ -135,13 +166,17 @@ fn insert(conn: &mut Connection, items: &[RouteDecision]) -> rusqlite::Result<()
             d.reason,
             d.requests,
             d.candidates.to_string(),
+            d.session,
+            part("share"),
+            part("pool"),
+            part("supplier"),
         ])?;
     }
     tx.commit()
 }
 
 impl MetricsStore {
-    async fn routes<T: Send + 'static>(
+    pub(super) async fn routes<T: Send + 'static>(
         &self,
         task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, AppError> {
@@ -173,12 +208,30 @@ impl MetricsStore {
             c.prepare(&format!(
                 "SELECT {COLUMNS} FROM token_route_decisions WHERE order_id IS NULL
                    AND (?1 IS NULL OR (at_ms,seq)<(?1,?2)) AND (?3 IS NULL OR model=?3)
-                   AND ((?4 IS NULL AND ?5 IS NULL) OR EXISTS(SELECT 1 FROM json_each(candidates)
-                     WHERE (?4 IS NULL OR json_extract(value,'$.supplier')=?4) AND (?5 IS NULL OR json_extract(value,'$.share')=?5)))
+                   AND (?7 IS NULL OR buyer=?7) AND (?8 IS NULL OR session=?8)
+                   AND ((?4 IS NULL AND ?5 IS NULL AND ?9 IS NULL) OR EXISTS(SELECT 1 FROM json_each(candidates)
+                     WHERE (?4 IS NULL OR json_extract(value,'$.supplier')=?4) AND (?5 IS NULL OR json_extract(value,'$.share')=?5)
+                       AND (?9 IS NULL OR json_extract(value,'$.pool')=?9)))
                  ORDER BY at_ms DESC,seq DESC LIMIT ?6"
             ))?
-            .query_map(params![ms, seq, f.model, f.supplier, f.share, f.limit], read)?
+            .query_map(
+                params![ms, seq, f.model, f.supplier, f.share, f.limit, f.buyer, f.session, f.pool],
+                read,
+            )?
             .map(|row| row.map(|(seq, decision)| RouteRefusal { seq, decision }))
+            .collect()
+        })
+        .await
+    }
+
+    /// The orders of one conversation, newest first.
+    pub async fn session_orders(&self, session: String) -> Result<Vec<String>, AppError> {
+        self.routes(move |c| {
+            c.prepare(
+                "SELECT DISTINCT order_id FROM token_route_decisions
+                 WHERE session=?1 AND order_id IS NOT NULL ORDER BY at_ms DESC LIMIT 2000",
+            )?
+            .query_map(params![session], |r| r.get(0))?
             .collect()
         })
         .await
@@ -247,6 +300,7 @@ mod tests {
                 .then(|| "model_temporarily_unavailable".into()),
             requests: 1,
             candidates: json!([{"share":"a","supplier":"codex","state":"excluded","reason":"offline"}]),
+            session: Some("s".into()),
         }
     }
 

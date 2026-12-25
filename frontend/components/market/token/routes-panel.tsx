@@ -36,6 +36,8 @@ import {
 } from "./common";
 import { apiNames } from "./endpoints";
 import { names as labelNames, TONES } from "./order-text";
+import { Affinity } from "./route-affinity";
+import { Dot, duration, INK, nameOf, timeOf, whenOf } from "./route-text";
 import { Scheduling } from "./orders";
 import { pickName, RouteFlow, type Target } from "./route-flow";
 import {
@@ -55,34 +57,10 @@ import { supplyState } from "./selling";
 type Labels = Record<string, string>;
 const RANGES = ["quarter", "day", "week"] as const;
 type Range = (typeof RANGES)[number];
+const VIEWS = ["live", "sessions", "buyers", "accounts"] as const;
+type View = (typeof VIEWS)[number];
 /** A week is summed from every attempt in it, so it is asked for less often. */
 const REFRESH: Record<Range, number> = { quarter: 5000, day: 15_000, week: 120_000 };
-
-const DOT: Record<RentalTone, string> = {
-  ok: "bg-emerald-500",
-  info: "bg-sky-500",
-  warn: "bg-amber-500",
-  danger: "bg-rose-500",
-  idle: "bg-slate-400",
-};
-const INK: Record<RentalTone, string> = {
-  ok: "text-slate-600",
-  info: "text-sky-800",
-  warn: "text-amber-800",
-  danger: "text-rose-700",
-  idle: "text-slate-600",
-};
-
-function duration(w: Words, ms: number) {
-  if (ms < 1000) return Math.round(ms) + w(" 毫秒", " ms");
-  if (ms < 10_000) return (ms / 1000).toFixed(1) + w(" 秒", " s");
-  if (ms < 60_000) return Math.floor(ms / 1000) + w(" 秒", " s");
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 60) return minutes + w(" 分 ", " min ") + Math.floor((ms % 60_000) / 1000) + w(" 秒", " s");
-  if (minutes < 2880) return Math.floor(minutes / 60) + w(" 小时", " h");
-  return Math.floor(minutes / 1440) + w(" 天", " days");
-}
-const nameOf = (names: Names, id: string) => names[id] ?? id.slice(0, 8);
 
 /** Supply states read as sellers see them, everything else as in orders. */
 function reasonText(w: Words, labels: Labels, code: string) {
@@ -129,35 +107,29 @@ function stateText(w: Words, labels: Labels, c: Candidate, now: number): { tone:
   }
 }
 
-function Dot({ tone, pulse }: { tone: RentalTone; pulse?: boolean }) {
-  return (
-    <span
-      aria-hidden
-      className={
-        "size-1.5 shrink-0 rounded-full " + DOT[tone] + (pulse ? " animate-pulse motion-reduce:animate-none" : "")
-      }
-    />
-  );
-}
-
 export function Routes({ version }: { version: number }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const labels = labelNames(w);
+  const [view, setView] = React.useState<View>("live");
   const [range, setRange] = React.useState<Range>("day");
   const [picked, pick] = React.useState<Target>();
   const [problem, setProblem] = React.useState(false);
   const [live, setLive] = React.useState(true);
   const [pages, setPages] = React.useState<string[]>([]);
   const [open, setOpen] = React.useState<RouteItem>();
-  const overview = useData<Overview>("admin/routes/overview?range=" + range, version, live ? REFRESH[range] : 0);
+  const overview = useData<Overview>(
+    view === "live" ? "admin/routes/overview?range=" + range : null,
+    version,
+    live ? REFRESH[range] : 0,
+  );
   const query = new URLSearchParams();
   if (picked) query.set(picked.kind, picked.id);
   if (problem) query.set("problem", "true");
   const before = pages.at(-1);
   if (before) query.set("before", before);
   const list = useData<RoutePage>(
-    "admin/routes" + (query.size ? "?" + query : ""),
+    view === "live" ? "admin/routes" + (query.size ? "?" + query : "") : null,
     version,
     // An older page no longer changes. A filter may search a whole week.
     !live || before ? 0 : picked || problem ? 5000 : 2000,
@@ -173,6 +145,19 @@ export function Routes({ version }: { version: number }) {
     pick(next);
     setPages([]);
   };
+  /** From any page to the requests behind a name. */
+  const trace = (next: Target) => {
+    choose(next);
+    setOpen(undefined);
+    setView("live");
+  };
+  const viewName = {
+    live: w("实时", "Live"),
+    sessions: w("会话", "Conversations"),
+    buyers: w("用户", "Buyers"),
+    accounts: w("账号", "Accounts"),
+  };
+  const tabs = React.useRef<HTMLDivElement>(null);
   const rangeName = { quarter: w("15 分钟", "15 min"), day: w("24 小时", "24 hours"), week: w("7 天", "7 days") };
   const s = totals?.stats;
   const percent = (part: number, whole: number) => (whole ? ((100 * part) / whole).toFixed(1) + "%" : "—");
@@ -180,180 +165,218 @@ export function Routes({ version }: { version: number }) {
   const shown = open && (page?.items.find((x) => x.id === open.id) ?? open);
   return (
     <div className="grid min-w-0 grid-cols-1 gap-5">
-      <section aria-labelledby="routes-flow" className="grid min-w-0 gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 id="routes-flow" className={heading}>
-            {w("请求流向", "Request flow")}
-          </h3>
-          <span role="group" aria-label={w("时间范围", "Range")} className="flex gap-1">
-            {RANGES.map((id) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={id === range}
-                className={tab(id === range)}
-                onClick={() => setRange(id)}
-              >
-                {rangeName[id]}
-              </button>
-            ))}
-          </span>
-          <button
-            type="button"
-            aria-pressed={live}
-            className={tab(live) + " ml-auto"}
-            title={live ? w("点按暂停自动刷新", "Pause updates") : w("点按恢复自动刷新", "Resume updates")}
-            onClick={() => setLive(!live)}
-          >
-            <CircleDot aria-hidden className={"size-3.5" + (live ? " animate-pulse motion-reduce:animate-none" : "")} />
-            {live ? w("实时", "Live") : w("已暂停", "Paused")}
-          </button>
-        </div>
-        {overview.error ? <Alert status="danger">{overview.error}</Alert> : null}
-        {s ? (
-          <dl className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-4">
-            <RentalStat
-              icon={Activity}
-              label={w("请求", "Requests")}
-              value={s.orders.toLocaleString()}
-              hint={s.active ? s.active + w(" 个进行中", " in progress") : w("当前没有进行中的", "None in progress")}
-            />
-            <RentalStat
-              icon={CircleCheck}
-              label={w("成功率", "Success rate")}
-              value={percent(s.succeeded, s.judged)}
-              hint={w("不含买家自己取消或出错", "Excludes buyer stops and errors")}
-            />
-            <RentalStat
-              icon={Shuffle}
-              label={w("换池救回", "Saved by switching")}
-              value={s.switched ? s.rescued + " / " + s.switched : "—"}
-              hint={
-                s.switched
-                  ? w("成功 / 换过 Share 的请求", "Succeeded / switched Share")
-                  : w("没有请求换过 Share", "No request switched")
-              }
-            />
-            <RentalStat
-              icon={CircleOff}
-              label={w("未接单", "Not accepted")}
-              value={s.refused.toLocaleString()}
-              hint={w("没有选到 Share，未产生费用", "No Share chosen, not charged")}
-            />
-          </dl>
-        ) : null}
-        {!totals ? (
-          overview.loading ? (
-            <Empty>{w("正在加载…", "Loading…")}</Empty>
-          ) : null
-        ) : totals.flows.length || Object.keys(totals.refused).length ? (
-          <RouteFlow data={totals} names={totals.names} picked={picked} pick={choose} />
-        ) : (
-          <Empty>{w("这段时间没有请求", "No requests in this period")}</Empty>
-        )}
-      </section>
-
-      <section aria-labelledby="routes-list" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 id="routes-list" className={heading}>
-            {w("请求链路", "Request paths")}
-          </h3>
-          {picked ? (
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div
+          ref={tabs}
+          role="tablist"
+          aria-label={w("链路视角", "Routing views")}
+          className="flex min-w-0 items-center gap-1 overflow-x-auto max-sm:basis-full"
+          onKeyDown={(e) => {
+            const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+            if (!step) return;
+            e.preventDefault();
+            const at = (VIEWS.indexOf(view) + step + VIEWS.length) % VIEWS.length;
+            setView(VIEWS[at]);
+            (tabs.current?.children[at] as HTMLElement | undefined)?.focus();
+          }}
+        >
+          {VIEWS.map((id) => (
             <button
+              key={id}
               type="button"
-              className={tab(true) + " min-w-0 max-w-full shrink"}
-              aria-label={w("取消筛选 ", "Clear filter ") + pickName(w, shares, picked)}
-              onClick={() => choose()}
+              role="tab"
+              aria-selected={id === view}
+              tabIndex={id === view ? 0 : -1}
+              className={tab(id === view)}
+              onClick={() => setView(id)}
             >
-              <span className="truncate">{pickName(w, shares, picked)}</span>
-              <X aria-hidden className="size-3.5 shrink-0" />
+              {viewName[id]}
             </button>
-          ) : null}
-          <button
-            type="button"
-            aria-pressed={problem}
-            className={tab(problem) + " ml-auto"}
-            title={w(
-              "失败、中断、换过 Share、超过 30 秒没有响应，以及未接单的请求",
-              "Failed, interrupted, switched Share, silent for over 30 s, or not accepted",
-            )}
-            onClick={() => {
-              setProblem(!problem);
-              setPages([]);
-            }}
-          >
-            <TriangleAlert aria-hidden className="size-3.5" />
-            {w("只看异常", "Problems only")}
-          </button>
+          ))}
         </div>
-        {list.error ? <Alert status="danger">{list.error}</Alert> : null}
-        {!page ? (
-          list.loading ? (
-            <Empty>{w("正在加载…", "Loading…")}</Empty>
-          ) : null
-        ) : page.items.length ? (
-          <ul
-            aria-busy={!list.data}
-            className={
-              "divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-300 bg-white text-sm transition-opacity motion-reduce:transition-none" +
-              (list.data ? "" : " opacity-60")
-            }
-          >
-            {page.items.map((item) => (
-              <Row
-                key={item.id}
-                item={item}
-                names={page.names}
-                now={page.nowMs}
-                labels={labels}
-                locale={locale}
-                select={() => setOpen(item)}
-              />
-            ))}
-          </ul>
-        ) : (
-          <Empty>
-            {problem
-              ? w("没有异常请求", "No problem requests")
-              : picked
-                ? w("没有符合筛选的请求", "No matching requests")
-                : w("还没有请求", "No requests yet")}
-          </Empty>
-        )}
-        {page && (pages.length || page.hasMore) ? (
-          <div className="flex items-center justify-end gap-2">
-            {pages.length ? (
-              <span className={"mr-auto " + muted}>{w("较早的请求，不自动刷新", "Older requests, not refreshed")}</span>
+        <span role="group" aria-label={w("时间范围", "Range")} className="flex gap-1 sm:ml-auto">
+          {RANGES.map((id) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={id === range}
+              className={tab(id === range)}
+              onClick={() => setRange(id)}
+            >
+              {rangeName[id]}
+            </button>
+          ))}
+        </span>
+        <button
+          type="button"
+          aria-pressed={live}
+          className={tab(live) + " max-sm:ml-auto"}
+          title={live ? w("点按暂停自动刷新", "Pause updates") : w("点按恢复自动刷新", "Resume updates")}
+          onClick={() => setLive(!live)}
+        >
+          <CircleDot aria-hidden className={"size-3.5" + (live ? " animate-pulse motion-reduce:animate-none" : "")} />
+          {live ? w("自动刷新", "Auto refresh") : w("已暂停", "Paused")}
+        </button>
+      </div>
+      {view === "live" ? (
+        <>
+          <section aria-labelledby="routes-flow" className="grid min-w-0 gap-3">
+            <h3 id="routes-flow" className={heading}>
+              {w("请求流向", "Request flow")}
+            </h3>
+            {overview.error ? <Alert status="danger">{overview.error}</Alert> : null}
+            {s ? (
+              <dl className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-4">
+                <RentalStat
+                  icon={Activity}
+                  label={w("请求", "Requests")}
+                  value={s.orders.toLocaleString()}
+                  hint={
+                    s.active ? s.active + w(" 个进行中", " in progress") : w("当前没有进行中的", "None in progress")
+                  }
+                />
+                <RentalStat
+                  icon={CircleCheck}
+                  label={w("成功率", "Success rate")}
+                  value={percent(s.succeeded, s.judged)}
+                  hint={w("不含买家自己取消或出错", "Excludes buyer stops and errors")}
+                />
+                <RentalStat
+                  icon={Shuffle}
+                  label={w("换池救回", "Saved by switching")}
+                  value={s.switched ? s.rescued + " / " + s.switched : "—"}
+                  hint={
+                    s.switched
+                      ? w("成功 / 换过 Share 的请求", "Succeeded / switched Share")
+                      : w("没有请求换过 Share", "No request switched")
+                  }
+                />
+                <RentalStat
+                  icon={CircleOff}
+                  label={w("未接单", "Not accepted")}
+                  value={s.refused.toLocaleString()}
+                  hint={w("没有选到 Share，未产生费用", "No Share chosen, not charged")}
+                />
+              </dl>
             ) : null}
-            <Button
-              size="sm"
-              className="h-9"
-              variant="outline"
-              isDisabled={!pages.length}
-              onPress={() => setPages(pages.slice(0, -1))}
-            >
-              {w("上一页", "Previous")}
-            </Button>
-            <Button
-              size="sm"
-              className="h-9"
-              variant="outline"
-              isDisabled={!list.data?.hasMore}
-              onPress={() => {
-                const last = list.data?.items.at(-1);
-                if (last) setPages([...pages, last.atMs + "-" + last.id]);
-              }}
-            >
-              {w("下一页", "Next")}
-            </Button>
-          </div>
-        ) : null}
-      </section>
+            {!totals ? (
+              overview.loading ? (
+                <Empty>{w("正在加载…", "Loading…")}</Empty>
+              ) : null
+            ) : totals.flows.length || Object.keys(totals.refused).length ? (
+              <RouteFlow data={totals} names={totals.names} picked={picked} pick={choose} />
+            ) : (
+              <Empty>{w("这段时间没有请求", "No requests in this period")}</Empty>
+            )}
+          </section>
 
-      {totals ? <SupplyBoard data={totals} picked={picked} labels={labels} /> : null}
-      <DetailRows>
-        <Scheduling version={version} />
-      </DetailRows>
+          <section aria-labelledby="routes-list" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h3 id="routes-list" className={heading}>
+                {w("请求链路", "Request paths")}
+              </h3>
+              {picked ? (
+                <button
+                  type="button"
+                  className={tab(true) + " min-w-0 max-w-full shrink"}
+                  aria-label={w("取消筛选 ", "Clear filter ") + pickName(w, shares, picked)}
+                  onClick={() => choose()}
+                >
+                  <span className="truncate">{pickName(w, shares, picked)}</span>
+                  <X aria-hidden className="size-3.5 shrink-0" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                aria-pressed={problem}
+                className={tab(problem) + " ml-auto"}
+                title={w(
+                  "失败、中断、换过 Share、超过 30 秒没有响应，以及未接单的请求",
+                  "Failed, interrupted, switched Share, silent for over 30 s, or not accepted",
+                )}
+                onClick={() => {
+                  setProblem(!problem);
+                  setPages([]);
+                }}
+              >
+                <TriangleAlert aria-hidden className="size-3.5" />
+                {w("只看异常", "Problems only")}
+              </button>
+            </div>
+            {list.error ? <Alert status="danger">{list.error}</Alert> : null}
+            {!page ? (
+              list.loading ? (
+                <Empty>{w("正在加载…", "Loading…")}</Empty>
+              ) : null
+            ) : page.items.length ? (
+              <ul
+                aria-busy={!list.data}
+                className={
+                  "divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-300 bg-white text-sm transition-opacity motion-reduce:transition-none" +
+                  (list.data ? "" : " opacity-60")
+                }
+              >
+                {page.items.map((item) => (
+                  <Row
+                    key={item.id}
+                    item={item}
+                    names={page.names}
+                    now={page.nowMs}
+                    labels={labels}
+                    locale={locale}
+                    select={() => setOpen(item)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <Empty>
+                {problem
+                  ? w("没有异常请求", "No problem requests")
+                  : picked
+                    ? w("没有符合筛选的请求", "No matching requests")
+                    : w("还没有请求", "No requests yet")}
+              </Empty>
+            )}
+            {page && (pages.length || page.hasMore) ? (
+              <div className="flex items-center justify-end gap-2">
+                {pages.length ? (
+                  <span className={"mr-auto " + muted}>
+                    {w("较早的请求，不自动刷新", "Older requests, not refreshed")}
+                  </span>
+                ) : null}
+                <Button
+                  size="sm"
+                  className="h-9"
+                  variant="outline"
+                  isDisabled={!pages.length}
+                  onPress={() => setPages(pages.slice(0, -1))}
+                >
+                  {w("上一页", "Previous")}
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-9"
+                  variant="outline"
+                  isDisabled={!list.data?.hasMore}
+                  onPress={() => {
+                    const last = list.data?.items.at(-1);
+                    if (last) setPages([...pages, last.atMs + "-" + last.id]);
+                  }}
+                >
+                  {w("下一页", "Next")}
+                </Button>
+              </div>
+            ) : null}
+          </section>
+
+          {totals ? <SupplyBoard data={totals} picked={picked} labels={labels} /> : null}
+          <DetailRows>
+            <Scheduling version={version} />
+          </DetailRows>
+        </>
+      ) : (
+        <Affinity view={view} range={range} live={live} version={version} trace={trace} />
+      )}
       {shown ? (
         <RouteDialog
           key={shown.id}
@@ -362,20 +385,13 @@ export function Routes({ version }: { version: number }) {
           now={page?.nowMs ?? shown.atMs}
           labels={labels}
           locale={locale}
+          trace={trace}
           close={() => setOpen(undefined)}
         />
       ) : null}
     </div>
   );
 }
-
-const timeOf = (ms: number, locale: string) =>
-  new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-/** Today by the clock, older by the date too. */
-const whenOf = (ms: number, locale: string) =>
-  (new Date(ms).toDateString() === new Date().toDateString()
-    ? ""
-    : new Date(ms).toLocaleDateString(locale, { month: "numeric", day: "numeric" }) + " ") + timeOf(ms, locale);
 
 function outcome(w: Words, labels: Labels, item: RouteItem): { tone: RentalTone; text: string } {
   if (item.status === "refused")
@@ -622,6 +638,7 @@ function RouteDialog({
   now,
   labels,
   locale,
+  trace,
   close,
 }: {
   item: RouteItem;
@@ -629,6 +646,7 @@ function RouteDialog({
   now: number;
   labels: Labels;
   locale: string;
+  trace: (next: Target) => void;
   close: () => void;
 }) {
   const w = useWords();
@@ -641,6 +659,7 @@ function RouteDialog({
   const known = { ...names, ...data?.names };
   const end = outcome(w, labels, item);
   const decisions = data?.decisions ?? [];
+  const session = decisions.find((d) => d.session)?.session;
   const positions = [...new Set([...decisions.map((d) => d.position), ...item.attempts.map((a) => a.position)])].sort(
     (a, b) => a - b,
   );
@@ -695,6 +714,21 @@ function RouteDialog({
           />
         ))}
       </ol>
+      <div className="flex min-w-0 flex-wrap gap-2">
+        {session ? (
+          <Button size="sm" className="h-9" variant="outline" onPress={() => trace({ kind: "session", id: session })}>
+            {w("此会话的请求", "This conversation")}
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          className="h-9"
+          variant="outline"
+          onPress={() => trace({ kind: "buyer", id: item.buyer, name: known[item.buyer] })}
+        >
+          {w("此用户的请求", "This buyer")}
+        </Button>
+      </div>
       {item.status === "refused" ? null : <CopyValue label={w("订单号", "Order ID")} value={item.id} />}
     </Dialog>
   );

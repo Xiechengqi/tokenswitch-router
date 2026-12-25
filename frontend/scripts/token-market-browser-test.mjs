@@ -80,6 +80,8 @@ try {
   page.on("pageerror", (e) => errors.push(e.message));
   const id = "tm_" + "a".repeat(32);
   const routeQueries = [];
+  let accountEvents = true;
+  const accountMarks = [];
   const routeNames = { "share-a": "alpha--home", "share-b": "beta--home", "share-c": "gamma--home", buyer: "b@x.test" };
   const weighed = { share: "share-a", supplier: "openrouter", ppm: 100_000, active: 1, modelActive: 1, capacity: 2, sticky: false };
   const order = {
@@ -366,6 +368,78 @@ try {
         nowMs: 1_800_000_000_000,
       });
     }
+    if (pathname === "/v1/admin/token-market/routes/affinity") {
+      const at = 1_799_999_940_000;
+      const event = { pool: "pool-a", share: "share-a", supplier: "openrouter", firstMs: at, lastMs: at, signals: 2 };
+      const empty = { orderId: null, http: null, code: null, note: null, dismissedMs: null, recoveredMs: null };
+      return json({
+        stats: {
+          requests: 20,
+          tagged: 15,
+          sessions: 3,
+          continued: 2,
+          settled: 1,
+          moves: { busy: 2, cheaper: 1 },
+          buyers: 1,
+          accounts: 2,
+        },
+        conversations: [
+          {
+            id: "abcdef0123456789",
+            buyer: "buyer",
+            requests: 9,
+            shares: 2,
+            accounts: 2,
+            keys: 1,
+            models: ["gpt-6.1-fixture"],
+            firstMs: at,
+            lastMs: at,
+            moved: 2,
+            moves: [
+              { atMs: at, from: "share-a", to: "share-b", why: "busy" },
+              { atMs: at, from: "share-b", to: "share-a", why: "cheaper" },
+            ],
+          },
+        ],
+        buyers: [
+          {
+            id: "buyer",
+            requests: 20,
+            attempts: 20,
+            sessions: 3,
+            keys: 1,
+            peakDay: 6,
+            paidUnits: "8640000",
+            accounts: 2,
+            lastMs: at,
+            partners: [
+              { id: "pool-a", attempts: 15, lastMs: at },
+              { id: "pool-b", attempts: 5, lastMs: at },
+            ],
+          },
+        ],
+        accounts: [
+          {
+            id: "pool-a",
+            supplier: "openrouter",
+            shares: ["share-a"],
+            attempts: 15,
+            users: 1,
+            lastMs: at,
+            events: 1,
+            partners: [{ id: "buyer", attempts: 15, lastMs: at }],
+          },
+        ],
+        events: accountEvents
+          ? [
+              { ...event, ...empty, id: 7, kind: "banned", source: "order", http: 401, code: "account_deactivated" },
+              { ...event, ...empty, id: 6, kind: "login_lost", source: "health", http: 401, recoveredMs: at + 9 },
+            ]
+          : [],
+        names: { ...routeNames, "pool-a": "alpha--home", "pool-b": "beta--home" },
+        nowMs: 1_800_000_000_000,
+      });
+    }
     if (pathname.startsWith("/v1/admin/token-market/routes/"))
       return json({
         decisions: [
@@ -375,6 +449,7 @@ try {
             position: 1,
             reason: null,
             requests: 1,
+            session: "abcdef0123456789",
             candidates: [
               { ...weighed, state: "chosen" },
               { ...weighed, share: "share-b", supplier: "codex_oauth", state: "ready", ppm: 150_000 },
@@ -385,6 +460,12 @@ try {
         nowMs: 1_800_000_000_000,
       });
     if (pathname === "/v1/admin/token-market/actions") {
+      const sent = route.request().postDataJSON();
+      if (["mark_account", "dismiss_account_event"].includes(sent.action)) {
+        accountMarks.push([sent.action, sent.subject, sent.kind, sent.reason]);
+        accountEvents = sent.action !== "dismiss_account_event";
+        return json({ ok: true });
+      }
       decisions.push(route.request().postDataJSON());
       if (decisions.length === 1) return route.abort("failed");
       review = false;
@@ -759,6 +840,43 @@ try {
   assert.ok(routeQueries.includes("share=share-b&problem=true&before=1799999900000-r7"), routeQueries.join(" "));
   await page.getByRole("button", { name: "取消筛选 beta--home" }).click();
   await page.getByText("较早的请求，不自动刷新").waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "只看异常" }).click();
+  // The conversation behind a request, then how conversations and people spread.
+  await live.click();
+  await page.getByRole("dialog").getByRole("button", { name: "此会话的请求" }).click();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "取消筛选 会话 abcdef" }).waitFor();
+  await page.getByRole("tab", { name: "会话" }).click();
+  await page.getByText("其中 1 次原 Share 仍可用").waitFor();
+  const reason = page.getByRole("region", { name: "换 Share 的原因" }).getByRole("listitem");
+  assert.match(await reason.nth(0).innerText(), /有更便宜的供应商\s*可避免\s*1/);
+  await page.getByRole("button", { name: /b@x\.test.*alpha--home.*并发已满.*beta--home.*换了 2 次/ }).click();
+  await page.getByRole("tab", { name: "实时", selected: true }).waitFor();
+  assert.ok(routeQueries.at(-1).includes("session=abcdef0123456789"), routeQueries.at(-1));
+  await page.getByRole("tab", { name: "用户" }).click();
+  await page.getByText("单日最多 6").waitFor();
+  await page.getByRole("button", { name: /^beta--home\s*25%/ }).click();
+  await page.getByRole("button", { name: "取消筛选 beta--home" }).waitFor();
+  assert.ok(routeQueries.at(-1).includes("account=pool-b"), routeQueries.at(-1));
+  await page.getByRole("tab", { name: "账号", exact: true }).click();
+  const incidents = page.getByRole("region", { name: /风控事件/ });
+  await incidents.getByText("账号被封").waitFor();
+  assert.equal(await incidents.getByRole("listitem").count(), 1);
+  await incidents.getByRole("button", { name: "包括已恢复和误报" }).click();
+  await incidents.getByText("已恢复", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "标记", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "登录失效" }).click();
+  await page.getByRole("dialog").getByRole("textbox", { name: "说明" }).fill("收到邮件");
+  await page.getByRole("dialog").getByRole("button", { name: "保存标记" }).click();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await incidents.getByRole("button", { name: "误报", exact: true }).first().click();
+  await page.getByRole("dialog").getByRole("textbox", { name: "原因" }).fill("测试");
+  await page.getByRole("dialog").getByRole("button", { name: "标为误报" }).click();
+  await page.getByText("最近 30 天没有账号被封或登录失效").waitFor();
+  assert.deepEqual(accountMarks, [
+    ["mark_account", "pool-a", "login_lost", "收到邮件"],
+    ["dismiss_account_event", "7", undefined, "测试"],
+  ]);
   assert.equal(await page.getByRole("tab", {name:/供给准入/}).count(),0);
   assert.equal(configured, undefined);
   // Saving while the market is open needs the resale confirmation.

@@ -4,13 +4,17 @@ import * as React from "react";
 import { muted, modelName, Provider, providerName, useWords, type Words } from "./common";
 import { band, flowLayout, throughNode, type FlowNode, type Names, type Overview } from "./route-model";
 
-export type Target = { kind: FlowNode["kind"]; id: string };
+/** What the request list is narrowed to. Only the first three stand in the diagram. */
+export type Target = { kind: FlowNode["kind"] | "account" | "buyer" | "session"; id: string; name?: string };
 
 const COLUMNS =
   "grid-cols-[minmax(0,28fr)_minmax(0,9fr)_minmax(0,28fr)_minmax(0,9fr)_minmax(0,28fr)] sm:grid-cols-[minmax(0,22fr)_minmax(0,17fr)_minmax(0,22fr)_minmax(0,17fr)_minmax(0,22fr)]";
 
-export function pickName(w: Words, names: Names, { kind, id }: Target) {
-  return kind === "model" ? modelName(id) : kind === "supplier" ? providerName(id, w) : (names[id] ?? id.slice(0, 8));
+export function pickName(w: Words, names: Names, { kind, id, name }: Target) {
+  if (kind === "model") return modelName(id);
+  if (kind === "supplier") return providerName(id, w);
+  if (kind === "session") return w("会话 ", "Conversation ") + id.slice(0, 6);
+  return name ?? names[id] ?? id.slice(0, 8);
 }
 
 /** Where attempts went: models to suppliers to Shares. Choosing a node filters the page around it. */
