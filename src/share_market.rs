@@ -335,6 +335,9 @@ pub struct ListingView {
     pub supported_apps: Vec<String>,
     pub provider_family: String,
     pub provider_families: Vec<String>,
+    /// For the Share's current owner only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subscription_usage: Vec<crate::subscription_usage::SubscriptionUsage>,
     pub app_capabilities: Vec<ShareMarketAppCapability>,
     pub model_health_status: crate::models::ShareModelHealthStatus,
     pub live_model_health_status: crate::models::ShareModelHealthStatus,
@@ -6116,6 +6119,19 @@ impl AppStore {
             .into_iter()
             .filter(|capability| share_supports_app(&support, &capability.app))
             .collect::<Vec<_>>();
+            let subscription_usage = if crate::share_account_identity::is_share_owner(
+                Some(&current_owner_email),
+                viewer.map(|value| value.email.as_str()),
+            ) {
+                self.subscription_usage.of_stored_share(
+                    &share_id,
+                    &bindings_json,
+                    app_runtimes_json.as_deref(),
+                    app_providers_json.as_deref(),
+                )
+            } else {
+                Vec::new()
+            };
             if self.share_has_requested_model_blocks(&share_id) {
                 let legacy =
                     crate::store::share_requested_model_blocks_from_conn(&conn, &share_id)?;
@@ -6515,6 +6531,7 @@ impl AppStore {
                 supported_apps,
                 provider_family,
                 provider_families,
+                subscription_usage,
                 app_capabilities,
                 model_health_status,
                 live_model_health_status,

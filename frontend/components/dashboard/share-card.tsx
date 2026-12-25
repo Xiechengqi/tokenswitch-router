@@ -60,6 +60,7 @@ import {
 import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
 import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 
 function requestBelongsToApp(request: ShareRequestLog, app: CoreShareApp) {
@@ -389,7 +390,8 @@ export const ShareCard = React.memo(function ShareCard({
 
         <ShareProviderStatusPanel view={providerPanelView} wrapPrimaryLine />
 
-        <div className="grid gap-2 text-[11px]">
+        <div className="grid content-start gap-2 text-[11px]">
+          <SubscriptionUsageMeters usage={share.subscriptionUsage} />
           <div className="grid grid-cols-2 gap-2">
             <div className="min-w-0">
               <span className="block text-muted-foreground">

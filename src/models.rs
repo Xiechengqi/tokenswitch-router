@@ -5120,6 +5120,9 @@ pub struct ShareView {
     pub app_providers: ShareAppProviders,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_image_test_model: Option<&'static str>,
+    /// For the Share's owner and Router admins only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subscription_usage: Vec<crate::subscription_usage::SubscriptionUsage>,
     pub installation_id: String,
     pub is_online: bool,
     pub route_state: String,

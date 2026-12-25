@@ -30,6 +30,7 @@
 | --- | --- | --- |
 | [share-account-presentation.md](share/share-account-presentation.md) | 权威 | Share 账号展示规则 |
 | [share-local-test.md](share/share-local-test.md) | 权威 | Share 本地测试步骤 |
+| [subscription-usage.md](share/subscription-usage.md) | 权威 | 订阅额度设置、近 7 天和近 30 天用量的口径、可见范围与汇总方式 |
 
 ## Share Market `docs/share-market/`
 

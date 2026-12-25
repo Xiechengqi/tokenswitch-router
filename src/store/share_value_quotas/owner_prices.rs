@@ -1119,7 +1119,33 @@ impl EffectivePrices {
     }
 }
 
+/// What one installation pays per token, at any moment.
+pub(crate) struct PriceBook {
+    effective: EffectivePrices,
+    owner: HashMap<String, Vec<OwnerPriceGeneration>>,
+    catalog: Arc<crate::model_price_catalog::PricingCatalog>,
+}
+impl PriceBook {
+    pub(crate) fn at(&self, model: &str, at_unix: i64) -> Option<&ModelPrice> {
+        let (key, owner) = self.effective.resolve(model)?;
+        if owner {
+            owner_price_at(&self.owner, &key, at_unix.saturating_mul(1000))
+        } else {
+            self.catalog.price_at(&key, at_unix)
+        }
+    }
+}
+
 impl AppStore {
+    pub(crate) async fn price_book(&self, installation: &str) -> Result<PriceBook, AppError> {
+        let effective = self.installation_effective_prices(installation).await?;
+        let owner = owner_price_generations(&*self.conn.lock().await, installation)?;
+        Ok(PriceBook {
+            effective,
+            owner,
+            catalog: self.pricing_catalog(),
+        })
+    }
     pub(crate) async fn owner_model_prices(
         &self,
         share_id: &str,

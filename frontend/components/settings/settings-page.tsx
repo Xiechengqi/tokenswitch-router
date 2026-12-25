@@ -35,6 +35,7 @@ import { AnnouncementPanel } from "@/components/settings/announcement-panel";
 import { FederationPanel } from "@/components/settings/federation-panel";
 import { MapDisplayPanel } from "@/components/settings/map-display-panel";
 import { ModelPricesPanel } from "@/components/settings/model-prices-panel";
+import { SubscriptionBudgetsPanel } from "@/components/settings/subscription-budgets-panel";
 import { OfficialTopupSettings, useFinanceReadiness } from "./official-topup-settings";
 import { WalletPolicySettings } from "./wallet-policy-settings";
 import { WalletRiskPolicySettings } from "./wallet-risk-policy-settings";
@@ -600,6 +601,8 @@ function SettingsWorkspace() {
         return <InstantPanel><AnnouncementPanel /></InstantPanel>;
       case "model_prices":
         return <InstantPanel><ModelPricesPanel /></InstantPanel>;
+      case "subscription_budgets":
+        return <InstantPanel><SubscriptionBudgetsPanel /></InstantPanel>;
       case "market_orders":
         return <OfficialTopupSettings marketOrders source={finance} canEdit={canManageFinance} onSection={id => selectSection("wallet", id)} />;
       case "rental_terms":
