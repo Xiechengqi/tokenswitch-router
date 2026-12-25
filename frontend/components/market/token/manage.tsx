@@ -10,9 +10,10 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { date, Empty, heading, modelName, money2, money4, muted, tab, useData, useWords, type Ledger } from "./common";
 import { names } from "./order-text";
 import { Details, OperationDialog, Orders, type Operation } from "./orders";
+import { Routes } from "./routes-panel";
 import { TokenMarketSettings, type SettingsDraft } from "./settings";
 
-const SECTIONS = ["audit", "risk", "settings"] as const;
+const SECTIONS = ["audit", "routes", "risk", "settings"] as const;
 type Section = (typeof SECTIONS)[number];
 
 export function Manage({
@@ -44,6 +45,7 @@ export function Manage({
   const waiting = risk.data?.review?.count ?? 0;
   const labels = {
     audit: w("审计", "Audit"),
+    routes: w("链路", "Routes"),
     risk: w("风控", "Risk"),
     settings: w("设置", "Settings"),
   };
@@ -87,6 +89,8 @@ export function Manage({
       </div>
       {section === "audit" ? (
         <Orders mode="audit" keyId="" receipt="" dismissReceipt={() => {}} version={version} refresh={refresh} />
+      ) : section === "routes" ? (
+        <Routes version={version} />
       ) : section === "risk" ? (
         <RiskControl
           category={category}

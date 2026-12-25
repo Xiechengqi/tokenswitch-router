@@ -250,9 +250,21 @@ pub(crate) fn start(state: ServerState) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            if let Err(e) = metrics.metrics.prune_routes(now()).await {
+                tracing::warn!(error=%e,"market route history was not pruned");
+            }
             if let Err(e) = maintain(&metrics).await {
                 tracing::error!(error=%e,"token market sampling or review reminder failed");
             }
+        }
+    });
+    let routes = state.metrics.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            routes.flush_routes().await;
         }
     });
     tokio::spawn(async move {

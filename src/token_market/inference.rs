@@ -12,7 +12,7 @@ use axum::{
 };
 use billing::Outcome;
 use futures_util::StreamExt;
-use scheduler::{Attempt, Effect, Session};
+use scheduler::{Attempt, Effect, Session, Trace};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -355,6 +355,33 @@ async fn capacity_wait(buyer: &str, ms: i64) -> i64 {
     tokio::time::sleep(Duration::from_millis(ms as u64)).await;
     start.elapsed().as_millis() as i64
 }
+/// Keep what the panel needs to explain this choice. Never blocks the request.
+fn record(
+    state: &ServerState,
+    b: &Buyer,
+    request: &request::Request,
+    trace: Trace,
+    position: i64,
+    order: Option<&str>,
+    result: std::result::Result<&str, &str>,
+) {
+    state
+        .metrics
+        .record_route(crate::metrics::market_routes::RouteDecision {
+            at_ms: now(),
+            order_id: order.map(str::to_owned),
+            attempt_id: result.ok().map(str::to_owned),
+            position,
+            buyer: b.uid.clone(),
+            key_id: b.key.clone(),
+            model: request.model.clone(),
+            api: request.api.id().into(),
+            class: traffic(request).into(),
+            reason: result.err().map(str::to_owned),
+            requests: 1,
+            candidates: json!(trace.into_inner()),
+        });
+}
 enum Admission {
     Replay(Value),
     New(Box<Attempt>, String, Option<keys::Scope>),
@@ -416,6 +443,9 @@ async fn execute(
     let mut waited_ms = 0;
     let admitted = loop {
         let snapshot = supply::Snapshot::new(&state).await;
+        let trace = Trace::default();
+        // An unknown model name is the caller's own text. Keep none of it.
+        let known = std::cell::Cell::new(false);
         let queued = std::time::Instant::now();
         let result = {
             let c = state.store.conn.lock().await;
@@ -450,6 +480,7 @@ async fn execute(
                     .find(|p| p.model == model && p.enabled)
                     .and_then(|p| p.variant(api))
                     .ok_or_else(|| invalid("unknown or disabled Token Market model"))?;
+                known.set(true);
                 // The signed-in preview spends the wallet directly.
                 let rules = match b.session {
                     Some(_) => None,
@@ -501,6 +532,7 @@ async fn execute(
                     supply::View::Dispatch,
                 )?;
                 candidates = projection.offers.len();
+                *trace.borrow_mut() = projection.excluded;
                 if projection.offers.is_empty() {
                     return Err(inactive());
                 }
@@ -531,6 +563,7 @@ async fn execute(
                         may_wait: budget > 0,
                         waited_ms,
                         class: traffic(&request),
+                        trace: Some(&trace),
                     },
                     &|offer| supply::confirm_seller(c, offer, ts),
                 )?;
@@ -557,6 +590,19 @@ async fn execute(
             waited_ms = capacity_wait(&b.uid, budget).await;
             budget = 0;
             continue;
+        }
+        match &result {
+            Ok(Admission::New(a, ..)) => {
+                record(&state, &b, &request, trace, 1, Some(&a.order), Ok(&a.id))
+            }
+            Err(e) if known.get() => {
+                let reason = e.code().unwrap_or(match e {
+                    AppError::RateLimited { .. } => "rate_limited",
+                    _ => "rejected",
+                });
+                record(&state, &b, &request, trace, 1, None, Err(reason))
+            }
+            _ => {}
         }
         if let Err(e) = &result
             && let Some(reason @ ("model_temporarily_unavailable" | "token_market_price_limit")) =
@@ -708,6 +754,7 @@ async fn forward(
     } else {
         crate::request_moderation::hook::Moderated::default()
     };
+    let mut position = 1;
     loop {
         let binding = &a.offer.binding;
         let scope = hash(
@@ -812,8 +859,10 @@ async fn forward(
                 after,
             } = classify(r, from_client, sent.load(Ordering::Relaxed), deadline).await;
             let mut first = true;
+            position += 1;
             let (next, retry_error) = loop {
                 let network = supply::Snapshot::new(&state).await;
+                let trace = Trace::default();
                 let budget = if may_wait { wait_budget(deadline) } else { 0 };
                 let result = {
                     let c = state.store.conn.lock().await;
@@ -867,6 +916,7 @@ async fn forward(
                                     ts,
                                     supply::View::Dispatch,
                                 )?;
+                                *trace.borrow_mut() = eligible.excluded;
                                 scheduler::select_tx(
                                     c,
                                     &a.order,
@@ -877,6 +927,7 @@ async fn forward(
                                         may_wait: budget > 0,
                                         waited_ms,
                                         class: traffic(&input),
+                                        trace: Some(&trace),
                                     },
                                     &|offer| supply::confirm_seller(c, offer, ts),
                                 )
@@ -904,6 +955,16 @@ async fn forward(
                     })?
                 };
                 if result.1.as_ref().and_then(AppError::code) != Some(scheduler::WAIT) {
+                    // Without a proven refusal nobody looked for another Share.
+                    if retry {
+                        let outcome = match &result {
+                            (Some(next), _) => Ok(next.id.as_str()),
+                            (None, e) => {
+                                Err(e.as_ref().and_then(AppError::code).unwrap_or("rejected"))
+                            }
+                        };
+                        record(&state, &b, &input, trace, position, Some(&a.order), outcome);
+                    }
                     break result;
                 }
                 first = false;

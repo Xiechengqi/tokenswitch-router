@@ -3259,3 +3259,186 @@ fn a_repeated_mismatched_receipt_is_recorded_once() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+/// A decision made with a trace, whether or not it found a Share.
+fn traced(
+    c: &Connection,
+    t: &pricing::Terms,
+    offers: &[Offer],
+    may_wait: bool,
+    confirm: &dyn Fn(&Offer) -> Result<bool>,
+) -> (Result<Attempt>, Vec<Candidate>) {
+    let trace = Trace::default();
+    let result = atomic(c, |c| {
+        let id = pending(c, t, T)?;
+        let options = Options {
+            may_wait,
+            trace: Some(&trace),
+            ..Default::default()
+        };
+        select_tx(c, &id, offers, None, T, options, confirm)
+    });
+    (result, trace.into_inner())
+}
+
+#[test]
+fn a_decision_names_every_share_and_survives_the_rollback() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut full = offer("full", "full");
+    full.router_active = full.share_limit;
+    let mut resting = offer("resting", "resting");
+    resting.quota_until = Some(T + 60_000);
+    let mut dear = offer("dear", "dear");
+    dear.coefficient_ppm = 300_000;
+    // The cheapest is asked first.
+    let mut gone = offer("gone", "gone");
+    gone.coefficient_ppm -= 1;
+    let offers = [dear, full.clone(), resting, gone, offer("a", "a")];
+    let (result, seen) = traced(&c, &t, &offers, false, &|o| Ok(o.share != "gone"));
+    assert_eq!(result.unwrap().offer.share, "a");
+    let states: Vec<_> = seen.iter().map(|x| (x.share.as_str(), x.state)).collect();
+    assert_eq!(
+        states,
+        [
+            ("dear", "ready"),
+            ("full", "busy"),
+            ("resting", "cooldown"),
+            ("gone", "seller"),
+            ("a", "chosen")
+        ]
+    );
+    assert_eq!(seen[1].reason.as_deref(), Some("share_busy"));
+    assert_eq!(seen[2].until, Some(T + 60_000));
+
+    // A refused request leaves no order, but still says why.
+    let count = |c: &Connection| {
+        c.query_row("SELECT count(*) FROM token_market_orders", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = count(&c);
+    let (result, seen) = traced(&c, &t, &[full], false, &any);
+    assert!(result.is_err());
+    assert_eq!((seen.len(), seen[0].state), (1, "busy"));
+    assert_eq!(count(&c), before);
+}
+
+#[test]
+fn the_survey_lists_shares_in_dispatch_order() {
+    let c = memory(500);
+    let t = terms(&c);
+    let mut cheap = offer("cheap", "cheap");
+    cheap.coefficient_ppm = 50_000;
+    cheap.router_active = cheap.share_limit;
+    let mut dear = offer("dear", "dear");
+    dear.coefficient_ppm = 300_000;
+    let offers = [dear, offer("a", "a"), offer("b", "b"), cheap];
+    let order = || {
+        survey(&c, &offers, MODEL, T)
+            .unwrap()
+            .into_iter()
+            .map(|x| (x.share, x.state))
+            .collect::<Vec<_>>()
+    };
+    let named = |v: &[(&str, &'static str)]| {
+        v.iter()
+            .map(|(s, state)| (s.to_string(), *state))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(),
+        named(&[
+            ("cheap", "busy"),
+            ("a", "ready"),
+            ("b", "ready"),
+            ("dear", "ready")
+        ])
+    );
+    // The next request goes to the Share shown first among those ready.
+    assert_eq!(start(&c, &t, &offers, T).unwrap().offer.share, "a");
+    assert_eq!(order()[1].0, "b");
+}
+
+#[test]
+fn the_panel_pages_and_filters_requests() {
+    let c = memory(500);
+    let t = terms(&c);
+    let list = |filter: Value| {
+        panel::orders(&c, &decode(&filter.to_string()).unwrap(), T + 60_000)
+            .unwrap()
+            .into_iter()
+            .map(|v| v["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (offer("a", "a"), offer("b", "b"));
+    let good = start(&c, &t, &[a.clone()], T).unwrap();
+    finish_tx(
+        &c,
+        &good.id,
+        Effect::Success,
+        "completed",
+        Some(200),
+        0,
+        T + 9,
+    )
+    .unwrap();
+    settle_tx(&c, &good.order, complete(10), T + 9).unwrap();
+    // The first Share was full, the second one answered.
+    let moved = start(&c, &t, &[a.clone()], T + 1).unwrap();
+    finish_tx(
+        &c,
+        &moved.id,
+        Effect::Share,
+        "share_busy",
+        Some(409),
+        0,
+        T + 2,
+    )
+    .unwrap();
+    allocate_tx(&c, &moved.order, &[a, b.clone()], None, T + 2, &any).unwrap();
+    // Sent a minute ago and silent since.
+    let silent = start(&c, &t, &[b], T + 3).unwrap();
+    c.execute(
+        "UPDATE token_market_attempts SET dispatched_ms=NULL WHERE id=?1",
+        params![silent.id],
+    )
+    .unwrap();
+    assert_eq!(
+        list(json!({})),
+        [&silent.order, &moved.order, &good.order].map(Clone::clone)
+    );
+    assert_eq!(
+        list(json!({"problem":true})),
+        [&silent.order, &moved.order].map(Clone::clone)
+    );
+    assert_eq!(
+        list(json!({"share":"a"})),
+        [&moved.order, &good.order].map(Clone::clone)
+    );
+    let page = |id: &str| json!({"before":format!("{}-{id}",T+1)});
+    assert_eq!(list(page(&moved.order)), [good.order.clone()]);
+    assert_eq!(list(page("r7")), [good.order.clone()]);
+    assert!(panel::orders(&c, &decode(r#"{"before":"x"}"#).unwrap(), T).is_err());
+
+    let (stats, flows) = panel::traffic(&c, T).unwrap();
+    assert_eq!(stats["orders"], 3);
+    assert_eq!(
+        (&stats["succeeded"], &stats["judged"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(
+        (&stats["active"], &stats["switched"]),
+        (&json!(2), &json!(1))
+    );
+    let share = |id: &str| flows.iter().find(|f| f["shareId"] == id).unwrap();
+    assert_eq!(
+        (&share("a")["attempts"], &share("a")["failed"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(
+        (&share("b")["attempts"], &share("b")["active"]),
+        (&json!(2), &json!(2))
+    );
+}

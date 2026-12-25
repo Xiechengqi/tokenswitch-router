@@ -79,6 +79,9 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const id = "tm_" + "a".repeat(32);
+  const routeQueries = [];
+  const routeNames = { "share-a": "alpha--home", "share-b": "beta--home", "share-c": "gamma--home", buyer: "b@x.test" };
+  const weighed = { share: "share-a", supplier: "openrouter", ppm: 100_000, active: 1, modelActive: 1, capacity: 2, sticky: false };
   const order = {
     id,
     model: "fixture",
@@ -281,6 +284,106 @@ try {
         review: { count: 1, restricted: 1, blocked: 0, units: "51148" },
       });
     }
+    if (pathname === "/v1/admin/token-market/routes/overview")
+      return json({
+        stats: { orders: 12, active: 1, judged: 10, succeeded: 9, switched: 2, rescued: 1, refused: 3 },
+        flows: [
+          { model: "gpt-6.1-fixture", supplier: "openrouter", shareId: "share-a", attempts: 3, failed: 2, active: 0 },
+          { model: "gpt-6.1-fixture", supplier: "codex_oauth", shareId: "share-b", attempts: 11, failed: 0, active: 1 },
+        ],
+        refused: { "gpt-6.1-fixture": 3 },
+        supply: [
+          {
+            model: "gpt-6.1-fixture",
+            api: "responses",
+            shares: [
+              { ...weighed, state: "cooldown", reason: "upstream_error", until: 1_800_000_045_000 },
+              { ...weighed, share: "share-b", supplier: "codex_oauth", state: "ready", ppm: 150_000 },
+              { ...weighed, share: "share-c", state: "excluded", reason: "offline" },
+            ],
+          },
+        ],
+        unlisted: ["gpt-6.1-other"],
+        names: routeNames,
+        nowMs: 1_800_000_000_000,
+      });
+    if (pathname === "/v1/admin/token-market/routes") {
+      routeQueries.push(searchParams.toString());
+      const hop = { startedMs: 1_799_999_940_000, http: null, retrySafe: null, waitedMs: 0, offered: 2 };
+      return json({
+        items: [
+          {
+            id: "live",
+            atMs: 1_799_999_940_000,
+            model: "gpt-6.1-fixture",
+            api: "responses",
+            buyer: "buyer",
+            keyId: "web",
+            status: "active",
+            reason: null,
+            attempts: [
+              {
+                ...hop,
+                id: "a1",
+                position: 1,
+                shareId: "share-a",
+                supplier: "openrouter",
+                ppm: 100_000,
+                finishedMs: 1_799_999_941_000,
+                effect: "share",
+                result: "share_busy",
+                retrySafe: 1,
+                why: "rotation",
+              },
+              {
+                ...hop,
+                id: "a2",
+                position: 2,
+                shareId: "share-b",
+                supplier: "codex_oauth",
+                ppm: 150_000,
+                startedMs: 1_799_999_955_000,
+                why: "fallback",
+              },
+            ],
+          },
+          {
+            id: "r7",
+            atMs: 1_799_999_900_000,
+            model: "gpt-6.1-fixture",
+            api: "responses",
+            buyer: "buyer",
+            keyId: "key-1",
+            status: "refused",
+            reason: "model_temporarily_unavailable",
+            requests: 3,
+            obstacles: { "excluded:offline": 1, "busy:": 2 },
+            attempts: [],
+          },
+        ],
+        hasMore: true,
+        names: routeNames,
+        nowMs: 1_800_000_000_000,
+      });
+    }
+    if (pathname.startsWith("/v1/admin/token-market/routes/"))
+      return json({
+        decisions: [
+          {
+            atMs: 1_799_999_940_000,
+            attemptId: "a1",
+            position: 1,
+            reason: null,
+            requests: 1,
+            candidates: [
+              { ...weighed, state: "chosen" },
+              { ...weighed, share: "share-b", supplier: "codex_oauth", state: "ready", ppm: 150_000 },
+            ],
+          },
+        ],
+        names: routeNames,
+        nowMs: 1_800_000_000_000,
+      });
     if (pathname === "/v1/admin/token-market/actions") {
       decisions.push(route.request().postDataJSON());
       if (decisions.length === 1) return route.abort("failed");
@@ -630,6 +733,32 @@ try {
     await page.getByText(marker, { exact: true }).first().waitFor();
     assert.equal(new URL(page.url()).searchParams.get("tab"), section);
   }
+  // Every request with the Shares it went through, and why.
+  await page.getByRole("tab", { name: "链路" }).click();
+  await page.getByText("1 / 2", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("tab"), "routes");
+  const live = page.getByRole("button", { name: /alpha--home.*Share 并发已满.*beta--home.*已等 45 秒/ });
+  await live.waitFor();
+  await page.getByRole("button", { name: /暂无可用 Share/ }).getByText("并发已满 ×2、离线").waitFor();
+  const supplied = page.getByRole("region", { name: /供给状态/ }).getByRole("listitem");
+  assert.match(await supplied.nth(0).innerText(), /冷却 · 45 秒 · 上游故障/);
+  assert.match(await supplied.nth(1).innerText(), /下一单/);
+  assert.match(await supplied.nth(2).innerText(), /离线/);
+  await page.getByText("没有 Share 挂售：GPT-6.1 Other").waitFor();
+  await live.click();
+  await page.getByRole("dialog").getByText("当时的 2 个 Share").waitFor();
+  await page.getByRole("dialog").getByText("第 2 次选路").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const flow = page.getByRole("group", { name: /请求流向/ });
+  await flow.getByRole("button", { name: /^beta--home/ }).click();
+  await page.getByRole("button", { name: "取消筛选 beta--home" }).waitFor();
+  await page.getByRole("button", { name: "只看异常" }).click();
+  await page.getByRole("button", { name: "下一页" }).click();
+  await page.getByText("较早的请求，不自动刷新").waitFor();
+  assert.ok(routeQueries.includes("share=share-b&problem=true&before=1799999900000-r7"), routeQueries.join(" "));
+  await page.getByRole("button", { name: "取消筛选 beta--home" }).click();
+  await page.getByText("较早的请求，不自动刷新").waitFor({ state: "hidden" });
   assert.equal(await page.getByRole("tab", {name:/供给准入/}).count(),0);
   assert.equal(configured, undefined);
   // Saving while the market is open needs the resale confirmation.

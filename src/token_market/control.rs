@@ -66,6 +66,12 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/admin/token-market/preview", post(preview))
         .route("/v1/admin/token-market/orders", get(history))
         .route("/v1/admin/token-market/scheduling", get(scheduling))
+        .route("/v1/admin/token-market/routes", get(panel::list))
+        .route(
+            "/v1/admin/token-market/routes/overview",
+            get(panel::overview),
+        )
+        .route("/v1/admin/token-market/routes/:id", get(panel::detail))
         .route("/v1/admin/token-market/actions", post(action))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {

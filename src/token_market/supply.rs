@@ -2,7 +2,7 @@
 use super::*;
 use crate::models::{ShareAppProvider, ShareDescriptor, ShareProviderModelPolicy, ShareUserGrant};
 use crate::store::{self, AppStore, model_health, request_health};
-use scheduler::{Binding, Offer};
+use scheduler::{Binding, Candidate, Offer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -383,6 +383,8 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Projection {
     pub offers: Vec<Offer>,
+    /// Listed Shares that cannot take this request at all.
+    pub excluded: Vec<Candidate>,
     pub requires_receipt: bool,
     pub rows: Vec<Value>,
     pub pools: usize,
@@ -780,6 +782,13 @@ pub(super) fn evaluate(
             }
             out.requires_receipt |= requires_receipt;
             out.offers.push(offer);
+        } else if view == View::Dispatch && selected {
+            out.excluded.push(Candidate::excluded(
+                id,
+                route,
+                route.and_then(|r| p.coefficient(r)),
+                reason,
+            ));
         }
         if details
             && (opt_in

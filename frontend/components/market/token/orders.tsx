@@ -469,7 +469,6 @@ export function Orders({
       </section>
       {admin ? (
         <DetailRows>
-          <Scheduling version={version} />
           {data?.events?.length ? <Changes events={data.events} labels={labels} names={data.names} /> : null}
         </DetailRows>
       ) : null}
@@ -1032,7 +1031,7 @@ export function Details({
     </Dialog>
   );
 }
-function Scheduling({ version }: { version: number }) {
+export function Scheduling({ version }: { version: number }) {
   const w = useWords();
   const [open, setOpen] = React.useState(false);
   const { data, loading, error } = useData<SchedulingStats>(open ? "admin/scheduling" : null, version);

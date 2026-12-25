@@ -22,6 +22,7 @@ mod keys;
 pub(crate) mod listing;
 pub(crate) mod routes;
 use routes::Api;
+mod panel;
 mod pricing;
 mod request;
 mod review;

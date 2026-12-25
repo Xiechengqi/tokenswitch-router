@@ -207,10 +207,108 @@ fn confirm(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Options {
+pub(super) struct Options<'a> {
     pub may_wait: bool,
     pub waited_ms: i64,
     pub class: &'static str,
+    pub trace: Option<&'a Trace>,
+}
+
+/// Every Share looked at in one decision. It outlives a rollback, because a
+/// refused request leaves nothing else behind.
+pub(super) type Trace = std::cell::RefCell<Vec<Candidate>>;
+
+/// One Share in a decision and what became of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Candidate {
+    pub share: String,
+    pub pool: String,
+    pub supplier: Option<String>,
+    pub ppm: Option<i64>,
+    /// `chosen`, `ready` for one that lost on rank, or why it was passed over.
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub until: Option<i64>,
+    pub active: i64,
+    pub model_active: i64,
+    pub capacity: Option<i64>,
+    pub sticky: bool,
+}
+
+impl Candidate {
+    fn new(o: &Offer, load: &Load, ppm: i64, state: &'static str) -> Self {
+        Self {
+            share: o.share.clone(),
+            pool: o.pool.clone(),
+            supplier: Some(o.binding.supplier().to_owned()),
+            ppm: Some(ppm),
+            state,
+            reason: load.reason.clone(),
+            until: (load.until > 0 && load.until < i64::MAX).then_some(load.until),
+            active: load.total,
+            model_active: load.in_flight,
+            capacity: load.capacity,
+            sticky: false,
+        }
+    }
+    /// Not even offered: offline, unhealthy, out of quota and the like.
+    pub fn excluded(share: &str, supplier: Option<&str>, ppm: Option<i64>, why: &str) -> Self {
+        Self {
+            share: share.to_owned(),
+            supplier: supplier.map(str::to_owned),
+            ppm,
+            state: "excluded",
+            reason: Some(why.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Whether load and recent quality take part in the order for this model.
+fn policy(model: &str) -> (bool, bool) {
+    let policy = std::env::var("TOKENSWITCH_TOKEN_MARKET_SCHEDULER").unwrap_or_default();
+    let enabled = std::env::var("TOKENSWITCH_TOKEN_MARKET_BALANCE_MODELS")
+        .ok()
+        .is_none_or(|list| list.split(',').any(|m| m.trim() == model));
+    let pressure = enabled && policy != "shadow";
+    (pressure, pressure && policy == "quality")
+}
+
+/// Offers in the order a new conversation would try them, with what stops each
+/// one now. The first `ready` one is next.
+pub(super) fn survey(
+    c: &Connection,
+    offers: &[Offer],
+    model: &str,
+    now: i64,
+) -> Result<Vec<Candidate>> {
+    let (pressure, _) = policy(model);
+    let mut rows = offers
+        .iter()
+        .zip(load::batch(c, offers, model, None, None, now)?)
+        .map(|(offer, load)| Choice {
+            offer,
+            binding: String::new(),
+            sticky: false,
+            rate: offer.coefficient_ppm,
+            load,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.rank(pressure, false, 0).cmp(&b.rank(pressure, false, 0)));
+    Ok(rows
+        .iter()
+        .map(|x| {
+            let state = if x.load.until > 0 {
+                "cooldown"
+            } else if x.load.busy {
+                "busy"
+            } else {
+                "ready"
+            };
+            Candidate::new(x.offer, &x.load, x.rate, state)
+        })
+        .collect())
 }
 
 /// Internal rollback signal. It never crosses the HTTP boundary.
@@ -263,7 +361,7 @@ pub(super) fn select_tx(
     offers: &[Offer],
     session: Option<Session<'_>>,
     now: i64,
-    options: Options,
+    options: Options<'_>,
     confirm: &dyn Fn(&Offer) -> Result<bool>,
 ) -> Result<Attempt> {
     let (model,buyer):(String,String)=c.query_row("SELECT model,buyer FROM token_market_orders WHERE id=?1 AND status='active'
@@ -295,14 +393,31 @@ pub(super) fn select_tx(
         c.query_row("SELECT min(json_extract(decision_json,'$.lowestPpm')) FROM token_market_attempts WHERE order_id=?1",params![order],|r|r.get::<_,Option<i64>>(0))?.unwrap_or(i64::MAX)
     };
     let mut available = HashSet::new();
+    let note = |o: &Offer, load: &Load, rate: i64, state: &'static str| {
+        if let Some(trace) = options.trace {
+            trace
+                .borrow_mut()
+                .push(Candidate::new(o, load, rate, state));
+        }
+    };
+    let mark = |share: &str, state: &'static str, sticky: bool| {
+        if let Some(trace) = options.trace
+            && let Some(x) = trace.borrow_mut().iter_mut().find(|x| x.share == share)
+        {
+            x.state = state;
+            x.sticky = sticky;
+        }
+    };
     for (o, load) in offers.iter().zip(loads) {
         let rate = rates.effective(o.binding.supplier(), o.coefficient_ppm);
         if load.blocked {
+            note(o, &load, rate, "blocked");
             *rejected.entry("blocked").or_default() += 1;
             continue;
         }
         lowest = lowest.min(rate);
         if used.contains(&o.pool) {
+            note(o, &load, rate, "tried");
             *rejected.entry("tried").or_default() += 1;
             continue;
         }
@@ -310,6 +425,7 @@ pub(super) fn select_tx(
             if load.until == 0 && !load.busy {
                 over = Some(rate)
             }
+            note(o, &load, rate, "price");
             *rejected.entry("price").or_default() += 1;
             continue;
         }
@@ -317,6 +433,7 @@ pub(super) fn select_tx(
             if load.until < i64::MAX {
                 retry = Some(retry.map_or(load.until, |x: i64| x.min(load.until)))
             }
+            note(o, &load, rate, "cooldown");
             *rejected.entry("cooldown").or_default() += 1;
             continue;
         }
@@ -324,6 +441,7 @@ pub(super) fn select_tx(
             if load.reason.as_deref() != Some("probing") {
                 busy_rate = Some(busy_rate.map_or(rate, |x: i64| x.min(rate)));
             }
+            note(o, &load, rate, "busy");
             *rejected.entry("busy").or_default() += 1;
             continue;
         }
@@ -332,6 +450,7 @@ pub(super) fn select_tx(
             .as_ref()
             .is_some_and(|(share, b, ..)| share == &o.share && b == &binding);
         available.insert(&o.pool);
+        note(o, &load, rate, "ready");
         choices.push(Choice {
             rate,
             offer: o,
@@ -340,12 +459,7 @@ pub(super) fn select_tx(
             binding,
         });
     }
-    let policy = std::env::var("TOKENSWITCH_TOKEN_MARKET_SCHEDULER").unwrap_or_default();
-    let enabled = std::env::var("TOKENSWITCH_TOKEN_MARKET_BALANCE_MODELS")
-        .ok()
-        .is_none_or(|list| list.split(',').any(|m| m.trim() == model));
-    let pressure = enabled && policy != "shadow";
-    let quality = pressure && policy == "quality";
+    let (pressure, quality) = policy(&model);
     // Even a degraded pool gets regular turns. No quality penalty for a
     // pool without recent same-class samples.
     let oldest =
@@ -372,6 +486,7 @@ pub(super) fn select_tx(
             chosen = Some(choice);
             break;
         }
+        mark(&choice.offer.share, "seller", false);
         *rejected.entry("seller").or_default() += 1;
     }
     if options.may_wait
@@ -404,6 +519,7 @@ pub(super) fn select_tx(
             now,
         ));
     };
+    mark(&offer.share, "chosen", sticky);
     let decision = json!({
         "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
         "sticky":sticky,"coefficientPpm":rate,"lowestPpm":lowest,"waitedMs":options.waited_ms,

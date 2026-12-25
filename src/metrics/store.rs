@@ -21,7 +21,7 @@ pub struct MetricsStore {
     initialized: Arc<std::sync::Mutex<bool>>,
 }
 
-fn metrics_error(err: rusqlite::Error) -> AppError {
+pub(super) fn metrics_error(err: rusqlite::Error) -> AppError {
     AppError::Internal(format!("metrics database: {err}"))
 }
 
@@ -39,7 +39,7 @@ impl MetricsStore {
     }
 
     /// Opens a connection, running the schema bootstrap only on the first call.
-    fn open(&self) -> Result<Connection, AppError> {
+    pub(super) fn open(&self) -> Result<Connection, AppError> {
         crate::db::initialize_sqlite_runtime().map_err(|err| {
             AppError::Internal(format!("initialize metrics database runtime failed: {err}"))
         })?;
@@ -445,6 +445,7 @@ impl MetricsStore {
                 "client_metrics",
                 "llm_request_metrics",
                 "metric_events",
+                "token_route_decisions",
             ] {
                 let deleted = conn
                     .execute(&format!("DELETE FROM {table}"), [])
@@ -508,6 +509,8 @@ pub fn default_step_label(range_secs: i64) -> String {
 }
 
 fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(super::market_routes::SCHEMA)
+        .map_err(metrics_error)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS metrics_projection_state(
