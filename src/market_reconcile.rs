@@ -39,6 +39,7 @@ const PENDING_TRANSFER_MISMATCH_LIMITED: &str = concat!("SELECT p.id FROM market
 const SHARE_DAILY_ORPHAN_SQL: &str = "SELECT j.id FROM market_journal_transactions j
     WHERE j.source_kind IN ('share_daily','share_daily_day')
       AND NOT EXISTS(SELECT 1 FROM share_daily_lots l WHERE j.source_kind='share_daily' AND l.id=j.source_id)
+      AND NOT EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE j.source_kind='share_daily' AND m.id=j.source_id)
       AND NOT EXISTS(SELECT 1 FROM share_daily_settlements s WHERE j.source_kind='share_daily_day'
         AND s.lot_id || ':' || s.day=j.source_id)";
 
@@ -183,7 +184,10 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
             "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN token_market_orders o ON o.id=c.object_id
             WHERE c.status='open' AND c.code='token_order_mismatch' AND (o.buyer=?1 OR o.seller=?1))
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_lots l ON l.id=c.object_id
-            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (l.buyer_user_id=?1 OR l.provider_user_id=?1))",params![uid],|r|r.get::<_,bool>(0))?,
+            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (l.buyer_user_id=?1 OR l.provider_user_id=?1))
+             OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_pool_members m ON m.id=c.object_id
+             JOIN share_daily_pools p ON p.id=m.pool_id
+            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (m.buyer_user_id=?1 OR p.provider_user_id=?1))",params![uid],|r|r.get::<_,bool>(0))?,
         _=>false,
     };
     if broken_share || broken_addon || broken_token {

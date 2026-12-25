@@ -152,6 +152,11 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if item.event_kind.starts_with("share_pool_") {
+        url.set_path("/share-market/");
+        url.query_pairs_mut().append_pair("view", "pools");
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("share_quota_") {
         url.set_path("/share-market/");
         url.query_pairs_mut().append_pair("scope", "mine");
@@ -398,6 +403,18 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "share_daily_claim" => (
             "Daily quota claim updated",
             "A claim about one day of daily quota was opened or decided. Open the Share Market for details.",
+        ),
+        "share_pool_reached" => (
+            "Group buying target met",
+            "Enough buyers have joined. The seller now has 24 hours to bring the Share online; if that does not happen, all reserved money is released.",
+        ),
+        "share_pool_bound" => (
+            "Your group buy is online",
+            "The seller has brought the Share online. Your 30 days start at the next daily reset, and only then is the reserved money charged.",
+        ),
+        "share_pool_failed" => (
+            "Group buy ended, money released",
+            "This group buy did not go through. All money reserved for it is available again and nothing was charged.",
         ),
         "earnings_released" => (
             "Provider earnings hold released",

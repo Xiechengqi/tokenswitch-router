@@ -42,6 +42,13 @@ pub(crate) fn router() -> Router<ServerState> {
             "/v1/share-daily/me/subscriptions/:id/decline-renewal",
             put(decline),
         )
+        .route("/v1/share-daily/pools", get(pool_list))
+        .route("/v1/share-daily/pools/:id/quotes", post(pool_quote))
+        .route("/v1/share-daily/pools/:id/join", post(pool_join))
+        .route("/v1/share-daily/pools/:id/leave", post(pool_leave))
+        .route("/v1/share-daily/me/pools", post(pool_create))
+        .route("/v1/share-daily/me/pools/:id/cancel", post(pool_cancel))
+        .route("/v1/share-daily/me/pools/:id/bind", post(pool_bind))
         .route("/v1/share-daily/me/candidates", get(candidates))
         .route("/v1/share-daily/me/offers", get(selling).post(create))
         .route(
@@ -449,26 +456,32 @@ struct CreateInput {
     terms: offers::Terms,
 }
 
-async fn create(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(input): Json<CreateInput>,
-) -> Answer {
-    let who = session(&state, &headers).await?;
+/// Prices are looked up outside the database lock.
+async fn require_priced(state: &ServerState, who: &AuthSession, share: &str) -> Result<()> {
     let found = {
         let c = state.store.conn.lock().await;
-        views::candidates(&c, &seller(&who), now())?
+        views::candidates(&c, &seller(who), now())?
             .into_iter()
-            .find(|candidate| candidate.share == input.share_id)
+            .find(|candidate| candidate.share == share)
             .ok_or_else(|| missing("Share"))?
     };
-    if !found.models.is_empty() && priced(&state, &found).await?.is_empty() {
+    if !found.models.is_empty() && priced(state, &found).await?.is_empty() {
         return Err(conflict(
             "DAILY_NO_PRICED_MODEL",
             "None of this Share's models has a platform price",
             json!({"models": found.models}),
         ));
     }
+    Ok(())
+}
+
+async fn create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    require_priced(&state, &who, &input.share_id).await?;
     let id = write(&state, |c| {
         offers::create(c, &seller(&who), &input.share_id, &input.terms, now())
     })
@@ -514,6 +527,117 @@ async fn status(
     })
     .await?;
     offer_detail(&state, &who, &id).await
+}
+
+async fn pool(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
+    let c = state.store.conn.lock().await;
+    Ok(Json(pools::one(&c, &buyer(who), id)?))
+}
+
+async fn pool_list(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let session = crate::api::resolve_router_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(pools::list(
+        &c,
+        session.as_ref().map(buyer).as_ref(),
+        now(),
+    )?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolQuoteInput {
+    daily_usd: i64,
+}
+
+async fn pool_quote(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<PoolQuoteInput>,
+) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let c = state.store.conn.lock().await;
+    Ok(Json(pools::quote(&c, &who, &id, input.daily_usd, now())?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolJoinInput {
+    daily_usd: i64,
+    request_key: String,
+}
+
+async fn pool_join(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<PoolJoinInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    write(&state, |c| {
+        pools::join(
+            c,
+            &buyer(&who),
+            &id,
+            input.daily_usd,
+            &input.request_key,
+            now(),
+        )
+    })
+    .await?;
+    pool(&state, &who, &id).await
+}
+
+async fn pool_leave(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    write(&state, |c| pools::leave(c, &buyer(&who), &id, now())).await?;
+    pool(&state, &who, &id).await
+}
+
+async fn pool_create(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<pools::Input>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    let id = write(&state, |c| pools::create(c, &seller(&who), &input, now())).await?;
+    pool(&state, &who, &id).await
+}
+
+async fn pool_cancel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    write(&state, |c| pools::cancel(c, &who.user_id, &id, now())).await?;
+    pool(&state, &who, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolBindInput {
+    share_id: String,
+}
+
+async fn pool_bind(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<PoolBindInput>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    require_priced(&state, &who, &input.share_id).await?;
+    write(&state, |c| {
+        pools::bind(c, &seller(&who), &id, &input.share_id, now())
+    })
+    .await?;
+    pool(&state, &who, &id).await
 }
 
 async fn admin(State(state): State<ServerState>, headers: HeaderMap) -> Answer {

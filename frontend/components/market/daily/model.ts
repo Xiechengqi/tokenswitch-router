@@ -170,10 +170,63 @@ export type Candidate = Offered & {
   shareId: string;
   offerId: string | null;
   capacity: Capacity | null;
+  /** The group plan this Share could deliver, if any. */
+  plan: string | null;
   blockedReason: string | null;
   currentIssue: string | null;
   pricedModels: string[];
 };
+
+export type Plan = { id: string; subscriptionLevel: string; appType: string; category: string };
+/** Buyers who reserved money for a subscription the seller buys once enough of
+ * them have come. */
+export type Pool = {
+  id: string;
+  plan: string;
+  subscriptionLevel: string;
+  appType: string;
+  category: string;
+  totalDailyUsd: number;
+  minDailyUsd: number;
+  rateMilli: number;
+  targetDailyUsd: number;
+  soldParts: number[];
+  availableDailyUsd: number;
+  maxBuyers: number;
+  status: "open" | "reached" | "bound" | "failed";
+  closesMs: number;
+  bindByMs: number | null;
+  endReason: "target_missed" | "cancelled" | "not_delivered" | "gave_up" | null;
+  endedMs: number | null;
+  createdMs: number;
+  /** How the seller's earlier groups went once their target was met. */
+  deliveredBefore: number;
+  missedBefore: number;
+  blockedReason: string | null;
+  own: boolean;
+  member: { dailyUsd: number; amountUnits: string; status: "held" | "released" | "bound"; subscriptionId: string | null } | null;
+};
+export type Pools = { policy: Policy; plans: Plan[]; maxCloseDays: number; deliverHours: number; blockedUntilMs: number | null; items: Pool[] };
+
+export const joined = (pool: Pool) => pool.member?.status === "held";
+/** Why nobody else can join, or null. */
+export function poolFull(pool: Pool) {
+  if (pool.soldParts.length >= pool.maxBuyers) return "buyers_full";
+  return choices(pool).length ? null : "sold_out";
+}
+/** What concerns the viewer first, then what they can join, then the past. */
+export function poolSections(items: Pool[]) {
+  const running = items.filter((pool) => pool.status === "open" || pool.status === "reached");
+  const involved = (pool: Pool) => pool.own || joined(pool);
+  return {
+    urgent: running.filter((pool) => pool.own && pool.status === "reached"),
+    mine: running.filter((pool) => involved(pool) && !(pool.own && pool.status === "reached")),
+    open: running.filter((pool) => !involved(pool)),
+    past: items.filter((pool) => !running.includes(pool)),
+  };
+}
+/** The smallest purchase with which the target can always be met. */
+export const poolMinimum = (target: number, buyers: number) => Math.ceil(target / buyers / STEP) * STEP;
 
 export const dayFee = (daily: number, rate: number) => BigInt(daily) * BigInt(rate) * UNITS;
 export const cost = (daily: number, rate: number, days = PERIOD) => dayFee(daily, rate) * BigInt(days);
@@ -301,6 +354,14 @@ export function duration(ms: number, w: Words) {
   const rest = minutes % 60;
   if (!hours) return w(`${rest} 分钟`, `${rest} min`);
   return rest ? w(`${hours} 小时 ${rest} 分`, `${hours} h ${rest} min`) : w(`${hours} 小时`, `${hours} h`);
+}
+/** Longer than two days nobody counts minutes. */
+export function remaining(ms: number, w: Words) {
+  if (ms < 2 * DAY) return duration(ms, w);
+  const hours = Math.floor(ms / HOUR);
+  const rest = hours % 24;
+  const days = Math.floor(hours / 24);
+  return rest ? w(`${days} 天 ${rest} 小时`, `${days} d ${rest} h`) : w(`${days} 天`, `${days} days`);
 }
 export const percent = (milli: number) => (milli / 10).toFixed(1) + "%";
 export const nextReset = (now: number) => (Math.floor(now / DAY) + 1) * DAY;

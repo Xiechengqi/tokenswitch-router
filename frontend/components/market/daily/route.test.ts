@@ -24,5 +24,6 @@ test("every link lands on its tab", () => {
   assert.equal(viewOf(at(shareDailyHref("mine", "sds_1"))), "mine");
   assert.equal(viewOf(at(shareDailyHref("selling", "sds_1"))), "selling");
   assert.equal(viewOf(at("/share-market/?view=manage")), "manage");
+  assert.equal(viewOf(at("/share-market/?view=pools")), "pools");
   assert.equal(viewOf(at("/share-market/?view=unknown")), "catalog");
 });

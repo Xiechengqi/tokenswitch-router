@@ -120,8 +120,7 @@ fn live(c: &Connection, buyer: &str, share: &str, kind: &str) -> Result<Option<S
 
 /// Amounts the offer can still sell, largest useful first: it must not leave a
 /// remainder below the seller's minimum that nobody could buy.
-pub(super) fn choices(o: &Offer, left: i64, floor: i64) -> Vec<i64> {
-    let min = o.min.max(floor);
+pub(super) fn choices(min: i64, left: i64) -> Vec<i64> {
     let mut out: Vec<i64> = (min..=left)
         .step_by(STEP_USD as usize)
         .filter(|daily| left - daily == 0 || left - daily >= min)
@@ -131,8 +130,17 @@ pub(super) fn choices(o: &Offer, left: i64, floor: i64) -> Vec<i64> {
 }
 
 fn fits(c: &Connection, o: &Offer, policy: &Policy, daily: i64) -> Result<()> {
-    let left = o.total - sold(c, &o.share)?;
-    let min = o.min.max(policy.min_daily_usd);
+    fits_in(
+        o.min.max(policy.min_daily_usd),
+        o.total - sold(c, &o.share)?,
+        buyers(c, &o.share)?,
+        policy,
+        daily,
+    )
+}
+
+/// Can one more buyer take this much of what is left?
+pub(super) fn fits_in(min: i64, left: i64, buyers: i64, policy: &Policy, daily: i64) -> Result<()> {
     if daily % STEP_USD != 0 || daily < min {
         return Err(invalid(
             "DAILY_QUOTA_INVALID",
@@ -148,17 +156,14 @@ fn fits(c: &Connection, o: &Offer, policy: &Policy, daily: i64) -> Result<()> {
         ));
     }
     if left != daily && left - daily < min {
-        let near: Vec<_> = choices(o, left, policy.min_daily_usd)
-            .into_iter()
-            .take(20)
-            .collect();
+        let near: Vec<_> = choices(min, left).into_iter().take(20).collect();
         return Err(conflict(
             "DAILY_REMAINDER_TOO_SMALL",
             "This amount would leave a remainder nobody can buy",
             json!({"availableDailyUsd": left, "choices": near}),
         ));
     }
-    if buyers(c, &o.share)? >= policy.max_buyers {
+    if buyers >= policy.max_buyers {
         return Err(conflict(
             "DAILY_BUYERS_FULL",
             "This Share has reached its number of buyers",
@@ -432,13 +437,7 @@ fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<SavedQu
     Ok(q)
 }
 
-/// The order an earlier delivery of this very request created.
-pub(super) fn repeated(
-    c: &Connection,
-    buyer: &str,
-    key: &str,
-    quote: &str,
-) -> Result<Option<String>> {
+pub(super) fn check_key(key: &str) -> Result<()> {
     if !(8..=100).contains(&key.len()) || key.starts_with("router:") {
         return Err(invalid(
             "DAILY_REQUEST_KEY_INVALID",
@@ -446,6 +445,25 @@ pub(super) fn repeated(
             json!({}),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn reused_key() -> AppError {
+    conflict(
+        "DAILY_REQUEST_KEY_REUSED",
+        "This requestKey was used for another order",
+        json!({}),
+    )
+}
+
+/// The order an earlier delivery of this very request created.
+pub(super) fn repeated(
+    c: &Connection,
+    buyer: &str,
+    key: &str,
+    quote: &str,
+) -> Result<Option<String>> {
+    check_key(key)?;
     let found: Option<(String, Option<String>)> = c
         .query_row(
             "SELECT subscription_id,quote_id FROM share_daily_lots WHERE buyer_user_id=?1 AND request_key=?2",
@@ -455,11 +473,7 @@ pub(super) fn repeated(
         .optional()?;
     match found {
         Some((sub, saved)) if saved.as_deref() == Some(quote) => Ok(Some(sub)),
-        Some(_) => Err(conflict(
-            "DAILY_REQUEST_KEY_REUSED",
-            "This requestKey was used for another order",
-            json!({}),
-        )),
+        Some(_) => Err(reused_key()),
         None => Ok(None),
     }
 }
@@ -493,13 +507,25 @@ pub(super) fn reserve(c: &Connection, n: NewLot<'_>, scheduled: bool, ts: i64) -
         None,
         &time(ts)?,
     )?;
+    insert_lot(c, &lot_id, &hold, &n, scheduled, ts)
+}
+
+fn insert_lot(
+    c: &Connection,
+    id: &str,
+    hold: &str,
+    n: &NewLot<'_>,
+    scheduled: bool,
+    ts: i64,
+) -> Result<Lot> {
+    let amount = day_fee(n.daily, n.rate) * n.days;
     c.execute(
         "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
          rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,quote_id,hold_id,status,
          deadline_ms,created_ms,updated_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)",
         params![
-            lot_id,
+            id,
             n.sub.id,
             n.sub.buyer,
             n.sub.seller,
@@ -520,7 +546,59 @@ pub(super) fn reserve(c: &Connection, n: NewLot<'_>, scheduled: bool, ts: i64) -
             ts
         ],
     )?;
-    lot(c, &lot_id)
+    lot(c, id)
+}
+
+/// Money a buyer has had reserved since joining a group.
+pub(super) struct Prepaid<'a> {
+    pub id: &'a str,
+    pub hold: &'a str,
+    pub buyer: &'a Buyer,
+    pub daily: i64,
+    pub bps: i64,
+    pub version: i64,
+}
+
+/// The first period on that very reservation: it keeps its id, so the money
+/// does not move until the Client has confirmed the access.
+pub(super) fn from_pool(
+    c: &Connection,
+    o: &Offer,
+    paid: &Prepaid<'_>,
+    first: i64,
+    ts: i64,
+) -> Result<String> {
+    let s = insert_sub(c, o, paid.buyer, false, ts)?;
+    let lot = insert_lot(
+        c,
+        paid.id,
+        paid.hold,
+        &NewLot {
+            sub: &s,
+            seq: 1,
+            expand: false,
+            daily: paid.daily,
+            rate: o.rate,
+            first_day: first,
+            days: PERIOD_DAYS,
+            bps: paid.bps,
+            version: paid.version,
+            key: &format!("router:pool:{}", paid.id),
+            quote: None,
+        },
+        true,
+        ts,
+    )?;
+    event(
+        c,
+        &s.id,
+        &paid.buyer.id,
+        "purchased",
+        json!({"lotId": lot.id, "dailyUsd": lot.daily, "rateMilli": lot.rate, "firstDay": first,
+            "amountUnits": units(lot.amount), "pool": true}),
+        ts,
+    )?;
+    Ok(s.id)
 }
 
 pub(super) fn purchase(

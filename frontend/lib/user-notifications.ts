@@ -70,6 +70,7 @@ export function notificationHref(item: UserNotification): string {
   if (item.objectKind === "share_daily") {
     return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
   }
+  if (item.objectKind === "share_pool") return "/share-market/?view=pools";
   if (item.objectKind === "share_subscription") {
     return `/share-market/?scope=mine&subscriptionId=${encodeURIComponent(item.objectId)}`;
   }

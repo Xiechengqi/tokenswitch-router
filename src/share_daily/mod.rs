@@ -25,6 +25,7 @@ mod money;
 mod offers;
 mod orders;
 pub(crate) mod outage;
+mod pools;
 mod renewal;
 mod routes;
 mod settle;
@@ -477,7 +478,8 @@ pub(crate) fn lot_mismatched_tx(c: &Connection, lot: &str) -> Result<bool> {
     exists(
         c,
         "SELECT EXISTS(SELECT 1 FROM share_daily_mismatches WHERE id=?1)
-             OR NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE id=?1)",
+             OR NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE id=?1
+                UNION ALL SELECT 1 FROM share_daily_pool_members WHERE id=?1)",
         params![lot],
     )
 }

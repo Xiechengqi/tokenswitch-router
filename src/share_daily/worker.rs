@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
+    Pool,
     Unhandled,
     Begin,
     TimeOut,
@@ -17,7 +18,8 @@ enum Job {
     Exit,
     Settle,
 }
-const JOBS: [Job; 10] = [
+const JOBS: [Job; 11] = [
+    Job::Pool,
     Job::Unhandled,
     Job::Begin,
     Job::TimeOut,
@@ -36,6 +38,7 @@ fn ids(c: &Connection, sql: &str, at: i64) -> Result<Vec<String>> {
 
 fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
     match job {
+        Job::Pool => pools::due(c, ts),
         Job::Unhandled => control::unhandled(c),
         Job::Begin => ids(
             c,
@@ -83,6 +86,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
 
 fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
     match job {
+        Job::Pool => pools::expire(c, id, ts),
         Job::Unhandled => control::finished_tx(c, id, ts),
         Job::Begin => {
             let lot = lot(c, id)?;
@@ -157,7 +161,11 @@ async fn tick(state: &ServerState) -> Result<()> {
     let shares = {
         let c = state.store.conn.lock().await;
         // An unused product costs one query.
-        if !exists(&c, "SELECT EXISTS(SELECT 1 FROM share_daily_offers)", [])? {
+        if !exists(
+            &c,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_offers) OR EXISTS(SELECT 1 FROM share_daily_pools)",
+            [],
+        )? {
             return Ok(());
         }
         outage::refresh(&c)?

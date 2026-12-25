@@ -15,7 +15,7 @@ fn yes() -> bool {
     true
 }
 
-fn check(terms: &Terms, policy: &Policy) -> Result<()> {
+pub(super) fn check(terms: &Terms, policy: &Policy) -> Result<()> {
     let step = |usd: i64| usd > 0 && usd % STEP_USD == 0;
     if !step(terms.total_daily_usd)
         || !step(terms.min_daily_usd)
@@ -86,7 +86,7 @@ pub(super) struct Seller {
     pub email: String,
 }
 
-fn own_share(c: &Connection, seller: &Seller, share: &str) -> Result<DailyShare> {
+pub(super) fn own_share(c: &Connection, seller: &Seller, share: &str) -> Result<DailyShare> {
     daily::share_tx(c, share)?
         .filter(|found| found.owner_email.eq_ignore_ascii_case(&seller.email))
         .ok_or_else(|| missing("Share"))
@@ -106,6 +106,21 @@ pub(super) fn provider_type(
     )
 }
 
+/// This account can sell and be paid.
+pub(super) fn require_seller(c: &Connection, seller: &Seller, ts: i64) -> Result<()> {
+    use crate::market_provider_identity::{
+        MarketProviderIdentityResolution as Identity, ensure_market_provider_identity_tx,
+    };
+    if let Identity::Conflict(_) =
+        ensure_market_provider_identity_tx(c, Some(&seller.id), &seller.email, &time(ts)?)?
+    {
+        return Err(AppError::Conflict(
+            "the Share owner identity conflicts with an existing Market Provider".into(),
+        ));
+    }
+    crate::market_provider_finance::require_paid_offer_setup_tx(c, &seller.id)
+}
+
 pub(super) fn create(
     c: &Connection,
     seller: &Seller,
@@ -115,6 +130,17 @@ pub(super) fn create(
 ) -> Result<String> {
     let policy = require_sales(c)?;
     check(terms, &policy)?;
+    list(c, seller, share_id, terms, ts)
+}
+
+/// Terms that were checked when they were agreed, on a Share that is free.
+pub(super) fn list(
+    c: &Connection,
+    seller: &Seller,
+    share_id: &str,
+    terms: &Terms,
+    ts: i64,
+) -> Result<String> {
     let share = own_share(c, seller, share_id)?;
     if exists(
         c,
@@ -134,17 +160,7 @@ pub(super) fn create(
             json!({"reason": reason}),
         ));
     }
-    use crate::market_provider_identity::{
-        MarketProviderIdentityResolution as Identity, ensure_market_provider_identity_tx,
-    };
-    if let Identity::Conflict(_) =
-        ensure_market_provider_identity_tx(c, Some(&seller.id), &seller.email, &time(ts)?)?
-    {
-        return Err(AppError::Conflict(
-            "the Share owner identity conflicts with an existing Market Provider".into(),
-        ));
-    }
-    crate::market_provider_finance::require_paid_offer_setup_tx(c, &seller.id)?;
+    require_seller(c, seller, ts)?;
     let new = id("sdo");
     let provider = provider_type(share.capability.as_ref());
     c.execute(
@@ -170,7 +186,7 @@ pub(super) fn create(
     Ok(new)
 }
 
-fn detail(terms: &Terms) -> Value {
+pub(super) fn detail(terms: &Terms) -> Value {
     json!({"totalDailyUsd": terms.total_daily_usd, "minDailyUsd": terms.min_daily_usd,
         "rateMilli": terms.rate_milli, "trialEnabled": terms.trial_enabled})
 }

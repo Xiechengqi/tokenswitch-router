@@ -14,7 +14,7 @@ import { shareReason } from "./messages";
 import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
 
 /** "0.3 折" is 30 thousandths of the official price. */
-function useRate(initial: number) {
+export function useRate(initial: number) {
   // One 折 is ten percent, so each language types its own unit.
   const scale = useLocaleText().locale === "zh-CN" ? 100 : 10;
   const [text, setText] = React.useState(String(initial / scale));
@@ -23,7 +23,7 @@ function useRate(initial: number) {
   return { text, setText, rate: valid ? value : null };
 }
 
-function TermsFields({
+export function TermsFields({
   prefix,
   terms,
   change,
@@ -118,7 +118,7 @@ function Peers({ rate, peers }: { rate: number; peers: number[] }) {
   );
 }
 
-export function Selling({ shop, focus, changed, legacy }: { shop: Item[]; focus?: string; changed: () => void; legacy?: React.ReactNode }) {
+export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>("me/candidates", version, 60_000);
@@ -164,6 +164,12 @@ export function Selling({ shop, focus, changed, legacy }: { shop: Item[]; focus?
           </section>
         ) : null,
       )}
+      {shares.data ? (
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-slate-200 pt-4 text-xs leading-5 text-slate-600">
+          {w("还没有账号？可以先发起拼团，凑够买家再去买。", "No account yet? Start a group and buy one once enough buyers have joined.")}
+          <Button size="sm" variant="outline" className="h-9" onPress={startGroup}>{w("发起拼团", "Start a group")}</Button>
+        </p>
+      ) : null}
       {legacy}
     </div>
   );

@@ -325,3 +325,5 @@ separate and is not versioned here.
 | 0191 | `0191_token_market_api_lists.sql` | Supplier rules become plain API lists. The fixed/passthrough choice is gone |
 | 0192 | `0192_share_daily_quota.sql` | Shares sold as daily USD quota: offers, subscriptions, prepaid lots, outages, daily settlements and claims. Rebuilds `share_control_operations` with a `product` column |
 | 0193 | `0193_share_daily_capacity.sql` | What an account behind a Share can roughly serve, reported by its Client and shown only to the seller |
+| 0194 | `0194_agent_fingerprints_only.sql` | Captured signatures keep only what a fingerprint proves: labels from paths and headers are cleared and their two source columns dropped |
+| 0195 | `0195_share_daily_pools.sql` | Group buying: groups, their members' reservations, and the reconciliation view that also covers them |

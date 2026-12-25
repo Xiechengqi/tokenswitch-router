@@ -1190,3 +1190,233 @@ fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
         Value::Null
     );
 }
+
+fn seller() -> offers::Seller {
+    offers::Seller {
+        id: "seller".into(),
+        email: "seller@example.org".into(),
+    }
+}
+
+fn group() -> pools::Input {
+    pools::Input {
+        plan: "chatgpt_pro_20x".into(),
+        terms: TERMS,
+        target_daily_usd: 90,
+        close_in_days: 3,
+    }
+}
+
+fn join(c: &Connection, who: &str, pool: &str, daily: i64, ts: i64) -> Result<()> {
+    let key = Uuid::new_v4().to_string();
+    atomic(c, |c| pools::join(c, &buyer(who), pool, daily, &key, ts))
+}
+
+/// The Share the seller brings, on the subscription its Client reports.
+fn delivered(c: &Connection, id: &str, level: &str, ts: i64) {
+    share(c, id);
+    let provider = json!({"codex": [{"id": "p", "app": "codex", "name": "p", "kind": "official", "enabled": true,
+        "providerType": "codex_oauth", "subscriptionLevel": level, "providerIdentity": {"schemaVersion": 1,
+            "familyId": "family.openai_oauth", "category": "openai", "displayName": "OpenAI", "icon": "openai",
+            "catalogVersion": "1", "revision": 1}}]});
+    c.execute(
+        "UPDATE shares SET app_providers_json=?2 WHERE share_id=?1",
+        params![id, provider.to_string()],
+    )
+    .unwrap();
+    alive(c, ts);
+}
+
+fn pool_state(c: &Connection, id: &str) -> (String, Option<String>) {
+    c.query_row(
+        "SELECT status,end_reason FROM share_daily_pools WHERE id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_group_reserves_money_and_gives_it_back_when_the_target_is_missed() {
+    let (c, _) = market();
+    let id = pools::create(&c, &seller(), &group(), T).unwrap();
+    let key = "key-ann-0001";
+    pools::join(&c, &buyer("ann"), &id, 30, key, T).unwrap();
+    // The same request again joins once; the key means nothing else.
+    pools::join(&c, &buyer("ann"), &id, 30, key, T + 1).unwrap();
+    assert_eq!(
+        code(pools::join(&c, &buyer("ann"), &id, 60, key, T + 1)),
+        "DAILY_REQUEST_KEY_REUSED"
+    );
+    assert_eq!(code(join(&c, "ann", &id, 30, T)), "DAILY_POOL_JOINED");
+    assert_eq!(code(join(&c, "seller", &id, 30, T)), "DAILY_OWN_SHARE");
+    assert_eq!(code(join(&c, "bob", &id, 25, T)), "DAILY_QUOTA_INVALID");
+    assert_eq!(
+        code(join(&c, "bob", &id, 255, T)),
+        "DAILY_REMAINDER_TOO_SMALL"
+    );
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - MONTH, MONTH));
+    sound(&c);
+    // Leaving is free while the target is open, and so is coming back.
+    pools::leave(&c, &buyer("ann"), &id, T + 2).unwrap();
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
+    sound(&c);
+    join(&c, "ann", &id, 30, T + 3).unwrap();
+    sound(&c);
+    pass(&c, T + 3 * DAY_MS - 1);
+    assert_eq!(pool_state(&c, &id).0, "open");
+    pass(&c, T + 3 * DAY_MS);
+    assert_eq!(
+        pool_state(&c, &id),
+        ("failed".into(), Some("target_missed".into()))
+    );
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
+    sound(&c);
+    // Missing the target is nobody's fault.
+    pools::create(&c, &seller(), &group(), T + 3 * DAY_MS).unwrap();
+}
+
+#[test]
+fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset() {
+    let (c, _) = market();
+    let id = pools::create(&c, &seller(), &group(), T).unwrap();
+    join(&c, "ann", &id, 30, T).unwrap();
+    delivered(&c, "share-b", "ChatGPT Pro 20x", T);
+    assert_eq!(
+        code(atomic(&c, |c| pools::bind(c, &seller(), &id, "share-b", T))),
+        "DAILY_POOL_NOT_REACHED"
+    );
+    join(&c, "bob", &id, 60, T).unwrap();
+    assert_eq!(pool_state(&c, &id).0, "reached");
+    // The seller may already be paying for the account.
+    assert_eq!(
+        code(pools::leave(&c, &buyer("ann"), &id, T)),
+        "DAILY_POOL_REACHED"
+    );
+    // A Plus account cannot stand in for the promised one.
+    delivered(&c, "share-c", "plus", T);
+    let bind = |share: &str, ts| atomic(&c, |c| pools::bind(c, &seller(), &id, share, ts));
+    assert_eq!(code(bind("share-c", T)), "DAILY_POOL_WRONG_PLAN");
+    // Nor one that is already on sale.
+    delivered(&c, "share-d", "pro", T);
+    atomic(&c, |c| offers::create(c, &seller(), "share-d", &TERMS, T)).unwrap();
+    assert_eq!(code(bind("share-d", T)), "DAILY_OFFER_EXISTS");
+    // No new sales does not stop what buyers already paid in for.
+    c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+        .unwrap();
+    let held = (wallet_of(&c, "ann"), wallet_of(&c, "bob"));
+    // A Share that is down would lose every member at the first reset.
+    let later = T + HOUR_MS;
+    assert_eq!(code(bind("share-b", later)), "DAILY_SHARE_UNAVAILABLE");
+    assert_eq!(pool_state(&c, &id).0, "reached");
+    alive(&c, later);
+    bind("share-b", later).unwrap();
+    assert_eq!(pool_state(&c, &id).0, "bound");
+    assert_eq!((wallet_of(&c, "ann"), wallet_of(&c, "bob")), held);
+    // Both orders are of the same moment, so only their sizes are certain.
+    let mut parts = sold_parts(&c, "share-b").unwrap();
+    parts.sort();
+    assert_eq!(parts, [30, 60]);
+    sound(&c);
+    assert_eq!(code(bind("share-b", T + HOUR_MS)), "DAILY_POOL_CLOSED");
+    // Nothing starts, and nothing is charged, before the next reset.
+    pass(&c, T + 2 * HOUR_MS);
+    assert!(client(&c, true, T + 2 * HOUR_MS).is_empty());
+    let midnight = (day_of(T) + 1) * DAY_MS;
+    pass(&c, midnight + 1000);
+    let mut granted = client(&c, true, midnight + 2000);
+    granted.sort();
+    assert_eq!(granted, ["upsert 30000000", "upsert 60000000"]);
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD - MONTH, 0));
+    let sub_id: String = c
+        .query_row(
+            "SELECT subscription_id FROM share_daily_pool_members WHERE buyer_user_id='ann'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let s = sub(&c, &sub_id).unwrap();
+    assert_eq!(
+        (s.status.as_str(), s.first_day, s.current),
+        ("active", Some(day_of(T) + 1), 30)
+    );
+    sound(&c);
+    // From here on it settles like any other: the first day is paid out a week
+    // after it was settled.
+    pass(&c, midnight + DAY_MS + HOUR_MS);
+    assert_eq!(wallet_of(&c, "seller"), (0, 0));
+    pass(&c, midnight + 8 * DAY_MS + HOUR_MS);
+    assert!(wallet_of(&c, "seller").0 > 0);
+    sound(&c);
+}
+
+#[test]
+fn a_seller_who_does_not_deliver_returns_everything_and_has_to_wait() {
+    let (c, _) = market();
+    let id = pools::create(&c, &seller(), &group(), T).unwrap();
+    join(&c, "ann", &id, 90, T).unwrap();
+    // There is still room, so others may come while the seller shops.
+    join(&c, "bob", &id, 30, T + HOUR_MS).unwrap();
+    pass(&c, T + DAY_MS - 1);
+    assert_eq!(pool_state(&c, &id).0, "reached");
+    delivered(&c, "share-b", "pro", T + DAY_MS);
+    let late = atomic(&c, |c| {
+        pools::bind(c, &seller(), &id, "share-b", T + DAY_MS)
+    });
+    assert_eq!(code(late), "DAILY_POOL_CLOSED");
+    pass(&c, T + DAY_MS);
+    assert_eq!(
+        pool_state(&c, &id),
+        ("failed".into(), Some("not_delivered".into()))
+    );
+    for name in ["ann", "bob"] {
+        assert_eq!(wallet_of(&c, name), (1000 * USD, 0));
+    }
+    sound(&c);
+    let again = |ts| pools::create(&c, &seller(), &group(), ts);
+    assert_eq!(code(again(T + 8 * DAY_MS - 1)), "DAILY_POOL_BLOCKED");
+    let next = again(T + 8 * DAY_MS).unwrap();
+    // Giving up counts the same, only the money is free at once.
+    join(&c, "ann", &next, 90, T + 8 * DAY_MS).unwrap();
+    atomic(&c, |c| pools::cancel(c, "seller", &next, T + 8 * DAY_MS)).unwrap();
+    assert_eq!(wallet_of(&c, "ann"), (1000 * USD, 0));
+    assert_eq!(code(again(T + 9 * DAY_MS)), "DAILY_POOL_BLOCKED");
+    let seen = pools::one(&c, &buyer("ann"), &next).unwrap();
+    assert_eq!(
+        (&seen["missedBefore"], &seen["deliveredBefore"]),
+        (&json!(2), &json!(0))
+    );
+    sound(&c);
+}
+
+#[test]
+fn a_group_that_could_fill_up_without_reaching_its_target_is_refused() {
+    let (c, _) = market();
+    let refused = |change: &dyn Fn(&mut pools::Input)| {
+        let mut input = group();
+        change(&mut input);
+        code(pools::create(&c, &seller(), &input, T))
+    };
+    // Ten buyers of $15 make $150.
+    let small = refused(&|input| {
+        input.terms.min_daily_usd = 15;
+        input.target_daily_usd = 155;
+    });
+    assert_eq!(small, "DAILY_POOL_MINIMUM_TOO_SMALL");
+    for change in [
+        (|input| input.target_daily_usd = 305) as fn(&mut pools::Input),
+        |input| input.target_daily_usd = 25,
+        |input| input.close_in_days = 8,
+        |input| input.plan = "custom".into(),
+    ] {
+        assert_eq!(refused(&change), "DAILY_POOL_TERMS_INVALID");
+    }
+    for _ in 0..3 {
+        pools::create(&c, &seller(), &group(), T).unwrap();
+    }
+    assert_eq!(refused(&|_| ()), "DAILY_POOL_LIMIT");
+    // Nobody who is not involved sees more than sizes.
+    let seen = pools::list(&c, None, T).unwrap();
+    assert_eq!(seen["items"].as_array().unwrap().len(), 3);
+    assert!(!seen.to_string().contains("example.org"));
+}

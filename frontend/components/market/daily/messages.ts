@@ -138,6 +138,26 @@ export function explain(reason: unknown, w: Words): string {
         `连续或 7 天内累计 ${duration(Number(details.requiredMs ?? 48 * HOUR), w)}用不了才能提前退出`,
         "You can leave early after 48 hours of downtime",
       );
+    case "DAILY_POOL_CLOSED":
+      return w("这个拼团已经结束", "This group is over");
+    case "DAILY_POOL_JOINED":
+      return w("你已经参加了。要改额度，先退出再重新参团", "You are already in. To change the amount, leave and join again");
+    case "DAILY_POOL_REACHED":
+      return w("已经成团，车主正在上线，现在不能退出。没按时上线会全额解冻", "The target is met and the seller is getting ready, so nobody can leave now. If the Share does not arrive, everything is released");
+    case "DAILY_POOL_NOT_REACHED":
+      return w("还没成团", "The target is not met yet");
+    case "DAILY_POOL_WRONG_PLAN":
+      return w(`这个 Share 不是 ${String(details.plan ?? "")}`, `This Share does not run on ${String(details.plan ?? "")}`);
+    case "DAILY_POOL_SHARE_IN_USE":
+      return w("这个 Share 还有人在用（订阅没结束，或参团买家已在授权名单里），请换一个，或先移除授权", "Somebody still has access to this Share. Use another one or remove that access first");
+    case "DAILY_POOL_TERMS_INVALID":
+      return w("请检查成团额度和截止时间", "Check the target and the closing time");
+    case "DAILY_POOL_MINIMUM_TOO_SMALL":
+      return w(`最多 ${details.maxBuyers} 个买家，每人最少要 ${dollars("minDailyUsd")} 才保证能成团`, `With ${details.maxBuyers} buyers at most, each needs at least ${dollars("minDailyUsd")} to be sure to reach the target`);
+    case "DAILY_POOL_BLOCKED":
+      return w("上次成团后没有上线，7 天内不能再发起", "An earlier group was not delivered; you can start one again after 7 days");
+    case "DAILY_POOL_LIMIT":
+      return w("最多同时发起 3 个拼团，先结束一个", "Three groups at a time; finish one first");
     case "DAILY_NO_PRICED_MODEL":
       return shareReason("no_priced_model", w);
     case "DAILY_OFFER_EXISTS":

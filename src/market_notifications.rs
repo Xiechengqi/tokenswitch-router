@@ -157,6 +157,24 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每日额度申诉有更新",
     },
     NotificationKind {
+        kind: "share_pool_reached",
+        mandatory: false,
+        subject_en: "Group buying target met",
+        subject_zh: "拼团已成团",
+    },
+    NotificationKind {
+        kind: "share_pool_bound",
+        mandatory: false,
+        subject_en: "Your group buy is online",
+        subject_zh: "拼团已上线",
+    },
+    NotificationKind {
+        kind: "share_pool_failed",
+        mandatory: false,
+        subject_en: "Group buy ended, money released",
+        subject_zh: "拼团未成功，冻结的钱已退回",
+    },
+    NotificationKind {
         kind: "voucher_order_updated",
         mandatory: true,
         subject_en: "Voucher order updated",

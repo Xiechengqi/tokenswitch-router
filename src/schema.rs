@@ -621,6 +621,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         194,
         include_str!("../schema/0194_agent_fingerprints_only.sql"),
     ),
+    (195, include_str!("../schema/0195_share_daily_pools.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1570,7 +1571,8 @@ mod tests {
     // Migration 189 stores seller-confirmed listings and endpoint rules.
     // Migration 192 sells daily quota on Shares.
     // Migration 193 keeps what an account can roughly serve.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 408;
+    // Migration 195 keeps group buying: the groups and their members.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 410;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

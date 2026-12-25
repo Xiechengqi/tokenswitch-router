@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, nearest, nearestReplacement, nextReset, parallel, planName, refusal, replacements, sorted, used, type Item, type Subscription } from "./model";
+import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, refusal, remaining, replacements, sorted, used, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -105,4 +105,38 @@ test("a replacement works with the same agent and is the same product if possibl
   assert.deepEqual(replacements(items, from, 200), []);
   assert.equal(nearestReplacement(items, from, 200), 120);
   assert.equal(nearestReplacement([item()], from, 200), undefined);
+});
+
+const pool = (over: Partial<Pool> = {}) =>
+  ({ id: "g", status: "open", own: false, member: null, soldParts: [30], maxBuyers: 10, minDailyUsd: 30, availableDailyUsd: 270, ...over }) as Pool;
+const held = { dailyUsd: 30, amountUnits: "1", status: "held" as const, subscriptionId: null };
+
+test("a group shows up once, where it matters most to the viewer", () => {
+  const ids = (list: Pool[]) => list.map((entry) => entry.id).join();
+  const found = poolSections([
+    pool({ id: "deliver", own: true, status: "reached" }),
+    pool({ id: "own", own: true }),
+    pool({ id: "in", member: held }),
+    pool({ id: "waiting", member: held, status: "reached" }),
+    pool({ id: "left", member: { ...held, status: "released" } }),
+    pool({ id: "free" }),
+    pool({ id: "done", status: "bound", own: true }),
+    pool({ id: "gone", status: "failed" }),
+  ]);
+  assert.deepEqual(
+    [ids(found.urgent), ids(found.mine), ids(found.open), ids(found.past)],
+    ["deliver", "own,in,waiting", "left,free", "done,gone"],
+  );
+});
+
+test("a group is full by buyers or by quota, and its minimum keeps the target in reach", () => {
+  assert.equal(poolFull(pool()), null);
+  assert.equal(poolFull(pool({ soldParts: Array(10).fill(15) })), "buyers_full");
+  assert.equal(poolFull(pool({ availableDailyUsd: 0 })), "sold_out");
+  assert.deepEqual([poolMinimum(150, 10), poolMinimum(155, 10), poolMinimum(300, 10)], [15, 20, 30]);
+});
+
+test("time left counts days once there are two", () => {
+  const zh = (text: string) => text;
+  assert.deepEqual([remaining(47 * HOUR, zh), remaining(51 * HOUR, zh), remaining(3 * DAY, zh)], ["47 小时", "2 天 3 小时", "3 天"]);
 });

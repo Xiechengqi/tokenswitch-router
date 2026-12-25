@@ -12,7 +12,8 @@ import { isHistorySubscription } from "@/components/dashboard/share-market/subsc
 import { loginRequested, useDaily, useWords } from "./common";
 import { Buy, Trial } from "./checkout";
 import { Manage } from "./manage";
-import type { Catalog, Item, Subscription } from "./model";
+import type { Catalog, Item, Pools, Subscription } from "./model";
+import { Groups } from "./pools";
 import { viewOf, type View } from "./route";
 import { Selling } from "./selling";
 import { Shop } from "./shop";
@@ -28,6 +29,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const selling = !!catalog.data?.policy.salesEnabled;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const mine = useDaily<{ items: Subscription[] }>(authed ? "me/subscriptions" : null, version, 15_000);
+  const pools = useDaily<Pools>(authed ? "pools" : "pools?guest", version, 30_000);
+  const [starting, start] = React.useState(false);
   const seats = useSeats(authed);
   const [wanted, want] = React.useState(30);
   const [buying, buy] = React.useState<Item>();
@@ -35,6 +38,12 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [focus, setFocus] = React.useState(params.get("daily") ?? "");
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
   const items: { id: View; label: React.ReactNode; ariaLabel: string }[] = [{ id: "catalog", label: w("选购", "Shop"), ariaLabel: w("选购", "Shop") }];
+  const waiting = pools.data?.items.filter((pool) => pool.status === "open" || pool.status === "reached").length;
+  items.push({
+    id: "pools",
+    ariaLabel: w("拼团", "Groups"),
+    label: <>{w("拼团", "Groups")}{waiting ? <span className="ml-1.5 tabular-nums text-slate-500">{waiting}</span> : null}</>,
+  });
   if (authed)
     items.push(
       {
@@ -69,6 +78,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   };
   const intro = {
     catalog: w("选好每天要用多少，直接比 30 天的价格。", "Say how much you need a day and compare what 30 days cost."),
+    pools: w("凑够人，车主才去买账号。没成团或没按时上线，冻结的钱全额退回。", "The seller buys the account once enough buyers have joined. If it does not happen, all reserved money is released."),
     mine: w("看用量，改额度，用不了的时间自动退款。", "Watch your usage, change the quota. Downtime is refunded by itself."),
     selling: w("把一个 Share 每天的额度整块挂出来，买家按需拿走一份。", "Offer a Share's daily quota as one block; buyers take the part they need."),
     manage: w("开关、上限和申诉。", "The switch, the limits and claims."),
@@ -86,11 +96,10 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           <h1 className="text-lg font-semibold text-slate-900">{w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}</h1>
           <p className="text-sm leading-5 text-slate-600">{intro[view]}</p>
         </div>
-        {items.length > 1 ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SegmentedControl<View> value={view} size="md" ariaLabel={w("Share 市场", "Share Market")} items={items} onChange={(next) => next !== view && show(next)} />
-        ) : (
-          <Button size="sm" variant="outline" className="h-9" onPress={loginRequested}>{w("登录后购买或挂售", "Sign in to buy or sell")}</Button>
-        )}
+          {authed ? null : <Button size="sm" variant="outline" className="h-9" onPress={loginRequested}>{w("登录后购买或挂售", "Sign in to buy or sell")}</Button>}
+        </div>
       </header>
       {catalog.data && !selling ? (
         <Alert status="warning">
@@ -109,6 +118,20 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           buy={buy}
           tryOut={tryOut}
           openMine={(id) => show("mine", id)}
+        />
+      ) : view === "pools" ? (
+        <Groups
+          data={pools.data}
+          loading={pools.loading}
+          error={pools.error}
+          authed={authed}
+          wanted={wanted}
+          shop={catalog.data?.items ?? []}
+          starting={starting}
+          start={start}
+          changed={changed}
+          openMine={(id) => show("mine", id)}
+          openSelling={() => show("selling")}
         />
       ) : view === "mine" ? (
         <>
@@ -135,6 +158,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           shop={catalog.data?.items ?? []}
           focus={params.get("focus") ?? undefined}
           changed={changed}
+          startGroup={() => { start(true); show("pools"); }}
           legacy={seats.listed ? legacy(shareMarketHref({ workspace: "selling", seats: true }), w("你还有旧车位挂售。", "You still have seats listed.")) : null}
         />
       ) : (

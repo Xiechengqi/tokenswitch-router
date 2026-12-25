@@ -10,9 +10,9 @@ export function isSeatLink(params: URLSearchParams) {
   );
 }
 
-export type View = "catalog" | "mine" | "selling" | "manage";
+export type View = "catalog" | "pools" | "mine" | "selling" | "manage";
 export function viewOf(params: URLSearchParams): View {
   const view = params.get("view") ?? params.get("tab");
   if (view === "mine" || params.get("scope") === "mine") return "mine";
-  return view === "selling" || view === "manage" ? view : "catalog";
+  return view === "pools" || view === "selling" || view === "manage" ? view : "catalog";
 }

@@ -168,25 +168,34 @@ export function Who({ offered, tag, children }: { offered: Offered; tag?: React.
 }
 
 /** The whole block: grey is sold, blue is what you would take, light is left. */
-export function Block({ total, sold, mine = 0, big }: { total: number; sold: number[]; mine?: number; big?: boolean }) {
+export function Block({ total, sold, mine = 0, big, target }: { total: number; sold: number[]; mine?: number; big?: boolean; target?: number }) {
   const w = useWords();
   const taken = sold.reduce((sum, part) => sum + part, 0);
   const left = Math.max(0, total - taken - mine);
   const part = (size: number, color: string, key: React.Key) =>
     size > 0 ? <i key={key} className={cn("h-full min-w-[3px] transition-[flex-grow] duration-200 motion-reduce:transition-none", color)} style={{ flex: `${size} 1 0` }} /> : null;
-  return (
+  const bar = (
     <div
       role="img"
       aria-label={
         w(`共 $${total}/天，已售 $${taken}`, `$${total} a day in all, $${taken} sold`) +
         (mine ? w(`，你选 $${mine}`, `, $${mine} for you`) : "") +
-        w(`，剩 $${left}`, `, $${left} left`)
+        w(`，剩 $${left}`, `, $${left} left`) +
+        (target ? w(`，满 $${target} 成团`, `, goes ahead at $${target}`) : "")
       }
       className={cn("flex w-full gap-0.5 overflow-hidden bg-white", big ? "h-8 rounded-lg" : "h-3.5 rounded")}
     >
       {sold.map((size, index) => part(size, "bg-slate-400", index))}
       {part(mine, "bg-accent", "mine")}
       {part(left, "border border-slate-300 bg-slate-100", "left")}
+    </div>
+  );
+  // Where a group has enough buyers.
+  if (!target || target >= total) return bar;
+  return (
+    <div className="relative">
+      {bar}
+      <i aria-hidden className="absolute -inset-y-1 w-0.5 -translate-x-1/2 rounded bg-slate-900" style={{ left: `${(target / total) * 100}%` }} />
     </div>
   );
 }
@@ -265,7 +274,7 @@ export function Stepper({
       role="group"
       aria-label={name}
       className={cn(
-        "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400",
+        "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-inset has-[input:focus-visible]:ring-ring",
         size === "sm" ? "h-10" : "h-12",
       )}
     >
@@ -278,7 +287,7 @@ export function Stepper({
           id={id}
           inputMode="numeric"
           autoComplete="off"
-          className="rounded bg-transparent text-left font-semibold tabular-nums"
+          className="bg-transparent text-left font-semibold tabular-nums !outline-none"
           style={{ width: `${Math.max(2, text.length) + 0.4}ch` }}
           value={text}
           onChange={(event) => setText(event.target.value.replace(/\D/g, "").slice(0, 6))}

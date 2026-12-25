@@ -64,7 +64,7 @@ fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Op
 }
 
 fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
-    orders::choices(o, left, policy.min_daily_usd)
+    orders::choices(o.min.max(policy.min_daily_usd), left)
         .into_iter()
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
@@ -420,6 +420,7 @@ pub(super) fn candidates(
                 "parallelLimit": share.parallel_limit,
                 "offerId": listed,
                 "capacity": usage::capacity(c, &id, ts)?,
+                "plan": pools::plan_of(&share),
                 "blockedReason": offers::obstacle(c, &id, &share.installation)?,
                 "currentIssue": daily::blocking_reason_tx(c, &id, &share.app, at)?,
             }),
