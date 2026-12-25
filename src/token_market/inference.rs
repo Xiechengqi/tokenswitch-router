@@ -1156,8 +1156,8 @@ struct Verdict {
 }
 
 // A returned HTTP status alone does not prove that a generation was
-// never started. Only explicit refusals and pre-execution conflicts can
-// move the order to another pool. Never forward provider error text.
+// never started. Only explicit refusals (among them a 429 with a known code)
+// and pre-execution conflicts can move the order to another pool. Never forward provider error text.
 async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdict {
     let status = r.status().as_u16();
     let [after, unsent, coded] = [
@@ -1296,7 +1296,18 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
             Effect::Account | Effect::Denied => (400..500).contains(&status) && status != 408,
             _ => false,
         };
-        return verdict(effect, reason, retry, after);
+        // The Client passes a 429 on only before any output. With a known
+        // code the upstream itself says that it turned the request away.
+        let throttled = status == 429
+            && !code.starts_with("tokenswitch_")
+            && matches!(
+                reason,
+                "model_throttled" | "model_capacity" | "account_unavailable"
+            );
+        return Verdict {
+            retry: retry && (proven || throttled),
+            ..verdict(effect, reason, retry, after)
+        };
     }
     match status {
         401 | 402 => verdict(Effect::Account, "account_unavailable", true, after),
@@ -1757,7 +1768,16 @@ mod tests {
             (429, "tokenswitch_rate_limited", Effect::Account, false),
             (401, "tokenswitch_auth_error", Effect::Account, false),
             (429, "", Effect::Throttled, false),
-            (429, "rate_limit_exceeded", Effect::Model, false),
+            (429, "rate_limit_exceeded", Effect::Model, true),
+            (429, "rate_limit_error", Effect::Model, true),
+            (429, "model_at_capacity", Effect::Model, true),
+            (429, "usage_limit_reached", Effect::Account, true),
+            // The same words without the status, or a status without them.
+            (400, "rate_limit_exceeded", Effect::Model, false),
+            (402, "insufficient_quota", Effect::Account, false),
+            (429, "model_not_found", Effect::Denied, false),
+            (429, "tokenswitch_timeout", Effect::Model, false),
+            (429, "something_else", Effect::Throttled, false),
             (503, "server_is_overloaded", Effect::Model, false),
         ] {
             assert_eq!(
@@ -1845,7 +1865,7 @@ mod tests {
         let body =
             json!({"error":{"type":"usage_limit_reached","message":"x","resets_in_seconds":7200}});
         let v = classify(reply(429, "", body), true, true, now() + 2000).await;
-        assert_eq!((v.effect, v.retry, v.after), (Effect::Account, false, 7200));
+        assert_eq!((v.effect, v.retry, v.after), (Effect::Account, true, 7200));
         let detail = json!({"detail":"The 'm' model is not supported when using Codex with a ChatGPT account."});
         assert_eq!(
             judge(reply(400, "", detail), true, true).await,
