@@ -80,7 +80,7 @@ const rulesOf = (k: KeyInfo): KeyRules => ({
 });
 
 type IssuedKey = { id: string; key: string };
-type KeyAccess = {
+export type KeyAccess = {
   id: string;
   label: string;
   scope: KeyScope | null;
@@ -349,7 +349,7 @@ export function Keys({
   );
 }
 
-function KeyDialog({
+export function KeyDialog({
   access,
   catalog,
   offer,

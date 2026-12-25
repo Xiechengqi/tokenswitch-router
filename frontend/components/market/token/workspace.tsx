@@ -10,7 +10,8 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Words } from "./common";
-import { Keys, ModelConnection } from "./keys";
+import { FirstCallGuide, useFirstCall } from "./first-call-guide";
+import { KeyDialog, Keys, ModelConnection, type KeyAccess } from "./keys";
 import { Manage } from "./manage";
 import { Orders } from "./orders";
 import { Selling } from "./selling";
@@ -62,6 +63,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   });
   const usageKey = usage.mode === "usage" ? (usage.keyId ?? "") : "";
   const [connection, connect] = React.useState<Model>();
+  const [access, showAccess] = React.useState<KeyAccess>();
   // Kept here so the owner can look at another tab before saving.
   const [draft, setDraft] = React.useState<SettingsDraft>();
   React.useEffect(() => {
@@ -115,6 +117,14 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       : undefined);
   const balance = unavailable ? undefined : wallet?.availableUnits;
   const low = balance !== undefined && BigInt(balance) < 864000n;
+  const user = authed ? session?.user?.id : undefined;
+  const { progress, finish } = useFirstCall({
+    user,
+    low: !!low,
+    known: unavailable || balance !== undefined,
+    version,
+  });
+  const guided = !!progress && !!catalog.data?.open && catalog.data.models.length > 0;
   const intro: Record<View, string> = {
     catalog: w("比价格和可用率，用多少付多少。", "Compare price and uptime. Pay for what you use."),
     keys: w("创建 Key，限定额度和模型，再接入你的工具。", "Create a key, cap its spending and models, then connect your tools."),
@@ -169,6 +179,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           {w("正在加载市场…", "Loading market…")}
         </p>
       )}
+      {view === "catalog" && guided ? (
+        <FirstCallGuide progress={progress} guest={!user} close={finish} connect={showAccess} />
+      ) : null}
       {view === "catalog" ? (
         <Models
           data={catalog.data}
@@ -176,7 +189,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           busy={catalog.loading}
           refresh={bump}
           low={low}
-          user={authed ? session?.user?.id : undefined}
+          // The guide says the same, with the way to fix it.
+          warnLow={low && !guided}
+          user={user}
           openKeys={connect}
         />
       ) : view === "keys" && data ? (
@@ -221,8 +236,23 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         <ModelConnection
           offer={connection}
           catalog={data}
-          close={() => connect(undefined)}
+          close={() => {
+            connect(undefined);
+            // A new key moves the guide on.
+            bump();
+          }}
           manage={() => changeView("keys")}
+        />
+      ) : null}
+      {access && data ? (
+        <KeyDialog
+          access={access}
+          catalog={data}
+          close={() => showAccess(undefined)}
+          manage={() => {
+            showAccess(undefined);
+            changeView("keys");
+          }}
         />
       ) : null}
     </main>

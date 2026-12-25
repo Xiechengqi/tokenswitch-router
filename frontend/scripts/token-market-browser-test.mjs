@@ -700,6 +700,23 @@ try {
   assert.equal(await page.evaluate(() => window.copiedKey), "gpt-6.1-other");
   await dismiss();
   assert.equal(await page.getByRole("tab", { name: "模型广场" }).getAttribute("aria-selected"), "true");
+  // The guide to a first call follows the new key, opens it, and leaves for good once it was used.
+  const guide = page.getByRole("region", { name: "首次调用" });
+  assert.match(await guide.locator("[aria-current=step]").innerText(), /接入工具/);
+  await guide.getByRole("button", { name: "查看接入方法" }).click();
+  await page.getByRole("dialog").getByText("其他工具").waitFor();
+  assert.equal(reveals, 1);
+  reveals = 0;
+  await dismiss();
+  keyCases = (k) => [{ ...k, lastUsedMs: keyNow }];
+  await page.reload();
+  await page.getByText("只看可用").waitFor();
+  await page.waitForFunction(() => localStorage.getItem("tokenswitch_token_market_first_call_v1:buyer") === "done");
+  assert.equal(await guide.count(), 0);
+  keyCases = undefined;
+  await page.reload();
+  await page.getByText("只看可用").waitFor();
+  assert.equal(await guide.count(), 0);
   keyCases = (k) => [
     { ...k, scope: null, maxCoefficientPpm: null },
     { ...k, id: "paused", label: "Paused", state: "paused", scope: null },

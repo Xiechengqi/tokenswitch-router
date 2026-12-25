@@ -39,6 +39,7 @@ export function Models({
   busy,
   refresh,
   low,
+  warnLow,
   user,
   openKeys,
 }: {
@@ -47,6 +48,8 @@ export function Models({
   busy: boolean;
   refresh: () => void;
   low: boolean;
+  /** Say so above the list. */
+  warnLow: boolean;
   /** Undefined for a visitor. */
   user?: string;
   openKeys: (offer: Model) => void;
@@ -139,7 +142,7 @@ export function Models({
     <>
       {!user && <PublicItemList names={groups.map((g) => g.model)} />}
       {selected ? null : recovery}
-      {low ? <LowBalance /> : null}
+      {warnLow ? <LowBalance /> : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h3 className={heading + " mr-auto"}>
           {w("模型", "Models")}
