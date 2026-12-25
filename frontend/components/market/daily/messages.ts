@@ -45,6 +45,20 @@ export function shareReason(reason: string | null | undefined, w: Words) {
   }
 }
 
+/** What an administrator reads next to a recorded outage. */
+export function outageReason(reason: string, w: Words) {
+  switch (reason) {
+    case "requests_failing":
+      return w("买家请求连续失败", "Buyers' requests kept failing");
+    case "router_gap":
+      return w("Router 停机", "The Router was down");
+    case "share_offline":
+      return w("Client 离线", "The Client was offline");
+    default:
+      return w("探测失败", "Checks failed") + ` (${reason})`;
+  }
+}
+
 export function endReason(reason: string | null, w: Words) {
   switch (reason) {
     case "cancelled":

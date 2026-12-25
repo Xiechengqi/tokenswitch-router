@@ -120,7 +120,9 @@ export function Adjust({ sub: s, close, done }: { sub: Subscription; close: () =
         {text}
         {grows ? <div className="mt-2"><Balance quote={quote} amount={extra} /></div> : null}
       </div>
-      {s.renewal?.needsConfirmation && value ? (
+      {s.renewal?.declined && value ? (
+        <p className={sub}>{w("车主已选择到期不再续给你，下期不会开始，也不扣款。", "The seller will not renew: the next period does not start and is not charged.")}</p>
+      ) : s.renewal?.needsConfirmation && value ? (
         <p className={sub}><Tag tone="warn">{w("涨价", "Price rise")}</Tag> {w("下期价格要你在订阅卡片上确认，否则到期结束。", "Confirm the new price on the card, or it ends with this period.")}</p>
       ) : null}
       {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}

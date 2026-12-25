@@ -279,7 +279,9 @@ function Card({ s, focused, changed }: { s: Subscription; focused: boolean; chan
                   [w("本期到", "Period ends"), clock.at(end)],
                   [
                     w("下期", "Next period"),
-                    next === 0
+                    s.status === "closing"
+                      ? w("不再续订", "None")
+                      : next === 0
                       ? w("不续订，到期结束", "Cancelled; it ends")
                       : (lets ??
                         (renewal?.needsConfirmation
@@ -288,7 +290,7 @@ function Card({ s, focused, changed }: { s: Subscription; focused: boolean; chan
                             ? w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
                           : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`))),
                   ],
-                  [w("近 7 天中断", "Downtime, 7 days"), s.exit?.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")],
+                  ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                 ]}
               />
             </div>

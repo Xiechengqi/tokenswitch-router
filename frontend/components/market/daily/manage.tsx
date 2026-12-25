@@ -5,6 +5,7 @@ import { Alert, Button } from "@heroui/react";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { cn } from "@/lib/utils";
 import { card, daily, Facts, sub, Tag, useClock, useDaily, useTask, useWords } from "./common";
+import { outageReason } from "./messages";
 import { DAY, duration, money, planName, used, type Claim, type Detail, type Policy } from "./model";
 
 type Overview = {
@@ -124,7 +125,7 @@ function Decide({ claim, close, done }: { claim: Overview["claims"][number]; clo
       ) : null}
       {outages.length ? (
         <ul className={cn(sub, "tabular-nums")}>
-          {outages.map((o) => <li key={o.startedMs}>{clock.at(o.startedMs)} – {o.endedMs ? clock.at(o.endedMs) : w("仍在中断", "still down")} · {o.reason}</li>)}
+          {outages.map((o) => <li key={o.startedMs}>{clock.at(o.startedMs)} – {o.endedMs ? clock.at(o.endedMs) : w("仍在中断", "still down")} · {outageReason(o.reason, w)}</li>)}
         </ul>
       ) : null}
       <label className="grid gap-1.5 text-sm font-medium text-slate-900">

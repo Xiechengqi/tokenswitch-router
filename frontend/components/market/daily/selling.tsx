@@ -11,7 +11,7 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
-import { cost, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
+import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, type Candidate, type Item, type Offer, type Policy, type Subscription, type Terms } from "./model";
 
 /** "0.3 折" is 30 thousandths of the official price. */
 function useRate(initial: number) {
@@ -347,10 +347,10 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
                   <tr key={s.id} className="border-b border-slate-200 last:border-b-0">
                     <td className="max-w-56 truncate py-2.5 pr-4" title={s.buyerEmail}>{s.buyerEmail}</td>
                     <td className="py-2.5 pr-4 text-right">
-                      {s.status === "pending" ? w("开通中", "Starting") : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : `$${s.currentDailyUsd}${w("/天", "/day")}`}
+                      {s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 $${s.pending.dailyUsd}/天`, `$${s.pending.dailyUsd} a day from ${clock.day(s.pending.firstDay * DAY)}`) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : `$${s.currentDailyUsd}${w("/天", "/day")}`}
                     </td>
                     <td className="py-2.5 pr-4 text-right">
-                      {s.nextDailyUsd === 0 || s.renewal?.declined || s.status === "closing" ? w("不续订", "Ends") : `$${s.nextDailyUsd}${w("/天", "/day")}`}
+                      {s.status === "pending" ? "—" : s.nextDailyUsd === 0 || s.renewal?.declined || s.status === "closing" ? w("不续订", "Ends") : `$${s.nextDailyUsd}${w("/天", "/day")}`}
                     </td>
                     <td className="whitespace-nowrap py-2.5 pr-4 text-right">{s.periodEndMs ? clock.day(s.periodEndMs) : "—"}</td>
                     <td className="py-2.5 pr-4 text-right">{money(s.refundedUnits)}</td>
