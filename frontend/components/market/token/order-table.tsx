@@ -206,7 +206,7 @@ export function ModelTotals({ rows, mode, names }: { rows: Summary[]; mode: Mode
   return (
     <div className="min-w-0 overflow-x-auto">
       <table className="w-full whitespace-nowrap text-xs tabular-nums text-slate-700">
-        <thead className="text-slate-500">
+        <thead className="text-slate-500 max-sm:sr-only">
           <tr>
             <th scope="col" className="py-1.5 pr-4 text-left font-normal">
               {w("模型", "Model")}
@@ -220,15 +220,34 @@ export function ModelTotals({ rows, mode, names }: { rows: Summary[]; mode: Mode
         </thead>
         <tbody>
           {rows.map((r) => (
-            <tr key={r.model + r.shareId} className="border-t border-slate-200">
-              <th scope="row" className="py-2 pr-4 text-left font-medium text-slate-900" title={r.model}>
+            <tr
+              key={r.model + r.shareId}
+              className="border-t border-slate-200 max-sm:flex max-sm:flex-wrap max-sm:gap-x-3 max-sm:gap-y-0.5 max-sm:py-2"
+            >
+              <th
+                scope="row"
+                className="py-2 pr-4 text-left font-medium text-slate-900 max-sm:basis-[60%] max-sm:grow max-sm:p-0"
+                title={r.model}
+              >
                 {modelName(r.model)}
                 {r.shareId ? (
                   <span className={"block font-normal " + muted}>{names?.[r.shareId] ?? r.shareId.slice(0, 8)}</span>
                 ) : null}
               </th>
-              {columns.map(([label, cell]) => (
-                <td key={label} className="py-2 pl-4 text-right">
+              {columns.map(([label, cell], i) => (
+                <td
+                  key={label}
+                  className={
+                    "py-2 pl-4 text-right max-sm:p-0 " +
+                    // A phone keeps this month beside the name and names the rest below.
+                    (i === 1 ? "max-sm:font-medium max-sm:text-slate-900" : "max-sm:order-1 max-sm:text-slate-600")
+                  }
+                >
+                  {i === 1 ? null : (
+                    <span aria-hidden className="sm:hidden">
+                      {label}{" "}
+                    </span>
+                  )}
                   {cell(r)}
                 </td>
               ))}

@@ -310,7 +310,9 @@ function RiskControl({
                           action: "unblock",
                           subject: b.subject,
                           kind: b.kind,
-                          label: w("解除暂停", "Unblock"),
+                          label: w("恢复", "Resume ") + (kinds[b.kind] ?? b.kind),
+                          about: data.names?.[b.subject] ?? b.subject,
+                          hint: w("恢复后可以接收新请求。", "New requests are allowed again."),
                         })
                       }
                     >
@@ -346,7 +348,7 @@ function RiskControl({
                   <span className="grid min-w-0 flex-1 gap-0.5">
                     <span className="truncate font-medium">{name ?? w("整个账号", "Whole account")}</span>
                     <span className={"break-all " + muted}>
-                      {labels[c.reason] ?? c.reason} · {w("连续", "failed")} {c.failures} {w("次", "times")}
+                      {labels[c.reason] ?? c.reason} · {w("连续失败", "failed")} {c.failures} {w("次", "times")}
                       {waits && !denied ? " · " + w("至", "until") + " " + date(c.until) : ""}
                     </span>
                     <span className={"truncate " + muted} title={c.scope}>
@@ -394,7 +396,7 @@ function RiskControl({
           }}
         />
       ) : order ? (
-        <Details o={order} seller={false} admin prompt={act} close={() => select("")} />
+        <Details o={order} seller={false} admin names={data?.names} prompt={act} close={() => select("")} />
       ) : null}
     </div>
   );

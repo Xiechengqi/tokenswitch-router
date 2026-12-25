@@ -78,6 +78,10 @@ export type Operation = {
   subject: string;
   label: string;
   kind?: string;
+  /** What is about to change, in words. */
+  about?: string;
+  /** What happens to it. */
+  hint?: string;
 };
 
 /** The seller's two pages: what is listed, and what it earned. */
@@ -481,7 +485,7 @@ export function Orders({
           }}
         />
       ) : order ? (
-        <Details o={order} seller={seller} admin={admin} prompt={act} close={() => select("")} />
+        <Details o={order} seller={seller} admin={admin} names={data?.names} prompt={act} close={() => select("")} />
       ) : null}
     </div>
   );
@@ -546,7 +550,7 @@ export function OperationDialog({
       close={() => {
         if (!busy) close();
       }}
-      subtitle={op.subject}
+      subtitle={op.about ?? op.subject}
       footer={
         <Button
           className="h-11"
@@ -554,7 +558,7 @@ export function OperationDialog({
           isDisabled={busy || (op.action !== "cancel" && !reason.trim())}
           onPress={commit}
         >
-          {w("确认", "Confirm")}
+          {op.label}
         </Button>
       }
     >
@@ -581,7 +585,7 @@ export function OperationDialog({
                 )
               : op.action === "dismiss_claim"
                 ? w("关闭争议并解除本案冻结，其他冻结继续有效。", "Close the dispute and release only its own hold.")
-                : w("操作会写入审计记录。", "This action will be audited.")}
+                : (op.hint ?? w("操作会写入审计记录。", "This action will be audited."))}
       </p>
       {op.action === "cancel" ? null : (
         <textarea
@@ -606,12 +610,14 @@ export function Details({
   o,
   admin,
   seller,
+  names: people,
   prompt,
   close,
 }: {
   o: Order;
   admin: boolean;
   seller: boolean;
+  names?: Ledger["names"];
   prompt: (op: Operation) => void;
   close: () => void;
 }) {
@@ -679,9 +685,19 @@ export function Details({
     if (o.payout === "pending" || o.payout === "disputed") {
       const holds = o.restrictions ?? [];
       if (o.claim && !o.claim.resolution && !holds.some((h) => h.kind === "claim"))
-        actions.push({ action: "disputed", subject: o.id, label: w("冻结争议款", "Hold for dispute") });
+        actions.push({
+          action: "disputed",
+          subject: o.id,
+          label: w("冻结争议款", "Hold for dispute"),
+          hint: w("争议结案前，这笔收益不会到账。", "The payout waits until the dispute is closed."),
+        });
       if (!holds.some((h) => h.kind === "risk"))
-        actions.push({ action: "risk_hold", subject: o.id, label: w("独立冻结", "Risk hold") });
+        actions.push({
+          action: "risk_hold",
+          subject: o.id,
+          label: w("风控冻结", "Risk hold"),
+          hint: w("收益暂不到账，直到你手动解除。", "The payout waits until you release it."),
+        });
       for (const h of holds) {
         if (h.kind === "claim" || (h.kind === "evidence" && !o.exception?.closedMs)) continue;
         actions.push({
@@ -695,12 +711,27 @@ export function Details({
     }
     if (o.exception && !o.exception.closedMs)
       actions.push({ action: "resolve_exception", subject: o.id, label: w("登记差错处理结果", "Record resolution") });
-    for (const [kind, id, label] of [
-      ["seller", o.seller, w("暂停卖家", "Block seller")],
-      ["share", o.shareId, w("暂停供给", "Block Share")],
-      ["buyer", o.buyer, w("暂停买家", "Block buyer")],
-    ]) {
-      if (id && label) actions.push({ action: "block", subject: id, label, kind });
+    for (const [kind, id, label, hint] of [
+      [
+        "share",
+        o.shareId,
+        w("暂停供给", "Block Share"),
+        w("只停这个 Share 接新单。", "Only this Share stops taking orders."),
+      ],
+      [
+        "seller",
+        o.seller,
+        w("暂停卖家", "Block seller"),
+        w("此人的所有 Share 停止接新单。", "All Shares of this seller stop taking orders."),
+      ],
+      [
+        "buyer",
+        o.buyer,
+        w("暂停买家", "Block buyer"),
+        w("此人不能再发起新请求。", "This buyer cannot send new requests."),
+      ],
+    ] as const) {
+      if (id) actions.push({ action: "block", subject: id, about: people?.[id] ?? id, label, kind, hint });
     }
     if (o.claim && !o.claim.resolution)
       actions.unshift({ action: "dismiss_claim", subject: o.id, label: w("驳回争议", "Dismiss dispute") });
@@ -716,21 +747,27 @@ export function Details({
   const available = actions.filter(
     (a) => a.action === "block" || !o.allowedActions || o.allowedActions.includes(a.action),
   );
+  // Rulings close a case and stay in the footer. Precautions need a word of explanation.
+  const isPrecaution = (a: Operation) => ["disputed", "risk_hold", "block"].includes(a.action);
+  const rulings = available.filter((a) => !isPrecaution(a));
+  const precautions = available.filter(isPrecaution);
+  const ask = (a: Operation) =>
+    prompt({
+      about: modelName(o.model) + " · " + date(o.startedMs) + " · " + net(o, seller),
+      ...a,
+      expectedRevision: o.revision,
+      rule: o.stopRule ?? o.rule,
+    });
   return (
     <Dialog
       title={modelName(o.model) + " · " + apiNames[o.api ?? "responses"]}
       subtitle={date(o.startedMs)}
       close={close}
       footer={
-        available.length ? (
+        rulings.length ? (
           <div className="flex flex-wrap justify-end gap-2">
-            {available.map((a) => (
-              <Button
-                key={a.label}
-                className="h-11"
-                variant="outline"
-                onPress={() => prompt({ ...a, expectedRevision: o.revision, rule: o.stopRule ?? o.rule })}
-              >
+            {rulings.map((a) => (
+              <Button key={a.label} className="h-11" variant="outline" onPress={() => ask(a)}>
                 {a.label}
               </Button>
             ))}
@@ -809,6 +846,33 @@ export function Details({
         ) : null}
       </BillTable>
       <DetailRows>
+        {precautions.length ? (
+          <DetailDisclosure
+            icon={ShieldAlert}
+            title={w("更多处理", "More actions")}
+            hint={
+              precautions.some((a) => a.action !== "block")
+                ? w("冻结收益、暂停交易方", "Hold the payout or block a party")
+                : w("暂停交易方", "Block a party")
+            }
+          >
+            <ul className="divide-y divide-slate-200 border-t border-slate-200">
+              {precautions.map((a) => (
+                <li key={a.label} className="flex min-w-0 items-center gap-3 py-2.5 last:pb-0">
+                  <span className="grid min-w-0 flex-1 text-xs leading-5 text-slate-600">
+                    <span className="truncate font-medium text-slate-900">
+                      {a.about ?? w("这笔订单的收益", "Payout of this order")}
+                    </span>
+                    <span>{a.hint}</span>
+                  </span>
+                  <Button size="sm" className="h-9 shrink-0" variant="outline" onPress={() => ask(a)}>
+                    {a.label}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </DetailDisclosure>
+        ) : null}
         {admin && o.reviewHistory?.length ? (
           <DetailDisclosure
             icon={History}

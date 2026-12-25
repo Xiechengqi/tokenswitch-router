@@ -376,7 +376,9 @@ export function Tariff({
 }) {
   const w = useWords();
   const cell = (value: string | null) => (
-    <td className="text-right font-medium text-slate-900 [overflow-wrap:anywhere]">
+    <td
+      className={"text-right font-medium text-slate-900 [overflow-wrap:anywhere]" + (compare ? " max-sm:py-1.5" : "")}
+    >
       {compare && value != null && ppm < 1_000_000 ? (
         <s className="mr-1.5 font-normal text-slate-500 max-sm:block max-sm:mr-0 max-sm:text-[11px] max-sm:leading-4">
           <span className="sr-only">{w("官方价 ", "List price ")}</span>
@@ -412,7 +414,7 @@ export function Tariff({
             base[key] != null || extended?.[key] != null ? (
               <tr
                 key={key}
-                className={compare ? "border-t border-slate-200 text-sm leading-9 max-sm:leading-6" : undefined}
+                className={compare ? "border-t border-slate-200 text-sm leading-9 max-sm:leading-5" : undefined}
               >
                 <td>{label}</td>
                 {cell(base[key])}
@@ -541,10 +543,13 @@ export function Dialog({
             <Modal.Heading className="line-clamp-2 pr-10 [overflow-wrap:anywhere]" title={title}>
               {title}
             </Modal.Heading>
-            {subtitle ? <p className="break-all pr-10 text-xs text-slate-600">{subtitle}</p> : null}
+            {subtitle ? <p className="pr-10 text-xs text-slate-600 [overflow-wrap:anywhere]">{subtitle}</p> : null}
           </Modal.Header>
           <Modal.Body className="grid min-w-0 grid-cols-1 auto-rows-max gap-4 pt-3 text-sm">{children}</Modal.Body>
-          {footer ? <Modal.Footer>{footer}</Modal.Footer> : null}
+          {footer ? (
+            // The line shows where a long form is cut off.
+            <Modal.Footer className="-mx-6 -mb-2 border-t border-slate-200 px-6 pt-4">{footer}</Modal.Footer>
+          ) : null}
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>

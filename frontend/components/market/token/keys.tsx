@@ -13,7 +13,7 @@ import { apiIds } from "./endpoints";
 import { modelGroups, offerStatus } from "./model-groups";
 import { firstApi } from "./setup";
 import { SetupGuide } from "./setup-guide";
-import { ThirdPartyRisk } from "./trial";
+import { useThirdPartyNote } from "./trial";
 import { allowsOffer, scopeTags, type ScopeTag } from "./pricing";
 import {
   api,
@@ -719,6 +719,9 @@ function ScopePicker({
           onChange={(e) => setFilter(e.target.value)}
         />
       ) : null}
+      <p className={"-mb-1 text-right " + muted}>
+        {w("输入 / 输出单价，每 100 万 Token", "Input / output price per 1M tokens")}
+      </p>
       <div className="max-h-72 divide-y divide-slate-200 overflow-y-auto rounded-lg border border-slate-300">
         {found.length ? null : (
           <p role="status" className="px-3 py-6 text-center text-xs text-slate-600">
@@ -887,6 +890,7 @@ function Editor({
             maxCoefficientPpm: value.maxCoefficientPpm,
           });
         });
+  const thirdParty = useThirdPartyNote();
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
   const typed = JSON.stringify([label, all, picked, period, cap, amount, expiry, day, consent]);
   const [untouched] = React.useState(typed);
@@ -899,20 +903,33 @@ function Editor({
         if (!busy) close();
       }}
       footer={
-        <div className="flex w-full items-center justify-end gap-3">
+        <div className="flex w-full items-center justify-end gap-3 max-sm:flex-col max-sm:items-stretch">
           {!saved && (
-            <label className="mr-auto flex min-h-11 cursor-pointer items-center gap-2 text-xs leading-5 text-slate-700">
-              <input
-                className="size-4 shrink-0"
-                type="checkbox"
-                checked={consent}
-                disabled={busy}
-                onChange={(e) => agree(e.target.checked)}
-              />
-              {w("同意由第三方处理，并从站内钱包扣款", "I accept third-party processing and wallet charges")}
-            </label>
+            <div className="mr-auto flex min-h-11 min-w-0 items-center gap-1">
+              <label className="flex cursor-pointer items-start gap-2 text-xs leading-5 text-slate-700">
+                <input
+                  className="mt-0.5 size-4 shrink-0"
+                  type="checkbox"
+                  checked={consent}
+                  disabled={busy}
+                  onChange={(e) => agree(e.target.checked)}
+                />
+                <span>
+                  {w("同意由第三方卖家处理，并从钱包扣款。", "I accept third-party processing and wallet charges.")}
+                  <span className="block font-medium text-amber-800">
+                    {w("请勿发送敏感信息。", "Do not send sensitive data.")}
+                  </span>
+                </span>
+              </label>
+              <InfoHint label={w("第三方处理说明", "About third-party processing")}>{thirdParty}</InfoHint>
+            </div>
           )}
-          <Button className="h-11" variant="primary" isDisabled={!ready || busy || !catalog.baseUrl} onPress={submit}>
+          <Button
+            className="h-11 max-sm:w-full"
+            variant="primary"
+            isDisabled={!ready || busy || !catalog.baseUrl}
+            onPress={submit}
+          >
             {saved ? null : <KeyRound className="size-4" />}
             {saved ? w("保存", "Save") : w("创建", "Create")}
           </Button>
@@ -1016,10 +1033,10 @@ function Editor({
             </button>
           ))}
           {period !== "none" ? (
-            <span className="ml-auto flex items-center gap-1.5 text-sm text-slate-600">
+            <span className="ml-auto flex items-center gap-1.5 text-sm text-slate-600 max-sm:w-full">
               $
               <input
-                className={field + " w-28 tabular-nums"}
+                className={field + " w-28 tabular-nums max-sm:flex-1"}
                 inputMode="decimal"
                 aria-label={w("额度金额（美元）", "Limit in USD")}
                 aria-invalid={badAmount}
@@ -1206,9 +1223,7 @@ function Editor({
             }
           />
         </DetailRows>
-      ) : (
-        <ThirdPartyRisk />
-      )}
+      ) : null}
       {error ? <Alert status="danger">{error}</Alert> : null}
     </Dialog>
   );

@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Clock3 } from "lucide-react";
+import { DetailDisclosure } from "@/components/common/detail-rows";
 import { api, field, muted, tab, useWords, type Words } from "./common";
 import {
   allDays,
@@ -321,7 +322,48 @@ function WeekRule({ draft, rule: r, index }: { draft: Model; rule: Rule; index: 
   );
 }
 
-export function ScheduleEditor({ draft: d }: { draft: Model }) {
+/** The hours in one line, with the editor behind it. */
+export function ScheduleRow({ draft: d, group }: { draft: Model; group: string }) {
+  const w = useWords();
+  const { base, mode, edit, preview } = d;
+  const unconfirmed = base?.problem === "schedule_unconfirmed";
+  // Hours the seller still has to settle are open from the start.
+  const [open] = React.useState(!base || !mode || unconfirmed);
+  const wrong = (text: string) => <span className="text-rose-800">{text}</span>;
+  return (
+    <DetailDisclosure
+      group={group}
+      initiallyOpen={open}
+      icon={Clock3}
+      title={
+        mode === "always"
+          ? w("全天接单", "Orders at any time")
+          : w("接单时段 ", "Hours: ") + (edit ? scheduleText(w, edit.plan) : "—")
+      }
+      hint={
+        !base
+          ? wrong(w("未能读取接单时段", "Hours could not be loaded"))
+          : d.error
+            ? wrong(w("时段填写有误", "Check the hours"))
+            : mode === "always"
+              ? w("下架前一直接单，可改为只在指定时段", "Until the listing ends. You can limit it to certain hours")
+              : d.failed
+                ? wrong(w("无法核对时段", "Hours could not be checked"))
+                : !preview
+                  ? w("正在核对时段…", "Checking hours…")
+                  : !preview.windows.length
+                    ? wrong(w("自动下架前没有可用时段", "No window before the listing ends"))
+                    : (preview.open ? w("当前在时段内", "Within hours now") : w("当前在时段外", "Outside hours now")) +
+                      " · " +
+                      d.zone
+      }
+    >
+      <ScheduleEditor draft={d} />
+    </DetailDisclosure>
+  );
+}
+
+function ScheduleEditor({ draft: d }: { draft: Model }) {
   const w = useWords();
   const id = React.useId();
   const { base, mode, zone, rules, preview, now } = d;
@@ -362,8 +404,7 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
     );
   return (
     <div className="grid min-w-0 gap-2 text-xs leading-5 text-slate-700">
-      <div className="flex flex-wrap items-center justify-between gap-1">
-        <span className="font-semibold text-slate-900">{w("接单时段", "Selling hours")}</span>
+      <div className="flex flex-wrap items-center justify-between gap-1 empty:hidden">
         {base.previousPlan && (
           <button type="button" className="min-h-9 text-sky-800 underline" onClick={() => restore(base.previousPlan!)}>
             {w("填入上次生效的时段", "Load last confirmed hours")}
@@ -499,9 +540,6 @@ export function ScheduleEditor({ draft: d }: { draft: Model }) {
                 w("正在核对时段…", "Checking hours…")
               ) : (
                 <>
-                  <strong>
-                    {preview.open ? w("当前在时段内", "Within hours now") : w("当前在时段外", "Outside hours now")}
-                  </strong>
                   {preview.expiresAt && (
                     <span>
                       {w("自动停止 ", "Stops at ")}

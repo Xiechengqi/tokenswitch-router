@@ -105,7 +105,7 @@ export function ProductDialog({
         <>
           {product && (others.length || added) ? (
             <Button
-              className="h-11"
+              className="-ml-4 mr-auto h-11 text-rose-700"
               variant="ghost"
               onPress={() => stage({ products: withoutOffer(config.products, product.model, from) })}
             >

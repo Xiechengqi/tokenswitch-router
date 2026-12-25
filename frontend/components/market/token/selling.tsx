@@ -12,12 +12,12 @@ import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { CalendarClock, ChevronDown, Clock3, Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
-import { ScheduleEditor, ScheduleLine, scheduleText, useSchedule } from "./schedule-editor";
+import { ScheduleLine, ScheduleRow, scheduleText, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
-import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
+import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { SellingTabs } from "./orders";
 import { QuotaMeter, RentalStat, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { ApiError, getShareUserLimitStatus } from "@/lib/api";
@@ -448,6 +448,9 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
   );
 }
 
+/** The settings of one listing open one at a time. */
+const LISTING_ROWS = "tm-listing";
+
 /** When the listing ends by itself, with the result spelled out. */
 function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void }) {
   const w = useWords();
@@ -462,7 +465,8 @@ function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void 
     ["at", w("指定时间", "Pick a time")] as const,
   ];
   return (
-    <DetailRow
+    <DetailDisclosure
+      group={LISTING_ROWS}
       icon={CalendarClock}
       title={
         at
@@ -472,16 +476,16 @@ function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void 
             : w("不自动下架", "Stays listed")
       }
       hint={
-        at
-          ? inText(w, at - (s.serverNowMs ?? Date.now())) +
-            w("停止接新单，进行中的请求照常完成", " new orders stop. Running requests finish")
-          : at === null
-            ? w("请选择晚于现在的时间", "It must be in the future")
-            : shareEnd
-              ? w("一直接单，直到你下架或 Share 到期（", "Until you unlist or the Share expires (") +
-                shareEnd +
-                w("）", ")")
-              : w("一直接单，直到你手动下架", "Until you unlist it")
+        at ? (
+          inText(w, at - (s.serverNowMs ?? Date.now())) +
+          w("停止接新单，进行中的请求照常完成", " new orders stop. Running requests finish")
+        ) : at === null ? (
+          <span className="text-rose-800">{w("请选择晚于现在的时间", "It must be in the future")}</span>
+        ) : shareEnd ? (
+          w("一直接单，直到你下架或 Share 到期（", "Until you unlist or the Share expires (") + shareEnd + w("）", ")")
+        ) : (
+          w("一直接单，直到你手动下架", "Until you unlist it")
+        )
       }
     >
       <div className="grid min-w-0 gap-2">
@@ -509,7 +513,7 @@ function EndRow({ s, end, set }: { s: Supply; end: End; set: (end: End) => void 
           />
         ) : null}
       </div>
-    </DetailRow>
+    </DetailDisclosure>
   );
 }
 
@@ -645,7 +649,7 @@ function useRemaining(s: Supply, email: string, version: number) {
 
 /** Share, income today, quota, end, actions. A phone shows the first and last two. */
 const COLUMNS =
-  "lg:grid lg:grid-cols-[minmax(0,1.7fr)_7rem_minmax(0,1fr)_9rem_12.5rem_2.25rem] lg:items-center lg:gap-x-4";
+  "lg:grid lg:grid-cols-[minmax(0,1.7fr)_7rem_minmax(0,1fr)_9rem_9rem_2.25rem] lg:items-center lg:gap-x-4";
 const rowsBox = "divide-y divide-slate-200 overflow-hidden rounded-xl border bg-white ";
 
 /** An earlier listing that has to be confirmed again, even when nothing is edited. */
@@ -786,7 +790,8 @@ function ListedRow({
         ) : null}
         <div
           className={
-            "flex items-center justify-end gap-1 max-lg:-mr-11 max-lg:mt-2" + (stuck || open ? "" : " max-lg:hidden")
+            "flex items-center justify-end max-lg:-mr-11 max-lg:mt-2 max-lg:empty:hidden" +
+            (stuck || open ? "" : " max-lg:hidden")
           }
         >
           {settable ? (
@@ -806,19 +811,17 @@ function ListedRow({
                     : w("挂售设置", "Listing settings")}
             </Button>
           ) : null}
-          <Button
-            className="h-9"
-            size="sm"
-            variant="ghost"
-            isDisabled={busy || (s.stopped && s.syncState !== "failed" && s.syncState !== "changed")}
-            onPress={() => edit(s, true)}
-          >
-            {s.stopped
-              ? w("重试移除", "Retry removal")
-              : !s.authorized
-                ? w("取消挂售", "Cancel listing")
-                : w("下架", "Unlist")}
-          </Button>
+          {s.stopped && (s.syncState === "failed" || s.syncState === "changed") ? (
+            <Button
+              className="h-9 max-lg:flex-1"
+              size="sm"
+              variant="outline"
+              isDisabled={busy}
+              onPress={() => edit(s, true)}
+            >
+              {w("重试移除", "Retry removal")}
+            </Button>
+          ) : null}
         </div>
         <button
           type="button"
@@ -834,7 +837,26 @@ function ListedRow({
           />
         </button>
       </div>
-      {open ? <ListingDetails id={id} s={s} list={chosen} totals={totals} disputed={disputed} quota={quota} /> : null}
+      {open ? (
+        <ListingDetails id={id} s={s} list={chosen} totals={totals} disputed={disputed} quota={quota}>
+          {s.stopped ? null : (
+            <div className="flex min-w-0 items-center justify-between gap-3 border-t border-slate-200 pt-3">
+              <p className={muted}>
+                {w("停止接新单，进行中的请求照常完成", "Stops new orders. Running requests still finish.")}
+              </p>
+              <Button
+                className="h-9 shrink-0 text-rose-700"
+                size="sm"
+                variant="outline"
+                isDisabled={busy}
+                onPress={() => edit(s, true)}
+              >
+                {s.authorized ? w("下架", "Unlist") : w("取消挂售", "Cancel listing")}
+              </Button>
+            </div>
+          )}
+        </ListingDetails>
+      ) : null}
     </li>
   );
 }
@@ -846,6 +868,7 @@ function ListingDetails({
   totals,
   disputed,
   quota,
+  children,
 }: {
   id: string;
   s: Supply;
@@ -853,6 +876,7 @@ function ListingDetails({
   totals?: Summary[];
   disputed: bigint;
   quota: ReturnType<typeof useRemaining>;
+  children: React.ReactNode;
 }) {
   const w = useWords();
   const rows: [string, React.ReactNode, boolean?][] = [
@@ -890,6 +914,7 @@ function ListingDetails({
           )}
         </p>
       ) : null}
+      {children}
     </div>
   );
 }
@@ -1394,7 +1419,6 @@ function Limits({
   const initial = (!s.authorized || (renew && !sold.length) ? offers : sold).map(targetId);
   const [chosen, choose] = React.useState(initial);
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
-  const [editing, edit] = React.useState(false);
   const choices = offers
     .filter((r) => chosen.includes(targetId(r)))
     .map(({ api, supplier, model, quote }) => ({ api, supplier, model, quote, follow: follow.includes(api) }));
@@ -1564,7 +1588,8 @@ function Limits({
             </p>
           ) : null}
           <DetailRows>
-            <DetailRow
+            <DetailDisclosure
+              group={LISTING_ROWS}
               icon={Gauge}
               title={
                 w("额度 ", "Limit ") +
@@ -1574,26 +1599,21 @@ function Limits({
                 (terms ? (terms.parallelLimit ?? w("不限", "unlimited")) : "—")
               }
               hint={
-                w("所有买家共用", "Shared by all buyers") +
-                (s.resetMs ? w(" · 上游重置 ", " · Upstream resets ") + date(s.resetMs) : "")
-              }
-              action={
-                <Button
-                  size="sm"
-                  className="h-9"
-                  variant="outline"
-                  aria-expanded={editing || !terms}
-                  onPress={() => edit(!editing)}
-                >
-                  {editing ? w("收起", "Hide") : w("调整", "Adjust")}
-                </Button>
+                terms ? (
+                  w("所有买家共用", "Shared by all buyers") +
+                  (s.resetMs ? w(" · 上游重置 ", " · Upstream resets ") + date(s.resetMs) : "")
+                ) : (
+                  <span className="text-rose-800">
+                    {w("额度或并发填写有误", "Check the limit and parallel requests")}
+                  </span>
+                )
               }
             >
-              {editing || !terms ? <TermFields s={s} draft={draft} set={set} /> : null}
-            </DetailRow>
+              <TermFields s={s} draft={draft} set={set} />
+            </DetailDisclosure>
             <EndRow s={s} end={draft.end} set={(end) => set({ ...draft, end })} />
+            <ScheduleRow draft={schedule} group={LISTING_ROWS} />
           </DetailRows>
-          <ScheduleEditor draft={schedule} />
         </>
       )}
       {error ? <Alert status="danger">{error}</Alert> : null}

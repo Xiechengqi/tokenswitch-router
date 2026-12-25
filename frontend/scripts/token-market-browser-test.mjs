@@ -467,7 +467,7 @@ try {
   assert.equal(created, undefined);
   assert.equal(purchases, 0);
   await connection.getByLabel("名称").fill("Laptop");
-  await connection.getByText("同意由第三方处理").click();
+  await connection.getByText("同意由第三方卖家处理").click();
   await connection.getByLabel("额度金额（美元）").fill("10000000.01");
   assert.equal(await button("创建").isDisabled(), true);
   await connection.getByLabel("额度金额（美元）").fill("10");
@@ -526,7 +526,7 @@ try {
   assert.equal(await page.getByText(issuedKey, { exact: true }).count(), 0);
   await connect("fixture", "OpenRouter");
   await button("创建专用 Key").click();
-  await connection.getByText("同意由第三方处理").click();
+  await connection.getByText("同意由第三方卖家处理").click();
   await button("创建").click();
   await button("显示 API Key").waitFor();
   assert.deepEqual(created.rules.scope, { openrouter: ["fixture"] });
@@ -541,7 +541,7 @@ try {
   await page.clock.install();
   await page.reload();
   await connect("GPT-6.1 Other", "OpenAI OAuth");
-  await connection.getByText("同意由第三方处理").click();
+  await connection.getByText("同意由第三方卖家处理").click();
   assert.equal(await button("创建").isEnabled(), true);
   priceRevision = "updated-quote";
   await page.clock.fastForward(21_000);
@@ -750,14 +750,15 @@ try {
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
   await button("设置并挂售").click();
   await connection.getByText(/额度\s*不限 · 并发\s*1/).waitFor();
-  await button("调整").click();
+  await connection.getByText(/额度\s*不限 · 并发\s*1/).click();
   await page.getByLabel("并发", { exact: true }).fill("3");
-  await page.keyboard.press("Escape");
   await connection.getByText(/额度\s*不限 · 并发\s*3/).waitFor();
   // The end of a listing is spelled out, and never blocks on a hidden rule.
   const ends = connection.getByRole("group", { name: "自动下架", exact: true });
+  await connection.getByText(/ 自动下架$/).click();
   await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
-  await connection.getByText(/ 自动下架$/).waitFor();
+  // Only one group of settings is open at a time.
+  await connection.getByLabel("并发", { exact: true }).waitFor({ state: "hidden" });
   await ends.getByRole("button", { name: "不自动下架" }).click();
   await connection.getByText("一直接单，直到你手动下架").waitFor();
   await ends.getByRole("button", { name: "指定时间" }).click();
@@ -765,6 +766,7 @@ try {
   await connection.getByText("请选择晚于现在的时间").waitFor();
   assert.equal(await connection.getByRole("button", { name: "一键挂售" }).isDisabled(), true);
   await ends.getByRole("button", { name: "24 小时后" }).click();
+  await connection.getByText("全天接单", { exact: true }).click();
   await connection.getByRole("button", { name: /每天夜间/ }).click();
   await connection.getByText("结束 · 次日").waitFor();
   await connection.getByText(/自动下架前只有 1 个时段/).waitFor();
@@ -781,6 +783,7 @@ try {
   await connection.getByText("挂售设置", { exact: true }).waitFor();
   assert.equal(hours, undefined);
   await page.getByText("等待时段", { exact: true }).waitFor();
+  await connection.getByText(/^接单时段 /).click();
   await connection.getByRole("button", { name: "全天", exact: true }).click();
   await connection.getByRole("button", { name: "保存", exact: true }).click();
   await connection.waitFor({ state: "hidden" });
@@ -792,6 +795,7 @@ try {
   await page.reload();
   await page.getByText("已自动下架", { exact: true }).waitFor();
   await button("重新挂售").click();
+  await connection.getByText(/ 自动下架$/).click();
   await ends.getByRole("button", { name: "24 小时后", pressed: true }).waitFor();
   await connection.getByRole("button", { name: "重新挂售", exact: true }).click();
   await connection.waitFor({ state: "hidden" });
@@ -828,7 +832,7 @@ try {
   await group("OpenAI OAuth").getByText("1 / 2").waitFor();
   const create = dialog.getByRole("button", { name: "创建", exact: true });
   assert.equal(await create.isDisabled(), true, "consent is required");
-  await dialog.getByText("同意由第三方处理").click();
+  await dialog.getByText("同意由第三方卖家处理").click();
   await dialog.getByText("更多限制").click();
   const cap = dialog.getByLabel(/最高价格倍率/);
   await cap.fill("0.0000001");
@@ -1177,7 +1181,7 @@ try {
   assert.equal(await page.getByRole("button", { name: "驳回争议" }).count(), 0);
   await page.getByRole("button", { name: "解除风控冻结", exact: true }).click();
   await page.getByLabel("原因", { exact: true }).fill("checked");
-  const confirm = page.getByRole("button", { name: "确认", exact: true });
+  const confirm = page.getByRole("dialog").getByRole("button", { name: "解除风控冻结", exact: true });
   await Promise.all([
     page.waitForEvent("requestfailed", (r) => r.url().endsWith("/admin/token-market/actions")),
     confirm.click(),
@@ -1205,6 +1209,7 @@ try {
   );
   await button("登录并继续").click();
   await connection.getByText("挂售设置", { exact: true }).waitFor();
+  await connection.getByText(/^接单时段 /).click();
   await connection.getByRole("button", { name: "工作日夜间" }).click();
   await connection.getByRole("button", { name: "添加时段" }).click();
   await connection.getByText("每个时段至少选择一天。").waitFor();

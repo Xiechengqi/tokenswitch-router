@@ -22,15 +22,17 @@ import { sampleRequest } from "./endpoints";
 import { offerStatus } from "./model-groups";
 import { readPreview } from "./preview";
 
-export function ThirdPartyRisk() {
+export function useThirdPartyNote() {
+  return useWords()(
+    "请求由其他用户的设备转发，对方技术上可以看到并保留内容。平台不向卖家提供你的账号和 IP，卖家只能看到国家或地区。",
+    "Requests pass through devices run by other users, who could read and keep the content. They see your country or region, but not your account or IP address.",
+  );
+}
+
+function ThirdPartyRisk() {
   const w = useWords();
   return (
-    <Risk
-      more={w(
-        "请求由其他用户的设备转发，对方技术上可以看到并保留内容。平台不向卖家提供你的账号和 IP，卖家只能看到国家或地区。",
-        "Requests pass through devices run by other users, who could read and keep the content. They see your country or region, but not your account or IP address.",
-      )}
-    >
+    <Risk more={useThirdPartyNote()}>
       {w(
         "请求由第三方卖家处理，请勿发送敏感信息。",
         "Third-party sellers process requests. Do not send sensitive data.",

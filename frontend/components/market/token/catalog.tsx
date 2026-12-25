@@ -302,7 +302,9 @@ function ModelCard({ group, others, choose }: { group: ModelGroup; others: Model
                 {total.list}
               </s>
             ) : null}
-            <span className="ml-auto self-center text-xs text-slate-600">{w("每 1 亿 Token 约", "est. per 100M")}</span>
+            <span className="ml-auto self-center text-xs text-slate-600">
+              {w("每 1 亿 Token 估价", "est. per 100M")}
+            </span>
           </div>
           <p className={"flex flex-wrap gap-x-3 tabular-nums " + muted}>
             <span>
