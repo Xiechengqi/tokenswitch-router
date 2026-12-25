@@ -62,6 +62,7 @@ function moveText(w: Words, why: string) {
       model: w("会话换了模型", "The model changed"),
       key: w("会话换了 Key", "The key changed"),
       unpinned: w("没有沿用上次的 Share", "Last Share not kept"),
+      returned: w("回到原来的 Share", "Back to its own Share"),
       busy: w("原 Share 并发已满", "Last Share full"),
       cooldown: w("原 Share 冷却中", "Last Share resting"),
       price: w("原 Share 超出限价", "Last Share over the cap"),

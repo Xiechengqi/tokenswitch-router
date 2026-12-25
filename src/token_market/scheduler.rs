@@ -85,6 +85,8 @@ pub(super) struct Session<'a> {
     pub key: &'a str,
     /// A digest of every turn in this request.
     pub input: &'a [String],
+    /// The conversation as the buyer sees it, whatever the model or Key.
+    pub home: &'a str,
 }
 
 fn scopes(pool: &str, model: &str, api: Api) -> [String; 2] {
@@ -110,7 +112,9 @@ fn circuit(c: &Connection, key: &str) -> Result<Circuit> {
 
 use load::Load;
 pub(super) use load::{batch as loads, observe};
+mod home;
 mod load;
+use home::{Absence, Home};
 
 #[cfg(test)]
 pub(super) fn load(c: &Connection, o: &Offer, model: &str, now: i64) -> Result<Load> {
@@ -290,7 +294,7 @@ pub(super) fn survey(
         .map(|(offer, load)| Choice {
             offer,
             binding: String::new(),
-            sticky: false,
+            distance: 2,
             rate: offer.coefficient_ppm,
             load,
         })
@@ -329,7 +333,9 @@ pub(super) fn allocate_tx(
 struct Choice<'a> {
     offer: &'a Offer,
     binding: String,
-    sticky: bool,
+    /// 0 for the Share this conversation lives on, 1 for another Share of the
+    /// same account, 2 for everything else.
+    distance: u8,
     load: Load,
     rate: i64,
 }
@@ -340,11 +346,12 @@ impl Choice<'_> {
         pressure: bool,
         quality: bool,
         oldest: i64,
-    ) -> (i64, bool, bool, i64, bool, i64, i64, &str) {
+    ) -> (u8, i64, bool, i64, bool, i64, i64, &str) {
         let l = &self.load;
         (
+            // A running conversation does not follow the price.
+            self.distance,
             self.rate,
-            !self.sticky,
             pressure && l.pressure,
             l.in_flight,
             quality && l.quality && l.turn > oldest,
@@ -378,6 +385,14 @@ pub(super) fn select_tx(
         "SELECT share_id,binding,foreign_items,confirmed_seq,input_count,input_hash FROM token_market_sessions
          WHERE session_key=?1 AND expires_ms>?2 AND confirmed_seq>0",
         params![session.map(|s|s.key),now],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+    let home = match session {
+        Some(s) => home::find(c, s.home, &model, now)?,
+        None => None,
+    };
+    // Another account of the same conversation would lose its cache, so a full
+    // home is worth the short wait that a cheaper Share gets.
+    let mut absence = Absence::Missing;
+    let mut full_home = false;
     let rates = billing::Rates::read(c, order)?;
     let loads = load::batch(c, offers, &model, Some(&buyer), Some(options.class), now)?;
     let mut choices = Vec::new();
@@ -410,6 +425,16 @@ pub(super) fn select_tx(
     };
     for (o, load) in offers.iter().zip(loads) {
         let rate = rates.effective(o.binding.supplier(), o.coefficient_ppm);
+        let at_home = home.as_ref().is_some_and(|h| h.share == o.share);
+        if at_home {
+            absence = if used.contains(&o.pool) {
+                home::declined(c, order, &o.pool)?
+            } else if load.busy && load.until == 0 && !load.blocked {
+                Absence::Busy
+            } else {
+                Absence::Gone
+            };
+        }
         if load.blocked {
             note(o, &load, rate, "blocked");
             *rejected.entry("blocked").or_default() += 1;
@@ -439,6 +464,7 @@ pub(super) fn select_tx(
         }
         if load.busy {
             if load.reason.as_deref() != Some("probing") {
+                full_home |= at_home;
                 busy_rate = Some(busy_rate.map_or(rate, |x: i64| x.min(rate)));
             }
             note(o, &load, rate, "busy");
@@ -446,16 +472,18 @@ pub(super) fn select_tx(
             continue;
         }
         let binding = encode(&o.binding)?;
-        let sticky = affinity
-            .as_ref()
-            .is_some_and(|(share, b, ..)| share == &o.share && b == &binding);
+        let distance = match &home {
+            Some(h) if h.share == o.share => 0,
+            Some(h) if h.pool == o.pool => 1,
+            _ => 2,
+        };
         available.insert(&o.pool);
         note(o, &load, rate, "ready");
         choices.push(Choice {
             rate,
             offer: o,
             load,
-            sticky,
+            distance,
             binding,
         });
     }
@@ -489,8 +517,11 @@ pub(super) fn select_tx(
         mark(&choice.offer.share, "seller", false);
         *rejected.entry("seller").or_default() += 1;
     }
+    let settled = chosen.as_ref().is_some_and(|x| x.distance == 0);
     if options.may_wait
-        && busy_rate.is_some_and(|rate| chosen.as_ref().is_none_or(|x| x.rate > rate))
+        && !settled
+        && (full_home
+            || busy_rate.is_some_and(|rate| chosen.as_ref().is_none_or(|x| x.rate > rate)))
     {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -502,7 +533,7 @@ pub(super) fn select_tx(
     let Some(Choice {
         offer,
         load,
-        sticky,
+        distance,
         binding,
         rate,
     }) = chosen
@@ -519,6 +550,11 @@ pub(super) fn select_tx(
             now,
         ));
     };
+    let sticky = distance == 0;
+    // Only an unchanged binding proves who wrote the history.
+    let confirmed = affinity
+        .as_ref()
+        .is_some_and(|(share, b, ..)| share == &offer.share && b == &binding);
     mark(&offer.share, "chosen", sticky);
     let decision = json!({
         "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
@@ -568,11 +604,25 @@ pub(super) fn select_tx(
         ],
     )?;
     let mut foreign_items = usize::MAX;
-    let confirmation = if let Some(Session { key, input }) = session {
+    let confirmation = if let Some(Session {
+        key,
+        input,
+        home: id,
+    }) = session
+    {
+        home::settle(
+            c,
+            id,
+            &model,
+            home.as_ref(),
+            absence,
+            (&offer.share, &offer.pool),
+            now,
+        )?;
         let digest = |turns: &[String]| hash(turns.concat());
         foreign_items = input.len();
         if let Some((_, _, n, _, count, previous)) = &affinity
-            && sticky
+            && confirmed
             && *count > 0
             && *count <= input.len()
             && digest(&input[..*count]) == *previous

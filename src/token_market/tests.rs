@@ -821,6 +821,7 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
             let session = Session {
                 key: "chat",
                 input: &input,
+                home: "chat",
             };
             let a = allocate_tx(c, &id, os, Some(session), T, &|o| {
                 Ok(o.seller != "conflicted")
@@ -857,9 +858,121 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
     let mut cheaper = offer("4", "discount");
     cheaper.binding.provider_type = "codex".into();
     cheaper.coefficient_ppm = 50_000;
-    let moved = turn(12, &[moved.offer, cheaper]).unwrap();
+    // A better price does not interrupt a running conversation.
+    let kept = turn(12, &[moved.offer.clone(), cheaper.clone()]).unwrap();
+    assert_eq!(kept.offer.share, moved.offer.share);
+    let moved = turn(12, &[cheaper]).unwrap();
     assert_eq!(moved.offer.share, "discount");
     assert_eq!(moved.foreign_items, 12);
+}
+
+#[test]
+fn a_conversation_keeps_its_share_until_it_is_gone() {
+    let c = memory(500);
+    let t = terms(&c);
+    let input = [hash("1")];
+    let ask = |home: &str, key: &str, offers: &[Offer], at: i64, may_wait: bool| {
+        atomic(&c, |c| {
+            let order = pending(c, &t, at)?;
+            let session = Session {
+                key,
+                input: &input,
+                home,
+            };
+            let options = Options {
+                may_wait,
+                ..Default::default()
+            };
+            select_tx(c, &order, offers, Some(session), at, options, &any)
+        })
+    };
+    let share = |r: Result<Attempt>| r.unwrap().offer.share;
+    let (mut a, mut b) = (offer("a", "a"), offer("b", "b"));
+    let both = [a.clone(), b.clone()];
+    let first = share(ask("chat", "k1", &both, T, false));
+    assert_eq!(first, "a");
+    // At once, before anything was delivered, and under another Key.
+    assert_eq!(share(ask("chat", "k2", &both, T, false)), "a");
+    // A changed listing, and a new cheaper supplier.
+    a.binding.revision += 1;
+    b.coefficient_ppm = 1_000;
+    let offers = [a.clone(), b.clone()];
+    assert_eq!(share(ask("chat", "k1", &offers, T, false)), "a");
+    assert_eq!(share(ask("new", "k1", &offers, T, false)), "b");
+
+    // Full: wait once, then borrow, then come back.
+    let mut full = a.clone();
+    full.router_active = full.share_limit;
+    let crowded = [full, b.clone()];
+    let wait = ask("chat", "k1", &crowded, T, true).unwrap_err();
+    assert_eq!(wait.code(), Some(scheduler::WAIT));
+    assert_eq!(share(ask("chat", "k1", &crowded, T, false)), "b");
+    assert_eq!(share(ask("chat", "k1", &offers, T, true)), "a");
+
+    // Another Share of the same account before anyone else.
+    let twin = offer("a", "twin");
+    let mut c1 = a.clone();
+    c1.router_active = c1.share_limit;
+    assert_eq!(
+        share(ask("chat", "k1", &[c1, b.clone(), twin], T, false)),
+        "twin"
+    );
+
+    // Resting: it moves, and stays where it went.
+    let mut resting = a.clone();
+    resting.quota_until = Some(T + 60_000);
+    assert_eq!(
+        share(ask("chat", "k1", &[resting, b.clone()], T, true)),
+        "b"
+    );
+    b.coefficient_ppm = 900_000;
+    let offers = [a, b];
+    assert_eq!(share(ask("chat", "k1", &offers, T, false)), "b");
+    // After an hour of silence it starts over.
+    let later = T + 3_600_001;
+    assert_eq!(share(ask("chat", "k1", &offers, later, false)), "a");
+}
+
+#[test]
+fn a_refused_home_is_left_only_when_the_account_is_in_trouble() {
+    let c = memory(500);
+    let t = terms(&c);
+    let offers = [offer("a", "a"), offer("b", "b")];
+    let input = [hash("1")];
+    let session = |home| {
+        Some(Session {
+            key: "k",
+            input: &input,
+            home,
+        })
+    };
+    for (home, effect, next) in [
+        ("full", Effect::Share, "a"),
+        ("banned", Effect::Account, "b"),
+    ] {
+        let at = T + if next == "b" { 3_600_001 } else { 0 };
+        let ask = |ts| {
+            atomic(&c, |c| {
+                let id = pending(c, &t, ts)?;
+                allocate_tx(c, &id, &offers, session(home), ts, &any)
+            })
+            .unwrap()
+        };
+        c.execute("DELETE FROM token_market_turns", []).unwrap();
+        c.execute("UPDATE token_market_attempts SET finished_ms=started_ms,effect='neutral' WHERE finished_ms IS NULL", []).unwrap();
+        c.execute("DELETE FROM token_market_circuits", []).unwrap();
+        let only_a = [offers[0].clone()];
+        let first = atomic(&c, |c| {
+            let id = pending(c, &t, at)?;
+            allocate_tx(c, &id, &only_a, session(home), at, &any)
+        })
+        .unwrap();
+        finish_tx(&c, &first.id, effect, "x", Some(409), 0, at).unwrap();
+        let second = allocate_tx(&c, &first.order, &offers, session(home), at, &any).unwrap();
+        assert_eq!(second.offer.share, "b", "{home}");
+        // Long enough for either rest to end.
+        assert_eq!(ask(at + 120_000).offer.share, next, "{home}");
+    }
 }
 
 fn rules(limit: Option<i64>, period: &str) -> keys::Rules {
@@ -1633,6 +1746,7 @@ fn declined_and_late_attempts_cannot_claim_a_delivered_session() {
                 Some(Session {
                     key: "chat",
                     input: &input,
+                    home: "chat",
                 }),
                 T,
                 &any,

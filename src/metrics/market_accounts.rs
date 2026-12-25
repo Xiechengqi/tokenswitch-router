@@ -160,6 +160,10 @@ fn why(candidates: &Value, last: &str, position: i64, model: bool, key: bool) ->
     }
     let list = candidates.as_array();
     let find = |f: &dyn Fn(&&Value) -> bool| list.and_then(|v| v.iter().find(|x| f(x)));
+    // Back from a Share that stood in while its own was full.
+    if find(&|x| x["state"] == "chosen").is_some_and(|x| x["sticky"] == true) {
+        return "returned";
+    }
     let Some(old) = find(&|x| x["share"] == last) else {
         return "unsupported";
     };
@@ -486,6 +490,8 @@ mod tests {
             ]
         );
         assert_eq!(s.moves[0].from, "a");
+        let back = json!([{"share":"a","state":"chosen","sticky":true,"ppm":1},{"share":"b","state":"ready","ppm":2}]);
+        assert_eq!(why(&back, "b", 1, false, false), "returned");
         assert_eq!(v.moves.values().sum::<i64>(), 6);
         assert_eq!(v.pairs[0].pool, "pool-a");
         assert_eq!(v.pairs.len(), 3);

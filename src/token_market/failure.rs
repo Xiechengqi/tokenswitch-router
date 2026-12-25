@@ -106,8 +106,8 @@ pub(super) fn local(code: &str) -> Option<(Effect, &'static str)> {
     })
 }
 
-/// How the upstream turned an account away. Evidence for the Router owner
-/// only: neither the effect of a failure nor a retry depends on it.
+/// How the upstream turned an account away, as evidence for the Router owner.
+/// A ban also rests the account; the other kinds change nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Refusal {
     /// `banned`, `login_lost`, or `denied` when it did not say why.

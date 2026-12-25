@@ -1010,8 +1010,8 @@ function Editor({
             {shared ? (
               <p className={(mode === "pick" ? "mt-1.5 " : "") + muted}>
                 {w(
-                  "同一模型先选可用的最低价，同价优先复用会话。",
-                  "The lowest available price wins. Ties favor your current session.",
+                  "新会话选可用的最低价。会话进行中不换供应商，除非它不可用或超出最高倍率。",
+                  "A new conversation takes the lowest available price and keeps that supplier until it is unavailable or over your cap.",
                 )}
               </p>
             ) : null}

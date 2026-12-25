@@ -436,6 +436,9 @@ async fn execute(
     let session = session.or(request.session.clone());
     // One conversation may use several models and Keys.
     let conversation = session.clone();
+    let home = session
+        .as_ref()
+        .map(|s| hash(json!(["home", b.uid, s]).to_string()));
     let session = session.map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
     let marks = if session.is_some() {
         request.marks()
@@ -591,7 +594,14 @@ async fn execute(
                     c,
                     &id,
                     &projection.offers,
-                    session.as_deref().map(|key| Session { key, input: &marks }),
+                    session
+                        .as_deref()
+                        .zip(home.as_deref())
+                        .map(|(key, home)| Session {
+                            key,
+                            input: &marks,
+                            home,
+                        }),
                     ts,
                     scheduler::Options {
                         may_wait: budget > 0,
@@ -676,6 +686,7 @@ async fn execute(
             .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string())),
         request,
         session,
+        home,
         tag: tag.into_inner(),
         marks,
         origin,
@@ -713,7 +724,9 @@ struct Generation {
     moderation_session: Option<String>,
     request: request::Request,
     session: Option<String>,
-    /// The same conversation for the panel, whatever the model or Key.
+    /// The same conversation whatever the model or Key, for routing.
+    home: Option<String>,
+    /// And for the panel.
     tag: Option<String>,
     marks: Vec<String>,
     origin: ClientMetadata,
@@ -737,6 +750,7 @@ async fn forward(
         moderation_session,
         request: input,
         session,
+        home,
         tag,
         marks,
         origin,
@@ -966,7 +980,13 @@ async fn forward(
                                     c,
                                     &a.order,
                                     &eligible.offers,
-                                    session.as_deref().map(|key| Session { key, input: &marks }),
+                                    session.as_deref().zip(home.as_deref()).map(|(key, home)| {
+                                        Session {
+                                            key,
+                                            input: &marks,
+                                            home,
+                                        }
+                                    }),
                                     ts,
                                     scheduler::Options {
                                         may_wait: budget > 0,
@@ -1129,7 +1149,7 @@ struct Verdict {
     retry: bool,
     /// Seconds until the seller expects to recover.
     after: i64,
-    /// What it says about the account, for the record. Never changes routing.
+    /// What it says about the account, for the record.
     refusal: Option<failure::Refusal>,
 }
 
@@ -1259,6 +1279,11 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
     // surface. A body cannot assert that it was an internal admission.
     if code.starts_with("tokenswitch_") && local.is_none() && coded != code {
         return verdict(Effect::Suspect, "outcome_unknown", false, 0);
+    }
+    // Some suppliers close an account with the code of a bad request. Without
+    // a rest the conversations that live there would never leave.
+    if refusal.as_ref().is_some_and(|r| r.kind == "banned") {
+        return verdict(Effect::Account, "account_unavailable", true, after);
     }
     if let Some((effect, reason)) = failure::provider(code, &document, Some(status)) {
         let retry = match effect {
@@ -1750,6 +1775,11 @@ mod tests {
             (v.effect, v.reason, v.retry),
             (Effect::Denied, "model_denied", false)
         );
+        // A closed account behind the code of a bad request still has to rest.
+        let closed = json!({"error":{"type":"invalid_request_error","message":"This organization has been disabled."}});
+        let v = classify(reply(400, "", closed), true, true, now() + 2000).await;
+        assert_eq!((v.effect, v.retry), (Effect::Account, false));
+        assert_eq!(v.refusal.map(|r| r.kind), Some("banned"));
     }
 
     #[tokio::test]
