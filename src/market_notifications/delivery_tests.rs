@@ -179,6 +179,43 @@ fn every_financial_email_is_english_and_uses_the_shared_layout() {
     }
 }
 #[test]
+fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
+    // Model ids, provider keys and country codes are user-influenced data:
+    // like every other field, non-ASCII values are dropped from the email
+    // rather than breaking the all-ASCII layout rule.
+    for (market, criteria) in [
+        ("token", json!({"model": "模型-π"})),
+        (
+            "share",
+            json!({"whole": false, "dailyUsd": 30, "provider": "供应商"}),
+        ),
+        ("client", json!({"country": "日本"})),
+    ] {
+        let item = item(
+            "market_alert_matched",
+            json!({
+                "market": market,
+                "alertId": "mal_x",
+                "criteria": criteria,
+                "link": "/",
+            }),
+        );
+        let (subject, html, text) = render_email(&item, "https://router.example");
+        for output in [&subject, &html, &text] {
+            assert!(output.is_ascii(), "{market}: {output}");
+        }
+        assert!(!text.contains("模型") && !text.contains("供应商") && !text.contains("日本"));
+        assert!(text.contains("None. First come, first served."), "{text}");
+    }
+    let item = item(
+        "market_alert_matched",
+        json!({"market":"token","alertId":"mal_x","criteria":{"model":"claude-sonnet"},"link":"/"}),
+    );
+    let (_, _, text) = render_email(&item, "https://router.example");
+    assert!(text.contains("Model claude-sonnet"), "{text}");
+}
+
+#[test]
 fn mail_has_escaped_structured_facts_safe_links_and_honest_receipt_instructions() {
     let i = item(
         "wallet_transfer_sent",

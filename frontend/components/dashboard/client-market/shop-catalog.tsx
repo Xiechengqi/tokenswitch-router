@@ -42,6 +42,10 @@ import {
   ONLINE_CLIENT_CARD_GRID_CLASS,
   useListingPrice,
 } from "./online-shop";
+import { CompactSelect } from "@/components/common/compact-select";
+import { AlertButton } from "@/components/market/alerts/alert-button";
+import { MyAlerts } from "@/components/market/alerts/my-alerts";
+import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 
 function parseCountry(value: string | null | undefined) {
   const code = value?.trim().toUpperCase() ?? "";
@@ -54,6 +58,7 @@ function parseContinent(value: string | null | undefined): ShopContinent | undef
 
 export function ShopCatalog({
   refreshButton,
+  reload,
   mine,
   listings,
   loaded,
@@ -68,6 +73,8 @@ export function ShopCatalog({
   updateSearch,
 }: {
   refreshButton: React.ReactNode;
+  /** Reloads the catalog from the server; the in-stock answer uses it. */
+  reload: () => void;
   mine?: { selected: boolean; count: number; select: () => void; leave: () => void; content: React.ReactNode };
   listings: OnlineListing[];
   loaded: boolean;
@@ -82,6 +89,7 @@ export function ShopCatalog({
   updateSearch: (update: (params: URLSearchParams) => void) => void;
 }) {
   const { locale, t } = useLocaleText();
+  const alerts = useMarketAlerts("client", { onAvailable: reload });
   const names = React.useMemo(() => new Intl.DisplayNames([locale], { type: "region" }), [locale]);
   const countryName = React.useCallback(
     (code: string) => (/^[A-Z]{2}$/.test(code) ? names.of(code) || code : t("clientMarket.shop.unknownRegion")),
@@ -116,6 +124,37 @@ export function ShopCatalog({
   const current = Math.min(page, pages);
   const shown = visible.slice((current - 1) * SHOP_PAGE_SIZE, current * SHOP_PAGE_SIZE);
   const selected = selectedId ? listings.find((item) => item.installationId === selectedId && item.state === "listed") ?? null : null;
+  const alertCriteria: Record<string, unknown> = country === SHOP_UNKNOWN_COUNTRY
+    ? { continent: "other" }
+    : country ? { country } : continent !== "all" ? { continent } : {};
+  const rentableInView = visible.some((item) => onlineListingDirectlyRentable(item));
+  const emptyContinents = React.useMemo(() => {
+    const rentable = new Set(
+      listings
+        .filter((item) => item.state === "listed" && onlineListingDirectlyRentable(item))
+        .map((item) => continentOf(shopCountryKey(item.country))),
+    );
+    return SHOP_CONTINENTS.filter(
+      (value): value is Exclude<ShopContinent, "all"> => value !== "all" && !rentable.has(value),
+    );
+    // continentOf is a fixed mapping; only the stock itself changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listings]);
+  const [waitRegion, setWaitRegion] = React.useState("");
+  const chosenRegion = emptyContinents.find((value) => value === waitRegion) ?? emptyContinents[0];
+  const waitRow = emptyContinents.length && chosenRegion ? (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm text-muted-foreground">{t("clientMarket.shop.otherRegionPrompt")}</span>
+      <CompactSelect
+        ariaLabel={t("clientMarket.shop.continentLabel")}
+        value={chosenRegion}
+        onChange={setWaitRegion}
+        triggerClassName="h-9 min-w-32 border-input"
+        options={emptyContinents.map((value) => ({ value, label: t(`clientMarket.shop.continent.${value}`) }))}
+      />
+      <AlertButton market="client" criteria={{ continent: chosenRegion }} alerts={alerts} />
+    </div>
+  ) : null;
   React.useEffect(() => setPage(1), [continent, country, query, rentableOnly, sort]);
   React.useEffect(() => setSelectedId(focusId), [focusId]);
 
@@ -163,7 +202,12 @@ export function ShopCatalog({
       {!authenticated && !mine?.selected && <PublicItemList names={shown.map(row => row.title?.trim() || row.label)} />}
       {!mine?.selected && providerNotice}
       <ClientShopFilters
-        refreshButton={refreshButton}
+        refreshButton={
+          <span className="flex items-center gap-2">
+            <MyAlerts market="client" alerts={alerts} names={{ countryName }} />
+            {refreshButton}
+          </span>
+        }
         mine={mine}
         cards={cards}
         continent={continent}
@@ -192,6 +236,16 @@ export function ShopCatalog({
                 : "clientMarket.shop.noRegions",
             )}
           </p>
+          {!query.trim() ? (
+            <div className="grid justify-items-center gap-2">
+              <AlertButton
+                market="client"
+                criteria={alertCriteria}
+                alerts={alerts}
+              />
+            </div>
+          ) : null}
+          {waitRow}
           {canShowMore ? (
             <Button size="sm" variant="outline" className="h-9" onPress={() => changeRentable(false)}>
               {t("clientMarket.shop.showAll")}
@@ -212,6 +266,12 @@ export function ShopCatalog({
           className="grid gap-3"
           aria-label={country ? t("clientMarket.shop.hostListLabel", { name: countryName(country) }) : t("clientMarket.shop.cardGrid")}
         >
+          {!rentableInView && !query.trim() ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-dashed border-border px-4 py-3">
+              <p className="min-w-0 flex-1 text-sm text-muted-foreground">{t("clientMarket.shop.noneRentableInView")}</p>
+              <AlertButton market="client" criteria={alertCriteria} alerts={alerts} />
+            </div>
+          ) : null}
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
             {t("clientMarket.shop.resultCount", { count: visible.length })}
           </p>
@@ -229,6 +289,7 @@ export function ShopCatalog({
             ))}
           </div>
           <MarketPagination page={current} pageCount={pages} onPageChange={setPage} />
+          {waitRow}
         </section>
       )}
       <ClientDetailDrawer

@@ -330,6 +330,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(crate::share_market_audit::router())
         .merge(crate::share_market::router())
         .merge(crate::share_daily::router())
+        .merge(crate::market_alerts::routes::router())
         .merge(crate::market_access::router())
         .merge(crate::market_payments::router())
         .merge(crate::market_notifications::router())

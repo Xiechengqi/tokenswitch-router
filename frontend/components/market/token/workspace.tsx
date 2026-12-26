@@ -9,6 +9,7 @@ import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useData, useWords, type Catalog, type Model, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
 import { KeyDialog, Keys, ModelConnection, type KeyAccess } from "./keys";
@@ -52,7 +53,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       { id: "selling", label: w("挂售", "Sell") },
     );
   if (owner) items.push({ id: "manage", label: w("管理", "Manage") });
-  const [offer, setOffer] = React.useState(params.get("offer") ?? "");
+  const [offer, setOffer] = React.useState(
+    params.get("offer") ?? (params.get("model") ? "_/" + params.get("model") : ""),
+  );
   const earnings = params.get("tab") === "earnings" && ["usage", "selling"].includes(params.get("view") ?? "");
   const [requested, setView] = React.useState(() => (offer ? "catalog" : earnings ? "selling" : params.get("view")));
   const view = items.find((i) => i.id === requested)?.id ?? "catalog";
@@ -213,12 +216,15 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           refresh={bump}
         />
       ) : view === "selling" && data ? (
-        <Selling
-          catalog={data}
-          version={version}
-          refresh={bump}
-          openEarnings={() => changeView("selling", { mode: "earnings" })}
-        />
+        <>
+          <BuyersWaiting market="token" />
+          <Selling
+            catalog={data}
+            version={version}
+            refresh={bump}
+            openEarnings={() => changeView("selling", { mode: "earnings" })}
+          />
+        </>
       ) : view === "manage" ? (
         <Manage draft={draft} setDraft={setDraft} version={version} refresh={bump} />
       ) : view === "usage" ? (

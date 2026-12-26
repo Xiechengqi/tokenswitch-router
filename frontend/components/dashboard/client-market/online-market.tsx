@@ -32,6 +32,7 @@ import { useCatalogMinePreference, useMarketTabPreference } from "@/lib/use-mark
 import { useClientCheckout } from "./client-checkout";
 import { clientMarketWorkspaceFromQuery, type ClientMarketWorkspace } from "./host-utils";
 import { ClientRentalAuditPanel } from "./rental-audit-panel";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { SellerWorkspace } from "./seller-workspace";
 import { ShopCatalog } from "./shop-catalog";
 
@@ -76,7 +77,11 @@ function OnlineMarketView({
   rememberedWorkspace: ClientMarketWorkspace | null;
   rememberWorkspace: (next: ClientMarketWorkspace) => void;
 }) {
-  const { t } = useLocaleText();
+  const { locale, t } = useLocaleText();
+  const clientAlertNames = React.useMemo(() => {
+    const regions = new Intl.DisplayNames([locale], { type: "region" });
+    return { countryName: (code: string) => (/^[A-Z]{2}$/.test(code) ? regions.of(code) || code : code) };
+  }, [locale]);
   const incomingQuery = useSearchParams().toString();
   const [query, setQuery] = React.useState(() =>
     typeof window === "undefined" ? incomingQuery : window.location.search.slice(1),
@@ -290,7 +295,9 @@ function OnlineMarketView({
       {view === "audit" ? (
         <ClientRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
-        inventory || !viewError ? <SellerWorkspace
+        inventory || !viewError ? <div className="grid min-w-0 gap-4">
+          <BuyersWaiting market="client" version={reloadVersion} names={clientAlertNames} />
+          <SellerWorkspace
           listings={inventory?.listings ?? []}
           items={inventory?.items ?? []}
           loaded={inventory !== null}
@@ -305,11 +312,13 @@ function OnlineMarketView({
           revision={reloadVersion}
           terminations={terminations}
           onTerminationOpen={openTermination}
-        /> : null
+        />
+        </div> : null
       ) : mine || catalog || !viewError ? (
         <DashboardDataProvider enabled={mine}>
           <ShopCatalog
             refreshButton={<CatalogRefreshButton busy={loadingView === view} onRefresh={reload} />}
+            reload={reload}
             mine={authenticated ? {
               selected: mine, count: currentRows.length + missing.length, select: showMine,
               leave: () => selectCatalogScope(false),

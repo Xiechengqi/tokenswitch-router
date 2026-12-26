@@ -1409,7 +1409,7 @@ type BuyerEligibility = (BuyerAction, Option<&'static str>);
 
 fn buyer_eligibility(
     conn: &Connection,
-    buyer: Option<&AuthSession>,
+    buyer: Option<&ListingViewer>,
     offer: &ListingOffer,
     seller_eligibility: &mut HashMap<(String, bool), BuyerEligibility>,
     pending_free_seconds: &HashMap<String, i64>,
@@ -1509,7 +1509,12 @@ async fn listings(
     Query(query): Query<ListingsQuery>,
     h: HeaderMap,
 ) -> Reply {
-    listings_json(s, query, h).await
+    let viewer = crate::api::resolve_router_session(&s, &h).await?;
+    let viewer = viewer.map(|session| ListingViewer {
+        user_id: session.user_id,
+        email: session.email,
+    });
+    Ok(Json(listings_value(s, query, viewer).await?))
 }
 
 /// Anonymous catalog view, byte-identical to what the public endpoint serves
@@ -1521,12 +1526,36 @@ pub(crate) async fn public_listings_value(s: &ServerState) -> Result<Value, AppE
         installation_id: None,
         owned_only: false,
     };
-    let Json(value) = listings_json(s.clone(), query, HeaderMap::new()).await?;
-    Ok(value)
+    listings_value(s.clone(), query, None).await
 }
 
-async fn listings_json(s: ServerState, query: ListingsQuery, h: HeaderMap) -> Reply {
-    let viewer = crate::api::resolve_router_session(&s, &h).await?;
+#[derive(Debug, Clone)]
+pub(crate) struct ListingViewer {
+    pub(crate) user_id: String,
+    pub(crate) email: String,
+}
+
+/// The same catalog the endpoint serves, computed for an already authenticated
+/// viewer rather than for whatever header one request carried.
+pub(crate) async fn listings_value_for_viewer(
+    s: &ServerState,
+    viewer: ListingViewer,
+) -> Result<Value, AppError> {
+    let query = ListingsQuery {
+        // The scanner never reads the field; None would pay for the legacy
+        // availability-hours computation on every alert.
+        include_available_hours24: Some(false),
+        installation_id: None,
+        owned_only: false,
+    };
+    listings_value(s.clone(), query, Some(viewer)).await
+}
+
+async fn listings_value(
+    s: ServerState,
+    query: ListingsQuery,
+    viewer: Option<ListingViewer>,
+) -> Result<Value, AppError> {
     let me = viewer.as_ref().map(|viewer| viewer.user_id.as_str());
     if query.owned_only && me.is_none() {
         return Err(AppError::Unauthorized("login required".into()));
@@ -1661,7 +1690,7 @@ async fn listings_json(s: ServerState, query: ListingsQuery, h: HeaderMap) -> Re
         }
         listings.push(item);
     }
-    Ok(Json(json!({"listings":listings})))
+    Ok(json!({"listings":listings}))
 }
 /// Online and observed minutes over the last 30 UTC days, and how many of
 /// those days have any observation, from the retained daily rollup.

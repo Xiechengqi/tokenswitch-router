@@ -14,6 +14,11 @@ export function providerCategoryLabel(category: ShareProviderCategory, locale: A
   return locale === "zh-CN" ? labels.zh : labels.en;
 }
 
+/** The localized label of a key that may not be a known category at all. */
+export function providerCategoryKeyLabel(key: string, locale: AppLocale): string | undefined {
+  return Object.hasOwn(catalog.categories, key) ? providerCategoryLabel(key as ShareProviderCategory, locale) : undefined;
+}
+
 /** A stand-in identity for a whole category, so its filter tab can show the category's logo. */
 export function providerCategoryIdentity(category: ShareProviderCategory, locale: AppLocale): PublicProviderIdentity {
   const families = Object.values(catalog.families).filter((item) => item.category === category);

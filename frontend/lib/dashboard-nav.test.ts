@@ -10,6 +10,7 @@ import {
   shareCardUrl,
   accountNavHrefFromPathname, isAccountNavHref, PROVIDER_ACCESS_HREF, PROVIDER_INCOME_HREF, providerCenterTab,
   accountMarketFilter, accountUsageView, legacyAccountHref, notificationSettingsTab,
+  clientMarketRegionHref, marketAlertHref, shareMarketShopHref, tokenMarketModelHref,
 } from "./dashboard-nav";
 
 test("Market Provider deep links use opaque query values without losing other scope", () => {
@@ -130,4 +131,39 @@ test("a shared card URL contains only the stable encoded Share focus on the Rout
   assert.equal(url.pathname, "/");
   assert.equal(url.hash, "");
   assert.deepEqual([...url.searchParams], [["focusKind", "share"], ["focusId", "share/a +?#&"]]);
+});
+
+test("token model deep links open the catalog drawer", () => {
+  assert.equal(tokenMarketModelHref("claude-sonnet-4"), "/token-market/?view=catalog&model=claude-sonnet-4");
+  // Encoding is the form-url-encoded kind: what matters is what the shop reads back.
+  const special = new URL(tokenMarketModelHref("claude x/y"), "https://router.test");
+  assert.equal(special.searchParams.get("model"), "claude x/y");
+  assert.equal(tokenMarketModelHref(), "/token-market/?view=catalog");
+});
+
+test("share shop deep links preselect quota, whole and provider", () => {
+  assert.equal(shareMarketShopHref({ dailyUsd: 30, family: "anthropic" }), "/share-market/?view=shop&dailyUsd=30&family=anthropic");
+  assert.equal(shareMarketShopHref({ whole: true }), "/share-market/?view=shop&whole=1");
+  assert.equal(shareMarketShopHref({ whole: true, family: "openai" }), "/share-market/?view=shop&whole=1&family=openai");
+  // A whole Share has no daily amount, even if one slipped in.
+  assert.equal(shareMarketShopHref({ whole: true, dailyUsd: 30 }), "/share-market/?view=shop&whole=1");
+  assert.equal(shareMarketShopHref(), "/share-market/?view=shop");
+});
+
+test("client region deep links prefer a country over a continent", () => {
+  assert.equal(clientMarketRegionHref({ country: "US" }), "/client-market/?country=US");
+  assert.equal(clientMarketRegionHref({ continent: "asia" }), "/client-market/?continent=asia");
+  assert.equal(clientMarketRegionHref(), "/client-market/");
+});
+
+test("market alert hrefs dispatch per market and drop junk", () => {
+  assert.equal(marketAlertHref("token", { model: "m" }), "/token-market/?view=catalog&model=m");
+  assert.equal(marketAlertHref("token", {}), "/token-market/?view=catalog");
+  assert.equal(marketAlertHref("share", { whole: false, dailyUsd: 30, provider: "anthropic" }), "/share-market/?view=shop&dailyUsd=30&family=anthropic");
+  assert.equal(marketAlertHref("share", { whole: true }), "/share-market/?view=shop&whole=1");
+  assert.equal(marketAlertHref("client", { country: "US", continent: "europe" }), "/client-market/?country=US");
+  assert.equal(marketAlertHref("client", { continent: "asia" }), "/client-market/?continent=asia");
+  // Never reflect a payload URL: unknown markets and junk fields go home.
+  assert.equal(marketAlertHref("mars", { link: "https://evil.example" }), "/");
+  assert.equal(marketAlertHref("client", {}), "/client-market/");
 });

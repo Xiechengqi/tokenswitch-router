@@ -334,6 +334,54 @@ export function shareMarketHref(options?: {
   return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, params);
 }
 
+/** Open the token market catalog with one model's drawer open. */
+export function tokenMarketModelHref(model?: string) {
+  const params = new URLSearchParams({ view: "catalog" });
+  if (model) params.set("model", model);
+  return buildDashboardHref(DASHBOARD_TOKEN_MARKET_PATH, params);
+}
+
+/** Open the share market shop preselected to a quota, whole-share or provider
+ * family. The address parameter is `family` on purpose: `provider` belongs to
+ * the legacy seat market's seller filter, and a link carrying it is routed
+ * there instead of into the shop. */
+export function shareMarketShopHref(options?: { dailyUsd?: number; whole?: boolean; family?: string }) {
+  const params = new URLSearchParams({ view: "shop" });
+  if (options?.whole) params.set("whole", "1");
+  else if (typeof options?.dailyUsd === "number") params.set("dailyUsd", String(options.dailyUsd));
+  if (options?.family) params.set("family", options.family);
+  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, params);
+}
+
+/** Open the client market shop filtered to one region. */
+export function clientMarketRegionHref(options?: { continent?: string; country?: string }) {
+  const params = new URLSearchParams();
+  if (options?.country) params.set("country", options.country);
+  else if (options?.continent) params.set("continent", options.continent);
+  return buildDashboardHref(DASHBOARD_CLIENT_MARKET_PATH, params);
+}
+
+/** Where a stock-alert notification lands: the shop, already filtered. */
+export function marketAlertHref(market: string, criteria: Record<string, unknown>): string {
+  if (market === "token") {
+    return tokenMarketModelHref(typeof criteria.model === "string" ? criteria.model : undefined);
+  }
+  if (market === "share") {
+    return shareMarketShopHref({
+      whole: criteria.whole === true,
+      dailyUsd: typeof criteria.dailyUsd === "number" ? criteria.dailyUsd : undefined,
+      family: typeof criteria.provider === "string" ? criteria.provider : undefined,
+    });
+  }
+  if (market === "client") {
+    return clientMarketRegionHref({
+      country: typeof criteria.country === "string" ? criteria.country : undefined,
+      continent: typeof criteria.continent === "string" ? criteria.continent : undefined,
+    });
+  }
+  return "/";
+}
+
 /**
  * Fired (cancelable) before a programmatic in-app navigation, such as a menu
  * item, so a page holding an unsaved draft can stop it and ask first. Links

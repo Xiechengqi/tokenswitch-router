@@ -31,6 +31,7 @@ mod http_listener;
 mod ingress_context;
 mod ip_blacklist_stats;
 mod market_access;
+mod market_alerts;
 mod market_client_trials;
 mod market_commission;
 mod market_common;
@@ -379,6 +380,7 @@ async fn main() -> Result<()> {
     };
     crate::token_market::worker::start(state.clone());
     crate::share_daily::worker::start(state.clone());
+    crate::market_alerts::worker::start(state.clone());
     let startup_reconnect_grace =
         crate::notifications::route_reconnect_grace(&config.client_notifications);
 

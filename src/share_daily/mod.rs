@@ -22,8 +22,8 @@ use uuid::Uuid;
 mod claims;
 pub(crate) mod control;
 mod money;
-mod offers;
-mod orders;
+pub(crate) mod offers;
+pub(crate) mod orders;
 pub(crate) mod outage;
 mod pools;
 mod renewal;
@@ -33,7 +33,7 @@ mod switch;
 #[cfg(test)]
 mod tests;
 pub(crate) mod usage;
-mod views;
+pub(crate) mod views;
 pub(crate) mod whole;
 pub(crate) mod worker;
 

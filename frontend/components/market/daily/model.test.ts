@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { charge, choices, cost, DAY, dayFee, downOn, duration, HOUR, lowest, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, sorted, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { charge, choices, cost, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -162,4 +162,48 @@ test("the limit that opens last is the one to name", () => {
   assert.equal(usedUp([hours, week], 0), week);
   assert.equal(usedUp([hours], 2 * DAY), undefined);
   assert.equal(usedUp([{ ...week, usedMilli: 900 }], 0), undefined);
+});
+
+test("provider filter keeps every family clickable through a total stockout", () => {
+  // The four majors always show in fixed order, even with nothing listed.
+  assert.deepEqual(filterFamilies([], []), [...MAJOR_FAMILIES]);
+  // Other families with listings follow in catalog order; a pinned family
+  // without listings trails them.
+  assert.deepEqual(
+    filterFamilies(["azure", "anthropic", "custom"], ["gone"]),
+    ["anthropic", "openai", "google", "xai", "azure", "custom", "gone"],
+  );
+  // A pinned family that has listings is not duplicated at the end.
+  assert.deepEqual(
+    filterFamilies(["azure"], ["azure"]),
+    ["anthropic", "openai", "google", "xai", "azure"],
+  );
+  // A pinned major is already in the fixed head.
+  assert.deepEqual(filterFamilies([], ["anthropic"]), [...MAJOR_FAMILIES]);
+});
+
+test("the selected family survives exactly the stockouts the spec cares about", () => {
+  const empty: string[] = [];
+  // A total stockout: linked and clicked families keep their empty shelf,
+  // so the empty state can offer the alert.
+  assert.equal(selectedFamily({ value: "anthropic", pinned: true }, empty), "anthropic");
+  // An unknown linked family is kept too: it shows in the trailing part of
+  // the filter and stays selected.
+  assert.equal(selectedFamily({ value: "never-heard-of", pinned: true }, empty), "never-heard-of");
+  assert.ok(filterFamilies([], ["never-heard-of"]).includes("never-heard-of"));
+  // A merely remembered choice falls back to everything when its shelf is
+  // empty — the returning visitor must not open on a bare page.
+  assert.equal(selectedFamily({ value: "anthropic", pinned: false }, empty), "");
+  // The same remembered choice is honored while anything is listed.
+  assert.equal(selectedFamily({ value: "anthropic", pinned: false }, ["anthropic"]), "anthropic");
+  // Whole/quota switching: the key sets differ, and a clicked family keeps
+  // its place in both even when only one side has listings.
+  const quotaKeys = ["anthropic"];
+  const wholeKeys: string[] = [];
+  assert.equal(selectedFamily({ value: "anthropic", pinned: true }, quotaKeys), "anthropic");
+  assert.equal(selectedFamily({ value: "anthropic", pinned: true }, wholeKeys), "anthropic");
+  assert.equal(selectedFamily({ value: "anthropic", pinned: false }, quotaKeys), "anthropic");
+  assert.equal(selectedFamily({ value: "anthropic", pinned: false }, wholeKeys), "");
+  // No choice at all is no filter.
+  assert.equal(selectedFamily({ value: "", pinned: true }, quotaKeys), "");
 });

@@ -48,6 +48,13 @@ fn field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         !s.is_empty() && s.len() <= 320 && s.is_ascii() && !s.chars().any(char::is_control)
     })
 }
+
+/// The `field` rule for one string already in hand: user-influenced data that
+/// is not clean ASCII never reaches the email.
+fn clean_text(raw: &str) -> Option<&str> {
+    (!raw.is_empty() && raw.len() <= 320 && raw.is_ascii() && !raw.chars().any(char::is_control))
+        .then_some(raw)
+}
 fn minor(amount: i64, currency: &str) -> String {
     let n = i128::from(amount);
     let sign = if n < 0 { "-" } else { "" };
@@ -136,6 +143,19 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
                 "recordId"
             };
             url.query_pairs_mut().append_pair(key, id);
+        }
+        return Some(url.to_string());
+    }
+    // Stock alerts carry the server-built deep link for their condition.
+    if item.event_kind == "market_alert_matched"
+        && let Some(link) = field(&item.payload, "link")
+    {
+        match link.split_once('?') {
+            Some((path, query)) => {
+                url.set_path(path);
+                url.set_query(Some(query));
+            }
+            None => url.set_path(link),
         }
         return Some(url.to_string());
     }
@@ -363,6 +383,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "token_unlist_failed" => (
             "New orders stopped, authorization removal needs attention",
             "Open Token Market to review the current status.",
+        ),
+        "market_alert_matched" => (
+            "Now available: what you were waiting for",
+            "What you asked to be notified about is available now. Nothing is reserved for you: it is first come, first served. Follow the link below to buy it before it is gone.",
         ),
         "share_daily_started" => (
             "Daily quota is active",
@@ -627,6 +651,65 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
                 rows.push((label, value));
             }
         }
+    }
+    if item.event_kind == "market_alert_matched" {
+        let criteria = &p["criteria"];
+        // Criteria text is user-influenced data: like `field`, anything
+        // non-ASCII or control-tainted is dropped so the email stays ASCII.
+        let what = match field(p, "market") {
+            Some("token") => match criteria["model"].as_str().and_then(clean_text) {
+                Some(model) if model.len() <= 120 => format!("Model {model}"),
+                _ => "Any model in the Token Market".to_owned(),
+            },
+            Some("share") => {
+                let provider = criteria["provider"]
+                    .as_str()
+                    .and_then(clean_text)
+                    .unwrap_or("");
+                let base = if criteria["whole"].as_bool() == Some(true) {
+                    "A whole Share".to_owned()
+                } else {
+                    format!(
+                        "${} a day of Share quota",
+                        criteria["dailyUsd"].as_i64().unwrap_or(0)
+                    )
+                };
+                if provider.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{base} from {}",
+                        crate::market_alerts::provider_family_name(provider)
+                    )
+                }
+            }
+            Some("client") => match criteria["country"].as_str().and_then(clean_text) {
+                Some(country) => format!("A Client in {country}"),
+                None => match criteria["continent"].as_str() {
+                    // The stored key is internal; the email reads in English.
+                    Some(continent) => format!(
+                        "A Client in {}",
+                        match continent {
+                            "asia" => "Asia",
+                            "europe" => "Europe",
+                            "north_america" => "North America",
+                            "south_america" => "South America",
+                            "oceania" => "Oceania",
+                            "africa" => "Africa",
+                            "other" => "other regions",
+                            _ => "other regions",
+                        }
+                    ),
+                    None => "A Client anywhere".to_owned(),
+                },
+            },
+            _ => "The item you were waiting for".to_owned(),
+        };
+        rows.push(("You were waiting for", what));
+        if let Some(price) = field(p, "lowestPrice") {
+            rows.push(("Lowest price (30 days)", price.to_owned()));
+        }
+        rows.push(("Reservation", "None. First come, first served.".into()));
     }
     let amount = amount(p);
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();

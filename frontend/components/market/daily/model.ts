@@ -366,6 +366,36 @@ export const family = ({ providerIdentity: identity, providerType }: Branded) =>
 export const familyName = (offered: Branded, label?: string) =>
   PRODUCT[family(offered)] ?? label ?? offered.providerIdentity?.displayName ?? offered.providerType;
 
+/** The display name of a family key alone, for places without an item at
+ * hand (alert conditions): the product name, then a category label. */
+export const familyKeyName = (key: string, label?: string) => PRODUCT[key] ?? label ?? key;
+
+/** The four majors the provider filter always carries, in fixed order. */
+export const MAJOR_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
+
+/** Which families the provider filter shows, in order: the four majors first
+ * whether or not anything is listed in them, then other families that have
+ * listings in catalog order, then pinned families without any listing. An
+ * empty family stays clickable — a total stockout is exactly when the filter
+ * and its alert matter most. */
+export function filterFamilies(listedKeys: readonly string[], pinned: readonly string[]): string[] {
+  const out: string[] = [...MAJOR_FAMILIES];
+  for (const key of [...listedKeys, ...pinned]) {
+    if (key && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+/** The family the shop ends up filtering by. A linked or clicked choice
+ * keeps its shelf selected even when nothing is listed in it; a merely
+ * remembered choice is a convenience and falls back to everything rather
+ * than opening on an empty page. */
+export function selectedFamily(choice: { value: string; pinned: boolean }, listedKeys: readonly string[]): string {
+  if (!choice.value) return "";
+  if (choice.pinned) return choice.value;
+  return listedKeys.includes(choice.value) ? choice.value : "";
+}
+
 /** `claude_max_20x` and `Claude Max 20x` are the same plan. A bare `plus`
  * needs the product's name in front. */
 export function planName(offered: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "providerType">) {

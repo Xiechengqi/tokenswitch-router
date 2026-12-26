@@ -32,8 +32,12 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const pools = useDaily<Pools>(authed ? "pools" : "pools?guest", version, 30_000);
   const [starting, start] = React.useState(false);
   const seats = useSeats(authed);
-  const [wanted, want] = React.useState(30);
-  const [whole, rentWhole] = React.useState(false);
+  const [wanted, want] = React.useState(() => {
+    const daily = Number.parseInt(params.get("dailyUsd") ?? "", 10);
+    return Number.isSafeInteger(daily) && daily >= 5 && daily <= 100000 ? daily : 30;
+  });
+  const [whole, rentWhole] = React.useState(() => params.get("whole") === "1");
+  const [linkedFamily, setLinkedFamily] = React.useState(() => params.get("family") ?? "");
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
   const [focus, setFocus] = React.useState(params.get("daily") ?? "");
@@ -63,6 +67,15 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     const now = new URLSearchParams(address);
     setView(viewOf(now));
     setFocus(now.get("daily") ?? "");
+    // A deep link's quota wins over whatever the buyer last looked at.
+    const daily = Number.parseInt(now.get("dailyUsd") ?? "", 10);
+    if (Number.isSafeInteger(daily) && daily >= 5 && daily <= 100000) {
+      want(daily);
+      rentWhole(false);
+    }
+    if (now.get("whole") === "1") rentWhole(true);
+    // The provider filter lives in the shop; the deep link's value wins.
+    setLinkedFamily(now.get("family") ?? "");
   }, [address]);
   const show = (next: View, subscription = "") => {
     setView(next);
@@ -114,6 +127,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           authed={authed}
           wanted={whole ? WHOLE : wanted}
           whole={whole}
+          linkedFamily={linkedFamily}
           want={(daily) => { rentWhole(false); want(daily); }}
           rentWhole={() => rentWhole(true)}
           buy={buy}

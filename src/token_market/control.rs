@@ -120,16 +120,22 @@ fn policy(c: &Connection, state: &ServerState, network: &Snapshot, ts: i64) -> R
 /// Anonymous and expensive, so visitors share one projection. Holding the
 /// slot while it is rebuilt also makes concurrent misses wait for one read.
 pub(crate) async fn models(State(state): State<ServerState>) -> Result<Json<Value>> {
+    Ok(Json(cached_catalog(&state).await?))
+}
+
+/// The public catalog projection, shared by the endpoint and by background
+/// matching so both use exactly the same availability rules and cache.
+pub(crate) async fn cached_catalog(state: &ServerState) -> Result<Value> {
     let mut cached = state.store.token_market_catalog.lock().await;
     if let Some((at, until, value)) = cached.as_ref()
         && now() < *until
         && at.elapsed() < CATALOG_TTL
     {
-        return Ok(Json(value.clone()));
+        return Ok(value.clone());
     }
-    let (value, until) = catalog(&state).await?;
+    let (value, until) = catalog(state).await?;
     *cached = Some((std::time::Instant::now(), until, value.clone()));
-    Ok(Json(value))
+    Ok(value)
 }
 
 async fn catalog(state: &ServerState) -> Result<(Value, i64)> {

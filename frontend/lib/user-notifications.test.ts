@@ -77,3 +77,32 @@ test("notification links use existing local routes and cannot follow payload URL
   assert.equal(notificationHref({ ...item, category: "system" }), "/metrics/?tab=alerts");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident", objectId: "a/b?c", payload: { href: "https://invalid.test/" } }), "/metrics/?tab=alerts&incident=a%2Fb%3Fc");
 });
+
+test("market alert clicks land on the prefiltered market and never trust payloads", () => {
+  const alert = { ...item, eventKind: "market_alert_matched", objectKind: "market_alert", objectId: "mal_1" };
+  // Token models open the catalog drawer preselected.
+  assert.equal(
+    notificationHref({ ...alert, payload: { market: "token", criteria: { model: "claude x" }, link: "https://evil.example/phish" } }),
+    `/token-market/?view=catalog&model=${encodeURIComponent("claude x").replace(/%20/g, "+")}`,
+  );
+  // Share criteria preselect quota, whole and provider family in the shop.
+  assert.equal(
+    notificationHref({ ...alert, payload: { market: "share", criteria: { whole: false, dailyUsd: 30, provider: "anthropic" } } }),
+    "/share-market/?view=shop&dailyUsd=30&family=anthropic",
+  );
+  assert.equal(
+    notificationHref({ ...alert, payload: { market: "share", criteria: { whole: true } } }),
+    "/share-market/?view=shop&whole=1",
+  );
+  // Client criteria preselect the region; a payload link is never reflected.
+  assert.equal(
+    notificationHref({ ...alert, payload: { market: "client", criteria: { country: "US" }, link: "javascript:alert(1)" } }),
+    "/client-market/?country=US",
+  );
+  // Junk and unknown markets fall back home rather than anywhere attacker-controlled.
+  assert.equal(notificationHref({ ...alert, payload: { market: "mars", criteria: {}, link: "https://evil.example" } }), "/");
+  assert.equal(notificationHref({ ...alert, payload: {} }), "/");
+  assert.equal(notificationKindKey("market_alert_matched") === "notificationCenter.other", false);
+  assert.ok(messages.en[notificationKindKey("market_alert_matched")]);
+  assert.ok(messages["zh-CN"][notificationKindKey("market_alert_matched")]);
+});

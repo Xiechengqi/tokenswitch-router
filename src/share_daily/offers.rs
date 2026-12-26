@@ -4,7 +4,7 @@ use crate::share_market::daily::{self, DailyShare};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Terms {
+pub(crate) struct Terms {
     pub total_daily_usd: i64,
     pub min_daily_usd: i64,
     pub rate_milli: i64,
@@ -104,7 +104,7 @@ pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
     Ok(share)
 }
 
-pub(super) struct Seller {
+pub(crate) struct Seller {
     pub id: String,
     pub email: String,
 }
@@ -144,7 +144,7 @@ pub(super) fn require_seller(c: &Connection, seller: &Seller, ts: i64) -> Result
     crate::market_provider_finance::require_paid_offer_setup_tx(c, &seller.id)
 }
 
-pub(super) fn create(
+pub(crate) fn create(
     c: &Connection,
     seller: &Seller,
     share_id: &str,

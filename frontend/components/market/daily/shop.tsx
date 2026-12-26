@@ -7,13 +7,17 @@ import { MarketRefreshButton } from "@/components/dashboard/market-refresh-butto
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Empty, field, heading } from "@/components/market/token/common";
-import { providerCategory, providerCategoryIdentity, providerCategoryLabel } from "@/lib/provider-presentation";
+import { AlertButton } from "@/components/market/alerts/alert-button";
+import { MyAlerts } from "@/components/market/alerts/my-alerts";
+import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
+import type { AlertCriteria } from "@/components/market/alerts/messages";
+import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 import { Block, choice, chosen, Discount, discountText, label, loginRequested, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { shareReason } from "./messages";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, duration, family, familyName, HOUR, lowest, money, nearest, nextReset, parallel, refusal, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -54,6 +58,7 @@ export function Shop({
   buy,
   tryOut,
   openMine,
+  linkedFamily = "",
 }: {
   data?: Catalog;
   loading: boolean;
@@ -67,23 +72,33 @@ export function Shop({
   buy: (item: Item) => void;
   tryOut: (item: Item) => void;
   openMine: (id: string) => void;
+  /** A deep link's provider family; wins over the remembered choice. */
+  linkedFamily?: string;
 }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const clock = useClock();
   const now = useNow(60_000);
-  const [provider, setProvider] = React.useState("");
+  const alerts = useMarketAlerts("share", { onAvailable: refresh });
+  const [picked, setPicked] = React.useState<{ value: string; pinned: boolean }>({ value: "", pinned: false });
   const [sort, setSort] = React.useState<Sort>("price");
   const [open, setOpen] = React.useState("");
   React.useEffect(() => {
     try {
-      setProvider(localStorage.getItem(REMEMBERED) ?? "");
+      const linked = new URLSearchParams(window.location.search).get("family");
+      if (linked) setPicked({ value: linked, pinned: true });
+      else setPicked({ value: localStorage.getItem(REMEMBERED) ?? "", pinned: false });
     } catch {
       /* The choice is only a convenience. */
     }
   }, []);
+  // A notification opened while the page is up re-filtered through the
+  // workspace: the address change arrives as this prop.
+  React.useEffect(() => {
+    if (linkedFamily) setPicked({ value: linkedFamily, pinned: true });
+  }, [linkedFamily]);
   const choose = (next: string) => {
-    setProvider(next);
+    setPicked({ value: next, pinned: true });
     try {
       localStorage.setItem(REMEMBERED, next);
     } catch {
@@ -95,9 +110,11 @@ export function Shop({
   const items = (data?.items ?? []).filter((item) => item.whole === whole);
   const groups = new Map<string, Item[]>();
   for (const item of items) groups.set(family(item), [...(groups.get(family(item)) ?? []), item]);
-  // Someone who last looked at a provider that sold out sees everything.
-  const selected = groups.has(provider) ? provider : "";
-  const shown = selected ? groups.get(selected)! : items;
+  const listedKeys = [...groups.keys()];
+  const pinnedKeys = picked.pinned && picked.value ? [picked.value] : [];
+  const filterKeys = filterFamilies(listedKeys, pinnedKeys);
+  const selected = selectedFamily(picked, listedKeys);
+  const shown = selected ? groups.get(selected) ?? [] : items;
   const fits = (item: Item) => refusal(item, wanted) === null;
   const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
   const rest = sorted(shown.filter((item) => !fits(item)), "price");
@@ -105,10 +122,25 @@ export function Shop({
   const reset = clock.time(nextReset(now));
   const minimum = data?.policy.minDailyUsd ?? 15;
   const name = (key: string) => {
-    const identity = groups.get(key)![0].providerIdentity ?? undefined;
-    return familyName(groups.get(key)![0], identity && providerCategoryLabel(providerCategory(identity), locale));
+    const group = groups.get(key);
+    if (group) {
+      const identity = group[0].providerIdentity ?? undefined;
+      return familyName(group[0], identity && providerCategoryLabel(providerCategory(identity), locale));
+    }
+    return familyKeyName(key, providerCategoryKeyLabel(key, locale));
   };
+  // The chip icon of an empty family comes from the category catalog alone.
+  const emptyIdentity = (key: string) =>
+    providerCategoryKeyLabel(key, locale) ? providerCategoryIdentity(key as Parameters<typeof providerCategoryIdentity>[0], locale) : undefined;
   const usual = [w("轻度", "Light"), w("日常", "Daily"), w("重度", "Heavy"), w("团队", "Team")];
+  // The alert watches the selected family exactly as the shop groups it:
+  // the key is the family, whatever provider types it mixes.
+  const criteria = (): AlertCriteria => {
+    const out: AlertCriteria = whole ? { whole: true } : { whole: false, dailyUsd: wanted };
+    if (selected) out.provider = selected;
+    return out;
+  };
+  const remind = <AlertButton market="share" criteria={criteria()} alerts={alerts} />;
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -164,14 +196,17 @@ export function Shop({
           <button type="button" aria-pressed={!selected} className={cn(choice, selected ? other : chosen)} onClick={() => choose("")}>
             {w("全部", "All")} <span className="font-normal">{items.filter(fits).length}</span>
           </button>
-          {[...groups].map(([key, group]) => {
-            const identity = group[0].providerIdentity ?? undefined;
+          {filterKeys.map((key) => {
+            const group = groups.get(key);
+            const identity = group
+              ? (group[0].providerIdentity ?? undefined) && providerCategoryIdentity(providerCategory(group[0].providerIdentity ?? undefined), locale)
+              : emptyIdentity(key);
             return (
               <button key={key} type="button" aria-pressed={selected === key} className={cn(choice, selected === key ? chosen : other)} onClick={() => choose(key)}>
                 <span aria-hidden className="inline-flex">
-                  <ShareProviderLogo provider={{ providerIdentity: identity && providerCategoryIdentity(providerCategory(identity), locale), providerName: name(key) }} size={14} />
+                  <ShareProviderLogo provider={{ providerIdentity: identity, providerName: name(key) }} size={14} />
                 </span>
-                {name(key)} <span className="font-normal">{group.filter(fits).length}</span>
+                {name(key)} <span className="font-normal">{(group ?? []).filter(fits).length}</span>
               </button>
             );
           })}
@@ -181,6 +216,7 @@ export function Shop({
           <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
           {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
         </select>
+        <MyAlerts market="share" alerts={alerts} names={{ providerName: name }} />
         <MarketRefreshButton busy={loading} onRefresh={refresh} />
       </div>
 
@@ -188,9 +224,34 @@ export function Shop({
       {!data && loading ? (
         <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>
       ) : data && !items.length ? (
-        <Empty>{whole ? w("还没有人整租。可以按每日额度买，或过会儿再来看。", "Nobody rents out a whole Share yet. Buy a daily quota instead, or come back later.") : w("还没有人挂售。", "Nothing is on sale yet.")}</Empty>
+        <Empty>
+          <div className="grid justify-items-center gap-3">
+            <span>{whole ? w("还没有人整租。可以按每日额度买，或者等有人整租时提醒你。", "Nobody rents out a whole Share yet. Buy a daily quota instead, or get notified when one appears.") : w("还没有人挂售。", "Nothing is on sale yet.")}</span>
+            {remind}
+          </div>
+        </Empty>
       ) : data && !buyable.length ? (
-        <Empty>{whole ? w("现在都租出去了，可以过会儿再来看。", "All of them are rented right now. Come back later.") : w(`没有能提供 $${wanted}/天 的订阅。可以换个额度，或看看下面这些。`, `Nothing offers $${wanted} a day. Try another amount, or see below.`)}</Empty>
+        <Empty>
+          <div className="grid justify-items-center gap-3">
+            {selected && !groups.get(selected)?.length ? (
+              <span>{whole
+                ? w(`现在没有人整租 ${name(selected)}。`, `Nobody rents out a whole ${name(selected)} Share right now.`)
+                : w(`现在没有人挂售 ${name(selected)}。`, `Nobody is selling ${name(selected)} right now.`)}</span>
+            ) : whole ? (
+              <span>{w("现在都租出去了。", "All of them are rented right now.")}</span>
+            ) : rest.length ? (
+              <span>{w(`没有能提供 $${wanted}/天 的订阅。可以换个额度，或看看下面这些。`, `Nothing offers $${wanted} a day. Try another amount, or see below.`)}</span>
+            ) : (
+              <span>{w(`没有能提供 $${wanted}/天 的订阅。可以换个额度。`, `Nothing offers $${wanted} a day. Try another amount.`)}</span>
+            )}
+            {remind}
+            {selected && !groups.get(selected)?.length ? (
+              <Button size="sm" variant="outline" className="h-9" onPress={() => choose("")}>
+                {w("看全部供应商", "See all providers")}
+              </Button>
+            ) : null}
+          </div>
+        </Empty>
       ) : null}
 
       {buyable.length ? (

@@ -73,6 +73,7 @@ jobs:
           npm run test:token-units
           npm run test:token-market
           npm run test:share-daily
+          npm run test:market-alerts
           npm run test:usd-micros
           npm run test:subscription-usage
           npm run test:auth-password

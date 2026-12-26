@@ -69,7 +69,7 @@ fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
 
-pub(super) fn catalog(
+pub(crate) fn catalog(
     c: &Connection,
     buyer: Option<&orders::Buyer>,
     wanted: i64,

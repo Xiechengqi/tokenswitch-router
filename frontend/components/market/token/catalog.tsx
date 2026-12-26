@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Button } from "@heroui/react";
+import { Button, Drawer } from "@heroui/react";
 import { ChevronRight, CircleDot, Search } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
@@ -27,6 +27,11 @@ import {
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
 import { CopyId, Discount, estimates, HourBars, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
+import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
+import { cn } from "@/lib/utils";
+import { AlertButton } from "@/components/market/alerts/alert-button";
+import { MyAlerts } from "@/components/market/alerts/my-alerts";
+import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { modelGroups, offerStatus, readyPercent, type ModelGroup } from "./model-groups";
 import { priceBadge } from "./pricing";
 import { Recovery } from "./trial";
@@ -90,6 +95,14 @@ export function Models({
     if (user) notifyMarketBalanceChanged(user);
     refresh();
   }, [user, refresh]);
+  const alerts = useMarketAlerts("token", { onAvailable: refresh });
+  // A `?model=` deep link resolves to a real supplier/model selection once loaded.
+  React.useEffect(() => {
+    if (!selection.id.startsWith("_/") || !data?.models.length) return;
+    const model = selection.id.slice(2);
+    const found = data.models.find((m) => m.model === model);
+    if (found) selection.select(idOf(found));
+  }, [data, selection]);
   const recovery = previous ? (
     <Recovery
       key={previous}
@@ -124,7 +137,7 @@ export function Models({
   const [, wanted] = /^[^/]+\/(.+)$/.exec(selection.id) ?? [];
   const selected = everything.find((g) => g.model === wanted);
   const filtered = !!(filter || from || selectedApi || readyOnly);
-  const grid = (items: ModelGroup[]) => (
+  const grid = (items: ModelGroup[], remind = false) => (
     <div className={cards}>
       {items.map((group) => (
         <ModelCard
@@ -134,6 +147,7 @@ export function Models({
             (m) => m.supplier !== group.offers[0].supplier,
           )}
           choose={(m) => selection.select(idOf(m))}
+          remind={remind ? { model: group.model, alerts } : undefined}
         />
       ))}
     </div>
@@ -192,6 +206,7 @@ export function Models({
           <CircleDot aria-hidden className="size-3.5" />
           {w("只看可用", "Available only")}
         </button>
+        <MyAlerts market="token" alerts={alerts} />
         <MarketRefreshButton busy={busy} onRefresh={refresh} />
       </div>
       {!groups.length ? (
@@ -218,7 +233,10 @@ export function Models({
               </Button>
             </div>
           ) : (
-            w("暂未开放模型", "No models published yet")
+            <div className="grid justify-items-center gap-3">
+              <span role="status">{w("暂未开放模型", "No models published yet")}</span>
+              <AlertButton market="token" criteria={{}} alerts={alerts} />
+            </div>
           )}
         </Empty>
       ) : split ? (
@@ -229,15 +247,45 @@ export function Models({
               {w("暂不可用", "Not available now")}
               <span className="ml-1.5 tabular-nums text-slate-400">{rest.length}</span>
             </h3>
-            {grid(rest)}
+            {grid(rest, true)}
           </section>
         </>
       ) : (
         grid(groups)
       )}
+      {!selected && wanted && data ? (
+        <Drawer.Backdrop isOpen onOpenChange={(open) => !open && selection.select("")}>
+          <Drawer.Content placement="right">
+            <Drawer.Dialog className={cn(drawerDialogClassName, "!w-full !max-w-none gap-0 !p-0 sm:!w-[min(680px,calc(100vw-4rem))] sm:rounded-l-2xl")}>
+              <Drawer.CloseTrigger />
+              <Drawer.Header className="gap-0 px-4 pb-3 pt-4 sm:px-6 sm:pt-5">
+                <Drawer.Heading className="min-w-0 pr-12 text-xl font-semibold leading-7 tracking-tight [overflow-wrap:anywhere]">
+                  {modelName(wanted)}
+                </Drawer.Heading>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
+                  <CopyId id={wanted} />
+                </div>
+              </Drawer.Header>
+              <Drawer.Body className="!m-0 grid min-w-0 content-start gap-4 px-4 pb-6 pt-1 text-sm sm:px-6">
+                <p className="text-slate-600">{w("Token 市场已不再提供这个模型。", "The Token Market no longer offers this model.")}</p>
+                <div>
+                  <Button size="sm" variant="outline" className="h-9" onPress={() => selection.select("")}>
+                    {w("看全部模型", "See all models")}
+                  </Button>
+                </div>
+              </Drawer.Body>
+            </Drawer.Dialog>
+          </Drawer.Content>
+        </Drawer.Backdrop>
+      ) : null}
       {selected ? (
         <ModelDrawer
           key={selected.model}
+          alertSlot={
+            selected.status === "ready" ? undefined : (
+              <AlertButton market="token" criteria={{ model: selected.model }} alerts={alerts} className="relative z-10 inline-flex flex-wrap items-center gap-2" />
+            )
+          }
           group={selected}
           supplier={selection.id.split("/")[0]}
           initialApi={selectedApi || undefined}
@@ -265,7 +313,7 @@ export function Models({
 }
 
 /** The offer a request would use. The drawer compares the rest. */
-function ModelCard({ group, others, choose }: { group: ModelGroup; others: Model[]; choose: (offer: Model) => void }) {
+function ModelCard({ group, others, choose, remind }: { group: ModelGroup; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
   const w = useWords();
   const names = useStatusNames();
   const [lead] = group.offers;
@@ -287,6 +335,11 @@ function ModelCard({ group, others, choose }: { group: ModelGroup; others: Model
             </button>
           </h4>
           <span className="inline-flex h-6 shrink-0 items-center gap-1.5 text-xs text-slate-600">
+            {remind ? (
+              <span className="relative z-10 inline-flex items-center">
+                <AlertButton market="token" criteria={{ model: remind.model }} alerts={remind.alerts} compact className="inline-flex items-center" />
+              </span>
+            ) : null}
             <StatusDot status={group.status} />
             {names[group.status]}
           </span>

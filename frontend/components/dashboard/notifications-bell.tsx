@@ -9,6 +9,9 @@ import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "@/lib/dashboard-nav";
 import { getNotifications, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
+import { alertCriteriaText } from "@/components/market/alerts/messages";
+import { familyKeyName } from "@/components/market/daily/model";
+import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 
 const REFRESH_MS = 60_000;
@@ -173,6 +176,13 @@ export function NotificationsBell() {
     return () => list.removeEventListener("scroll", onScroll);
   }, [cursor, loadMore, open]);
 
+  const regionNames = React.useMemo(() => new Intl.DisplayNames([locale], { type: "region" }), [locale]);
+  const alertNames = React.useMemo(() => ({
+    providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
+    countryName: (code: string) => (/^[A-Z]{2}$/.test(code) ? regionNames.of(code) || code : code),
+  }), [locale, regionNames]);
+  const alertWords = React.useCallback((zhText: string, enText: string) => locale === "zh-CN" ? zhText : enText, [locale]);
+
   const label = unread > 0 ? t("notificationCenter.bellUnread", { count: unread }) : t("notificationCenter.bell");
 
   return (
@@ -212,6 +222,11 @@ export function NotificationsBell() {
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {item.eventKind === "market_alert_matched" && typeof item.payload.market === "string" && item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria) ? (
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    {alertCriteriaText(item.payload.market as "token" | "share" | "client", item.payload.criteria as Record<string, unknown>, alertWords, alertNames)}
+                  </p>
+                ) : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>

@@ -60,6 +60,7 @@
 | [market-client-trials.md](market/market-client-trials.md) | 权威 | Client 试用配置（卖家按挂牌自设试用时长） |
 | [market-service-suspension-notifications.md](market/market-service-suspension-notifications.md) | 权威 | 市场服务暂停通知 |
 | [provider-ranking.md](market/provider-ranking.md) | 权威 | 供应商排行与在线探测 |
+| [market-alerts.md](market/market-alerts.md) | 权威 | 三个市场的到货提醒：条件、防抖扫描、一次性通知、匿名需求汇总与 API |
 
 ## 平台钱包 `docs/wallet/`
 

@@ -97,6 +97,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Token 市场已停止接单，授权移除需处理",
     },
     NotificationKind {
+        kind: "market_alert_matched",
+        mandatory: false,
+        subject_en: "Now available: what you were waiting for",
+        subject_zh: "你等的商品有货了",
+    },
+    NotificationKind {
         kind: "share_daily_started",
         mandatory: false,
         subject_en: "Daily quota is active",

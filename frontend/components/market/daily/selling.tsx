@@ -1,17 +1,19 @@
 "use client";
 
 import * as React from "react";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { Alert, Button } from "@heroui/react";
 import { Loader2, Plus } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
-import { cost, DAY, dayFee, family, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { cost, DAY, dayFee, family, familyKeyName, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -124,6 +126,10 @@ function Peers({ rate, peers }: { rate: number; peers: number[] }) {
 
 export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
+  const { locale } = useLocaleText();
+  const alertNames = React.useMemo(() => ({
+    providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
+  }), [locale]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>("me/candidates", version, 60_000);
   const offers = useDaily<{ items: Offer[] }>("me/offers", version, 20_000);
@@ -142,6 +148,7 @@ export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: It
   const form = !!shares.data && !!free.length && !!offers.data && (adding || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
+      <BuyersWaiting market="share" version={version} names={alertNames} />
       {error ? <Alert status="danger">{error}</Alert> : null}
       {!shares.data && shares.loading ? (
         <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>

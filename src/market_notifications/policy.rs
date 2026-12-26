@@ -44,6 +44,9 @@ pub(super) fn notice_current_tx(
             let at=DateTime::parse_from_rfc3339(time).map_err(|_|AppError::Internal("invalid reminder time".into()))?.with_timezone(&Utc);
             crate::market_platform_contracts::funding_notice_current_tx(conn,&item.recipient_user_id,id,&item.event_kind,field("renewsAt"),at)
         }
+        "market_alert_matched" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_alerts WHERE id=?1 AND user_id=?2 AND status='notified')",
+            params![field("alertId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market alert notice")),
         "share_quota_low" | "share_quota_exhausted" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_market_subscriptions WHERE id=?1 AND renter_user_id=?2 AND status='active_prepaid')",
             params![field("subscriptionId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck Share quota notice")),

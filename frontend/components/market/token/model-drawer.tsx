@@ -305,6 +305,7 @@ export function ModelDrawer({
   group,
   supplier,
   initialApi,
+  alertSlot,
   choose,
   catalog,
   low,
@@ -319,6 +320,7 @@ export function ModelDrawer({
   group: ModelGroup;
   supplier: string;
   initialApi?: Api;
+  alertSlot?: React.ReactNode;
   choose: (offer: Model) => void;
   catalog: Catalog;
   low: boolean;
@@ -388,6 +390,7 @@ export function ModelDrawer({
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
               <CopyId id={group.model} />
               {m.supplier === "router_verified" ? <VerificationBadge model={m.model} /> : null}
+              {alertSlot}
             </div>
           </Drawer.Header>
           <Drawer.Body className="!m-0 grid min-w-0 auto-rows-max grid-cols-1 content-start gap-5 px-4 pb-6 pt-1 text-sm sm:px-6">

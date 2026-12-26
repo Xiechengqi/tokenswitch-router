@@ -17,7 +17,7 @@ const MAX_TRIALS_ACTIVE: i64 = 2;
 const MAX_TRIALS_PER_DAY: i64 = 3;
 
 #[derive(Debug, Clone)]
-pub(super) struct Buyer {
+pub(crate) struct Buyer {
     pub id: String,
     pub email: String,
 }

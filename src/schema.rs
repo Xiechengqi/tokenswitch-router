@@ -625,6 +625,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (196, include_str!("../schema/0196_share_daily_whole.sql")),
     (197, include_str!("../schema/0197_subscription_usage.sql")),
     (198, include_str!("../schema/0198_perpay.sql")),
+    (199, include_str!("../schema/0199_market_alerts.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1578,7 +1579,8 @@ mod tests {
     // Migration 196 rents out whole Shares: self-use, private use, readings.
     // Migration 197 adds up what each Share used and keeps the tier budgets.
     // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 423;
+    // Migration 199 keeps the stock alerts buyers wait for across the markets.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 424;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

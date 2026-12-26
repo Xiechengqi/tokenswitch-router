@@ -3,7 +3,7 @@ import { financeDeskHref } from "@/lib/finance-navigation";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
-import { clientMarketTenantHref, shareDailyHref, voucherMarketHref } from "./dashboard-nav";
+import { clientMarketTenantHref, marketAlertHref, shareDailyHref, voucherMarketHref } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
 export type UserNotification = {
@@ -71,6 +71,13 @@ export function notificationHref(item: UserNotification): string {
     return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
   }
   if (item.objectKind === "share_pool") return "/share-market/?view=pools";
+  if (item.eventKind === "market_alert_matched") {
+    const market = typeof item.payload.market === "string" ? item.payload.market : "";
+    const criteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
+      ? item.payload.criteria as Record<string, unknown>
+      : {};
+    return marketAlertHref(market, criteria);
+  }
   if (item.objectKind === "share_subscription") {
     return `/share-market/?scope=mine&subscriptionId=${encodeURIComponent(item.objectId)}`;
   }
