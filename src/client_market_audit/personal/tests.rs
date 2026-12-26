@@ -204,6 +204,21 @@ fn personal_released_records_have_no_live_actions_and_keep_original_subdomain() 
 }
 
 #[test]
+fn a_whole_client_rental_goes_by_the_address_the_tenant_can_open() {
+    let conn = crate::test_support::database().unwrap();
+    let id = rental(&conn, 1, "active");
+    conn.execute(
+        "UPDATE online_client_leases SET host_label='hostnode' WHERE 'lease:'||id=?1",
+        params![id],
+    )
+    .unwrap();
+    let value = detail_tx(&conn, &actor("buyer"), &id, &Default::default()).unwrap();
+    assert_eq!(value["record"]["clientSubdomain"], "hostnode");
+    let list = page(&conn, "buyer", "current", 1);
+    assert_eq!(list["items"][0]["clientSubdomain"], "hostnode");
+}
+
+#[test]
 fn stopped_paid_rentals_keep_pending_returns_in_history_without_double_counting_compensation() {
     for reason in ["voluntary", "provider_issue"] {
         let (conn, _, id) = paid(0);

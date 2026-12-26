@@ -93,7 +93,7 @@ fn facts(scope: ReadScope) -> String {
 
 const LIFECYCLE: &str = "facts AS (
  SELECT a.id,a.job_id,a.installation_id,a.host_id,a.buyer_user_id,a.provider_user_id,a.buyer_email,a.provider_email,
-        a.client_subdomain,a.host_ip,a.host_port,a.country_code,a.provenance,a.created_at,
+        COALESCE(r.host_label,a.client_subdomain) AS client_subdomain,a.host_ip,a.host_port,a.country_code,a.provenance,a.created_at,
         r.state AS subscription_status, strftime('%Y-%m-%dT%H:%M:%fZ',r.activated_at,'unixepoch') AS activated_at,
         COALESCE(t.cutoff_at,c.ended_at,strftime('%Y-%m-%dT%H:%M:%fZ',coalesce(r.cutoff_at,r.released_at),'unixepoch')) AS ended_at,
         c.id AS contract_id,c.status AS contract_status,
