@@ -59,7 +59,7 @@ test("policy save failures use localized market copy and a policy-specific confl
     new URL("./client-listing-add-dialog.tsx", import.meta.url),
   ]) {
     const source = await readFile(file, "utf8");
-    assert.match(source, /onlineMarketError\(cause, t\)/, file);
-    assert.match(source, /clientMarket\.listing\.accessConflict/, file);
+    assert.match(source, /onlineMarketError\(cause, t\)/, file.href);
+    assert.match(source, /clientMarket\.listing\.accessConflict/, file.href);
   }
 });
