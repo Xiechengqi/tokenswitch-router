@@ -216,6 +216,42 @@ fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
 }
 
 #[test]
+fn market_access_emails_are_ascii_actionable_and_never_leak_free_text() {
+    for (kind, event) in [
+        ("market_access_requested", "requested"),
+        ("market_access_approved", "approved"),
+        ("market_access_rejected", "rejected"),
+    ] {
+        let i = item(
+            kind,
+            json!({
+                "requestId":"mar_1","productKind":"client_host","pricingKind":"paid",
+                "targetKind":"client_host","targetId":"host/1?x=2","targetLabel":"seller-client",
+                "buyerEmail":"buyer@example.test","supplierEmail":"seller@example.test",
+                "cyclePriceMinor":1200,"reason":"中文私密原因 SECRET_CONTACT",
+                "link": if event == "requested" { "/client-market/?view=selling" } else { "/client-market/?focus=host%2F1%3Fx%3D2" },
+                "url":"https://untrusted.example/phish",
+            }),
+        );
+        assert_eq!(purpose(&i), Some("market_access"));
+        let (subject, html, text) = render_email(&i, "https://router.example/settings/?stale=1");
+        for output in [&subject, &html, &text] {
+            assert!(output.is_ascii(), "{kind}: {output}");
+            assert!(!output.contains("中文") && !output.contains("SECRET_CONTACT"));
+            assert!(!output.contains("untrusted.example") && !output.contains("stale=1"));
+        }
+        assert!(text.contains("Client"), "{text}");
+        assert!(text.contains("Price per month: USD 12.00"), "{text}");
+        let wanted = if event == "requested" {
+            "https://router.example/client-market/?view=selling"
+        } else {
+            "https://router.example/client-market/?focus=host%2F1%3Fx%3D2"
+        };
+        assert!(text.contains(wanted), "{text}");
+    }
+}
+
+#[test]
 fn mail_has_escaped_structured_facts_safe_links_and_honest_receipt_instructions() {
     let i = item(
         "wallet_transfer_sent",

@@ -266,7 +266,11 @@ function OnlineMarketView({
       showMine();
     },
   });
-  const shopListings = available.filter(listing => !providerId || listing.providerId === providerId);
+  const shopListings = available
+    .filter(listing => !providerId || listing.providerId === providerId)
+    .map(listing => checkout.requestedAccess.has(listing.installationId)
+      ? { ...listing, buyerAction: "request_access" as const, buyerBlockReason: "approval_pending" as const }
+      : listing);
   const workspaceItems = [
     { id: "catalog" as const, label: t("market.tab.catalog") },
     ...(showSelling ? [{ id: "selling" as const, label: t("market.tab.selling") }] : []),

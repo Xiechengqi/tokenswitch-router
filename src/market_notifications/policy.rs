@@ -47,6 +47,16 @@ pub(super) fn notice_current_tx(
         "market_alert_matched" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_alerts WHERE id=?1 AND user_id=?2 AND status='notified')",
             params![field("alertId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market alert notice")),
+        "market_access_requested" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND supplier_user_id=?2 AND status='requested')",
+            params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access request notice")),
+        "market_access_approved" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2
+              AND (status='approved' OR (status='cancelled' AND resolution_reason='access_policy_opened')))",
+            params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access approval notice")),
+        "market_access_rejected" => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
+            params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
         "share_quota_low" | "share_quota_exhausted" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_market_subscriptions WHERE id=?1 AND renter_user_id=?2 AND status='active_prepaid')",
             params![field("subscriptionId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck Share quota notice")),

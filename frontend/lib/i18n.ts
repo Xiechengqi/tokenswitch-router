@@ -100,9 +100,9 @@ export const messages = {
     ...clientTerminationMessagesEn,
     ...shareTerminationMessagesEn,
     ...passwordMessagesEn,
-    "marketAccess.decision.inherit": "Use default",
-    "marketAccess.decision.allow": "Allow",
-    "marketAccess.decision.deny": "Deny",
+    "marketAccess.decision.inherit": "Use market default",
+    "marketAccess.decision.allow": "Always allow",
+    "marketAccess.decision.deny": "Always deny",
     ...walletSecurityMessagesEn,
     ...walletMessagesEn,
     ...earningConversionMessagesEn,
@@ -887,9 +887,9 @@ export const messages = {
 
     "marketApproval.unavailableTitle": "Market service unavailable",
     "marketApproval.shareDescription":
-      "Only users on {owner}'s allowlist can rent this Share seat. Ask the owner to add your login email, {buyer}, before renting.",
+      "The owner approves renters for this Share seat. Ask the owner to approve your login email, {buyer}, before renting.",
     "marketApproval.clientHostDescription":
-      "Only users on {owner}'s allowlist can create a Client on this Host. Ask the owner to add your login email, {buyer}, before creating it.",
+      "The owner approves renters for this Host. Ask the owner to approve your login email, {buyer}, before renting.",
 
     "marketApproval.unavailableDescription":
       "This market service is not currently available to your account.",
@@ -899,12 +899,12 @@ export const messages = {
       "Contact the owner by email. Other contact methods configured by the owner are shown here as well.",
     "marketApproval.openChat": "Open chat",
     "marketApproval.emailOwner": "Email owner",
-    "marketApproval.apply": "Request allowlist access",
-    "marketApproval.requested": "Access requested",
+    "marketApproval.apply": "Request access",
+    "marketApproval.requested": "Request sent. You will be told when the seller answers.",
     "marketApproval.requestedHint":
       "Your access request has been submitted. The owner can approve it in Market access.",
     "marketApproval.cancelRequest": "Cancel request",
-    "marketApproval.clientHostEmailSubject": "Client Host allowlist request",
+    "marketApproval.clientHostEmailSubject": "Client Host access request",
     "account.loading": "Loading account settings...",
     "account.nav.sections": "Account sections",
     "account.nav.notifications": "Notifications",
@@ -1342,21 +1342,21 @@ export const messages = {
     "billing.account": "Account",
     "billing.qrAlt": "{method} payment QR code",
 
-    "marketAccess.policyTitle": "Default access policy",
+    "marketAccess.policyTitle": "Who can buy",
     "marketAccess.product.share": "Share Market",
     "marketAccess.product.clientHost": "Client Host Market",
     "marketAccess.pricing.free": "Free",
     "marketAccess.pricing.paid": "Paid",
-    "marketAccess.mode.whitelist": "Trusted buyers only",
-    "marketAccess.mode.blacklist": "Default open",
+    "marketAccess.mode.whitelist": "Only buyers I approve",
+    "marketAccess.mode.blacklist": "Anyone",
 
-    "marketAccess.blacklistConfirmTitle": "Enable blacklist mode?",
+    "marketAccess.blacklistConfirmTitle": "Allow anyone to buy?",
 
-    "marketAccess.enableBlacklist": "Enable blacklist mode",
+    "marketAccess.enableBlacklist": "Allow anyone",
 
-    "marketAccess.addTitle": "Add a trusted buyer",
+    "marketAccess.addTitle": "Add a buyer rule",
 
-    "marketAccess.buyersTitle": "Trusted buyers",
+    "marketAccess.buyersTitle": "Buyer rules",
     "marketAccess.searchBuyers": "Search buyers by email or user ID",
 
     "marketAccess.email": "Buyer email",
@@ -4407,9 +4407,9 @@ export const messages = {
 
     "marketApproval.unavailableTitle": "暂时无法使用市场服务",
     "marketApproval.shareDescription":
-      "只有被 {owner} 加入白名单的用户才能租用此 Share 拼车位。请先联系 Owner，将你的登录邮箱 {buyer} 加入白名单。",
+      "此 Share 拼车位需要 Owner 批准。请先联系 Owner，请对方批准你的登录邮箱 {buyer}。",
     "marketApproval.clientHostDescription":
-      "只有被 {owner} 加入白名单的用户才能在此 Host 上新建 Client。请先联系 Owner，将你的登录邮箱 {buyer} 加入白名单。",
+      "此 Host 需要 Owner 批准。请先联系 Owner，请对方批准你的登录邮箱 {buyer}。",
 
     "marketApproval.unavailableDescription": "你的账户当前无法使用该市场服务。",
     "marketApproval.shareContactHint":
@@ -4418,12 +4418,12 @@ export const messages = {
       "请通过邮件联系 Owner；Owner 配置的其他联系方式也会在此展示。",
     "marketApproval.openChat": "打开聊天室",
     "marketApproval.emailOwner": "发送邮件",
-    "marketApproval.apply": "申请加入白名单",
-    "marketApproval.requested": "已申请准入",
+    "marketApproval.apply": "申请租用",
+    "marketApproval.requested": "已申请，卖家批准后会通知你",
     "marketApproval.requestedHint":
       "准入申请已提交，Owner 可在“市场准入”中处理。",
     "marketApproval.cancelRequest": "取消申请",
-    "marketApproval.clientHostEmailSubject": "申请加入 Client Host 白名单",
+    "marketApproval.clientHostEmailSubject": "申请租用 Client Host",
     "account.loading": "正在加载账户设置...",
     "account.nav.sections": "账户分区",
     "account.nav.notifications": "通知设置",
@@ -4855,21 +4855,21 @@ export const messages = {
     "billing.account": "账号",
     "billing.qrAlt": "{method}收款二维码",
 
-    "marketAccess.policyTitle": "默认准入策略",
+    "marketAccess.policyTitle": "谁可以买",
     "marketAccess.product.share": "Share 市场",
     "marketAccess.product.clientHost": "Client Host 市场",
     "marketAccess.pricing.free": "免费",
     "marketAccess.pricing.paid": "付费",
-    "marketAccess.mode.whitelist": "仅可信买家",
-    "marketAccess.mode.blacklist": "默认开放",
+    "marketAccess.mode.whitelist": "先由我批准",
+    "marketAccess.mode.blacklist": "任何人",
 
-    "marketAccess.blacklistConfirmTitle": "启用黑名单模式？",
+    "marketAccess.blacklistConfirmTitle": "允许任何人购买？",
 
-    "marketAccess.enableBlacklist": "启用黑名单模式",
+    "marketAccess.enableBlacklist": "允许任何人",
 
-    "marketAccess.addTitle": "添加可信买家",
+    "marketAccess.addTitle": "添加买家规则",
 
-    "marketAccess.buyersTitle": "可信买家",
+    "marketAccess.buyersTitle": "买家规则",
     "marketAccess.searchBuyers": "按邮箱或用户 ID 搜索买家",
 
     "marketAccess.email": "买家邮箱",
@@ -4878,7 +4878,7 @@ export const messages = {
 
     "marketAccess.empty": "尚无买家关系或准入申请。",
 
-    "marketAccess.approve": "准入",
+    "marketAccess.approve": "批准",
     "marketAccess.reject": "拒绝",
 
     "marketAccess.requestCount": "{count} 个待处理",

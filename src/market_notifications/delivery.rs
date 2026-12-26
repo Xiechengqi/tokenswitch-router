@@ -24,6 +24,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "market_alert_matched" => Some("market_alert"),
+        "market_access_requested" | "market_access_approved" | "market_access_rejected" => {
+            Some("market_access")
+        }
         "contract_resumed" => Some("service_recovery_summary"),
         "topup_credited" => Some("topup_receipt"),
         "topup_review_required" => Some("topup_payment_review"),

@@ -54,7 +54,7 @@ export const walletPolicyMessagesEn = {
   "marketNotifications.kind.wallet_transfer_received": "Balance received",
   "walletAccess.openHelp":
     "Users may request this service without individual approval. Paid services still require platform balance.",
-  "walletAccess.openConfirm": "Allow unknown users unless explicitly denied.",
+  "walletAccess.openConfirm": "Allow everyone except explicitly denied buyers.",
   "account.nav.providerSettings": "Provider center",
   "walletPolicy.credit": "Balance to receive",
   "walletPolicy.fee": "Maintenance fee ({rate}%)",
@@ -163,7 +163,7 @@ export const walletPolicyMessagesZh: Record<
   "marketNotifications.kind.wallet_transfer_received": "余额已转入",
   "walletAccess.openHelp":
     "用户无需逐个批准即可租用；付费服务仍必须使用平台余额。",
-  "walletAccess.openConfirm": "允许未单独信任的用户，但明确拒绝的用户除外。",
+  "walletAccess.openConfirm": "允许所有买家，但明确拒绝的买家除外。",
   "account.nav.providerSettings": "供应商中心",
   "walletPolicy.credit": "到账余额",
   "walletPolicy.fee": "维护费（{rate}%）",

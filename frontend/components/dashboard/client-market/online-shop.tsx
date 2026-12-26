@@ -493,8 +493,9 @@ export function ClientOfferAction({ listing, authenticated, busy, onRent, descri
   const { t } = useLocaleText();
   const action = onlineListingBuyerAction(listing, authenticated);
   const reason = authenticated ? listing.buyerBlockReason : undefined;
-  if (action === "unavailable" || reason === "approval_pending") {
+  if (action === "unavailable" || reason === "approval_pending" || reason === "access_denied") {
     const label = reason === "approval_pending" ? "clientMarket.shop.approvalPending"
+      : reason === "access_denied" ? "clientMarket.shop.accessDenied"
       : reason === "free_allowance_exhausted" ? "clientMarket.shop.freeAllowanceUsed"
         : reason === "paid_offer_unavailable" ? "clientMarket.shop.paymentUnavailable"
           : onlineStatusKey(onlineListingAvailability(listing));
@@ -502,11 +503,18 @@ export function ClientOfferAction({ listing, authenticated, busy, onRent, descri
   }
   const label = action === "login" ? "clientMarket.shop.guestRent"
     : action === "request_access" ? "clientMarket.shop.requestRent" : "clientMarket.shop.rent";
-  return (
-    <Button size="sm" variant={action === "request_access" ? "outline" : "primary"} className="ml-auto h-9 shrink-0"
+  const button = (
+    <Button size="sm" variant={action === "request_access" ? "outline" : "primary"} className="h-9 shrink-0"
       isDisabled={busy} aria-describedby={describedBy} onPress={onRent}>
       {t(label)}
     </Button>
+  );
+  if (action !== "request_access") return <span className="ml-auto">{button}</span>;
+  return (
+    <span className="ml-auto flex min-w-0 items-center gap-2">
+      <span className="whitespace-nowrap text-xs font-medium text-amber-700">{t("clientMarket.shop.needsApproval")}</span>
+      {button}
+    </span>
   );
 }
 

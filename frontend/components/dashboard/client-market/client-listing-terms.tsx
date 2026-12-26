@@ -9,63 +9,21 @@ import { Button, Modal, toast } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
+import { ApiError } from "@/lib/api";
 import {
   onlineMarketError,
   updateOnlineListing,
-  validListingTitle,
-  type ListingTermsPayload,
   type OnlineListing,
 } from "@/lib/online-client-market";
+import {
+  draftFromListing,
+  EMPTY_LISTING_TERMS,
+  listingTermsFrom,
+  mergeLoadedAccessPolicy,
+  type ListingTermsDraft,
+} from "./client-listing-terms-draft";
+import { useClientPaidAccessPolicy } from "./use-client-paid-access";
 import { cn } from "@/lib/utils";
-
-/** An empty `freeDays` means no limit; an empty `trialHours` means no trial. */
-export type ListingTermsDraft = {
-  mode: "free" | "monthly";
-  price: string;
-  freeDays: string;
-  trialHours: string;
-  title: string;
-};
-
-export const EMPTY_LISTING_TERMS: ListingTermsDraft = { mode: "free", price: "", freeDays: "", trialHours: "", title: "" };
-const MAX_FREE_DAYS = 365;
-const MAX_TRIAL_HOURS = 720;
-
-export function draftFromListing(
-  listing: Pick<OnlineListing, "cyclePriceMinor" | "freeDays" | "trialHours" | "title">,
-): ListingTermsDraft {
-  const paid = listing.cyclePriceMinor > 0;
-  return {
-    mode: paid ? "monthly" : "free",
-    price: paid ? (listing.cyclePriceMinor / 100).toFixed(2) : "",
-    freeDays: !paid && listing.freeDays ? String(listing.freeDays) : "",
-    trialHours: paid && listing.trialHours > 0 ? String(listing.trialHours) : "",
-    title: listing.title ?? "",
-  };
-}
-
-/** Validate the draft. `payload` is present only when every field is valid. */
-export function listingTermsFrom(draft: ListingTermsDraft) {
-  const paid = draft.mode === "monthly";
-  // Free listings limit days per renter; monthly listings offer a trial in hours.
-  const term = (paid ? draft.trialHours : draft.freeDays).trim();
-  const maxTerm = paid ? MAX_TRIAL_HOURS : MAX_FREE_DAYS;
-  const validTerm = !term || (/^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= maxTerm);
-  const minor = paid ? parseNonNegativeUsdMinor(draft.price.trim().replace(/^0+(?=\d)/, "")) : 0;
-  const validPrice = !paid || (minor !== null && minor > 0 && minor <= 100_000_000);
-  const validTitle = validListingTitle(draft.title);
-  const payload: ListingTermsPayload | null =
-    validTerm && validPrice && validTitle && minor !== null
-      ? {
-          cyclePriceMinor: minor,
-          freeDays: !paid && term ? Number(term) : null,
-          trialHours: paid && term ? Number(term) : 0,
-          title: draft.title.trim() || null,
-        }
-      : null;
-  return { paid, term, maxTerm, validTerm, validPrice, validTitle, payload };
-}
 
 const numberField =
   "flex h-9 min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm shadow-sm hover:border-slate-300 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary";
@@ -76,6 +34,8 @@ export function ListingTermsFields({
   disabled,
   idPrefix,
   showPricing = true,
+  accessPolicyAvailable = false,
+  sharedPaidAccess = false,
 }: {
   draft: ListingTermsDraft;
   onChange: (next: ListingTermsDraft) => void;
@@ -83,6 +43,10 @@ export function ListingTermsFields({
   idPrefix: string;
   /** Hidden while a paid-listing requirement is being resolved. */
   showPricing?: boolean;
+  /** The seller-level policy loaded successfully. */
+  accessPolicyAvailable?: boolean;
+  /** Another paid listing already uses this same seller-level choice. */
+  sharedPaidAccess?: boolean;
 }) {
   const { t } = useLocaleText();
   const { paid, term, maxTerm, validTerm, validPrice, validTitle } = listingTermsFrom(draft);
@@ -128,6 +92,32 @@ export function ListingTermsFields({
           ))}
         </div>
       </fieldset>
+      {paid && accessPolicyAvailable ? (
+        <fieldset disabled={disabled}>
+          <legend className="mb-2 text-sm font-medium">{t("clientMarket.listing.accessTitle")}</legend>
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1">
+            {(["open", "approval"] as const).map((value) => (
+              <label key={value} className="min-w-0 cursor-pointer">
+                <input
+                  className="peer sr-only"
+                  type="radio"
+                  name={`${idPrefix}-access-policy`}
+                  value={value}
+                  checked={draft.accessPolicy === value}
+                  onChange={() => set({ accessPolicy: value })}
+                />
+                <span className="flex h-8 items-center justify-center rounded-md text-sm font-medium text-muted-foreground peer-checked:bg-card peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-disabled:opacity-60">
+                  {t(value === "open" ? "clientMarket.listing.accessOpen" : "clientMarket.listing.accessApproval")}
+                </span>
+              </label>
+            ))}
+          </div>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {t(draft.accessPolicy === "open" ? "clientMarket.listing.accessOpenHelp" : "clientMarket.listing.accessApprovalHelp")}
+            {sharedPaidAccess ? ` ${t("clientMarket.listing.accessShared")}` : ""}
+          </p>
+        </fieldset>
+      ) : null}
       {showPricing ? (
         <>
           {paid ? (
@@ -188,32 +178,66 @@ export function ClientListingEditDialog({
   listing,
   onClose,
   onSaved,
+  sharedPaidAccess = false,
 }: {
   listing: OnlineListing | null;
   onClose: () => void;
   onSaved: () => void;
+  sharedPaidAccess?: boolean;
 }) {
   const { t } = useLocaleText();
   const idPrefix = React.useId();
   const [draft, setDraft] = React.useState<ListingTermsDraft>(EMPTY_LISTING_TERMS);
+  const [initializedFor, setInitializedFor] = React.useState<string | null>(null);
+  const [accessTouched, setAccessTouched] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  const access = useClientPaidAccessPolicy(!!listing);
   React.useEffect(() => {
-    if (listing) setDraft(draftFromListing(listing));
+    if (!listing) {
+      setInitializedFor(null);
+      setAccessTouched(false);
+      return;
+    }
+    if (initializedFor === listing.installationId) return;
+    setDraft(draftFromListing(listing));
+    setInitializedFor(listing.installationId);
+    setAccessTouched(false);
     setError("");
     setBusy(false);
-  }, [listing?.installationId]);
+  }, [listing, initializedFor]);
+  React.useEffect(() => {
+    if (!listing || initializedFor !== listing.installationId || !access.policy || accessTouched) return;
+    setDraft((current) => mergeLoadedAccessPolicy(current, access.policy!.accessPolicy, accessTouched));
+  }, [listing, initializedFor, access.policy, accessTouched]);
   const { payload } = listingTermsFrom(draft);
   async function save() {
     if (!listing || !payload || busy) return;
     setBusy(true);
     setError("");
     try {
+      const paid = payload.cyclePriceMinor > 0;
+      let accessChanged = false;
+      if (paid && access.policy && draft.accessPolicy !== access.policy.accessPolicy) {
+        try {
+          await access.save(draft.accessPolicy);
+          accessChanged = true;
+        } catch (cause) {
+          if (cause instanceof ApiError && cause.status === 409) {
+            await access.reload();
+            setError(t("clientMarket.listing.accessConflict"));
+          } else {
+            setError(onlineMarketError(cause, t));
+          }
+          return;
+        }
+      }
       const result = await updateOnlineListing(listing.installationId, payload);
-      toast.success(t(result?.termsChanged ? "clientMarket.edit.savedTerms" : "clientMarket.edit.saved"));
+      toast.success(t(result?.termsChanged ? "clientMarket.edit.savedTerms" : accessChanged ? "clientMarket.edit.savedAccess" : "clientMarket.edit.saved"));
       onSaved();
       onClose();
     } catch (cause) {
+      void access.reload();
       setError(onlineMarketError(cause, t));
     } finally {
       setBusy(false);
@@ -237,7 +261,17 @@ export function ClientListingEditDialog({
                 void save();
               }}
             >
-              <ListingTermsFields draft={draft} onChange={setDraft} disabled={busy} idPrefix={idPrefix} />
+              <ListingTermsFields
+                draft={draft}
+                onChange={(next) => {
+                  if (next.accessPolicy !== draft.accessPolicy) setAccessTouched(true);
+                  setDraft(next);
+                }}
+                disabled={busy}
+                idPrefix={idPrefix}
+                accessPolicyAvailable={!!access.policy}
+                sharedPaidAccess={sharedPaidAccess}
+              />
             </form>
             {error ? <p role="alert" className="mt-3 text-sm text-danger">{error}</p> : null}
           </Modal.Body>

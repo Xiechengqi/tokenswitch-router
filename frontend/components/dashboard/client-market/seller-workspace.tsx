@@ -11,6 +11,9 @@
 import * as React from "react";
 import { Alert, Button, Modal, toast } from "@heroui/react";
 import { ClockAlert, Pause, PencilLine, Play, RotateCcw, Undo2 } from "lucide-react";
+import { approveMarketAccessRequest, getMarketAccessDashboard, rejectMarketAccessRequest, updateMarketAccessPolicy } from "@/lib/api";
+import type { MarketAccessDashboard, MarketAccessRequest } from "@/lib/types";
+import { WALLET_INPUT } from "@/components/market/wallet-primitives";
 import { ExpandableRecordTable, RecordDetailList, type RecordTableColumn } from "@/components/common/expandable-record-table";
 import { MarketPagination } from "@/components/dashboard/share-market/market-pagination";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -136,6 +139,9 @@ export function SellerWorkspace({
   const [historyPage, setHistoryPage] = React.useState(1);
   const [historyRetry, setHistoryRetry] = React.useState(0);
   const [historyRead, setHistoryRead] = React.useState<{ key: string; page?: ClientSellerHistoryPage } | null>(null);
+  const [access, setAccess] = React.useState<MarketAccessDashboard | null>(null);
+  const [rejecting, setRejecting] = React.useState<MarketAccessRequest | null>(null);
+  const [rejectReason, setRejectReason] = React.useState("");
   const listingById = React.useMemo(() => new Map(listings.map((item) => [item.installationId, item])), [listings]);
   const search = query.trim();
   const historyKey = JSON.stringify([search, historyPage, revision, historyRetry]);
@@ -158,6 +164,21 @@ export function SellerWorkspace({
     };
   }, [historyKey, historyOpen, historyPage, installationId, search]);
 
+  React.useEffect(() => {
+    if (installationId) return;
+    let live = true;
+    getMarketAccessDashboard()
+      .then((value) => {
+        if (live) setAccess(value);
+      })
+      .catch(() => {
+        if (live) setAccess(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [installationId, revision]);
+
   const cardGrid = installationId ? "grid min-w-0 grid-cols-1 gap-3" : ONLINE_CLIENT_CARD_GRID_CLASS;
   const scoped = items.filter((item) => item.state !== "released" && (!installationId || item.listingId === installationId));
   const attention = (item: OnlineSellerItem) => item.hostSyncPending || item.reclaimEffectiveAt != null || ATTENTION_STATES.has(item.state);
@@ -169,6 +190,17 @@ export function SellerWorkspace({
   const date = (sec: number | null | undefined) =>
     sec ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(sec * 1000)) : "—";
   const nameOf = (item: OnlineSellerItem) => clientDisplayName(item);
+  const paidPolicy = access?.policies.find((policy) => policy.productKind === "client_host" && policy.pricingKind === "paid");
+  const paidListed = listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed");
+  const paidCount = listings.filter((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed").length;
+  const approvalOnly = !!paidPolicy && paidPolicy.mode === "whitelist" && paidListed;
+  const pendingAccess = access?.accessRequests.filter((request) =>
+    request.status === "requested" && request.productKind === "client_host" && request.pricingKind === "paid",
+  ) ?? [];
+  const accessTime = (value: string) => {
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(time) : value;
+  };
 
   async function action(fn: () => Promise<void>) {
     if (busy) return;
@@ -296,7 +328,14 @@ export function SellerWorkspace({
             {item.incomeUnits != null ? <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })}</span> : null}
             {item.paused ? <span className="text-amber-700">{t("online.paused")}</span> : null}
           </>
-        ) : item.title ? <span>{item.label}</span> : null}
+        ) : (
+          <>
+            {item.title ? <span>{item.label}</span> : null}
+            {item.cyclePriceMinor > 0 ? (
+              <span>{t(listing?.accessPolicy === "approval" ? "clientMarket.shop.policyApprovalLine" : "clientMarket.shop.policyOpenLine")}</span>
+            ) : null}
+          </>
+        )}
         listing={listing}
         actions={(
           <>
@@ -365,7 +404,7 @@ export function SellerWorkspace({
   if (!loaded) return <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
-      {addOpen && !installationId ? <ClientListingAddDialog initialId={initialInstallation} onClose={onAddClose} onListed={onChanged} /> : null}
+      {addOpen && !installationId ? <ClientListingAddDialog initialId={initialInstallation} onClose={onAddClose} onListed={onChanged} sharedPaidAccess={listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed")} /> : null}
       {!installationId ? (
         <OnlineSellingToolbar listedCount={scoped.length} query={query} onQuery={(next) => {
           setQuery(next);
@@ -373,6 +412,53 @@ export function SellerWorkspace({
         }} onAdd={onAddOpen} />
       ) : null}
       {error ? <Alert status="danger">{error}</Alert> : null}
+      {!installationId && approvalOnly && paidPolicy ? (
+        <Alert status="warning">
+          <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
+            <span>{t("clientMarket.shop.approvalPolicyWarning", { count: paidCount })}</span>
+            <Button size="sm" variant="outline" className="h-9 shrink-0" isDisabled={busy} onPress={() =>
+              void action(async () => {
+                const next = await updateMarketAccessPolicy("client_host", "paid", {
+                  mode: "blacklist",
+                  riskAcknowledged: true,
+                  expectedRevision: paidPolicy.revision,
+                });
+                setAccess(next);
+                toast.success(t("clientMarket.shop.policyOpened"));
+              })
+            }>{t("clientMarket.shop.openToEveryone")}</Button>
+          </div>
+        </Alert>
+      ) : null}
+      {!installationId && pendingAccess.length ? (
+        <section className="grid gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3" aria-labelledby="client-access-requests">
+          <h3 id="client-access-requests" className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+            {t("clientMarket.shop.accessRequests")}
+            <span className="ml-1.5 tabular-nums">{pendingAccess.length}</span>
+          </h3>
+          {pendingAccess.map((request) => (
+            <div key={request.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 px-3 py-2">
+              <div className="min-w-0">
+                <p className="break-all text-sm font-medium text-foreground">{request.buyerEmail}</p>
+                <p className="text-xs text-muted-foreground">{listingById.get(request.targetId)?.title || request.targetLabel} · {accessTime(request.requestedAt)}</p>
+              </div>
+              <div className="flex shrink-0 flex-wrap gap-2">
+                <Button size="sm" variant="outline" className="h-9" isDisabled={busy} onPress={() =>
+                  void action(async () => {
+                    const next = await approveMarketAccessRequest(request.id, { expectedRevision: request.revision });
+                    setAccess(next);
+                    toast.success(t("clientMarket.shop.accessApproved"));
+                  })
+                }>{t("marketAccess.approve")}</Button>
+                <Button size="sm" variant="ghost" className="h-9" isDisabled={busy} onPress={() => {
+                  setRejectReason("");
+                  setRejecting(request);
+                }}>{t("marketAccess.reject")}</Button>
+              </div>
+            </div>
+          ))}
+        </section>
+      ) : null}
       {!shown.length ? (
         <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
           {t(installationId ? "clientRentals.manageEmpty" : search ? "clientMarket.shop.sellingSearchEmpty" : "clientMarket.shop.sellingEmpty")}
@@ -449,6 +535,33 @@ export function SellerWorkspace({
         </details>
       ) : null}
 
+      <Modal.Backdrop isOpen={!!rejecting} onOpenChange={(open) => !open && !busy && setRejecting(null)}>
+        <Modal.Container placement="center">
+          <Modal.Dialog className="w-[min(420px,calc(100vw-2rem))]">
+            <Modal.CloseTrigger />
+            <Modal.Header><Modal.Heading>{t("marketAccess.rejectTitle")}</Modal.Heading></Modal.Header>
+            <Modal.Body className="grid gap-3 text-sm">
+              <p className="break-all">{rejecting?.buyerEmail}</p>
+              <label className="grid gap-1.5">
+                <span>{t("marketAccess.rejectionReason")}</span>
+                <input className={WALLET_INPUT} value={rejectReason} maxLength={500} onChange={(event) => setRejectReason(event.target.value)} />
+              </label>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="ghost" isDisabled={busy} onPress={() => setRejecting(null)}>{t("common.cancel")}</Button>
+              <Button variant="primary" isDisabled={busy || !rejectReason.trim()} onPress={() => {
+                if (!rejecting) return;
+                void action(async () => {
+                  const next = await rejectMarketAccessRequest(rejecting.id, rejecting.revision, rejectReason.trim());
+                  setAccess(next);
+                  setRejecting(null);
+                  toast.success(t("clientMarket.shop.accessRejected"));
+                });
+              }}>{t("marketAccess.rejectConfirm")}</Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
       <Modal.Backdrop isOpen={!!unlisting} onOpenChange={(open) => !open && !busy && setUnlisting(null)}>
         <Modal.Container placement="center">
           <Modal.Dialog className="w-[min(420px,calc(100vw-2rem))]">
@@ -485,7 +598,7 @@ export function SellerWorkspace({
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
-      <ClientListingEditDialog listing={editing} onClose={() => setEditing(null)} onSaved={onChanged} />
+      <ClientListingEditDialog listing={editing} onClose={() => setEditing(null)} onSaved={onChanged} sharedPaidAccess={listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed" && listing.installationId !== editing?.installationId)} />
       <ClientReclaimDialog
         target={reclaiming}
         onClose={() => setReclaiming(null)}

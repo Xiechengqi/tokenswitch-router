@@ -14,6 +14,7 @@ import {
 } from "@/lib/dashboard-nav";
 import {
   listingBlocker,
+  onlineMarketError,
   onlineRequest,
   type ListingBlocker,
   type ListingPreflight,
@@ -21,7 +22,15 @@ import {
 import type { DashboardClient } from "@/lib/types";
 import { ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientPickRow } from "./online-shop";
-import { EMPTY_LISTING_TERMS, ListingTermsFields, listingTermsFrom, type ListingTermsDraft } from "./client-listing-terms";
+import { ListingTermsFields } from "./client-listing-terms";
+import { useClientPaidAccessPolicy } from "./use-client-paid-access";
+import {
+  EMPTY_LISTING_TERMS,
+  freshListingTermsDraft,
+  listingTermsFrom,
+  mergeLoadedAccessPolicy,
+  type ListingTermsDraft,
+} from "./client-listing-terms-draft";
 
 type Issue =
   | ListingBlocker
@@ -103,10 +112,12 @@ export function ClientListingAddDialog({
   initialId,
   onClose,
   onListed,
+  sharedPaidAccess = false,
 }: {
   initialId: string | null;
   onClose: () => void;
   onListed: () => void;
+  sharedPaidAccess?: boolean;
 }) {
   const { t } = useLocaleText();
   const { session } = useAuth();
@@ -124,6 +135,9 @@ export function ClientListingAddDialog({
   const [signingIn, setSigningIn] = React.useState(false);
   const [submitIssue, setSubmitIssue] = React.useState<Issue | null>(null);
   const [termsRejected, setTermsRejected] = React.useState(false);
+  const [accessSaveError, setAccessSaveError] = React.useState("");
+  const [accessTouched, setAccessTouched] = React.useState(false);
+  const access = useClientPaidAccessPolicy();
 
   React.useEffect(() => {
     const ctl = new AbortController();
@@ -157,6 +171,11 @@ export function ClientListingAddDialog({
       ctl.abort();
     };
   }, [owner, loadRevision]);
+  React.useEffect(() => {
+    if (!access.policy || accessTouched) return;
+    setDraft((current) => mergeLoadedAccessPolicy(current, access.policy!.accessPolicy, accessTouched));
+  }, [access.policy, accessTouched]);
+
   const selected = clients?.find((client) => client.installation.id === id);
   const selectedId = selected?.installation.id;
 
@@ -269,9 +288,11 @@ export function ClientListingAddDialog({
     setId(next);
     setProbe(null);
     recheck();
-    setDraft(EMPTY_LISTING_TERMS);
+    setDraft(freshListingTermsDraft(access.policy?.accessPolicy));
+    setAccessTouched(false);
     setSubmitIssue(null);
     setTermsRejected(false);
+    setAccessSaveError("");
   }
   const busy = pendingAction !== null;
   const canSubmit = !!selected && !!check?.ready && !issue && !!terms.payload && !busy && !rechecking && !loadError;
@@ -300,6 +321,22 @@ export function ClientListingAddDialog({
         } else setSubmitIssue("verify_uncertain");
         return;
       }
+      if (paid && access.policy && draft.accessPolicy !== access.policy.accessPolicy) {
+        try {
+          await access.save(draft.accessPolicy);
+        } catch (cause) {
+          if (mutation.current === ctl) {
+            if (cause instanceof ApiError && cause.status === 409) {
+              await access.reload();
+              setAccessSaveError(t("clientMarket.listing.accessConflict"));
+            } else {
+              setAccessSaveError(onlineMarketError(cause, t));
+            }
+          }
+          return;
+        }
+      }
+      setAccessSaveError("");
       const result = await onlineRequest<{ state: string }>(
         `${endpoint}/listing`,
         "POST",
@@ -317,6 +354,7 @@ export function ClientListingAddDialog({
       onClose();
     } catch (err) {
       if (mutation.current !== ctl) return;
+      if (action === "publish") void access.reload();
       if (action === "publish" && err instanceof ApiError && err.status === 400) setTermsRejected(true);
       else setSubmitIssue(errorIssue(err, action === "publish" ? "submit_uncertain" : "verify_uncertain"));
     } finally {
@@ -475,12 +513,15 @@ export function ClientListingAddDialog({
                     <ListingTermsFields
                       draft={draft}
                       onChange={(next) => {
+                        if (next.accessPolicy !== draft.accessPolicy) setAccessTouched(true);
                         setDraft(next);
                         setTermsRejected(false);
                       }}
                       disabled={busy}
                       idPrefix={formId}
                       showPricing={!paidOnly}
+                      accessPolicyAvailable={!!access.policy}
+                      sharedPaidAccess={sharedPaidAccess}
                     />
                     {!paidOnly && (
                       <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.notice")}</p>
@@ -505,6 +546,9 @@ export function ClientListingAddDialog({
                     </div>
                   )
                 )}
+                {accessSaveError ? (
+                  <p role="alert" className="mt-2 text-sm text-danger">{accessSaveError}</p>
+                ) : null}
                 {termsRejected && (
                   <p role="alert" className="mt-2 text-sm text-danger">
                     {t("clientMarket.listing.invalidTerms")}

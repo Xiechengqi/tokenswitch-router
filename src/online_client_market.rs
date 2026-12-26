@@ -1446,9 +1446,30 @@ fn buyer_eligibility(
             Some("USD"),
         )?;
         let view = if !eligibility.allowed {
+            let blocked = if eligibility.request.is_some() {
+                "approval_pending"
+            } else if crate::market_access::product_access_explicitly_blocked_tx(
+                conn,
+                &offer.seller,
+                &buyer.user_id,
+                &buyer.email,
+                "client_host",
+                crate::market_access::pricing_kind_for_rate(paid.then_some(offer.price)),
+            )? || crate::market_access::access_reapply_cooldown_active_tx(
+                conn,
+                &offer.seller,
+                &buyer.user_id,
+                "client_host",
+                crate::market_access::pricing_kind_for_rate(paid.then_some(offer.price)),
+                Utc::now(),
+            )? {
+                "access_denied"
+            } else {
+                ""
+            };
             (
                 BuyerAction::RequestAccess,
-                eligibility.request.is_some().then_some("approval_pending"),
+                (!blocked.is_empty()).then_some(blocked),
             )
         } else if paid {
             match crate::market_provider_finance::require_paid_offer_setup_tx(conn, &offer.seller) {
@@ -1688,6 +1709,19 @@ async fn listings_value(
         if let Some(reason) = reason {
             item["buyerBlockReason"] = json!(reason);
         }
+        let pricing_kind =
+            crate::market_access::pricing_kind_for_rate((offer.price > 0).then_some(offer.price));
+        let mode = crate::market_access::product_policy_mode_tx(
+            &c,
+            &offer.seller,
+            crate::market_access::PRODUCT_CLIENT_HOST,
+            pricing_kind,
+        )?;
+        item["accessPolicy"] = json!(if mode == crate::market_access::MODE_WHITELIST {
+            "approval"
+        } else {
+            "open"
+        });
         listings.push(item);
     }
     Ok(json!({"listings":listings}))
@@ -2626,5 +2660,188 @@ mod inventory_tests {
             .find(|row| row["leaseId"] == "ending")
             .unwrap();
         assert_eq!(row["endedAt"], json!(cutoff));
+    }
+
+    fn paid_client_fixture(conn: &Connection, installation: &str, seller: &str) {
+        let seller_session = crate::market_finance_auth::test_session(conn, seller);
+        crate::test_support::online_listing(conn, installation, seller, &seller_session.email);
+        conn.execute(
+            "INSERT INTO installation_client_tunnels(installation_id,owner_email,subdomain,created_at,updated_at)
+             VALUES(?1,?2,?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![installation, seller_session.email, format!("seller-{installation}")],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE online_client_listings
+             SET cycle_price_minor=900, free_days=NULL, trial_hours=0
+             WHERE installation_id=?1",
+            params![installation],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO market_provider_profiles(id,canonical_email,user_id,display_name,claim_state,status,created_at,updated_at)
+             VALUES(?1,?2,?3,'Provider','claimed','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![format!("profile-{seller}"), seller_session.email, seller],
+        )
+        .unwrap();
+    }
+
+    fn offer_for(installation: &str, seller: &str) -> ListingOffer {
+        ListingOffer {
+            id: installation.into(),
+            seller: seller.into(),
+            availability: "available".into(),
+            price: 900,
+            free_days: None,
+            owner_rental: false,
+        }
+    }
+
+    fn catalog_action(
+        conn: &Connection,
+        buyer: &crate::models::AuthSession,
+        offer: &ListingOffer,
+    ) -> (BuyerAction, Option<&'static str>) {
+        buyer_eligibility(
+            conn,
+            Some(&ListingViewer {
+                user_id: buyer.user_id.clone(),
+                email: buyer.email.clone(),
+            }),
+            offer,
+            &mut HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap()
+    }
+
+    fn quote_result(
+        conn: &Connection,
+        installation: &str,
+        buyer: &crate::models::AuthSession,
+    ) -> Result<Value, AppError> {
+        let tx = conn.transaction().unwrap();
+        create_quote(
+            &tx,
+            installation,
+            buyer,
+            &Quote {
+                revision: 1,
+                auto_renew: false,
+            },
+        )
+    }
+
+    fn insert_legacy_client_request(
+        conn: &Connection,
+        installation: &str,
+        seller: &str,
+        buyer: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO market_access_requests (
+                id, supplier_user_id, supplier_email, buyer_user_id, buyer_email,
+                product_kind, pricing_kind, target_kind, target_id, target_label,
+                pricing_model, cycle_price_minor, billing_interval, currency,
+                status, revision, requested_at
+             ) VALUES (?1, ?2, ?2||'@example.test', ?3, ?3||'@example.test',
+                       'client_host', 'paid', 'client_host', ?4, ?4,
+                       'prepaid_calendar_month', 900, 'calendar_month', 'USD',
+                       'requested', 1, '2026-01-01T00:00:00Z')",
+            params![
+                format!("legacy-{seller}-{buyer}"),
+                seller,
+                buyer,
+                installation
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn client_paid_access_states_agree_between_catalog_and_quote() {
+        let conn = crate::test_support::database().unwrap();
+
+        // Default-open: even a stale legacy application cannot block the buyer.
+        paid_client_fixture(&conn, "host-open", "seller-open");
+        let buyer = crate::market_finance_auth::test_session(&conn, "buyer-open");
+        insert_legacy_client_request(&conn, "host-open", "seller-open", &buyer.user_id);
+        let offer = offer_for("host-open", "seller-open");
+        let (action, reason) = catalog_action(&conn, &buyer, &offer);
+        assert!(matches!(action, BuyerAction::Rent));
+        assert_eq!(reason, None);
+        assert!(quote_result(&conn, "host-open", &buyer).is_ok());
+
+        // Explicit approval-first: apply first; while pending the catalog says so,
+        // but neither state can produce a paid quote.
+        paid_client_fixture(&conn, "host-approval", "seller-approval");
+        let approval_time = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at)
+             VALUES('seller-approval','seller-approval@example.test','client_host','paid','whitelist',1,?1,?1)",
+            params![approval_time],
+        )
+        .unwrap();
+        let approval_buyer = crate::market_finance_auth::test_session(&conn, "buyer-approval");
+        let approval_offer = offer_for("host-approval", "seller-approval");
+        let (action, reason) = catalog_action(&conn, &approval_buyer, &approval_offer);
+        assert!(matches!(action, BuyerAction::RequestAccess));
+        assert_eq!(reason, None);
+        assert!(quote_result(&conn, "host-approval", &approval_buyer).is_err());
+        insert_legacy_client_request(
+            &conn,
+            "host-approval",
+            "seller-approval",
+            &approval_buyer.user_id,
+        );
+        let (action, reason) = catalog_action(&conn, &approval_buyer, &approval_offer);
+        assert!(matches!(action, BuyerAction::RequestAccess));
+        assert_eq!(reason, Some("approval_pending"));
+        assert!(quote_result(&conn, "host-approval", &approval_buyer).is_err());
+
+        // Explicit deny and revocation: both are hard denial in catalog and quote.
+        for (installation, seller, buyer_name, revoke) in [
+            ("host-denied", "seller-denied", "buyer-denied", false),
+            ("host-revoked", "seller-revoked", "buyer-revoked", true),
+        ] {
+            paid_client_fixture(&conn, installation, seller);
+            conn.execute(
+                "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at)
+                 VALUES(?1,?1||'@example.test','client_host','paid','whitelist',1,?2,?2)",
+                params![seller, approval_time],
+            )
+            .unwrap();
+            let buyer = crate::market_finance_auth::test_session(&conn, buyer_name);
+            crate::market_access::set_product_access_decision_tx(
+                &conn,
+                seller,
+                &format!("{seller}@example.test"),
+                &buyer.user_id,
+                &buyer.email,
+                crate::market_access::PRODUCT_CLIENT_HOST,
+                crate::market_access::PRICING_PAID,
+                if revoke {
+                    crate::market_access::DECISION_ALLOW
+                } else {
+                    crate::market_access::DECISION_DENY
+                },
+                seller,
+                approval_time,
+            )
+            .unwrap();
+            if revoke {
+                conn.execute(
+                    "UPDATE market_counterparties SET status='revoked',revoked_at=?1
+                     WHERE supplier_user_id=?2 AND buyer_user_id=?3",
+                    params![approval_time, seller, buyer.user_id],
+                )
+                .unwrap();
+            }
+            let offer = offer_for(installation, seller);
+            let (action, reason) = catalog_action(&conn, &buyer, &offer);
+            assert!(matches!(action, BuyerAction::RequestAccess));
+            assert_eq!(reason, Some("access_denied"));
+            assert!(quote_result(&conn, installation, &buyer).is_err());
+        }
     }
 }

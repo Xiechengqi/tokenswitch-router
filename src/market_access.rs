@@ -296,8 +296,8 @@ fn normalize_pricing_kind(value: &str) -> Result<String, AppError> {
     }
 }
 
-fn default_access_mode(pricing_kind: &str) -> &'static str {
-    if pricing_kind == PRICING_FREE {
+fn default_access_mode(product_kind: &str, pricing_kind: &str) -> &'static str {
+    if pricing_kind == PRICING_FREE || product_kind == PRODUCT_CLIENT_HOST {
         MODE_BLACKLIST
     } else {
         MODE_WHITELIST
@@ -423,6 +423,124 @@ fn record_event_tx(
     Ok(())
 }
 
+fn query_value(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn access_request_link(
+    audience: &str,
+    product_kind: &str,
+    target_id: &str,
+    target_label: &str,
+) -> String {
+    if product_kind == PRODUCT_CLIENT_HOST {
+        if audience == "provider" {
+            "/client-market/?view=selling".into()
+        } else {
+            format!("/client-market/?focus={}", query_value(target_id))
+        }
+    } else if audience == "provider" {
+        "/share-market/?view=selling".into()
+    } else {
+        format!("/share-market/?focus={}", query_value(target_label))
+    }
+}
+
+fn access_request_payload(
+    request: &AccessRequestView,
+    resolution_note: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "requestId": request.id,
+        "productKind": request.product_kind,
+        "pricingKind": request.pricing_kind,
+        "targetKind": request.target_kind,
+        "targetId": request.target_id,
+        "targetLabel": request.target_label,
+        "buyerEmail": request.buyer_email,
+        "supplierEmail": request.supplier_email,
+        "pricingModel": request.pricing_model,
+        "dailyRateMinor": request.daily_rate_minor,
+        "cyclePriceMinor": request.cycle_price_minor,
+        "billingInterval": request.billing_interval,
+        "currency": request.currency,
+    });
+    if let Some(reason) = resolution_note {
+        payload["reason"] = serde_json::json!(reason);
+    }
+    payload
+}
+
+fn enqueue_access_resolution_notification_tx(
+    tx: &Connection,
+    request: &AccessRequestView,
+    status: &str,
+    resolution_note: Option<&str>,
+    now: &str,
+) -> Result<(), AppError> {
+    let event_kind = match status {
+        ACCESS_REQUEST_APPROVED => "market_access_approved",
+        ACCESS_REQUEST_REJECTED => "market_access_rejected",
+        _ => {
+            return Err(AppError::Internal(
+                "unsupported market access notification status".into(),
+            ));
+        }
+    };
+    let mut payload = access_request_payload(request, resolution_note);
+    payload["link"] = serde_json::json!(access_request_link(
+        "buyer",
+        &request.product_kind,
+        &request.target_id,
+        &request.target_label,
+    ));
+    crate::market_notifications::enqueue_user_notification_tx(
+        tx,
+        "buyer",
+        &request.buyer_user_id,
+        event_kind,
+        "market_access_request",
+        &request.id,
+        &format!("market_access:{}:{status}", request.id),
+        payload,
+        now,
+    )
+}
+
+fn enqueue_opened_access_notification_tx(
+    tx: &Connection,
+    request: &AccessRequestView,
+    now: &str,
+) -> Result<(), AppError> {
+    let mut payload = access_request_payload(request, None);
+    payload["opened"] = serde_json::json!(true);
+    payload["link"] = serde_json::json!(access_request_link(
+        "buyer",
+        &request.product_kind,
+        &request.target_id,
+        &request.target_label,
+    ));
+    crate::market_notifications::enqueue_user_notification_tx(
+        tx,
+        "buyer",
+        &request.buyer_user_id,
+        "market_access_approved",
+        "market_access_request",
+        &request.id,
+        &format!("market_access:{}:opened", request.id),
+        payload,
+        now,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_matching_access_requests_tx(
     tx: &Connection,
@@ -441,26 +559,65 @@ fn resolve_matching_access_requests_tx(
             "unsupported automatic market access request resolution".into(),
         ));
     }
-    tx.execute(
-        "UPDATE market_access_requests
-         SET status = ?6, revision = revision + 1, resolved_at = ?7,
-             resolved_by_user_id = ?8, resolution_reason = ?9
-         WHERE supplier_user_id = ?1 AND status = 'requested'
-           AND product_kind = ?4 AND pricing_kind = ?5
-           AND ((?2 IS NOT NULL AND buyer_user_id = ?2) OR buyer_email = ?3)",
-        params![
-            supplier_user_id,
-            buyer_user_id,
-            normalize_email(buyer_email)?,
-            normalize_product_kind(product_kind)?,
-            normalize_pricing_kind(pricing_kind)?,
-            status,
-            now,
-            actor_user_id,
-            reason,
-        ],
-    )
-    .map_err(map_db("resolve matching market access requests"))
+    let buyer_email = normalize_email(buyer_email)?;
+    let product_kind = normalize_product_kind(product_kind)?;
+    let pricing_kind = normalize_pricing_kind(pricing_kind)?;
+    let ids = tx
+        .prepare(
+            "SELECT id FROM market_access_requests
+             WHERE supplier_user_id = ?1 AND status = 'requested'
+               AND product_kind = ?4 AND pricing_kind = ?5
+               AND ((?2 IS NOT NULL AND buyer_user_id = ?2) OR buyer_email = ?3)",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(
+                    params![
+                        supplier_user_id,
+                        buyer_user_id,
+                        buyer_email,
+                        product_kind,
+                        pricing_kind
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<crate::db::Result<Vec<_>>>()
+        })
+        .map_err(map_db("read matching market access requests"))?;
+    let changed = tx
+        .execute(
+            "UPDATE market_access_requests
+             SET status = ?6, revision = revision + 1, resolved_at = ?7,
+                 resolved_by_user_id = ?8, resolution_reason = ?9
+             WHERE supplier_user_id = ?1 AND status = 'requested'
+               AND product_kind = ?4 AND pricing_kind = ?5
+               AND ((?2 IS NOT NULL AND buyer_user_id = ?2) OR buyer_email = ?3)",
+            params![
+                supplier_user_id,
+                buyer_user_id,
+                buyer_email,
+                product_kind,
+                pricing_kind,
+                status,
+                now,
+                actor_user_id,
+                reason,
+            ],
+        )
+        .map_err(map_db("resolve matching market access requests"))?;
+    if status == ACCESS_REQUEST_APPROVED {
+        for id in ids {
+            let request = access_request_view_tx(tx, &id)?;
+            enqueue_access_resolution_notification_tx(
+                tx,
+                &request,
+                ACCESS_REQUEST_APPROVED,
+                None,
+                now,
+            )?;
+        }
+    }
+    Ok(changed)
 }
 
 fn policy_view_tx(
@@ -492,7 +649,7 @@ fn policy_view_tx(
         Ok(AccessPolicyView {
             product_kind: product_kind.to_string(),
             pricing_kind: pricing_kind.to_string(),
-            mode: default_access_mode(pricing_kind).into(),
+            mode: default_access_mode(product_kind, pricing_kind).into(),
             revision: 0,
             risk_acknowledged_at: None,
             updated_at: String::new(),
@@ -662,7 +819,7 @@ impl AppStore {
                     .unwrap_or_else(|| AccessPolicyView {
                         product_kind: product_kind.into(),
                         pricing_kind: pricing_kind.into(),
-                        mode: default_access_mode(pricing_kind).into(),
+                        mode: default_access_mode(product_kind, pricing_kind).into(),
                         revision: 0,
                         risk_acknowledged_at: None,
                         updated_at: String::new(),
@@ -769,6 +926,20 @@ impl AppStore {
                     .collect::<Result<Vec<_>, _>>()
             })
             .map_err(map_db("list market access requests"))?;
+        let mut actionable_requests = Vec::with_capacity(access_requests.len());
+        for request in access_requests {
+            if !product_access_allowed_tx(
+                &conn,
+                &request.supplier_user_id,
+                &request.buyer_user_id,
+                &request.buyer_email,
+                &request.product_kind,
+                &request.pricing_kind,
+            )? {
+                actionable_requests.push(request);
+            }
+        }
+        let access_requests = actionable_requests;
         Ok(MarketAccessDashboardView {
             policies,
             counterparties,
@@ -791,14 +962,38 @@ async fn get_inbox_summary(
 ) -> Result<Json<MarketAccessInboxSummaryView>, AppError> {
     let actor = require_actor(&state, &headers, "market:access:read").await?;
     let conn = state.store.conn.lock().await;
-    let pending_requests = conn
-        .query_row(
-            "SELECT COUNT(*) FROM market_access_requests
+    let candidates = conn
+        .prepare(
+            "SELECT buyer_user_id, buyer_email, product_kind, pricing_kind
+             FROM market_access_requests
              WHERE supplier_user_id = ?1 AND status = 'requested'",
-            params![actor.user_id],
-            |row| row.get::<_, i64>(0),
         )
-        .map_err(map_db("count pending market access requests"))?;
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![actor.user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<crate::db::Result<Vec<_>>>()
+        })
+        .map_err(map_db("list pending market access requests"))?;
+    let mut pending_requests = 0;
+    for (buyer_user_id, buyer_email, product_kind, pricing_kind) in candidates {
+        if !product_access_allowed_tx(
+            &conn,
+            &actor.user_id,
+            &buyer_user_id,
+            &buyer_email,
+            &product_kind,
+            &pricing_kind,
+        )? {
+            pending_requests += 1;
+        }
+    }
     Ok(Json(MarketAccessInboxSummaryView { pending_requests }))
 }
 
@@ -942,6 +1137,18 @@ fn create_access_request_tx(
             "this account already has access to the requested market scope".into(),
         ));
     }
+    if product_access_explicitly_blocked_tx(
+        tx,
+        &target.supplier_user_id,
+        &actor.user_id,
+        &actor.email,
+        &target.product_kind,
+        &target.pricing_kind,
+    )? {
+        return Err(AppError::Conflict(
+            "the supplier has denied access to this market scope".into(),
+        ));
+    }
     if let Some(existing_id) = tx
         .query_row(
             "SELECT id FROM market_access_requests
@@ -1038,7 +1245,26 @@ fn create_access_request_tx(
         }),
         &requested_at,
     )?;
-    access_request_view_tx(tx, &id)
+    let view = access_request_view_tx(tx, &id)?;
+    let mut payload = access_request_payload(&view, None);
+    payload["link"] = serde_json::json!(access_request_link(
+        "provider",
+        &view.product_kind,
+        &view.target_id,
+        &view.target_label,
+    ));
+    crate::market_notifications::enqueue_user_notification_tx(
+        tx,
+        "provider",
+        &view.supplier_user_id,
+        "market_access_requested",
+        "market_access_request",
+        &id,
+        &format!("market_access:{id}:requested"),
+        payload,
+        &requested_at,
+    )?;
+    Ok(view)
 }
 
 async fn create_access_request(
@@ -1186,7 +1412,7 @@ fn approve_access_request_for_actor_tx(
             "market access request changed; reload before approving".into(),
         ));
     }
-    Ok(())
+    enqueue_access_resolution_notification_tx(tx, &request, ACCESS_REQUEST_APPROVED, None, now)
 }
 
 async fn approve_access_request(
@@ -1253,6 +1479,13 @@ fn reject_access_request_for_actor_tx(
             "market access request changed; reload before rejecting".into(),
         ));
     }
+    enqueue_access_resolution_notification_tx(
+        tx,
+        &request,
+        ACCESS_REQUEST_REJECTED,
+        Some(&resolution_note),
+        now,
+    )?;
     record_event_tx(
         tx,
         &actor.user_id,
@@ -1369,6 +1602,18 @@ async fn cancel_access_request(
     Ok(Json(view))
 }
 
+pub(crate) fn product_policy_mode_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+) -> Result<String, AppError> {
+    Ok(
+        chosen_access_mode_tx(conn, supplier_user_id, product_kind, pricing_kind)?
+            .unwrap_or_else(|| default_access_mode(product_kind, pricing_kind).into()),
+    )
+}
+
 fn cancel_access_requests_for_scope_tx(
     tx: &Connection,
     supplier_user_id: &str,
@@ -1377,21 +1622,55 @@ fn cancel_access_requests_for_scope_tx(
     actor_user_id: &str,
     now: &str,
 ) -> Result<usize, AppError> {
-    tx.execute(
-        "UPDATE market_access_requests
-         SET status = 'cancelled', revision = revision + 1, resolved_at = ?5,
-             resolved_by_user_id = ?4, resolution_reason = 'access_policy_opened'
-         WHERE supplier_user_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3
-           AND status = 'requested'",
-        params![
+    let product_kind = normalize_product_kind(product_kind)?;
+    let pricing_kind = normalize_pricing_kind(pricing_kind)?;
+    let ids = tx
+        .prepare(
+            "SELECT id FROM market_access_requests
+             WHERE supplier_user_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3
+               AND status = 'requested'",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(
+                    params![supplier_user_id, product_kind, pricing_kind],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<crate::db::Result<Vec<_>>>()
+        })
+        .map_err(map_db("read applications before opening access policy"))?;
+    let changed = tx
+        .execute(
+            "UPDATE market_access_requests
+             SET status = 'cancelled', revision = revision + 1, resolved_at = ?5,
+                 resolved_by_user_id = ?4, resolution_reason = 'access_policy_opened'
+             WHERE supplier_user_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3
+               AND status = 'requested'",
+            params![
+                supplier_user_id,
+                product_kind,
+                pricing_kind,
+                actor_user_id,
+                now
+            ],
+        )
+        .map_err(map_db("cancel applications after opening access policy"))?;
+    for id in ids {
+        let request = access_request_view_tx(tx, &id)?;
+        // An explicit deny or revoked relationship still wins over the open
+        // default; that buyer must not receive a false "you can rent" notice.
+        if product_access_allowed_tx(
+            tx,
             supplier_user_id,
-            normalize_product_kind(product_kind)?,
-            normalize_pricing_kind(pricing_kind)?,
-            actor_user_id,
-            now,
-        ],
-    )
-    .map_err(map_db("cancel applications after opening access policy"))
+            &request.buyer_user_id,
+            &request.buyer_email,
+            &request.product_kind,
+            &request.pricing_kind,
+        )? {
+            enqueue_opened_access_notification_tx(tx, &request, now)?;
+        }
+    }
+    Ok(changed)
 }
 
 async fn update_policy(
@@ -1753,18 +2032,6 @@ fn relationship_for_buyer_tx(
     .map_err(map_db("resolve market counterparty"))
 }
 
-fn access_mode_tx(
-    conn: &Connection,
-    supplier_user_id: &str,
-    product_kind: &str,
-    pricing_kind: &str,
-) -> Result<String, AppError> {
-    Ok(
-        chosen_access_mode_tx(conn, supplier_user_id, product_kind, pricing_kind)?
-            .unwrap_or_else(|| default_access_mode(pricing_kind).into()),
-    )
-}
-
 /// The mode the supplier set, if they ever set one.
 fn chosen_access_mode_tx(
     conn: &Connection,
@@ -1790,16 +2057,14 @@ pub(crate) fn listed_share_allowed_tx(
     buyer_user_id: &str,
     buyer_email: &str,
 ) -> Result<bool, AppError> {
-    let mode = chosen_access_mode_tx(conn, supplier_user_id, PRODUCT_SHARE, PRICING_PAID)?
-        .unwrap_or_else(|| MODE_BLACKLIST.into());
-    access_allowed_in_mode_tx(
+    access_allowed_with_default_tx(
         conn,
         supplier_user_id,
         buyer_user_id,
-        &normalize_email(buyer_email)?,
+        buyer_email,
         PRODUCT_SHARE,
         PRICING_PAID,
-        &mode,
+        MODE_BLACKLIST,
     )
 }
 
@@ -1816,15 +2081,36 @@ pub(crate) fn product_access_allowed_tx(
     if supplier_user_id == buyer_user_id && product_kind == PRODUCT_CLIENT_HOST {
         return Ok(true);
     }
+    access_allowed_with_default_tx(
+        conn,
+        supplier_user_id,
+        buyer_user_id,
+        buyer_email,
+        &product_kind,
+        &pricing_kind,
+        default_access_mode(&product_kind, &pricing_kind),
+    )
+}
+
+fn access_allowed_with_default_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    buyer_user_id: &str,
+    buyer_email: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+    default_mode: &str,
+) -> Result<bool, AppError> {
     let buyer_email = normalize_email(buyer_email)?;
-    let mode = access_mode_tx(conn, supplier_user_id, &product_kind, &pricing_kind)?;
+    let mode = chosen_access_mode_tx(conn, supplier_user_id, product_kind, pricing_kind)?
+        .unwrap_or_else(|| default_mode.into());
     access_allowed_in_mode_tx(
         conn,
         supplier_user_id,
         buyer_user_id,
         &buyer_email,
-        &product_kind,
-        &pricing_kind,
+        product_kind,
+        pricing_kind,
         &mode,
     )
 }
@@ -1861,6 +2147,68 @@ fn access_allowed_in_mode_tx(
         DECISION_DENY => false,
         _ => mode == MODE_BLACKLIST,
     })
+}
+
+pub(crate) fn product_access_explicitly_blocked_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    buyer_user_id: &str,
+    buyer_email: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+) -> Result<bool, AppError> {
+    let buyer_email = normalize_email(buyer_email)?;
+    let Some((relationship_id, _, status)) =
+        relationship_for_buyer_tx(conn, supplier_user_id, buyer_user_id, &buyer_email)?
+    else {
+        return Ok(false);
+    };
+    if status != "active" {
+        return Ok(true);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT decision FROM market_counterparty_access_rules
+             WHERE counterparty_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3",
+            params![relationship_id, product_kind, pricing_kind],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(map_db("read counterparty access decision"))?
+        .as_deref()
+        == Some(DECISION_DENY))
+}
+
+pub(crate) fn access_reapply_cooldown_active_tx(
+    conn: &Connection,
+    supplier_user_id: &str,
+    buyer_user_id: &str,
+    product_kind: &str,
+    pricing_kind: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let Some(resolved_at) = conn
+        .query_row(
+            "SELECT resolved_at FROM market_access_requests
+             WHERE supplier_user_id = ?1 AND buyer_user_id = ?2
+               AND product_kind = ?3 AND pricing_kind = ?4 AND status = 'rejected'
+               AND resolved_at IS NOT NULL
+             ORDER BY resolved_at DESC LIMIT 1",
+            params![supplier_user_id, buyer_user_id, product_kind, pricing_kind],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(map_db("read rejected market access application"))?
+    else {
+        return Ok(false);
+    };
+    let Ok(resolved_at) = chrono::DateTime::parse_from_rfc3339(&resolved_at) else {
+        return Ok(false);
+    };
+    Ok(
+        resolved_at.with_timezone(&Utc) + Duration::hours(ACCESS_REQUEST_REAPPLY_COOLDOWN_HOURS)
+            > now,
+    )
 }
 
 pub(crate) fn market_eligibility_tx(
@@ -2174,6 +2522,12 @@ mod tests {
             VALUES('client-offer','supplier@example.com','seller-client','now','now')",[]).unwrap();
         c.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,updated_at,healthy,observed_at)
             VALUES('client-offer','supplier','supplier@example.com','listed',1,1,795,unixepoch(),1,unixepoch())",[]).unwrap();
+        c.execute(
+            "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at)
+             VALUES('supplier','supplier@example.com','client_host','paid','whitelist',1,?1,?1)",
+            params![now.to_rfc3339()],
+        )
+        .unwrap();
         let buyer = test_actor("buyer", "buyer@example.com");
         let input = CreateAccessRequest {
             target_kind: TARGET_CLIENT_HOST.into(),
@@ -2245,6 +2599,87 @@ mod tests {
             .expect("allow request after cooldown");
         assert_ne!(reapplied.id, first.id);
         assert_eq!(reapplied.status, ACCESS_REQUEST_REQUESTED);
+    }
+
+    #[test]
+    fn access_request_notifications_are_transactional_and_idempotent() {
+        let conn = access_request_connection();
+        insert_paid_share_target(&conn, "seat-notifications");
+        let buyer = test_actor("buyer", "buyer@example.com");
+        let supplier = test_actor("supplier", "supplier@example.com");
+        let input = share_request_input("seat-notifications");
+        let now = test_request_time();
+        let count = |kind: &str, recipient: &str| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind=?1 AND recipient_user_id=?2",
+                params![kind, recipient],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let request = create_access_request_tx(&conn, &buyer, &input, now).unwrap();
+        assert_eq!(count("market_access_requested", "supplier"), 1);
+        create_access_request_tx(&conn, &buyer, &input, now + Duration::minutes(1)).unwrap();
+        assert_eq!(count("market_access_requested", "supplier"), 1);
+        approve_access_request_for_actor_tx(
+            &conn,
+            &supplier,
+            &request.id,
+            request.revision,
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(count("market_access_approved", "buyer"), 1);
+        approve_access_request_for_actor_tx(
+            &conn,
+            &supplier,
+            &request.id,
+            request.revision + 1,
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(count("market_access_approved", "buyer"), 1);
+        let outbox: (String, String, String) = conn
+            .query_row(
+                "SELECT object_kind,object_id,dedupe_key FROM market_notification_outbox
+                 WHERE event_kind='market_access_approved'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(outbox.0, "market_access_request");
+        assert_eq!(outbox.1, request.id);
+        assert_eq!(outbox.2, format!("market_access:{}:approved", request.id));
+
+        insert_paid_share_target(&conn, "seat-reject-notice");
+        let rejecting_buyer = test_actor("rejecting-buyer", "rejecting-buyer@example.com");
+        let rejected_request = create_access_request_tx(
+            &conn,
+            &rejecting_buyer,
+            &share_request_input("seat-reject-notice"),
+            now + Duration::minutes(2),
+        )
+        .unwrap();
+        reject_access_request_for_actor_tx(
+            &conn,
+            &supplier,
+            &rejected_request.id,
+            rejected_request.revision,
+            "capacity is no longer available",
+            &(now + Duration::minutes(3)).to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(count("market_access_rejected", "rejecting-buyer"), 1);
+        reject_access_request_for_actor_tx(
+            &conn,
+            &supplier,
+            &rejected_request.id,
+            rejected_request.revision + 1,
+            "capacity is no longer available",
+            &(now + Duration::minutes(4)).to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(count("market_access_rejected", "rejecting-buyer"), 1);
     }
 
     #[test]
@@ -2490,6 +2925,34 @@ mod tests {
             now + Duration::minutes(2),
         )
         .expect("create request before opening policy");
+        let denied_buyer = test_actor("denied-buyer", "denied@example.com");
+        let denied_request = create_access_request_tx(
+            &conn,
+            &denied_buyer,
+            &share_request_input("seat-manual-resolution"),
+            now + Duration::minutes(2),
+        )
+        .expect("create denied buyer request");
+        set_product_access_decision_tx(
+            &conn,
+            "supplier",
+            "supplier@example.com",
+            &denied_buyer.user_id,
+            &denied_buyer.email,
+            PRODUCT_SHARE,
+            PRICING_PAID,
+            DECISION_DENY,
+            "supplier",
+            &(now + Duration::minutes(2)).to_rfc3339(),
+        )
+        .expect("deny one pending buyer");
+        conn.execute(
+            "INSERT INTO market_supplier_access_policies(
+                supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at
+             ) VALUES('supplier','supplier@example.com','share','paid','blacklist',1,?1,?1)",
+            params![(now + Duration::minutes(3)).to_rfc3339()],
+        )
+        .expect("write opened access policy before cancellation");
         assert_eq!(
             cancel_access_requests_for_scope_tx(
                 &conn,
@@ -2500,7 +2963,7 @@ mod tests {
                 &(now + Duration::minutes(3)).to_rfc3339(),
             )
             .expect("cancel scope requests"),
-            1
+            2
         );
         let cancelled =
             access_request_view_tx(&conn, &second_request.id).expect("read policy cancellation");
@@ -2509,6 +2972,201 @@ mod tests {
             cancelled.resolution_reason.as_deref(),
             Some("access_policy_opened")
         );
+        let opened: (String, String, String) = conn
+            .query_row(
+                "SELECT recipient_user_id,dedupe_key,payload_json FROM market_notification_outbox
+                 WHERE event_kind='market_access_approved' AND object_id=?1",
+                params![second_request.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read opened-policy notification");
+        assert_eq!(opened.0, second_buyer.user_id);
+        assert_eq!(
+            opened.1,
+            format!("market_access:{}:opened", second_request.id)
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&opened.2).unwrap()["opened"],
+            true
+        );
+        let denied_notices: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox
+                 WHERE event_kind='market_access_approved' AND object_id=?1",
+                params![denied_request.id],
+                |row| row.get(0),
+            )
+            .expect("count denied buyer notifications");
+        assert_eq!(denied_notices, 0);
+    }
+
+    #[test]
+    fn requests_already_allowed_by_the_current_policy_leave_the_pending_inbox() {
+        let conn = access_connection();
+        let now = test_request_time().to_rfc3339();
+        conn.execute(
+            "INSERT INTO market_access_requests (
+                id, supplier_user_id, supplier_email, buyer_user_id, buyer_email,
+                product_kind, pricing_kind, target_kind, target_id, target_label,
+                pricing_model, cycle_price_minor, billing_interval, currency,
+                status, revision, requested_at
+             ) VALUES ('legacy-request', 'supplier', 'supplier@example.com', 'buyer',
+                       'buyer@example.com', 'client_host', 'paid', 'client_host', 'host-1',
+                       'host-1', 'prepaid_calendar_month', 900, 'calendar_month', 'USD',
+                       'requested', 1, ?1)",
+            params![now],
+        )
+        .expect("insert legacy pending request");
+        let count = || {
+            conn.prepare(
+                "SELECT buyer_user_id, buyer_email, product_kind, pricing_kind
+                 FROM market_access_requests WHERE supplier_user_id='supplier' AND status='requested'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<crate::db::Result<Vec<_>>>()
+            })
+            .expect("read pending requests")
+            .into_iter()
+            .filter(|(buyer, email, product, pricing)| {
+                !product_access_allowed_tx(&conn, "supplier", buyer, email, product, pricing)
+                    .expect("check current access")
+            })
+            .count()
+        };
+        assert_eq!(
+            count(),
+            0,
+            "default-open Client access makes the old request unnecessary"
+        );
+        conn.execute(
+            "INSERT INTO market_supplier_access_policies(
+                supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at
+             ) VALUES('supplier','supplier@example.com','client_host','paid','whitelist',1,?1,?1)",
+            params![now],
+        )
+        .expect("choose approval-first policy");
+        assert_eq!(
+            count(),
+            1,
+            "an approval-first seller still has a real pending request"
+        );
+    }
+
+    #[test]
+    fn client_paid_access_defaults_open_but_explicit_denial_and_revocation_still_close_it() {
+        let conn = access_connection();
+        let now = Utc::now().to_rfc3339();
+        assert!(
+            product_access_allowed_tx(
+                &conn,
+                "supplier",
+                "buyer",
+                "buyer@example.com",
+                PRODUCT_CLIENT_HOST,
+                PRICING_PAID,
+            )
+            .expect("check default paid Client access")
+        );
+        set_product_access_decision_tx(
+            &conn,
+            "supplier",
+            "supplier@example.com",
+            "buyer",
+            "buyer@example.com",
+            PRODUCT_CLIENT_HOST,
+            PRICING_PAID,
+            DECISION_DENY,
+            "supplier",
+            &now,
+        )
+        .expect("deny paid Client access");
+        assert!(
+            !product_access_allowed_tx(
+                &conn,
+                "supplier",
+                "buyer",
+                "buyer@example.com",
+                PRODUCT_CLIENT_HOST,
+                PRICING_PAID,
+            )
+            .expect("denied buyer remains closed")
+        );
+        set_product_access_decision_tx(
+            &conn,
+            "supplier",
+            "supplier@example.com",
+            "buyer",
+            "buyer@example.com",
+            PRODUCT_CLIENT_HOST,
+            PRICING_PAID,
+            DECISION_ALLOW,
+            "supplier",
+            &now,
+        )
+        .expect("allow paid Client access");
+        conn.execute(
+            "UPDATE market_counterparties SET status='revoked',revoked_at=?1
+             WHERE supplier_user_id='supplier' AND buyer_user_id='buyer'",
+            params![now],
+        )
+        .expect("revoke buyer relationship");
+        assert!(
+            !product_access_allowed_tx(
+                &conn,
+                "supplier",
+                "buyer",
+                "buyer@example.com",
+                PRODUCT_CLIENT_HOST,
+                PRICING_PAID,
+            )
+            .expect("revoked relationship remains closed")
+        );
+    }
+
+    #[test]
+    fn explicit_denial_blocks_client_access_application_creation() {
+        let conn = access_request_connection();
+        let now = test_request_time();
+        conn.execute("INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,owner_email,owner_verified_at,market_lease_v1)
+            VALUES('denied-client','test','linux','1','now','now','local-test','supplier@example.com','now',1)",[]).unwrap();
+        conn.execute("INSERT INTO installation_client_tunnels(installation_id,owner_email,subdomain,created_at,updated_at)
+            VALUES('denied-client','supplier@example.com','denied-client','now','now')",[]).unwrap();
+        conn.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,updated_at,healthy,observed_at,check_json)
+            VALUES('denied-client','supplier','supplier@example.com','listed',1,1,795,unixepoch(),1,unixepoch(),json_object('exclusiveManagement',json('true')))",[]).unwrap();
+        conn.execute(
+            "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,revision,created_at,updated_at)
+             VALUES('supplier','supplier@example.com','client_host','paid','whitelist',1,?1,?1)",
+            params![now.to_rfc3339()],
+        )
+        .unwrap();
+        let buyer = test_actor("buyer", "buyer@example.com");
+        let input = CreateAccessRequest {
+            target_kind: TARGET_CLIENT_HOST.into(),
+            target_id: "denied-client".into(),
+        };
+        set_product_access_decision_tx(
+            &conn,
+            "supplier",
+            "supplier@example.com",
+            &buyer.user_id,
+            &buyer.email,
+            PRODUCT_CLIENT_HOST,
+            PRICING_PAID,
+            DECISION_DENY,
+            "supplier",
+            &now.to_rfc3339(),
+        )
+        .expect("deny buyer");
+        assert!(create_access_request_tx(&conn, &buyer, &input, now).is_err());
     }
 
     #[test]
@@ -2592,8 +3250,18 @@ mod tests {
 
     #[test]
     fn risky_open_policies_require_explicit_acknowledgement() {
-        assert_eq!(default_access_mode(PRICING_FREE), MODE_BLACKLIST);
-        assert_eq!(default_access_mode(PRICING_PAID), MODE_WHITELIST);
+        assert_eq!(
+            default_access_mode(PRODUCT_SHARE, PRICING_FREE),
+            MODE_BLACKLIST
+        );
+        assert_eq!(
+            default_access_mode(PRODUCT_SHARE, PRICING_PAID),
+            MODE_WHITELIST
+        );
+        assert_eq!(
+            default_access_mode(PRODUCT_CLIENT_HOST, PRICING_PAID),
+            MODE_BLACKLIST
+        );
         assert!(validate_policy_transition(MODE_WHITELIST, MODE_BLACKLIST, false).is_err());
         validate_policy_transition(MODE_WHITELIST, MODE_BLACKLIST, true).unwrap();
         validate_policy_transition(MODE_BLACKLIST, MODE_BLACKLIST, false).unwrap();

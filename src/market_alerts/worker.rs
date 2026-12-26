@@ -26,10 +26,10 @@ pub(crate) fn start(state: ServerState) {
 /// token market's public catalog endpoint serves.
 /// Price is cents per 30 days where one scalar price exists; token pricing
 /// is usage-based, so a token match never carries one.
-pub(crate) type Match = (bool, Option<i64>);
+pub(crate) type Match = (bool, Option<i64>, bool);
 
 pub(crate) async fn token_available(state: &ServerState, criteria: &Criteria) -> Result<Match> {
-    let miss = || Ok((false, None));
+    let miss = || Ok((false, None, false));
     let catalog = crate::token_market::control::cached_catalog(state).await?;
     if catalog["enabled"].as_bool() != Some(true) || catalog["open"].as_bool() != Some(true) {
         return miss();
@@ -49,6 +49,7 @@ pub(crate) async fn token_available(state: &ServerState, criteria: &Criteria) ->
                 }
         }),
         None,
+        false,
     ))
 }
 
@@ -79,14 +80,14 @@ pub(crate) fn share_available_tx(
         provider,
     } = criteria
     else {
-        return Ok((false, None));
+        return Ok((false, None, false));
     };
     let wanted = daily_usd.unwrap_or(0);
     // The catalog's own provider parameter knows raw provider types only; the
     // condition is a family, so filtering happens here by the shop's rule.
     let catalog = crate::share_daily::views::catalog(c, Some(buyer), wanted, None, ts)?;
     let Some(items) = catalog["items"].as_array() else {
-        return Ok((false, None));
+        return Ok((false, None, false));
     };
     // $1 of daily quota for one day is 8,640,000 units at rate 1.000, and
     // monthlyUnits covers thirty days of the wanted amount.
@@ -112,7 +113,7 @@ pub(crate) fn share_available_tx(
             lowest = Some(lowest.map_or(cents, |low: i64| low.min(cents)));
         }
     }
-    Ok((matched, lowest))
+    Ok((matched, lowest, false))
 }
 
 /// True when the client shop holds at least one listing this viewer could
@@ -128,17 +129,24 @@ pub(crate) async fn client_available(
 
 /// The pure half of client matching, so one buyer's catalog answer can serve
 /// every one of their alerts in a round.
-fn client_matches(value: &Value, criteria: &Criteria) -> Match {
+pub(crate) fn client_matches(value: &Value, criteria: &Criteria) -> Match {
     let Criteria::Client { continent, country } = criteria else {
-        return (false, None);
+        return (false, None, false);
     };
     let Some(listings) = value["listings"].as_array() else {
-        return (false, None);
+        return (false, None, false);
     };
-    let mut lowest: Option<i64> = None;
-    let mut matched = false;
+    let mut direct_lowest: Option<i64> = None;
+    let mut approval_lowest: Option<i64> = None;
+    let mut direct = false;
+    let mut approval = false;
     for item in listings {
-        if item["buyerAction"].as_str() != Some("rent") || item["owned"].as_bool() == Some(true) {
+        if item["owned"].as_bool() == Some(true) {
+            continue;
+        }
+        let action = item["buyerAction"].as_str();
+        let approvable = action == Some("request_access") && item["buyerBlockReason"].is_null();
+        if action != Some("rent") && !approvable {
             continue;
         }
         let code = item["country"].as_str().unwrap_or("");
@@ -152,12 +160,26 @@ fn client_matches(value: &Value, criteria: &Criteria) -> Match {
         if !inside {
             continue;
         }
-        matched = true;
-        if let Some(cents) = item["cyclePriceMinor"].as_i64() {
-            lowest = Some(lowest.map_or(cents, |low: i64| low.min(cents)));
+        let cents = item["cyclePriceMinor"].as_i64();
+        if action == Some("rent") {
+            direct = true;
+            if let Some(cents) = cents {
+                direct_lowest = Some(direct_lowest.map_or(cents, |low: i64| low.min(cents)));
+            }
+        } else {
+            approval = true;
+            if let Some(cents) = cents {
+                approval_lowest = Some(approval_lowest.map_or(cents, |low: i64| low.min(cents)));
+            }
         }
     }
-    (matched, lowest)
+    if direct {
+        (true, direct_lowest, false)
+    } else if approval {
+        (true, approval_lowest, true)
+    } else {
+        (false, None, false)
+    }
 }
 
 pub(crate) async fn available(state: &ServerState, alert: &Alert, email: &str) -> Result<bool> {
@@ -187,7 +209,7 @@ async fn probe(state: &ServerState, alert: &Alert, email: &str) -> Result<Match>
             )
             .await
         }
-        _ => Ok((false, None)),
+        _ => Ok((false, None, false)),
     }
 }
 
@@ -289,7 +311,7 @@ async fn scan_one(
     let found = match alert.market.as_str() {
         "token" => {
             if let Some(matched) = token_cache.get(&alert.criteria_key) {
-                (*matched, None)
+                (*matched, None, false)
             } else {
                 let found = token_available(state, &alert.criteria).await?;
                 token_cache.insert(alert.criteria_key.clone(), found.0);
@@ -327,7 +349,7 @@ async fn scan_one(
 /// match ends the alert and queues its single notification atomically with
 /// that state change.
 pub(crate) fn writeback_tx(c: &Connection, alert: &Alert, found: Match, ts: i64) -> Result<()> {
-    let (matched, lowest_cents) = found;
+    let (matched, lowest_cents, needs_approval) = found;
     // The row may have been cancelled while matching ran outside the lock.
     let live: Option<(String, Option<i64>)> = c
         .query_row(
@@ -375,6 +397,9 @@ pub(crate) fn writeback_tx(c: &Connection, alert: &Alert, found: Match, ts: i64)
     // the criteria deliberately carry no price cap of their own.
     if let Some(cents) = lowest_cents {
         payload["lowestPrice"] = json!(format!("${}.{:02}", cents / 100, cents % 100));
+    }
+    if needs_approval {
+        payload["needsApproval"] = json!(true);
     }
     crate::market_notifications::enqueue_user_notification_tx(
         c,

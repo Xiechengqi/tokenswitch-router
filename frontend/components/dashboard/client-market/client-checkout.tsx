@@ -94,6 +94,7 @@ export function useClientCheckout({
   const [topupOpen, setTopupOpen] = React.useState(false);
   const [topupBusy, setTopupBusy] = React.useState(false);
   const [pending, setPending] = React.useState<Pending | null>(null);
+  const [requestedAccess, setRequestedAccess] = React.useState<ReadonlySet<string>>(new Set());
   const flight = React.useRef<symbol | null>(null);
   const quoteRequest = React.useRef<AbortController | null>(null);
   React.useEffect(() => {
@@ -102,6 +103,7 @@ export function useClientCheckout({
     setBusy(false);
     setTopupBusy(false);
     setPending(readPending(recoveryKey));
+    setRequestedAccess(new Set());
     return () => {
       flight.current = null;
       quoteRequest.current?.abort();
@@ -127,6 +129,7 @@ export function useClientCheckout({
   const quoteReady = quoted?.state === "ready";
   const accessRequired = offer?.state === "access_required";
   const approvalPending = selected?.buyerBlockReason === "approval_pending";
+  const accessDenied = selected?.buyerBlockReason === "access_denied";
   const paid = !!quote && quote.terms.cyclePriceMinor > 0;
   const selfRental = quote?.terms.selfRental === true;
   const trialChoice = paid && quote.terms.trialSeconds > 0;
@@ -522,7 +525,12 @@ export function useClientCheckout({
                 ) : null}
               </>
             ) : accessRequired && !error ? (
-              <Alert status="warning">{t(approvalPending ? "marketApproval.requestedHint" : "clientMarket.shop.accessRequired")}</Alert>
+              <Alert status="warning">
+                {t(
+                  approvalPending ? "marketApproval.requestedHint" : accessDenied ? "clientMarket.shop.accessDenied" : "clientMarket.shop.accessRequired",
+                  approvalPending || accessDenied ? undefined : { price: selected ? formatUsdMoney(selected.cyclePriceMinor, locale) : "" },
+                )}
+              </Alert>
             ) : offer?.state === "stale" && !busy ? (
               <Alert status="warning">{t("lease.quoteStale")}</Alert>
             ) : null}
@@ -542,7 +550,7 @@ export function useClientCheckout({
                   <Button className="min-h-11" variant="primary" isDisabled={busy} onPress={retryPending}>
                     {t("common.retry")}
                   </Button>
-                ) : accessRequired && selected && !approvalPending ? (
+                ) : accessRequired && selected && !approvalPending && !accessDenied ? (
                   <Button
                     className="min-h-11"
                     variant="primary"
@@ -551,6 +559,7 @@ export function useClientCheckout({
                       void run(async (isCurrent) => {
                         await createMarketAccessRequest({ targetKind: "client_host", targetId: selected.installationId });
                         if (!isCurrent()) return;
+                        setRequestedAccess((current) => new Set(current).add(selected.installationId));
                         toast.success(t("marketApproval.requested"));
                         reset();
                       })
@@ -598,5 +607,5 @@ export function useClientCheckout({
       </div>
     ) : null;
 
-  return { open, dialog, pendingBanner, busy: busy && visible && !!target };
+  return { open, dialog, pendingBanner, requestedAccess, busy: busy && visible && !!target };
 }

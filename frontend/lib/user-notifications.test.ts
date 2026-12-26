@@ -24,7 +24,7 @@ test("notification center labels cover every category and known new kind in both
   // label may fall back to the generic account update.
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
-    "share_pool_reached", "share_pool_bound", "share_pool_failed"];
+    "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected"];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
@@ -76,6 +76,10 @@ test("notification links use existing local routes and cannot follow payload URL
   }
   assert.equal(notificationHref({ ...item, category: "system" }), "/metrics/?tab=alerts");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident", objectId: "a/b?c", payload: { href: "https://invalid.test/" } }), "/metrics/?tab=alerts&incident=a%2Fb%3Fc");
+  const access = { ...item, objectKind: "market_access_request", objectId: "mar/1" };
+  assert.equal(notificationHref({ ...access, eventKind: "market_access_requested", payload: { productKind: "client_host", targetId: "host/1", targetLabel: "seller", href: "https://evil.test" } }), "/client-market/?view=selling");
+  assert.equal(notificationHref({ ...access, eventKind: "market_access_approved", payload: { productKind: "client_host", targetId: "host/1?x=2", href: "https://evil.test" } }), "/client-market/?focus=host%2F1%3Fx%3D2");
+  assert.equal(notificationHref({ ...access, eventKind: "market_access_rejected", payload: { productKind: "share", targetLabel: "share/1?x=2", href: "javascript:alert(1)" } }), "/share-market/?focus=share%2F1%3Fx%3D2");
 });
 
 test("market alert clicks land on the prefiltered market and never trust payloads", () => {

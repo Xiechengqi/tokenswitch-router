@@ -71,6 +71,7 @@ export type OnlineShopListing = {
   exclusiveManagement?: boolean;
   ownerRental?: boolean;
   buyerAction?: OnlineListing["buyerAction"];
+  buyerBlockReason?: OnlineListing["buyerBlockReason"];
 };
 
 export function onlineShopSpecLine(hardware?: { arch?: string; cpu?: number | null; memoryBytes?: number | null } | null) {
@@ -114,6 +115,26 @@ export function onlineListingDirectlyRentable(listing: ShopAvailabilityFields) {
   return action === "rent" || action === "self_rent" || action === "login";
 }
 
+/** Available now, but the seller still has to approve this buyer first. */
+export function onlineListingApprovable(listing: ShopAvailabilityFields) {
+  return onlineListingBuyerAction(listing, true) === "request_access" && !listing.buyerBlockReason;
+}
+
+/** The buyer already applied and is waiting for the seller. It is not fresh stock. */
+export function onlineListingApprovalPending(listing: ShopAvailabilityFields) {
+  return onlineListingBuyerAction(listing, true) === "request_access" && listing.buyerBlockReason === "approval_pending";
+}
+
+/** In stock for the buyer: directly rentable or visible with an approval step. */
+export function onlineListingInStock(listing: ShopAvailabilityFields) {
+  return onlineListingDirectlyRentable(listing) || onlineListingApprovable(listing);
+}
+
+/** Shown by the default catalog filter. A pending application must not make the host vanish. */
+export function onlineListingCatalogVisible(listing: ShopAvailabilityFields) {
+  return onlineListingInStock(listing) || onlineListingApprovalPending(listing);
+}
+
 const marketStates = [
   "available", "offline", "occupied", "paused", "upgrading", "switching", "unavailable",
   "locking", "unlocking", "starting", "active", "ending", "cleaning", "released",
@@ -136,7 +157,7 @@ export function aggregateOnlineShopCountries(listings: readonly OnlineShopListin
       total: 0,
     };
     card.total += 1;
-    if (onlineListingDirectlyRentable(listing)) card.idle += 1;
+    if (onlineListingInStock(listing)) card.idle += 1;
     cards.set(code, card);
   }
   return Array.from(cards.values());
@@ -193,13 +214,13 @@ export function shopReliability(listing: ShopReliability, now = Date.now()) {
 export function sortShopListings<T extends ShopSortable>(listings: readonly T[], sort: ShopSort = "stability", now = Date.now()): T[] {
   return listings.map((listing) => ({
     listing,
-    rentable: onlineListingDirectlyRentable(listing),
+    stock: onlineListingDirectlyRentable(listing) ? 3 : onlineListingApprovable(listing) ? 2 : onlineListingApprovalPending(listing) ? 1 : 0,
     health: shopReliability(listing, now),
     age: registeredTime(listing.registeredAt),
     price: listing.owned ? 0 : listing.cyclePriceMinor,
   })).sort((left, right) => {
-    const rentable = Number(right.rentable) - Number(left.rentable);
-    if (rentable) return rentable;
+    const stock = right.stock - left.stock;
+    if (stock) return stock;
     const age = left.age - right.age;
     if (sort === "age" && age) return age;
     const price = left.price - right.price;

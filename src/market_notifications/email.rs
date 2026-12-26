@@ -159,6 +159,18 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if item.event_kind.starts_with("market_access_")
+        && let Some(link) = field(&item.payload, "link")
+    {
+        match link.split_once('?') {
+            Some((path, query)) => {
+                url.set_path(path);
+                url.set_query(Some(query));
+            }
+            None => url.set_path(link),
+        }
+        return Some(url.to_string());
+    }
     // Daily quota: sellers land on their offers, buyers on the subscription itself.
     if item.event_kind.starts_with("share_daily_") {
         url.set_path("/share-market/");
@@ -383,6 +395,36 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "token_unlist_failed" => (
             "New orders stopped, authorization removal needs attention",
             "Open Token Market to review the current status.",
+        ),
+        "market_access_requested" => (
+            "New market access request",
+            if field(p, "productKind") == Some("client_host") {
+                "A buyer asked to rent your Client. No payment has been taken; the buyer can pay only after you approve."
+            } else {
+                "A buyer asked for access to your Share. No payment has been taken; the buyer can pay only after you approve."
+            },
+        ),
+        "market_access_approved" => (
+            "Market access approved",
+            if p.get("opened").and_then(Value::as_bool) == Some(true) {
+                if field(p, "productKind") == Some("client_host") {
+                    "The seller opened this Client to everyone. You can rent it now and pay up front."
+                } else {
+                    "The seller opened this Share to everyone. You can rent it now and pay up front."
+                }
+            } else if field(p, "productKind") == Some("client_host") {
+                "The seller approved your request. You can now rent the Client and pay up front."
+            } else {
+                "The seller approved your request. You can now rent the Share and pay up front."
+            },
+        ),
+        "market_access_rejected" => (
+            "Market access rejected",
+            if field(p, "productKind") == Some("client_host") {
+                "The seller did not approve your request for this Client. You were not charged."
+            } else {
+                "The seller did not approve your request for this Share. You were not charged."
+            },
         ),
         "market_alert_matched" => (
             "Now available: what you were waiting for",
@@ -652,6 +694,31 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             }
         }
     }
+    if item.event_kind.starts_with("market_access_") {
+        rows.push((
+            "Market",
+            if field(p, "productKind") == Some("client_host") {
+                "Client".into()
+            } else {
+                "Share".into()
+            },
+        ));
+        if item.event_kind == "market_access_requested" {
+            if let Some(email) = field(p, "buyerEmail") {
+                rows.push(("Buyer", email.into()));
+            }
+        } else if let Some(email) = field(p, "supplierEmail") {
+            rows.push(("Seller", email.into()));
+        }
+        if let Some(price) = p.get("cyclePriceMinor").and_then(Value::as_i64) {
+            rows.push(("Price per month", minor(price, "USD")));
+        }
+        if item.event_kind == "market_access_rejected"
+            && let Some(reason) = field(p, "reason")
+        {
+            rows.push(("Reason", reason.into()));
+        }
+    }
     if item.event_kind == "market_alert_matched" {
         let criteria = &p["criteria"];
         // Criteria text is user-influenced data: like `field`, anything
@@ -707,7 +774,16 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         };
         rows.push(("You were waiting for", what));
         if let Some(price) = field(p, "lowestPrice") {
-            rows.push(("Lowest price (30 days)", price.to_owned()));
+            // Clients bill per calendar month; daily quota is quoted for 30 days.
+            let label = if field(p, "market") == Some("client") {
+                "Lowest price per month"
+            } else {
+                "Lowest price (30 days)"
+            };
+            rows.push((label, price.to_owned()));
+        }
+        if p.get("needsApproval").and_then(Value::as_bool) == Some(true) {
+            rows.push(("Access", "Seller approval is required first.".into()));
         }
         rows.push(("Reservation", "None. First come, first served.".into()));
     }
@@ -715,7 +791,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if item.event_kind.starts_with("share_quota_") {
+    let cta = if item.event_kind.starts_with("market_access_") {
+        "View request"
+    } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
     } else if item.event_kind.starts_with("client_termination_") {
         "View termination"

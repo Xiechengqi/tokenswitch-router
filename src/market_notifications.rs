@@ -97,6 +97,24 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Token 市场已停止接单，授权移除需处理",
     },
     NotificationKind {
+        kind: "market_access_requested",
+        mandatory: false,
+        subject_en: "New market access request",
+        subject_zh: "有新的租用申请",
+    },
+    NotificationKind {
+        kind: "market_access_approved",
+        mandatory: false,
+        subject_en: "Market access approved",
+        subject_zh: "租用申请已批准",
+    },
+    NotificationKind {
+        kind: "market_access_rejected",
+        mandatory: false,
+        subject_en: "Market access rejected",
+        subject_zh: "租用申请已拒绝",
+    },
+    NotificationKind {
         kind: "market_alert_matched",
         mandatory: false,
         subject_en: "Now available: what you were waiting for",

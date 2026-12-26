@@ -71,6 +71,17 @@ export function notificationHref(item: UserNotification): string {
     return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
   }
   if (item.objectKind === "share_pool") return "/share-market/?view=pools";
+  if (item.objectKind === "market_access_request") {
+    const product = typeof item.payload.productKind === "string" ? item.payload.productKind : "";
+    const targetId = typeof item.payload.targetId === "string" ? item.payload.targetId : "";
+    const targetLabel = typeof item.payload.targetLabel === "string" ? item.payload.targetLabel : "";
+    if (item.eventKind === "market_access_requested") {
+      return product === "client_host" ? "/client-market/?view=selling" : "/share-market/?view=selling";
+    }
+    return product === "client_host"
+      ? `/client-market/?focus=${encodeURIComponent(targetId)}`
+      : `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
+  }
   if (item.eventKind === "market_alert_matched") {
     const market = typeof item.payload.market === "string" ? item.payload.market : "";
     const criteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)

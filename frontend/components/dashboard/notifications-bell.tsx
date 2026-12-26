@@ -222,9 +222,17 @@ export function NotificationsBell() {
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {item.objectKind === "market_access_request" && typeof item.payload.targetLabel === "string" ? (
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    {String(item.payload[item.eventKind === "market_access_requested" ? "buyerEmail" : "supplierEmail"] ?? "")} · {item.payload.targetLabel}
+                    {item.eventKind === "market_access_rejected" && typeof item.payload.reason === "string" ? ` · ${item.payload.reason}` : ""}
+                    {item.eventKind === "market_access_approved" && item.payload.opened === true ? ` · ${alertWords("现在可以直接租了", "You can rent it now")}` : ""}
+                  </p>
+                ) : null}
                 {item.eventKind === "market_alert_matched" && typeof item.payload.market === "string" && item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria) ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {alertCriteriaText(item.payload.market as "token" | "share" | "client", item.payload.criteria as Record<string, unknown>, alertWords, alertNames)}
+                    {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
                 {item.category === "system" ? (() => {

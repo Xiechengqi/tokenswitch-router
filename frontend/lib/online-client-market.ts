@@ -41,7 +41,9 @@ export type OnlineListing = {
   registeredAt?: string;
   availability?: ListingAvailability;
   buyerAction?: ClientBuyerAction;
-  buyerBlockReason?: "approval_pending" | "paid_offer_unavailable" | "free_allowance_exhausted";
+  buyerBlockReason?: "approval_pending" | "access_denied" | "paid_offer_unavailable" | "free_allowance_exhausted";
+  /** Seller policy for this listing's pricing tier; older Routers omit it. */
+  accessPolicy?: "open" | "approval";
   exclusiveManagement?: boolean;
   ownerRental?: boolean;
   onlineRate24h: number | null;

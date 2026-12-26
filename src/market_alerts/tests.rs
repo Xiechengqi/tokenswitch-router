@@ -300,7 +300,10 @@ fn two_consecutive_matches_notify_exactly_once() {
     let alert = insert(&c, "ann", "token", &json!({}), T);
     let round = 60_000;
     // First match only arms the debounce.
-    atomic(&c, |c| worker::writeback_tx(c, &alert, (true, None), T)).unwrap();
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &alert, (true, None, false), T)
+    })
+    .unwrap();
     assert_eq!(outbox(&c, &alert.id), 0);
     let status: String = c
         .query_row(
@@ -312,7 +315,7 @@ fn two_consecutive_matches_notify_exactly_once() {
     assert_eq!(status, "active");
     // Second consecutive match notifies once, in the same state change.
     atomic(&c, |c| {
-        worker::writeback_tx(c, &alert, (true, None), T + round)
+        worker::writeback_tx(c, &alert, (true, None, false), T + round)
     })
     .unwrap();
     assert_eq!(outbox(&c, &alert.id), 1);
@@ -327,7 +330,7 @@ fn two_consecutive_matches_notify_exactly_once() {
     assert_eq!(notified, Some(T + round));
     // Later rounds are silent: the alert is no longer active.
     atomic(&c, |c| {
-        worker::writeback_tx(c, &alert, (true, None), T + 2 * round)
+        worker::writeback_tx(c, &alert, (true, None, false), T + 2 * round)
     })
     .unwrap();
     assert_eq!(outbox(&c, &alert.id), 1);
@@ -354,28 +357,34 @@ fn an_interruption_resets_the_debounce() {
     let c = market_db();
     let alert = insert(&c, "ann", "token", &json!({}), T);
     let round = 60_000;
-    atomic(&c, |c| worker::writeback_tx(c, &alert, (true, None), T)).unwrap();
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &alert, (true, None, false), T)
+    })
+    .unwrap();
     // The flash is gone before the second scan: back to zero.
     atomic(&c, |c| {
-        worker::writeback_tx(c, &alert, (false, None), T + round)
+        worker::writeback_tx(c, &alert, (false, None, false), T + round)
     })
     .unwrap();
     atomic(&c, |c| {
-        worker::writeback_tx(c, &alert, (true, None), T + 2 * round)
+        worker::writeback_tx(c, &alert, (true, None, false), T + 2 * round)
     })
     .unwrap();
     assert_eq!(outbox(&c, &alert.id), 0);
     atomic(&c, |c| {
-        worker::writeback_tx(c, &alert, (true, None), T + 3 * round)
+        worker::writeback_tx(c, &alert, (true, None, false), T + 3 * round)
     })
     .unwrap();
     assert_eq!(outbox(&c, &alert.id), 1);
     // A cancelled alert never fires even while it keeps matching.
     let other = insert(&c, "ann", "client", &json!({}), T);
-    atomic(&c, |c| worker::writeback_tx(c, &other, (true, None), T)).unwrap();
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &other, (true, None, false), T)
+    })
+    .unwrap();
     atomic(&c, |c| routes::cancel_tx(c, &other.id, "ann")).unwrap();
     atomic(&c, |c| {
-        worker::writeback_tx(c, &other, (true, None), T + round)
+        worker::writeback_tx(c, &other, (true, None, false), T + round)
     })
     .unwrap();
     assert_eq!(outbox(&c, &other.id), 0);
@@ -645,9 +654,12 @@ fn load_due_pages_through_every_alert_and_carries_the_right_email() {
         user_id: "ann".into(),
         ..last
     };
-    atomic(&c, |c| worker::writeback_tx(c, &last, (true, None), T)).unwrap();
     atomic(&c, |c| {
-        worker::writeback_tx(c, &last, (true, None), T + 60_000)
+        worker::writeback_tx(c, &last, (true, None, false), T)
+    })
+    .unwrap();
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &last, (true, None, false), T + 60_000)
     })
     .unwrap();
     assert_eq!(outbox(&c, "mal_200"), 1);
@@ -773,5 +785,62 @@ fn deep_links_prefilter_each_market() {
             }
         ),
         "/client-market/?continent=asia"
+    );
+}
+
+#[test]
+fn client_stock_alerts_count_applicable_listings_but_prefer_directly_rentable_stock() {
+    let base = json!({
+        "owned": false,
+        "country": "US",
+        "cyclePriceMinor": 1200,
+        "availability": "available",
+    });
+    let catalog = |rows: Vec<Value>| json!({"listings": rows});
+    let row = |extra: &[(&str, Value)]| {
+        let mut row = base.as_object().unwrap().clone();
+        for (key, value) in extra {
+            row.insert((*key).into(), value.clone());
+        }
+        Value::Object(row)
+    };
+    let criteria = Criteria::Client {
+        continent: None,
+        country: Some("US".into()),
+    };
+    assert_eq!(
+        worker::client_matches(
+            &catalog(vec![row(&[("buyerAction", json!("request_access"))])]),
+            &criteria,
+        ),
+        (true, Some(1200), true),
+    );
+    for reason in ["approval_pending", "access_denied"] {
+        assert_eq!(
+            worker::client_matches(
+                &catalog(vec![row(&[
+                    ("buyerAction", json!("request_access")),
+                    ("buyerBlockReason", json!(reason))
+                ])]),
+                &criteria,
+            ),
+            (false, None, false),
+        );
+    }
+    assert_eq!(
+        worker::client_matches(
+            &catalog(vec![
+                row(&[
+                    ("buyerAction", json!("request_access")),
+                    ("cyclePriceMinor", json!(900))
+                ]),
+                row(&[
+                    ("buyerAction", json!("rent")),
+                    ("cyclePriceMinor", json!(1500))
+                ]),
+            ]),
+            &criteria,
+        ),
+        (true, Some(1500), false),
     );
 }

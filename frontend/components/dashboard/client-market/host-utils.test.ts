@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {clientMarketWorkspaceFromQuery,clientMarketTenantFromQuery,onlineShopSpecLine,
-  onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingRentable,
+  onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,
   aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,
   sortShopListings,matchesShopQuery,endReasonKey} from "./host-utils";
 
@@ -45,11 +45,14 @@ test("region availability uses the signed-in buyer's terms", () => {
   const [owner] = aggregateOnlineShopCountries([{ ...listing, owned: true, ownerRental: true }]);
   const [legacy] = aggregateOnlineShopCountries([{ ...listing, owned: true }]);
   const [gated] = aggregateOnlineShopCountries([{ ...listing, buyerAction: "request_access" }]);
+  const [pending] = aggregateOnlineShopCountries([{ ...listing, buyerAction: "request_access" as const, buyerBlockReason: "approval_pending" as const }]);
   assert.equal(buyer.idle, 1);
   assert.equal(owner.idle, 1);
   assert.equal(legacy.total, 1);
   assert.equal(legacy.idle, 0);
-  assert.equal(gated.idle, 0);
+  assert.equal(gated.idle, 1);
+  assert.equal(pending.total, 1);
+  assert.equal(pending.idle, 0);
 });
 
 test("cards use the shared availability reason and apply self-rental eligibility separately", () => {
@@ -63,6 +66,14 @@ test("cards use the shared availability reason and apply self-rental eligibility
   const gated = { ...available, buyerAction: "request_access" as const };
   assert.equal(onlineListingBuyerAction(gated, true), "request_access");
   assert.equal(onlineListingDirectlyRentable(gated), false);
+  assert.equal(onlineListingApprovable(gated), true);
+  assert.equal(onlineListingInStock(gated), true);
+  assert.equal(onlineListingApprovable({ ...gated, buyerBlockReason: "approval_pending" as const }), false);
+  assert.equal(onlineListingApprovalPending({ ...gated, buyerBlockReason: "approval_pending" as const }), true);
+  assert.equal(onlineListingInStock({ ...gated, buyerBlockReason: "approval_pending" as const }), false);
+  assert.equal(onlineListingCatalogVisible({ ...gated, buyerBlockReason: "approval_pending" as const }), true);
+  assert.equal(onlineListingInStock({ ...gated, buyerBlockReason: "access_denied" as const }), false);
+  assert.equal(onlineListingCatalogVisible({ ...gated, buyerBlockReason: "access_denied" as const }), false);
   assert.equal(onlineListingBuyerAction(available, false), "login");
   assert.equal(onlineListingDirectlyRentable({ ...available, buyerAction: "login" }), true);
   assert.equal(onlineListingBuyerAction({ ...available, owned: true, ownerRental: true }, true), "self_rent");
@@ -94,10 +105,12 @@ test("stable Clients with enough observations lead the catalog, with explicit pr
     { ...base, installationId: "busy", registeredAt: "2025-01-01T00:00:00Z", availability: "occupied" as const, occupied: true },
     { ...base, ...covered, installationId: "old-low", registeredAt: "2026-01-01T00:00:00Z", onlineRate30d: 80, cyclePriceMinor: 500 },
     { ...base, ...covered, installationId: "old-high", registeredAt: "2026-01-01T00:00:00Z", onlineRate30d: 95 },
+    { ...base, ...covered, installationId: "approval", registeredAt: "2026-01-01T00:00:00Z", onlineRate30d: 99, buyerAction: "request_access" as const },
+    { ...base, ...covered, installationId: "pending", registeredAt: "2026-01-01T00:00:00Z", onlineRate30d: 100, buyerAction: "request_access" as const, buyerBlockReason: "approval_pending" as const },
     { ...base, installationId: "thin", registeredAt: "2025-06-01T00:00:00Z", onlineRate30d: 100, observedDays30d: 3, observedMinutes30d: 3 },
   ];
-  assert.equal(shopReliability(rows[4], now).sufficient, false);
-  assert.deepEqual(sortShopListings(rows, "stability", now).map((row) => row.installationId), ["young", "old-high", "old-low", "thin", "busy"]);
+  assert.equal(shopReliability(rows.find((row) => row.installationId === "thin")!, now).sufficient, false);
+  assert.deepEqual(sortShopListings(rows, "stability", now).map((row) => row.installationId), ["young", "old-high", "old-low", "thin", "approval", "pending", "busy"]);
   assert.equal(sortShopListings(rows, "price", now)[0]?.installationId, "old-low");
   assert.equal(sortShopListings(rows, "age", now)[0]?.installationId, "thin");
 });

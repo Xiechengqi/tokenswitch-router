@@ -19,7 +19,8 @@ import { usePersistentState } from "@/lib/use-persistent-state";
 import {
   aggregateOnlineShopCountries,
   matchesShopQuery,
-  onlineListingDirectlyRentable,
+  onlineListingCatalogVisible,
+  onlineListingInStock,
   SHOP_BROWSE_KEY,
   SHOP_CONTINENTS,
   SHOP_PAGE_SIZE,
@@ -112,14 +113,14 @@ export function ShopCatalog({
   const explicitRentable = searchParams.get("rentable");
   const rentableOnly = explicitRentable === "1" || (explicitRentable !== "0" && !searchParams.has("provider") && browse.rentableOnly !== false);
   const listed = listings.filter((item) => item.state === "listed" && matchesShopQuery(item, query, countryName));
-  const pool = listed.filter((item) => !rentableOnly || onlineListingDirectlyRentable(item));
+  const pool = listed.filter((item) => !rentableOnly || onlineListingCatalogVisible(item));
   const inRegion = (item: OnlineListing) =>
     (continent === "all" || continentOf(shopCountryKey(item.country)) === continent) && (!country || shopCountryKey(item.country) === country);
   const cards = sortShopCountries(aggregateOnlineShopCountries(pool), (code) =>
     /^[A-Z]{2}$/.test(code) ? countryName(code) : "￿",
   );
   const visible = sortShopListings(pool.filter(inRegion), sort);
-  const canShowMore = rentableOnly && listed.some((item) => inRegion(item) && !onlineListingDirectlyRentable(item));
+  const canShowMore = rentableOnly && listed.some((item) => inRegion(item) && !onlineListingCatalogVisible(item));
   const pages = Math.max(1, Math.ceil(visible.length / SHOP_PAGE_SIZE));
   const current = Math.min(page, pages);
   const shown = visible.slice((current - 1) * SHOP_PAGE_SIZE, current * SHOP_PAGE_SIZE);
@@ -127,11 +128,12 @@ export function ShopCatalog({
   const alertCriteria: Record<string, unknown> = country === SHOP_UNKNOWN_COUNTRY
     ? { continent: "other" }
     : country ? { country } : continent !== "all" ? { continent } : {};
-  const rentableInView = visible.some((item) => onlineListingDirectlyRentable(item));
+  // A machine this buyer has already asked for is not "nothing to rent": its card says who is next.
+  const rentableInView = visible.some((item) => onlineListingInStock(item) || item.buyerBlockReason === "approval_pending");
   const emptyContinents = React.useMemo(() => {
     const rentable = new Set(
       listings
-        .filter((item) => item.state === "listed" && onlineListingDirectlyRentable(item))
+        .filter((item) => item.state === "listed" && onlineListingInStock(item))
         .map((item) => continentOf(shopCountryKey(item.country))),
     );
     return SHOP_CONTINENTS.filter(
