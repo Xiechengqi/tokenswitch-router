@@ -23,6 +23,7 @@ import {
   type Catalog,
   type Model,
   type Price,
+  type Spend,
 } from "./common";
 import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
@@ -309,6 +310,7 @@ export function ModelDrawer({
   choose,
   catalog,
   low,
+  spend,
   user,
   intent,
   remember,
@@ -324,6 +326,7 @@ export function ModelDrawer({
   choose: (offer: Model) => void;
   catalog: Catalog;
   low: boolean;
+  spend?: Spend;
   user?: string;
   intent: string;
   remember: (id: string, expected?: string) => void;
@@ -567,6 +570,7 @@ export function ModelDrawer({
                   open={catalog.open}
                   user={user}
                   low={low}
+                  spend={spend}
                   prompt={prompt}
                   setPrompt={setPrompt}
                   intent={intent}

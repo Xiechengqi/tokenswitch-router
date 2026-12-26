@@ -24,7 +24,8 @@ test("notification center labels cover every category and known new kind in both
   // label may fall back to the generic account update.
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
-    "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected"];
+    "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used"];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
@@ -77,6 +78,8 @@ test("notification links use existing local routes and cannot follow payload URL
   for (const eventKind of ["share_quota_low", "share_quota_exhausted"]) {
     assert.equal(notificationHref({ ...item, category: "service", eventKind, objectKind: "share_subscription", objectId: "a/b" }), "/share-market/?scope=mine&subscriptionId=a%2Fb");
   }
+  assert.equal(notificationHref({ ...item, objectKind: "token_balance", objectId: "buyer", payload: { href: "https://evil.test" } }), `/account/wallet/?amount=1.00&returnTo=${encodeURIComponent("/token-market/?view=keys")}`);
+  assert.equal(notificationHref({ ...item, objectKind: "token_key", objectId: "key/1", payload: { href: "javascript:alert(1)" } }), "/token-market/?view=keys&edit=key%2F1");
   assert.equal(notificationHref({ ...item, category: "system" }), "/metrics/?tab=alerts");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident", objectId: "a/b?c", payload: { href: "https://invalid.test/" } }), "/metrics/?tab=alerts&incident=a%2Fb%3Fc");
   const access = { ...item, objectKind: "market_access_request", objectId: "mar/1" };

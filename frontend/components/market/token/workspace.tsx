@@ -10,8 +10,9 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
-import { useData, useWords, type Catalog, type Model, type Words } from "./common";
+import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
+import { spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { KeyDialog, Keys, ModelConnection, type KeyAccess } from "./keys";
 import { Manage } from "./manage";
 import { Orders } from "./orders";
@@ -101,6 +102,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     });
   };
   const catalog = useData<Catalog>("models", version, 20000);
+  const spendData = useData<Spend>(authed ? "me/spend" : null, version, 20000);
   const { wallet, unavailable } = useMarketWalletBalance();
   const { session } = useAuth();
   // Read-only fallback keeps the buyer and seller controls reachable.
@@ -119,7 +121,19 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         } satisfies Catalog)
       : undefined);
   const balance = unavailable ? undefined : wallet?.availableUnits;
-  const low = balance !== undefined && BigInt(balance) < 864000n;
+  const fallbackLow = balance !== undefined && BigInt(balance) < 864000n;
+  const spend: Spend | undefined =
+    spendData.data ??
+    (balance === undefined
+      ? undefined
+      : {
+          level: fallbackLow ? "busy" : "ok",
+          availableUnits: balance,
+          perDayUnits: "0",
+          hoursLeft: null,
+        });
+  const low = spendBlocksRequests(spend);
+  const warn = spendShowsBalanceWarning(spend);
   const user = authed ? session?.user?.id : undefined;
   const { progress, finish } = useFirstCall({
     user,
@@ -192,15 +206,17 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           busy={catalog.loading}
           refresh={bump}
           low={low}
+          spend={spend}
           // The guide says the same, with the way to fix it.
-          warnLow={low && !guided}
+          warnLow={warn && !guided}
           user={user}
           openKeys={connect}
         />
       ) : view === "keys" && data ? (
         <Keys
           catalog={data}
-          low={low}
+          warn={warn}
+          spend={spend}
           version={version}
           refresh={bump}
           openUsage={(keyId) => changeView("usage", { mode: "usage", keyId })}
@@ -232,6 +248,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           mode="usage"
           key={usageKey}
           keyId={usageKey}
+          spend={spend}
           version={version}
           refresh={bump}
           receipt={usage.mode === "usage" ? (usage.receipt ?? "") : ""}

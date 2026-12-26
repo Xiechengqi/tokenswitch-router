@@ -24,6 +24,7 @@ import {
   type Api,
   type Catalog,
   type Model,
+  type Spend,
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
 import { CopyId, Discount, estimates, HourBars, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
@@ -44,6 +45,7 @@ export function Models({
   busy,
   refresh,
   low,
+  spend,
   warnLow,
   user,
   openKeys,
@@ -53,6 +55,7 @@ export function Models({
   busy: boolean;
   refresh: () => void;
   low: boolean;
+  spend?: Spend;
   /** Say so above the list. */
   warnLow: boolean;
   /** Undefined for a visitor. */
@@ -156,7 +159,7 @@ export function Models({
     <>
       {!user && <PublicItemList names={groups.map((g) => g.model)} />}
       {selected ? null : recovery}
-      {warnLow ? <LowBalance /> : null}
+      {warnLow ? <LowBalance spend={spend} /> : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <h3 className={heading + " mr-auto"}>
           {w("模型", "Models")}
@@ -292,6 +295,7 @@ export function Models({
           choose={(m) => selection.select(idOf(m))}
           catalog={data}
           low={low}
+          spend={spend}
           user={user}
           intent={intent}
           remember={remember}

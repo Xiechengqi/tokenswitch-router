@@ -1,0 +1,568 @@
+//! Shared Token Market spending state: balance runway, key limits, and the
+//! background notices derived from them. The request path reads the same
+//! rules; it never scans usage or writes notice state.
+use super::*;
+use crate::{ServerState, market_wallet as wallet};
+use axum::{Json, extract::State, http::HeaderMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Mutex;
+
+const DAY_MS: i64 = 86_400_000;
+const MAX_REJECTED: usize = 10_000;
+const CENT_UNITS: i64 = crate::market_common::MONEY_UNITS_PER_MINOR;
+const DOLLAR_UNITS: i64 = CENT_UNITS * 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BalanceLevel {
+    Ok,
+    Low,
+    Busy,
+    Out,
+}
+
+impl BalanceLevel {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Low => "low",
+            Self::Busy => "busy",
+            Self::Out => "out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Balance {
+    pub(crate) level: BalanceLevel,
+    pub(crate) available: i64,
+    pub(crate) per_day: i64,
+}
+
+fn level(available: i64, posted: i64, open_orders: bool) -> BalanceLevel {
+    if available >= billing::MINIMUM {
+        BalanceLevel::Ok
+    } else if posted >= billing::MINIMUM && open_orders {
+        BalanceLevel::Busy
+    } else {
+        BalanceLevel::Out
+    }
+}
+
+fn admission_balance_tx(c: &Connection, buyer: &str) -> Result<(BalanceLevel, i64)> {
+    let snapshot = wallet::wallet_snapshot_tx(c, buyer)?;
+    let open = snapshot.available_units < billing::MINIMUM
+        && snapshot.posted_units >= billing::MINIMUM
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL)",
+            params![buyer],
+            |r| r.get::<_, bool>(0),
+        )?;
+    Ok((
+        level(snapshot.available_units, snapshot.posted_units, open),
+        snapshot.available_units,
+    ))
+}
+
+fn per_day_tx(c: &Connection, buyer: &str, now: i64) -> Result<i64> {
+    let today = now.div_euclid(DAY_MS);
+    Ok(c.query_row(
+        "SELECT coalesce(max(total),0) FROM (
+           SELECT settlement_day,sum(gross) AS total FROM token_market_daily
+           WHERE audience='buyer' AND subject=?1 AND settlement_day BETWEEN ?2 AND ?3
+           GROUP BY settlement_day
+         )",
+        params![buyer, today - 6, today],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn balance_tx(c: &Connection, buyer: &str, now: i64) -> Result<Balance> {
+    let (state, available) = admission_balance_tx(c, buyer)?;
+    let per_day = per_day_tx(c, buyer, now)?;
+    let level =
+        if state == BalanceLevel::Ok && per_day > 0 && available - billing::MINIMUM < per_day {
+            BalanceLevel::Low
+        } else {
+            state
+        };
+    Ok(Balance {
+        level,
+        available,
+        per_day,
+    })
+}
+
+pub(crate) fn balance_hours(balance: &Balance) -> Option<i64> {
+    if balance.level != BalanceLevel::Low || balance.per_day <= 0 {
+        return None;
+    }
+    let usable = i128::from((balance.available - billing::MINIMUM).max(0));
+    Some((usable * 24 / i128::from(balance.per_day)) as i64)
+}
+
+pub(crate) fn admission_level_tx(c: &Connection, buyer: &str) -> Result<(BalanceLevel, i64)> {
+    admission_balance_tx(c, buyer)
+}
+
+/// Whether a reservation cannot start within a key limit. Rows use MINIMUM as
+/// the reservation size; admission uses the real reservation.
+pub(crate) fn over_limit(spent: i64, reserve: i64, limit: i64) -> bool {
+    spent.saturating_add(reserve) > limit
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyLevel {
+    Low,
+    Used,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct KeyLimit {
+    pub(crate) level: KeyLevel,
+    pub(crate) buyer: String,
+    pub(crate) label: String,
+    pub(crate) spent: i64,
+    pub(crate) limit: i64,
+    pub(crate) period: keys::Period,
+    /// UTC day number at which the counted period starts.
+    pub(crate) period_start: i64,
+    pub(crate) resets: Option<i64>,
+}
+
+/// The current limit state of a live key. Keys that cannot currently sign in
+/// or have no limit are intentionally not judged.
+pub(crate) fn key_tx(c: &Connection, id: &str, now: i64) -> Result<Option<KeyLimit>> {
+    let row: Option<(String, String, Option<i64>, String, Option<i64>, bool, bool)> = c
+        .query_row(
+            "SELECT k.buyer,k.label,k.limit_units,k.limit_period,k.expires_ms,k.paused,
+                    k.auth_version=u.auth_version
+             FROM token_market_keys k JOIN users u ON u.id=k.buyer
+             WHERE k.id=?1 AND k.revoked_ms IS NULL AND u.status='active'",
+            params![id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((buyer, label, limit, period, expires, paused, current)) = row else {
+        return Ok(None);
+    };
+    if paused || !current || expires.is_some_and(|at| at <= now) {
+        return Ok(None);
+    }
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    let period = match period.as_str() {
+        "day" => keys::Period::Day,
+        "month" => keys::Period::Month,
+        _ => keys::Period::Total,
+    };
+    let (since, until) = period.window(now);
+    let spent = keys::spent_tx(c, id, since)?;
+    let state = if over_limit(spent, billing::MINIMUM, limit) {
+        KeyLevel::Used
+    } else if i128::from(spent) * 5 >= i128::from(limit) * 4 {
+        KeyLevel::Low
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(KeyLimit {
+        level: state,
+        buyer,
+        label,
+        spent,
+        limit,
+        period,
+        period_start: since,
+        resets: until.map(|day| day * DAY_MS),
+    }))
+}
+
+/// Process-local candidates produced when a request is refused before an
+/// order exists. A restart loses them; the next refusal adds them again.
+#[derive(Default)]
+pub(crate) struct Rejections {
+    inner: Mutex<HashSet<(String, String)>>,
+}
+
+impl Rejections {
+    pub(crate) fn record(&self, buyer: &str, key: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_REJECTED {
+            guard.insert((buyer.into(), key.into()));
+        }
+    }
+
+    pub(crate) fn drain(&self) -> Vec<(String, String)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard).into_iter().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Start close enough to notice a settlement that raced process startup,
+/// without scanning historical orders.
+pub(crate) fn initial_cursor_tx(c: &Connection, now: i64) -> Result<i64> {
+    let first: Option<i64> = c.query_row(
+        "SELECT min(settlement_seq) FROM token_market_orders
+             WHERE settlement_seq IS NOT NULL AND started_ms>=?2 AND settled_ms>=?1",
+        params![now - 600_000, now - DAY_MS],
+        |r| r.get(0),
+    )?;
+    if let Some(first) = first {
+        return Ok(first - 1);
+    }
+    Ok(c.query_row(
+        "SELECT coalesce(max(settlement_seq),0) FROM token_market_orders",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn balance_funding_tx(c: &Connection, buyer: &str, kind: &str) -> Result<bool> {
+    let previous: Option<String> = c.query_row(
+        "SELECT max(created_at) FROM market_notification_outbox
+         WHERE recipient_user_id=?1 AND event_kind=?2",
+        params![buyer, kind],
+        |r| r.get(0),
+    )?;
+    let Some(previous) = previous else {
+        return Ok(true);
+    };
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_journal_postings p
+         JOIN market_journal_transactions j ON j.id=p.journal_id
+         WHERE p.account_kind='wallet_available' AND p.subject_id=?1 AND p.created_at>?2
+           AND p.signed_units<0 AND j.source_kind!='hold')",
+        params![buyer, previous],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn balance_notice_tx(
+    c: &Connection,
+    buyer: &str,
+    kind: &str,
+    balance: &Balance,
+    now: i64,
+) -> Result<()> {
+    if !balance_funding_tx(c, buyer, kind)? {
+        return Ok(());
+    }
+    let mut payload = json!({
+        "availableUnits": balance.available.to_string(),
+        "perDayUnits": balance.per_day.to_string(),
+    });
+    if let Some(hours) = balance_hours(balance) {
+        payload["hoursLeft"] = json!(hours);
+    }
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        "buyer",
+        buyer,
+        kind,
+        "token_balance",
+        buyer,
+        &format!("{kind}:{buyer}:{}", now.div_euclid(DAY_MS)),
+        payload,
+        &time(now)?,
+    )
+}
+
+fn key_notice_tx(c: &Connection, id: &str, key: &KeyLimit, now: i64) -> Result<()> {
+    let kind = match key.level {
+        KeyLevel::Low => "token_key_limit_low",
+        KeyLevel::Used => "token_key_limit_used",
+    };
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        "buyer",
+        &key.buyer,
+        kind,
+        "token_key",
+        id,
+        &format!("{kind}:{id}:{}:{}", key.period_start, key.limit),
+        json!({
+            "keyId": id,
+            "label": key.label,
+            "limitUnits": key.limit.to_string(),
+            "limitPeriod": key.period.name(),
+            "spentUnits": key.spent.to_string(),
+            "periodStart": key.period_start.to_string(),
+            "resetsAtMs": key.resets,
+        }),
+        &time(now)?,
+    )
+}
+
+/// Check one minute's candidates and queue at most the highest current notice
+/// for each balance or key. Returns the settlement cursor to commit in memory
+/// only after the database transaction commits.
+pub(crate) fn scan_tx(
+    c: &Connection,
+    cursor: i64,
+    rejected: Vec<(String, String)>,
+    now: i64,
+) -> Result<i64> {
+    let mut candidates: BTreeSet<(String, String)> = rejected.into_iter().collect();
+    {
+        let mut stmt = c.prepare(
+            "SELECT DISTINCT buyer,key_id FROM token_market_orders WHERE settlement_seq>?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cursor], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<crate::db::Result<Vec<_>>>()?;
+        candidates.extend(rows);
+    }
+    let next: i64 = c.query_row(
+        "SELECT coalesce(max(settlement_seq),?1) FROM token_market_orders WHERE settlement_seq>?1",
+        params![cursor],
+        |r| r.get(0),
+    )?;
+    let mut by_buyer: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (buyer, key) in candidates {
+        by_buyer.entry(buyer).or_default().insert(key);
+    }
+    for (buyer, keys) in by_buyer {
+        let balance = balance_tx(c, &buyer, now)?;
+        match balance.level {
+            BalanceLevel::Out => {
+                balance_notice_tx(c, &buyer, "token_balance_out", &balance, now)?;
+                continue;
+            }
+            BalanceLevel::Low => {
+                balance_notice_tx(c, &buyer, "token_balance_low", &balance, now)?;
+            }
+            BalanceLevel::Ok | BalanceLevel::Busy => {}
+        }
+        for id in keys {
+            if id == "web" {
+                continue;
+            }
+            if let Some(key) = key_tx(c, &id, now)? {
+                key_notice_tx(c, &id, &key, now)?;
+            }
+        }
+    }
+    Ok(next)
+}
+
+pub(crate) fn suggested_topup_dollars(available: i64, per_day: i64) -> i64 {
+    let needed = i128::from(per_day) * 7 - i128::from(available);
+    let dollars = if needed <= 0 {
+        1
+    } else {
+        (needed + i128::from(DOLLAR_UNITS) - 1) / i128::from(DOLLAR_UNITS)
+    };
+    dollars.clamp(1, 1_000) as i64
+}
+
+pub(crate) fn units_usd(units: i64) -> String {
+    let sign = if units < 0 { "-" } else { "" };
+    let n = i128::from(units).abs();
+    let dollars = n / i128::from(DOLLAR_UNITS);
+    let micros = (n % i128::from(DOLLAR_UNITS)) * 1_000_000 / i128::from(DOLLAR_UNITS);
+    let fraction = format!("{micros:06}");
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.len() <= 2 {
+        format!("{sign}${dollars}.{:0<2}", fraction)
+    } else {
+        format!("{sign}${dollars}.{fraction}")
+    }
+}
+
+fn dashboard(state: &ServerState) -> Option<String> {
+    let url = reqwest::Url::parse(&state.config.web_origin()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn action_url(state: &ServerState, path: &str) -> (String, bool) {
+    if let Some(base) = dashboard(state) {
+        (format!("{base}{path}"), true)
+    } else {
+        (path.to_owned(), false)
+    }
+}
+
+fn reset_text(ms: i64) -> Option<String> {
+    DateTime::from_timestamp_millis(ms).map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
+pub(super) fn balance_error_message(url: &str, absolute: bool) -> String {
+    if absolute {
+        format!(
+            "Token Market requests are stopped: the wallet has less than $0.10 available. Top up at {url} and retry; the API key stays the same."
+        )
+    } else {
+        "Token Market requests are stopped: the wallet has less than $0.10 available. Top up in the wallet and retry; the API key stays the same.".into()
+    }
+}
+
+pub(super) fn key_error_message(
+    period: &str,
+    limit: i64,
+    spent: i64,
+    resets_ms: Option<i64>,
+    url: &str,
+    absolute: bool,
+) -> String {
+    let remaining = limit.saturating_sub(spent);
+    let limit_text = units_usd(limit);
+    let state_text = if remaining > 0 && remaining < billing::MINIMUM {
+        format!("has less than $0.10 left of its {limit_text} {period} limit")
+    } else if remaining >= billing::MINIMUM {
+        format!("does not have enough of its {limit_text} {period} limit left for this request")
+    } else {
+        format!("has reached its {limit_text} {period} limit")
+    };
+    let mut text = format!("This API key {state_text}.");
+    if let Some(resume) = resets_ms.and_then(reset_text) {
+        text.push_str(&format!(" Requests resume {resume}."));
+    }
+    let action = if period == "total" {
+        if absolute {
+            format!(" Raise the limit at {url} to continue.")
+        } else {
+            " Raise the limit in API keys to continue.".into()
+        }
+    } else if absolute {
+        format!(" Raise the limit at {url}")
+    } else {
+        " Raise the limit in API keys".into()
+    };
+    text.push_str(&action);
+    text
+}
+
+/// Add the next step to the two pre-admission payment refusals. Status, code
+/// and every pre-existing detail field are left untouched.
+pub(super) fn request_error(state: &ServerState, error: AppError) -> AppError {
+    let AppError::Coded {
+        status,
+        code,
+        message,
+        mut details,
+    } = error
+    else {
+        return error;
+    };
+    match code {
+        "token_market_balance_low" => {
+            let (url, absolute) = action_url(state, "/account/wallet/");
+            details["topupUrl"] = json!(url);
+            let message = balance_error_message(&url, absolute);
+            AppError::Coded {
+                status,
+                code,
+                message,
+                details,
+            }
+        }
+        "token_market_key_limit" => {
+            let period = match details["limitPeriod"].as_str() {
+                Some("day") => "daily",
+                Some("month") => "monthly",
+                _ => "total",
+            };
+            let limit = details["limitUnits"]
+                .as_str()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or_default();
+            let spent = details["spentUnits"]
+                .as_str()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or_default();
+            let (url, absolute) = action_url(state, "/token-market/?view=keys");
+            details["manageUrl"] = json!(url);
+            let resets_ms = details["resetsAtMs"].as_i64();
+            let text = key_error_message(period, limit, spent, resets_ms, &url, absolute);
+            AppError::Coded {
+                status,
+                code,
+                message: text,
+                details,
+            }
+        }
+        _ => AppError::Coded {
+            status,
+            code,
+            message,
+            details,
+        },
+    }
+}
+
+pub(crate) async fn me(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    let u = control::reader(&state, &h, false).await?;
+    let c = state.store.conn.lock().await;
+    let balance = balance_tx(&c, &u.user_id, now())?;
+    Ok(Json(json!({
+        "level": balance.level.as_str(),
+        "availableUnits": balance.available.to_string(),
+        "perDayUnits": balance.per_day.to_string(),
+        "hoursLeft": balance_hours(&balance),
+    })))
+}
+
+pub(crate) fn notice_balance_current_tx(
+    c: &Connection,
+    buyer: &str,
+    kind: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let expected = match kind {
+        "token_balance_low" => BalanceLevel::Low,
+        "token_balance_out" => BalanceLevel::Out,
+        _ => return Ok(false),
+    };
+    Ok(balance_tx(c, buyer, now_ms)?.level == expected)
+}
+
+pub(crate) fn notice_key_current_tx(
+    c: &Connection,
+    item_kind: &str,
+    id: &str,
+    limit_units: Option<&str>,
+    period_start: Option<&str>,
+    now_ms: i64,
+) -> Result<bool> {
+    let expected = match item_kind {
+        "token_key_limit_low" => KeyLevel::Low,
+        "token_key_limit_used" => KeyLevel::Used,
+        _ => return Ok(false),
+    };
+    let (Some(limit_units), Some(period_start)) = (limit_units, period_start) else {
+        return Ok(false);
+    };
+    let (Ok(limit_units), Ok(period_start)) =
+        (limit_units.parse::<i64>(), period_start.parse::<i64>())
+    else {
+        return Ok(false);
+    };
+    let Some(key) = key_tx(c, id, now_ms)? else {
+        return Ok(false);
+    };
+    Ok(key.level == expected && key.limit == limit_units && key.period_start == period_start)
+}

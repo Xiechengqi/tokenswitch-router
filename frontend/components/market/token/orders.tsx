@@ -47,6 +47,7 @@ import {
   useWords,
   type KeyInfo,
   type Ledger,
+  type Spend,
   type Order,
   type SchedulingStats,
 } from "./common";
@@ -118,6 +119,7 @@ export function Orders({
   mode,
   back,
   keyId,
+  spend,
   receipt,
   dismissReceipt,
   version,
@@ -125,6 +127,7 @@ export function Orders({
 }: {
   /** Show one API key's orders first. */
   keyId: string;
+  spend?: Spend;
   receipt: string;
   dismissReceipt: () => void;
   version: number;
@@ -247,9 +250,11 @@ export function Orders({
           )}
         </Alert>
       ) : null}
-      {data?.wallet && BigInt(data.wallet.availableUnits) < 864000n ? (
+      {!seller && !admin && (spend && spend.level !== "ok" ? (
+        <LowBalance view="usage" spend={spend} />
+      ) : !spend && data?.wallet && BigInt(data.wallet.availableUnits) < 864000n ? (
         <LowBalance view="usage" shortfall={(864000n - BigInt(data.wallet.availableUnits)).toString()} />
-      ) : null}
+      ) : null)}
       {data ? (
         <>
           <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">

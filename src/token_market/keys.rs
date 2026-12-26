@@ -17,14 +17,14 @@ const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Period {
+pub(crate) enum Period {
     Day,
     Month,
     Total,
 }
 
 impl Period {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Day => "day",
             Self::Month => "month",
@@ -32,7 +32,7 @@ impl Period {
         }
     }
     /// The UTC days that count now: the first one, and the first that will not.
-    fn window(self, now: i64) -> (i64, Option<i64>) {
+    pub(super) fn window(self, now: i64) -> (i64, Option<i64>) {
         let today = now / DAY_MS;
         match self {
             Self::Day => (today, Some(today + 1)),
@@ -242,7 +242,7 @@ pub(super) fn usable_tx(c: &Connection, id: &str, now: i64) -> Result<Rules> {
 }
 
 /// Charges settled in the current period, without refunds.
-fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
+pub(super) fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
     Ok(c.query_row(
         "SELECT coalesce(sum(gross),0) FROM token_market_daily
         WHERE audience='key' AND subject=?1 AND settlement_day>=?2",
@@ -292,13 +292,13 @@ pub(super) fn admit_tx(
     };
     let (since, until) = rules.limit_period.window(now);
     let spent = spent_tx(c, id, since)?;
-    if spent.saturating_add(reserve) > limit {
+    if spend::over_limit(spent, reserve, limit) {
         return Err(refused(
             StatusCode::PAYMENT_REQUIRED,
             "token_market_key_limit",
             "This request does not fit in what is left of the API key's spending limit",
             json!({"limitUnits":limit.to_string(),"spentUnits":spent.to_string(),
-                "resetsAtMs":until.map(|d|d*DAY_MS)}),
+                "limitPeriod":rules.limit_period.name(),"resetsAtMs":until.map(|d|d*DAY_MS)}),
         ));
     }
     if spent
@@ -375,7 +375,7 @@ pub(super) fn rows(c: &Connection, buyer: &str, now: i64) -> Result<Vec<Value>> 
                 "paused"
             } else if r
                 .limit_units
-                .is_some_and(|limit| spent.saturating_add(billing::MINIMUM) > limit)
+                .is_some_and(|limit| spend::over_limit(spent, billing::MINIMUM, limit))
             {
                 "exhausted"
             } else {

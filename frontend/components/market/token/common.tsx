@@ -6,12 +6,13 @@ import { Check, ChevronRight, Copy, Eye, EyeOff, TriangleAlert } from "lucide-re
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { authFetch, readAuthState } from "@/lib/auth";
-import { formatWalletUnits, roundWalletUnits, walletTopupHref } from "@/lib/market-wallet-money";
+import { formatWalletUnits, roundWalletUnits, suggestedTokenTopupUnits, walletTopupHref } from "@/lib/market-wallet-money";
 import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import type { OfferStatus } from "./model-groups";
 import { rate, type EstimateMix } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
+import { lowRunwayText } from "./spend-copy";
 export { providerName } from "./suppliers";
 
 export type Words = (zh: string, en: string) => string;
@@ -134,6 +135,12 @@ export type Supply = {
   grantRevision: number;
   policy?: ShareUserPolicy;
   passthrough: boolean;
+};
+export type Spend = {
+  level: "ok" | "low" | "busy" | "out";
+  availableUnits: string;
+  perDayUnits: string;
+  hoursLeft: number | null;
 };
 export type KeyState = "active" | "paused" | "expired" | "exhausted" | "invalid";
 /** Suppliers a key may buy from, each with its models. `null` in place of a
@@ -697,23 +704,52 @@ export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: bool
 export const suppliersOf = (rows: { supplier: string }[]) => [...new Set(rows.map((r) => r.supplier))];
 export function LowBalance({
   view = "catalog",
+  spend,
   shortfall = "864000",
 }: {
   view?: "catalog" | "keys" | "usage";
+  spend?: Spend;
   shortfall?: string;
 }) {
   const w = useWords();
+  const amount = spend ? suggestedTokenTopupUnits(spend.availableUnits, spend.perDayUnits) : shortfall;
+  const href = walletTopupHref(amount, "/token-market/?view=" + view);
+  const topupLink = (label: string) => (
+    <a className="whitespace-nowrap underline" href={href}>
+      {label}
+    </a>
+  );
+  const topup = topupLink(w("充值", "Top up"));
+  let text: React.ReactNode;
+  if (spend?.level === "out" && BigInt(spend.perDayUnits) > 0n) {
+    text = w(
+      "余额不足 $0.10，Token 请求正在被拒绝。充值后自动恢复，Key 不用换。",
+      "Balance is below $0.10, so Token requests are being refused. Top up to recover automatically; you do not need a new key.",
+    );
+  } else if (spend?.level === "low") {
+    const { duration } = lowRunwayText(w, spend);
+    text = w(
+      `余额 ${money2(spend.availableUnits)}，按近 7 天最高日用量${duration}。`,
+      `Balance is ${money2(spend.availableUnits)}; at your highest daily use in the last 7 days it lasts ${duration}.`,
+    );
+  } else {
+    return (
+      <Alert status="warning">
+        <span className="text-sm leading-5">
+          {w(
+            "可用余额低于 $0.10，余款保留。请等待在途订单结算或",
+            "Less than $0.10 available. Wait for pending orders to settle or ",
+          )}
+          {topupLink(w("充值", "top up"))}
+          {w("。", ".")}
+        </span>
+      </Alert>
+    );
+  }
   return (
-    <Alert status="warning">
+    <Alert status={spend?.level === "out" ? "danger" : "warning"}>
       <span className="text-sm leading-5">
-        {w(
-          "可用余额低于 $0.10，余款保留。请等待在途订单结算或",
-          "Less than $0.10 available. Wait for pending orders to settle or ",
-        )}
-        <a className="whitespace-nowrap underline" href={walletTopupHref(shortfall, "/token-market/?view=" + view)}>
-          {w("充值", "top up")}
-        </a>
-        {w("。", ".")}
+        {text} {topup}
       </span>
     </Alert>
   );

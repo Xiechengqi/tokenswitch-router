@@ -1065,3 +1065,39 @@ async fn mocked_email_transport_preserves_body_and_key_after_rate_limit_and_save
     );
     server.abort();
 }
+
+#[test]
+fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
+    for (kind, button, path) in [
+        ("token_balance_low", "Top up", "/account/wallet/?amount="),
+        ("token_balance_out", "Top up", "/account/wallet/?amount="),
+        (
+            "token_key_limit_low",
+            "Review key",
+            "/token-market/?view=keys&amp;edit=key%2Fsecret",
+        ),
+        (
+            "token_key_limit_used",
+            "Review key",
+            "/token-market/?view=keys&amp;edit=key%2Fsecret",
+        ),
+    ] {
+        let i = item(
+            kind,
+            json!({
+                "keyId":"key/secret","label":"买家私有名字",
+                "buyerEmail":"buyer@example.test","availableUnits":"1",
+                "limitPeriod":"monthly","resetsAtMs":1800000000000i64,
+                "link":"https://evil.example/phish"
+            }),
+        );
+        let (subject, html, text) =
+            render_email(&i, "https://router.example/base/?ignored=1#fragment");
+        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
+        assert!(html.contains(button) && text.contains(button));
+        assert!(html.contains(&("https://router.example".to_owned() + path)));
+        assert!(!html.contains("evil.example") && !text.contains("evil.example"));
+        assert!(!html.contains("buyer@example.test") && !text.contains("buyer@example.test"));
+        assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
+    }
+}

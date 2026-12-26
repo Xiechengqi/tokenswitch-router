@@ -652,18 +652,28 @@ async fn execute(
             }
             _ => {}
         }
-        if let Err(e) = &result
-            && let Some(reason @ ("model_temporarily_unavailable" | "token_market_price_limit")) =
+        if let Err(e) = &result {
+            if matches!(
+                e.code(),
+                Some("token_market_balance_low" | "token_market_key_limit")
+            ) {
+                state.store.token_market_rejections.record(&b.uid, &b.key);
+            }
+            if let Some(reason @ ("model_temporarily_unavailable" | "token_market_price_limit")) =
                 e.code()
-        {
-            let c = state.store.conn.lock().await;
-            if let Err(err)=c.execute("INSERT INTO token_market_refusals(minute,model,reason)
-                VALUES(?1,?2,?3) ON CONFLICT(minute,model,reason) DO UPDATE SET requests=requests+1",
-                params![now()/60000,model,reason]){
-                tracing::warn!(error=%err,"market refusal counter unavailable");
+            {
+                let c = state.store.conn.lock().await;
+                if let Err(err)=c.execute("INSERT INTO token_market_refusals(minute,model,reason)
+                    VALUES(?1,?2,?3) ON CONFLICT(minute,model,reason) DO UPDATE SET requests=requests+1",
+                    params![now()/60000,model,reason]){
+                    tracing::warn!(error=%err,"market refusal counter unavailable");
+                }
             }
         }
-        break result?;
+        break match result {
+            Ok(response) => response,
+            Err(error) => return Err(spend::request_error(&state, error)),
+        };
     };
     let (a, secret, scope) = match admitted {
         Admission::Replay(v) => {

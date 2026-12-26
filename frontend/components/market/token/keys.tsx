@@ -9,12 +9,14 @@ import { InfoHint } from "@/components/common/info-hint";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { QuotaMeter, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
+import { replaceCurrentSearch } from "@/lib/url-search";
 import { apiIds } from "./endpoints";
 import { modelGroups, offerStatus } from "./model-groups";
 import { firstApi } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { useThirdPartyNote } from "./trial";
 import { allowsOffer, scopeTags, type ScopeTag } from "./pricing";
+import { keyExhaustedText } from "./spend-copy";
 import {
   api,
   CopyValue,
@@ -45,6 +47,7 @@ import {
   type KeyScope,
   type KeyState,
   type Model,
+  type Spend,
   type Words,
 } from "./common";
 
@@ -240,13 +243,15 @@ function OfferChanged() {
 
 export function Keys({
   catalog,
-  low,
+  warn,
+  spend,
   version,
   refresh,
   openUsage,
 }: {
   catalog: Catalog;
-  low: boolean;
+  warn: boolean;
+  spend?: Spend;
   version: number;
   refresh: () => void;
   openUsage: (id: string) => void;
@@ -258,6 +263,18 @@ export function Keys({
   // revision to values that were typed against the older one.
   const [editing, edit] = React.useState<KeyInfo | "new">();
   const [access, view] = React.useState<KeyAccess>();
+  const editTarget = React.useMemo(
+    () => new URLSearchParams(typeof window === "undefined" ? "" : window.location.search).get("edit") ?? "",
+    [],
+  );
+  const editHandled = React.useRef(false);
+  React.useEffect(() => {
+    if (!editTarget || editHandled.current || !keys.data) return;
+    editHandled.current = true;
+    replaceCurrentSearch((query) => query.delete("edit"));
+    const target = items.find((k) => k.id === editTarget);
+    if (target) edit(target);
+  }, [editTarget, items, keys.data]);
   const done = (issued?: KeyAccess) => {
     edit(undefined);
     view(issued);
@@ -284,7 +301,7 @@ export function Keys({
           </Button>
         </div>
       </div>
-      {low ? <LowBalance view="keys" /> : null}
+      {warn ? <LowBalance view="keys" spend={spend} /> : null}
       {items.length >= KEY_LIMIT && <Alert status="warning">{limitMessage(w)}</Alert>}
       {keys.error ? <Alert status="danger">{keys.error}</Alert> : null}
       {catalog.baseUrl ? (
@@ -311,6 +328,7 @@ export function Keys({
               k={k}
               nowMs={nowMs}
               catalog={catalog}
+              walletOut={spend?.level === "out"}
               show={() => view(k)}
               edit={() => edit(k)}
               usage={() => openUsage(k.id)}
@@ -541,6 +559,7 @@ function Row({
   k,
   nowMs,
   catalog,
+  walletOut,
   show,
   edit,
   usage,
@@ -548,6 +567,7 @@ function Row({
   k: KeyInfo;
   nowMs: number;
   catalog: Catalog;
+  walletOut?: boolean;
   show: () => void;
   edit: () => void;
   usage: () => void;
@@ -559,14 +579,14 @@ function Row({
   const used = share(spent);
   const allowed = k.scope ? scopeTags(k.scope, catalog, k.maxCoefficientPpm) : [];
   // Even the smallest dispatch reserves $0.10.
+  const remaining = limit === undefined ? 0n : limit - spent;
   const notice =
     k.state === "exhausted" && limit !== undefined
-      ? [
-          limit > spent && w("剩余不足 $0.10", "Less than $0.10 left"),
-          !k.resetsMs && w("提高额度后可继续使用", "Raise the limit to keep using it"),
-        ]
-          .filter(Boolean)
-          .join(" · ")
+      ? keyExhaustedText(
+          w,
+          remaining,
+          k.resetsMs && k.resetsMs > nowMs ? timeLeft(w, k.resetsMs - nowMs) : undefined,
+        )
       : "";
   return (
     <li className="grid min-w-0 gap-3 px-4 py-4 md:grid-cols-[minmax(9rem,1.1fr)_minmax(0,1fr)_minmax(12.5rem,1.2fr)_13rem] md:items-center lg:gap-x-6">
@@ -575,7 +595,9 @@ function Row({
           <h4 className="truncate text-sm font-semibold text-slate-900" title={k.label}>
             {k.label}
           </h4>
-          <StatusChip tone={TONES[k.state]}>{stateText(w, k.state)}</StatusChip>
+          <StatusChip tone={walletOut && k.state === "active" ? "warn" : TONES[k.state]}>
+            {walletOut && k.state === "active" ? w("余额不足", "Low balance") : stateText(w, k.state)}
+          </StatusChip>
         </div>
         <p className={muted}>
           <code>…{k.suffix}</code> ·{" "}

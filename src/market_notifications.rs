@@ -414,6 +414,30 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_en: "Earnings released",
         subject_zh: "收入已解冻",
     },
+    NotificationKind {
+        kind: "token_balance_low",
+        mandatory: false,
+        subject_en: "Token Market balance is running low",
+        subject_zh: "Token 余额快用完",
+    },
+    NotificationKind {
+        kind: "token_balance_out",
+        mandatory: false,
+        subject_en: "Token Market requests stopped: balance used up",
+        subject_zh: "余额不足，Token 请求已停止",
+    },
+    NotificationKind {
+        kind: "token_key_limit_low",
+        mandatory: false,
+        subject_en: "API key limit is almost reached",
+        subject_zh: "API Key 额度快用完",
+    },
+    NotificationKind {
+        kind: "token_key_limit_used",
+        mandatory: false,
+        subject_en: "API key limit is reached",
+        subject_zh: "API Key 额度已用完",
+    },
 ];
 
 pub(crate) fn kind(kind: &str) -> Option<&'static NotificationKind> {
@@ -913,6 +937,96 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if item.event_kind.starts_with("token_balance_") {
+        let available_units = item.payload["availableUnits"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<i64>()
+            .unwrap_or(0);
+        let available = crate::token_market::spend::units_usd(available_units);
+        let per_day = item.payload["perDayUnits"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<i64>()
+            .unwrap_or(0);
+        let dollars = crate::token_market::spend::suggested_topup_dollars(available_units, per_day);
+        let link = format!(
+            "{}/account/wallet/?amount={}.00&returnTo=%2Ftoken-market%2F%3Fview%3Dkeys",
+            dashboard.trim_end_matches('/'),
+            dollars
+        );
+        let low = item.event_kind == "token_balance_low";
+        let zh = if low {
+            format!("余额 {available}，按最近用量撑不到一天。用完后新请求会被拒绝。")
+        } else {
+            "余额不足 $0.10，新请求正在被拒绝。充值后自动恢复，Key 不用换。".to_owned()
+        };
+        let en = if low {
+            format!(
+                "Balance {available} may run out within a day; new requests are refused when it is gone."
+            )
+        } else {
+            concat!(
+                "Balance is below $0.10; new requests are being refused. ",
+                "Top up to recover automatically; the API key stays the same."
+            )
+            .to_owned()
+        };
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!(
+                "{zh}
+{en}
+
+{link}"
+            ),
+        );
+    }
+    if item.event_kind.starts_with("token_key_limit_") {
+        let label = item.payload["label"].as_str().unwrap_or("API key");
+        let limit = item.payload["limitUnits"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<i64>()
+            .map(crate::token_market::spend::units_usd)
+            .unwrap_or_default();
+        let id = item.payload["keyId"].as_str().unwrap_or_default();
+        let low = item.event_kind == "token_key_limit_low";
+        let zh = if low {
+            format!("{label} 已用到上限 {limit} 的 80%，用完后新请求会被拒绝。可以提高额度。")
+        } else {
+            format!("{label} 已用完上限 {limit}，新请求正在被拒绝。提高额度可马上恢复。")
+        };
+        let en = if low {
+            format!(
+                concat!(
+                    "{label} has used 80% of its {limit} limit; new requests will be refused ",
+                    "when it is gone. You can raise the limit."
+                ),
+                label = label,
+                limit = limit
+            )
+        } else {
+            format!(
+                concat!(
+                    "{label} has used up its {limit} limit; new requests are being refused. ",
+                    "Raise the limit to resume immediately."
+                ),
+                label = label,
+                limit = limit
+            )
+        };
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!(
+                "{zh}
+{en}
+
+{}/token-market/?view=keys&edit={id}",
+                dashboard.trim_end_matches('/')
+            ),
+        );
+    }
     if matches!(
         item.event_kind.as_str(),
         "share_daily_quota_low" | "share_daily_quota_used"
@@ -1342,6 +1456,33 @@ mod tests {
         assert_eq!(feed.unread, 1);
         assert_eq!(feed.items[0].event_kind, "topup_credited");
         assert!(feed_tx(&conn, "buyer-2", None).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn token_balance_telegram_copy_distinguishes_low_from_out() {
+        let item = |kind: &str| Claimed {
+            id: "notice".into(),
+            recipient_user_id: "buyer".into(),
+            event_kind: kind.into(),
+            payload: json!({
+                "availableUnits":"17280000",
+                "perDayUnits":"8640000",
+                "hoursLeft":12
+            }),
+            mandatory: false,
+            attempts: 0,
+        };
+        let (_, low) = render(&item("token_balance_low"), "https://router.example");
+        let (_, out) = render(&item("token_balance_out"), "https://router.example");
+        assert!(low.contains("按最近用量撑不到一天。用完后新请求会被拒绝。"));
+        assert!(
+            low.contains("may run out within a day; new requests are refused when it is gone.")
+        );
+        assert!(!low.contains("新请求正在被拒绝"));
+        assert!(!low.contains("being refused"));
+        assert!(out.contains("余额不足 $0.10，新请求正在被拒绝。充值后自动恢复，Key 不用换。"));
+        assert!(out.contains("new requests are being refused"));
+        assert_ne!(low, out);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { workspaceHref } from "./client-workspace";
 import { financeDeskHref } from "@/lib/finance-navigation";
+import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
@@ -83,6 +84,12 @@ export function notificationHref(item: UserNotification): string {
       ? `/client-market/?focus=${encodeURIComponent(targetId)}`
       : `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
   }
+  if (item.objectKind === "token_balance") {
+    const available = typeof item.payload.availableUnits === "string" ? item.payload.availableUnits : "0";
+    const perDay = typeof item.payload.perDayUnits === "string" ? item.payload.perDayUnits : "0";
+    return walletTopupHref(suggestedTokenTopupUnits(available, perDay), "/token-market/?view=keys");
+  }
+  if (item.objectKind === "token_key") return `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}`;
   if (item.eventKind === "market_alert_matched") {
     const market = typeof item.payload.market === "string" ? item.payload.market : "";
     const criteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)

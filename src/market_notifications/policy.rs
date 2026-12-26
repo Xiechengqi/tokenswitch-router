@@ -8,6 +8,28 @@ pub(super) fn notice_current_tx(
     time: &str,
 ) -> Result<bool, AppError> {
     let field = |key: &str| item.payload.get(key).and_then(Value::as_str);
+    if item.event_kind.starts_with("token_balance_") {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid token balance notice time".into()))?;
+        return crate::token_market::spend::notice_balance_current_tx(
+            conn,
+            &item.recipient_user_id,
+            &item.event_kind,
+            at.timestamp_millis(),
+        );
+    }
+    if item.event_kind.starts_with("token_key_limit_") {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid token key notice time".into()))?;
+        return crate::token_market::spend::notice_key_current_tx(
+            conn,
+            &item.event_kind,
+            field("keyId").unwrap_or(""),
+            field("limitUnits"),
+            field("periodStart"),
+            at.timestamp_millis(),
+        );
+    }
     match item.event_kind.as_str() {
         "service_status_summary" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_notification_service_digests
             WHERE user_id=?1 AND queued_version=?2)",

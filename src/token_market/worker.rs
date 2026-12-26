@@ -171,6 +171,22 @@ pub(super) fn health_signals(
         })
         .collect()
 }
+
+async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<()> {
+    let rejected = state.store.token_market_rejections.drain();
+    let c = state.store.conn.lock().await;
+    let next = atomic(&c, |c| {
+        let ts = now();
+        let start = match cursor {
+            Some(start) => *start,
+            None => spend::initial_cursor_tx(c, ts)?,
+        };
+        spend::scan_tx(c, start, rejected, ts)
+    })?;
+    *cursor = Some(next);
+    Ok(())
+}
+
 async fn maintain(state: &ServerState) -> Result<()> {
     // Slow tunnel snapshots must not delay payouts, order timeouts or
     // reminders. No connection guard is held while awaiting a snapshot.
@@ -284,8 +300,12 @@ pub(crate) fn start(state: ServerState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut spend_cursor = None;
         loop {
             interval.tick().await;
+            if let Err(e) = spend_notices(&metrics, &mut spend_cursor).await {
+                tracing::warn!(error=%e,"token spending notice scan failed");
+            }
             if let Err(e) = metrics.metrics.prune_routes(now()).await {
                 tracing::warn!(error=%e,"market route history was not pruned");
             }

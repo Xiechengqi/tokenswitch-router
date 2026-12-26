@@ -147,20 +147,19 @@ pub(super) fn begin_with_ceiling_tx(
         initial_cap.into_iter().chain(live).min()
     };
     require_buyer_tx(c, p.buyer)?;
-    let snapshot = wallet::wallet_snapshot_tx(c, p.buyer)?;
-    if snapshot.available_units < MINIMUM {
-        let busy=snapshot.posted_units>=MINIMUM && c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL)",params![p.buyer],|r|r.get::<_,bool>(0))?;
-        if busy {
-            return Err(AppError::RateLimited {
-                message: "Balance reserved for in-flight orders".into(),
-                retry_after_secs: 1,
-            });
-        }
+    let (balance, available_units) = spend::admission_level_tx(c, p.buyer)?;
+    if balance == spend::BalanceLevel::Busy {
+        return Err(AppError::RateLimited {
+            message: "Balance reserved for in-flight orders".into(),
+            retry_after_secs: 1,
+        });
+    }
+    if balance == spend::BalanceLevel::Out {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::PAYMENT_REQUIRED,
             code: "token_market_balance_low",
             message: "Token Market requires at least $0.10 in available balance".into(),
-            details: json!({"minimumUnits":MINIMUM,"availableUnits":snapshot.available_units}),
+            details: json!({"minimumUnits":MINIMUM,"availableUnits":available_units}),
         });
     }
     let id = format!("tm_{}", Uuid::new_v4().simple());

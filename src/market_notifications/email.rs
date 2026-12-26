@@ -102,6 +102,28 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind.starts_with("token_balance_") {
+        url.set_path("/account/wallet/");
+        let available = field(&item.payload, "availableUnits")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let per_day = field(&item.payload, "perDayUnits")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let dollars = crate::token_market::spend::suggested_topup_dollars(available, per_day);
+        url.query_pairs_mut()
+            .append_pair("amount", &format!("{dollars}.00"))
+            .append_pair("returnTo", "/token-market/?view=keys");
+        return Some(url.to_string());
+    }
+    if item.event_kind.starts_with("token_key_limit_") {
+        url.set_path("/token-market/");
+        url.query_pairs_mut().append_pair("view", "keys");
+        if let Some(id) = field(&item.payload, "keyId") {
+            url.query_pairs_mut().append_pair("edit", id);
+        }
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("token_") {
         url.set_path("/token-market/");
         url.query_pairs_mut().append_pair(
@@ -293,6 +315,22 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             } else {
                 "The Client rental has ended. The amount shown is the total unused rent returned as platform credit for this termination, not a new top-up or an external cash refund. Open the termination record to review the settlement."
             },
+        ),
+        "token_balance_low" => (
+            "Token Market balance is running low",
+            "At your highest recent daily Token Market usage, your available balance may run out in less than one day. Top up to keep requests running.",
+        ),
+        "token_balance_out" => (
+            "Token Market requests stopped",
+            "Your available balance is below the minimum needed to start a Token Market request, so new requests are being refused. Top up and retry; your API key stays the same.",
+        ),
+        "token_key_limit_low" => (
+            "API key limit is almost reached",
+            "One of your Token Market API keys has used at least 80% of its spending limit. Raise the limit if you want uninterrupted access.",
+        ),
+        "token_key_limit_used" => (
+            "API key limit reached",
+            "One of your Token Market API keys cannot accept new requests because its spending limit has been reached. Raise the limit to continue immediately; keys with a reset period also resume when that period resets.",
         ),
         "topup_credited" => (
             "Top-up credited",
@@ -601,6 +639,47 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             ));
         }
     }
+    if item.event_kind.starts_with("token_key_limit_") {
+        if let Some(label) = field(p, "label") {
+            rows.push(("API key", label.into()));
+        }
+        for (key, label) in [("limitUnits", "Limit"), ("spentUnits", "Used")] {
+            if let Some(value) = field(p, key).and_then(|raw| amount(&json!({"amountUnits":raw}))) {
+                rows.push((label, value));
+            }
+        }
+        if let Some(period) = field(p, "limitPeriod") {
+            rows.push(("Limit period", period.into()));
+        }
+        if let Some(ms) = p.get("resetsAtMs").and_then(Value::as_i64)
+            && let Some(at) = DateTime::from_timestamp_millis(ms)
+        {
+            rows.push((
+                "Requests resume",
+                at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            ));
+        }
+    }
+    if item.event_kind.starts_with("token_balance_") {
+        for (key, label) in [
+            ("availableUnits", "Available balance"),
+            ("perDayUnits", "Highest recent daily use"),
+        ] {
+            if let Some(value) = field(p, key).and_then(|raw| amount(&json!({"amountUnits":raw}))) {
+                rows.push((label, value));
+            }
+        }
+        if let Some(hours) = p.get("hoursLeft").and_then(Value::as_i64) {
+            rows.push((
+                "Estimated time left",
+                if hours < 1 {
+                    "Less than 1 hour".into()
+                } else {
+                    format!("About {hours} hours")
+                },
+            ));
+        }
+    }
     if let Some(name) = field(p, "serviceName") {
         rows.push(("Service name", name.chars().take(160).collect()));
     }
@@ -836,6 +915,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let url = destination(item, dashboard);
     let cta = if item.event_kind.starts_with("market_access_") {
         "View request"
+    } else if item.event_kind.starts_with("token_key_limit_") {
+        "Review key"
+    } else if item.event_kind.starts_with("token_balance_") {
+        "Top up"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
     } else if matches!(

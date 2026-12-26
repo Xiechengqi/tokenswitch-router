@@ -169,6 +169,16 @@ export function safeMarketReturnPath(raw: string | null): string | null {
 export const MIN_TOPUP_MINOR = 100;
 export const MAX_TOPUP_MINOR = 100_000;
 
+/** Seven peak days of Token use as a top-up suggestion, in ledger units. */
+export function suggestedTokenTopupUnits(availableUnits: string, perDayUnits: string): string {
+  const dollar = 8_640_000n;
+  const parse = (raw: string) => (/^-?\d+$/.test(raw) ? BigInt(raw) : 0n);
+  const needed = parse(perDayUnits) * 7n - parse(availableUnits);
+  const rounded = needed <= 0n ? dollar : ((needed + dollar - 1n) / dollar) * dollar;
+  const capped = rounded > dollar * 1000n ? dollar * 1000n : rounded;
+  return (capped < dollar ? dollar : capped).toString();
+}
+
 /** A shortfall in ledger units, rounded up to whole cents. */
 export function shortfallMinor(shortfallUnits: string): number {
   const shortfall = BigInt(shortfallUnits);

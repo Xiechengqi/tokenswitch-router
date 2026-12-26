@@ -28,6 +28,7 @@ mod request;
 mod review;
 pub(crate) mod schedule;
 mod scheduler;
+pub(crate) mod spend;
 mod supply;
 
 pub(crate) use estimates::EstimateBook;
@@ -88,6 +89,8 @@ fn unavailable_until(until: Option<i64>, ts: i64) -> AppError {
     err
 }
 
+#[cfg(test)]
+mod spend_tests;
 #[cfg(test)]
 mod tests;
 

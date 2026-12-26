@@ -17,10 +17,12 @@ import {
   useWords,
   type Ledger,
   type Model,
+  type Spend,
 } from "./common";
 import { sampleRequest } from "./endpoints";
 import { offerStatus } from "./model-groups";
 import { readPreview } from "./preview";
+import { spendShowsBalanceWarning } from "./spend-copy";
 
 export function useThirdPartyNote() {
   return useWords()(
@@ -121,6 +123,7 @@ export function TrialPane({
   open,
   user,
   low,
+  spend,
   prompt,
   setPrompt,
   intent,
@@ -135,6 +138,7 @@ export function TrialPane({
   /** Undefined for a visitor. */
   user?: string;
   low: boolean;
+  spend?: Spend;
   prompt: string;
   setPrompt: (text: string) => void;
   intent: string;
@@ -248,7 +252,7 @@ export function TrialPane({
       ) : (
         <>
           <ThirdPartyRisk />
-          {low && !busy && !finished ? <LowBalance /> : null}
+          {spendShowsBalanceWarning(spend) && !busy && !finished ? <LowBalance spend={spend} /> : null}
           <textarea
             className={field + " min-h-28 py-2 leading-6"}
             value={prompt}

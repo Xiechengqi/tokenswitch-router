@@ -1073,6 +1073,7 @@ pub struct AppStore {
     pub(crate) market_guide: Arc<Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
+    pub(crate) token_market_rejections: Arc<crate::token_market::spend::Rejections>,
     metrics_enabled: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     client_web_sessions: Arc<Mutex<client_web_sessions::WindowSessions>>,
@@ -1936,6 +1937,7 @@ impl AppStore {
         Ok(Self {
             market_email: Arc::new(crate::token_market::email(&config.tunnel_domain)),
             token_market_keys: crate::token_market::KeyVault::load(&conn, &config.data_dir)?,
+            token_market_rejections: Arc::default(),
             metrics_enabled: config.metrics.enabled,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),
@@ -2216,6 +2218,7 @@ impl AppStore {
         Ok(Self {
             market_email: Arc::new("token@localhost".into()),
             token_market_keys: crate::token_market::KeyVault::for_test(),
+            token_market_rejections: Arc::default(),
             metrics_enabled: true,
             conn: Arc::new(Mutex::new(conn)),
             client_web_sessions: Arc::new(Mutex::new(Default::default())),

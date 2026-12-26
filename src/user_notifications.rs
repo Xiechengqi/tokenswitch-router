@@ -27,7 +27,8 @@ const VISIBLE: &str = "WITH visible AS (
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
-            'share_daily_quota_low', 'share_daily_quota_used'
+            'share_daily_quota_low', 'share_daily_quota_used',
+            'token_key_limit_low', 'token_key_limit_used'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
