@@ -1,0 +1,100 @@
+{
+  "status": {
+    "status": "ready",
+    "code": null,
+    "client_id": "site_38ee9062-4c8c-4e5c-93a4-60316a165772",
+    "site_id": "site_38ee9062-4c8c-4e5c-93a4-60316a165772",
+    "accepting_orders": true,
+    "notifications_enabled": true
+  },
+  "created": {
+    "order_id": "08780fc8-c972-463a-b14c-a6a5110181a2",
+    "merchant_order_no": "router-8f554b20c39944d697881447f7496245",
+    "requested_amount_cents": 7200,
+    "payable_amount_cents": 7200,
+    "received_amount_cents": null,
+    "currency": "CNY",
+    "product_name": "TokenSwitch 钱包充值",
+    "note": null,
+    "return_url": "https://router.example.com/account/wallet/?topup=0af70e7d-7d38-45fb-ab89-d389cb2724cd",
+    "checkout": {
+      "status": "OPEN",
+      "token": "pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "state_url": "https://pay.example.com/api/public/v1/checkouts/pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "checkout_url": "https://pay.example.com/checkout/pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "expires_at": "2026-12-26T08:36:25.185Z",
+      "closed_at": null
+    },
+    "payment": {
+      "status": "UNPAID",
+      "basis": "NONE",
+      "received_amount_cents": null
+    },
+    "refund": {
+      "status": "NONE"
+    },
+    "notification": {
+      "notify_url": "https://router.example.com/v1/payment-webhooks/perpay/pp01"
+    },
+    "created_at": "2026-12-26T08:31:25.185Z",
+    "updated_at": "2026-12-26T08:31:25.185Z",
+    "version": 1
+  },
+  "paid": {
+    "order_id": "08780fc8-c972-463a-b14c-a6a5110181a2",
+    "merchant_order_no": "router-8f554b20c39944d697881447f7496245",
+    "requested_amount_cents": 7200,
+    "payable_amount_cents": 7200,
+    "received_amount_cents": 7200,
+    "currency": "CNY",
+    "product_name": "TokenSwitch 钱包充值",
+    "note": null,
+    "return_url": "https://router.example.com/account/wallet/?topup=0af70e7d-7d38-45fb-ab89-d389cb2724cd",
+    "checkout": {
+      "status": "OPEN",
+      "token": "pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "state_url": "https://pay.example.com/api/public/v1/checkouts/pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "checkout_url": "https://pay.example.com/checkout/pct1_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "expires_at": "2026-12-26T08:36:25.185Z",
+      "closed_at": null
+    },
+    "payment": {
+      "status": "CONFIRMED",
+      "basis": "INFERRED",
+      "received_amount_cents": 7200
+    },
+    "refund": {
+      "status": "NONE"
+    },
+    "notification": {
+      "notify_url": "https://router.example.com/v1/payment-webhooks/perpay/pp01"
+    },
+    "created_at": "2026-12-26T08:31:25.185Z",
+    "updated_at": "2026-12-26T08:31:27.186Z",
+    "version": 2
+  },
+  "payload": {
+    "schema": "perpay:outbox-event:v2",
+    "event_id": "5eb394da-117d-4598-b0c9-86ec91377b1d",
+    "event_type": "PAYMENT_CONFIRMED",
+    "financial_operation_id": "7ae95077-7f91-4c98-8486-28e72dce09ee",
+    "order_id": "08780fc8-c972-463a-b14c-a6a5110181a2",
+    "merchant_order_no": "router-8f554b20c39944d697881447f7496245",
+    "product_name": "TokenSwitch 钱包充值",
+    "note": null,
+    "requested_amount_cents": 7200,
+    "payable_amount_cents": 7200,
+    "received_amount_cents": 7200,
+    "currency": "CNY",
+    "payment_status": "CONFIRMED",
+    "payment_basis": "INFERRED",
+    "refund_status": "NONE",
+    "event_details": {
+      "payment_match_id": "35febb7c-b3c1-4580-97bf-5d361e3b25f7",
+      "candidate_id": "81fc52b8-8312-4d43-948e-35ed1084abbe",
+      "evidence_type": "AMOUNT_INFERRED"
+    },
+    "order_version": 2,
+    "occurred_at": 1798273887186
+  }
+}

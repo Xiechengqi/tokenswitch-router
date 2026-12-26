@@ -6,7 +6,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WalletBadge, type WalletBadgeTone } from "@/components/market/wallet-primitives";
 import { messages, type MessageKey } from "@/lib/i18n";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
-import { formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { formatCnyFen, formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 
 export type LedgerFilter = "all" | "topup" | "transfer" | "voucher" | "market";
@@ -194,15 +194,17 @@ export function WalletLedger({
                 return (
                   <li key={order.id} className={ROW}>
                     <div className="grid min-w-0 flex-1 gap-0.5">
-                      <p className="text-sm font-semibold tabular-nums">{formatMinorUsd(order.creditAmountMinor ?? order.amountMinor)}</p>
-                      <p className="truncate text-xs text-muted-foreground">{date(order.createdAt)}{fee ? ` · ${fee}` : ""}</p>
+                      <p className="text-sm font-semibold tabular-nums">{formatMinorUsd(order.creditAmountMinor ?? order.amountMinor)}
+                        {order.perpay ? <span className="ml-2 text-xs text-muted-foreground">{t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) })}</span> : null}
+                      </p>
+                      <p className="truncate text-xs text-muted-foreground">{order.perpay?.receivedFen != null ? t("perpay.received", { amount: formatCnyFen(order.perpay.receivedFen) }) + " · " : ""}{date(order.createdAt)}{fee ? ` · ${fee}` : ""}</p>
                     </div>
                     {state === "awaiting_payment" && order.buyerView?.canPay !== false ? (
                       <a href={walletTopupCheckoutHref(order.id)} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center gap-1 text-sm font-semibold text-accent hover:underline focus-visible:outline-2 focus-visible:outline-ring">
                         {t("walletPage.continuePay")}<ArrowUpRight className="size-4" aria-hidden />
                       </a>
                     ) : null}
-                    <WalletBadge tone={STATE_TONE[state]}>{t(`walletPage.topupState.${state}`)}</WalletBadge>
+                    <WalletBadge tone={order.perpay?.review ? "warning" : STATE_TONE[state]}>{order.perpay?.review ? t("perpay.review") : t(`walletPage.topupState.${state}`)}</WalletBadge>
                   </li>
                 );
               })

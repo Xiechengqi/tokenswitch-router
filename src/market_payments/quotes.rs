@@ -27,6 +27,8 @@ pub(super) struct TopupQuote {
     pub pay_minor: i64,
     pub gateway_cost_minor: i64,
     pub expires_at: String,
+    #[serde(flatten)]
+    pub perpay: Option<perpay::Quote>,
 }
 
 pub(super) fn read_quote_tx(
@@ -34,7 +36,7 @@ pub(super) fn read_quote_tx(
     user: &str,
     id: &str,
 ) -> Result<TopupQuote, AppError> {
-    conn.query_row(
+    let mut quote=conn.query_row(
         "SELECT id, channel_id, token_id, channel_revision, channel_settings_version,
                 policy_version, credit_minor, fee_bps, fee_minor, pay_minor, gateway_cost_minor, expires_at
          FROM market_topup_quotes WHERE id = ?1 AND user_id = ?2",
@@ -43,10 +45,12 @@ pub(super) fn read_quote_tx(
             channel_revision: row.get(3)?, channel_settings_version: row.get(4)?,
             policy_version: row.get(5)?, credit_minor: row.get(6)?, fee_bps: row.get(7)?,
             fee_minor: row.get(8)?, pay_minor: row.get(9)?, gateway_cost_minor: row.get(10)?,
-            expires_at: row.get(11)?,
+            expires_at: row.get(11)?,perpay:None,
         }),
     ).optional().map_err(db_error("read top-up quote"))?
-        .ok_or_else(stale_quote)
+        .ok_or_else(stale_quote)?;
+    quote.perpay = perpay::Quote::load(conn, id)?;
+    Ok(quote)
 }
 
 pub(super) fn stale_quote() -> AppError {
@@ -149,7 +153,13 @@ pub(super) fn quote_tx(
             + i128::from(channel.fixed_cost_minor),
     )
     .map_err(|_| AppError::BadRequest("gateway cost overflow".into()))?;
+    let perpay = if perpay::is_channel(tx, &input.channel_id)? {
+        Some(perpay::Quote::new(tx, pay, at.timestamp())?)
+    } else {
+        None
+    };
     let quote = TopupQuote {
+        perpay,
         id: Uuid::new_v4().to_string(),
         channel_id: input.channel_id,
         token_id: input.token_id,
@@ -170,6 +180,9 @@ pub(super) fn quote_tx(
             quote.channel_settings_version, quote.policy_version, quote.credit_minor, quote.fee_bps,
             quote.fee_minor, quote.pay_minor, quote.gateway_cost_minor, quote.expires_at, time])
         .map_err(db_error("save top-up quote"))?;
+    if let Some(fx) = &quote.perpay {
+        fx.insert(tx, &quote.id)?;
+    }
     Ok(quote)
 }
 

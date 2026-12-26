@@ -624,6 +624,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (195, include_str!("../schema/0195_share_daily_pools.sql")),
     (196, include_str!("../schema/0196_share_daily_whole.sql")),
     (197, include_str!("../schema/0197_subscription_usage.sql")),
+    (198, include_str!("../schema/0198_perpay.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1576,7 +1577,8 @@ mod tests {
     // Migration 195 keeps group buying: the groups and their members.
     // Migration 196 rents out whole Shares: self-use, private use, readings.
     // Migration 197 adds up what each Share used and keeps the tier budgets.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 417;
+    // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 423;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -7438,6 +7440,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn migration_198_keeps_channel_settings_revisions_and_foreign_keys() {
+        let conn = memory_connection();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        install_schema_through(&conn, 197);
+        conn.execute_batch("
+            INSERT INTO market_payment_channels(id,gateway_kind,display_name,enabled,current_revision,created_at,updated_at)
+            VALUES('a','dujiaopay','A',1,1,'t','t'),('b','binance_pay','B',1,1,'t','t');
+            UPDATE market_payment_channel_settings SET version=8,fee_rate_bps=33;
+            INSERT INTO market_payment_channel_revisions(channel_id,revision,merchant_id,merchant_fingerprint,api_key_id,
+                api_secret_ciphertext,api_secret_nonce,webhook_secret_ciphertext,webhook_secret_nonce,key_version,created_at)
+            VALUES('a',1,'m','fp','key','cipher','nonce','webhook','wn',1,'t');
+            INSERT INTO market_topup_orders(id,user_id,channel_id,channel_revision,merchant_fingerprint,merchant_order_id,
+              idempotency_key,request_fingerprint,amount_minor,status,created_at,updated_at)
+            VALUES('o','buyer','a',1,'fp','merchant','idem','f',100,'pending','t','t');").unwrap();
+        apply(&conn).unwrap();
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM market_payment_channels c JOIN market_payment_channel_settings s ON s.channel_id=c.id
+            WHERE s.version=8 AND s.fee_rate_bps=33 AND c.rollout_state='live'"),2);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM market_topup_orders WHERE id='o' AND status='pending'"),
+            1
+        );
+        assert!(
+            conn.execute(
+                "UPDATE market_payment_channels SET gateway_kind='perpay' WHERE id='a'",
+                []
+            )
+            .is_err()
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM market_perpay_receipts"), 0);
     }
 
     #[test]

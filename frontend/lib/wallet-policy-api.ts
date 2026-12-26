@@ -28,6 +28,10 @@ export type WalletPolicy = {
   canEdit?: boolean;
 };
 export type TopupQuote = {
+  cnyAmountFen?: number;
+  rateMicros?: number;
+  rateSourceTimestamp?: number;
+  rateFetchedAt?: number;
   id: string;
   creditMinor: number;
   feeBps: number;

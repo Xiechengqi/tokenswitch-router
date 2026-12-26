@@ -35,6 +35,7 @@ import { clientMarketShopMessagesEn, clientMarketShopMessagesZh } from "@/lib/cl
 import { agentDetectionMessagesEn, agentDetectionMessagesZh } from "@/lib/agent-detection-messages";
 import { gatewayMessagesEn, gatewayMessagesZh } from "@/lib/gateway-messages";
 import { modelHubAgentMessagesEn, modelHubAgentMessagesZh } from "@/lib/model-hub-agent-messages";
+import { perpayMessagesEn, perpayMessagesZh } from "@/lib/perpay-messages";
 import { binancePayMessagesEn, binancePayMessagesZh } from "@/lib/binance-pay-messages";
 import { agentClientMessagesEn, agentClientMessagesZh } from "@/lib/agent-client-messages";
 import { requestModerationReviewMessagesEn, requestModerationReviewMessagesZh } from "@/lib/request-moderation-review-messages";
@@ -3572,6 +3573,7 @@ export const messages = {
     ...modelHubAgentMessagesEn,
     ...gatewayMessagesEn,
     ...binancePayMessagesEn,
+    ...perpayMessagesEn,
     ...requestModerationReviewMessagesEn,
     ...agentClientMessagesEn,
     ...requestModerationMessagesEn,
@@ -7030,6 +7032,7 @@ export const messages = {
     ...modelHubAgentMessagesZh,
     ...gatewayMessagesZh,
     ...binancePayMessagesZh,
+    ...perpayMessagesZh,
     ...requestModerationReviewMessagesZh,
     ...agentClientMessagesZh,
     ...requestModerationMessagesZh,

@@ -6,6 +6,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod transport;
+pub(crate) use transport::{origin as public_https_origin, public_addresses};
 mod worker;
 
 pub use api::{legacy_regions, router};

@@ -339,6 +339,11 @@ impl Client {
         body: Option<&[u8]>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, AppError> {
+        if credentials.key_id == super::perpay::KEY_ID {
+            return Err(AppError::Conflict(
+                "PerPay requires its own merchant API".into(),
+            ));
+        }
         if credentials.key_id == super::binance_pay::KEY_ID {
             // The Binance Pay channel carries a placeholder revision so it
             // can reuse channel rollout and settings; it has no gateway.

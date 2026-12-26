@@ -8,6 +8,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import Image from "next/image";
 import { Button } from "@heroui/react";
 import { ArrowRight, CheckCircle2, Coins, CreditCard, Loader2, Ticket, Wallet } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
@@ -41,6 +42,7 @@ import {
   DEFAULT_TOPUP_MINOR,
   TOPUP_PRESET_MINOR,
   formatMinorUsd,
+  formatCnyFen,
   parseTopupMinor,
   parseUsdMinor,
   shouldResetTopupIdempotency,
@@ -90,6 +92,7 @@ function rememberAmount(value: string) {
 }
 
 const TOPUP_KIND_ICON: Record<TopupMethod, { icon: typeof Coins; className: string }> = {
+  alipay: { icon: Wallet, className: "bg-blue-50 ring-blue-200" },
   crypto: { icon: Coins, className: "bg-sky-50 text-sky-700 ring-sky-200" },
   // Binance's own yellow, kept to the icon tile like the cashier does.
   binance_pay: { icon: Wallet, className: "bg-[#F0B90B]/15 text-[#8A6A00] ring-[#F0B90B]/40" },
@@ -132,6 +135,10 @@ function topupErrorKey(cause: unknown): MessageKey | null {
     case "MARKET_TOPUP_REVIEW_LIMIT": return "marketWallet.reviewLimit";
     case "MARKET_TOPUP_CHECKOUT_UNAVAILABLE": return "marketWallet.checkoutUnavailable";
     case "MARKET_TOPUP_PAUSED": return "marketWallet.error.topupPaused";
+    case "PERPAY_AMOUNT_BUSY": return "perpay.busy";
+    case "PERPAY_RATE_LIMIT": return "perpay.limited";
+    case "PERPAY_UNAVAILABLE": return "perpay.unavailable";
+    case "PERPAY_FX_STALE": return "perpay.fxStale";
     case "DUJIAOPAY_RATE_LIMITED": return "marketWallet.error.gatewayRateLimited";
     case "DUJIAOPAY_NO_CAPACITY": return "marketWallet.error.gatewayNoCapacity";
     case "DUJIAOPAY_UNAVAILABLE": return "marketWallet.error.gatewayUnavailable";
@@ -197,6 +204,7 @@ export function VoucherBuyPanel({ onNavigate }: { onNavigate?: () => void }) {
 
 /** One line under each top-up method: what the buyer pays with. */
 function topupMethodHint(method: TopupMethod, methods: readonly { tokenId: string; symbol?: string | null }[], t: ReturnType<typeof useLocaleText>["t"]) {
+  if (method === "alipay") return t("marketWallet.topupMethodHint.alipay");
   if (method === "binance_pay") return t("marketWallet.topupMethodHint.binance_pay");
   const coins = [...new Set(methods.map((m) => (m.symbol || paymentTokenLabel(m.tokenId).symbol).toUpperCase()))];
   return coins.length ? t("marketWallet.topupMethodHint.crypto", { coins: coins.join(" · ") }) : t("marketWallet.topupMethodHint.cryptoAny");
@@ -236,7 +244,7 @@ export function WalletTopupForm({
   /** Off where a voucher redeem block (with its own buy link) sits next to the form. */
   voucherLink?: boolean;
 }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const [channels, setChannels] = React.useState<MarketWalletChannel[]>([]);
   const [channelId, setChannelId] = React.useState("");
   const [tokenId, setTokenId] = React.useState("");
@@ -246,6 +254,7 @@ export function WalletTopupForm({
   const [quoteError, setQuoteError] = React.useState("");
   const [quoteRefresh, setQuoteRefresh] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
+  const [retry, setRetry] = React.useState<{ channel: string; amount: number | null; until: number } | null>(null);
   const [topupError, setTopupError] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [checkoutFallback, setCheckoutFallback] = React.useState<{ orderId: string; url: string } | null>(null);
@@ -288,6 +297,9 @@ export function WalletTopupForm({
   const amountError = !!bounds && amountTouched && amount && parsedAmount == null;
   const methodReady = !directChannel || channelMethods.some((method) => method.tokenId === tokenId);
   // Binance Pay: whole amounts only, and a coin whose exact-amount slot is free.
+  const alipay = selectedChannel?.methodCategory === "alipay";
+  const retrySeconds = alipay && retry?.channel === channelId && (retry.amount === null || retry.amount === parsedAmount)
+    ? Math.max(0, Math.ceil((retry.until - nowMs) / 1000)) : 0;
   const binanceChannel = selectedChannel?.methodCategory === "binance_pay";
   const binanceWholeError = binanceChannel && parsedAmount != null && parsedAmount % 100 !== 0;
   const availabilityKey = binanceChannel && parsedAmount != null && !binanceWholeError ? `${channelId}:${parsedAmount}` : "";
@@ -295,7 +307,7 @@ export function WalletTopupForm({
   const availableCurrencies = currentAvailability?.currencies.filter((item) => item.available).map((item) => item.currency) ?? [];
   const availableCurrencyKey = currentAvailability ? availableCurrencies.join(",") : null;
   const binanceReady = !binanceChannel || (!!binanceCurrency && availableCurrencies.includes(binanceCurrency));
-  const payReady = methodReady && binanceReady;
+  const payReady = methodReady && binanceReady && !retrySeconds;
   // Shown on every channel: after a refresh the form starts on the first
   // channel, and the unpaid order must still be one tap away.
   const pendingBinance = topups.find((order) => isBinancePayTopup(order) && order.status === "pending"
@@ -404,6 +416,12 @@ export function WalletTopupForm({
       void quoteWalletTopup(channelId, parsedAmount, directChannel ? tokenId : undefined)
         .then(async (value) => {
           if (!current) return;
+          if (alipay && (!Number.isSafeInteger(value.cnyAmountFen) || !(value.cnyAmountFen! > 0)
+            || !Number.isSafeInteger(value.rateMicros) || !(value.rateMicros! > 0) || value.payMinor !== parsedAmount)) {
+            setQuote(null);
+            setQuoteError(t("perpay.fxStale"));
+            return;
+          }
           if (value.policyVersion !== selectedChannel?.policyVersion
             || value.feeBps !== selectedChannel.maintenanceFeeBps
             || value.channelRevision !== selectedChannel.channelRevision
@@ -420,14 +438,14 @@ export function WalletTopupForm({
           const range = cause instanceof ApiError ? topupBounds(cause.details) : null;
           setQuoteError(cause instanceof ApiError && cause.code === "MARKET_TOPUP_AMOUNT_OUT_OF_RANGE"
             ? range ? t("marketWallet.error.amountOutOfRange", { min: formatMinorUsd(range.min), max: formatMinorUsd(range.max) }) : t("marketWallet.amountRangeUnavailable")
-            : errorText(cause));
+            : cause instanceof ApiError && cause.code === "PERPAY_FX_STALE" ? t("perpay.fxStale") : errorText(cause));
           if (cause instanceof ApiError && ["MARKET_TOPUP_AMOUNT_OUT_OF_RANGE", "MARKET_TOPUP_QUOTE_CHANGED"].includes(cause.code ?? "")) void refreshChannels().catch(() => {});
         } });
     }, 450);
     return () => { current = false; window.clearTimeout(timer); };
   // The fingerprint captures the channel's monetary configuration, without
   // re-quoting just because polling returned an equivalent channel object.
-  }, [active, channelId, parsedAmount, directChannel, tokenId, methodReady, quoteFingerprint, wallet.canTopup, quoteRefresh, quoteExpired, refreshChannels, t]);
+  }, [active, alipay, channelId, parsedAmount, directChannel, tokenId, methodReady, quoteFingerprint, wallet.canTopup, quoteRefresh, quoteExpired, refreshChannels, t]);
 
   React.useEffect(() => {
     // A payment method belongs to one channel. One is always selected, so the
@@ -502,7 +520,7 @@ export function WalletTopupForm({
       try { paymentWindow?.close(); } catch { /* The manual payment link remains available. */ }
       paymentWindow = null;
     }
-    const fingerprint = `${quoteFingerprint}:${activeQuote.policyVersion}:${activeQuote.channelRevision}:${activeQuote.channelSettingsVersion}:${activeQuote.feeMinor}`;
+    const fingerprint = `${quoteFingerprint}:${activeQuote.policyVersion}:${activeQuote.channelRevision}:${activeQuote.channelSettingsVersion}:${activeQuote.feeMinor}:${activeQuote.rateMicros}:${activeQuote.cnyAmountFen}:${activeQuote.rateSourceTimestamp}`;
     if (idempotencyRef.current?.fingerprint !== fingerprint) {
       idempotencyRef.current = { fingerprint, key: crypto.randomUUID(), quoteId: activeQuote.id };
     }
@@ -533,6 +551,17 @@ export function WalletTopupForm({
           paymentWindow?.sessionStorage.setItem(key, returnPath);
         } catch {
           // A blocked storage API must not block payment.
+        }
+      }
+      if (order.perpay) {
+        // Each settlement quote belongs to a single intent, including a closed one.
+        setQuote(null);
+        setQuoteRefresh((n) => n + 1);
+        if (order.status !== "pending" && order.status !== "credited" && !order.buyerAbandonedAt) {
+          closePaymentWindow(paymentWindow);
+          setNotice(t(order.perpay.review ? "perpay.reviewHelp" : "perpay.creating"));
+          void onReload().catch(() => {});
+          return;
         }
       }
       if (order.buyerAbandonedAt) {
@@ -571,6 +600,17 @@ export function WalletTopupForm({
         setTopupError(t("walletPolicy.quoteExpired"));
         void refreshChannels().catch(() => {});
         return;
+      }
+      if (cause instanceof ApiError && cause.code?.startsWith("PERPAY_")) {
+        idempotencyRef.current = null;
+        setQuote(null);
+        setQuoteRefresh((n) => n + 1);
+        const seconds = Number(cause.details?.retryAfterSeconds);
+        if (Number.isFinite(seconds) && seconds > 0) {
+          const rejectedAt = Date.now();
+          setNowMs(rejectedAt);
+          setRetry({ channel: channelId, amount: cause.code === "PERPAY_AMOUNT_BUSY" ? parsedAmount : null, until: rejectedAt + seconds * 1000 });
+        }
       }
       setTopupError(createErrorText(cause));
       void onReload().catch(() => {});
@@ -721,6 +761,7 @@ export function WalletTopupForm({
           ariaLabel={t("marketWallet.topupMethod")} className="w-full" triggerClassName="min-h-14 rounded-xl py-2 pl-2.5"
           value={channelId}
           onChange={(value) => {
+            setTopupError("");
             setChannelId(value);
             const method = methodOptions.find((option) => option.channel.id === value)?.method;
             if (method) remember(TOPUP_KIND_KEY, method);
@@ -734,7 +775,7 @@ export function WalletTopupForm({
             return {
               value: option.channel.id, label,
               content: <span className="flex min-w-0 items-center gap-3">
-                <span className={`grid size-9 shrink-0 place-items-center rounded-lg ring-1 ring-inset ${className}`} aria-hidden="true"><Icon className="size-[18px]" /></span>
+                <span className={`grid size-9 shrink-0 place-items-center rounded-lg ring-1 ring-inset ${className}`} aria-hidden="true">{option.method === "alipay" ? <Image src="/payment-icons/alipay.svg" width={21} height={21} alt="" /> : <Icon className="size-[18px]" />}</span>
                 <span className="grid min-w-0 gap-0.5">
                   <span className="truncate text-sm font-semibold text-slate-900">{label}</span>
                   <span className="truncate text-xs font-normal text-slate-500">{hint}</span>
@@ -754,7 +795,7 @@ export function WalletTopupForm({
             return <button
               key={minor} type="button" aria-pressed={pressed}
               disabled={!allowed || disabled}
-              onClick={() => { setAmount((minor / 100).toFixed(2)); rememberAmount(String(minor / 100)); setAmountTouched(true); idempotencyRef.current = null; }}
+              onClick={() => { setTopupError(""); setAmount((minor / 100).toFixed(2)); rememberAmount(String(minor / 100)); setAmountTouched(true); idempotencyRef.current = null; }}
               className={`min-h-12 rounded-xl border text-base font-semibold tabular-nums transition-all duration-200 ease-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none ${pressed
                 ? "border-accent bg-accent/5 text-accent shadow-[0_4px_14px_rgba(0,82,255,0.18)]"
                 : "border-border bg-card hover:-translate-y-0.5 hover:border-accent/30 hover:shadow-sm motion-reduce:hover:translate-y-0"}`}
@@ -769,7 +810,7 @@ export function WalletTopupForm({
           <input
             id={amountId}
             inputMode="decimal" autoComplete="off" value={amount}
-            onChange={(event) => { setAmount(event.target.value); rememberAmount(event.target.value); idempotencyRef.current = null; }}
+            onChange={(event) => { setTopupError(""); setAmount(event.target.value); rememberAmount(event.target.value); idempotencyRef.current = null; }}
             onBlur={() => setAmountTouched(true)}
             aria-invalid={!!amountError} aria-describedby={amountHelpId}
             className="h-12 min-w-0 rounded-xl border border-input bg-background pl-7 pr-3 text-base tabular-nums outline-2 outline-transparent focus-visible:outline-ring aria-invalid:border-destructive disabled:cursor-not-allowed disabled:opacity-50"
@@ -780,13 +821,26 @@ export function WalletTopupForm({
           {!bounds ? t(selectedChannel ? "marketWallet.amountRangeUnavailable" : "marketWallet.noChannelHelp")
             : amountError ? t("marketWallet.amountRangeError", { min: formatMinorUsd(bounds.min), max: formatMinorUsd(bounds.max) })
               : binanceWholeError ? t("binancePay.form.wholeOnly")
-              // Binance Pay is a fixed 1:1 amount; only DujiaoPay converts at a live rate.
-              : activeQuote ? t(binanceChannel
+              // Alipay displays its locked CNY amount separately from the USD fee.
+              : activeQuote ? t(binanceChannel || alipay
                 ? fee > 0 ? "binancePay.form.feeDeducted" : "binancePay.form.creditOnly"
                 : fee > 0 ? "walletPage.feeDeducted" : "walletPage.creditOnly", { fee: formatMinorUsd(fee), credit: formatMinorUsd(activeQuote.creditMinor) })
                 : ""}
         </span>
       </fieldset>
+      {alipay ? (
+        <div className="grid gap-1 rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-sm text-slate-800" aria-live="polite">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+            <span className="flex items-center gap-2"><Image src="/payment-icons/alipay.svg" width={20} height={20} alt="" />{t("marketWallet.topupMethod.alipay")}</span>
+            {activeQuote?.cnyAmountFen ? <strong className="text-lg tabular-nums">{formatCnyFen(activeQuote.cnyAmountFen)}</strong> : null}
+          </div>
+          {activeQuote?.rateMicros ? <p className="text-xs tabular-nums">{t("perpay.rate", {
+            rate: String(activeQuote.rateMicros / 1_000_000),
+            time: new Date(activeQuote.expiresAt).toLocaleTimeString(locale),
+          })}</p> : null}
+          <p className="text-xs">{t("perpay.instructions")}</p>
+        </div>
+      ) : null}
       {directChannel && channelMethods.length > 1 ? <fieldset className="grid min-w-0 gap-2 text-sm">
         <legend className="mb-1">{t("marketWallet.paymentMethod")}</legend>
         <div role="radiogroup" aria-label={t("marketWallet.paymentMethod")} className="grid gap-2 sm:grid-cols-2">
@@ -831,6 +885,8 @@ export function WalletTopupForm({
       {quoteError ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-destructive">{quoteError}</p><Button size="sm" variant="outline" onPress={() => setQuoteRefresh((value) => value + 1)}>{t("common.retry")}</Button></div> : null}
       <WalletActionButton
         label={busy ? t("marketWallet.creating")
+          : retrySeconds ? t("perpay.retry", { seconds: String(retrySeconds) })
+          : alipay && activeQuote?.cnyAmountFen ? t("perpay.pay", { amount: formatCnyFen(activeQuote.cnyAmountFen) })
           : activeQuote && binanceChannel && binanceCurrency ? t("binancePay.form.pay", { amount: String(activeQuote.payMinor / 100), currency: binanceCurrency })
             : activeQuote ? t("walletPolicy.pay", { amount: formatMinorUsd(activeQuote.payMinor) })
               : parsedAmount != null && methodReady ? t("marketWallet.quotingTotal") : t("marketWallet.pay")}

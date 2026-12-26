@@ -53,6 +53,7 @@
     "test:client-checkout-browser": "node scripts/client-checkout-browser-test.mjs",
     "test:client-termination-browser": "node scripts/client-termination-browser-test.mjs",
     "test:client-rental-audit-browser": "node scripts/client-rental-audit-browser-test.mjs",
+    "test:perpay-browser": "node scripts/perpay-browser-test.mjs",
     "test:wallet-checkout-browser": "node scripts/wallet-checkout-browser-test.mjs",
     "test:navbar-wallet-browser": "node scripts/navbar-wallet-browser-test.mjs",
     "test:share-onboarding-browser": "node scripts/share-onboarding-browser-test.mjs",

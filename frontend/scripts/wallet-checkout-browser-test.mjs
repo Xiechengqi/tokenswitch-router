@@ -1,52 +1,13 @@
 import { financeSettingsSchema, installFinancialBrowserIdentity } from "./financial-browser-fixture.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
-import { extname, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { serveWalletExport } from "./serve-wallet-export.mjs";
 import { chromium } from "playwright";
 
 // Gateway and Router API calls are mocked. The local exported frontend is
 // served automatically; no order, transfer, or screenshot is created.
-const outputDir = resolve(fileURLToPath(new URL("../out/", import.meta.url)));
 let baseUrl = process.env.WALLET_CHECKOUT_TEST_URL;
 let server;
-if (!baseUrl) {
-  server = createServer(async (request, response) => {
-    let pathname;
-    try {
-      pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
-    } catch {
-      response.writeHead(400).end();
-      return;
-    }
-    const filePath = resolve(outputDir, `.${pathname.endsWith("/") ? `${pathname}index.html` : pathname}`);
-    if (!filePath.startsWith(`${outputDir}${sep}`)) {
-      response.writeHead(403).end();
-      return;
-    }
-    try {
-      const body = await readFile(filePath);
-      const types = {
-        ".css": "text/css", ".html": "text/html", ".js": "text/javascript",
-        ".svg": "image/svg+xml", ".txt": "text/plain", ".woff2": "font/woff2",
-      };
-      response.writeHead(200, {
-        "Content-Type": types[extname(filePath)] || "application/octet-stream",
-        "Content-Length": body.length,
-        "Cache-Control": "no-store",
-      });
-      response.end(request.method === "HEAD" ? undefined : body);
-    } catch {
-      response.writeHead(404).end();
-    }
-  });
-  await new Promise((resolveStart, rejectStart) => {
-    server.once("error", rejectStart);
-    server.listen(0, "127.0.0.1", resolveStart);
-  });
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
-}
+if (!baseUrl) ({ server, baseUrl } = await serveWalletExport());
 
 let browser;
 
@@ -183,7 +144,7 @@ try {
   assert.equal(gatewayCalls, 3);
   assert.equal(externalVisits, 1);
 
-  // Fixed rules on the balance page: credit $5–$1,000 (fee extra), $20
+  // Fixed rules on the balance page: credit $1–$1,000 (fee deducted), $1
   // preselected, one payment method means no picker, a confirming top-up needs
   // nothing from the buyer and is re-checked automatically.
   const view = (state, extra = {}) => ({ state, canPay: state === "awaiting_payment", canClose: state === "awaiting_payment",
@@ -191,9 +152,9 @@ try {
   let topup = {
     id: "order-2",
     channelId: "channel-1",
-    amountMinor: 525,
-    creditAmountMinor: 500, platformFeeMinor: 25, platformFeeRateBps: 500, policyVersion: 1,
-    status: "review_required",
+    amountMinor: 500,
+    creditAmountMinor: 475, platformFeeMinor: 25, platformFeeRateBps: 500, policyVersion: 1,
+    status: "verifying",
     checkoutUrl: null,
     createdAt: new Date().toISOString(),
     autoCloseAt: null,
@@ -219,10 +180,10 @@ try {
   let activeChannel = "channel-1";
   let delayedQuote = null;
   const quoteRequests = [];
-  // The server returns the intersection of the fixed $5–$1,000 range and the
+  // The server returns the intersection of the fixed $1–$1,000 range and the
   // channel's own settings.
   const channelLimits = (id, displayName, minTopupMinor, maxTopupMinor) => {
-    const lower = Math.max(500, minTopupMinor), upper = Math.min(100_000, maxTopupMinor);
+    const lower = Math.max(100, minTopupMinor), upper = Math.min(100_000, maxTopupMinor);
     const minCreditMinor = lower <= upper ? lower : null;
     const maxCreditMinor = lower <= upper ? upper : null;
     return { id, displayName, gatewayKind: "dujiaopay", methodCategory: "crypto", orderMode: "cashier", methods: [],
@@ -294,9 +255,9 @@ try {
   await page.context().route("**/v1/market-wallet/topup-quotes", async (route) => {
     const { channelId, amountMinor } = route.request().postDataJSON();
     quoteRequests.push({ channelId, amountMinor });
-    const channel = channelId === "channel-2" ? channelLimits(channelId, "Bounded channel", 1000, 5000) : channelLimits(channelId, "DujiaoPay", 500, primaryMaxCreditMinor);
+    const channel = channelId === "channel-2" ? channelLimits(channelId, "Bounded channel", 1000, 5000) : channelLimits(channelId, "DujiaoPay", 100, primaryMaxCreditMinor);
     const feeMinor = Math.floor((amountMinor * feeBps + 5000) / 10000);
-    const response = { id: `quote-${amountMinor}`, creditMinor: amountMinor, feeBps, feeMinor, payMinor: amountMinor + feeMinor, policyVersion, channelRevision: 1, channelSettingsVersion, expiresAt: new Date(Date.now() + 300_000).toISOString() };
+    const response = { id: `quote-${amountMinor}`, creditMinor: amountMinor - feeMinor, feeBps, feeMinor, payMinor: amountMinor, policyVersion, channelRevision: 1, channelSettingsVersion, expiresAt: new Date(Date.now() + 300_000).toISOString() };
     if (delayedQuote) {
       const pending = delayedQuote;
       delayedQuote = null;
@@ -324,7 +285,7 @@ try {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify([
       activeChannel === "channel-2" ? channelLimits(activeChannel, "Bounded channel", 1000, 5000)
         : activeChannel === "channel-3" ? channelLimits(activeChannel, "Unavailable channel", 200, 100)
-          : channelLimits(activeChannel, "DujiaoPay", 500, primaryMaxCreditMinor),
+          : channelLimits(activeChannel, "DujiaoPay", 100, primaryMaxCreditMinor),
       channelLimits("legacy-duplicate", "Hidden merchant name", 500, 1000),
       { ...channelLimits("unknown-category", "Unsupported method", 500, 1000), methodCategory: "unknown" },
     ]) });
@@ -399,17 +360,17 @@ try {
   // Returning to the tab asks the server to look at confirming top-ups again.
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await until(() => recheckCalls === 1, "a confirming top-up is re-checked when the buyer returns");
-  assert.equal(topup.status, "review_required");
+  assert.equal(topup.status, "verifying");
 
-  // The fixed $5–$1,000 credit range excludes the maintenance fee.
+  // The fixed $1–$1,000 payment range includes the maintenance fee.
   // Invalid inputs never request a quote or consume pending-order capacity.
   const amountInput = page.locator("#market-wallet-topup-amount");
   const amountHelp = page.locator("#market-wallet-topup-amount-help");
   const payButton = (name) => page.getByRole("button", { name, exact: true });
-  await payButton("Pay $21.00").waitFor();
-  assert.equal(await amountInput.inputValue(), "20.00", "the common amount is preselected");
-  assert.equal(await page.getByRole("button", { name: "$20", exact: true }).getAttribute("aria-pressed"), "true");
-  await amountHelp.filter({ hasText: "Includes $1.00 maintenance fee · paid $21.00" }).waitFor();
+  await payButton("Pay $1.00").waitFor();
+  assert.equal(await amountInput.inputValue(), "1.00", "the common amount is preselected");
+  assert.equal(await page.getByRole("button", { name: "$1", exact: true }).getAttribute("aria-pressed"), "true");
+  await amountHelp.filter({ hasText: "$0.05 maintenance fee deducted · $0.95" }).waitFor();
   // Buyers never choose a merchant. Simulate an Owner changing which merchant
   // is active, then revalidate the form without losing its draft. Duplicate
   // and unknown categories collapse to one method, so no picker is shown.
@@ -422,10 +383,10 @@ try {
   };
   assert.equal(await page.getByRole("button", { name: /Top-up method/ }).count(), 0);
   const requestsBeforeInvalid = quoteRequests.length;
-  for (const invalid of ["4.99", "1000.01"]) {
+  for (const invalid of ["0.99", "1000.01"]) {
     await amountInput.fill(invalid);
     await amountInput.blur();
-    await amountHelp.filter({ hasText: /\$5\.00 and \$1,000\.00/ }).waitFor();
+    await amountHelp.filter({ hasText: /\$1\.00 and \$1,000\.00/ }).waitFor();
     assert.equal(await amountInput.getAttribute("aria-invalid"), "true");
     assert.equal(await payButton("Continue to payment").isDisabled(), true);
     await page.waitForTimeout(600);
@@ -433,10 +394,10 @@ try {
   assert.equal(quoteRequests.length, requestsBeforeInvalid);
   assert.equal(topupCreates, 0);
   await amountInput.fill("960");
-  await payButton("Pay $1,008.00").waitFor();
+  await payButton("Pay $960.00").waitFor();
   assert.equal(quoteRequests.at(-1).amountMinor, 96_000);
   await amountInput.fill("1000");
-  await payButton("Pay $1,050.00").waitFor();
+  await payButton("Pay $1,000.00").waitFor();
   assert.equal(quoteRequests.at(-1).amountMinor, 100_000);
 
   await selectChannel("Bounded channel");
@@ -449,9 +410,9 @@ try {
   await amountInput.fill("9.99");
   assert.equal(await amountInput.getAttribute("aria-invalid"), "true");
   await amountInput.fill("10");
-  await payButton("Pay $10.50").waitFor();
+  await payButton("Pay $10.00").waitFor();
   await amountInput.fill("50");
-  await payButton("Pay $52.50").waitFor();
+  await payButton("Pay $50.00").waitFor();
   await selectChannel("Unavailable channel");
   await amountHelp.filter({ hasText: /no available top-up range/ }).waitFor();
   assert.equal(await amountInput.isDisabled(), true);
@@ -466,27 +427,28 @@ try {
   await amountInput.fill("10");
   await oldQuoteStarted;
   await selectChannel("Bounded channel");
-  await payButton("Pay $10.50").waitFor();
+  await payButton("Pay $10.00").waitFor();
   releaseOldQuote();
   await page.waitForTimeout(100);
-  assert.match(await amountHelp.textContent(), /paid \$10\.50/);
-  assert.equal(await payButton("Pay $10.50").isDisabled(), false);
+  assert.match(await amountHelp.textContent(), /\$9\.50 reaches/);
+  assert.equal(await payButton("Pay $10.00").isDisabled(), false);
 
   // A fee update invalidates the old quote as soon as current channel data
   // arrives, even if no new payment is being created. Input remains untouched.
   await selectChannel("DujiaoPay");
   await amountInput.fill("1000");
-  await payButton("Pay $1,050.00").waitFor();
+  await payButton("Pay $1,000.00").waitFor();
   feeBps = 725; policyVersion += 1;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await payButton("Pay $1,072.50").waitFor();
+  await payButton("Pay $1,000.00").waitFor();
   assert.equal(await amountInput.inputValue(), "1000");
   assert.equal(await amountInput.getAttribute("aria-invalid"), "false");
-  await amountHelp.filter({ hasText: "Includes $72.50 maintenance fee · paid $1,072.50" }).waitFor();
-  for (const [rate, total] of [[0, "$1,000.00"], [10_000, "$2,000.00"]]) {
+  await amountHelp.filter({ hasText: "$72.50 maintenance fee deducted · $927.50" }).waitFor();
+  for (const [rate, credit] of [[0, "$1,000.00"], [1_000, "$900.00"]]) {
     feeBps = rate; policyVersion += 1;
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await payButton(`Pay ${total}`).waitFor();
+    await amountHelp.filter({ hasText: credit + " reaches" }).waitFor();
+    await payButton("Pay $1,000.00").waitFor();
     assert.equal(await amountInput.inputValue(), "1000");
     assert.equal(await amountInput.getAttribute("aria-invalid"), "false");
     assert.doesNotMatch(await amountHelp.textContent(), /Enter a balance credit/);
@@ -497,8 +459,8 @@ try {
   // limits and request a matching quote before enabling payment.
   feeBps = 500; policyVersion += 1;
   await amountInput.fill("10");
-  await payButton("Pay $10.50").waitFor();
-  await amountHelp.filter({ hasText: /paid \$10\.50/ }).waitFor();
+  await payButton("Pay $10.00").waitFor();
+  await amountHelp.filter({ hasText: /\$9\.50 reaches/ }).waitFor();
 
   // Only an explicit channel principal-limit change narrows the input range.
   // An error refreshes that range without clamping the entered principal.
@@ -510,13 +472,13 @@ try {
   assert.equal(topupCreates, 0);
   primaryMaxCreditMinor = 100_000; channelSettingsVersion += 1;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await payButton("Pay $892.50").waitFor();
+  await payButton("Pay $850.00").waitFor();
 
   // A committed order with no payable capability stays visible in the new
   // tab, which explains why it cannot pay instead of redirecting.
   topup = {
-    id: "order-1", channelId: "channel-1", amountMinor: 525,
-    creditAmountMinor: 500, platformFeeMinor: 25, platformFeeRateBps: 500, policyVersion: 1,
+    id: "order-1", channelId: "channel-1", amountMinor: 500,
+    creditAmountMinor: 475, platformFeeMinor: 25, platformFeeRateBps: 500, policyVersion: 1,
     status: "pending", checkoutUrl,
     createdAt: new Date().toISOString(), autoCloseAt: null,
     buyerAbandonedAt: null, reviewReason: null,
@@ -528,10 +490,14 @@ try {
   canPay = false;
   expiresAt = new Date(Date.now() + 60_000).toISOString();
   await page.goto(`${baseUrl}/account/wallet/`);
+  // Let the wallet select its initial amount before overriding it. Start the
+  // popup deadline only once the intended quote has actually been rendered.
+  await page.getByRole("button", { name: /^Pay \$/ }).waitFor();
   await amountInput.fill("5.00");
+  await payButton("Pay $5.00").waitFor();
   const [blockedTab] = await Promise.all([
     page.waitForEvent("popup"),
-    payButton("Pay $5.25").click(),
+    payButton("Pay $5.00").click(),
   ]);
   await blockedTab.getByText(/Payment or review evidence needs checking/i).waitFor();
   assert.match(blockedTab.url(), /\/wallet-checkout\/\?topup=order-1$/);
@@ -560,8 +526,8 @@ try {
   // No real transfer is sent. A first transfer credits instantly once the
   // login password confirms it (one typo, then the right password) and an
   // uncertain response is retried with the same idempotency key, without OTP.
-  await page.getByRole("button", { name: /^Send to someone/ }).click();
-  const transferPanel = page.locator("#wallet-transfer");
+  await page.getByRole("tab", { name: "Send", exact: true }).click();
+  const transferPanel = page.locator("#wallet-actions-panel-send");
   await transferPanel.getByLabel("Recipient email").fill("recipient@example.invalid");
   await transferPanel.getByRole("button", { name: "Send all available", exact: true }).click();
   await transferPanel.getByRole("button", { name: "Review send" }).click();
@@ -595,14 +561,12 @@ try {
   assert.deepEqual(new Set(transferKeys).size, 1, "one idempotency key across confirmation and retry");
   assert.deepEqual(transferStepups, [null, "transfer-challenge", null]);
 
-  // Focus stays on the result inside the drawer, so Escape closes it. Nothing
-  // is left waiting: the transfer has already credited.
-  const sendDrawer = page.getByRole("dialog", { name: "Send to someone" });
+  // The result receives focus inside the Send tab.
   await transferPanel.getByRole("status").filter({ hasText: /to recipient@example\.invalid\.$/ }).evaluate((element) => {
     if (document.activeElement !== element) throw new Error("send result is not focused");
   });
-  await page.keyboard.press("Escape");
-  await sendDrawer.waitFor({ state: "hidden" });
+  await page.getByRole("tab", { name: "Top up", exact: true }).click();
+  await transferPanel.waitFor({ state: "hidden" });
   assert.equal(await page.getByText(/^To recipient@example\.invalid · /).count(), 0);
 
   // A changed policy refreshes the visible total but never silently submits
@@ -610,8 +574,9 @@ try {
   await page.setViewportSize({ width: 1280, height: 900 });
   rejectNextTopupQuote = true;
   await amountInput.fill("5.00");
-  await payButton("Pay $5.25").click();
-  await payButton("Pay $5.30").waitFor();
+  await payButton("Pay $5.00").click();
+  await amountHelp.filter({ hasText: "$0.30 maintenance fee deducted · $4.70" }).waitFor();
+  await payButton("Pay $5.00").waitFor();
   await page.getByRole("alert").filter({ hasText: /Review the new total/ }).waitFor();
   assert.equal(topupCreates, 2);
 
@@ -871,6 +836,7 @@ try {
   const feeInput = policyPanel.getByLabel("Top-up maintenance fee (%)", { exact: true });
   const trialPanel = page.locator("section").filter({ has: page.getByRole("heading", { name: "Market trial rules", exact: true }) }).last();
   const trialInput = trialPanel.getByLabel("Default Client trial (hours)", { exact: true });
+  await page.waitForFunction(() => document.querySelector('input[aria-label="Default Client trial (hours)"]')?.value === "12");
   assert.equal(await trialInput.inputValue(), "12");
   await trialInput.fill("0");
   await trialPanel.getByLabel("Default Share trial Tokens (M)", { exact: true }).fill("0");
@@ -1033,11 +999,11 @@ try {
   const activity = page.getByRole("region", { name: "Activity", exact: true });
   await activity.getByText("Received from sender@example.invalid", { exact: true }).waitFor();
   await activity.getByRole("button", { name: "Send back", exact: true }).click();
-  const sendBack = page.getByRole("dialog", { name: "Send back to sender@example.invalid" });
+  const sendBack = page.locator("#wallet-actions-panel-send");
   await sendBack.waitFor();
   assert.equal(await sendBack.getByLabel("Recipient email").inputValue(), "sender@example.invalid");
-  assert.equal(await sendBack.locator("#wallet-transfer input[inputmode=decimal]").inputValue(), "1.00");
-  await page.keyboard.press("Escape");
+  assert.equal(await sendBack.locator("input[inputmode=decimal]").inputValue(), "1.00");
+  await page.getByRole("tab", { name: "Top up", exact: true }).click();
   await sendBack.waitFor({ state: "hidden" });
   const ledgerPanel = activity.getByRole("tabpanel");
   const ledgerRows = ledgerPanel.locator("li");
@@ -1058,7 +1024,7 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `wallet attention/activity page overflows at ${width}`);
   }
   assert.deepEqual(pageErrors, []);
-  console.log("wallet checkout: fixed $5–$1,000 range with $20 default, dynamic fees, stale-quote races, safe payment tabs, automatic recheck, Don't pay, password-confirmed instant first transfer with idempotent retry, automatic earnings credit, Owner policies, risk-policy CAS in Settings, legacy return decisions, send-back and fixed-height Activity paging passed; four widths; no screenshots or real payments");
+  console.log("wallet checkout: fixed $1–$1,000 range with $1 default, dynamic fees, stale-quote races, safe payment tabs, automatic recheck, Don't pay, password-confirmed instant first transfer with idempotent retry, automatic earnings credit, Owner policies, risk-policy CAS in Settings, legacy return decisions, send-back and fixed-height Activity paging passed; four widths; no screenshots or real payments");
 } finally {
   await browser?.close();
   if (server) await new Promise((resolveStop, rejectStop) => {

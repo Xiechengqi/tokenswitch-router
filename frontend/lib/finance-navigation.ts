@@ -16,3 +16,7 @@ export function financeDeskLocation(params: URLSearchParams): { view: FinanceVie
   const view = FINANCE_VIEWS.find(item => item === requested) ?? "overview";
   return { view, orderId: null };
 }
+
+export function perpayOrderHref(orderId: string) {
+  return "/settings/?section=payment_channels&perpayOrder=" + encodeURIComponent(orderId) + "#perpay";
+}

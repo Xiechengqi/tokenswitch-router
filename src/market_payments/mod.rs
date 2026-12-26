@@ -7,6 +7,7 @@ mod channel_settings;
 mod crypto;
 mod dujiaopay;
 mod owner_actions;
+mod perpay;
 mod quotes;
 mod sweep;
 mod topup_bounds;
@@ -417,6 +418,7 @@ pub fn router() -> Router<ServerState> {
             "/v1/payment-webhooks/dujiaopay/:channel_id",
             post(dujiaopay_webhook).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .merge(perpay::router())
         .merge(binance_pay::router())
 }
 
@@ -613,7 +615,7 @@ fn set_finance_mode_tx(
         // Channels left in canary by older builds go public with the switch.
         conn.execute(
             "UPDATE market_payment_channels SET rollout_state = 'live', updated_at = ?1
-             WHERE rollout_state = 'canary' AND archived_at IS NULL",
+             WHERE rollout_state = 'canary' AND gateway_kind != 'perpay' AND archived_at IS NULL",
             params![changed_at],
         )
         .map_err(db_error("promote payment channels"))?;
@@ -1097,10 +1099,11 @@ fn channel_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<ChannelView> 
         verified_live_topups_current_revision: row.get(13)?,
         rollout_state: row.get(14)?,
         promoted_at: row.get(15)?,
-        gateway_kind: if row.get::<_, String>(23)? == binance_pay::GATEWAY_KIND {
-            binance_pay::GATEWAY_KIND
-        } else {
-            "dujiaopay"
+        gateway_kind: match row.get::<_, String>(23)?.as_str() {
+            "dujiaopay" => "dujiaopay",
+            binance_pay::GATEWAY_KIND => binance_pay::GATEWAY_KIND,
+            perpay::KIND => perpay::KIND,
+            _ => return Err(crate::db::Error::InvalidColumnType(23)),
         },
         settings: ChannelSettingsView {
             order_mode: row.get(16)?,
@@ -1514,6 +1517,7 @@ async fn replace_channel(
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
     {
         let conn = state.store.conn.lock().await;
+        perpay::reject_channel(&conn, &id)?;
         binance_pay::reject_channel_tx(&conn, &id)?;
     }
     {
@@ -1617,6 +1621,7 @@ async fn update_channel_details(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin payment channel details update"))?;
     crate::market_finance_auth::require_live_session_tx(&tx, &session, &now())?;
+    perpay::reject_channel(&tx, &id)?;
     editable_revision_tx(&tx, &id, input.expected_version)?;
     let changed = tx.execute(
         "UPDATE market_payment_channels SET display_name = ?2, sort_order = ?3, version = version + 1, updated_at = ?4
@@ -1649,6 +1654,7 @@ async fn verify_channel_api(
     let session = crate::market_finance_auth::write_admin_session(&state, &headers).await?;
     {
         let conn = state.store.conn.lock().await;
+        perpay::reject_channel(&conn, &id)?;
         binance_pay::reject_channel_tx(&conn, &id)?;
     }
     let current_credentials = {
@@ -1774,6 +1780,7 @@ async fn rotate_channel_api(
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
     {
         let conn = state.store.conn.lock().await;
+        perpay::reject_channel(&conn, &id)?;
         binance_pay::reject_channel_tx(&conn, &id)?;
     }
     if input.api_key_id.trim().is_empty()
@@ -1856,6 +1863,7 @@ async fn rotate_channel_webhook(
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
     {
         let conn = state.store.conn.lock().await;
+        perpay::reject_channel(&conn, &id)?;
         binance_pay::reject_channel_tx(&conn, &id)?;
     }
     if !matches!(input.webhook_mode.as_str(), "signed" | "poll_only")
@@ -2001,6 +2009,7 @@ async fn set_channel_archived(
     let session = crate::market_finance_auth::write_owner_session(&state, &headers).await?;
     {
         let conn = state.store.conn.lock().await;
+        perpay::reject_channel(&conn, &id)?;
         binance_pay::reject_channel_tx(&conn, &id)?;
     }
     let conn = state.store.conn.lock().await;
@@ -2047,6 +2056,7 @@ fn set_channel_enabled_tx(
 ) -> Result<(), AppError> {
     editable_revision_tx(conn, id, expected_version)?;
     if enabled {
+        perpay::reject_channel(conn, id)?;
         require_single_active_method_tx(conn, id)?;
         if binance_pay::is_binance_channel_tx(conn, id)?
             && !binance_pay::has_assignable_account_tx(conn, id)?
@@ -2082,12 +2092,13 @@ fn set_channel_enabled_tx(
 fn topup_method_for_gateway(gateway_kind: &str) -> &str {
     match gateway_kind {
         "dujiaopay" => "crypto",
+        perpay::KIND => "alipay",
         other => other,
     }
 }
 
 /// Buyers pick a top-up method, not a merchant account: at most one channel
-/// per method may take orders. DujiaoPay is currently the only supported adapter.
+/// per method may take orders.
 /// Disable the active one before switching; live/canary transitions and edits
 /// to already active channels do not strand historical orders.
 fn require_single_active_method_tx(conn: &Connection, id: &str) -> Result<(), AppError> {
@@ -2137,7 +2148,7 @@ fn promote_channel_if_proven_tx(
             "UPDATE market_payment_channels
              SET rollout_state = 'live', promoted_at = ?2, updated_at = ?2,
                  version = version + 1
-             WHERE id = ?1 AND rollout_state = 'canary' AND archived_at IS NULL
+             WHERE id = ?1 AND rollout_state = 'canary' AND gateway_kind != 'perpay' AND archived_at IS NULL
                AND EXISTS (SELECT 1 FROM market_verified_topup_evidence t
                            WHERE t.channel_id = ?1 AND t.channel_revision = current_revision)
                AND ((SELECT mode FROM market_finance_control WHERE id = 1) != 'enabled'
@@ -2613,6 +2624,7 @@ fn ensure_general_case_can_resolve_tx(conn: &Connection, id: &str) -> Result<(),
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminTopupView {
+    gateway_kind: String,
     id: String,
     user_id: String,
     channel_id: String,
@@ -2777,9 +2789,11 @@ fn admin_topups_tx(
             "SELECT id, user_id, channel_id, merchant_order_id, gateway_order_id,
                     amount_minor, status, created_at, updated_at, buyer_abandoned_at,
                     (SELECT email_normalized FROM users WHERE users.id = market_topup_orders.user_id),
-                    order_mode, create_last_error_code, reconcile_failures
+                    order_mode, create_last_error_code, COALESCE((SELECT failures FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),reconcile_failures),
+                    (SELECT gateway_kind FROM market_payment_channels c WHERE c.id=market_topup_orders.channel_id)
              FROM market_topup_orders
              WHERE (status IN ('review_required', 'create_unknown')
+                OR EXISTS (SELECT 1 FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id AND p.review_reason IS NOT NULL)
                 OR (status IN ('created', 'creating', 'pending', 'verifying')
                     AND (updated_at < ?1 OR (buyer_abandoned_at IS NOT NULL AND buyer_abandoned_at < ?1))))
                AND (?2 IS NULL OR created_at > ?2 OR (created_at = ?2 AND id > ?3))
@@ -2804,6 +2818,7 @@ fn admin_topups_tx(
                 order_mode: row.get(11)?,
                 create_last_error_code: row.get(12)?,
                 reconcile_failures: row.get(13)?,
+                gateway_kind: row.get(14)?,
             })
         })
         .map_err(db_error("query unresolved top-ups"))?
@@ -2998,6 +3013,7 @@ fn recovery_snapshot_tx(
     conn: &Connection,
     order_id: &str,
 ) -> Result<RecoverTopupSnapshot, AppError> {
+    perpay::reject_order(conn, order_id)?;
     conn.query_row(
         "SELECT channel_id, channel_revision, status, updated_at, gateway_order_id
          FROM market_topup_orders WHERE id = ?1",
@@ -3541,6 +3557,7 @@ fn load_order_revision(
     channel_id: &str,
     revision: i64,
 ) -> Result<LoadedRevision, AppError> {
+    perpay::reject_channel(conn, channel_id)?;
     let mut bound = load_revision(conn, runtime, channel_id, revision)?;
     let current_revision: i64 = conn
         .query_row(
@@ -3730,6 +3747,8 @@ struct TopupView {
     has_payment_instructions: bool,
     local_close_reason: Option<String>,
     paid_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    perpay: Option<perpay::BuyerOrder>,
     /// Four-state buyer projection with at most one action; see `buyer_view`.
     buyer_view: buyer_view::BuyerTopupView,
     /// True when create returned an existing payable order instead of a new one.
@@ -3784,7 +3803,7 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
         order_mode, gateway_token_id,
         (status = 'pending' AND buyer_abandoned_at IS NULL AND cancel_requested_at IS NULL
          AND ((order_mode = 'direct' AND pay_address IS NOT NULL)
-              OR gateway_chain = 'binance_pay')
+              OR gateway_chain = 'binance_pay' OR EXISTS (SELECT 1 FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id AND p.checkout_status='OPEN' AND p.payment_status='UNPAID' AND p.review_reason IS NULL AND p.verified_version>=p.notified_version))
          AND payable_amount IS NOT NULL
          AND NOT EXISTS (
              SELECT 1 FROM market_finance_reconciliation_cases review
@@ -3792,7 +3811,10 @@ const TOPUP_VIEW_SQL: &str = "SELECT id, channel_id, amount_minor, status,
                AND review.object_id = market_topup_orders.id
                AND review.status = 'open')),
         local_close_reason, paid_at, COALESCE(credit_amount_minor, amount_minor),
-        platform_fee_minor, platform_fee_rate_bps, wallet_policy_version
+        platform_fee_minor, platform_fee_rate_bps, wallet_policy_version,
+        (SELECT q.cny_fen FROM market_perpay_quotes q WHERE q.quote_id=market_topup_orders.quote_id),
+        gateway_expires_at, (SELECT p.received_fen FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id),
+        (SELECT p.review_reason FROM market_perpay_orders p WHERE p.order_id=market_topup_orders.id)
      FROM market_topup_orders";
 
 fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
@@ -3805,7 +3827,11 @@ fn topup_view_row(row: &crate::db::Row<'_>) -> crate::db::Result<TopupView> {
             buyer_abandoned: view.buyer_abandoned_at.is_some(),
             has_payment_handle: view.checkout_url.is_some() || view.has_payment_instructions,
             last_gateway_status: view.last_gateway_status.as_deref(),
-            auto_close_at: view.auto_close_at.as_deref(),
+            auto_close_at: if let Some(p) = &view.perpay {
+                p.expires_at.as_deref()
+            } else {
+                view.auto_close_at.as_deref()
+            },
         },
         Utc::now(),
     );
@@ -3825,6 +3851,15 @@ fn topup_view_fields(
         platform_fee_minor: row.get(20)?,
         platform_fee_rate_bps: row.get(21)?,
         policy_version: row.get(22)?,
+        perpay: match row.get::<_, Option<i64>>(23)? {
+            Some(cny_amount_fen) => Some(perpay::BuyerOrder {
+                cny_amount_fen,
+                expires_at: row.get(24)?,
+                received_fen: row.get(25)?,
+                review: row.get::<_, Option<String>>(26)?.is_some(),
+            }),
+            None => None,
+        },
         checkout_url: if status == "pending" && buyer_abandoned_at.is_none() {
             row.get(4)?
         } else {
@@ -3957,6 +3992,9 @@ async fn recheck_buyer_topup(
         ));
     }
     let queued = queue_buyer_recheck_tx(&tx, &order_id, &session.user_id)?;
+    if queued && current.perpay.is_some() {
+        perpay::wake_tx(&tx, &order_id)?;
+    }
     let order = read_topup(&tx, &order_id, &session.user_id)?;
     tx.commit()
         .map_err(db_error("commit buyer top-up recheck"))?;
@@ -3998,7 +4036,7 @@ async fn close_buyer_topup(
     if current.buyer_abandoned_at.is_some() || is_final_topup_status(&current.status) {
         return Ok((no_store(), Json(current)));
     }
-    if current.status == "pending" {
+    if current.status == "pending" && current.perpay.is_none() {
         let cancelable = topup_gateway_snapshot(&state, &order_id, &session.user_id)
             .await
             .map(|snapshot| snapshot.can_cancel)
@@ -4081,6 +4119,7 @@ fn cancel_topup_snapshot_tx(
     order_id: &str,
     buyer_id: Option<&str>,
 ) -> Result<CancelTopupSnapshot, AppError> {
+    perpay::reject_order(conn, order_id)?;
     binance_pay::reject_order_tx(conn, order_id)?;
     let snapshot = conn
         .query_row(
@@ -4124,6 +4163,10 @@ fn topup_buyer_abandoned_tx(conn: &Connection, order_id: &str) -> Result<bool, A
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TopupGatewayStatusView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_origin: Option<String>,
     gateway_status: String,
     can_pay: bool,
     payability_reason: &'static str,
@@ -4214,10 +4257,22 @@ async fn get_topup_gateway_status(
     Path(order_id): Path<String>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
+    let is_perpay = {
+        let conn = state.store.conn.lock().await;
+        perpay::is_order(&conn, &order_id)?
+    };
+    if is_perpay {
+        return Ok((
+            no_store(),
+            Json(perpay::preflight(&state, &order_id, &session.user_id).await?),
+        ));
+    }
     let snapshot = topup_gateway_snapshot(&state, &order_id, &session.user_id).await?;
     Ok((
         no_store(),
         Json(TopupGatewayStatusView {
+            checkout_url: None,
+            checkout_origin: None,
             gateway_status: snapshot.gateway.status,
             can_pay: snapshot.payability_reason == "payable",
             payability_reason: snapshot.payability_reason,
@@ -4412,6 +4467,9 @@ fn stop_buyer_topup_tx(
         return Err(AppError::Conflict(
             "top-up changed; refresh before stopping payment".into(),
         ));
+    }
+    if current.perpay.is_some() {
+        perpay::wake_tx(conn, order_id)?;
     }
     audit_tx(
         conn,
@@ -4930,18 +4988,27 @@ fn supersede_payable_topups_tx(
     user_id: &str,
     time: &str,
 ) -> Result<usize, AppError> {
+    supersede_except_tx(conn, user_id, time, None)
+}
+
+fn supersede_except_tx(
+    conn: &Connection,
+    user_id: &str,
+    time: &str,
+    except: Option<&str>,
+) -> Result<usize, AppError> {
     let ids = {
         let mut statement = conn
             .prepare(
                 "SELECT id FROM market_topup_orders
-                 WHERE user_id = ?1 AND buyer_abandoned_at IS NULL
+                 WHERE user_id = ?1 AND buyer_abandoned_at IS NULL AND (?2 IS NULL OR rowid < (SELECT rowid FROM market_topup_orders WHERE id=?2))
                    AND cancel_requested_at IS NULL
                    AND status IN ('created', 'creating', 'create_unknown', 'pending')
                  ORDER BY created_at, id",
             )
             .map_err(db_error("prepare superseded top-ups"))?;
         statement
-            .query_map(params![user_id], |row| row.get::<_, String>(0))
+            .query_map(params![user_id, except], |row| row.get::<_, String>(0))
             .map_err(db_error("query superseded top-ups"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error("read superseded top-ups"))?
@@ -4958,6 +5025,9 @@ fn supersede_payable_topups_tx(
             )
             .map_err(db_error("supersede payable top-up"))?;
         if changed == 1 {
+            if perpay::is_order(conn, id)? {
+                perpay::wake_tx(conn, id)?;
+            }
             audit_tx(
                 conn,
                 user_id,
@@ -5229,12 +5299,21 @@ async fn create_topup(
     {
         return Err(AppError::BadRequest("unsupported payment method".into()));
     }
+    let is_perpay = {
+        let conn = state.store.conn.lock().await;
+        perpay::is_channel(&conn, &input.channel_id)?
+    };
+    if is_perpay {
+        let view = perpay::create(&state, &session, owner, client_ip, idem, input).await?;
+        return Ok((no_store(), Json(view)));
+    }
     let (order_id, merchant_order_id, revision, channel_id, loaded, existing_view, body, reused) = {
         let conn = state.store.conn.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error("begin top-up"))?;
         crate::market_finance_auth::require_live_session_tx(&tx, &session, &now())?;
+        perpay::reject_channel(&tx, &input.channel_id)?;
         binance_pay::reject_channel_tx(&tx, &input.channel_id)?;
         let quote = quotes::read_quote_tx(&tx, &session.user_id, &input.quote_id)?;
         if quote.channel_id != input.channel_id
@@ -6534,7 +6613,8 @@ fn bound_webhook_order_tx(
 ) -> Result<Option<(String, i64)>, AppError> {
     conn.query_row(
         "SELECT id, channel_revision FROM market_topup_orders
-         WHERE merchant_order_id = ?1 AND channel_id = ?2",
+         WHERE merchant_order_id = ?1 AND channel_id = ?2
+            AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay')",
         params![merchant_order_hint, channel_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     )
@@ -6660,7 +6740,7 @@ async fn handle_unbound_webhook(
                 "SELECT c.id, c.current_revision FROM market_payment_channels c
                  JOIN market_payment_channel_revisions r
                    ON r.channel_id = c.id AND r.revision = c.current_revision
-                 WHERE c.archived_at IS NULL AND r.webhook_mode = 'signed'
+                 WHERE c.archived_at IS NULL AND c.gateway_kind='dujiaopay' AND r.webhook_mode = 'signed'
                    AND (?1 IS NULL OR c.id = ?1)
                  ORDER BY c.rollout_state = 'off', c.sort_order, c.id LIMIT 16",
             )
@@ -6783,7 +6863,7 @@ async fn dujiaopay_webhook_hint(
         let conn = state.store.conn.lock().await;
         conn.query_row(
             "SELECT id, channel_id, channel_revision FROM market_topup_orders
-             WHERE merchant_order_id = ?1",
+             WHERE merchant_order_id = ?1 AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay')",
             params![merchant_order_hint],
             |row| {
                 Ok((
@@ -7196,7 +7276,7 @@ fn pending_topups_tx(conn: &Connection) -> Result<Vec<PendingTopup>, AppError> {
          FROM market_topup_orders
          WHERE COALESCE(next_reconcile_at, updated_at) <= ?1
            AND local_close_reason IS NULL
-           AND gateway_chain IS NOT 'binance_pay'
+           AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay')
            AND status IN ('created', 'creating', 'create_unknown', 'pending', 'verifying',
                           'expired', 'cancelled', 'review_required')
            AND (created_at >= ?2 OR status NOT IN ('expired', 'cancelled')
@@ -7243,6 +7323,7 @@ fn claim_reconciliation_tx(conn: &Connection, order_id: &str) -> Result<bool, Ap
             "UPDATE market_topup_orders
          SET next_reconcile_at = ?3, reconcile_hint_pending = 0
          WHERE id = ?1 AND status != 'credited'
+           AND channel_id IN (SELECT id FROM market_payment_channels WHERE gateway_kind='dujiaopay')
            AND COALESCE(next_reconcile_at, updated_at) <= ?2",
             params![order_id, time, leased_until],
         )
@@ -7935,6 +8016,7 @@ pub async fn run_service(
     // Binance Pay polls each receiving account's history on its own task;
     // the requests go through each account's proxy and must never hold up
     // DujiaoPay reconciliation.
+    let perpay_task = tokio::spawn(perpay::run(state.clone(), shutdown.clone()));
     let binance_task = tokio::spawn(binance_pay::run_poller(state.clone(), shutdown.clone()));
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -8042,6 +8124,8 @@ pub async fn run_service(
     let _ = voucher_task.await;
     earnings_task.abort();
     let _ = earnings_task.await;
+    perpay_task.abort();
+    let _ = perpay_task.await;
     binance_task.abort();
     let _ = binance_task.await;
     Ok(())

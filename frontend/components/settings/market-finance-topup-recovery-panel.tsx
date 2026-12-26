@@ -1,6 +1,8 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
+import { perpayOrderHref } from "@/lib/finance-navigation";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -49,7 +51,7 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [ownerAction, setOwnerAction] = React.useState<TopupOwnerAction | null>(null);
-  const selected = topups.find((item) => item.id === selectedId) ?? null;
+  const selected = topups.find((item) => item.gatewayKind !== "perpay" && item.id === selectedId) ?? null;
   const manualReferenceValid = /^[A-Za-z0-9_.:/-]{8,128}$/.test(manualReference.trim());
   const canSubmit = !!preview?.canRecover && (!preview.requiresManualReference || (manualReferenceValid && manualChecked));
   const previewDeadline = preview?.gatewayStatus === "awaiting_payment" ? preview.selectionDeadline : preview?.expiresAt;
@@ -241,9 +243,11 @@ export function MarketFinanceTopupRecoveryPanel({ refreshKey, onRecovered }: { r
               ].filter(Boolean).join(" · ")}
             </p> : null}
           </div>
-          <Button size="sm" variant="outline" isDisabled={busy} onPress={() => select(item)}>
+          {item.gatewayKind === "perpay"
+            ? <Link href={perpayOrderHref(item.id)} className="inline-flex h-9 items-center rounded-lg border border-input bg-white px-3 font-medium text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">{t("perpay.owner.title")}</Link>
+            : <Button size="sm" variant="outline" isDisabled={busy} onPress={() => select(item)}>
             {t("settings.marketFinance.topupRecovery.inspect")}
-          </Button>
+          </Button>}
         </li>)}
       </ul> : null}
       {nextCursor ? <Button size="sm" variant="outline" isDisabled={busy || loadingMore} onPress={() => void loadMore()}>

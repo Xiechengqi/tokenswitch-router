@@ -29,6 +29,7 @@ export function channelSettingsSummary(channel: MarketPaymentChannel, t: ReturnT
   const settings = channel.settings;
   if (!settings) return null;
   // Binance Pay has one fixed mode (its own cashier) and two coins.
+  if (channel.gatewayKind === "perpay") return t("marketWallet.topupMethod.alipay");
   if (channel.gatewayKind === "binance_pay") return [t("marketWallet.topupMethod.binance_pay"), "USDT · USDC"].join(" · ");
   const methods = settings.allowedMethods.length
     ? t("settings.marketFinance.channel.methodsCount", { count: settings.allowedMethods.length })
@@ -117,7 +118,7 @@ export function MarketChannelSettingsDialog({ channel, onClose, onSaved, onConfl
           <form onSubmit={(event) => void submit(event)}>
             <Modal.Body className="grid max-h-[65vh] gap-4 overflow-y-auto text-sm">
               {channel ? <p className="font-medium">{channel.displayName}</p> : null}
-              {channel?.gatewayKind !== "binance_pay" ? <>
+              {channel?.gatewayKind === "dujiaopay" ? <>
               <div className="grid gap-1">
                 <span className="font-medium">{t("settings.marketFinance.channel.orderMode")}</span>
                 <CompactSelect autoFocus ariaLabel={t("settings.marketFinance.channel.orderMode")} className="w-full" triggerClassName="h-11" value={orderMode} onChange={value => setOrderMode(value as MarketTopupOrderMode)}

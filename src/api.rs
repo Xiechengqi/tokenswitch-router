@@ -952,6 +952,11 @@ async fn ip_blacklist_middleware(
             .uri()
             .path()
             .strip_prefix("/v1/payment-webhooks/dujiaopay/")
+            .or_else(|| {
+                req.uri()
+                    .path()
+                    .strip_prefix("/v1/payment-webhooks/perpay/")
+            })
             .is_some_and(|id| !id.is_empty() && id.len() <= 80 && !id.contains('/'));
     if !is_user_model_api && payment_webhook_path {
         if !source_ip_from_request(&req)

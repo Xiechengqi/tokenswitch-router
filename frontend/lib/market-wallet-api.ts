@@ -48,6 +48,7 @@ export type MarketWalletTransaction = {
 export type MarketTopupOrderMode = "cashier" | "direct";
 
 export type MarketWalletTopup = {
+  perpay?: { cnyAmountFen: number; receivedFen: number | null; expiresAt: string | null; review: boolean } | null;
   id: string;
   channelId: string;
   amountMinor: number;
@@ -111,6 +112,8 @@ export type MarketTopupPaymentInstructions = {
 };
 
 export type MarketTopupGatewayStatus = {
+  checkoutOrigin?: string | null;
+  checkoutUrl?: string | null;
   gatewayStatus: string;
   canPay: boolean;
   payabilityReason?: MarketTopupPayabilityReason;
@@ -173,7 +176,7 @@ export type MarketPaymentChannel = {
   gatewayKind: MarketPaymentGatewayKind;
 };
 
-export type MarketPaymentGatewayKind = "dujiaopay" | "binance_pay";
+export type MarketPaymentGatewayKind = "dujiaopay" | "binance_pay" | "perpay";
 
 export type MarketWalletPaymentMethod = {
   tokenId: string;
@@ -185,7 +188,7 @@ export type MarketWalletPaymentMethod = {
 
 export type MarketWalletChannel = Pick<MarketPaymentChannel, "id" | "displayName" | "gatewayKind"> & {
   /** Buyer-facing category supplied by Router; never infer it from a merchant name. */
-  methodCategory: "crypto" | "binance_pay";
+  methodCategory: "crypto" | "binance_pay" | "alipay";
   orderMode?: MarketTopupOrderMode;
   methods?: MarketWalletPaymentMethod[];
   minTopupMinor?: number;
@@ -283,6 +286,7 @@ export type MarketFinanceCase = {
 };
 
 export type MarketFinanceTopup = {
+  gatewayKind?: MarketPaymentGatewayKind;
   id: string;
   userId: string;
   channelId: string;

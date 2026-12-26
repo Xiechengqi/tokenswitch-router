@@ -132,7 +132,7 @@ export function MarketPaymentChannelsPanel({ canEdit, active, source }: { canEdi
       } else if (cause instanceof ApiError && cause.code === "MARKET_PAYMENT_METHOD_CHANNEL_ACTIVE") {
         const method = cause.details?.method;
         setError(t("settings.marketPaymentChannels.methodActive", {
-          method: method === "crypto" || method === "binance_pay" ? t(`marketWallet.topupMethod.${method}`) : String(method ?? ""),
+          method: method === "crypto" || method === "binance_pay" || method === "alipay" ? t(`marketWallet.topupMethod.${method}`) : String(method ?? ""),
           channel: String(cause.details?.displayName ?? cause.details?.channelId ?? ""),
         }));
       } else {
@@ -208,7 +208,7 @@ export function MarketPaymentChannelsPanel({ canEdit, active, source }: { canEdi
   };
 
   // Binance Pay shares the channel table but is managed in its own panel.
-  const dujiaoChannels = channels.filter((channel) => channel.gatewayKind !== "binance_pay");
+  const dujiaoChannels = channels.filter((channel) => channel.gatewayKind === "dujiaopay");
   const activeChannels = dujiaoChannels.filter((channel) => !channel.archivedAt);
   const archivedChannels = dujiaoChannels.filter((channel) => !!channel.archivedAt);
   const dialogValid = !!dialog && formValid(dialog.kind, form, dialog.channel);

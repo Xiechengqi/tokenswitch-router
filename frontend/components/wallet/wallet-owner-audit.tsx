@@ -14,7 +14,7 @@ import { Button, Modal } from "@heroui/react";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { OWNER_DIALOG_CLASS } from "@/components/settings/market-finance-shared";
-import { financeDeskHref } from "@/lib/finance-navigation";
+import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { chainTransactionUrl } from "@/lib/market-explorer";
 import {
   cancelMarketFinanceTopup,
@@ -109,9 +109,11 @@ export function WalletOwnerAudit({ onChanged }: { onChanged: () => Promise<void>
                   {order.userEmail ?? order.userId} · {time(order.createdAt)}
                 </p>
               </div>
-              <button type="button" className={ROW_ACTION} onClick={() => { setNotice(""); setOpen(order); }}>
+              {order.gatewayKind === "perpay"
+                ? <Link href={perpayOrderHref(order.id)} className={ROW_ACTION}>{translate("perpay.owner.title")}</Link>
+                : <button type="button" className={ROW_ACTION} onClick={() => { setNotice(""); setOpen(order); }}>
                 {t("Handle", "处理")}
-              </button>
+              </button>}
             </li>
           ))}
         </ul>

@@ -24,7 +24,7 @@ use crate::error::AppError;
 
 const MANUAL_SOURCES: &[&str] = &["merchant_claim", "platform_manual", "merchant_manual"];
 
-fn valid_reference(value: &str) -> bool {
+pub(super) fn valid_reference(value: &str) -> bool {
     (8..=128).contains(&value.len())
         && value
             .bytes()
@@ -70,6 +70,7 @@ async fn authenticated_gateway(
 ) -> Result<(OrderSnapshot, LoadedRevision, GatewayOrder), AppError> {
     let (snapshot, loaded) = {
         let conn = state.store.conn.lock().await;
+        super::perpay::reject_order(&conn, order_id)?;
         super::binance_pay::reject_order_tx(&conn, order_id)?;
         let snapshot = snapshot_tx(&conn, order_id)?;
         let loaded = load_order_revision(
@@ -435,14 +436,14 @@ pub(super) async fn credit_manual_claim(
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ReverseRequest {
-    amount_minor: i64,
-    evidence_reference: String,
-    reason_code: String,
-    dry_run: bool,
+    pub(super) amount_minor: i64,
+    pub(super) evidence_reference: String,
+    pub(super) reason_code: String,
+    pub(super) dry_run: bool,
     /// The shortfall the dry run showed. Required to commit: a different
     /// value means the balance moved and the Owner must review again.
     #[serde(default)]
-    expected_shortfall_minor: Option<i64>,
+    pub(super) expected_shortfall_minor: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -463,6 +464,31 @@ fn apply_reversal_tx(
     actor: &str,
     input: &ReverseRequest,
     time: &str,
+) -> Result<ReverseView, AppError> {
+    super::perpay::reject_order(conn, order_id)?;
+    reverse_tx(conn, order_id, actor, input, time, false)
+}
+
+pub(super) fn perpay_reversal_tx(
+    conn: &Connection,
+    order_id: &str,
+    actor: &str,
+    input: &ReverseRequest,
+    time: &str,
+) -> Result<ReverseView, AppError> {
+    if !super::perpay::is_order(conn, order_id)? {
+        return Err(AppError::Conflict("PerPay order required".into()));
+    }
+    reverse_tx(conn, order_id, actor, input, time, true)
+}
+
+fn reverse_tx(
+    conn: &Connection,
+    order_id: &str,
+    actor: &str,
+    input: &ReverseRequest,
+    time: &str,
+    perpay: bool,
 ) -> Result<ReverseView, AppError> {
     let snapshot = snapshot_tx(conn, order_id)?;
     if snapshot.status != "credited" {
@@ -491,7 +517,9 @@ fn apply_reversal_tx(
             |row| row.get(0),
         )
         .map_err(db_error("check recorded gateway refund"))?;
-    if !refund_recorded {
+    // The PerPay decision already checked a matching refund reference or
+    // a verified withdrawal. A correction does not fabricate a refund record.
+    if !refund_recorded && !perpay {
         return Err(AppError::Conflict(
             "no DujiaoPay refund has been recorded for this top-up".into(),
         ));

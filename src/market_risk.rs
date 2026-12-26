@@ -47,7 +47,7 @@ pub(crate) fn require_topup_admission_tx(
             "new top-ups are paused pending financial review",
         ));
     }
-    let (own,ch,all,hour):(i64,i64,i64,i64)=conn.query_row("SELECT COALESCE(SUM(CASE WHEN o.user_id=?1 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN o.channel_id=?2 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(o.amount_minor),0),COALESCE(SUM(CASE WHEN r.order_id IS NULL OR julianday(r.observed_at)>julianday(?3)-1.0/24 THEN o.amount_minor ELSE 0 END),0) FROM market_topup_orders o LEFT JOIN market_topup_receipts r ON r.order_id=o.id WHERE (r.order_id IS NOT NULL AND julianday(r.observed_at)>julianday(?3)-1) OR (r.order_id IS NULL AND o.status NOT IN ('expired','cancelled','failed','credited'))",params![user,channel,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db_error("sum reserved top-up exposure"))?;
+    let (own,ch,all,hour):(i64,i64,i64,i64)=conn.query_row("SELECT COALESCE(SUM(CASE WHEN o.user_id=?1 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN o.channel_id=?2 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(o.amount_minor),0),COALESCE(SUM(CASE WHEN r.order_id IS NULL OR julianday(r.observed_at)>julianday(?3)-1.0/24 THEN o.amount_minor ELSE 0 END),0) FROM market_topup_orders o LEFT JOIN market_topup_observed_receipts r ON r.order_id=o.id WHERE (r.order_id IS NOT NULL AND julianday(r.observed_at)>julianday(?3)-1) OR (r.order_id IS NULL AND o.status NOT IN ('expired','cancelled','failed','credited'))",params![user,channel,time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db_error("sum reserved top-up exposure"))?;
     for (used, max) in [
         (own, p.topup_user_day_minor),
         (ch, p.topup_channel_day_minor),
@@ -76,7 +76,7 @@ pub(crate) fn settlement_review_tx(
     if p.topup_circuit_open {
         return Ok(Some("topup_circuit_open"));
     }
-    let (day,ch,hour,own):(i64,i64,i64,i64)=conn.query_row("SELECT COALESCE(SUM(o.amount_minor),0),COALESCE(SUM(CASE WHEN o.channel_id=?1 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN julianday(r.observed_at)>julianday(?2)-1.0/24 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN o.user_id=(SELECT user_id FROM market_topup_orders WHERE id=?3) THEN o.amount_minor ELSE 0 END),0) FROM market_topup_orders o JOIN market_topup_receipts r ON r.order_id=o.id WHERE julianday(r.observed_at)>julianday(?2)-1",params![channel,time,order],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db_error("sum credited top-up velocity"))?;
+    let (day,ch,hour,own):(i64,i64,i64,i64)=conn.query_row("SELECT COALESCE(SUM(o.amount_minor),0),COALESCE(SUM(CASE WHEN o.channel_id=?1 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN julianday(r.observed_at)>julianday(?2)-1.0/24 THEN o.amount_minor ELSE 0 END),0),COALESCE(SUM(CASE WHEN o.user_id=(SELECT user_id FROM market_topup_orders WHERE id=?3) THEN o.amount_minor ELSE 0 END),0) FROM market_topup_orders o JOIN market_topup_observed_receipts r ON r.order_id=o.id WHERE julianday(r.observed_at)>julianday(?2)-1",params![channel,time,order],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db_error("sum credited top-up velocity"))?;
     if own
         .checked_add(minor)
         .is_none_or(|n| n > p.topup_user_day_minor)

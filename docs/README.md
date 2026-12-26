@@ -68,6 +68,7 @@
 | [market-platform-wallet.md](wallet/market-platform-wallet.md) | 权威 | 平台钱包当前契约与专题文档入口 |
 | [market-platform-wallet-implementation.md](history/market-platform-wallet-implementation.md) | 历史 | 平台钱包设计与实施过程归档 |
 | [market-earnings-automatic-credit.md](wallet/market-earnings-automatic-credit.md) | 权威 | 供应商收益 7 天后自动入账 |
+| [market-perpay.md](wallet/market-perpay.md) | 权威 | 支付宝独立接入、原价收款、试付、核对与回退 |
 | [market-topup-recovery.md](wallet/market-topup-recovery.md) | 权威 | 充值掉单恢复流程 |
 | [market-voucher-market.md](wallet/market-voucher-market.md) | 权威 | 卡密市场规则 |
 | [market-wallet-security.md](wallet/market-wallet-security.md) | 权威 | 钱包高风险操作确认与安全策略 |

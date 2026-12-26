@@ -8,7 +8,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WALLET_SECONDARY_BUTTON, WalletSectionLabel } from "@/components/market/wallet-primitives";
 import { voucherMarketHref } from "@/lib/dashboard-nav";
 import { closeMarketWalletTopup, type MarketWalletTopup } from "@/lib/market-wallet-api";
-import { formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { formatCnyFen, formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { decideTransferReturn, type AwaitingReturn } from "@/lib/wallet-transfer-returns";
 import { isOpenTopup } from "./use-wallet-data";
@@ -70,12 +70,12 @@ export function WalletPendingActions({
       {error ? <p role="alert" className="rounded-lg bg-destructive/5 px-3 py-2 text-sm text-destructive">{error}</p> : null}
       <ul className="divide-y divide-border">
         {open.map((order) => {
-          const amount = formatMinorUsd(order.amountMinor);
+          const amount = order.perpay ? t("perpay.due", { amount: formatCnyFen(order.perpay.cnyAmountFen) }) : formatMinorUsd(order.amountMinor);
           const awaiting = order.buyerView ? order.buyerView.state === "awaiting_payment" : order.status === "pending";
           const canPay = order.buyerView?.canPay ?? awaiting;
           const canClose = order.buyerView?.canClose ?? awaiting;
           const until = order.buyerView?.payUntil ?? order.autoCloseAt;
-          const reviewing = order.status === "review_required";
+          const reviewing = order.status === "review_required" || order.perpay?.review;
           return (
             <li key={order.id} className={ROW}>
               <div className="grid min-w-0 gap-0.5">

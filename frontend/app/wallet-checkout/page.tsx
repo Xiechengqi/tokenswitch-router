@@ -19,7 +19,7 @@ import {
   type MarketTopupGatewayStatus,
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
-import { verifiedPayableCheckoutUrl } from "@/lib/market-wallet-money";
+import { verifiedPayableCheckoutUrl, verifiedPerpayCheckoutUrl } from "@/lib/market-wallet-money";
 
 function walletHref(topupId: string | null) {
   return topupId ? `/account/wallet/?topup=${encodeURIComponent(topupId)}` : "/account/wallet/";
@@ -65,7 +65,9 @@ function CheckoutRedirect() {
         const gateway = await getMarketWalletTopupGatewayStatus(topupId);
         if (!active) return;
         const serverNow = Date.parse(gateway.serverNow);
-        const checkoutUrl = verifiedPayableCheckoutUrl(
+        const checkoutUrl = order.perpay
+          ? verifiedPerpayCheckoutUrl(order, gateway)
+          : verifiedPayableCheckoutUrl(
           order.status,
           order.checkoutUrl,
           gateway,

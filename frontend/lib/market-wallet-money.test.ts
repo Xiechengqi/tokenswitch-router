@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatWalletUnits,
+  formatCnyFen,
+  verifiedPerpayCheckoutUrl,
   formatWalletUnitsAsCny,
   parseUsdMinor,
   roundWalletUnits,
@@ -218,4 +220,32 @@ test("rounds wallet units without hiding small amounts", () => {
   assert.equal(roundWalletUnits("0", 4), "$0.0000");
   assert.equal(roundWalletUnits("-8640000", 2), "−$1.00");
   assert.equal(roundWalletUnits("10800000000", 2), "$1,250.00");
+});
+
+test("Alipay displays exact fen and accepts only the order-bound fresh checkout", () => {
+  assert.equal(formatCnyFen(7200), "¥72.00");
+  assert.equal(formatCnyFen(1), "¥0.01");
+  assert.equal(formatCnyFen(-101), "−¥1.01");
+  const checkoutOrigin = "https://pay.example.org";
+  const checkoutUrl = checkoutOrigin + "/checkout/pct1_" + "a".repeat(43);
+  const expiresAt = "2026-12-26T00:01:00Z";
+  const order = { status: "pending", buyerAbandonedAt: null, perpay: { review: false, expiresAt } };
+  const gateway = { gatewayStatus: "OPEN", canPay: true, payabilityReason: "payable", expiresAt, serverNow: "2026-12-26T00:00:00Z", checkoutOrigin, checkoutUrl };
+  assert.equal(verifiedPerpayCheckoutUrl(order, gateway), checkoutUrl);
+  assert.equal(safeCheckoutUrl(checkoutUrl), null);
+  assert.equal(shouldResetTopupIdempotency({ ...order, checkoutUrl: null }), false);
+  for (const raw of [
+    checkoutUrl + "?", checkoutUrl + "#", checkoutUrl + "a", checkoutUrl.slice(0, -1),
+    checkoutUrl.replace("pay.", "pay.evil."), checkoutUrl.replace("pay.", "other@pay."),
+    checkoutUrl.replace("https:", "http:"), checkoutUrl.replace("pct1_", "%70ct1_"),
+    checkoutUrl.replace("/checkout", "/other/../checkout"), checkoutUrl.replace("/checkout", "\\checkout"),
+    "https://www.dujiaopay.com/checkout/test", checkoutUrl + "\n",
+  ]) assert.equal(verifiedPerpayCheckoutUrl(order, { ...gateway, checkoutUrl: raw }), null, raw);
+  for (const change of [
+    { expiresAt: null }, { serverNow: expiresAt }, { serverNow: "invalid" }, { canPay: false },
+    { gatewayStatus: "CLOSED" }, { payabilityReason: "order_changed" }, { checkoutOrigin: undefined },
+  ]) assert.equal(verifiedPerpayCheckoutUrl(order, { ...gateway, ...change }), null);
+  for (const change of [
+    { perpay: null }, { perpay: { review: true, expiresAt } }, { buyerAbandonedAt: expiresAt }, { status: "credited" },
+  ]) assert.equal(verifiedPerpayCheckoutUrl({ ...order, ...change }, gateway), null);
 });

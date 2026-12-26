@@ -96,6 +96,10 @@ function lineAt(source, index) {
 }
 
 function allowedLegacyAssertion(relativePath, source, index, ruleName) {
+  // PerPay Native v1 mandates this JSON key for the CNY amount in fen.
+  if (relativePath === "src/market_payments/perpay/client.rs" && ruleName === "Client prepaid invoice amount field") {
+    return /^pub\(super\) const AMOUNT_FIELD:\s*&str\s*=\s*"amount_cents";$/.test(lineAt(source, index).trim());
+  }
   // A C2C credit reservation has its own offline-payment window. It is not
   // the retired per-Share/per-Client prepaid billing deadline. No other
   // legacy billing symbols are allowed in the new module or its tests.

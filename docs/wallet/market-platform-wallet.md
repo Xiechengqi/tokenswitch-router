@@ -32,20 +32,20 @@
 
 - USD 是唯一权威记账货币。
 - 金额使用整数记账单位，不能用浮点凑账。
-- CNY 只是实时汇率下的近似显示。
+- 普通钱包页面的 CNY 折算供参考。[支付宝充值](market-perpay.md)单独锁定人民币应付金额，记录原价、应付和实收。钱包继续用 USD 记账。
 - 账本必须保持零和；充值、消费、退款、收益和卡密流转都要有可核验的 journal/posting/evidence 链。
 - 新订单、新充值、收益结算和卡密操作都有独立暂停或风控边界，不能用全局开关语义互相替代。
 
 ## 充值
 
-充值渠道由 Router Owner 配置。DujiaoPay 和 Binance Pay 的接入细节以运行手册和支付契约为准。通用规则是：
+Router Owner 可配置 DujiaoPay、Binance Pay 和 [PerPay 支付宝](market-perpay.md)。各渠道遵循下列规则。
 
 - 买家先创建充值订单，再进入站内 checkout 页核实订单可付。
 - 浏览器回跳或支付成功页本身不等于到账。
 - Router 必须认证查单并核对链上或网关回执后才入账。
 - 金额、币种、网络、订单状态或付款来源不一致时进入核对，不自动入账。
 - 充值维护费只向买家在充值时收取，消费、续费、转账和收益到账不再重复收取。
-- 掉单和恢复流程见 [充值掉单恢复](market-topup-recovery.md)。
+- 查单与恢复流程分别见 [DujiaoPay 充值掉单恢复](market-topup-recovery.md) 和 [支付宝核对与回退](market-perpay.md)。
 
 ## 官方充值模式与资金轨道
 

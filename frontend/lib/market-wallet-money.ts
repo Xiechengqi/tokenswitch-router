@@ -96,10 +96,11 @@ export function shouldResetTopupIdempotency(order: {
   status: string;
   checkoutUrl: string | null;
   buyerAbandonedAt: string | null;
+  perpay?: unknown;
 }) {
   return !!order.buyerAbandonedAt
     || ["credited", "review_required", "expired", "cancelled", "verifying"].includes(order.status)
-    || (order.status === "pending" && !order.checkoutUrl);
+    || (order.status === "pending" && !order.perpay && !order.checkoutUrl);
 }
 
 export function topupDisplayStatus(status: string, gatewayStatus?: string | null, abandoned = false) {
@@ -250,4 +251,30 @@ export function formatMinorUsd(minor: number) {
   const whole = Math.trunc(Math.abs(minor) / 100);
   const cents = Math.abs(minor) % 100;
   return `${minor < 0 ? "−" : ""}$${whole.toLocaleString("en-US")}.${String(cents).padStart(2, "0")}`;
+}
+
+/** Settlement prices are exact and already rounded by the Router. */
+export function formatCnyFen(fen: number) {
+  const absolute = Math.abs(fen);
+  return (fen < 0 ? "−" : "") + "¥" + Math.floor(absolute / 100) + "." + String(absolute % 100).padStart(2, "0");
+}
+
+/** Require a fresh server preflight. No tokens come from query parameters or history. */
+export function verifiedPerpayCheckoutUrl(
+  order: { status: string; buyerAbandonedAt: string | null; perpay?: { review: boolean; expiresAt: string | null } | null },
+  gateway: { canPay: boolean; gatewayStatus: string; payabilityReason?: string; serverNow: string; expiresAt: string | null; checkoutUrl?: string | null; checkoutOrigin?: string | null },
+) {
+  const { checkoutOrigin, checkoutUrl, expiresAt, serverNow } = gateway;
+  if (order.status !== "pending" || order.buyerAbandonedAt || !order.perpay || order.perpay.review
+    || !gateway.canPay || gateway.gatewayStatus !== "OPEN" || gateway.payabilityReason !== "payable"
+    || !expiresAt || order.perpay.expiresAt !== expiresAt || !(Date.parse(expiresAt) > Date.parse(serverNow))
+    || !checkoutUrl || !checkoutOrigin || !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(checkoutOrigin)) return null;
+  try {
+    const url = new URL(checkoutUrl);
+    if (url.origin !== checkoutOrigin || !/^\/checkout\/pct1_[A-Za-z0-9_-]{43}$/.test(url.pathname)
+      || checkoutUrl !== checkoutOrigin + url.pathname) return null;
+    return checkoutUrl;
+  } catch {
+    return null;
+  }
 }

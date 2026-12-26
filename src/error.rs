@@ -121,7 +121,11 @@ impl IntoResponse for AppError {
                 ..
             } => Some(1),
             AppError::Coded {
-                code: "model_temporarily_unavailable",
+                code:
+                    "model_temporarily_unavailable"
+                    | "PERPAY_AMOUNT_BUSY"
+                    | "PERPAY_UNAVAILABLE"
+                    | "PERPAY_RATE_LIMIT",
                 details,
                 ..
             } => details["retryAfterSeconds"].as_u64(),
