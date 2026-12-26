@@ -271,6 +271,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Share 退租进度更新",
     },
     NotificationKind {
+        kind: "client_ai_unreachable",
+        mandatory: false,
+        subject_en: "Your rented Client cannot reach an AI service",
+        subject_zh: "你租用的 Client 无法访问模型服务",
+    },
+    NotificationKind {
         kind: "client_termination_claim",
         mandatory: true,
         subject_en: "Client termination compensation claim",
@@ -937,6 +943,17 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if item.event_kind == "client_ai_unreachable" {
+        let label = item.payload["clientLabel"].as_str().unwrap_or("Client");
+        let services = item.payload["services"].as_str().unwrap_or_default();
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!(
+                "{label} 连续两次访问 {services} 都被拒绝。请打开「管理租约」查看最新结果。\n{services} rejected two consecutive checks from {label}. Open Manage rental for the latest results.\n\n{link}"
+            ),
+        );
+    }
     if item.event_kind.starts_with("token_balance_") {
         let available_units = item.payload["availableUnits"]
             .as_str()

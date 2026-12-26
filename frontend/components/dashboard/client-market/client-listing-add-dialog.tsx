@@ -6,6 +6,7 @@ import { ArrowUpRight, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ClientAiReachStatus } from "./client-ai-reach";
 import { ApiError, getDashboard } from "@/lib/api";
 import {
   buildDashboardHref,
@@ -499,6 +500,7 @@ export function ClientListingAddDialog({
                       {t("clientMarket.listing.unavailableSelection")}
                     </p>
                   )}
+                  {check && <ClientAiReachStatus reach={check.aiReach} mode="checklist" />}
                 </div>
                 {showPricing && (
                   <form

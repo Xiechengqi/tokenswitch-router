@@ -22,6 +22,7 @@ import type { MessageKey } from "@/lib/i18n";
 import { CLIENT_MARKET_POLL_MS, endReasonKey } from "./host-utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { ClientEgressLine, useBilledTime } from "./online-shop";
+import { ClientAiReachStatus } from "./client-ai-reach";
 
 export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onForbidden }: {
   id: string; refreshKey: string; onChanged: () => void; onTerminationOpen: (id: string) => void; onForbidden: () => void;
@@ -126,6 +127,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                 {rental.egressDiffers ? <span className="text-xs text-amber-800">{t("clientRentals.egressDiffers")}</span> : null}
               </div>
             ) : null}
+            <ClientAiReachStatus reach={rental.aiReach} mode="detail" />
             <RecordDetailList
               items={[
                 { label: t("rentalAudit.status"), value: t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`) },

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub(crate) mod ai_reach;
 pub(crate) mod lifecycle;
 mod reconcile;
 pub(crate) use reconcile::run;
@@ -188,6 +189,8 @@ struct ClientStatus {
     fenced: bool,
     cleanup_safe: bool,
     hardware: Option<Hardware>,
+    #[serde(default)]
+    ai_reach: Value,
     events: Vec<AccessEvent>,
     version: String,
 }
@@ -717,6 +720,7 @@ async fn preflight(
         "checks": checks, "online": online, "paidReady": paid_blocker.is_none(), "paidBlocker": paid_blocker, "workspace": false,
         "hardware": false, "egress": false, "ready": false, "blocker": blocker,
         "probeStatus": "skipped", "countryCode": null,
+        "aiReach": ai_reach::public(&Value::Null, stamp()),
     });
     if blocker.is_some() {
         return Ok(Json(result));
@@ -745,6 +749,11 @@ async fn preflight(
         Ok(st) => {
             result["probeStatus"] = json!("completed");
             result["exclusiveManagement"] = json!(st.exclusive_management);
+            if egress {
+                let now = stamp();
+                result["aiReach"] =
+                    ai_reach::public(&ai_reach::update(&Value::Null, &st.ai_reach, now), now);
+            }
             let workspace_blocker = st.workspace_blocker(&a.email);
             let hardware = st.hardware.as_ref().is_some_and(|h| h.validate().is_ok());
             if hardware {
@@ -841,6 +850,7 @@ async fn list(
             .ok_or_else(|| ListingBlocker::HardwareUnavailable.error())?;
         let snapshot = json!({"exclusiveManagement":st.exclusive_management, "ownerRental":st.owner_rental,
             "physicalHostLease":st.physical_host_lease,
+            "aiReach":ai_reach::update(&Value::Null, &st.ai_reach, stamp()),
             "hardware":hardware, "version":st.version.chars().take(80).collect::<String>()});
         let (sequence, egress_verified): (i64, bool) = tx.query_row(
             "UPDATE online_client_listings SET sequence=max(sequence,?3+1),challenge=NULL,
@@ -1703,6 +1713,7 @@ async fn listings_value(
            {owner_filter} {item_filter}
          ORDER BY (l.availability='available') DESC, i.created_at, l.installation_id"
     )).market()?;
+    let now = stamp();
     let rows = stmt.query_map(params![me, query.installation_id], |r| {
         let installation: String = r.get(0)?;
         let check = r.get::<_, Option<String>>(8)?
@@ -1731,6 +1742,7 @@ async fn listings_value(
             "cyclePriceMinor": offer.price, "freeDays": offer.free_days,
             "trialHours": r.get::<_, i64>(5)?, "country": r.get::<_, Option<String>>(6)?,
             "egressIp": crate::store::visible_host_ip(r.get(7)?, owned), "egressDiffers": r.get::<_, bool>(14)?,
+            "aiReach": ai_reach::public(&check["aiReach"], now),
             "hardware": check["hardware"], "healthy": r.get::<_, bool>(9)?, "observedAt": r.get::<_, Option<i64>>(10)?,
             "owned": owned, "occupied": r.get::<_, bool>(12)?, "label": label,
             "clientUrl": owned.then(|| s.config.tunnel_url(&label)),
@@ -2230,7 +2242,8 @@ fn buyer_leases(
         {LEASE_TERM_COLUMNS},
         EXISTS(SELECT 1 FROM public_hosts p WHERE p.label=r.alias AND p.subject_id=r.id AND {WORKSPACE_ACCESS}),
         (SELECT json_group_array(b.share_id) FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
-          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL)
+          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL),
+        CASE WHEN r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN l.check_json END
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         {LEASE_TERM_JOINS}
@@ -2268,6 +2281,7 @@ fn buyer_leases(
                 "egressDiffers": r.get::<_, bool>(28)?,
                 "canOpen": r.get::<_,bool>(34)?,
                 "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(35)?).unwrap_or_default(),
+                "aiReach": ai_reach::public(&ai_reach::stored(r.get(36)?), stamp()),
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
             // paidThrough, nextChargeAt, termEndsAt, endedAt, trialSecondsRemaining.

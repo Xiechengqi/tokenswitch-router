@@ -24,6 +24,7 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { cn } from "@/lib/utils";
 import { onlineListingRentable, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
+import { ClientAiReachStatus } from "./client-ai-reach";
 
 type AfterTrial = "end" | "continue";
 type Pending = { quoteId: string; afterTrial: AfterTrial | null };
@@ -464,6 +465,7 @@ export function useClientCheckout({
                 ) : null}
                 {paid && !trialOnly && !fundingValid ? <p role="alert" className="text-destructive">{t("marketWallet.shortcutUnavailable")}</p> : null}
 
+                <ClientAiReachStatus reach={selected.aiReach} mode="checkout" />
                 {selfRental ? (
                   <p className="text-muted-foreground">{t("clientMarket.shop.selfNote")}</p>
                 ) : (

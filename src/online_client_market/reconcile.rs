@@ -400,7 +400,9 @@ fn apply_status(
     }
     if let Some(hardware) = &st.hardware {
         hardware.validate()?;
-        c.execute("UPDATE online_client_listings SET check_json=?2,hardware_at=?3 WHERE installation_id=?1",
+        c.execute("UPDATE online_client_listings SET check_json=json_set(?2, '$.aiReach',
+            json_extract(CASE WHEN json_valid(check_json) THEN check_json END, '$.aiReach')),
+            hardware_at=?3 WHERE installation_id=?1",
             params![id,json!({"exclusiveManagement":st.exclusive_management,"ownerRental":st.owner_rental,"physicalHostLease":st.physical_host_lease,"hardware":hardware,"version":st.version.chars().take(80).collect::<String>()}).to_string(),now]).market()?;
     } else {
         c.execute(
@@ -944,47 +946,56 @@ async fn recheck_egress(s: &ServerState, id: &str) -> Result<(), AppError> {
         )
         .optional()
         .market()?;
-    let (Ok(_), Some((Some(ip), country))) = (checked, measured) else {
-        tx.commit().market()?;
-        return Ok(());
-    };
-    let (old_ip, old_country): (Option<String>, Option<String>) = tx
+    if let (Ok(st), Some((Some(ip), country))) = (checked, measured) {
+        apply_egress(&tx, id, &ip, country, &st.ai_reach, stamp())?;
+    }
+    tx.commit().market()
+}
+
+fn apply_egress(
+    tx: &Connection,
+    id: &str,
+    ip: &str,
+    country: Option<String>,
+    report: &Value,
+    now: i64,
+) -> Result<(), AppError> {
+    let Some((old_ip, old_country, check)) = tx
         .query_row(
-            "SELECT egress_ip,country_code FROM online_client_listings WHERE installation_id=?1 AND state='listed'",
+            "SELECT egress_ip,country_code,check_json FROM online_client_listings WHERE installation_id=?1 AND state='listed'",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,Option<String>>(2)?)),
         )
         .optional()
-        .market()?
-        .unwrap_or_default();
+        .market()? else { return Ok(()) };
+    let previous = ai_reach::stored(check.filter(|_| old_ip.as_deref() == Some(ip)));
+    let reach = ai_reach::update(&previous, report, now);
     let country = country.or(old_country.clone());
     tx.execute(
-        "UPDATE online_client_listings SET egress_ip=?2,country_code=?3,egress_checked_at=unixepoch()
+        "UPDATE online_client_listings SET egress_ip=?2,country_code=?3,egress_checked_at=?4,
+            check_json=json_set(CASE WHEN json_valid(check_json) THEN check_json ELSE '{}' END,'$.aiReach',json(?5))
          WHERE installation_id=?1 AND state='listed'",
-        params![id, ip, country],
+        params![id, ip, country, now, reach.to_string()],
     )
     .market()?;
-    if old_ip.as_deref().is_some_and(|old| old != ip) {
-        let lease: Option<String> = tx
-            .query_row(
-                "SELECT id FROM online_client_leases WHERE installation_id=?1 AND released_at IS NULL
-                   AND state IN ('starting','active')",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()
-            .market()?;
-        if let Some(lease) = lease {
-            let now = stamp();
+    let changed = old_ip.as_deref().is_some_and(|old| old != ip);
+    let services = ai_reach::blocked_since(&reach, now, now);
+    if (changed || !services.is_empty())
+        && let Some(rental) = current(tx, id)?
+        && matches!(rental.state.as_str(), "starting" | "active")
+        && rental.cutoff.is_none()
+    {
+        let lease = rental.id;
+        if changed {
             super::seller::lease_event_tx(
-                &tx,
+                tx,
                 &lease,
                 &format!("egress:{now}"),
                 "egress_changed",
                 now,
             )?;
             super::seller::notify_tenant_tx(
-                &tx,
+                tx,
                 &lease,
                 &format!("egress:{now}"),
                 "client_egress_changed",
@@ -997,9 +1008,21 @@ async fn recheck_egress(s: &ServerState, id: &str) -> Result<(), AppError> {
                 }),
                 now * 1000,
             )?;
+        } else if rental.until > now {
+            // The outbox also supplies the in-app inbox.
+            crate::market_notifications::enqueue_user_notification_tx(
+                tx,
+                "buyer",
+                &rental.buyer,
+                "client_ai_unreachable",
+                "client_lease",
+                &lease,
+                &format!("lease:{lease}:ai:{now}"),
+                json!({"clientLabel":rental.label, "services":services}),
+                &iso(now)?,
+            )?;
         }
     }
-    tx.commit().market()?;
     Ok(())
 }
 
@@ -1104,10 +1127,97 @@ mod tests {
             fenced: false,
             cleanup_safe: true,
             hardware: None,
+            ai_reach: Value::Null,
             events: vec![],
             version: "test".into(),
             physical_host_lease: false,
         }
+    }
+
+    #[test]
+    fn only_egress_checks_change_ai_results_and_a_new_ip_starts_over() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        let read = || {
+            ai_reach::stored(c.query_row(
+            "SELECT check_json FROM online_client_listings WHERE installation_id='physical'", [], |r| r.get(0),
+        ).unwrap())
+        };
+        let probe = |ip, report, now| apply_egress(&c, "physical", ip, None, &report, now).unwrap();
+        probe("192.0.2.1", json!({"openai":"ok","claude":"blocked"}), 100);
+        probe("192.0.2.1", json!({"openai":"blocked"}), 200);
+        let expected = read();
+        assert_eq!(expected["openai"]["blockedCount"], 1);
+        let mut st = status(1, None);
+        st.ai_reach = json!({"openai":"blocked","claude":"ok"});
+        st.hardware = Some(Hardware {
+            arch: "aarch64".into(),
+            cpu: Some(2.0),
+            memory_bytes: None,
+            disk_bytes: None,
+        });
+        assert!(apply_status(&c, "physical", 1, &st, 300).unwrap());
+        assert_eq!(read(), expected);
+        st.hardware = None;
+        st.owner_rental = false;
+        assert!(apply_status(&c, "physical", 1, &st, 400).unwrap());
+        assert_eq!(read(), expected);
+        probe("192.0.2.2", json!({"claude":"ok"}), 500);
+        assert_eq!(
+            ai_reach::public(&read(), 500),
+            json!({
+                "openai":{"state":"unknown","checkedAt":null},"claude":{"state":"ok","checkedAt":500}
+            })
+        );
+    }
+
+    #[test]
+    fn two_consecutive_refusals_notify_the_current_tenant_once() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        let now = stamp();
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "physical",
+            "owner",
+            "buyer",
+            &iso(now).unwrap(),
+        );
+        let probe = |state: &str, hour: i64| {
+            apply_egress(
+                &c,
+                "physical",
+                "192.0.2.1",
+                None,
+                &json!({"openai":state,"claude":state}),
+                now + hour * EGRESS_RECHECK_SECS,
+            )
+            .unwrap()
+        };
+        let count = || {
+            c.query_row("SELECT count(*) FROM market_notification_outbox
+            WHERE event_kind='client_ai_unreachable' AND recipient_user_id='buyer' AND object_id='lease'",
+            [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        probe("ok", 0);
+        probe("blocked", 1);
+        assert_eq!(count(), 0);
+        probe("blocked", 2);
+        assert_eq!(count(), 1);
+        probe("blocked", 3);
+        probe("unknown", 4);
+        probe("blocked", 5);
+        assert_eq!(count(), 1);
+        let services: String = c
+            .query_row(
+                "SELECT json_extract(payload_json,'$.services') FROM market_notification_outbox
+            WHERE event_kind='client_ai_unreachable'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(services, "Claude / OpenAI");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! never return the Owner audit envelope or infer history from a live Host.
 use super::*;
 use crate::models::AuthSession;
+use crate::online_client_market::ai_reach;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -326,7 +327,8 @@ fn detail_tx(
                     CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL THEN r.reclaim_reason END,
                     CASE WHEN r.activated_at IS NOT NULL THEN max(coalesce(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                     c.after_trial,c.status,
-                    CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_note END
+                    CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_note END,
+                    l.check_json
                FROM online_client_leases r LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
                JOIN online_client_listings l ON l.installation_id=r.installation_id
@@ -340,6 +342,7 @@ fn detail_tx(
                 "migrationRequired":r.get::<_,bool>(8)?,
                 // The tenant evaluates the egress IP themselves while the rental runs.
                 "egressIp":r.get::<_,Option<String>>(9)?,"country":r.get::<_,Option<String>>(10)?,
+                "aiReach":ai_reach::public(&ai_reach::stored(r.get(20)?), Utc::now().timestamp()),
                 "egressDiffers":r.get::<_,bool>(11)?,"title":r.get::<_,Option<String>>(12)?,
                 "reclaimEffectiveAt":r.get::<_,Option<i64>>(13)?,"reclaimMode":r.get::<_,Option<String>>(14)?,
                 "reclaimReason":r.get::<_,Option<String>>(15)?,"billingFrom":r.get::<_,Option<i64>>(16)?,

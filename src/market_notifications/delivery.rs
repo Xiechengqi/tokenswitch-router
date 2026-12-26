@@ -24,6 +24,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
+        "client_ai_unreachable" => Some("client_ai_unreachable"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
         "token_key_limit_low" | "token_key_limit_used" => Some("token_key_notice"),
         "market_alert_matched" => Some("market_alert"),

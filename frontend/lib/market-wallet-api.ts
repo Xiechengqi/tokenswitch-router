@@ -840,6 +840,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "commission_policy_changed",
   "client_termination_settled",
   "client_termination_claim",
+  "client_ai_unreachable",
 ] as const;
 
 export type MarketNotificationKind = (typeof MARKET_NOTIFICATION_KINDS)[number];

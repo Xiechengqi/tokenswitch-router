@@ -1,6 +1,54 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
+import { interpolate, messages } from "@/lib/i18n";
+import { ClientAiReachStatus } from "./client-ai-reach";
+
+const ok = { state: "ok", checkedAt: 1_790_000_000 } as const;
+const blocked = { state: "blocked", checkedAt: 1_790_003_600 } as const;
+const unknown = { state: "unknown", checkedAt: null } as const;
+
+function renderReach(reach?: ClientAiReach, mode?: React.ComponentProps<typeof ClientAiReachStatus>["mode"]) {
+  return renderToStaticMarkup(<LocaleProvider><ClientAiReachStatus reach={reach} mode={mode} /></LocaleProvider>);
+}
+
+test("only confirmed services appear on cards and satisfy the corresponding filters", () => {
+  for (const reach of [undefined, { claude: unknown, openai: unknown }]) {
+    assert.equal(hasAiReach(reach), false);
+    assert.equal(renderReach(reach), "");
+    assert.equal(matchesAiReach(reach, []), true);
+    assert.equal(matchesAiReach(reach, ["claude"]), false);
+    assert.equal(renderReach(reach, "checkout"), "");
+  }
+  const reach = { claude: ok, openai: blocked };
+  assert.equal(hasAiReach(reach), true);
+  assert.equal(matchesAiReach(reach, ["claude"]), true);
+  assert.equal(matchesAiReach(reach, ["openai"]), false);
+  assert.equal(matchesAiReach(reach, ["claude", "openai"]), false);
+  assert.equal(matchesAiReach({ claude: ok, openai: ok }, ["claude", "openai"]), true);
+  assert.match(renderReach(reach), /Claude available.*OpenAI unavailable/);
+  assert.equal(renderReach({ claude: ok }, "checkout"), "");
+  assert.match(renderReach(reach, "checkout"), /This Client cannot reach OpenAI right now/);
+});
+
+test("a Claude refusal and an inconclusive OpenAI check stay distinct in both languages", () => {
+  const reach = { claude: blocked, openai: unknown };
+  assert.equal(hasAiReach(reach), true);
+  assert.doesNotMatch(renderReach(reach), /OpenAI/);
+  assert.match(renderReach(reach, "detail"), /Claude unavailable.*Checked .*OpenAI not checked.*Your account may still be restricted/);
+  assert.match(renderReach(reach, "checklist"), /OpenAI not checked.*Buyers will see this result/);
+  assert.match(renderReach(reach, "seller"), /Claude unavailable.*Buyers will see this result/);
+  assert.match(renderReach(reach, "checkout"), /cannot reach Claude right now/);
+  const zh = messages["zh-CN"];
+  assert.equal(interpolate(zh["clientMarket.ai.ok"], { service: "Claude" }), "Claude 可用");
+  assert.equal(interpolate(zh["clientMarket.ai.blocked"], { service: "Claude" }), "Claude 不可用");
+  assert.equal(interpolate(zh["clientMarket.ai.unknown"], { service: "OpenAI" }), "OpenAI 未检测");
+  assert.equal(interpolate(zh["clientMarket.ai.checkout"], { services: "Claude" }), "这台机器现在连不上 Claude。");
+  assert.equal(interpolate(zh["clientMarket.ai.filter"], { service: "Claude" }), "可用 Claude");
+});
 
 test("shop filters and cards use Tailwind classes instead of stripped custom CSS", () => {
   const shop = readFileSync(new URL("./online-shop.tsx", import.meta.url), "utf8");
@@ -14,7 +62,7 @@ test("shop filters and cards use Tailwind classes instead of stripped custom CSS
   assert.match(shop, /SHOP_CONTINENTS\.map\(/);
   // "全部" is never disabled; an empty continent is.
   assert.match(shop, /disabled=\{!selected && value !== "all" && members\.length === 0\}/);
-  assert.match(shop, /<CircleDot[\s\S]*?\{rentable\.label\}[\s\S]*?<label className="flex h-9 w-44/);
+  assert.match(shop, /toggles\.map[\s\S]*?<CircleDot[\s\S]*?\{toggle\.label\}[\s\S]*?<label className="flex h-9 w-44/);
   // Country chips of the chosen continent stay on one row and scroll sideways.
   assert.match(shop, /flex min-w-0 gap-1 overflow-x-auto/);
   assert.match(shop, /countries\.length > 0/);
@@ -110,7 +158,7 @@ test("continent and country counts follow the listings on screen, rented ones in
   const shop = readFileSync(new URL("./online-shop.tsx", import.meta.url), "utf8");
   const catalog = readFileSync(new URL("./shop-catalog.tsx", import.meta.url), "utf8");
   // The cards come from the pool the toggle filters, so `total` is what the list shows.
-  assert.match(catalog, /const pool = listed\.filter\(\(item\) => !rentableOnly \|\| onlineListingCatalogVisible\(item\)\)/);
+  assert.match(catalog, /const pool = listed\.filter\(\(item\) => \(!rentableOnly \|\| onlineListingCatalogVisible\(item\)\) && matchesAiReach/);
   assert.match(catalog, /sortShopCountries\(aggregateOnlineShopCountries\(pool\)/);
   assert.match(shop, /list\.reduce\(\(sum, card\) => sum \+ card\.total, 0\)/);
   assert.match(shop, /<span className=\{shopChipCount\(selected\)\}>\{card\.total\}<\/span>/);

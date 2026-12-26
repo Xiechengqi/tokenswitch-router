@@ -1,4 +1,5 @@
 import { ApiError, parseJson } from "@/lib/api";
+import type { ClientAiReach } from "./client-ai-reach";
 import type { MessageKey } from "@/lib/i18n";
 import { authFetch, type AuthState } from "@/lib/auth";
 import type { MarketWalletQuoteFunding } from "@/lib/types";
@@ -21,6 +22,7 @@ export type OnlineListing = {
   trialHours: number;
   country: string | null;
   egressIp: string | null;
+  aiReach?: ClientAiReach;
   egressDiffers: boolean;
   hardware?: {
     arch: string;
@@ -82,6 +84,7 @@ export type ListingPreflight = {
   blocker?: ListingBlocker | null;
   probeStatus?: "skipped" | "unreachable" | "completed";
   countryCode?: string | null;
+  aiReach?: ClientAiReach;
   resource?: OnlineListing["hardware"];
   // Earlier Routers only returned these individual checks.
   checks: Record<"ownerVerified" | "activated" | "capable" | "shareClear" | "unlisted", boolean>;
@@ -136,6 +139,7 @@ export type OnlineLease = {
   title?: string | null;
   /** Full egress IP, only while the rental runs. */
   egressIp?: string | null;
+  aiReach?: ClientAiReach;
   reclaimEffectiveAt?: number | null;
   reclaimMode?: "notice" | "immediate" | null;
   reclaimReason?: ReclaimReason | null;

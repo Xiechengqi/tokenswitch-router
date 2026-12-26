@@ -79,6 +79,22 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "client_ai_unreachable" => {
+            use crate::online_client_market::ai_reach;
+            let (Some(lease), Some(services), Some(since)) = (
+                field("notificationObjectId"), field("services"),
+                field("notificationTime").and_then(|t| DateTime::parse_from_rfc3339(t).ok()),
+            ) else { return Ok(false) };
+            let now = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid Client notice time".into()))?.timestamp();
+            let check = conn.query_row(
+                "SELECT l.check_json FROM online_client_leases r JOIN online_client_listings l USING(installation_id)
+                 WHERE r.id=?1 AND r.buyer_id=?2 AND r.state IN ('starting','active')
+                   AND r.released_at IS NULL AND r.cutoff_at IS NULL AND r.grant_until>?3",
+                params![lease, item.recipient_user_id, now], |r| r.get::<_,Option<String>>(0),
+            ).optional().map_err(db_error("recheck Client AI notice"))?.flatten();
+            Ok(!services.is_empty() && ai_reach::blocked_since(&ai_reach::stored(check), since.timestamp(), now) == services)
+        }
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let (Some(id), Some(day), Some(daily)) = (
                 field("subscriptionId"),

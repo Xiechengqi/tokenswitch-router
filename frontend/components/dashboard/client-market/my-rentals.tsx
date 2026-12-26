@@ -24,6 +24,7 @@ import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-af
 import { CLIENT_MARKET_POLL_MS } from "./host-utils";
 import { LeaseActions } from "./lease-actions";
 import { ClientEgressLine } from "./online-shop";
+import { ClientAiReachStatus } from "./client-ai-reach";
 
 const focusRing = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary";
 
@@ -216,6 +217,7 @@ function RentalCard({
           {status}
         </p>
       </div>
+      <ClientAiReachStatus reach={lease.aiReach} />
 
       {reclaimAt || lease.reclaimed ? (
         <div role="status" className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-950">

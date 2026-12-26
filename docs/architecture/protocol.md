@@ -634,7 +634,7 @@ Client 在 installation 心跳中声明 `marketLeaseV1: true`。Router 通过绑
 
 | 路径 | 输入和结果 |
 |---|---|
-| `/_ctl/market/check` | `{challenge}`。检查工作区和 Share 状态，经业务出站代理回报出口，返回硬件与版本。 |
+| `/_ctl/market/check` | `{challenge}`。检查工作区和 Share 状态，经业务出站代理回报出口，返回硬件、版本和可选的 `aiReach`。 |
 | `/_ctl/market/command` | `{sequence,action}`。操作为 `list`、`unlist`、`begin`、`extend`、`fence`、`clean`、`cancel` 或 `return`。begin 的 grant 包含 `leaseId,buyerId,tenantEmail,alias,expiresAt`。`alias` 是 `rent-<20 hex>` 别名，或在实体子域租约中就是该 Client 自己的隧道子域；Client 只接受这两种形式。完全相同的命令可重放，每个 installation 拒绝落后或同序号冲突的命令。 |
 | `/_ctl/market/status` | 返回 `sequence,listedOwner,grant,runningLease,switching,fenced,cleanupSafe,events` 和版本。每批最多 1024 个事件。Router 事务落库后用 `{leaseId,received:[eventId,...]}` 确认该批；重复投递和重复确认均幂等。可传 `hardware:true` 刷新资源。返回 `exclusiveManagement,upgradeBusy,awaitingReturn`，以及 `physicalHostLease: true`（Client 能把自己的子域交给租户；缺省为 false，Router 退回 `rent-` 别名租约）。清理后仍保持本机锁，Client 确认 `return` 后 Router 完成释放，再发送匹配的 `releasedLeaseId` 解除本机锁。丢失的确认可在下次探测重试。 |
 | `/_ctl/market/upgrade`、`/_ctl/market/upgrade-status` | 空闲安装校验 owner 和升级委托。租期内校验签名、租约 ID、买家 ID、租户邮箱和有效期。升级任务带租约前缀并强制完成重启，状态及日志按租约隔离。 |
@@ -654,6 +654,25 @@ Router 每五分钟主动探测，在 UTC 自然小时的 12 个时段里取得�
 开启自动续费的付费月租，授权截止时间为本期结束后再加 2 小时，用于完成续费扣款并下发 `extend`；续费失败或已关闭自动续费时，合约状态变化会立即结束租约。退租截止 24 小时后，若第三方车位已结清而 Client 仍未交回清理回执，Router 先按原规则完成退款或解冻，退租事件记为 `settled_without_cleanup`；上架项仍保持占用，直到 Client 交回清理回执。
 
 `GET /v1/client-market/online/listings` 只向卖家本人返回物理子域名和完整出口 IP。其他访问者看到的 `label` 为 `client-<installation 前 8 个字母或数字>`。他们的 `egressIp` 对 IPv4 返回前三段加 `.xx`，对 IPv4 映射的 IPv6 地址按 IPv4 处理，对其他 IPv6 地址返回规范化的 `/64` 网段。缺失或无法解析时返回 `null`。
+
+#### Client 出口访问模型服务
+
+先发布 Router，再发布 Client。上架预检、发布和每小时出口复查仍只发送 `{"challenge":"…"}`。Client 先完成出口回调，再与硬件采集并行检测两家服务。检测沿用模型请求的出站代理，匿名 GET 两家的 `/v1/models`，不带凭据，不跟随重定向，每家限时 3 秒，最多读取 16 KiB。检测失败不影响出口与硬件检查。
+
+Client 只回传分类，例如 `"aiReach":{"openai":"unknown","claude":"blocked"}`。判定同时要求 HTTP 状态和错误体字段。
+
+| 服务 | `ok`，HTTP 401 | `blocked`，HTTP 403 |
+|---|---|---|
+| OpenAI | `error.type=invalid_request_error` | `error.code=unsupported_country_region_territory` |
+| Claude | `error.type=authentication_error` | `error.type=forbidden` 且 `error.message=Request not allowed` |
+
+其余回应、验证页、超时和连接失败均为 `unknown`。Router 只采纳本次成功量到出口 IP 的结果，旧 Client 缺项或非法值按该服务 `unknown` 处理。
+
+目录 `/online/listings`、租约 `/online/leases`、预检 `/online/installations/:id/preflight` 和个人详情 `/me/rentals/:id` 的当前 `rental` 均在 `/v1/client-market` 下。它们返回相同的公开结构，时间为 Unix 秒，过期和缺失由 Router 统一处理。详见[选购与复查规则](../client-market/client-market-online-client-leasing-plan.md#48-模型服务可用性)。
+
+```json
+{"aiReach":{"openai":{"state":"unknown","checkedAt":null},"claude":{"state":"blocked","checkedAt":1798329600}}}
+```
 
 ### 7.2 Share / Client Market 统一准入
 

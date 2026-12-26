@@ -16,6 +16,8 @@ import type { ClientTerminationHostSummary } from "@/lib/client-termination";
 import { providerRankingHref } from "@/lib/dashboard-nav";
 import { clientDisplayName, type OnlineListing } from "@/lib/online-client-market";
 import { usePersistentState } from "@/lib/use-persistent-state";
+import { AI_SERVICES, hasAiReach, matchesAiReach } from "@/lib/client-ai-reach";
+import { ClientAiReachStatus } from "./client-ai-reach";
 import {
   aggregateOnlineShopCountries,
   matchesShopQuery,
@@ -112,15 +114,18 @@ export function ShopCatalog({
   const [selectedId, setSelectedId] = React.useState<string | null>(focusId);
   const explicitRentable = searchParams.get("rentable");
   const rentableOnly = explicitRentable === "1" || (explicitRentable !== "0" && !searchParams.has("provider") && browse.rentableOnly !== false);
+  const services = listings.some(item => item.state === "listed" && hasAiReach(item.aiReach)) ? AI_SERVICES : [];
+  const required = services.filter(({ key }) => searchParams.get(key) === "1").map(({ key }) => key);
+  const serviceFilter = required.join(",");
   const listed = listings.filter((item) => item.state === "listed" && matchesShopQuery(item, query, countryName));
-  const pool = listed.filter((item) => !rentableOnly || onlineListingCatalogVisible(item));
+  const pool = listed.filter((item) => (!rentableOnly || onlineListingCatalogVisible(item)) && matchesAiReach(item.aiReach, required));
   const inRegion = (item: OnlineListing) =>
     (continent === "all" || continentOf(shopCountryKey(item.country)) === continent) && (!country || shopCountryKey(item.country) === country);
   const cards = sortShopCountries(aggregateOnlineShopCountries(pool), (code) =>
     /^[A-Z]{2}$/.test(code) ? countryName(code) : "￿",
   );
   const visible = sortShopListings(pool.filter(inRegion), sort);
-  const canShowMore = rentableOnly && listed.some((item) => inRegion(item) && !onlineListingCatalogVisible(item));
+  const canShowMore = (rentableOnly || !!serviceFilter) && listed.some(inRegion);
   const pages = Math.max(1, Math.ceil(visible.length / SHOP_PAGE_SIZE));
   const current = Math.min(page, pages);
   const shown = visible.slice((current - 1) * SHOP_PAGE_SIZE, current * SHOP_PAGE_SIZE);
@@ -157,7 +162,7 @@ export function ShopCatalog({
       <AlertButton market="client" criteria={{ continent: chosenRegion }} alerts={alerts} />
     </div>
   ) : null;
-  React.useEffect(() => setPage(1), [continent, country, query, rentableOnly, sort]);
+  React.useEffect(() => setPage(1), [continent, country, query, rentableOnly, serviceFilter, sort]);
   React.useEffect(() => setSelectedId(focusId), [focusId]);
 
   const selectCountry = (code: string) => {
@@ -190,9 +195,12 @@ export function ShopCatalog({
       else params.delete("q");
     });
   };
-  const changeRentable = (enabled: boolean) => {
+  const changeRentable = (enabled: boolean, showAll = false) => {
     setBrowse((value) => ({ ...value, rentableOnly: enabled }));
-    updateSearch((params) => params.set("rentable", enabled ? "1" : "0"));
+    updateSearch((params) => {
+      params.set("rentable", enabled ? "1" : "0");
+      if (showAll) AI_SERVICES.forEach(({ key }) => params.delete(key));
+    });
   };
   const closeDetails = () => {
     setSelectedId(null);
@@ -218,11 +226,15 @@ export function ShopCatalog({
         onCountry={selectCountry}
         query={query}
         onQuery={changeQuery}
-        rentable={{
+        toggles={[{
           pressed: rentableOnly,
           label: t("clientMarket.shop.onlyRentable"),
           onClick: () => changeRentable(!rentableOnly),
-        }}
+        }, ...services.map(({ key, name }) => ({
+          pressed: required.includes(key),
+          label: t("clientMarket.ai.filter", { service: name }),
+          onClick: () => updateSearch(params => required.includes(key) ? params.delete(key) : params.set(key, "1")),
+        }))]}
         sort={sort}
         onSort={(next) => setBrowse((value) => ({ ...value, sort: next }))}
       />
@@ -232,13 +244,14 @@ export function ShopCatalog({
         <div className="grid justify-items-center gap-2 rounded-xl border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
           <p>
             {t(
-              canShowMore ? "clientMarket.shop.rentableEmpty"
+              serviceFilter ? "clientMarket.ai.empty"
+                : canShowMore ? "clientMarket.shop.rentableEmpty"
                 : query.trim() || country || continent !== "all"
                 ? "clientMarket.shop.noHosts"
                 : "clientMarket.shop.noRegions",
             )}
           </p>
-          {!query.trim() ? (
+          {!query.trim() && !serviceFilter ? (
             <div className="grid justify-items-center gap-2">
               <AlertButton
                 market="client"
@@ -249,7 +262,7 @@ export function ShopCatalog({
           ) : null}
           {waitRow}
           {canShowMore ? (
-            <Button size="sm" variant="outline" className="h-9" onPress={() => changeRentable(false)}>
+            <Button size="sm" variant="outline" className="h-9" onPress={() => changeRentable(false, true)}>
               {t("clientMarket.shop.showAll")}
             </Button>
           ) : query || country || continent !== "all" ? (
@@ -259,6 +272,7 @@ export function ShopCatalog({
                 params.set("continent", "all");
                 params.delete("country");
                 params.delete("q");
+                AI_SERVICES.forEach(({ key }) => params.delete(key));
               });
             }}>{t("common.reset")}</Button>
           ) : null}
@@ -350,6 +364,7 @@ function ClientDetailDrawer({
                     <InfoHint className="normal-case">{t("clientMarket.detail.egressHint")}</InfoHint>
                   </div>
                   <ClientEgressLine listing={listing} emphasize />
+                  <ClientAiReachStatus reach={listing.aiReach} mode="detail" />
                 </section>
                 <section className={section}>
                   <h3 className={label}>{t("clientMarket.detail.reliability")}</h3>

@@ -1,5 +1,6 @@
 import { authFetch } from "./auth";
 import { parseJson } from "./api";
+import { validAiReach, type ClientAiReach } from "./client-ai-reach";
 import { AUDIT_ATTENTION, AUDIT_STATUSES, type AuditRecord } from "./client-rental-audit";
 
 export const CLIENT_RENTAL_PAGE_SIZE = 5;
@@ -33,6 +34,7 @@ export type ClientRentalDetail = {
   record: ClientRentalRecord; rental: { leaseId: string; canUpgrade?: boolean; migrationRequired?: boolean; contractId: string | null; canDispute: boolean; openDispute: boolean; clientUrl?: string; activationDeadline?: number; grantUntil?: number; holdStatus?: "active" | "released" | "captured" | null;
     /** Full egress IP while the rental runs; the tenant judges its quality. */
     egressIp?: string | null; country?: string | null; egressDiffers?: boolean; title?: string | null;
+    aiReach?: ClientAiReach;
     reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;
     afterTrial?: "continue" | "end" | null; contractStatus?: string | null;
     reclaimNote?: string | null;
@@ -63,6 +65,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.holdStatus == null || ["active", "released", "captured"].includes(String(v.holdStatus)))
     && ["egressIp", "country", "title", "contractStatus"].every(k => v[k] === undefined || nullableText(v[k]))
     && (v.egressDiffers === undefined || typeof v.egressDiffers === "boolean")
+    && (v.aiReach === undefined || validAiReach(v.aiReach))
     && (v.reclaimEffectiveAt == null || integer(v.reclaimEffectiveAt))
     && (v.reclaimMode == null || ["notice", "immediate"].includes(String(v.reclaimMode)))
     && (v.reclaimReason == null || ["need_machine", "tenant_violation", "other"].includes(String(v.reclaimReason)))

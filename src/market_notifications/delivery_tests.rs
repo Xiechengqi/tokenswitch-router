@@ -147,6 +147,60 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn client_ai_notice_tracks_one_lease_and_one_confirmed_outage() {
+    let conn = crate::test_support::database().unwrap();
+    crate::test_support::online_listing(&conn, "host", "owner", "owner@example.org");
+    crate::test_support::online_lease(&conn, "lease", "host", "owner", "user", AT);
+    let at = DateTime::parse_from_rfc3339(AT).unwrap().timestamp();
+    let since = at - 3600;
+    let mut notice = item(
+        "client_ai_unreachable",
+        json!({
+            "notificationObjectId":"lease","clientLabel":"my-client","services":"Claude"
+        }),
+    );
+    notice.payload["notificationTime"] =
+        json!(DateTime::from_timestamp(since, 0).unwrap().to_rfc3339());
+    let update = |state: &str, start: i64, checked: i64| {
+        let check =
+            json!({"aiReach":{"claude":{"state":state,"blockedSince":start,"checkedAt":checked}}});
+        conn.execute(
+            "UPDATE online_client_listings SET check_json=?1 WHERE installation_id='host'",
+            params![check.to_string()],
+        )
+        .unwrap();
+    };
+    assert!(!notice_current_tx(&conn, &notice, AT).unwrap());
+    update("blocked", since, at);
+    assert!(notice_current_tx(&conn, &notice, AT).unwrap());
+    assert_eq!(purpose(&notice), Some("client_ai_unreachable"));
+    let (_, html, text) = render_email(&notice, "https://router.example");
+    let link = "https://router.example/client-market/?view=catalog&scope=mine&recordId=lease";
+    assert!(html.is_ascii() && html.contains("Manage rental"));
+    assert!(text.contains(link) && text.contains("Claude") && text.contains("my-client"));
+    let (_, body) = render(&notice, "https://router.example");
+    assert!(body.contains(link) && body.contains("拒绝") && body.contains("Claude"));
+    update("ok", since, at);
+    assert!(!notice_current_tx(&conn, &notice, AT).unwrap());
+    update("blocked", at, at);
+    assert!(!notice_current_tx(&conn, &notice, AT).unwrap());
+    let later = DateTime::from_timestamp(at + 86_401, 0)
+        .unwrap()
+        .to_rfc3339();
+    update("blocked", since, at);
+    assert!(!notice_current_tx(&conn, &notice, &later).unwrap());
+    notice.recipient_user_id = "other".into();
+    assert!(!notice_current_tx(&conn, &notice, AT).unwrap());
+    notice.recipient_user_id = "user".into();
+    conn.execute(
+        "UPDATE online_client_leases SET cutoff_at=?1 WHERE id='lease'",
+        params![at],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&conn, &notice, AT).unwrap());
+}
+
+#[test]
 fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
     for (kind, title) in [
         ("share_daily_quota_low", "Daily quota is running low"),

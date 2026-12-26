@@ -13,6 +13,7 @@ import { formatUsdMoney } from "@/lib/market-money";
 import { clientDisplayName, type OnlineListing } from "@/lib/online-client-market";
 import type { DashboardClient, OperationalState } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ClientAiReachStatus } from "./client-ai-reach";
 import {
   onlineListingAvailability,
   onlineListingBuyerAction,
@@ -63,7 +64,7 @@ export function ClientShopFilters({
   onCountry,
   query,
   onQuery,
-  rentable,
+  toggles,
   sort,
   onSort,
 }: {
@@ -76,15 +77,14 @@ export function ClientShopFilters({
   onCountry: (code: string) => void;
   query: string;
   onQuery: (next: string) => void;
-  rentable: { pressed: boolean; label: string; onClick: () => void };
+  toggles: { pressed: boolean; label: string; onClick: () => void }[];
   sort: ShopSort;
   onSort: (sort: ShopSort) => void;
 }) {
   const { t } = useLocaleText();
   const regionName = useRegionName();
   const inContinent = (value: ShopContinent) => (value === "all" ? cards : cards.filter((card) => card.continent === value));
-  // Counts follow the list on screen: every listed Client, or only the
-  // rentable ones while "rentable only" is on (`cards` is built from that pool).
+  // Counts follow the filtered pool, before region selection and pagination.
   const shown = (list: ShopCountryCard[]) => list.reduce((sum, card) => sum + card.total, 0);
   const countries = inContinent(continent);
   return (
@@ -117,15 +117,13 @@ export function ClientShopFilters({
           })}
         </div>
         {!mine?.selected && <>
-        <button
-          type="button"
-          aria-pressed={rentable.pressed}
-          className={shopChip(rentable.pressed)}
-          onClick={rentable.onClick}
-        >
-          <CircleDot className={cn("h-3.5 w-3.5", rentable.pressed ? "text-sky-600" : "text-slate-400")} aria-hidden />
-          <span className="whitespace-nowrap">{rentable.label}</span>
-        </button>
+        {toggles.map(toggle => (
+          <button key={toggle.label} type="button" aria-pressed={toggle.pressed}
+            className={shopChip(toggle.pressed)} onClick={toggle.onClick}>
+            <CircleDot className={cn("h-3.5 w-3.5", toggle.pressed ? "text-sky-600" : "text-slate-400")} aria-hidden />
+            <span className="whitespace-nowrap">{toggle.label}</span>
+          </button>
+        ))}
         <CompactSelect
           ariaLabel={t("clientMarket.shop.sort")}
           value={sort}
@@ -473,6 +471,7 @@ export function ClientOfferCard({
         ) : null}
         <ViolationBadge count={listing.violations30d} className="w-fit" />
       </div>
+      <ClientAiReachStatus reach={listing.aiReach} />
       <ClientReliability listing={listing} showProbe />
       <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
         {term ? <span className="min-w-0 text-xs text-muted-foreground">{term}</span> : null}
@@ -570,6 +569,7 @@ export function OnlineClientCard({
         <span className="truncate">{status}</span>
       </p>
       {detail ? <div className="grid gap-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{detail}</div> : null}
+      <ClientAiReachStatus reach={listing?.aiReach} mode="seller" />
       {listing ? <ClientReliability listing={listing} /> : null}
       {actions ? <div className="mt-auto flex flex-wrap gap-2 pt-1">{actions}</div> : null}
       {extra}

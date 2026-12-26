@@ -218,7 +218,9 @@ export function NotificationsBell() {
               <div className="min-w-0 flex-1">
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
                 <p className={cn("break-words", !item.readAt && "font-semibold")}>
-                  {alertCopy?.title || t(notificationKindKey(item.eventKind))}
+                  {alertCopy?.title || t(notificationKindKey(item.eventKind), {
+                    services: typeof item.payload.services === "string" ? item.payload.services : "",
+                  })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}

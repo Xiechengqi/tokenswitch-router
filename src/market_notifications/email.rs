@@ -102,6 +102,14 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "client_ai_unreachable" {
+        url.set_path("/client-market/");
+        url.query_pairs_mut()
+            .append_pair("view", "catalog")
+            .append_pair("scope", "mine")
+            .append_pair("recordId", field(&item.payload, "notificationObjectId")?);
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("token_balance_") {
         url.set_path("/account/wallet/");
         let available = field(&item.payload, "availableUnits")
@@ -294,6 +302,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let (title, intro) = match item.event_kind.as_str() {
+        "client_ai_unreachable" => (
+            "Your rented Client cannot reach an AI service",
+            "The service rejected two consecutive checks from this Client. Open Manage rental to see the latest results. These checks do not use your account.",
+        ),
         "client_termination_claim" => (
             "Client termination compensation claim",
             if action == "responded" {
@@ -611,6 +623,13 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         ),
     };
     let mut rows: Vec<(&str, String)> = Vec::new();
+    if item.event_kind == "client_ai_unreachable" {
+        for (key, label) in [("clientLabel", "Client"), ("services", "Unavailable")] {
+            if let Some(value) = field(p, key) {
+                rows.push((label, value.into()));
+            }
+        }
+    }
     if (item.event_kind.starts_with("share_quota_")
         || matches!(
             item.event_kind.as_str(),
@@ -919,6 +938,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "Review key"
     } else if item.event_kind.starts_with("token_balance_") {
         "Top up"
+    } else if item.event_kind == "client_ai_unreachable" {
+        "Manage rental"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
     } else if matches!(
