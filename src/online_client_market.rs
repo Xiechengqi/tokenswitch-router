@@ -1405,6 +1405,79 @@ struct ListingOffer {
     owner_rental: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RentalAccess {
+    Direct,
+    Approval,
+}
+
+/// Whether this catalog row is rentable stock for the buyer it was projected
+/// for. A signed-out projection says `login`; that is direct stock unless the
+/// seller asks for approval first.
+pub(crate) fn listing_rental_access(item: &Value) -> Option<RentalAccess> {
+    if item["owned"].as_bool() == Some(true) || !item["buyerBlockReason"].is_null() {
+        return None;
+    }
+    match item["buyerAction"].as_str() {
+        Some("rent") => Some(RentalAccess::Direct),
+        Some("login") => Some(if item["accessPolicy"].as_str() == Some("approval") {
+            RentalAccess::Approval
+        } else {
+            RentalAccess::Direct
+        }),
+        Some("request_access") => Some(RentalAccess::Approval),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RentalStock {
+    pub available: usize,
+    pub from_cents: Option<i64>,
+    pub approval: bool,
+}
+
+/// Stock and the advertised monthly floor. Direct rentals set the floor while
+/// any exist; approval-first stock is only the fallback when none does.
+pub(crate) fn rental_stock<'a>(listings: impl IntoIterator<Item = &'a Value>) -> RentalStock {
+    let mut direct_count = 0;
+    let mut approval_count = 0;
+    let mut direct_lowest: Option<i64> = None;
+    let mut approval_lowest: Option<i64> = None;
+    for item in listings {
+        let cents = item["cyclePriceMinor"].as_i64();
+        match listing_rental_access(item) {
+            Some(RentalAccess::Direct) => {
+                direct_count += 1;
+                if let Some(cents) = cents {
+                    direct_lowest = Some(direct_lowest.map_or(cents, |low: i64| low.min(cents)));
+                }
+            }
+            Some(RentalAccess::Approval) => {
+                approval_count += 1;
+                if let Some(cents) = cents {
+                    approval_lowest =
+                        Some(approval_lowest.map_or(cents, |low: i64| low.min(cents)));
+                }
+            }
+            None => {}
+        }
+    }
+    if direct_count > 0 {
+        RentalStock {
+            available: direct_count + approval_count,
+            from_cents: direct_lowest,
+            approval: false,
+        }
+    } else {
+        RentalStock {
+            available: approval_count,
+            from_cents: approval_lowest,
+            approval: approval_count > 0,
+        }
+    }
+}
+
 type BuyerEligibility = (BuyerAction, Option<&'static str>);
 
 fn buyer_eligibility(

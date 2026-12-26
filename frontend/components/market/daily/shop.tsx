@@ -119,8 +119,16 @@ export function Shop({
   const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
   const rest = sorted(shown.filter((item) => !fits(item)), "price");
   const low = buyable.length ? lowest(buyable) : 0;
+  const cheaperUnsteady = buyable.some((item) => !item.steady && item.rateMilli < low);
   const reset = clock.time(nextReset(now));
   const minimum = data?.policy.minDailyUsd ?? 15;
+  const stockSummary = cheaperUnsteady
+    ? whole
+      ? w(`${buyable.length} 个可租，稳定的最低`, `${buyable.length} to choose from, steady ones from`)
+      : w(`${buyable.length} 个可买，稳定的最低`, `${buyable.length} to choose from, steady ones from`)
+    : whole
+      ? w(`${buyable.length} 个可租，最低`, `${buyable.length} to choose from, from`)
+      : w(`${buyable.length} 个可买，最低`, `${buyable.length} to choose from, from`);
   const name = (key: string) => {
     const group = groups.get(key);
     if (group) {
@@ -181,7 +189,7 @@ export function Shop({
         <div aria-live="polite" className="flex flex-wrap items-baseline gap-x-2 tabular-nums md:grid md:justify-items-end">
           {buyable.length ? (
             <>
-              <span className={sub}>{whole ? w(`${buyable.length} 个可租，最低`, `${buyable.length} to choose from, from`) : w(`${buyable.length} 个可买，最低`, `${buyable.length} to choose from, from`)}</span>
+              <span className={sub}>{stockSummary}</span>
               <b className="text-2xl font-semibold leading-8 text-slate-900">{money(cost(wanted, low))}</b>
               <span className={sub}>{w("一次付 30 天", "for 30 days")}</span>
             </>

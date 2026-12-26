@@ -22,6 +22,11 @@ pub(super) fn day_fee(daily_usd: i64, rate_milli: i64) -> i64 {
     daily_usd * rate_milli * UNITS_PER_USD_MILLI
 }
 
+/// Thirty days of quota units as whole cents, rounded to the nearest cent.
+pub(crate) fn monthly_units_to_cents(units: i64) -> i64 {
+    (units * 100 + 4_320_000) / 8_640_000
+}
+
 pub(super) fn quota_picos(daily_usd: i64) -> i128 {
     i128::from(daily_usd) * PICOS_PER_USD
 }

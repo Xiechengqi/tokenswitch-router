@@ -109,7 +109,7 @@ pub(crate) fn share_available_tx(
             .as_str()
             .and_then(|u| u.parse::<i64>().ok())
         {
-            let cents = (units * 100 + 4_320_000) / 8_640_000;
+            let cents = crate::share_daily::monthly_units_to_cents(units);
             lowest = Some(lowest.map_or(cents, |low: i64| low.min(cents)));
         }
     }
@@ -136,47 +136,20 @@ pub(crate) fn client_matches(value: &Value, criteria: &Criteria) -> Match {
     let Some(listings) = value["listings"].as_array() else {
         return (false, None, false);
     };
-    let mut direct_lowest: Option<i64> = None;
-    let mut approval_lowest: Option<i64> = None;
-    let mut direct = false;
-    let mut approval = false;
-    for item in listings {
-        if item["owned"].as_bool() == Some(true) {
-            continue;
-        }
-        let action = item["buyerAction"].as_str();
-        let approvable = action == Some("request_access") && item["buyerBlockReason"].is_null();
-        if action != Some("rent") && !approvable {
-            continue;
-        }
+    let inside = |item: &Value| {
         let code = item["country"].as_str().unwrap_or("");
-        let inside = if let Some(country) = country {
+        if let Some(country) = country {
             code.eq_ignore_ascii_case(country)
         } else if let Some(continent) = continent {
             continent_for_country(code) == continent.as_str()
         } else {
             true
-        };
-        if !inside {
-            continue;
         }
-        let cents = item["cyclePriceMinor"].as_i64();
-        if action == Some("rent") {
-            direct = true;
-            if let Some(cents) = cents {
-                direct_lowest = Some(direct_lowest.map_or(cents, |low: i64| low.min(cents)));
-            }
-        } else {
-            approval = true;
-            if let Some(cents) = cents {
-                approval_lowest = Some(approval_lowest.map_or(cents, |low: i64| low.min(cents)));
-            }
-        }
-    }
-    if direct {
-        (true, direct_lowest, false)
-    } else if approval {
-        (true, approval_lowest, true)
+    };
+    let stock =
+        crate::online_client_market::rental_stock(listings.iter().filter(|item| inside(item)));
+    if stock.available > 0 {
+        (true, stock.from_cents, stock.approval)
     } else {
         (false, None, false)
     }

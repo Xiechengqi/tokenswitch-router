@@ -1069,6 +1069,8 @@ pub struct AppStore {
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
         Arc<Mutex<Option<(std::time::Instant, i64, serde_json::Value)>>>,
+    /// The public market-guide projection, recomputed by one request at a time.
+    pub(crate) market_guide: Arc<Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
     metrics_enabled: bool,
@@ -1941,6 +1943,7 @@ impl AppStore {
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             token_market_catalog: Default::default(),
+            market_guide: Default::default(),
             token_market_estimates: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
@@ -2220,6 +2223,7 @@ impl AppStore {
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             token_market_catalog: Default::default(),
+            market_guide: Default::default(),
             token_market_estimates: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),

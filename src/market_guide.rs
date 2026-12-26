@@ -1,0 +1,610 @@
+//! The public home-page market guide. It is a visitor's projection of the
+//! three markets, cached briefly so a busy landing page cannot fan out into
+//! repeated catalog reads.
+use crate::{ServerState, error::AppError};
+use axum::{Json, Router, extract::State, routing::get};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+const GUIDE_TTL: Duration = Duration::from_secs(30);
+const DAILY_TIERS: [i64; 4] = [15, 30, 60, 120];
+
+pub(crate) fn router() -> Router<ServerState> {
+    Router::new().route("/v1/market-guide", get(guide))
+}
+
+async fn guide(State(state): State<ServerState>) -> Json<Value> {
+    Json(cached_guide(&state).await)
+}
+
+/// Holding the slot while rebuilding makes concurrent misses wait for the one
+/// recomputation, the same shape as the Token Market catalog cache.
+async fn cached_guide(state: &ServerState) -> Value {
+    let mut cached = state.store.market_guide.lock().await;
+    if let Some((at, value)) = cached.as_ref()
+        && at.elapsed() < GUIDE_TTL
+    {
+        return value.clone();
+    }
+    let value = build_guide(state).await;
+    *cached = Some((Instant::now(), value.clone()));
+    value
+}
+
+async fn build_guide(state: &ServerState) -> Value {
+    let token = token_part(state).await;
+    if let Err(error) = &token {
+        tracing::warn!(error = %error, "market guide token section failed");
+    }
+    let share = share_part(state).await;
+    if let Err(error) = &share {
+        tracing::warn!(error = %error, "market guide share section failed");
+    }
+    let client = client_part(state).await;
+    if let Err(error) = &client {
+        tracing::warn!(error = %error, "market guide client section failed");
+    }
+    let families = match (&token, &share) {
+        (Ok(token), Ok(share)) => comparison_families(token, share),
+        _ => Vec::new(),
+    };
+    json!({
+        "token": token.as_ref().map(TokenGuide::json).unwrap_or(Value::Null),
+        "share": share.as_ref().map(ShareGuide::json).unwrap_or(Value::Null),
+        "client": client.as_ref().map(ClientGuide::json).unwrap_or(Value::Null),
+        "families": families,
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TokenGuide {
+    open: bool,
+    models: usize,
+    lowest_ppm: Option<i64>,
+    families: BTreeMap<&'static str, i64>,
+}
+
+impl TokenGuide {
+    fn json(&self) -> Value {
+        json!({"open": self.open, "models": self.models, "lowestPpm": self.lowest_ppm})
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShareGuide {
+    open: bool,
+    offers: usize,
+    from30: Option<i64>,
+    steady30: Option<bool>,
+    families: BTreeMap<String, BTreeMap<i64, Option<SharePrice>>>,
+}
+
+impl ShareGuide {
+    fn json(&self) -> Value {
+        json!({"open": self.open, "offers": self.offers, "from30": self.from30, "steady30": self.steady30})
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ClientGuide {
+    available: usize,
+    from_cents: Option<i64>,
+    approval: bool,
+}
+
+impl ClientGuide {
+    fn json(&self) -> Value {
+        json!({"available": self.available, "fromCents": self.from_cents, "approval": self.approval})
+    }
+}
+
+async fn token_part(state: &ServerState) -> Result<TokenGuide, AppError> {
+    Ok(token_guide(
+        &crate::token_market::control::cached_catalog(state).await?,
+    ))
+}
+
+async fn share_part(state: &ServerState) -> Result<ShareGuide, AppError> {
+    let ts = Utc::now().timestamp_millis();
+    let mut catalogs = BTreeMap::new();
+    for daily in DAILY_TIERS {
+        let catalog = {
+            let c = state.store.conn.lock().await;
+            crate::share_daily::views::catalog(&c, None, daily, None, ts)?
+        };
+        catalogs.insert(daily, catalog);
+    }
+    Ok(share_guide_from_catalogs(&catalogs))
+}
+
+async fn client_part(state: &ServerState) -> Result<ClientGuide, AppError> {
+    Ok(client_guide(
+        &crate::online_client_market::public_listings_value(state).await?,
+    ))
+}
+
+/// The product family of a model, by the part after its last slash. Custom
+/// suppliers can resell the same model names, so the supplier never decides.
+fn model_family(model: &str) -> Option<&'static str> {
+    let leaf = model.rsplit_once('/').map_or(model, |(_, leaf)| leaf);
+    if leaf.starts_with("claude-") {
+        Some("anthropic")
+    } else if leaf.starts_with("gpt-")
+        || leaf.starts_with("codex-")
+        || leaf
+            .as_bytes()
+            .get(1)
+            .is_some_and(|digit| leaf.as_bytes()[0] == b'o' && digit.is_ascii_digit())
+    {
+        Some("openai")
+    } else if leaf.starts_with("gemini-") {
+        Some("google")
+    } else if leaf.starts_with("grok-") {
+        Some("xai")
+    } else {
+        None
+    }
+}
+
+fn token_guide(catalog: &Value) -> TokenGuide {
+    let open =
+        catalog["enabled"].as_bool() == Some(true) && catalog["open"].as_bool() == Some(true);
+    let mut names = BTreeSet::new();
+    let mut lowest_ppm: Option<i64> = None;
+    let mut families: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for row in catalog["models"].as_array().into_iter().flatten() {
+        if row["available"].as_i64().unwrap_or(0) <= 0 {
+            continue;
+        }
+        if let Some(ppm) = row["coefficientPpm"].as_i64() {
+            lowest_ppm = Some(lowest_ppm.map_or(ppm, |low: i64| low.min(ppm)));
+        }
+        let Some(model) = row["model"].as_str() else {
+            continue;
+        };
+        names.insert(model.to_owned());
+        if let (Some(family), Some(ppm)) = (model_family(model), row["coefficientPpm"].as_i64()) {
+            families
+                .entry(family)
+                .and_modify(|low| *low = (*low).min(ppm))
+                .or_insert(ppm);
+        }
+    }
+    if !open {
+        return TokenGuide {
+            open,
+            ..TokenGuide::default()
+        };
+    }
+    TokenGuide {
+        open,
+        models: names.len(),
+        lowest_ppm,
+        families,
+    }
+}
+
+fn monthly_price_cents(item: &Value) -> Option<i64> {
+    item["monthlyUnits"]
+        .as_str()
+        .and_then(|units| units.parse::<i64>().ok())
+        .map(crate::share_daily::monthly_units_to_cents)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharePrice {
+    cents: i64,
+    steady: bool,
+}
+
+/// The shop's lowest-price rule: stable offers first, and all offers only
+/// when no stable one can be bought.
+fn steady_lowest(items: &[&Value]) -> Option<SharePrice> {
+    let steady: Vec<&Value> = items
+        .iter()
+        .copied()
+        .filter(|item| item["steady"].as_bool() == Some(true))
+        .collect();
+    let stable = !steady.is_empty();
+    let cohort: &[&Value] = if stable { &steady } else { items };
+    cohort
+        .iter()
+        .filter_map(|item| monthly_price_cents(item))
+        .min()
+        .map(|cents| SharePrice {
+            cents,
+            steady: stable,
+        })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShareTier {
+    offers: usize,
+    lowest: Option<SharePrice>,
+    families: BTreeMap<String, Option<SharePrice>>,
+}
+
+fn share_tier(catalog: &Value) -> ShareTier {
+    let mut buyable = Vec::new();
+    let mut families: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for item in catalog["items"].as_array().into_iter().flatten() {
+        if item["whole"].as_bool() == Some(true) || !item["blockedReason"].is_null() {
+            continue;
+        }
+        buyable.push(item);
+        let family = crate::market_alerts::worker::share_item_family(item);
+        if !family.is_empty() {
+            families.entry(family.to_owned()).or_default().push(item);
+        }
+    }
+    ShareTier {
+        offers: buyable.len(),
+        lowest: steady_lowest(&buyable),
+        families: families
+            .into_iter()
+            .map(|(family, items)| (family, steady_lowest(&items)))
+            .collect(),
+    }
+}
+
+fn share_guide_from_catalogs(catalogs: &BTreeMap<i64, Value>) -> ShareGuide {
+    let mut guide = ShareGuide::default();
+    for daily in DAILY_TIERS {
+        let Some(catalog) = catalogs.get(&daily) else {
+            continue;
+        };
+        let tier = share_tier(catalog);
+        if daily == 30 {
+            guide.open = catalog["policy"]["salesEnabled"].as_bool() == Some(true);
+            guide.offers = tier.offers;
+            guide.from30 = tier.lowest.map(|price| price.cents);
+            guide.steady30 = tier.lowest.map(|price| price.steady);
+        }
+        for (family, price) in tier.families {
+            guide
+                .families
+                .entry(family)
+                .or_default()
+                .insert(daily, price);
+        }
+    }
+    guide
+}
+
+fn client_guide(value: &Value) -> ClientGuide {
+    let stock = value["listings"]
+        .as_array()
+        .map(|listings| crate::online_client_market::rental_stock(listings.iter()))
+        .unwrap_or_default();
+    ClientGuide {
+        available: stock.available,
+        from_cents: stock.from_cents,
+        approval: stock.approval,
+    }
+}
+
+fn share_prices_json(prices: &BTreeMap<i64, Option<SharePrice>>) -> Value {
+    let mut out = serde_json::Map::new();
+    for daily in DAILY_TIERS {
+        let price = prices.get(&daily).copied().flatten();
+        out.insert(
+            daily.to_string(),
+            price.map_or(Value::Null, |price| json!(price.cents)),
+        );
+    }
+    Value::Object(out)
+}
+
+fn share_steady_json(prices: &BTreeMap<i64, Option<SharePrice>>) -> Value {
+    let mut out = serde_json::Map::new();
+    for daily in DAILY_TIERS {
+        let price = prices.get(&daily).copied().flatten();
+        out.insert(
+            daily.to_string(),
+            price.map_or(Value::Null, |price| json!(price.steady)),
+        );
+    }
+    Value::Object(out)
+}
+
+fn comparison_families(token: &TokenGuide, share: &ShareGuide) -> Vec<Value> {
+    if !token.open || !share.open {
+        return Vec::new();
+    }
+    token
+        .families
+        .iter()
+        .filter_map(|(key, token_ppm)| {
+            let prices = share.families.get(*key)?;
+            if !prices.values().any(Option::is_some) {
+                return None;
+            }
+            Some(json!({
+                "key": key,
+                "tokenPpm": token_ppm,
+                "share": share_prices_json(prices),
+                "steady": share_steady_json(prices),
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_models_are_classified_by_the_name_after_the_last_slash() {
+        for (model, family) in [
+            ("claude-sonnet-4", Some("anthropic")),
+            ("bedrock/claude-opus-4.1", Some("anthropic")),
+            ("gpt-6.3-astra", Some("openai")),
+            ("openai/gpt-5", Some("openai")),
+            ("codex-mini-latest", Some("openai")),
+            ("o3", Some("openai")),
+            ("azure/o12-mini", Some("openai")),
+            ("gemini-3-pro", Some("google")),
+            ("grok-4", Some("xai")),
+            ("router/moonshot-k2", None),
+            ("openai", None),
+            ("o-pro", None),
+        ] {
+            assert_eq!(model_family(model), family, "{model}");
+        }
+    }
+
+    #[test]
+    fn token_summary_counts_distinct_available_models_and_family_floors() {
+        let guide = token_guide(&json!({
+            "enabled": true,
+            "open": true,
+            "models": [
+                {"model": "gpt-6.3-astra", "coefficientPpm": 100000, "available": 2},
+                {"model": "gpt-6.3-astra", "coefficientPpm": 90000, "available": 1},
+                {"model": "claude-sonnet-4", "coefficientPpm": 200000, "available": 0},
+                {"model": "grok-4", "coefficientPpm": 150000, "available": 1},
+                {"model": "moonshot-k2", "coefficientPpm": 50000, "available": 1}
+            ]
+        }));
+        assert_eq!(guide.models, 3);
+        assert_eq!(guide.lowest_ppm, Some(50000));
+        assert_eq!(guide.families.get("openai"), Some(&90000));
+        assert_eq!(guide.families.get("xai"), Some(&150000));
+        assert!(!guide.families.contains_key("anthropic"));
+    }
+
+    #[test]
+    fn a_closed_token_market_has_no_models_floor_or_comparison_families() {
+        let guide = token_guide(&json!({
+            "enabled": false,
+            "open": true,
+            "models": [
+                {"model": "gpt-6.3-astra", "coefficientPpm": 100000, "available": 2},
+                {"model": "grok-4", "coefficientPpm": 150000, "available": 1}
+            ]
+        }));
+        assert!(!guide.open);
+        assert_eq!(guide.models, 0);
+        assert_eq!(guide.lowest_ppm, None);
+        assert!(guide.families.is_empty());
+    }
+
+    fn share_item(
+        family: &str,
+        monthly_cents: i64,
+        steady: bool,
+        blocked: Option<&str>,
+        whole: bool,
+    ) -> Value {
+        json!({
+            "providerIdentity": {"category": family},
+            "providerType": "raw_provider",
+            "monthlyUnits": (monthly_cents * 86_400).to_string(),
+            "steady": steady,
+            "blockedReason": blocked,
+            "whole": whole,
+        })
+    }
+
+    fn share_catalog(open: bool, items: Vec<Value>) -> Value {
+        json!({"policy": {"salesEnabled": open}, "items": items})
+    }
+
+    #[test]
+    fn share_lowest_price_uses_steady_offers_before_unsteady_ones() {
+        let tier = share_tier(&share_catalog(
+            true,
+            vec![
+                share_item("openai", 3_000, true, None, false),
+                share_item("openai", 1_980, false, None, false),
+                share_item("openai", 1_000, true, Some("sold_out"), false),
+                share_item("openai", 900, true, None, true),
+            ],
+        ));
+        assert_eq!(tier.offers, 2);
+        assert_eq!(
+            tier.lowest,
+            Some(SharePrice {
+                cents: 3_000,
+                steady: true
+            })
+        );
+        assert_eq!(
+            tier.families.get("openai"),
+            Some(&Some(SharePrice {
+                cents: 3_000,
+                steady: true
+            }))
+        );
+
+        let unsteady = share_tier(&share_catalog(
+            true,
+            vec![share_item("openai", 1_980, false, None, false)],
+        ));
+        assert_eq!(
+            unsteady.lowest,
+            Some(SharePrice {
+                cents: 1_980,
+                steady: false
+            })
+        );
+    }
+
+    #[test]
+    fn share_guide_collects_all_four_daily_tiers() {
+        let catalogs = BTreeMap::from([
+            (
+                15,
+                share_catalog(true, vec![share_item("openai", 1_500, true, None, false)]),
+            ),
+            (
+                30,
+                share_catalog(
+                    true,
+                    vec![
+                        share_item("openai", 2_520, true, None, false),
+                        share_item("openai", 3_000, true, None, false),
+                    ],
+                ),
+            ),
+            (
+                60,
+                share_catalog(true, vec![share_item("openai", 5_040, true, None, false)]),
+            ),
+            (
+                120,
+                share_catalog(true, vec![share_item("openai", 10_080, true, None, false)]),
+            ),
+        ]);
+        let guide = share_guide_from_catalogs(&catalogs);
+        assert!(guide.open);
+        assert_eq!(guide.offers, 2);
+        assert_eq!(guide.from30, Some(2_520));
+        assert_eq!(guide.steady30, Some(true));
+        let prices = guide.families.get("openai").unwrap();
+        for (daily, cents) in [(15, 1_500), (30, 2_520), (60, 5_040), (120, 10_080)] {
+            assert_eq!(
+                prices.get(&daily),
+                Some(&Some(SharePrice {
+                    cents,
+                    steady: true
+                })),
+                "daily {daily}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_guide_reports_empty_stock_and_a_closed_market_without_prices() {
+        let empty = || {
+            DAILY_TIERS
+                .into_iter()
+                .map(|daily| (daily, share_catalog(true, Vec::new())))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let out = share_guide_from_catalogs(&empty());
+        assert!(out.open);
+        assert_eq!(out.offers, 0);
+        assert_eq!(out.from30, None);
+        assert!(out.families.is_empty());
+
+        let closed = DAILY_TIERS
+            .into_iter()
+            .map(|daily| (daily, share_catalog(false, Vec::new())))
+            .collect::<BTreeMap<_, _>>();
+        let out = share_guide_from_catalogs(&closed);
+        assert!(!out.open);
+        assert_eq!(out.offers, 0);
+        assert_eq!(out.from30, None);
+    }
+
+    fn client_row(action: &str, access: &str, cents: i64) -> Value {
+        json!({
+            "owned": false,
+            "buyerAction": action,
+            "accessPolicy": access,
+            "cyclePriceMinor": cents,
+        })
+    }
+
+    #[test]
+    fn client_public_login_rows_count_as_stock_and_direct_stock_sets_the_floor() {
+        let approval = client_row("login", "approval", 500);
+        let direct = client_row("login", "open", 900);
+        let guide = client_guide(&json!({"listings": [approval.clone(), direct]}));
+        assert_eq!(guide.available, 2);
+        assert_eq!(guide.from_cents, Some(900));
+        assert!(!guide.approval);
+
+        let guide = client_guide(&json!({"listings": [approval]}));
+        assert_eq!(guide.available, 1);
+        assert_eq!(guide.from_cents, Some(500));
+        assert!(guide.approval);
+
+        let blocked = json!({
+            "owned": false,
+            "buyerAction": "request_access",
+            "buyerBlockReason": "approval_pending",
+            "accessPolicy": "approval",
+            "cyclePriceMinor": 400,
+        });
+        let guide = client_guide(&json!({"listings": [blocked]}));
+        assert_eq!(guide, ClientGuide::default());
+    }
+
+    #[test]
+    fn comparison_rows_require_stock_on_both_sides_and_carry_all_tiers() {
+        let token = token_guide(&json!({
+            "enabled": true,
+            "open": true,
+            "models": [
+                {"model": "gpt-6.3-astra", "coefficientPpm": 100000, "available": 1},
+                {"model": "grok-4", "coefficientPpm": 100000, "available": 1}
+            ]
+        }));
+        let catalogs = DAILY_TIERS
+            .into_iter()
+            .map(|daily| {
+                (
+                    daily,
+                    share_catalog(true, vec![share_item("openai", 2_520, true, None, false)]),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let share = share_guide_from_catalogs(&catalogs);
+        let rows = comparison_families(&token, &share);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["key"], "openai");
+        assert_eq!(rows[0]["tokenPpm"], 100000);
+        assert_eq!(rows[0]["share"]["30"], 2_520);
+        assert_eq!(rows[0]["share"]["15"], 2_520);
+        assert_eq!(rows[0]["steady"]["15"], true);
+    }
+
+    #[test]
+    fn comparison_rows_mark_whether_each_share_price_came_from_a_steady_offer() {
+        let token = TokenGuide {
+            open: true,
+            families: BTreeMap::from([("openai", 100_000)]),
+            ..TokenGuide::default()
+        };
+        let catalogs = BTreeMap::from([
+            (
+                15,
+                share_catalog(true, vec![share_item("openai", 1_500, true, None, false)]),
+            ),
+            (
+                30,
+                share_catalog(true, vec![share_item("openai", 2_520, false, None, false)]),
+            ),
+        ]);
+        let share = share_guide_from_catalogs(&catalogs);
+        let rows = comparison_families(&token, &share);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["steady"]["15"], true);
+        assert_eq!(rows[0]["steady"]["30"], false);
+        assert_eq!(rows[0]["steady"]["60"], Value::Null);
+    }
+}

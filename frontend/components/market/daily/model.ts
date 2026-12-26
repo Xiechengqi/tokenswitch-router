@@ -274,6 +274,9 @@ export function money(units: bigint | string | number) {
   return `${sign}$0.${String(mills).padStart(3, "0").replace(/0$/, "")}`;
 }
 
+/** Whole cents in the same dollar format as ledger-unit amounts. */
+export const moneyCents = (cents: number) => money(BigInt(cents) * (DOLLAR / 100n));
+
 /** What someone still has to pay, rounded up to a cent: `money` rounds down, so
  * a price less a refund would come out a cent short of its own line items. */
 export const charge = (units: bigint) => money(units <= 0n ? 0n : ((units * 100n + DOLLAR - 1n) / DOLLAR) * (DOLLAR / 100n));

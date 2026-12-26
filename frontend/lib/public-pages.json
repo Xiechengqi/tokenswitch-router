@@ -2,9 +2,9 @@
   "/": {
     "name": "TokenSwitch Router",
     "title": "TokenSwitch Router — AI Token, Share & Client Markets",
-    "description": "Compare AI model prices, rent shared subscription seats or run a dedicated client on TokenSwitch. Follow live network activity below.",
+    "description": "Compare AI model prices, buy daily quota on AI subscriptions, or run a dedicated client on TokenSwitch. Follow live network activity below.",
     "zhName": "TokenSwitch Router",
-    "zhDescription": "按用量调用 AI 模型、租用共享订阅席位，或使用独立的 Client。下方可查看实时网络动态。"
+    "zhDescription": "按用量调用 AI 模型、购买 AI 订阅的每日固定额度，或使用独立的 Client。下方可查看实时网络动态。"
   },
   "/token-market/": {
     "name": "Token Market",
@@ -16,9 +16,9 @@
   "/share-market/": {
     "name": "Share Market",
     "title": "Share Market | TokenSwitch",
-    "description": "Rent a shared Claude, Codex or Gemini subscription seat. Compare prices, quotas, billing periods and uptime.",
+    "description": "Buy fixed daily quota on ChatGPT, Claude, Gemini or Grok subscriptions, prepaid for 30 days. Compare prices and uptime.",
     "zhName": "Share 市场",
-    "zhDescription": "租用 Claude、Codex 或 Gemini 共享订阅席位，比较价格、额度、计费周期和服务可用率。"
+    "zhDescription": "购买 ChatGPT、Claude、Gemini 或 Grok 订阅的固定每日额度，按 30 天预付。比较价格和服务可用率。"
   },
   "/client-market/": {
     "name": "Client Market",
@@ -37,9 +37,9 @@
   "/providers/": {
     "name": "Providers",
     "title": "Providers | TokenSwitch",
-    "description": "Compare providers by service history, availability and the Share seats and clients they offer.",
+    "description": "Compare providers by service history, availability, and the Share daily quota or clients they offer.",
     "zhName": "供应商",
-    "zhDescription": "查看供应商的服务记录、可用率、共享席位和可租 Client。"
+    "zhDescription": "查看供应商的服务记录、可用率、Share 每日额度和可租 Client。"
   },
   "/vouchers/": {
     "name": "Vouchers",

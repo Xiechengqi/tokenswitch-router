@@ -39,6 +39,7 @@ mod market_earning_conversions;
 mod market_finance;
 mod market_finance_auth;
 mod market_fx;
+mod market_guide;
 mod market_notifications;
 mod market_payments;
 mod market_platform_contracts;
