@@ -222,6 +222,12 @@ export function NotificationsBell() {
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {item.objectKind === "share_daily" && typeof item.payload.share === "string" ? (
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    {item.payload.share}
+                    {typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
+                  </p>
+                ) : null}
                 {item.objectKind === "market_access_request" && typeof item.payload.targetLabel === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {String(item.payload[item.eventKind === "market_access_requested" ? "buyerEmail" : "supplierEmail"] ?? "")} · {item.payload.targetLabel}

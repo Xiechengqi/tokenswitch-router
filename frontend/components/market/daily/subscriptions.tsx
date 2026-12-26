@@ -14,7 +14,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, discountText, Facts, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason } from "./messages";
-import { cost, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, used, type Detail, type Item, type Policy, type Subscription } from "./model";
+import { canExpand, cost, dailyQuotaState, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type Subscription } from "./model";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
@@ -28,6 +28,8 @@ export function Subscriptions({
   shop,
   buy,
   open,
+  autoAdjust,
+  adjustHandled,
 }: {
   items?: Subscription[];
   loading: boolean;
@@ -39,6 +41,8 @@ export function Subscriptions({
   shop: () => void;
   buy: (offerId: string) => void;
   open: (id: string) => void;
+  autoAdjust?: boolean;
+  adjustHandled?: () => void;
 }) {
   const w = useWords();
   const clock = useClock();
@@ -61,7 +65,7 @@ export function Subscriptions({
           <Button variant="outline" size="sm" className="mt-3 h-9" onPress={shop}>{w("去选购", "Go to the shop")}</Button>
         </Empty>
       ) : null}
-      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} />))}
+      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} autoAdjust={!!autoAdjust && s.id === focus} adjustHandled={adjustHandled} />))}
       {past.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-past">
           <div className="flex items-center gap-2">
@@ -141,33 +145,39 @@ function Meter({ spent, quota, caption }: { spent: number; quota: number; captio
         <span className="text-sm text-slate-600">/ ${quota} {caption}</span>
       </p>
       <div role="progressbar" aria-label={w("已用", "Used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part)} className="h-2.5 overflow-hidden rounded-full bg-slate-200">
-        <span className={cn("block h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none", part > 90 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
+        <span className={cn("block h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none", part >= 100 ? "bg-rose-500" : part >= 80 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
       </div>
     </>
   );
 }
 
-function Notice({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
+function Notice({ title, children, action, tone = "warn" }: { title: string; children: React.ReactNode; action?: React.ReactNode; tone?: "warn" | "danger" }) {
+  const tones = {
+    warn: "border-amber-300 bg-amber-50 text-amber-950",
+    danger: "border-rose-300 bg-rose-50 text-rose-950",
+  };
   return (
-    <div role="status" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
+    <div role={tone === "danger" ? "alert" : "status"} className={cn("mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm leading-6", tones[tone])}>
       <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
       {action}
     </div>
   );
 }
 
-function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void }) {
+function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHandled }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: boolean; adjustHandled?: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
   const { session } = useAuth();
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data: detail } = useDaily<Detail>("me/subscriptions/" + s.id, version + s.revision, 60_000);
-  const [adjusting, adjust] = React.useState(false);
+  const [adjusting, setAdjusting] = React.useState<{ suggested?: number } | null>(null);
   const [leaving, leave] = React.useState(false);
   const [switching, swap] = React.useState(false);
   const [cancelling, cancel] = React.useState(false);
   const task = useTask();
+  const openAdjust = (suggested?: number) => setAdjusting({ suggested });
+  const closeAdjust = () => setAdjusting(null);
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
     if (focused) place.current?.scrollIntoView({ block: "start" });
@@ -191,6 +201,14 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
       refresh();
     });
   const active = s.status === "active";
+  const quota = active && !s.whole && !s.outage ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
+  const expandable = canExpand(s) && !s.pending;
+  React.useEffect(() => {
+    if (!autoAdjust) return;
+    // A notice opened after the reset, or after growing, asks for nothing.
+    if (quota !== "normal" && expandable) openAdjust(suggestedDailyUsd(s));
+    adjustHandled?.();
+  }, [adjustHandled, autoAdjust, expandable, quota, s]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   // The price is fixed three days before the end. Until then the seller may
@@ -208,7 +226,11 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
           ? { tone: "idle" as const, text: w("正在结束", "Ending") }
           : s.outage
             ? { tone: "danger" as const, text: s.exit?.continuousMs ? w(`已中断 ${duration(s.exit.continuousMs, w)}`, `Down for ${duration(s.exit.continuousMs, w)}`) : w("中断中", "Down") }
-            : { tone: "ok" as const, text: w("正常", "Working") };
+            : quota === "exhausted"
+              ? { tone: "danger" as const, text: w("今日额度已用完", "Daily quota used up") }
+              : quota === "low"
+                ? { tone: "warn" as const, text: w("今日额度快用完", "Daily quota low") }
+                : { tone: "ok" as const, text: w("正常", "Working") };
   // What leaving gives back: the days that have not begun. Today is settled
   // on top, for the part that could not be used.
   const daysLeft = Math.max(0, Math.round((end - (Math.floor(now / DAY) + 1) * DAY) / DAY));
@@ -225,11 +247,28 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
               <Button size="sm" variant="outline" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => cancel(true)}>{w("到期取消", "Cancel at the end")}</Button>
             )
           ) : active || s.status === "renewing" ? (
-            <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => adjust(true)}>{w("调整额度", "Change quota")}</Button>
+            <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => openAdjust()}>{w("调整额度", "Change quota")}</Button>
           ) : null}
         </div>
       </header>
 
+      {quota !== "normal" ? (
+        <Notice
+          tone={quota === "exhausted" ? "danger" : "warn"}
+          title={quota === "exhausted" ? w("今日额度已用完，新请求会被拒绝", "Today's quota is used up; new requests are refused") : w("今日额度已用 80% 以上", "Over 80% of today's quota is used")}
+          action={
+            s.pending ? null : expandable ? (
+              <Button size="sm" variant="primary" className="h-9" onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
+            ) : (
+              <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
+            )
+          }
+        >
+          {quota === "exhausted"
+            ? w(`${duration(s.resetsAtMs - now, w)}后恢复。`, `It resumes in ${duration(s.resetsAtMs - now, w)}.`)
+            : w("用完后新请求会被拒绝，到重置后恢复。", "When it is gone, new requests are refused until the reset.")}
+        </Notice>
+      ) : null}
       {active && s.exit?.allowed ? (
         <Notice
           title={s.exit.reason === "private_use" ? w("车主私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
@@ -343,7 +382,7 @@ function Card({ s, focused, changed, offers, policy, open }: { s: Subscription; 
         </div>
       ) : null}
       {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
-      {adjusting ? <Adjust sub={s} close={() => adjust(false)} done={() => { adjust(false); refresh(); }} /> : null}
+      {adjusting ? <Adjust sub={s} suggested={adjusting.suggested} close={closeAdjust} done={() => { closeAdjust(); refresh(); }} /> : null}
       {switching ? <Switch from={s} shop={offers} policy={policy} close={() => swap(false)} done={(id) => { swap(false); refresh(); open(id); }} /> : null}
       <ConfirmAlertDialog
         open={cancelling}

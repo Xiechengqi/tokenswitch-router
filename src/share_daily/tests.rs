@@ -201,6 +201,57 @@ fn total(c: &Connection, sql: &str) -> i64 {
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+fn note_count(c: &Connection, user: &str, kind: &str) -> i64 {
+    c.query_row(
+        "SELECT COUNT(*) FROM market_notification_outbox WHERE recipient_user_id=?1 AND event_kind=?2",
+        params![user, kind],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn projection(
+    s: &Sub,
+    used_picos: i128,
+    ts: i64,
+    watermark: u64,
+) -> crate::share_value_pricing::ValueQuotaStatus {
+    let day = day_of(ts);
+    crate::share_value_pricing::ValueQuotaStatus {
+        email: s.email.clone(),
+        policy_epoch: "test".into(),
+        window_id: format!("Day:{day}:{}", day + 1),
+        window_starts_at_ms: day * DAY_MS,
+        resets_at_ms: Some((day + 1) * DAY_MS),
+        metered_from_ms: day * DAY_MS,
+        active_pricing_revision: "rev".into(),
+        usage_pricing_revisions_digest: "digest".into(),
+        usage_watermark: watermark,
+        limit_usd_micros: Some((s.current * 1_000_000).to_string()),
+        used_picos: used_picos.to_string(),
+        observed_picos: "0".into(),
+        manual_offset_picos: "0".into(),
+        pending_risk_picos: "0".into(),
+        metering_status: "ok".into(),
+        synced_at_ms: ts,
+        unpriced_requests: None,
+        unpriced_tokens: None,
+        unpriced_models: None,
+    }
+}
+
+fn snapshot(c: &Connection, id: &str, used_picos: i128, ts: i64, watermark: u64) {
+    let s = sub(c, id).unwrap();
+    usage::snapshot_at_tx(
+        c,
+        &s.share,
+        Some(&s.entitlement),
+        &projection(&s, used_picos, ts, watermark),
+        ts,
+    )
+    .unwrap();
+}
+
 /// Money: every lot holds what it owes, and the ledger audit finds nothing.
 fn sound(c: &Connection) {
     assert_eq!(
@@ -247,6 +298,100 @@ fn used(c: &Connection, id: &str, day: i64, usd: i64, last: bool) {
         params![id, day, quota_picos(usd).to_string(), last, T],
     )
     .unwrap();
+}
+
+#[test]
+fn quota_warnings_are_once_per_day_and_quota_amount() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = subscribed(&c, &ann, &offer, 30, T);
+    let quota = quota_picos(30);
+    snapshot(&c, &id, quota * 79 / 100, T, 1);
+    snapshot(&c, &id, quota * 4 / 5, T, 2);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 1);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 0);
+    snapshot(&c, &id, quota * 4 / 5, T, 3);
+    snapshot(&c, &id, quota - 1, T, 4);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 1);
+    snapshot(&c, &id, quota, T, 5);
+    snapshot(&c, &id, quota, T, 6);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 1);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 1);
+    let payload: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE recipient_user_id='ann' AND event_kind='share_daily_quota_used'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["dailyUsd"], 30);
+    assert_eq!(payload["day"], day_of(T));
+    assert_eq!(payload["resetsAtMs"], (day_of(T) + 1) * DAY_MS);
+    assert_eq!(payload["usedPicos"], quota.to_string());
+
+    // Crossing straight to 100% sends only the exhausted notice.
+    let bob = buyer("bob");
+    let direct = subscribed(&c, &bob, &offer, 30, T);
+    snapshot(&c, &direct, quota, T, 1);
+    assert_eq!(note_count(&c, "bob", "share_daily_quota_low"), 0);
+    assert_eq!(note_count(&c, "bob", "share_daily_quota_used"), 1);
+
+    // After an expansion the same day has a new quota in its dedupe key.
+    let quote = orders::expansion_quote(&c, &ann, &id, 60, T).unwrap();
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-notice", T).unwrap();
+    assert_eq!(client(&c, true, T), ["upsert 60000000"]);
+    snapshot(&c, &id, quota, T, 7);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 1);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 1);
+    snapshot(&c, &id, quota_picos(48), T, 8);
+    snapshot(&c, &id, quota_picos(60), T, 9);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 2);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 2);
+
+    // A new UTC day starts a new pair.
+    snapshot(&c, &id, quota_picos(48), T + DAY_MS, 10);
+    snapshot(&c, &id, quota_picos(60), T + DAY_MS, 11);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 3);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 3);
+}
+
+#[test]
+fn quota_warnings_skip_other_products_inactive_rows_and_old_days() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = subscribed(&c, &ann, &offer, 30, T);
+    let quota = quota_picos(30);
+    // Yesterday's total, reported today.
+    let s = sub(&c, &id).unwrap();
+    usage::snapshot_at_tx(
+        &c,
+        &s.share,
+        Some(&s.entitlement),
+        &projection(&s, quota, T - DAY_MS, 1),
+        T,
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE share_daily_subscriptions SET whole=1 WHERE id=?1",
+        params![id],
+    )
+    .unwrap();
+    snapshot(&c, &id, quota, T, 2);
+    c.execute(
+        "UPDATE share_daily_subscriptions SET whole=0,status='ended' WHERE id=?1",
+        params![id],
+    )
+    .unwrap();
+    snapshot(&c, &id, quota, T, 3);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 0);
+    assert_eq!(note_count(&c, "ann", "share_daily_quota_used"), 0);
+
+    user(&c, "cat", T);
+    let trial = orders::trial(&c, &buyer("cat"), &offer, T).unwrap();
+    snapshot(&c, &trial, quota, T, 1);
+    assert_eq!(note_count(&c, "cat", "share_daily_quota_low"), 0);
+    assert_eq!(note_count(&c, "cat", "share_daily_quota_used"), 0);
 }
 
 #[test]

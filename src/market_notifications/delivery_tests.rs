@@ -147,6 +147,32 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
+    for (kind, title) in [
+        ("share_daily_quota_low", "Daily quota is running low"),
+        ("share_daily_quota_used", "Daily quota is used up"),
+    ] {
+        let item = item(
+            kind,
+            json!({
+                "share":"demo-share","subscriptionId":"sds_1","role":"buyer",
+                "day":20818,"dailyUsd":30,"usedPicos":"24000000000000","resetsAtMs":1792972800000i64,
+            }),
+        );
+        assert_eq!(purpose(&item), Some("share_daily_quota_notice"));
+        let (subject, html, text) = render_email(&item, "https://router.example");
+        let link = "https://router.example/share-market/?view=mine&daily=sds_1&adjust=1";
+        assert!(subject.is_ascii() && html.is_ascii() && text.is_ascii());
+        assert!(text.contains(link), "{text}");
+        assert!(html.contains(title) && html.contains("demo-share"));
+        assert!(text.contains("Daily quota: USD 30") && text.contains("Used today: USD 24.00"));
+        assert!(text.contains("Requests resume: 2026-10-26 00:00:00 UTC"));
+        assert!(html.contains("Review quota"));
+        assert!(!html.contains("View wallet"));
+    }
+}
+
+#[test]
 fn every_financial_email_is_english_and_uses_the_shared_layout() {
     for kind in KINDS {
         let item = item(

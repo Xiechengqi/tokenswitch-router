@@ -181,6 +181,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每日额度申诉有更新",
     },
     NotificationKind {
+        kind: "share_daily_quota_low",
+        mandatory: false,
+        subject_en: "Daily quota is running low",
+        subject_zh: "每日额度快用完",
+    },
+    NotificationKind {
+        kind: "share_daily_quota_used",
+        mandatory: false,
+        subject_en: "Daily quota is used up",
+        subject_zh: "今日额度已用完",
+    },
+    NotificationKind {
         kind: "share_daily_self_use",
         mandatory: false,
         subject_en: "Today's own use of a rented Share is nearly used up",
@@ -901,6 +913,34 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if matches!(
+        item.event_kind.as_str(),
+        "share_daily_quota_low" | "share_daily_quota_used"
+    ) {
+        let name = item.payload["share"].as_str().unwrap_or("Share");
+        let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
+        let used = item.event_kind == "share_daily_quota_used";
+        let zh = if used {
+            "今日额度已用完，新请求会被拒绝直到重置。打开订阅可加额度，付款确认后马上生效。"
+        } else {
+            "今日额度快用完，用完后新请求会被拒绝。打开订阅可加额度，付款确认后马上生效。"
+        };
+        let en = if used {
+            "Today's quota is used up and new requests are refused until the reset. Open the subscription to add quota; once you confirm payment it starts right away."
+        } else {
+            "Today's quota is nearly used up; new requests will be refused when it is gone. Open the subscription to add quota; once you confirm payment it starts right away."
+        };
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!(
+                "{name} · {zh}
+{name} · {en}
+
+{}/share-market/?view=mine&daily={id}&adjust=1",
+                dashboard.trim_end_matches('/')
+            ),
+        );
+    }
     if matches!(
         item.event_kind.as_str(),
         "share_quota_low" | "share_quota_exhausted"

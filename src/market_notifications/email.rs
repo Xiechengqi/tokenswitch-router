@@ -61,6 +61,12 @@ fn minor(amount: i64, currency: &str) -> String {
     let n = n.abs();
     format!("{sign}{currency} {}.{:02}", n / 100, n % 100)
 }
+fn picos_usd(raw: &str) -> Option<String> {
+    let picos = raw.parse::<i128>().ok().filter(|n| *n >= 0)?;
+    let cents = picos / 10_000_000_000;
+    Some(format!("USD {}.{:02}", cents / 100, cents % 100))
+}
+
 pub(super) fn amount(payload: &Value) -> Option<String> {
     if let Some(n) = payload
         .get("amountUnits")
@@ -180,6 +186,12 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             url.query_pairs_mut().append_pair("view", "mine");
             if let Some(id) = field(&item.payload, "subscriptionId") {
                 url.query_pairs_mut().append_pair("daily", id);
+            }
+            if matches!(
+                item.event_kind.as_str(),
+                "share_daily_quota_low" | "share_daily_quota_used"
+            ) {
+                url.query_pairs_mut().append_pair("adjust", "1");
             }
         }
         return Some(url.to_string());
@@ -486,6 +498,14 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota claim updated",
             "A claim about one day of daily quota was opened or decided. Open the Share Market for details.",
         ),
+        "share_daily_quota_low" => (
+            "Daily quota is running low",
+            "At least 80% of today's quota has been used. When it is gone, new requests are refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away.",
+        ),
+        "share_daily_quota_used" => (
+            "Daily quota is used up",
+            "Today's quota is used up, so new requests are being refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away. The Token Market is also available pay-as-you-go.",
+        ),
         "share_pool_reached" => (
             "Group buying target met",
             "Enough buyers have joined. The seller now has 24 hours to bring the Share online; if that does not happen, all reserved money is released.",
@@ -553,10 +573,33 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         ),
     };
     let mut rows: Vec<(&str, String)> = Vec::new();
-    if item.event_kind.starts_with("share_quota_")
+    if (item.event_kind.starts_with("share_quota_")
+        || matches!(
+            item.event_kind.as_str(),
+            "share_daily_quota_low" | "share_daily_quota_used"
+        ))
         && let Some(share) = field(p, "share")
     {
         rows.push(("Share", share.into()));
+    }
+    if matches!(
+        item.event_kind.as_str(),
+        "share_daily_quota_low" | "share_daily_quota_used"
+    ) {
+        if let Some(daily) = p.get("dailyUsd").and_then(Value::as_i64) {
+            rows.push(("Daily quota", format!("USD {daily}")));
+        }
+        if let Some(used) = field(p, "usedPicos").and_then(picos_usd) {
+            rows.push(("Used today", used));
+        }
+        if let Some(ms) = p.get("resetsAtMs").and_then(Value::as_i64)
+            && let Some(at) = DateTime::from_timestamp_millis(ms)
+        {
+            rows.push((
+                "Requests resume",
+                at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            ));
+        }
     }
     if let Some(name) = field(p, "serviceName") {
         rows.push(("Service name", name.chars().take(160).collect()));
@@ -795,6 +838,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View request"
     } else if item.event_kind.starts_with("share_quota_") {
         "View rental"
+    } else if matches!(
+        item.event_kind.as_str(),
+        "share_daily_quota_low" | "share_daily_quota_used"
+    ) {
+        "Review quota"
     } else if item.event_kind.starts_with("client_termination_") {
         "View termination"
     } else if item.event_kind == "voucher_order_updated" {

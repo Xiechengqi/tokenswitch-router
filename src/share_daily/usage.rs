@@ -51,10 +51,20 @@ pub(crate) fn snapshot_tx(
     entitlement: Option<&str>,
     status: &crate::share_value_pricing::ValueQuotaStatus,
 ) -> Result<()> {
+    snapshot_at_tx(c, share, entitlement, status, now())
+}
+
+pub(super) fn snapshot_at_tx(
+    c: &Connection,
+    share: &str,
+    entitlement: Option<&str>,
+    status: &crate::share_value_pricing::ValueQuotaStatus,
+    ts: i64,
+) -> Result<()> {
     let Some(entitlement) = entitlement.filter(|_| status.window_id.starts_with(DAY_WINDOW)) else {
         return Ok(());
     };
-    c.execute(
+    let changed = c.execute(
         "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
          SELECT id,?3,?4,?5,0,?6 FROM share_daily_subscriptions WHERE entitlement_id=?1 AND share_id=?2 AND kind='paid'
          ON CONFLICT(subscription_id,day) DO UPDATE SET used_picos=excluded.used_picos,watermark=excluded.watermark,
@@ -65,10 +75,72 @@ pub(crate) fn snapshot_tx(
             day_of(status.window_starts_at_ms),
             status.used_picos,
             i64::try_from(status.usage_watermark).unwrap_or(i64::MAX),
-            now()
+            ts
         ],
     )?;
+    if changed == 1
+        && let Err(error) = quota_notice_tx(c, share, entitlement, status, ts)
+    {
+        tracing::warn!(%error, "daily quota usage notice failed");
+    }
     Ok(())
+}
+
+/// Tell the buyer once at 80% and once when the quota is full. The quota is
+/// part of the key, so an expansion starts a fresh pair for the same day.
+fn quota_notice_tx(
+    c: &Connection,
+    share: &str,
+    entitlement: &str,
+    status: &crate::share_value_pricing::ValueQuotaStatus,
+    ts: i64,
+) -> Result<()> {
+    let day = day_of(status.window_starts_at_ms);
+    if day != day_of(ts) {
+        return Ok(());
+    }
+    let s = c
+        .query_row(
+            &format!(
+                "SELECT {SUB} FROM share_daily_subscriptions
+                 WHERE entitlement_id=?1 AND share_id=?2 AND kind='paid' AND whole=0 AND status='active'"
+            ),
+            params![entitlement, share],
+            sub_row,
+        )
+        .optional()?;
+    let Some(s) = s else {
+        return Ok(());
+    };
+    let Ok(used) = crate::share_value_pricing::unsigned_decimal(&status.used_picos) else {
+        return Ok(());
+    };
+    let limit = i128::from(s.current) * crate::share_value_pricing::PICOS_PER_USD;
+    if limit <= 0 {
+        return Ok(());
+    }
+    let kind = if used >= limit {
+        "share_daily_quota_used"
+    } else if used >= limit * 4 / 5 {
+        "share_daily_quota_low"
+    } else {
+        return Ok(());
+    };
+    notify(
+        c,
+        "buyer",
+        &s.buyer,
+        kind,
+        &s,
+        &format!("{day}:{}", s.current),
+        json!({
+            "day": day,
+            "dailyUsd": s.current,
+            "usedPicos": used.to_string(),
+            "resetsAtMs": (day + 1) * DAY_MS,
+        }),
+        ts,
+    )
 }
 
 pub(crate) const MAX_STATEMENTS: usize = 64;

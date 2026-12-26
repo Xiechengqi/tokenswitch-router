@@ -41,6 +41,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
   const [focus, setFocus] = React.useState(params.get("daily") ?? "");
+  const [adjustTarget, setAdjustTarget] = React.useState(() => (params.get("adjust") === "1" ? params.get("daily") ?? "" : ""));
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
   const items: { id: View; label: React.ReactNode; ariaLabel: string }[] = [{ id: "catalog", label: w("选购", "Shop"), ariaLabel: w("选购", "Shop") }];
   const waiting = pools.data?.items.filter((pool) => pool.status === "open" || pool.status === "reached").length;
@@ -67,6 +68,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     const now = new URLSearchParams(address);
     setView(viewOf(now));
     setFocus(now.get("daily") ?? "");
+    setAdjustTarget(now.get("adjust") === "1" ? now.get("daily") ?? "" : "");
     // A deep link's quota wins over whatever the buyer last looked at.
     const daily = Number.parseInt(now.get("dailyUsd") ?? "", 10);
     if (Number.isSafeInteger(daily) && daily >= 5 && daily <= 100000) {
@@ -80,12 +82,17 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const show = (next: View, subscription = "") => {
     setView(next);
     setFocus(subscription);
+    setAdjustTarget("");
     replaceCurrentSearch((query) => {
       for (const key of [...query.keys()]) query.delete(key);
       if (next !== "catalog") query.set("view", next);
       if (subscription) query.set("daily", subscription);
     });
   };
+  const clearAdjust = React.useCallback(() => {
+    setAdjustTarget("");
+    replaceCurrentSearch((query) => query.delete("adjust"));
+  }, []);
   const changed = () => {
     bump();
     catalog.refresh();
@@ -159,6 +166,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             changed={changed}
             offers={catalog.data?.items ?? []}
             open={(id) => show("mine", id)}
+            autoAdjust={!!focus && adjustTarget === focus}
+            adjustHandled={clearAdjust}
             shop={() => show("catalog")}
             buy={(offerId) => {
               const item = catalog.data?.items.find((found) => found.id === offerId);

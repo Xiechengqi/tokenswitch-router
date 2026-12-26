@@ -68,7 +68,8 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
-    return shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;
   }
   if (item.objectKind === "share_pool") return "/share-market/?view=pools";
   if (item.objectKind === "market_access_request") {

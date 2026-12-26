@@ -61,7 +61,7 @@
 - 选购页先选每日额度，再按 30 天总价排序。近 7 天可用率低的商品标“常中断”，排在后面，也不参与“最低价”。
 - 价格在浏览器里按同样的整数公式预览，下单以 `quotes` 返回的金额为准。
 - 价格只展示折扣标签（中文“0.28 折”，英文“97.2% off”），不展示倍率。
-- 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。
+- 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。买家每日额度到 80%/100% 的通知会额外带 `adjust=1`，只预填调整额度弹窗，不会自动付款；详见 [../market/share-daily-quota-notifications.md](../market/share-daily-quota-notifications.md)。
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
 

@@ -284,6 +284,35 @@ export const charge = (units: bigint) => money(units <= 0n ? 0n : ((units * 100n
 /** Quota used, in dollars with two decimals. */
 export const used = (picos: string | null | undefined) => Number(BigInt(picos ?? 0) / 10_000_000_000n) / 100;
 
+const PICOS_PER_USD = 1_000_000_000_000n;
+export type DailyQuotaState = "normal" | "low" | "exhausted";
+/** Today's integer quota position. 80% is a warning; at 100% requests are refused. */
+export function dailyQuotaState(usedPicos: string | null | undefined, quotaUsd: number): DailyQuotaState {
+  if (!Number.isSafeInteger(quotaUsd) || quotaUsd <= 0) return "normal";
+  let spent = 0n;
+  try {
+    spent = BigInt(usedPicos ?? "0");
+  } catch {
+    spent = 0n;
+  }
+  const quota = BigInt(quotaUsd) * PICOS_PER_USD;
+  if (spent >= quota) return "exhausted";
+  return spent >= (quota * 4n) / 5n ? "low" : "normal";
+}
+
+/** Immediate growth is offered only while the seller has a sellable piece of a remaining day. */
+export function canExpand(s: Pick<Subscription, "expansion">) {
+  return !!s.expansion && s.expansion.availableDailyUsd >= STEP && s.expansion.days >= 1;
+}
+
+/** Double today's quota where possible, never past what the seller can add. */
+export function suggestedDailyUsd(s: Pick<Subscription, "currentDailyUsd" | "expansion">) {
+  if (!canExpand(s)) return s.currentDailyUsd;
+  const room = s.expansion?.availableDailyUsd ?? 0;
+  const wanted = Math.min(s.currentDailyUsd * 2, s.currentDailyUsd + room);
+  return Math.max(s.currentDailyUsd, Math.floor(wanted / STEP) * STEP);
+}
+
 export const parallel = (daily: number, max: number) => Math.min(max, 4 + Math.floor(Math.max(0, daily - 15) / 15));
 
 /** Every amount that can be bought. Nothing may be left that is smaller than

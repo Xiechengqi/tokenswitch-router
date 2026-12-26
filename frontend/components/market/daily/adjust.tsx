@@ -10,10 +10,10 @@ import { charge, cost, money, planName, STEP, type Subscription } from "./model"
 
 /** One control for three things: up grows now, down shrinks the next period,
  * zero ends it. The picture shows both periods before anything is confirmed. */
-export function Adjust({ sub: s, close, done }: { sub: Subscription; close: () => void; done: () => void }) {
+export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; close: () => void; done: () => void; suggested?: number }) {
   const w = useWords();
   const clock = useClock();
-  const [value, setValue] = React.useState(s.nextDailyUsd);
+  const [value, setValue] = React.useState(suggested ?? s.nextDailyUsd);
   const task = useTask();
   const current = s.currentDailyUsd;
   const room = s.expansion?.availableDailyUsd ?? 0;

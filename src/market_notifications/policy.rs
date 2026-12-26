@@ -57,6 +57,41 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "share_daily_quota_low" | "share_daily_quota_used" => {
+            let (Some(id), Some(day), Some(daily)) = (
+                field("subscriptionId"),
+                item.payload.get("day").and_then(Value::as_i64),
+                item.payload.get("dailyUsd").and_then(Value::as_i64),
+            ) else {
+                return Ok(false);
+            };
+            let at = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid daily quota notice time".into()))?;
+            if day != at.timestamp_millis().div_euclid(86_400_000) {
+                return Ok(false);
+            }
+            let row: Option<(String, i64)> = conn.query_row(
+                "SELECT u.used_picos,s.current_daily_usd FROM share_daily_subscriptions s
+                 JOIN share_daily_usage u ON u.subscription_id=s.id AND u.day=?3
+                 WHERE s.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.whole=0
+                   AND s.status='active' AND s.current_daily_usd=?4",
+                params![id, item.recipient_user_id, day, daily],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db_error("recheck daily quota notice"))?;
+            let Some((used, quota)) = row else {
+                return Ok(false);
+            };
+            let Ok(used) = crate::share_value_pricing::unsigned_decimal(&used) else {
+                return Ok(false);
+            };
+            let limit = i128::from(quota) * crate::share_value_pricing::PICOS_PER_USD;
+            let full = limit > 0 && used >= limit;
+            Ok(if item.event_kind == "share_daily_quota_used" {
+                full
+            } else {
+                !full && limit > 0 && used >= limit * 4 / 5
+            })
+        }
         "share_quota_low" | "share_quota_exhausted" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_market_subscriptions WHERE id=?1 AND renter_user_id=?2 AND status='active_prepaid')",
             params![field("subscriptionId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck Share quota notice")),

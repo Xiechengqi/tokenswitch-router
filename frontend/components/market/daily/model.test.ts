@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { charge, choices, cost, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -27,6 +27,29 @@ test("prices match the ledger to the unit", () => {
   assert.equal(money(-cost(30, 50)), "−$45.00");
   assert.equal(used("12345678901234"), 12.34);
   assert.equal(used(null), 0);
+});
+
+
+test("daily quota thresholds are exact integers", () => {
+  const quota = 30n * 1_000_000_000_000n;
+  assert.equal(dailyQuotaState(((quota * 4n) / 5n - 1n).toString(), 30), "normal");
+  assert.equal(dailyQuotaState(((quota * 4n) / 5n).toString(), 30), "low");
+  assert.equal(dailyQuotaState((quota - 1n).toString(), 30), "low");
+  assert.equal(dailyQuotaState(quota.toString(), 30), "exhausted");
+  assert.equal(dailyQuotaState((quota + 1n).toString(), 30), "exhausted");
+  assert.equal(dailyQuotaState(quota.toString(), 0), "normal");
+  assert.equal(dailyQuotaState("not-a-number", 30), "normal");
+});
+
+test("expansion needs a sellable remainder day and suggests doubling within it", () => {
+  const sub = (over: Partial<Subscription>) => ({ currentDailyUsd: 30, expansion: null, ...over }) as Subscription;
+  assert.equal(canExpand(sub({})), false);
+  assert.equal(canExpand(sub({ expansion: { availableDailyUsd: 4, rateMilli: 50, days: 10 } })), false);
+  assert.equal(canExpand(sub({ expansion: { availableDailyUsd: 5, rateMilli: 50, days: 0 } })), false);
+  assert.equal(canExpand(sub({ expansion: { availableDailyUsd: 5, rateMilli: 50, days: 1 } })), true);
+  assert.equal(suggestedDailyUsd(sub({ expansion: { availableDailyUsd: 40, rateMilli: 50, days: 10 } })), 60);
+  assert.equal(suggestedDailyUsd(sub({ expansion: { availableDailyUsd: 10, rateMilli: 50, days: 10 } })), 40);
+  assert.equal(suggestedDailyUsd(sub({})), 30);
 });
 
 test("only amounts that leave a sellable rest are offered", () => {
