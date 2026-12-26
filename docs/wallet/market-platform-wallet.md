@@ -36,6 +36,72 @@
 - 账本必须保持零和；充值、消费、退款、收益和卡密流转都要有可核验的 journal/posting/evidence 链。
 - 新订单、新充值、收益结算和卡密操作都有独立暂停或风控边界，不能用全局开关语义互相替代。
 
+## 钱包账单接口
+
+`GET /v1/market-wallet/transactions` 按会话用户读取，返回 `items` 和 `nextCursor`。
+每笔流水先合计该用户 `wallet_available` 与 `wallet_held` 的 `signed_units`，取反得到 `deltaUnits`。
+零变化不进入账单。核对余额时用整数 `deltaUnits` 求和，结果等于同一时段的 `posted_units` 变化。
+`heldDeltaUnits` 已包含在内。1 美元等于 8,640,000 单位，金额字段以十进制整数字符串传输。
+
+账单沿用 `id`、`sourceKind`、`action`、`createdAt`、`transferId`、`counterpartyEmail` 和 `legacyTrade`。
+合并行的流水标识和时间取自最近一笔，金额为合计。刷新时整日替换，避免重复计入旧汇总。
+前端用 `kind` 取名称，用 `market`（`token`、`share`、`client` 或空值）筛选。
+`title` 是 Share 子域名或 Client 名称，缺失时为空。`targetId` 供前端定位本人的订阅或租用记录。
+只有已有余额转账保留对方邮箱。卖家收入不带买家身份，Token 汇总不返回订单或 Key 信息。
+
+- 每个 UTC 日分别汇总 Token 用量、退款和收入。`detail.requests` 是各组不同订单的数量。
+  一笔订单的两次扣款合并计算金额，请求数只加一。
+- Share 每日额度付款逐笔显示，`detail.dailyUsd` 取当次购买的额度。整租不显示计价用的名义额度。
+  收入和退款分别按 UTC 日和 Share ID 汇总。同一 Share 涉及多个买家时卖家仍只见一行收入。
+  合并行的 `detail.day` 为实际入账的 UTC 日期。
+- 首次请求省略 `cursor`。续页传上页最早处理的日期（`YYYY-MM-DD`），只查更早的日期。
+  旧流水 ID 和非法日期返回 400。跳过无流水的日期，累计至少 50 条或处理完 31 个有流水的日期即返回。
+  每天完整返回。即使一页只有预留、结果为空，也要沿非空游标继续读取，直到 `nextCursor` 为空。
+- `idx_market_journal_postings_subject` 按账户和用户分别定位上一笔，再按日期前缀做单日范围查询。
+  范围兼容 `Z` 和 `+00:00`。先按流水合计，再按业务分组，最后读取名称。
+  `src/market_payments/wallet_ledger/tests.rs` 包含索引计划断言及 2 万条扣款的首屏计时用例。
+
+### 钱包来源与名称
+
+下表只列进入钱包账户的动作。仅在供应商、待履约款或平台服务费账户间发生的分录不形成钱包账单。
+动作末尾的 `*` 代表凭据、版本或收益记录 ID。未知来源显示「钱包调整 / Wallet adjustment」。
+
+| 来源 | 动作或条件 | 中文 / English |
+| --- | --- | --- |
+| `token_order`、`token_market` | `capture`、`supplement` 或旧扣款 `debit` | Token 用量 / Token usage |
+| 同上 | `refund` | Token 退款 / Token refund |
+| 同上 | `credit` | Token 收入 / Token earnings |
+| `share_daily` | `capture`、`debit`，首期 | Share 订阅 / Share subscription |
+| 同上 | 基础额度且 `period_seq > 1` | Share 续订 / Share renewal |
+| 同上 | `expand` | Share 扩容 / Share quota increase |
+| 同上 | 整租首期、续期 | Share 整租、整租续订 / Whole Share rental, renewal |
+| 同上 | 拼团首期、续期 | Share 拼团、拼团续订 / Share group purchase, renewal |
+| `share_daily_day` | `credit` | Share 收入 / Share earnings |
+| 同上 | `refund`、`claim` | Share 退款 / Share refund |
+| `share_addon` | `capture`、`refund` | Share 加量包、加量包退款 / Share add-on, refund |
+| `share_termination` | `return_unused:*`、`return_compensation:*` | Share 车位退款 / Share seat refund |
+| `client_termination` | 上述两种退回及 `return_disputed:*` | Client 退款 / Client refund |
+| `share_compensation`、`client_compensation` | `automatic_credit` | Share 或 Client 退租补偿 / Rental compensation |
+| `platform_period` | `capture`、`debit` | Client 租用、Share 车位租用 / Client rental, Share seat rental |
+| 同上 | `renew` | Client 续租、Share 车位续租 / Client renewal, Share seat renewal |
+| `metered_batch`、`metered_accrual` | `capture`、`debit_and_earn` | Client 或 Share 用量 / Usage |
+| `platform_termination`、`monthly_segment` | `refund_current_month`、`refund` | Client 或 Share 车位退款 / Refund |
+| `service_dispute` | `refund_pending:*`、`refund_available:*` | 服务争议退款 / Service dispute refund |
+| 同上 | `refund_commission_pending:*`、`refund_commission_revenue:*` | 服务争议退款 / Service dispute refund |
+| `earning_conversion` | `convert` | 服务收益到账 / Service earnings credited |
+| `topup` | `credit`、`credit_manual` | 余额充值 / Balance top-up |
+| 同上 | `reverse:*` | 充值退款 / Top-up refund |
+| `wallet_transfer` | `transfer`，按正负区分 | 转账转入、转账转出 / Transfer received, sent |
+| `wallet_transfer_return` | `return`，按正负区分 | 转账退回入账、退回转账 / Transfer returned to you, sent back |
+| `voucher` | `issue`、`redeem` | 发行卡密、卡密兑换入账 / Voucher issued, redeemed |
+| `buyer_refund` | `capture` | 原路退款 / Refund to original payment method |
+| `c2c_order` | `release` | 旧版余额交易 / Legacy balance trade |
+
+管理员查看原始流水时还会看到 `reserve:*`（余额预留 / Balance reserved）和
+`hold.release`（解除预留 / Reservation released）。预留涉及 Token 请求、Share 订阅、加量包、
+`platform_contract`、`platform_metered_budget` 及历史退款。旧版余额交易的预留与释放沿用旧版交易名称。
+历史合约缺失时按动作保留服务订阅、续订、用量或退款的名称。跨市场收益合并到账时不归入单一市场。
+
 ## 充值
 
 Router Owner 可配置 DujiaoPay、Binance Pay 和 [PerPay 支付宝](market-perpay.md)。各渠道遵循下列规则。

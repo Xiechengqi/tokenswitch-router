@@ -12,7 +12,7 @@ import { lookupMarketFinanceUser, type MarketFinanceTopup, type MarketFinanceUse
 import { MarketFinanceTopupOwnerActionDialog } from "@/components/settings/market-finance-topup-owner-actions";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { paymentTokenLabel } from "@/lib/market-payment-tokens";
-import { messages, type MessageKey } from "@/lib/i18n";
+import { ledgerEntryKey } from "@/lib/wallet-ledger";
 import { codeLabel, OwnerField, ownerDateText, ownerErrorText } from "@/components/settings/market-finance-shared";
 
 export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) {
@@ -33,10 +33,6 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
   });
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
   const isZero = (raw: string) => { try { return BigInt(raw) === 0n; } catch { return false; } };
-  const entryLabel = (kind: string) => {
-    const key = `marketWallet.entry.${kind}`;
-    return t((key in messages.en ? key : "marketWallet.entry.other") as MessageKey);
-  };
 
   React.useEffect(() => {
     if (!search) return;
@@ -105,7 +101,10 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
                 <h5 className="text-xs font-semibold">{t("settings.marketFinance.lookup.transactions")}</h5>
                 {result.transactions.length ? <ul className="grid gap-1">{result.transactions.slice(0, 20).map((entry) => (
                   <li key={entry.id} className="flex min-w-0 justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
-                    <span className="min-w-0"><span className="font-medium">{entryLabel(entry.sourceKind)}</span> <span className="text-muted-foreground">· {ownerDateText(entry.createdAt, locale)}</span></span>
+                    <span className="min-w-0">
+                      <span className="font-medium">{t(ledgerEntryKey(entry.kind))}</span>
+                      <span className="text-muted-foreground"> · {ownerDateText(entry.createdAt, locale)}</span>
+                    </span>
                     <span className="shrink-0 tabular-nums">{isZero(entry.deltaUnits) && !isZero(entry.heldDeltaUnits)
                       ? t("settings.marketFinance.lookup.heldDelta", { amount: units(entry.heldDeltaUnits) })
                       : units(entry.deltaUnits)}</span>

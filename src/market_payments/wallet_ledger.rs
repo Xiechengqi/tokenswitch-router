@@ -1,0 +1,521 @@
+//! Read-only projection of wallet postings. Settlement and the balance card
+//! continue to use the journal, including reservations that cancel out here.
+
+use chrono::NaiveDate;
+use serde::Serialize;
+
+use super::{AppError, Connection, Page, db_error, params};
+use crate::db::{self, OptionalExtension, Row};
+
+#[cfg(test)]
+mod tests;
+
+const PAGE_SIZE: usize = 50;
+const MAX_DAYS: usize = 31;
+const AFTER_HISTORY: &str = "9999-12-31T24";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Market {
+    Token,
+    Share,
+    Client,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    TokenUsage,
+    TokenRefund,
+    TokenIncome,
+    SharePayment,
+    ShareRenewal,
+    ShareExpand,
+    ShareWhole,
+    ShareWholeRenewal,
+    ShareGroup,
+    ShareGroupRenewal,
+    ShareIncome,
+    ShareRefund,
+    ShareSeat,
+    ShareSeatRenewal,
+    ShareUsage,
+    ShareAddon,
+    ShareAddonRefund,
+    ShareSeatRefund,
+    ShareCompensation,
+    ClientPayment,
+    ClientRenewal,
+    ClientUsage,
+    ClientRefund,
+    ClientCompensation,
+    ServicePayment,
+    ServiceRenewal,
+    ServiceUsage,
+    ServiceRefund,
+    ServiceDispute,
+    EarningConversion,
+    Topup,
+    TopupReversal,
+    ExternalRefund,
+    TransferIn,
+    TransferOut,
+    TransferReturnIn,
+    TransferReturnOut,
+    VoucherIssue,
+    VoucherRedeem,
+    LegacyTrade,
+    Reserved,
+    Released,
+    Other,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Detail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daily_usd: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    day: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WalletTransactionView {
+    id: String,
+    source_kind: String,
+    action: String,
+    #[serde(serialize_with = "crate::market_wallet::serialize_units")]
+    delta_units: i64,
+    #[serde(serialize_with = "crate::market_wallet::serialize_units")]
+    held_delta_units: i64,
+    created_at: String,
+    transfer_id: Option<String>,
+    counterparty_email: Option<String>,
+    legacy_trade: bool,
+    kind: Kind,
+    market: Option<Market>,
+    title: Option<String>,
+    /// A buyer's subscription or rental, never an order, key or counterparty.
+    target_id: Option<String>,
+    detail: Detail,
+}
+
+// Each MAX can seek straight to the last matching index entry. Keep functions
+// off created_at in both range predicates, including for the very first page.
+const PREVIOUS_DAY: &str = "
+    SELECT substr(max(stamp), 1, 10) FROM (
+        SELECT max(created_at) AS stamp FROM market_journal_postings
+        INDEXED BY idx_market_journal_postings_subject
+        WHERE account_kind='wallet_available' AND subject_id=?1 AND created_at<?2
+        UNION ALL
+        SELECT max(created_at) FROM market_journal_postings
+        INDEXED BY idx_market_journal_postings_subject
+        WHERE account_kind='wallet_held' AND subject_id=?1 AND created_at<?2
+    )";
+
+// Net the two accounts *before* grouping orders. CROSS JOIN keeps this bounded
+// set on the outside of the journal primary-key lookup. A single MAX selects
+// the latest contributing journal's compatibility fields in SQLite. Only the
+// grouped rows cross the libSQL boundary, even on a high-volume Token day.
+// ?4 requests individual journals, including zero movements, for admin lookup.
+const DAY_ENTRIES: &str = "
+    WITH movement AS (
+        SELECT journal_id, -sum(signed_units) AS delta,
+               -sum(CASE WHEN account_kind='wallet_held' THEN signed_units ELSE 0 END) AS held
+        FROM market_journal_postings INDEXED BY idx_market_journal_postings_subject
+        WHERE account_kind IN ('wallet_available','wallet_held') AND subject_id=?1
+          AND created_at>=?2 AND created_at<?3
+        GROUP BY journal_id
+        HAVING ?4 OR sum(signed_units)<>0
+    ), bills AS (
+        SELECT j.id, j.source_kind, j.source_id, j.action, max(j.created_at) AS stamp,
+               sum(m.delta) AS delta, sum(m.held) AS held, count(DISTINCT j.source_id) AS requests,
+               l.kind AS part, l.period_seq, l.daily_usd, s.whole, s.share_id,
+               CASE WHEN s.buyer_user_id=?1 THEN s.id END AS subscription_id
+        FROM movement m
+        CROSS JOIN market_journal_transactions j ON j.id=m.journal_id
+        LEFT JOIN share_daily_lots l ON l.id=CASE j.source_kind
+            WHEN 'share_daily' THEN j.source_id
+            WHEN 'share_daily_day' THEN substr(j.source_id,1,instr(j.source_id,':')-1) END
+        LEFT JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+            AND (s.buyer_user_id=?1 OR s.provider_user_id=?1)
+        GROUP BY CASE
+            WHEN ?4 THEN j.id
+            WHEN j.source_kind IN ('token_order','token_market') THEN
+                CASE WHEN m.delta<0 THEN 'token:usage'
+                     WHEN j.action='refund' THEN 'token:refund' ELSE 'token:income' END
+            WHEN j.source_kind='share_daily_day' AND s.share_id IS NOT NULL THEN
+                CASE WHEN j.action='credit' THEN 'income:' ELSE 'refund:' END || s.share_id
+            ELSE j.id END
+    )
+    SELECT b.id,b.source_kind,b.source_id,b.action,b.stamp,b.delta,b.held,b.requests,
+           b.part,b.period_seq,b.daily_usd,b.whole,b.subscription_id,sh.subdomain,
+           EXISTS(SELECT 1 FROM share_daily_pool_members pm
+                  WHERE pm.subscription_id=b.subscription_id),
+           t.id,CASE WHEN t.sender_user_id=?1 THEN t.recipient_email ELSE t.sender_email END,
+           b.source_kind='c2c_order' OR (b.source_kind='hold' AND EXISTS(
+               SELECT 1 FROM market_wallet_holds h WHERE h.id=b.source_id AND h.purpose='c2c'))
+    FROM bills b
+    LEFT JOIN shares sh ON sh.share_id=b.share_id
+    LEFT JOIN market_wallet_transfers t ON b.source_kind='wallet_transfer' AND t.journal_id=b.id
+        AND (t.sender_user_id=?1 OR t.recipient_user_id=?1)
+    ORDER BY b.stamp DESC,b.id DESC";
+
+fn previous_day(conn: &Connection, user: &str, before: &str) -> db::Result<Option<String>> {
+    conn.query_row(PREVIOUS_DAY, params![user, before], |r| r.get(0))
+}
+
+fn read_history(
+    conn: &Connection,
+    user: &str,
+    before: &str,
+    raw: bool,
+) -> db::Result<Page<WalletTransactionView>> {
+    let mut items = Vec::new();
+    let mut day = previous_day(conn, user, before)?;
+    let mut statement = conn.prepare(DAY_ENTRIES)?;
+    let mut cursor = None;
+    // Raw history has at least one result per day and stops at 50 journals.
+    let max_days = if raw { PAGE_SIZE } else { MAX_DAYS };
+    for _ in 0..max_days {
+        let Some(date) = day else { break };
+        // A date prefix excludes every timestamp on the cursor day. The
+        // upper bound includes both Z and +00:00, with or without fractions.
+        let end = format!("{date}T24");
+        for row in statement.query_map(params![user, &date, end, raw], |row| {
+            entry(conn, user, row, &date, raw)
+        })? {
+            items.push(row?);
+            if raw && items.len() == PAGE_SIZE {
+                return Ok(Page {
+                    items,
+                    next_cursor: None,
+                });
+            }
+        }
+        day = previous_day(conn, user, &date)?;
+        cursor = day.as_ref().map(|_| date);
+        if items.len() >= PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(Page {
+        items,
+        next_cursor: cursor,
+    })
+}
+
+pub(super) fn wallet_transactions_tx(
+    conn: &Connection,
+    user: &str,
+    cursor: Option<&str>,
+) -> Result<Page<WalletTransactionView>, AppError> {
+    if let Some(value) = cursor
+        && (value.len() != 10
+            || !NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .is_ok_and(|date| date.to_string() == value))
+    {
+        return Err(AppError::BadRequest(
+            "wallet cursor must be a UTC date (YYYY-MM-DD), not a journal ID".into(),
+        ));
+    }
+    read_history(conn, user, cursor.unwrap_or(AFTER_HISTORY), false)
+        .map_err(db_error("read wallet bills"))
+}
+
+pub(super) fn recent_journals_tx(
+    conn: &Connection,
+    user: &str,
+) -> Result<Vec<WalletTransactionView>, AppError> {
+    read_history(conn, user, AFTER_HISTORY, true)
+        .map(|page| page.items)
+        .map_err(db_error("read recent wallet journals"))
+}
+
+#[derive(Default)]
+struct Subject {
+    market: Option<Market>,
+    title: Option<String>,
+    target_id: Option<String>,
+}
+
+fn product_market(product: &str) -> Option<Market> {
+    match product {
+        "share" => Some(Market::Share),
+        "client_host" => Some(Market::Client),
+        _ => None,
+    }
+}
+
+// Older Share seats and Client leases share the contract ledger. Follow
+// primary keys only for these rows, never for each Token order.
+fn service_subject(conn: &Connection, user: &str, source: &str, id: &str) -> db::Result<Subject> {
+    let contract = match source {
+        "platform_period" => "SELECT contract_id FROM market_platform_periods WHERE id=?1",
+        "platform_termination" | "platform_contract" => "SELECT ?1",
+        "monthly_segment" => {
+            "SELECT p.contract_id FROM market_platform_monthly_segments s
+            JOIN market_platform_periods p ON p.id=s.period_id WHERE s.id=?1"
+        }
+        "metered_batch" => "SELECT contract_id FROM market_usage_posting_batches WHERE id=?1",
+        "metered_accrual" => {
+            "SELECT contract_id FROM market_delivery_slices
+            WHERE source_kind='metered_accrual' AND source_id=?1"
+        }
+        "service_dispute" => "SELECT contract_id FROM market_service_disputes WHERE id=?1",
+        "client_termination" | "client_compensation" => {
+            return client_subject(conn, user, id, source == "client_compensation");
+        }
+        "share_termination" | "share_compensation" | "share_addon" => {
+            return seat_subject(conn, user, source, id);
+        }
+        "earning_conversion" => {
+            // One conversion can contain both products. Don't attribute its
+            // entire value to either market in that case.
+            let product = conn.query_row(
+                "SELECT CASE WHEN min(s.contract_kind)=max(s.contract_kind)
+                              THEN min(s.contract_kind) END
+                 FROM market_earning_conversion_allocations a
+                 JOIN market_provider_earning_lots l ON l.id=a.earning_lot_id
+                 JOIN market_delivery_slices s ON s.id=l.delivery_slice_id
+                 WHERE a.conversion_id=?1 AND l.provider_user_id=?2",
+                params![id, user],
+                |r| r.get::<_, Option<String>>(0),
+            )?;
+            return Ok(Subject {
+                market: product.as_deref().and_then(product_market),
+                ..Subject::default()
+            });
+        }
+        _ => return Ok(Subject::default()),
+    };
+    // product_ref is the subscription or lease ID. The rental audit record
+    // survives a rename or removal of the original host.
+    conn.query_row(
+        &format!(
+            "SELECT c.product_kind,
+                    CASE c.product_kind WHEN 'share' THEN sh.subdomain
+                         ELSE coalesce(l.host_label, r.client_subdomain, l.alias) END,
+                    CASE c.product_kind WHEN 'share' THEN s.id ELSE coalesce(r.id,l.id) END
+             FROM market_platform_contracts c
+             LEFT JOIN share_market_subscriptions s ON c.product_kind='share'
+                 AND s.id=c.product_ref AND s.renter_user_id=?2
+             LEFT JOIN shares sh ON sh.share_id=s.share_id
+             LEFT JOIN client_market_rental_identities r ON c.product_kind='client_host'
+                 AND r.installation_id=c.product_ref AND r.buyer_user_id=?2
+             LEFT JOIN online_client_leases l ON c.product_kind='client_host'
+                 AND l.id=c.product_ref AND l.buyer_id=?2
+             WHERE c.id=({contract}) AND c.buyer_user_id=?2"
+        ),
+        params![id, user],
+        |r| {
+            Ok(Subject {
+                market: product_market(&r.get::<_, String>(0)?),
+                title: r.get(1)?,
+                target_id: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+}
+
+fn client_subject(conn: &Connection, user: &str, id: &str, seller: bool) -> db::Result<Subject> {
+    let mut subject = Subject {
+        market: Some(Market::Client),
+        ..Subject::default()
+    };
+    if let Some((name, record)) = conn
+        .query_row(
+            "SELECT coalesce(l.host_label,r.client_subdomain,l.alias),
+                CASE WHEN t.buyer_user_id=?2 THEN coalesce(r.id,l.id) END
+         FROM client_market_terminations t
+         LEFT JOIN client_market_rental_identities r ON r.installation_id=t.installation_id
+         LEFT JOIN online_client_leases l ON l.id=t.installation_id
+         WHERE t.id=?1 AND CASE WHEN ?3 THEN t.provider_user_id ELSE t.buyer_user_id END=?2",
+            params![id, user, seller],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    {
+        subject.title = name;
+        subject.target_id = record;
+    }
+    Ok(subject)
+}
+
+fn seat_subject(conn: &Connection, user: &str, source: &str, id: &str) -> db::Result<Subject> {
+    let mut subject = Subject {
+        market: Some(Market::Share),
+        ..Subject::default()
+    };
+    let sql = match source {
+        "share_addon" => {
+            "SELECT sh.subdomain,a.subscription_id FROM share_addon_orders a
+            LEFT JOIN shares sh ON sh.share_id=a.share_id WHERE a.id=?1 AND a.buyer_id=?2"
+        }
+        "share_compensation" => {
+            "SELECT sh.subdomain,NULL FROM share_termination_income i
+            JOIN share_market_terminations t ON t.id=i.termination_id
+            LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE i.id=?1 AND i.provider_user_id=?2"
+        }
+        _ => {
+            "SELECT sh.subdomain,t.subscription_id FROM share_market_terminations t
+            LEFT JOIN shares sh ON sh.share_id=t.share_id WHERE t.id=?1 AND t.buyer_user_id=?2"
+        }
+    };
+    if let Some((name, subscription)) = conn
+        .query_row(sql, params![id, user], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+    {
+        subject.title = name;
+        subject.target_id = subscription;
+    }
+    Ok(subject)
+}
+
+#[derive(Default)]
+struct Daily {
+    expand: bool,
+    renewal: bool,
+    whole: bool,
+    group: bool,
+}
+
+fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, daily: &Daily) -> Kind {
+    use Kind::*;
+    if source == "c2c_order" {
+        return LegacyTrade;
+    }
+    if action.starts_with("reserve:") {
+        return Reserved;
+    }
+    match source {
+        "token_order" | "token_market" => match (delta < 0, action) {
+            (true, _) => TokenUsage,
+            (_, "refund") => TokenRefund,
+            _ => TokenIncome,
+        },
+        "share_daily" if daily.expand => ShareExpand,
+        "share_daily" => match (daily.whole, daily.group, daily.renewal) {
+            (true, _, false) => ShareWhole,
+            (true, _, true) => ShareWholeRenewal,
+            (_, true, false) => ShareGroup,
+            (_, true, true) => ShareGroupRenewal,
+            (_, _, true) => ShareRenewal,
+            _ => SharePayment,
+        },
+        "share_daily_day" if action == "credit" => ShareIncome,
+        "share_daily_day" => ShareRefund,
+        "share_addon" if action == "refund" => ShareAddonRefund,
+        "share_addon" => ShareAddon,
+        "share_termination" => ShareSeatRefund,
+        "share_compensation" => ShareCompensation,
+        "client_termination" => ClientRefund,
+        "client_compensation" => ClientCompensation,
+        "service_dispute" => ServiceDispute,
+        "earning_conversion" => EarningConversion,
+        "buyer_refund" => ExternalRefund,
+        "platform_termination" | "monthly_segment" => match market {
+            Some(Market::Client) => ClientRefund,
+            Some(Market::Share) => ShareSeatRefund,
+            _ => ServiceRefund,
+        },
+        "platform_period" | "platform_contract" => match (market, action == "renew") {
+            (Some(Market::Client), false) => ClientPayment,
+            (Some(Market::Client), true) => ClientRenewal,
+            (Some(Market::Share), false) => ShareSeat,
+            (Some(Market::Share), true) => ShareSeatRenewal,
+            (_, true) => ServiceRenewal,
+            _ => ServicePayment,
+        },
+        "metered_accrual" | "metered_batch" | "platform_metered_budget" => match market {
+            Some(Market::Client) => ClientUsage,
+            Some(Market::Share) => ShareUsage,
+            _ => ServiceUsage,
+        },
+        "topup" if action.starts_with("reverse:") => TopupReversal,
+        "topup" => Topup,
+        "wallet_transfer" if delta > 0 => TransferIn,
+        "wallet_transfer" => TransferOut,
+        "wallet_transfer_return" if delta > 0 => TransferReturnIn,
+        "wallet_transfer_return" => TransferReturnOut,
+        "voucher" if action == "issue" => VoucherIssue,
+        "voucher" => VoucherRedeem,
+        "hold" => Released,
+        _ => Other,
+    }
+}
+
+fn entry(
+    conn: &Connection,
+    user: &str,
+    row: &Row<'_>,
+    day: &str,
+    raw: bool,
+) -> db::Result<WalletTransactionView> {
+    let source_kind: String = row.get(1)?;
+    let action: String = row.get(3)?;
+    let delta_units = row.get(5)?;
+    let legacy_trade = row.get(17)?;
+    let mut detail = Detail::default();
+    let mut daily = Daily::default();
+    let subject = match source_kind.as_str() {
+        "token_order" | "token_market" => {
+            if !raw {
+                detail.requests = Some(row.get(7)?);
+                detail.day = Some(day.to_owned());
+            }
+            Subject {
+                market: Some(Market::Token),
+                ..Subject::default()
+            }
+        }
+        "share_daily" | "share_daily_day" => {
+            daily = Daily {
+                expand: row.get::<_, Option<String>>(8)?.as_deref() == Some("expand"),
+                renewal: row.get::<_, Option<i64>>(9)?.is_some_and(|seq| seq > 1),
+                whole: row.get::<_, Option<bool>>(11)?.unwrap_or_default(),
+                group: row.get(14)?,
+            };
+            if source_kind == "share_daily_day" {
+                if !raw {
+                    detail.day = Some(day.to_owned());
+                }
+            } else if !daily.whole {
+                // Whole rentals have no quota. Their nominal units are only for pricing.
+                detail.daily_usd = row.get(10)?;
+            }
+            Subject {
+                market: Some(Market::Share),
+                title: row.get(13)?,
+                target_id: row.get(12)?,
+            }
+        }
+        _ => service_subject(conn, user, &source_kind, &row.get::<_, String>(2)?)?,
+    };
+    let kind = if legacy_trade {
+        Kind::LegacyTrade
+    } else {
+        classify(&source_kind, &action, delta_units, subject.market, &daily)
+    };
+    Ok(WalletTransactionView {
+        id: row.get(0)?,
+        source_kind,
+        action,
+        delta_units,
+        held_delta_units: row.get(6)?,
+        created_at: row.get(4)?,
+        transfer_id: row.get(15)?,
+        counterparty_email: row.get(16)?,
+        legacy_trade,
+        kind,
+        market: subject.market,
+        title: subject.title,
+        target_id: subject.target_id,
+        detail,
+    })
+}

@@ -13,6 +13,7 @@ import {
   type MarketWalletTransaction,
 } from "@/lib/market-wallet-api";
 import { rememberView } from "@/lib/cached-resource";
+import { refreshLedger } from "@/lib/wallet-ledger";
 import { isOpenTopup } from "@/lib/wallet-view";
 export { isOpenTopup };
 import { getAwaitingReturns, type AwaitingReturn } from "@/lib/wallet-transfer-returns";
@@ -49,8 +50,10 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
   const [wallet, setWallet] = React.useState(initialWallet);
   const [topups, setTopups] = React.useState<MarketWalletTopup[]>([]);
   const [topupCursor, setTopupCursor] = React.useState<string | null>(null);
-  const [transactions, setTransactions] = React.useState<MarketWalletTransaction[]>([]);
-  const [transactionCursor, setTransactionCursor] = React.useState<string | null>(null);
+  const [history, setHistory] = React.useState<MarketWalletPage<MarketWalletTransaction>>({
+    items: [], nextCursor: null,
+  });
+  const { items: transactions, nextCursor: transactionCursor } = history;
   const [awaitingReturns, setAwaitingReturns] = React.useState<AwaitingReturn[]>([]);
   const [ready, setReady] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -58,7 +61,7 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
   const rechecked = React.useRef(new Map<string, number>());
   // Once older pages were loaded, a refresh only merges the newest page and
   // keeps the cursor where scrolling left it.
-  const expanded = React.useRef({ topups: false, transactions: false });
+  const expandedTopups = React.useRef(false);
   const lastBalance = React.useRef(`${initialWallet.version}:${initialWallet.availableUnits}`);
 
   const reload = React.useCallback(async () => {
@@ -73,9 +76,8 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
     if (current !== version.current) return;
     setWallet(nextWallet);
     setTopups((existing) => mergeById(nextTopups.items, existing));
-    if (!expanded.current.topups) setTopupCursor(nextTopups.nextCursor);
-    setTransactions((existing) => mergeById(nextTransactions.items, existing));
-    if (!expanded.current.transactions) setTransactionCursor(nextTransactions.nextCursor);
+    if (!expandedTopups.current) setTopupCursor(nextTopups.nextCursor);
+    setHistory((current) => refreshLedger(current, nextTransactions));
     if (nextReturns) setAwaitingReturns(nextReturns);
     setReady(true);
     setError("");
@@ -130,15 +132,17 @@ export function useWalletData(actorId: string, initialWallet: MarketWallet, reme
   const loadMore = React.useCallback(async (kind: "topups" | "transactions") => {
     const cursor = kind === "topups" ? topupCursor : transactionCursor;
     if (!cursor) return;
-    expanded.current[kind] = true;
     if (kind === "topups") {
+      expandedTopups.current = true;
       const page: MarketWalletPage<MarketWalletTopup> = await getMarketWalletTopups(cursor);
       setTopups((existing) => mergeById(existing, page.items));
       setTopupCursor(page.nextCursor);
     } else {
       const page: MarketWalletPage<MarketWalletTransaction> = await getMarketWalletTransactions(cursor);
-      setTransactions((existing) => mergeById(existing, page.items));
-      setTransactionCursor(page.nextCursor);
+      // A concurrent refresh can supersede the cursor while the request is in flight.
+      setHistory((current) => current.nextCursor === cursor
+        ? { items: [...current.items, ...page.items], nextCursor: page.nextCursor }
+        : current);
     }
   }, [topupCursor, transactionCursor]);
 

@@ -4,13 +4,20 @@ import * as React from "react";
 import { ArrowUpRight, ChevronLeft, ChevronRight, Loader2, Undo2 } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WalletBadge, type WalletBadgeTone } from "@/components/market/wallet-primitives";
-import { messages, type MessageKey } from "@/lib/i18n";
+import {
+  ledgerAmount,
+  ledgerCategory,
+  ledgerEntryKey,
+  ledgerFilters,
+  ledgerHref,
+  ledgerTime,
+  type LedgerFilter,
+} from "@/lib/wallet-ledger";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
-import { formatCnyFen, formatMinorUsd, formatWalletUnits, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { formatCnyFen, formatMinorUsd, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 
-export type LedgerFilter = "all" | "topup" | "transfer" | "voucher" | "market";
-const FILTERS: LedgerFilter[] = ["all", "topup", "transfer", "voucher", "market"];
+export type { LedgerFilter } from "@/lib/wallet-ledger";
 /** Rows per page. Every row is h-16, so the card never changes size. */
 export const LEDGER_PAGE_SIZE = 8;
 const ROW = "flex h-16 min-w-0 items-center gap-3";
@@ -18,33 +25,63 @@ const ROW = "flex h-16 min-w-0 items-center gap-3";
 const LIST_HEIGHT = "h-[32rem]";
 const PAGER_BUTTON = "inline-flex size-11 items-center justify-center rounded-xl border border-border text-foreground transition-all duration-200 hover:-translate-y-0.5 hover:border-accent/30 hover:shadow-sm active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
 
-function big(raw: string) {
-  try { return BigInt(raw); } catch { return 0n; }
-}
+type SendBack = (email: string, amountUnits: string) => void;
 
-/**
- * Rows flagged `legacyTrade` come from the retired user-to-user balance trade
- * (its journals and reservations). They read as transfers with a neutral label
- * and no link, because that market no longer has a view to open.
- */
-function category(entry: MarketWalletTransaction): Exclude<LedgerFilter, "all"> {
-  if (entry.sourceKind === "voucher") return "voucher";
-  if (entry.legacyTrade) return "transfer";
-  if (entry.sourceKind.startsWith("wallet_transfer")) return "transfer";
-  if (entry.sourceKind === "topup" || entry.sourceKind.startsWith("topup")) return "topup";
-  return "market";
-}
-
-/** Entry label keys stay compatible with the existing ledger vocabulary. */
-function entryKey(entry: MarketWalletTransaction): MessageKey {
-  if (entry.sourceKind === "voucher") return entry.action === "issue" ? "marketWallet.entry.voucherIssue" : "marketWallet.entry.voucherRedeem";
-  if (entry.legacyTrade) return "marketWallet.entry.legacyBalanceTrade";
-  if (entry.sourceKind === "wallet_transfer") {
-    return big(entry.deltaUnits) > 0n ? "marketWallet.entry.transferIn" : "marketWallet.entry.transferOut";
-  }
-  if (entry.action.startsWith("reserve:")) return "marketWallet.entry.holdPlaced";
-  const key = `marketWallet.entry.${entry.sourceKind}`;
-  return (key in messages.en ? key : "marketWallet.entry.other") as MessageKey;
+function LedgerRow({ entry, onSendBack }: { entry: MarketWalletTransaction; onSendBack: SendBack }) {
+  const { t, locale } = useLocaleText();
+  const { requests, dailyUsd } = entry.detail ?? {};
+  const amount = ledgerAmount(entry.deltaUnits, locale);
+  const href = ledgerHref(entry);
+  const email = entry.counterpartyEmail;
+  const subtitle = [
+    entry.title,
+    dailyUsd != null && t("walletPage.dailyUsd", { amount: dailyUsd }),
+    requests != null && t(requests === 1 ? "walletPage.request" : "walletPage.requests", { count: requests }),
+    email && t(amount.incoming ? "walletPage.paidFrom" : "walletPage.paidTo", { email }),
+    ledgerTime(entry, locale),
+  ].filter(Boolean).join(" · ");
+  const content = (
+    <>
+      <div className="grid min-w-0 flex-1 gap-0.5">
+        <p className="truncate text-sm font-medium">{t(ledgerEntryKey(entry.kind))}</p>
+        <p className="truncate text-xs text-muted-foreground" title={subtitle}>{subtitle}</p>
+      </div>
+      {entry.kind === "transfer_in" && email ? (
+        <button
+          type="button"
+          onClick={() => onSendBack(email, entry.deltaUnits)}
+          className={cn(
+            "inline-flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-semibold",
+            "text-muted-foreground hover:bg-muted hover:text-foreground",
+            "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          )}
+        >
+          <Undo2 className="size-3.5" aria-hidden />{t("walletPage.sendBack")}
+        </button>
+      ) : null}
+      <span
+        title={amount.exact}
+        className={cn("shrink-0 text-sm font-semibold tabular-nums",
+          amount.incoming ? "text-emerald-700" : "text-foreground")}
+      >
+        {amount.text}
+      </span>
+    </>
+  );
+  if (!href) return <li className={ROW}>{content}</li>;
+  return (
+    <li>
+      <a
+        href={href}
+        className={cn(
+          ROW, "rounded-lg transition-colors hover:bg-slate-50 hover:text-accent",
+          "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        )}
+      >
+        {content}
+      </a>
+    </li>
+  );
 }
 
 export { unitsToDollarInput } from "@/lib/wallet-view";
@@ -84,7 +121,7 @@ export function WalletLedger({
   hasMoreTopups: boolean;
   hasMoreTransactions: boolean;
   loadMore: (kind: "topups" | "transactions") => Promise<void>;
-  onSendBack: (email: string, amountUnits: string) => void;
+  onSendBack: SendBack;
 }) {
   const { t, locale } = useLocaleText();
   const [filter, setFilter] = React.useState<LedgerFilter>("all");
@@ -96,7 +133,7 @@ export function WalletLedger({
     const parsed = new Date(value);
     return Number.isNaN(parsed.getTime()) ? value : new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
   };
-  const entries = filter === "all" ? transactions : transactions.filter((entry) => category(entry) === filter);
+  const entries = filter === "all" ? transactions : transactions.filter((entry) => ledgerCategory(entry) === filter);
   const total = filter === "topup" ? topups.length : entries.length;
   const more = filter === "topup" ? hasMoreTopups : hasMoreTransactions;
   const first = page * LEDGER_PAGE_SIZE;
@@ -141,11 +178,20 @@ export function WalletLedger({
   const waiting = total <= first && (loading || more) && !loadError;
 
   return (
-    <section aria-labelledby="wallet-ledger-title" className="grid min-w-0 gap-4 rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-6">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <h2 id="wallet-ledger-title" className="text-lg font-semibold tracking-tight">{t("walletPage.ledger")}</h2>
-        <div role="tablist" aria-label={t("walletPage.ledger")} className="-mx-1 flex max-w-full gap-1 overflow-x-auto px-1">
-          {FILTERS.map((item) => (
+    <section
+      aria-labelledby="wallet-ledger-title"
+      className="grid min-w-0 grid-cols-1 gap-4 rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-6"
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h2 id="wallet-ledger-title" className="shrink-0 text-xs font-semibold uppercase tracking-wide text-slate-500">
+          {t("walletPage.ledger")}
+        </h2>
+        <div
+          role="tablist"
+          aria-label={t("walletPage.ledger")}
+          className="flex min-w-0 flex-1 basis-full items-center gap-1 overflow-x-auto sm:basis-auto"
+        >
+          {ledgerFilters.map((item) => (
             <button
               key={item}
               type="button"
@@ -155,8 +201,10 @@ export function WalletLedger({
               aria-selected={filter === item}
               onClick={() => choose(item)}
               className={cn(
-                "min-h-9 whitespace-nowrap rounded-full px-3 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-                filter === item ? "bg-sky-100 font-semibold text-sky-800" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                "inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors",
+                "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                filter === item ? "bg-sky-100 font-semibold text-sky-800"
+                  : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900",
               )}
             >
               {t(`walletPage.filter.${item}`)}
@@ -208,35 +256,9 @@ export function WalletLedger({
                   </li>
                 );
               })
-              : entries.slice(first, needed).map((entry) => {
-                const delta = big(entry.deltaUnits);
-                const held = big(entry.heldDeltaUnits);
-                const holdOnly = delta === 0n && held !== 0n;
-                const incomingTransfer = entry.sourceKind === "wallet_transfer" && delta > 0n && !!entry.counterpartyEmail;
-                const counterparty = entry.counterpartyEmail
-                  ? t(delta > 0n ? "walletPage.paidFrom" : "walletPage.paidTo", { email: entry.counterpartyEmail })
-                  : null;
-                const label = t(entryKey(entry), entry.counterpartyEmail ? { email: entry.counterpartyEmail } : undefined);
-                return (
-                  <li key={entry.id} className={ROW}>
-                    <div className="grid min-w-0 flex-1 gap-0.5">
-                      <p className="truncate text-sm font-medium">{label}</p>
-                      <p className="truncate text-xs text-muted-foreground">{date(entry.createdAt)}{counterparty && !label.includes(entry.counterpartyEmail ?? "\u0000") ? ` · ${counterparty}` : ""}</p>
-                    </div>
-                    {incomingTransfer ? (
-                      <button type="button" onClick={() => onSendBack(entry.counterpartyEmail!, entry.deltaUnits)}
-                        className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl px-2 text-xs font-semibold text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-                        <Undo2 className="size-3.5" aria-hidden />{t("walletPage.sendBack")}
-                      </button>
-                    ) : null}
-                    <span className={cn("shrink-0 text-sm font-semibold tabular-nums", holdOnly ? "text-muted-foreground" : delta > 0n ? "text-emerald-700" : "text-foreground")}>
-                      {holdOnly
-                        ? formatWalletUnits((held < 0n ? -held : held).toString())
-                        : `${delta > 0n ? "+" : ""}${formatWalletUnits(entry.deltaUnits)}`}
-                    </span>
-                  </li>
-                );
-              })}
+              : entries.slice(first, needed).map((entry) => (
+                <LedgerRow key={entry.id} entry={entry} onSendBack={onSendBack} />
+              ))}
           </ul>
         )}
       </div>

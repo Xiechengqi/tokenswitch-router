@@ -34,6 +34,17 @@ export type MarketWalletPage<T> = { items: T[]; nextCursor: string | null };
 
 export type MarketWalletTransaction = {
   id: string;
+  /** Display and navigation use the bill kind. New kinds fall back to a neutral label. */
+  kind: string;
+  market: "token" | "share" | "client" | null;
+  title: string | null;
+  targetId: string | null;
+  detail: {
+    requests?: number;
+    dailyUsd?: number;
+    /** UTC calendar day, only for a daily total. */
+    day?: string;
+  };
   sourceKind: string;
   action: string;
   deltaUnits: string;

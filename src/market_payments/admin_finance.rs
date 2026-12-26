@@ -7,7 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
-use super::{ServerState, TopupView, db_error, no_store, topups_tx, wallet_transactions_tx};
+use super::{ServerState, TopupView, db_error, no_store, topups_tx, wallet_ledger};
 use crate::db::{Connection, OptionalExtension, params};
 use crate::error::AppError;
 use crate::market_wallet::serialize_units;
@@ -151,7 +151,7 @@ pub(super) struct UserFinanceView {
     email: String,
     wallet: crate::market_wallet::WalletSnapshot,
     provider: crate::market_finance::ProviderFinanceSummary,
-    transactions: Vec<serde_json::Value>,
+    transactions: Vec<wallet_ledger::WalletTransactionView>,
     topups: Vec<TopupView>,
     earning_holds: Vec<crate::market_finance::EarningHoldView>,
 }
@@ -176,11 +176,7 @@ pub(super) async fn user_finance_lookup(
         .optional()
         .map_err(db_error("find user by email"))?
         .ok_or_else(|| AppError::NotFound("no user with this email".into()))?;
-    let transactions = wallet_transactions_tx(&conn, &user_id, None)?
-        .items
-        .into_iter()
-        .map(|item| serde_json::to_value(item).unwrap_or_default())
-        .collect();
+    let transactions = wallet_ledger::recent_journals_tx(&conn, &user_id)?;
     Ok((
         no_store(),
         Json(UserFinanceView {

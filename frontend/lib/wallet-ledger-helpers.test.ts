@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { isOpenTopup, unitsToDollarInput } from "./wallet-view";
-import type { MarketWalletTopup } from "./market-wallet-api";
+import type { MarketWalletTopup, MarketWalletTransaction } from "./market-wallet-api";
+import {
+  ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger,
+  type LedgerFilter,
+} from "./wallet-ledger";
+import { walletMessagesEn, walletMessagesZh } from "./wallet-messages";
 
 test("send-back prefill converts ledger units to a dollar amount", () => {
   assert.equal(unitsToDollarInput("8640000"), "1.00");
@@ -17,4 +22,119 @@ test("only top-ups that need the buyer or are still confirming are open", () => 
   assert.equal(isOpenTopup({ ...view("confirming"), buyerAbandonedAt: "2026-11-20T00:00:00Z" }), false, "a stopped top-up stays out of the way");
   assert.equal(isOpenTopup(view("credited")), false);
   assert.equal(isOpenTopup(view("closed")), false);
+});
+
+const usage = "/token-market/?view=usage";
+const daily = "/share-market/?view=mine&daily=sub%2F1";
+const seat = "/share-market/?view=catalog&scope=mine&subscriptionId=sub%2F1";
+const client = "/client-market/?view=catalog&scope=mine&recordId=sub%2F1";
+const income = "/account/provider-settings/?tab=income";
+
+test("each bill has buyer-facing English and Chinese names, a filter and a destination", () => {
+  assert.deepEqual(ledgerFilters, ["all", "token", "share", "client", "topup", "transfer", "voucher"]);
+  const cases: [string, LedgerFilter, string | null][] = [
+    ["token_usage", "token", usage],
+    ["token_refund", "token", usage],
+    ["token_income", "token", "/token-market/?view=selling&tab=earnings"],
+    ["share_payment", "share", daily],
+    ["share_renewal", "share", daily],
+    ["share_expand", "share", daily],
+    ["share_whole", "share", daily],
+    ["share_whole_renewal", "share", daily],
+    ["share_group", "share", daily],
+    ["share_group_renewal", "share", daily],
+    ["share_refund", "share", daily],
+    ["share_income", "share", "/share-market/?view=selling"],
+    ["share_seat", "share", seat],
+    ["share_seat_renewal", "share", seat],
+    ["share_seat_refund", "share", seat],
+    ["share_addon", "share", seat],
+    ["share_addon_refund", "share", seat],
+    ["share_usage", "share", seat],
+    ["share_compensation", "share", income],
+    ["client_payment", "client", client],
+    ["client_renewal", "client", client],
+    ["client_usage", "client", client],
+    ["client_refund", "client", client],
+    ["client_compensation", "client", "/client-market/?view=selling"],
+    ["service_payment", "all", null],
+    ["service_renewal", "all", null],
+    ["service_usage", "all", null],
+    ["service_refund", "all", null],
+    ["service_dispute", "share", seat],
+    ["service_dispute", "client", client],
+    ["service_dispute", "all", null],
+    ["earning_conversion", "all", income],
+    ["earning_conversion", "client", income],
+    ["topup", "topup", null],
+    ["topup_reversal", "topup", null],
+    ["external_refund", "all", null],
+    ["transfer_in", "transfer", null],
+    ["transfer_out", "transfer", null],
+    ["transfer_return_in", "transfer", null],
+    ["transfer_return_out", "transfer", null],
+    ["legacy_trade", "transfer", null],
+    ["voucher_issue", "voucher", null],
+    ["voucher_redeem", "voucher", null],
+    ["reserved", "all", null],
+    ["released", "all", null],
+    ["other", "all", null],
+  ];
+  const names = Object.keys(walletMessagesEn).filter((key) => key.startsWith("walletPage.entry."));
+  assert.deepEqual(new Set(cases.map(([kind]) => ledgerEntryKey(kind))), new Set(names));
+  for (const [kind, filter, href] of cases) {
+    const market = filter === "token" || filter === "client" || filter === "share" ? filter : null;
+    const entry = { kind, market, targetId: "sub/1" };
+    const key = ledgerEntryKey(kind);
+    assert.equal(key, `walletPage.entry.${kind}`);
+    assert.match(walletMessagesEn[key], /[a-z]/i, kind);
+    assert.match(walletMessagesZh[key], /[\u4e00-\u9fff]/, kind);
+    assert.doesNotMatch(walletMessagesEn[key], /\b(hold|capture|supplement|lot|batch)\b/i);
+    assert.doesNotMatch(walletMessagesZh[key], /结算批次/);
+    assert.equal(ledgerCategory(entry), filter, kind);
+    assert.equal(ledgerHref(entry), href, kind);
+  }
+  assert.equal(walletMessagesZh[ledgerEntryKey("token_usage")], "Token 用量");
+  assert.equal(walletMessagesZh[ledgerEntryKey("share_expand")], "Share 扩容");
+  assert.equal(walletMessagesEn[ledgerEntryKey("future_kind")], "Wallet adjustment");
+  assert.equal(walletMessagesZh[ledgerEntryKey("future_kind")], "钱包调整");
+  assert.equal(ledgerHref({ kind: "future_kind", market: null, targetId: "https://example.org" }), null);
+});
+
+test("amounts show direction, rounded cents and a precise hover value, including tiny charges", () => {
+  assert.deepEqual(ledgerAmount("9030407", "en"), {
+    incoming: true, text: "+$1.05", exact: "+$1.045185",
+  });
+  assert.equal(ledgerAmount("-864000", "zh-CN").text, "−$0.10");
+  assert.equal(ledgerAmount("86400", "zh-CN").text, "+$0.01");
+  assert.equal(ledgerAmount("-43200", "en").text, "−$0.005");
+  assert.equal(ledgerAmount("864", "en").text, "+$0.0001");
+  assert.equal(ledgerAmount("-1", "en").text, "−<$0.000001");
+});
+
+test("daily totals keep their UTC date, individual payments include the local time", () => {
+  const createdAt = "2026-10-01T00:00:00Z";
+  const day = { createdAt, detail: { day: "2026-10-01" } };
+  assert.equal(ledgerTime(day, "en", new Date("2026-12-26T00:00:00Z")), "Oct 1");
+  assert.equal(ledgerTime(day, "zh-CN", new Date("2026-12-26T00:00:00Z")), "10月1日");
+  assert.equal(ledgerTime(day, "en", new Date("2027-01-02T00:00:00Z")), "Oct 1, 2026");
+  assert.match(ledgerTime({ createdAt, detail: {} }, "en"), /\d+:\d+/);
+});
+
+test("refresh replaces whole days even when a new journal represents the same bill", () => {
+  const row = (id: string, day: string): MarketWalletTransaction => ({
+    id, createdAt: day + "T00:00:00Z", detail: { day }, market: "token", kind: "token_usage",
+    title: null, targetId: null, sourceKind: "token_order", action: "capture",
+    deltaUnits: "-100", heldDeltaUnits: "-100",
+  });
+  const old = row("old", "2026-10-04");
+  const earlier = row("earlier", "2026-09-30");
+  const current = { items: [old, earlier], nextCursor: "2026-09-30" };
+  const latest = { ...old, id: "latest", deltaUnits: "-200" };
+  const fresh = { items: [latest], nextCursor: "2026-10-04" };
+  assert.deepEqual(refreshLedger(current, fresh), { items: [latest, earlier], nextCursor: "2026-09-30" });
+  const gap = { items: [row("new", "2026-10-06")], nextCursor: "2026-10-06" };
+  assert.equal(refreshLedger(current, gap), gap);
+  const end = { items: [latest], nextCursor: null };
+  assert.equal(refreshLedger(current, end), end);
 });

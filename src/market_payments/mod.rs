@@ -11,6 +11,9 @@ mod perpay;
 mod quotes;
 mod sweep;
 mod topup_bounds;
+mod wallet_ledger;
+
+use self::wallet_ledger::wallet_transactions_tx;
 
 pub(crate) use self::chains::token_rail;
 
@@ -836,97 +839,9 @@ struct PageQuery {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WalletTransactionView {
-    id: String,
-    source_kind: String,
-    action: String,
-    #[serde(serialize_with = "crate::market_wallet::serialize_units")]
-    delta_units: i64,
-    #[serde(serialize_with = "crate::market_wallet::serialize_units")]
-    held_delta_units: i64,
-    created_at: String,
-    transfer_id: Option<String>,
-    counterparty_email: Option<String>,
-    /// A trade from the retired C2C market; shown as history only.
-    legacy_trade: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct Page<T> {
     items: Vec<T>,
     next_cursor: Option<String>,
-}
-
-fn wallet_transactions_tx(
-    conn: &Connection,
-    user_id: &str,
-    cursor: Option<&str>,
-) -> Result<Page<WalletTransactionView>, AppError> {
-    let cursor_at = cursor
-        .map(|id| {
-            conn.query_row(
-                "SELECT journal.created_at FROM market_journal_transactions journal
-                 WHERE journal.id = ?1 AND EXISTS (
-                   SELECT 1 FROM market_journal_postings posting
-                   WHERE posting.journal_id = journal.id AND posting.subject_id = ?2
-                     AND posting.account_kind IN ('wallet_available', 'wallet_held'))",
-                params![id, user_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_error("read wallet transaction cursor"))?
-            .ok_or_else(|| AppError::BadRequest("invalid wallet transaction cursor".into()))
-        })
-        .transpose()?;
-    let mut statement = conn
-        .prepare(
-            "SELECT journal.id, journal.source_kind, journal.action,
-                    -COALESCE((SELECT SUM(posting.signed_units)
-                      FROM market_journal_postings posting
-                      WHERE posting.journal_id = journal.id AND posting.subject_id = ?1
-                        AND posting.account_kind IN ('wallet_available', 'wallet_held')), 0),
-                    -COALESCE((SELECT SUM(posting.signed_units)
-                      FROM market_journal_postings posting
-                      WHERE posting.journal_id = journal.id AND posting.subject_id = ?1
-                        AND posting.account_kind = 'wallet_held'), 0),
-                    journal.created_at,
-                    (SELECT id FROM market_wallet_transfers WHERE journal_id = journal.id),
-                    (SELECT CASE WHEN sender_user_id = ?1 THEN recipient_email ELSE sender_email END
-                     FROM market_wallet_transfers WHERE journal_id = journal.id),
-                    journal.source_kind='c2c_order' OR (journal.source_kind='hold' AND EXISTS(
-                      SELECT 1 FROM market_wallet_holds hold
-                      WHERE hold.id=journal.source_id AND hold.purpose='c2c'))
-             FROM market_journal_transactions journal
-             WHERE EXISTS (SELECT 1 FROM market_journal_postings posting
-               WHERE posting.journal_id = journal.id AND posting.subject_id = ?1
-                 AND posting.account_kind IN ('wallet_available', 'wallet_held'))
-               AND (?2 IS NULL OR journal.created_at < ?2
-                 OR (journal.created_at = ?2 AND journal.id < ?3))
-             ORDER BY journal.created_at DESC, journal.id DESC LIMIT 51",
-        )
-        .map_err(db_error("prepare wallet transactions"))?;
-    let mut items = statement
-        .query_map(params![user_id, cursor_at, cursor], |row| {
-            Ok(WalletTransactionView {
-                id: row.get(0)?,
-                source_kind: row.get(1)?,
-                action: row.get(2)?,
-                delta_units: row.get(3)?,
-                held_delta_units: row.get(4)?,
-                created_at: row.get(5)?,
-                transfer_id: row.get(6)?,
-                counterparty_email: row.get(7)?,
-                legacy_trade: row.get(8)?,
-            })
-        })
-        .map_err(db_error("query wallet transactions"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error("read wallet transactions"))?;
-    let has_more = items.len() > 50;
-    items.truncate(50);
-    let next_cursor = has_more.then(|| items.last().unwrap().id.clone());
-    Ok(Page { items, next_cursor })
 }
 
 async fn list_wallet_transactions(
@@ -12404,35 +12319,6 @@ mod tests {
                 Err(AppError::Internal(_))
             ));
         }
-    }
-
-    #[test]
-    fn wallet_history_is_owner_scoped_and_paginates_without_duplicates() {
-        let conn = memory();
-        let time = "2026-10-01T00:00:00+00:00";
-        for index in 0..51 {
-            credit_verified_topup_tx(
-                &conn,
-                "buyer",
-                &format!("order-{index}"),
-                100,
-                &format!("receipt-{index}"),
-                time,
-            )
-            .unwrap();
-        }
-        credit_verified_topup_tx(&conn, "other", "other-order", 100, "other-receipt", time)
-            .unwrap();
-        let first = wallet_transactions_tx(&conn, "buyer", None).unwrap();
-        assert_eq!(first.items.len(), 50);
-        assert!(first.items.iter().all(|item| item.delta_units == 8_640_000));
-        let second = wallet_transactions_tx(&conn, "buyer", first.next_cursor.as_deref()).unwrap();
-        assert_eq!(second.items.len(), 1);
-        assert!(second.next_cursor.is_none());
-        assert!(!first.items.iter().any(|item| item.id == second.items[0].id));
-        assert!(wallet_transactions_tx(&conn, "buyer", Some("other-order")).is_err());
-        let other = wallet_transactions_tx(&conn, "other", None).unwrap();
-        assert_eq!(other.items.len(), 1);
     }
 
     #[test]
