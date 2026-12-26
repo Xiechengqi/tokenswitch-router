@@ -4058,6 +4058,35 @@ fn reconcile_service_interval_tx(
     Ok(())
 }
 
+/// Services that must not be suspended while a finance hold blocks settlement.
+/// Suspending a Client contract ends its lease and wipes the tenant's workspace
+/// for good, and a month that is already paid owes the buyer service. Nothing
+/// is lost by waiting: the settlement cursor stays put and catches up from the
+/// recorded health samples. The lease grant still bounds a Client's access.
+fn serves_through_finance_hold_tx(
+    conn: &Connection,
+    contract_id: &str,
+    product_kind: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    if product_kind == "client_host" {
+        return Ok(true);
+    }
+    let paid_until: Option<String> = conn
+        .query_row(
+            "SELECT p.period_end FROM market_platform_contracts c
+             JOIN market_platform_periods p ON p.contract_id = c.id
+              AND p.sequence = c.current_period_sequence
+             WHERE c.id = ?1 AND c.status = 'active' AND c.billing_model = 'calendar_month'
+               AND p.status = 'open'",
+            params![contract_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error("read paid month under a finance hold"))?;
+    paid_until.map_or(Ok(false), |end| Ok(parse_time(&end)? > now))
+}
+
 fn reconcile_platform_contracts_tx(
     conn: &Connection,
     now: DateTime<Utc>,
@@ -4286,14 +4315,24 @@ fn reconcile_platform_contracts_tx(
                 }
             }
             Err(error) if crate::market_reconcile::is_finance_hold(&error) => {
-                // A scoped finance hold is not a broken contract. Suspend the
-                // service so it cannot keep running unbilled; the regular
-                // resume path restarts it once the hold is cleared.
+                // A finance hold is not a broken contract, and one open case
+                // can hold every contract at once.
                 conn.execute_batch(
                     "ROLLBACK TO SAVEPOINT wallet_service_contract;
                      RELEASE SAVEPOINT wallet_service_contract",
                 )
                 .map_err(db_error("rollback wallet contract savepoint"))?;
+                if serves_through_finance_hold_tx(conn, &id, &kind, now)? {
+                    conn.execute(
+                        "UPDATE market_platform_contracts SET updated_at = ?2 WHERE id = ?1",
+                        params![id, now_text],
+                    )
+                    .map_err(db_error("rotate held wallet contract"))?;
+                    tracing::debug!(contract_id = %id, "settlement waits for a finance hold");
+                    continue;
+                }
+                // Suspend the service so it cannot keep running unbilled; the
+                // regular resume path restarts it once the hold is cleared.
                 let suspended = conn
                     .execute(
                         "UPDATE market_platform_contracts
@@ -5461,14 +5500,15 @@ mod tests {
         )
         .unwrap();
         observe_client_fixture(&conn, first + chrono::Duration::seconds(5), true);
-        let state: (String, String) = conn
+        let state: (String, Option<String>) = conn
             .query_row(
                 "SELECT status, suspension_cause FROM market_platform_contracts WHERE id = ?1",
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(state, ("suspended".into(), "finance_hold".into()));
+        // Suspending would end the lease and wipe the tenant's workspace.
+        assert_eq!(state, ("active".into(), None));
         assert_eq!(
             provider_summary_tx(&conn, "provider")
                 .unwrap()
@@ -5484,6 +5524,51 @@ mod tests {
             .unwrap(),
             0
         );
+        reconcile_wallet_tx(&conn, "buyer").unwrap();
+    }
+
+    #[test]
+    fn a_platform_wide_hold_keeps_client_rentals_running_and_settles_afterwards() {
+        let conn = memory();
+        let start = "2026-01-01T00:00:00+00:00";
+        let first = parse_time(start).unwrap();
+        let id = client_monthly_fixture(&conn, start, 0);
+        // Another user's orphan journal: it has nothing to do with this rental.
+        conn.execute(
+            "INSERT INTO market_finance_reconciliation_cases
+                (id, code, object_kind, object_id, status, created_at)
+             VALUES ('global-hold', 'token_order_orphan_journal', 'journal', 'stray', 'open', ?1)",
+            params![start],
+        )
+        .unwrap();
+        for slot in 0..13 {
+            observe_client_fixture(&conn, first + chrono::Duration::minutes(slot * 5), true);
+        }
+        let rental = || {
+            conn.query_row(
+                "SELECT c.status, r.state, r.cutoff_at IS NULL FROM market_platform_contracts c
+                 JOIN online_client_leases r ON r.id = c.product_ref WHERE c.id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let earned = || {
+            provider_summary_tx(&conn, "provider")
+                .unwrap()
+                .gross_earned_units
+        };
+        assert_eq!(rental(), ("active".into(), "active".into(), true));
+        assert_eq!(earned(), 0);
+        conn.execute(
+            "UPDATE market_finance_reconciliation_cases SET status = 'resolved', resolved_at = ?1",
+            params![start],
+        )
+        .unwrap();
+        let later = first + chrono::Duration::minutes(61);
+        reconcile_platform_contracts_tx(&conn, later).unwrap();
+        assert_eq!(rental(), ("active".into(), "active".into(), true));
+        assert_eq!(earned(), units_from_minor(1_000).unwrap() / (31 * 24));
         reconcile_wallet_tx(&conn, "buyer").unwrap();
     }
 
