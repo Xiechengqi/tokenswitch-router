@@ -86,7 +86,7 @@ Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合
 
 首次观察时，仅对最近 24 小时有成功订单或新确认的挂售、已观察到可接单的挂售以及上线后新发生的自动结束事件启用提醒。Router 在 `token_market_audit` 中记录 `listing_state` 变化，计时和通知进度随通知一起提交。通过 `listing_notice_cursor` 接续读取 `listing_ended`，即使 Client 已移除授权也能识别。重启后沿用原进度。
 
-同一次停止发送一条 `token_listing_stopped`。从等待核对或健康检查变成需要卖家处理时最多追加一次。只有已发过停止通知，且至少一个挂售模型重新可接单并保持 10 分钟，才发一次 `token_listing_resumed`；中途并发已满仍算可接单，不足 10 分钟又停止的算同一次停止，不再重复通知。两种通知均可在通知设置中关闭。`account_refused` 要等试用的一单成功才开始算恢复。通知中心、邮件和 Telegram 直达 `/token-market/?view=selling&share=…`。各渠道发送前重新核对当前 Share、原因、范围和状态序号，失效的消息标记过期。
+同一次停止发送一条 `token_listing_stopped`。从等待核对或健康检查变成需要卖家处理时最多追加一次。停止期间挂售到期或失效，再追加一次，因为这时只有重新挂售才有用。只有已发过停止通知，且至少一个挂售模型重新可接单并保持 10 分钟，才发一次 `token_listing_resumed`；中途并发已满仍算可接单，不足 10 分钟又停止的算同一次停止，不再重复通知。两种通知均可在通知设置中关闭。`account_refused` 要等试用的一单成功才开始算恢复。通知中心、邮件和 Telegram 直达 `/token-market/?view=selling&share=…`。各渠道发送前重新核对当前 Share、原因、范围和状态序号，失效的消息标记过期。
 
 ### 按时段挂售
 

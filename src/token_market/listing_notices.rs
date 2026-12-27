@@ -13,11 +13,13 @@ const RECOVERY: i64 = 10 * MINUTE;
 const STOPPED: &str = "token_listing_stopped";
 const RESUMED: &str = "token_listing_resumed";
 
-// A wait can escalate to an action once, never the other way round.
+// A wait can escalate to an action once, never the other way round. The end
+// of a listing is the last step: advice such as "sign in again and it retries"
+// is wrong from then on, only listing again helps.
 fn rule(reason: &str) -> Option<(i64, u8)> {
     Some(match reason {
         "usage_rejected" | "suspended" => (0, 1),
-        "listing_ended" | "grant_expired" | "schedule_ended" => (0, 2),
+        "listing_ended" | "grant_expired" | "schedule_ended" => (0, 3),
         "health" => (30 * MINUTE, 1),
         // Two refused orders or the Client's own check already prove it.
         "account_refused" => (5 * MINUTE, 2),
@@ -532,12 +534,27 @@ mod tests {
         sample(11, "provider_unavailable");
         sample(12, "usage_rejected");
         sample(13, "listing_ended");
-        assert_eq!(notices(&c).len(), 2);
+        assert_eq!(notices(&c).len(), 3);
         sample(14, "ready");
         sample(24, "ready");
         sample(25, "usage_rejected");
         assert!(!current_tx(&c, "s", STOPPED, &old).unwrap());
-        assert_eq!(notices(&c).len(), 4);
+        assert_eq!(notices(&c).len(), 5);
+    }
+
+    #[test]
+    fn a_listing_that_ends_while_stopped_is_told_once() {
+        let c = crate::test_support::database().unwrap();
+        let sample = |minute, why| observe_tx(&c, &listing(), why, T + minute * MINUTE).unwrap();
+        sample(0, "account_refused");
+        sample(5, "account_refused");
+        // Signed in again, but the listing runs out before it counts as back.
+        sample(6, "ready");
+        sample(10, "grant_expired");
+        sample(11, "grant_expired");
+        sample(12, "listing_ended");
+        let told: Vec<_> = notices(&c).iter().map(|n| n.1["reason"].clone()).collect();
+        assert_eq!(told, ["account_refused", "grant_expired"]);
     }
 
     #[test]
