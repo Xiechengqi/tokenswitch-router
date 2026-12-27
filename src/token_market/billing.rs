@@ -9,7 +9,7 @@ use crate::{
 use pricing::Terms;
 
 pub(super) const MINIMUM: i64 = 10 * crate::market_common::MONEY_UNITS_PER_MINOR;
-const MATURITY_MS: i64 = 7 * 86_400_000;
+pub(crate) const MATURITY_MS: i64 = 7 * 86_400_000;
 /// Legacy contracts alone used a daily threshold for charging disconnects.
 pub(super) const OPEN_CLAIMS: i64 = 5;
 

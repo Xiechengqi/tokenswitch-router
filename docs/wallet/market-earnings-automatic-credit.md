@@ -24,11 +24,9 @@
 
 ## 页面与 API
 
-「供应商收入」整合在账户 → 市场交易 → 供应商中心 → 收入，链接为 `/account/provider-settings/?tab=income`，不再作为侧边栏独立项目。有收入记录默认打开收入，否则打开买家准入；原 `#income` 锚点仍映射到收入标签。原独立收入页面与专属旧链接处理已删除，不提供兼容路由或跳转。
+账户 → 供应商中心 → 收入（`/account/provider-settings/?tab=income`） 汇总 Share 按天订阅、Share 与 Client 租赁及退租补偿、Token 销售。页面显示待到账、已到账和下一笔到账的日期与合计金额，有冻结款时另列冻结金额。展开「每日收入」可按来源查看退款、平台服务费和净收入。按天订阅归入服务日，Token 按结算日展示扣除退款后的金额。
 
-默认展示沉淀中和累计到账，冻结金额仅在非零时展示，收益和服务费明细折叠；无收入时显示简短空状态，加载失败可重试。只提供平台余额入口，邮箱转出在钱包内操作，卡密出售在 `/vouchers/` 操作。两个市场余额不足时不再显示手动「转入余额」。新收益通知及付费商品发布提示统一链接到供应商中心收入标签；退租处理移到对应 Client 租约的展开区。
-
-- `GET /v1/market-provider-finance/me`、`earnings`、`holds` 保留只读收入数据，不再返回提现能力或地址。
+- `GET /v1/market-provider-finance/me` 返回个人汇总及下一笔到账，`GET /v1/market-provider-finance/days?before=YYYY-MM-DD` 按 UTC 倒序返回最多 30 个有收入的日期，不含游标当天。首页省略 `before`，冻结明细仍由 `GET /v1/market-provider-finance/holds` 提供。
 - 收益到账历史 `GET .../wallet-conversions` 及单条读取继续保留，便于审计。
 - 原提现申请、审批、付款登记、地址和地址验证码接口统一返回 `410 PROVIDER_PAYOUTS_RETIRED`。
 - 原手动收益报价和确认写接口返回 `410 MANUAL_EARNING_CONVERSIONS_RETIRED`。

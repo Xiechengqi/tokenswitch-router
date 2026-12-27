@@ -747,6 +747,21 @@ fn a_bad_day_is_refunded_by_downtime_or_unused_quota_whichever_is_less() {
         "SELECT SUM(commission_units) FROM share_daily_settlements WHERE refund_units>0",
     );
     assert!(cut <= (fee * 6 / 10 + fee * 3 / 4) / 5);
+    // The first two days have partial refunds. Compare the view to real credits.
+    let lot = &lots(&c, &id)[0].id;
+    for service_day in [first, first + 1] {
+        atomic(&c, |c| {
+            settle::pay(c, lot, service_day, (first + 11) * day + HOUR_MS)
+        })
+        .unwrap();
+    }
+    let credited = total(
+        &c,
+        "SELECT sum(net_amount_units-reversed_units) FROM market_provider_display_income
+         WHERE provider_user_id='seller' AND income_kind='share_daily' AND converted_units>0",
+    );
+    assert_eq!(credited, fee * 6 / 10 + fee * 3 / 4 - cut);
+    assert_eq!(credited, wallet_of(&c, "seller").0);
     sound(&c);
 }
 

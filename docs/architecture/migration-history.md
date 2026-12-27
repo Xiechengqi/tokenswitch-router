@@ -332,3 +332,4 @@ separate and is not versioned here.
 | 0199 | `0199_market_alerts.sql` | Stock alerts across the three markets: conditions, scan state and the one-time notification marker |
 | 0201 | `0201_voucher_alerts.sql` | Vouchers join the stock-alert markets; existing alerts and indexes are preserved |
 | 0202 | `0202_token_source_requests.sql` | Seller requests for Token Market custom-source review, one open per Share, closed as approved/declined/withdrawn/stale |
+| 0203 | `0203_provider_income_sources.sql` | Views only: provider income gains daily Share subscriptions and the Share or Client that earned each amount |

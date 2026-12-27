@@ -1,48 +1,60 @@
-import type { MarketProviderEarningLot } from "./market-wallet-api";
+import type { MessageKey } from "./i18n";
+import type { MarketProviderFinance, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
+import { roundWalletUnits } from "./market-wallet-money";
 
-export type EarningHistory = { items: MarketProviderEarningLot[]; nextCursor: string | null };
+type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
+const markets = { share: "Share", client: "Client", token: "Token" };
 
-// Refresh through the oldest visible record, not just the first overlapping
-// page: previously loaded rows may have matured or been frozen since polling.
-export async function refreshEarningHistory(
-  previous: EarningHistory | null,
-  firstPage: EarningHistory,
-  loadPage: (cursor: string) => Promise<EarningHistory>,
-  isCurrent: () => boolean = () => true,
-): Promise<EarningHistory | null> {
-  const anchor = previous?.items.at(-1)?.id;
-  const items = [...firstPage.items];
-  const cursors = new Set<string>();
-  let page = firstPage;
-  while (isCurrent() && anchor && page.nextCursor && !page.items.some(item => item.id === anchor)) {
-    if (cursors.has(page.nextCursor)) throw new Error("Repeated earnings history cursor");
-    cursors.add(page.nextCursor);
-    page = await loadPage(page.nextCursor);
-    items.push(...page.items);
-  }
-  if (!isCurrent()) return null;
-  const seen = new Set<string>();
-  return {
-    items: items.filter(item => {
-      if (seen.has(item.id)) return false;
-      seen.add(item.id);
-      return true;
-    }),
-    nextCursor: page.nextCursor,
-  };
+/** A poll replaces the newest days without dropping pages the seller already opened. */
+export function mergeIncomeDays(previous: MarketProviderIncomeDay[], fresh: MarketProviderIncomeDay[]) {
+  const byDay = new Map(previous.map(day => [day.day, day]));
+  for (const day of fresh) byDay.set(day.day, day);
+  return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day));
 }
 
-export function earningUnits(raw: string) { try { return BigInt(raw); } catch { return 0n; } }
-export function earningLotState(lot: MarketProviderEarningLot) {
-  if (lot.disputed || earningUnits(lot.heldUnits) > 0n) return { key: "marketProviderFinance.lot.held", tone: "warning" } as const;
-  const net = earningUnits(lot.amountUnits) - earningUnits(lot.reversedUnits);
-  if (net <= 0n) return earningUnits(lot.grossUnits) > earningUnits(lot.reversedUnits) + earningUnits(lot.commissionReversedUnits)
-    ? { key: "commission.zeroNet", tone: "neutral" } as const
-    : { key: "marketProviderFinance.lot.reversed", tone: "neutral" } as const;
-  if (earningUnits(lot.creditedUnits) >= net) return { key: "earningSettlement.credited", tone: "success" } as const;
-  // A deadline is not proof of journaled income. Never promise spendable
-  // balance based on the browser clock alone.
-  return earningUnits(lot.unlockedUnits) > 0n
-    ? { key: "earningSettlement.ready", tone: "accent" } as const
-    : { key: "marketProviderFinance.lot.pending", tone: "neutral" } as const;
+export function incomeText(locale: string, t: Translate) {
+  const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
+  const short = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", timeZone: "UTC" });
+
+  function state(day: MarketProviderIncomeDay) {
+    if (BigInt(day.restrictedUnits) > 0n) {
+      const partial = BigInt(day.restrictedUnits) < BigInt(day.netUnits);
+      return { tone: "warning", text: t(partial ? "marketProviderFinance.partFrozen" : "earningSettlement.restricted") } as const;
+    }
+    if (BigInt(day.pendingUnits) > 0n) {
+      const text = day.unlockAt ? t("marketProviderFinance.arrives", { date: short.format(new Date(day.unlockAt)) }) : t("earningSettlement.pending");
+      return { tone: "neutral", text } as const;
+    }
+    if (day.items.length && day.items.every(item => item.state === "refunded")) {
+      return { tone: "neutral", text: t("earningSettlement.refunded") } as const;
+    }
+    return { tone: "success", text: t("earningSettlement.credited") } as const;
+  }
+
+  return {
+    next(next: MarketProviderFinance["next"]) {
+      const help = t("earningSettlement.help");
+      if (!next) return help;
+      const credit = t("earningSettlement.next", { amount: roundWalletUnits(next.amountUnits, 2), date: short.format(new Date(next.at)) });
+      return credit + (locale === "zh-CN" ? "" : " ") + help;
+    },
+    day(day: MarketProviderIncomeDay) {
+      const parts = (["share", "client", "token"] as const)
+        .filter(key => BigInt(day[`${key}Units`]) > 0n)
+        .map(key => `${markets[key]} ${roundWalletUnits(day[`${key}Units`], 2)}`);
+      return { date: date.format(new Date(day.day)), parts: parts.join(" · "), ...state(day) };
+    },
+    source({ kind, market }: MarketProviderIncomeDayItem) {
+      if (kind === "share_daily") return t("marketProviderFinance.shareDaily");
+      if (kind === "token_order") return t("marketProviderFinance.tokenOrder");
+      if (kind === "share_termination") return t("shareTermination.income");
+      if (kind === "client_termination") return t("clientTermination.compensationIncome");
+      return [market && markets[market], t("clientTermination.serviceIncome")].filter(Boolean).join(" · ");
+    },
+    formula(item: MarketProviderIncomeDayItem, format: (raw: string) => string) {
+      return t(item.market === "token" ? "marketProviderFinance.tokenFormula" : "marketProviderFinance.itemFormula", {
+        gross: format(item.grossUnits), refunds: format(item.refundedUnits), fee: format(item.commissionUnits), net: format(item.netUnits),
+      });
+    },
+  };
 }

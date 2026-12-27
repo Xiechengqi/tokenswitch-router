@@ -219,11 +219,39 @@ export type MarketProviderFinance = {
   isProvider: boolean;
   canPublishPaidOffers: boolean;
   hasFinanceActivity: boolean;
+  showStartSelling: boolean;
   automaticCredit: true;
   summary: {
     grossEarnedUnits: string; commissionUnits: string; netEarnedUnits: string;
     pendingUnits: string; readyUnits: string; restrictedUnits: string; creditedUnits: string;
   };
+  next: { amountUnits: string; at: string } | null;
+};
+
+export type MarketProviderIncomeDayItem = {
+  market: "share" | "client" | "token" | "";
+  sourceId: string | null;
+  label: string | null;
+  kind: string;
+  count: number;
+  grossUnits: string;
+  refundedUnits: string;
+  commissionUnits: string;
+  netUnits: string;
+  state: "pending" | "restricted" | "refunded" | "credited";
+};
+
+export type MarketProviderIncomeDay = {
+  day: string;
+  netUnits: string;
+  shareUnits: string;
+  clientUnits: string;
+  tokenUnits: string;
+  creditedUnits: string;
+  pendingUnits: string;
+  restrictedUnits: string;
+  unlockAt: string | null;
+  items: MarketProviderIncomeDayItem[];
 };
 
 export type MarketWalletRenewal = {
@@ -372,34 +400,16 @@ export type MarketEarningHold = {
   createdAt: string;
 };
 
-export type MarketProviderEarningLot = {
-  id: string;
-  incomeKind?: "token_order" | "service" | "client_termination" | "share_termination";
-  amountUnits: string;
-  grossUnits: string;
-  commissionUnits: string;
-  commissionReversedUnits: string;
-  commissionRateBps: number;
-  commissionPolicyVersion: number;
-  reversedUnits: string;
-  unlockedUnits: string;
-  heldUnits: string;
-  creditedUnits: string;
-  fulfilledAt: string;
-  unlockAt: string;
-  disputed: boolean;
-};
-
 export async function getMarketProviderHolds() {
   return parseJson<MarketEarningHold[]>(
     await authFetch("/v1/market-provider-finance/holds", { cache: "no-store" }),
   );
 }
 
-export async function getMarketProviderEarnings(cursor?: string) {
-  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-  return parseJson<MarketWalletPage<MarketProviderEarningLot>>(
-    await authFetch(`/v1/market-provider-finance/earnings${query}`, { cache: "no-store" }),
+export async function getMarketProviderIncomeDays(before?: string) {
+  const query = before ? `?before=${encodeURIComponent(before)}` : "";
+  return parseJson<MarketProviderIncomeDay[]>(
+    await authFetch(`/v1/market-provider-finance/days${query}`, { cache: "no-store" }),
   );
 }
 

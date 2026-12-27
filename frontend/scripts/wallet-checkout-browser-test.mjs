@@ -316,11 +316,11 @@ try {
     }) });
   });
   await page.context().route("**/v1/market-provider-finance/me", async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ isProvider: false, hasFinanceActivity: false, canPublishPaidOffers: false, automaticCredit: true,
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ isProvider: false, hasFinanceActivity: false, showStartSelling: true, next: null, canPublishPaidOffers: false, automaticCredit: true,
       summary: { grossEarnedUnits: "0", commissionUnits: "0", netEarnedUnits: "0", pendingUnits: "0", readyUnits: "0", restrictedUnits: "0", creditedUnits: "0" } }) });
   });
-  await page.context().route("**/v1/market-provider-finance/earnings", async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], nextCursor: null }) });
+  await page.context().route("**/v1/market-provider-finance/days", async (route) => {
+    await route.fulfill({ contentType: "application/json", body: "[]" });
   });
   await page.context().route("**/v1/market-provider-finance/holds", async (route) => {
     await route.fulfill({ contentType: "application/json", body: "[]" });
@@ -629,16 +629,11 @@ try {
   assert.equal(await page.locator('a[href="/account/earnings/"]').count(), 0, "Provider income has no standalone navigation entry");
 
   // Model the worker's authoritative credit, never a browser-created transfer.
-  let matured = false;
-  let credited = "0";
+  let credited = false;
   let retiredWrites = 0;
-  const earning = () => ({
-    id: "net-earning", amountUnits: "777600000", grossUnits: "864000000", commissionUnits: "86400000",
-    commissionReversedUnits: "0", commissionRateBps: 1000, commissionPolicyVersion: 1,
-    reversedUnits: "0", unlockedUnits: matured ? "777600000" : "0", heldUnits: "0",
-    creditedUnits: credited, disputed: false,
-    fulfilledAt: "2026-01-01T00:00:00Z", unlockAt: "2026-01-08T00:00:00Z",
-  });
+  const net = "777600000";
+  const unlockAt = "2026-01-09T00:00:00Z";
+  const totals = () => ({ pendingUnits: credited ? "0" : net, creditedUnits: credited ? net : "0", restrictedUnits: "0" });
   for (const suffix of ["wallet-conversion-quotes", "wallet-conversions", "withdrawals", "destination"]) {
     await page.context().route("**/v1/market-provider-finance/" + suffix, async (route) => {
       retiredWrites += 1;
@@ -647,17 +642,21 @@ try {
   }
   await page.context().route("**/v1/market-provider-finance/me", async (route) => {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({
-      isProvider: false, hasFinanceActivity: true, canPublishPaidOffers: false, automaticCredit: true,
-      summary: { grossEarnedUnits: "864000000", commissionUnits: "86400000", netEarnedUnits: "777600000",
-        pendingUnits: matured ? "0" : "777600000", readyUnits: matured && credited === "0" ? "777600000" : "0",
-        restrictedUnits: "0", creditedUnits: credited },
+      isProvider: false, hasFinanceActivity: true, showStartSelling: false, canPublishPaidOffers: false, automaticCredit: true,
+      next: credited ? null : { at: unlockAt, amountUnits: net },
+      summary: { grossEarnedUnits: "864000000", commissionUnits: "86400000", netEarnedUnits: net, readyUnits: "0", ...totals() },
     }) });
   });
   await page.context().route("**/v1/market-provider-finance/holds", async (route) => {
     await route.fulfill({ contentType: "application/json", body: "[]" });
   });
-  await page.context().route("**/v1/market-provider-finance/earnings", async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [earning()], nextCursor: null }) });
+  await page.context().route("**/v1/market-provider-finance/days", async (route) => {
+    await route.fulfill({ json: [{
+      day: "2026-01-01", netUnits: net, shareUnits: net, clientUnits: "0", tokenUnits: "0", ...totals(),
+      unlockAt: credited ? null : unlockAt,
+      items: [{ market: "share", sourceId: "share-a", label: "Blue", kind: "share_daily", count: 1,
+        grossUnits: "864000000", refundedUnits: "0", commissionUnits: "86400000", netUnits: net, state: credited ? "credited" : "pending" }],
+    }] });
   });
   // The Provider center opens on Rented out; income is its own tab.
   await page.goto(`${baseUrl}/account/provider-settings/?tab=income`);
@@ -665,35 +664,28 @@ try {
   const earningsPanel = page.getByRole("region", { name: "Provider earnings", exact: true });
   assert.equal(await earningsPanel.getByRole("region", { name: "Client rental terminations", exact: true }).count(), 0, "income is separate from rental actions");
   assert.equal(await earningsPanel.getByRole("alert").count(), 0);
-  const earningSummary = earningsPanel.getByText("Revenue & service fees", { exact: true });
-  assert.equal(await earningSummary.locator("..").getAttribute("open"), null, "detailed accounting starts collapsed");
+  await earningsPanel.getByText(/Your next credit of \$90.00 arrives on Jan 9/).waitFor();
+  const earningSummary = earningsPanel.locator("summary").filter({ hasText: "Share $90.00" });
+  assert.equal(await earningSummary.locator("..").getAttribute("open"), null);
   await earningSummary.click();
-  await earningsPanel.getByRole("columnheader", { name: "Net earnings", exact: true }).waitFor();
-  const earningTotals = earningsPanel.locator("dl").filter({ hasText: "Fulfilled revenue (net of refunds)" });
-  await earningTotals.getByText("$100.00", { exact: true }).waitFor();
-  await earningTotals.getByText("$10.00", { exact: true }).waitFor();
-  await earningTotals.getByText("$90.00", { exact: true }).waitFor();
-  await earningsPanel.getByText("Fee breakdown", { exact: true }).click();
-  await earningsPanel.getByText("Gross $100.00", { exact: true }).waitFor();
-  await earningsPanel.getByText("Service fee 10% · $10.00", { exact: true }).waitFor();
-  const incomeRow = earningsPanel.getByRole("row").filter({ hasText: "Gross $100.00" });
+  const incomeRow = earningsPanel.getByRole("listitem").filter({ hasText: "Blue" });
+  await incomeRow.getByText("Gross $100.00 − refunds $0.00 − platform fee $10.00 = $90.00").waitFor();
   await incomeRow.getByText("Pending", { exact: true }).waitFor();
   assert.equal(await earningsPanel.getByRole("button", { name: /withdraw|move to balance/i }).count(), 0);
   await earningsPanel.getByRole("link", { name: "View balance", exact: true }).waitFor();
   assert.equal(await earningsPanel.getByRole("link").count(), 1, "wallet is the sole income shortcut");
-  for (const width of [320, 375, 414, 768]) {
+  for (const width of [320, 390, 768, 1360]) {
     await page.setViewportSize({ width, height: 900 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "Provider income page overflows at " + width);
+    const rows = await earningSummary.evaluate(el => getComputedStyle(el).gridTemplateRows.split(" ").length);
+    assert.equal(rows, width < 640 ? 2 : 1);
   }
-  matured = true;
+  credited = true;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await incomeRow.getByText("Awaiting automatic credit", { exact: true }).waitFor();
-  credited = "777600000";
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await incomeRow.getByText("Credited to balance", { exact: true }).waitFor();
+  await incomeRow.getByText("Credited", { exact: true }).waitFor();
   await page.reload();
   await earningSummary.click();
-  await incomeRow.getByText("Credited to balance", { exact: true }).waitFor();
+  await incomeRow.getByText("Credited", { exact: true }).waitFor();
   assert.equal(retiredWrites, 0, "viewing earnings never invokes retired payout or manual-credit endpoints");
 
   // Owner policy edits use integer basis points and versioned writes. A

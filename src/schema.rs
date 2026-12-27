@@ -635,6 +635,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         202,
         include_str!("../schema/0202_token_source_requests.sql"),
     ),
+    (
+        203,
+        include_str!("../schema/0203_provider_income_sources.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -7989,5 +7993,59 @@ mod tests {
             )
             .unwrap();
         assert!(strict);
+    }
+
+    #[test]
+    fn migration_203_preserves_delivery_and_token_income() {
+        use crate::market_wallet as wallet;
+        let c = memory_connection();
+        install_schema_through(&c, 202);
+        let at = "2026-12-23T00:00:00Z";
+        let end = "2026-12-23T00:00:01Z";
+        wallet::credit_verified_topup_tx(&c, "buyer", "topup", 100, "receipt", at).unwrap();
+        crate::market_finance::record_metered_delivery_tx(
+            &c,
+            "client_host",
+            "contract",
+            "slice",
+            "buyer",
+            "seller",
+            at,
+            end,
+            86400,
+            end,
+        )
+        .unwrap();
+        let hold = wallet::reserve_wallet_tx(
+            &c,
+            "buyer",
+            "token_order",
+            "order",
+            "generation",
+            864000,
+            None,
+            end,
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
+              status,seller,share_id,input_estimate,input_cap,output_cap,reserve_units,settlement_seq,settled_ms,
+              completed_ms,paid_units,due_units,fee_units,unlock_ms,payout)
+             VALUES('order','buyer','web','order','req','model','{}',?1,1,10,'success','seller','share',0,1,1,864000,
+              1,2,2,100000,100000,10000,?2,'credited')",
+            params![hold,2+crate::token_market::MATURITY_MS],
+        ).unwrap();
+        // Compare all 18 original columns and both totals, including nulls.
+        let snapshot = || {
+            c.prepare(
+            "SELECT sum(net_amount_units-reversed_units) OVER (), sum(commission_units-commission_reversed_units) OVER (), v.*
+             FROM market_provider_display_income v ORDER BY income_kind,id"
+        ).unwrap().query_map([], |r| (0..20).map(|i| r.get::<_,Value>(i)).collect::<crate::db::Result<Vec<_>>>())
+            .unwrap().collect::<crate::db::Result<Vec<_>>>().unwrap()
+        };
+        let before = snapshot();
+        assert_eq!(before.len(), 2);
+        upgrade_schema_through(&c, 203);
+        assert_eq!(snapshot(), before);
     }
 }
