@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    ServerState, market_finance_auth as auth,
+    ServerState,
+    key_errors::{KeyError, KeyLookup, KeySite},
+    market_finance_auth as auth,
     models::{AuthSession, ClientMetadata},
 };
 use axum::{
@@ -53,36 +55,20 @@ pub(super) struct Buyer {
     session: Option<AuthSession>,
 }
 
-fn unauthorized() -> AppError {
-    AppError::Unauthorized("A dedicated Token Market API key is required".into())
-}
-
-fn principal(c: &Connection, vault: &KeyVault, h: &HeaderMap) -> Result<Buyer> {
-    if ["authorization", "x-api-key", "x-goog-api-key"]
-        .iter()
-        .map(|k| h.get_all(*k).iter().count())
-        .sum::<usize>()
-        != 1
-    {
-        return Err(unauthorized());
-    }
-    let raw = auth::bearer_token(h)
-        .or_else(|| {
-            h.get("x-api-key")
-                .or_else(|| h.get("x-goog-api-key"))?
-                .to_str()
-                .ok()
-        })
-        .filter(|v| v.starts_with("tm_live_") && v.len() <= 128)
-        .ok_or_else(unauthorized)?;
-    let digest = hash(raw);
-    let (uid, email, key, legacy) = c
+fn principal(
+    c: &Connection,
+    vault: &KeyVault,
+    raw: &str,
+    digest: &str,
+) -> Result<KeyLookup<Buyer>> {
+    let row = c
         .query_row(
-            "SELECT u.id,u.email_normalized,k.id,s.key_id IS NULL
-         FROM token_market_keys k JOIN users u ON u.id=k.buyer
-         LEFT JOIN token_market_key_secrets s ON s.key_id=k.id
-         WHERE k.key_hash=?1 AND k.revoked_ms IS NULL AND u.status='active'
-           AND u.auth_version=k.auth_version AND u.email_verified_at IS NOT NULL",
+            "SELECT u.id,u.email_normalized,k.id,s.key_id IS NULL,
+                u.status='active' AND u.email_verified_at IS NOT NULL,
+                k.revoked_ms IS NOT NULL, u.auth_version=k.auth_version
+             FROM token_market_keys k JOIN users u ON u.id=k.buyer
+             LEFT JOIN token_market_key_secrets s ON s.key_id=k.id
+             WHERE k.key_hash=?1",
             params![digest],
             |r| {
                 Ok((
@@ -90,23 +76,37 @@ fn principal(c: &Connection, vault: &KeyVault, h: &HeaderMap) -> Result<Buyer> {
                     r.get(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, bool>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
-        .optional()?
-        .ok_or_else(unauthorized)?;
+        .optional()?;
+    let Some((uid, email, key, legacy, active, revoked, current)) = row else {
+        return Ok(Err(KeyError::Invalid));
+    };
+    if !active {
+        return Ok(Err(KeyError::Inactive));
+    }
+    if revoked {
+        return Ok(Err(KeyError::Revoked));
+    }
+    if !current {
+        return Ok(Err(KeyError::Invalid));
+    }
     // A pre-0180 digest cannot be displayed until its owner next uses the
     // original Key. Never disrupt an otherwise valid call on a storage error.
     if legacy && vault.save(c, &uid, &key, raw).is_err() {
         tracing::warn!("could not upgrade a legacy Token Market API key");
     }
-    Ok(Buyer {
+    Ok(Ok(Buyer {
         uid,
         email,
         key,
-        key_hash: Some(digest),
+        key_hash: Some(digest.to_owned()),
         session: None,
-    })
+    }))
 }
 
 pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
@@ -121,22 +121,24 @@ pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
         |r|r.get(0),
     )?;
     if !live {
-        return Err(unauthorized());
+        return Err(AppError::Unauthorized(
+            "Token Market API key is no longer active".into(),
+        ));
     }
     Ok(())
 }
 
-pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
-    let mut r = match api(state, req).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    };
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
-    r
+fn inference_error(config: &crate::config::Config, path: &str, error: AppError) -> Response {
+    // A secret can stop matching during upload or before a replacement attempt.
+    if matches!(error, AppError::Unauthorized(_)) {
+        return KeyError::Invalid.response(config, KeySite::Market, path);
+    }
+    error.into_response_with(|status, body| {
+        crate::key_errors::protocol_body(path, status, json!(body))
+    })
 }
 
-async fn api(state: ServerState, req: Request) -> Result<Response> {
+pub(crate) async fn handle(state: ServerState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let peer = parts
         .extensions
@@ -145,18 +147,52 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
     let origin = crate::client_meta::extract_client_metadata(&parts.headers, peer);
     let ip = origin.ip.clone().unwrap_or_else(|| peer.ip().to_string());
-    if let Some(remaining) = state.abuse.ban_remaining(&ip).await {
-        return Ok(crate::proxy::router_banned_response(remaining));
+    let reject =
+        |reason: KeyError| reason.response(&state.config, KeySite::Market, parts.uri.path());
+    // The type is checked before the lookup, whose verdict is remembered: an
+    // account key refused here is still valid at its own address.
+    let raw = match crate::key_errors::market_token(&parts.headers)
+        .and_then(|raw| KeySite::Market.check_type(raw).map(|()| raw))
+    {
+        Ok(raw) => raw,
+        Err(reason) => return reject(reason),
+    };
+    let digest = hash(raw);
+    let buyer = state
+        .abuse
+        .lookup(&ip, &digest, async {
+            principal(
+                &*state.store.conn.lock().await,
+                &state.store.token_market_keys,
+                raw,
+                &digest,
+            )
+        })
+        .await;
+    let result = match buyer {
+        Ok(Ok(b)) => api(&state, b, peer, origin, &parts, body).await,
+        Ok(Err(reason)) => return reject(reason),
+        Err(error) => Err(error),
+    };
+    let mut response =
+        result.unwrap_or_else(|e| inference_error(&state.config, parts.uri.path(), e));
+    if response.status() != StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, no-store"),
+        );
     }
-    let buyer = principal(
-        &*state.store.conn.lock().await,
-        &state.store.token_market_keys,
-        &parts.headers,
-    );
-    if matches!(buyer, Err(AppError::Unauthorized(_))) {
-        crate::proxy::record_router_auth_failure(&state, &ip).await;
-    }
-    let b = buyer?;
+    response
+}
+
+async fn api(
+    state: &ServerState,
+    b: Buyer,
+    peer: SocketAddr,
+    origin: ClientMetadata,
+    parts: &axum::http::request::Parts,
+    body: Body,
+) -> Result<Response> {
     state.store.check_non_market_email(&b.email)?;
     // SDKs disagree about whether a base URL ends in /v1. Accept both.
     let path = parts.uri.path();
@@ -239,11 +275,11 @@ async fn api(state: ServerState, req: Request) -> Result<Response> {
     }
     let raw = tokio::time::timeout(
         Duration::from_secs(30),
-        axum::body::to_bytes(body, max_input(&state)),
+        axum::body::to_bytes(body, max_input(state)),
     )
     .await
     .map_err(|_| invalid("input timeout"))?
-    .map_err(|_| too_large(&state))?;
+    .map_err(|_| too_large(state))?;
     execute(state, b, peer, origin, &parts.headers, raw, None, endpoint).await
 }
 
@@ -265,7 +301,7 @@ pub(super) async fn preview(
     };
     let origin = crate::client_meta::extract_client_metadata(&h, peer);
     let scope = supplier.map(keys::Scope::supplier);
-    execute(state, b, peer, origin, &h, body, scope, endpoint).await
+    execute(&state, b, peer, origin, &h, body, scope, endpoint).await
 }
 
 /// The proxy that carries the order applies the same limit.
@@ -408,7 +444,7 @@ enum Admission {
 }
 #[allow(clippy::too_many_arguments)]
 async fn execute(
-    state: ServerState,
+    state: &ServerState,
     b: Buyer,
     peer: SocketAddr,
     origin: ClientMetadata,
@@ -417,8 +453,8 @@ async fn execute(
     scope: Option<keys::Scope>,
     endpoint: request::Endpoint,
 ) -> Result<Response> {
-    if raw.len() > max_input(&state) {
-        return Err(too_large(&state));
+    if raw.len() > max_input(state) {
+        return Err(too_large(state));
     }
     let request = endpoint.parse(&raw)?;
     let api = request.api;
@@ -467,7 +503,7 @@ async fn execute(
     let mut waited_ms = 0;
     let tag = std::cell::OnceCell::<String>::new();
     let admitted = loop {
-        let snapshot = supply::Snapshot::new(&state).await;
+        let snapshot = supply::Snapshot::new(state).await;
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
         let known = std::cell::Cell::new(false);
@@ -504,7 +540,15 @@ async fn execute(
                     .into_iter()
                     .find(|p| p.model == model && p.enabled)
                     .and_then(|p| p.variant(api))
-                    .ok_or_else(|| invalid("unknown or disabled Token Market model"))?;
+                    .ok_or_else(|| {
+                        let name: String = model.trim().chars().filter(|ch| !ch.is_control()).take(80).collect();
+                        let url = KeySite::Market.url(&state.config);
+                        AppError::coded_bad_request(
+                            "model_not_found",
+                            format!("The model \"{name}\" is not sold on the Token Market. See the available models at {url}"),
+                            json!({}),
+                        )
+                    })?;
                 known.set(true);
                 let secret: String = c.query_row(
                     "SELECT scope_secret FROM token_market_settings WHERE id=1",
@@ -634,7 +678,7 @@ async fn execute(
         let seen = tag.get().map(String::as_str);
         match &result {
             Ok(Admission::New(a, ..)) => record(
-                &state,
+                state,
                 &b,
                 &request,
                 trace,
@@ -648,7 +692,7 @@ async fn execute(
                     AppError::RateLimited { .. } => "rate_limited",
                     _ => "rejected",
                 });
-                record(&state, &b, &request, trace, 1, None, Err(reason), seen)
+                record(state, &b, &request, trace, 1, None, Err(reason), seen)
             }
             _ => {}
         }
@@ -672,7 +716,7 @@ async fn execute(
         }
         break match result {
             Ok(response) => response,
-            Err(error) => return Err(spend::request_error(&state, error)),
+            Err(error) => return Err(spend::request_error(state, error)),
         };
     };
     let (a, secret, scope) = match admitted {
@@ -708,9 +752,15 @@ async fn execute(
     };
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
+    let preview = b.session.is_some();
     let mut response = forward(state, b, peer, a, secret, plan)
         .await
-        .unwrap_or_else(IntoResponse::into_response);
+        .unwrap_or_else(|error| {
+            if preview {
+                return error.into_response();
+            }
+            inference_error(&state.config, &api.path(&model, false), error)
+        });
     response
         .headers_mut()
         .insert("x-tokenswitch-order-id", order.parse().unwrap());
@@ -750,7 +800,7 @@ struct Generation {
 }
 
 async fn forward(
-    state: ServerState,
+    state: &ServerState,
     b: Buyer,
     peer: SocketAddr,
     mut a: Attempt,
@@ -778,7 +828,7 @@ async fn forward(
     let moderated = if state.request_moderation.is_on() {
         let body = encode(&input.for_account(0))?;
         let result = crate::request_moderation::hook::prepare(
-            &state,
+            state,
             crate::request_moderation::hook::Ingested {
                 request_id: &a.order,
                 ingress: crate::request_moderation::Ingress::Unified,
@@ -926,12 +976,12 @@ async fn forward(
                 refusal,
             } = classify(r, from_client, sent.load(Ordering::Relaxed), deadline).await;
             if let Some(refusal) = refusal {
-                suspect(&state, &a, http, refusal);
+                suspect(state, &a, http, refusal);
             }
             let mut first = true;
             position += 1;
             let (next, retry_error) = loop {
-                let network = supply::Snapshot::new(&state).await;
+                let network = supply::Snapshot::new(state).await;
                 let trace = Trace::default();
                 let budget = if may_wait { wait_budget(deadline) } else { 0 };
                 let result = {
@@ -1041,7 +1091,7 @@ async fn forward(
                             }
                         };
                         record(
-                            &state,
+                            state,
                             &b,
                             &input,
                             trace,
@@ -1645,6 +1695,232 @@ fn relay(
 mod tests {
     use super::*;
 
+    fn market_state() -> ServerState {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        proxy_test_state(&proxy_test_config("market-key"), Arc::default())
+    }
+
+    async fn issue(state: &ServerState) -> (String, String) {
+        let c = state.store.conn.lock().await;
+        auth::test_session(&c, "buyer");
+        let rules = serde_json::from_value(json!({"label":"test","limitPeriod":"day"})).unwrap();
+        keys::create_tx(&c, &state.store.token_market_keys, "buyer", rules, now()).unwrap()
+    }
+
+    async fn models(state: &ServerState, key: &str) -> Response {
+        let req = Request::builder()
+            .uri("/v1/models")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .body(Body::empty())
+            .unwrap();
+        handle(state.clone(), req).await
+    }
+
+    async fn payload(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recently_used_market_key_bypasses_exhausted_bucket_and_new_key_retries() {
+        let state = market_state();
+        let (_, known) = issue(&state).await;
+        let (_, fresh) = issue(&state).await;
+        assert_eq!(models(&state, &known).await.status(), StatusCode::OK);
+        tokio::time::pause();
+        for i in 0..40 {
+            let response = models(&state, &format!("tm_live_wrong_{i}")).await;
+            assert_eq!(
+                response.status(),
+                if i < 20 {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            );
+        }
+        assert_eq!(models(&state, &known).await.status(), StatusCode::OK);
+        let limited = models(&state, &fresh).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "3");
+        let json = payload(limited).await;
+        assert_eq!(json["code"], "api_key_attempts_limited");
+        assert_eq!(json["error"]["type"], "rate_limit_error");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(models(&state, &fresh).await.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn a_key_sent_to_the_wrong_address_still_works_at_its_own() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("host", format!("api.{}", state.config.tunnel_domain))
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .body(Body::from(r#"{"model":"gpt-5"}"#))
+            .unwrap();
+        let peer = SocketAddr::from(([0, 0, 0, 0], 0));
+        let refused = crate::proxy::user_model_proxy_handler(
+            axum::extract::State(state.clone()),
+            ConnectInfo(peer),
+            req,
+        )
+        .await;
+        assert_eq!(
+            refused.headers()["x-tokenswitch-error-code"],
+            "api_key_wrong_type"
+        );
+        // Account keys sent here cost nothing, however many there are.
+        for i in 0..40 {
+            assert_eq!(
+                models(&state, &format!("ccrt_{i}")).await.headers()["x-tokenswitch-error-code"],
+                "api_key_wrong_type"
+            );
+        }
+        assert_eq!(models(&state, &key).await.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn market_recognizes_only_the_exact_revoked_secret() {
+        let state = market_state();
+        let (id, old) = issue(&state).await;
+        assert_eq!(models(&state, &old).await.status(), StatusCode::OK);
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE token_market_keys SET revoked_ms=?2 WHERE id=?1",
+                params![id, now()],
+            )
+            .unwrap();
+        let altered = format!("{old}x");
+        for (headers, code) in [
+            (vec![], "api_key_missing"),
+            (vec![("x-api-key", "ccrt_fixture")], "api_key_wrong_type"),
+            (vec![("x-api-key", "ccsk_fixture")], "api_key_wrong_type"),
+            (
+                vec![
+                    ("x-api-key", old.as_str()),
+                    ("authorization", "Bearer other"),
+                ],
+                "api_key_ambiguous",
+            ),
+            (
+                vec![("x-api-key", "one"), ("x-api-key", "two")],
+                "api_key_ambiguous",
+            ),
+            (vec![("x-goog-api-key", old.as_str())], "api_key_revoked"),
+            (vec![("x-api-key", altered.as_str())], "api_key_invalid"),
+        ] {
+            let mut request = Request::builder().uri("/v1/messages").method("POST");
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = handle(state.clone(), request.body(Body::empty()).unwrap()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
+            let json = payload(response).await;
+            assert_eq!(json["code"], code);
+            assert_eq!(json["type"], "error");
+            assert_eq!(json["error"]["type"], "authentication_error");
+            assert_eq!(json["error"]["message"], json["message"]);
+            if code != "api_key_ambiguous" {
+                assert!(
+                    json["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("http://router.test/token-market/")
+                );
+            }
+            assert!(!json.to_string().contains(&old));
+        }
+        let (_, fresh) = issue(&state).await;
+        for _ in 0..300 {
+            assert_eq!(
+                models(&state, &old).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(models(&state, &fresh).await.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn unknown_market_model_is_a_bounded_protocol_error() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        let model = format!("not\nfor\tsale{}", "é".repeat(85));
+        let expected = format!(
+            "The model \"notforsale{}\" is not sold on the Token Market. See the available models at http://router.test/token-market/",
+            "é".repeat(70)
+        );
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let body = json!({"model": model, "messages":[{"role":"user","content":"hi"}], "max_tokens":16});
+            let request = Request::builder()
+                .uri(path)
+                .method("POST")
+                .header("x-api-key", &key)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = handle(state.clone(), request).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let json = payload(response).await;
+            assert_eq!(json["code"], "model_not_found");
+            assert_eq!(json["message"], expected);
+            assert_eq!(json["error"]["message"], expected);
+            assert_eq!(json["error"]["code"], "model_not_found");
+            assert_eq!(json["error"]["type"], "invalid_request_error");
+            if path == "/v1/messages" {
+                assert_eq!(json["type"], "error");
+            } else {
+                assert_eq!(json["error"].get("param"), Some(&Value::Null));
+            }
+        }
+        let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn protocol_errors_preserve_retry_advice_details_and_redaction() {
+        let config = crate::proxy::tests::proxy_test_config("market-errors");
+        let response = inference_error(
+            &config,
+            "/v1/messages",
+            AppError::Unauthorized("inactive".into()),
+        );
+        assert_eq!(
+            response.headers()["x-tokenswitch-error-code"],
+            "api_key_invalid"
+        );
+        let response =
+            inference_error(&config, "/v1/messages", unavailable_until(Some(4000), 1000));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+        let json = payload(response).await;
+        assert_eq!(json["error"]["type"], "overloaded_error");
+        assert_eq!(json["code"], "model_temporarily_unavailable");
+        assert_eq!(json["details"]["retryAfterSeconds"], 3);
+        assert!(json["errorId"].is_string());
+        let response = inference_error(
+            &config,
+            "/v1beta/models/example",
+            AppError::Internal("secret".into()),
+        );
+        let json = payload(response).await;
+        assert_eq!(json["error"]["code"], 500);
+        assert_eq!(json["error"]["status"], "INTERNAL");
+        assert_eq!(json["error"]["message"], "internal error");
+        assert!(!json.to_string().contains("secret"));
+    }
+
     #[test]
     fn rotation_fences_a_request_authenticated_before_upload() {
         let c = crate::test_support::database().unwrap();
@@ -1657,14 +1933,8 @@ mod tests {
         .unwrap();
         let rules = serde_json::from_value(json!({"label":"test","limitPeriod":"day"})).unwrap();
         let (id, raw) = keys::create_tx(&c, &KeyVault::for_test(), "b", rules, ts).unwrap();
-        let authenticate = |key: &str| {
-            let mut h = HeaderMap::new();
-            h.insert(
-                header::AUTHORIZATION,
-                format!("Bearer {key}").parse().unwrap(),
-            );
-            principal(&c, &KeyVault::for_test(), &h)
-        };
+        let authenticate =
+            |key: &str| principal(&c, &KeyVault::for_test(), key, &hash(key)).unwrap();
         // Older keys retain their original value, with no plaintext available
         // to the UI until an exact credential authenticates for the first time.
         let vault = KeyVault::for_test();
@@ -1690,7 +1960,7 @@ mod tests {
             verify(&c, &before, ts + 2),
             Err(AppError::Unauthorized(_))
         ));
-        assert!(authenticate(&raw).is_err());
+        assert!(matches!(authenticate(&raw), Err(KeyError::Invalid)));
         verify(&c, &authenticate(&new).unwrap(), ts + 2).unwrap();
     }
 

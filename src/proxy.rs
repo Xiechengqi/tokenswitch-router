@@ -39,6 +39,7 @@ use web_capacity::Permit as WebPermit;
 use crate::ServerState;
 use crate::config::{Config, ProxyStreamConfig};
 use crate::error::AppError;
+use crate::key_errors::{KeyError, KeyLookup, KeySite};
 use crate::metrics::models::LlmRequestMetric;
 use crate::metrics::{MetricsPermit, MetricsRegistry};
 use crate::proxy_request_body::{BodyBudget, BodyContext, BodyFailure};
@@ -3029,32 +3030,11 @@ async fn user_model_proxy_handler_inner(
 
     let client_metadata = crate::client_meta::extract_client_metadata(&parts.headers, peer);
     let user_ip = client_metadata.ip.unwrap_or_else(|| peer.ip().to_string());
-    if let Some(remaining) = state.abuse.ban_remaining(&user_ip).await {
-        let retry_after_secs = remaining.as_secs().max(1);
-        let mut response = unified_api_error_response(
-            StatusCode::FORBIDDEN,
-            "user_model_route_client_banned",
-            "client is temporarily banned",
-            serde_json::json!({ "retryAfterSeconds": retry_after_secs }),
-        );
-        if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        response.headers_mut().insert(
-            "x-tokenswitch-error-code",
-            HeaderValue::from_static("tokenswitch_router_auth_client_banned"),
-        );
-        response.headers_mut().insert(
-            "x-tokenswitch-error-scope",
-            HeaderValue::from_static("router"),
-        );
-        return response;
-    }
-
-    let verified = match authenticate_user_model_request(&state, &parts.headers, &user_ip).await {
-        Ok(identity) => identity,
-        Err(response) => return response,
-    };
+    let verified =
+        match authenticate_user_model_request(&state, &parts.headers, &user_ip, &path).await {
+            Ok(identity) => identity,
+            Err(response) => return response,
+        };
 
     body_context.stage("unified_auth", None);
     if parts.extensions.get::<responses_ws::Probe>().is_some() {
@@ -4076,36 +4056,41 @@ async fn forward_to_selected_share(
     context.finish(proxy_handler_inner(state, peer, request).await)
 }
 
+async fn lookup_account_key(
+    state: &ServerState,
+    client_ip: &str,
+    token: &str,
+    hash: &str,
+) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
+    // Not a lookup: the same key is valid at another address, so its verdict
+    // here must never be remembered.
+    if let Err(reason) = KeySite::Gateway.check_type(token) {
+        return Ok(Err(reason));
+    }
+    state
+        .abuse
+        .lookup(
+            client_ip,
+            hash,
+            state.store.lookup_user_api_token_hash(hash, "share:invoke"),
+        )
+        .await
+}
+
 async fn authenticate_user_model_request(
     state: &ServerState,
     headers: &HeaderMap,
     client_ip: &str,
+    path: &str,
 ) -> Result<UnifiedIdentity, Response> {
+    let reject = |reason: KeyError| reason.response(&state.config, KeySite::Gateway, path);
     let Some(token) = crate::api::extract_router_api_token(headers) else {
-        record_router_auth_failure(state, client_ip).await;
-        return Err(unified_api_error_response(
-            StatusCode::UNAUTHORIZED,
-            "user_api_token_invalid",
-            "a valid user API key is required",
-            serde_json::json!({}),
-        ));
+        return Err(reject(KeyError::Missing));
     };
-    let hash = crate::store::hash_token(token.trim());
-    match state
-        .store
-        .resolve_user_api_token_hash(&hash, "share:invoke")
-        .await
-    {
-        Ok(Some(actor)) => Ok(UnifiedIdentity { actor, hash }),
-        Ok(None) => {
-            record_router_auth_failure(state, client_ip).await;
-            Err(unified_api_error_response(
-                StatusCode::UNAUTHORIZED,
-                "user_api_token_invalid",
-                "a valid user API key is required",
-                serde_json::json!({}),
-            ))
-        }
+    let hash = crate::store::hash_token(token);
+    match lookup_account_key(state, client_ip, token, &hash).await {
+        Ok(Ok(actor)) => Ok(UnifiedIdentity { actor, hash }),
+        Ok(Err(reason)) => Err(reject(reason)),
         Err(crate::error::AppError::Unauthorized(_)) => Err(unified_api_error_response(
             StatusCode::FORBIDDEN,
             "user_api_token_scope_forbidden",
@@ -4937,20 +4922,6 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     let user_country = client_metadata.country_code.as_deref().unwrap_or("-");
     let user_asn = trusted_asn_header(&parts.headers, peer);
     let user_agent = header_str(&parts.headers, "user-agent");
-    if let Some(remaining) = state.abuse.ban_remaining(&user_ip).await {
-        warn!(
-            method = %method,
-            host = %host,
-            path = %path_and_query,
-            client_ip = %user_ip,
-            client_country = %user_country,
-            client_asn = %user_asn,
-            user_agent = %user_agent,
-            ban_remaining_secs = remaining.as_secs(),
-            "proxy request rejected: client temporarily banned"
-        );
-        return client_banned_response(remaining, "router", None);
-    }
     let is_internal_share_router_path = is_internal_share_router_path(&path);
     let is_share_router_probe = parts
         .headers
@@ -5679,14 +5650,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         api_user_id = Some(d.buyer.clone());
     } else if !skips_share_edge_auth {
         if let Some(share_id) = route.share_id.as_deref() {
+            let reject = |reason: KeyError| reason.response(&state.config, KeySite::Share, &path);
             let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
-                record_router_auth_failure(&state, &user_ip).await;
-                return simple_response(StatusCode::UNAUTHORIZED, "missing-router-api-token");
+                return reject(KeyError::Missing);
             };
+            let hash = crate::store::hash_token(user_token);
             let verified = parts
                 .extensions
                 .get::<UnifiedIdentity>()
-                .filter(|v| v.hash == crate::store::hash_token(user_token.trim()));
+                .filter(|v| v.hash == hash);
             let resolution = if user_token.starts_with(diagnostic::PREFIX) {
                 if method != axum::http::Method::POST
                     || parts.headers.contains_key("content-encoding")
@@ -5721,19 +5693,36 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 body = Body::from(bytes);
                 state
                     .store
-                    .resolve_user_api_token_hash(&grant.parent, "share:invoke")
+                    .lookup_user_api_token_hash(&grant.parent, "share:invoke")
                     .await
             } else if let Some(verified) = verified {
-                Ok(Some(verified.actor.clone()))
+                Ok(Ok(verified.actor.clone()))
+            } else if let Some(encoded) =
+                user_token.strip_prefix(client_connection::SHARE_KEY_PREFIX)
+            {
+                // A derived key is only valid for its original Share binding.
+                let scoped = crate::store::hash_token(&format!(
+                    "{hash}\0{}\0{share_id}\0{}",
+                    route.installation_id().unwrap_or_default(),
+                    route.subdomain
+                ));
+                state
+                    .abuse
+                    .lookup(
+                        &user_ip,
+                        &scoped,
+                        client_connection::invocation_principal(&state, &route, share_id, encoded),
+                    )
+                    .await
             } else {
-                client_connection::invocation_principal(&state, &route, share_id, user_token).await
+                lookup_account_key(&state, &user_ip, user_token, &hash).await
             };
             let principal = match resolution {
-                Ok(Some(principal)) => principal,
-                Ok(None) => {
-                    record_router_auth_failure(&state, &user_ip).await;
+                Ok(Ok(principal)) => principal,
+                Ok(Err(_)) if user_token.starts_with(diagnostic::PREFIX) => {
                     return simple_response(StatusCode::UNAUTHORIZED, "invalid-router-api-token");
                 }
+                Ok(Err(reason)) => return reject(reason),
                 Err(err) => {
                     warn!(
                         method = %method,
@@ -5805,6 +5794,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     }
                     return simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user");
                 }
+                Err(AppError::Unauthorized(_)) if verified.is_some() => {
+                    return KeyError::Invalid.response(&state.config, KeySite::Gateway, &path);
+                }
                 Err(err @ AppError::Unauthorized(_)) => return err.into_response(),
                 Err(err) => {
                     warn!(
@@ -5861,7 +5853,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        return client_banned_response(remaining, "share", Some(&capture));
+        return client_banned_response(remaining, &capture);
     }
     body_context.stage("share_access", None);
     if parts.extensions.get::<responses_ws::Probe>().is_some() {
@@ -9013,31 +9005,17 @@ fn simple_response(status: StatusCode, reason: &str) -> Response {
     response
 }
 
-/// For callers outside the proxy that enforce the same address bans.
-pub(crate) fn router_banned_response(remaining: Duration) -> Response {
-    client_banned_response(remaining, "router", None)
-}
-
-fn client_banned_response(
-    remaining: Duration,
-    scope: &'static str,
-    capture: Option<&ShareErrorCapture>,
-) -> Response {
-    if let Some(capture) = capture {
-        capture.record_body(StatusCode::FORBIDDEN, b"client-banned", Some("text/plain"));
-    }
+fn client_banned_response(remaining: Duration, capture: &ShareErrorCapture) -> Response {
+    capture.record_body(StatusCode::FORBIDDEN, b"client-banned", Some("text/plain"));
     let mut response = simple_response(StatusCode::FORBIDDEN, "client-banned");
-    let code = if scope == "share" {
-        "tokenswitch_share_client_banned"
-    } else {
-        "tokenswitch_router_auth_client_banned"
-    };
-    response
-        .headers_mut()
-        .insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
-    response
-        .headers_mut()
-        .insert("x-tokenswitch-error-scope", HeaderValue::from_static(scope));
+    response.headers_mut().insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static("tokenswitch_share_client_banned"),
+    );
+    response.headers_mut().insert(
+        "x-tokenswitch-error-scope",
+        HeaderValue::from_static("share"),
+    );
     if let Ok(value) = HeaderValue::from_str(&remaining.as_secs().max(1).to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
@@ -9514,17 +9492,6 @@ fn is_abuse_tracked_api_path(path: &str) -> bool {
         path,
         "/v1/chat/completions" | "/v1/responses" | "/v1/messages" | "/v1/completions"
     )
-}
-
-pub(crate) async fn record_router_auth_failure(state: &ServerState, client_ip: &str) {
-    if let Some(decision) = state.abuse.record_invalid_auth(client_ip).await {
-        warn!(
-            client_ip,
-            failures_10m = decision.failures,
-            ban_secs = decision.ban_duration.as_secs(),
-            "proxy client temporarily banned: Router authentication threshold reached"
-        );
-    }
 }
 
 fn share_abuse_signal<'a>(status: StatusCode, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -10191,7 +10158,7 @@ fn connection_listed_header_names(headers: &HeaderMap) -> HashSet<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -10522,7 +10489,9 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 1024)
             .await
             .expect("read rejection body");
-        assert_eq!(&body[..], b"missing-router-api-token");
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["code"], "api_key_missing");
+        assert_eq!(payload["type"], "error");
         let _ = std::fs::remove_file(&config.database.path);
     }
 
@@ -10793,7 +10762,7 @@ mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn proxy_test_state(config: &Config, proxy: Arc<ProxyRegistry>) -> ServerState {
+    pub(crate) fn proxy_test_state(config: &Config, proxy: Arc<ProxyRegistry>) -> ServerState {
         if config.database.mode == crate::config::DatabaseMode::Local
             && !config.database.path.try_exists().unwrap()
         {
@@ -11224,7 +11193,7 @@ mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn proxy_test_config(name: &str) -> Config {
+    pub(crate) fn proxy_test_config(name: &str) -> Config {
         let data_dir = std::env::temp_dir();
         let db_path = data_dir.join(format!(
             "tokenswitch-router-proxy-{name}-{}.db",
@@ -11978,69 +11947,6 @@ mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    #[tokio::test]
-    async fn unified_user_api_honors_existing_client_bans_before_authentication() {
-        let config = proxy_test_config("unified-client-ban");
-        let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
-        for _ in 0..10 {
-            let _ = state.abuse.record_invalid_auth("127.0.0.1").await;
-        }
-        let response = user_model_proxy_handler(
-            State(state),
-            ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345)),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("host", format!("api.{}", config.tunnel_domain))
-                .body(Body::from(r#"{"model":"gpt-5.6"}"#))
-                .expect("build unified request"),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(response.headers().contains_key(header::RETRY_AFTER));
-        assert_eq!(
-            response.headers().get("x-tokenswitch-error-scope"),
-            Some(&HeaderValue::from_static("router"))
-        );
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static("*"))
-        );
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .expect("read unified ban response");
-        let payload: Value = serde_json::from_slice(&body).expect("parse unified ban response");
-        assert_eq!(payload["code"], "user_model_route_client_banned");
-        let _ = std::fs::remove_file(&config.database.path);
-    }
-
-    #[tokio::test]
-    async fn unified_user_api_counts_explicit_missing_credentials() {
-        let config = proxy_test_config("unified-missing-token-ban");
-        let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
-        let peer = ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345));
-        let request = || {
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("host", format!("api.{}", config.tunnel_domain))
-                .body(Body::from(r#"{"model":"gpt-5.6"}"#))
-                .expect("build unified request")
-        };
-
-        for _ in 0..10 {
-            let response =
-                user_model_proxy_handler(State(state.clone()), peer.clone(), request()).await;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        }
-
-        let response = user_model_proxy_handler(State(state), peer, request()).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(response.headers().contains_key(header::RETRY_AFTER));
-        let _ = std::fs::remove_file(&config.database.path);
-    }
-
     #[test]
     fn unified_user_api_extracts_exact_json_and_gemini_path_models() {
         assert_eq!(
@@ -12532,7 +12438,6 @@ mod tests {
                     .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
             );
         }
-        assert!(state.abuse.ban_remaining("127.0.0.1").await.is_none());
         assert_eq!(
             proxy
                 .route_by_share_id("cors-share")
@@ -12544,7 +12449,7 @@ mod tests {
             0
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
-        for (key, expected, body) in [
+        for (key, expected, reason) in [
             (None, StatusCode::UNAUTHORIZED, "missing-router-api-token"),
             (
                 Some("ccrt_invalid-fixture"),
@@ -12574,7 +12479,13 @@ mod tests {
                     .unwrap(),
                 "*"
             );
-            assert_eq!(response.text().await.unwrap(), body);
+            assert_eq!(response.headers()["x-share-router-error-reason"], reason);
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(response.text().await.unwrap(), reason);
+            } else {
+                let json: Value = response.json().await.unwrap();
+                assert_eq!(json["error"]["type"], "authentication_error");
+            }
         }
         for host in [
             "cors-client.router.test",

@@ -42,7 +42,7 @@ pub enum AppError {
 }
 
 #[derive(Debug, Serialize)]
-struct ErrorBody {
+pub(crate) struct ErrorBody {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
@@ -94,6 +94,17 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        self.into_response_with(|_, body| body)
+    }
+}
+
+impl AppError {
+    /// Let inference APIs wrap the same sanitized fields without changing
+    /// HTTP status, retry advice or server-side error reporting.
+    pub(crate) fn into_response_with<T: Serialize>(
+        self,
+        wrap: impl FnOnce(StatusCode, ErrorBody) -> T,
+    ) -> Response {
         let database_unavailable = match &self {
             AppError::ServiceUnavailable(message) | AppError::Internal(message) => {
                 message.contains("database unavailable:")
@@ -170,6 +181,7 @@ impl IntoResponse for AppError {
             details,
             error_id,
         };
+        let body = wrap(status, body);
         if let Some(retry_after_secs) = retry_after_secs {
             return (
                 status,

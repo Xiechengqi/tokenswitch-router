@@ -2014,24 +2014,190 @@ async fn unified_key_is_touched_once_and_rechecked_after_selection() {
             .unwrap(),
         1
     );
-    let verified = authenticate_user_model_request(&f.state, &headers, "127.0.0.1")
-        .await
-        .unwrap();
+    let verified =
+        authenticate_user_model_request(&f.state, &headers, "127.0.0.1", "/v1/responses")
+            .await
+            .unwrap();
     f.state
         .store
         .reset_default_api_token("owner@example.com")
         .await
         .unwrap();
-    assert!(matches!(
-        f.state
-            .store
-            .share_invocation_access_checked(
-                &verified.actor.email,
-                "queue-0",
-                Some("codex"),
-                Some((&verified.hash, &verified.actor))
-            )
-            .await,
-        Err(AppError::Unauthorized(_))
-    ));
+    let selected = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header(header::HOST, format!("queue-0.{}", f.config.tunnel_domain))
+        .header(header::AUTHORIZATION, &headers[header::AUTHORIZATION])
+        .extension(verified)
+        .body(Body::empty())
+        .unwrap();
+    let response = proxy_handler(
+        State(f.state.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+        selected,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers()["x-tokenswitch-error-code"],
+        "api_key_invalid"
+    );
+    assert_eq!(f.counts()[0], 1);
+}
+
+async fn call_with_key(f: &QueueFixture, host: &str, path: &str, key: Option<&str>) -> Response {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::HOST, format!("{host}.{}", f.config.tunnel_domain))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(key) = key {
+        req = req.header("x-api-key", key);
+    }
+    let req = req
+        .body(Body::from(r#"{"model":"test","input":"hello"}"#))
+        .unwrap();
+    let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+    if host == "api" {
+        user_model_proxy_handler(State(f.state.clone()), peer, req).await
+    } else {
+        proxy_handler(State(f.state.clone()), peer, req).await
+    }
+}
+
+#[tokio::test]
+async fn unified_and_share_accept_recent_keys_after_many_failures() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let path = "/v1/responses";
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    tokio::time::pause();
+    // Missing credentials cannot spend the shared budget.
+    for _ in 0..40 {
+        assert_eq!(
+            call_with_key(&f, "api", path, None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for i in 0..40 {
+        let host = if i % 2 == 0 { "api" } else { "queue-0" };
+        let response = call_with_key(&f, host, path, Some(&format!("ccrt_wrong_{i}"))).await;
+        if i < 20 {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+            assert_eq!(
+                response.headers()["x-tokenswitch-error-code"],
+                "api_key_attempts_limited"
+            );
+        }
+    }
+    for (host, path) in [
+        ("api", "/v1/messages"),
+        ("queue-0", "/v1beta/models/test:generateContent"),
+    ] {
+        let limited = call_with_key(&f, host, path, Some("ccrt_another")).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(limited.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["message"], json["error"]["message"]);
+        if host == "api" {
+            assert_eq!(json["error"]["type"], "rate_limit_error");
+        } else {
+            assert_eq!(json["error"]["code"], 429);
+            assert_eq!(json["error"]["status"], "RESOURCE_EXHAUSTED");
+        }
+    }
+    tokio::time::resume();
+    for host in ["api", "queue-0"] {
+        let response = call_with_key(&f, host, path, Some(&f.token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn gateway_and_share_key_errors_follow_the_protocol_and_preserve_headers() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    let fresh = f
+        .state
+        .store
+        .reset_default_api_token("owner@example.com")
+        .await
+        .unwrap()
+        .api_token;
+    for host in ["api", "queue-0"] {
+        for path in [
+            "/v1/messages",
+            "/v1/responses",
+            "/v1beta/models/test:generateContent",
+        ] {
+            for (key, code) in [
+                (None, "api_key_missing"),
+                (Some("tm_live_fixture"), "api_key_wrong_type"),
+                (Some("ccrt_unknown"), "api_key_invalid"),
+                (Some(f.token.as_str()), "api_key_revoked"),
+            ] {
+                let response = call_with_key(&f, host, path, key).await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                let h = response.headers();
+                assert_eq!(h[header::CONTENT_TYPE], "application/json");
+                assert_eq!(h[header::CACHE_CONTROL], "no-store");
+                assert!(!h.contains_key(header::WWW_AUTHENTICATE));
+                assert_eq!(h["x-share-router-error"], "true");
+                assert_eq!(h["x-tokenswitch-error-code"], code);
+                assert_eq!(h["x-tokenswitch-error-scope"], "router");
+                if host == "api" {
+                    assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+                } else {
+                    assert_eq!(
+                        h["x-share-router-error-reason"],
+                        if key.is_none() {
+                            "missing-router-api-token"
+                        } else {
+                            "invalid-router-api-token"
+                        }
+                    );
+                }
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let json: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["code"], code);
+                assert_eq!(json["message"], json["error"]["message"]);
+                assert!(
+                    json["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("http://router.test/account/security/")
+                );
+                if host == "api" {
+                    assert_eq!(json["details"], serde_json::json!({}));
+                }
+                if path.starts_with("/v1beta/") {
+                    assert_eq!(json["error"]["code"], 401);
+                    assert_eq!(json["error"]["status"], "UNAUTHENTICATED");
+                } else {
+                    assert_eq!(json["error"]["type"], "authentication_error");
+                    assert_eq!(json["error"]["code"], code);
+                    if path == "/v1/messages" {
+                        assert_eq!(json["type"], "error");
+                    } else {
+                        assert_eq!(json["error"].get("param"), Some(&Value::Null));
+                    }
+                }
+            }
+        }
+        for _ in 0..300 {
+            let response = call_with_key(&f, host, "/v1/responses", Some(&f.token)).await;
+            assert_eq!(
+                response.headers()["x-tokenswitch-error-code"],
+                "api_key_revoked"
+            );
+        }
+        let response = call_with_key(&f, host, "/v1/responses", Some(&fresh)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }

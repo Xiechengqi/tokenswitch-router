@@ -26,6 +26,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 flate2 = "1"
 fs2 = "0.4"
+hashlink = "0.8"
 hmac = "0.12"
 httpdate = "1"
 hex = "0.4"

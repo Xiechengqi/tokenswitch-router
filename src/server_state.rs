@@ -60,7 +60,7 @@ pub struct ServerState {
     /// In-memory rolling tracker of proxy traffic by user origin. Drives the dashboard
     /// "demand" overlay and burst-arc animation; not persisted across restarts.
     pub recent_traffic: RecentTraffic,
-    /// In-memory temporary ban tracker for repeated invalid API authentication.
+    /// Bounded admission control for failed API key lookups.
     pub abuse: Arc<AbuseTracker>,
     /// Share-scoped client abuse windows and the hot cache of persisted active bans.
     pub share_abuse: Arc<ShareAbuseTracker>,

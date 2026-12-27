@@ -52,6 +52,7 @@ use crate::alerting::models::OperatorAlertSignal;
 use crate::config::{Config, DatabaseMode, tunnel_domain_host};
 use crate::ctl_client::authorize_control_request;
 use crate::error::AppError;
+use crate::key_errors::{KeyError, KeyLookup};
 use crate::models::{
     AnnouncementResponse, AnnouncementSettings, AnnouncementSettingsUpdate, AuthSession, AuthUser,
     BindInstallationOwnerEmailRequest, BindInstallationOwnerEmailResponse, CapacityAppAvailability,
@@ -8174,19 +8175,48 @@ impl AppStore {
         if token.is_empty() {
             return Ok(None);
         }
-        self.resolve_user_api_token_hash(&hash_token(token), required_scope)
-            .await
+        Ok(self
+            .lookup_user_api_token_hash(&hash_token(token), required_scope)
+            .await?
+            .ok())
     }
 
-    pub(crate) async fn resolve_user_api_token_hash(
+    pub(crate) async fn lookup_user_api_token_hash(
         &self,
         hash: &str,
         required_scope: &str,
-    ) -> Result<Option<UserApiTokenPrincipal>, AppError> {
+    ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
         let now = Utc::now();
         let conn = self.conn.lock().await;
-        let Some((id, user_id, email, scopes)) = get_user_api_token_by_hash(&conn, hash)? else {
-            return Ok(None);
+        let row = conn
+            .query_row(
+                "SELECT t.id, t.user_id, u.email_normalized, t.scopes_json,
+                    u.status = 'active', t.revoked_at IS NOT NULL
+             FROM user_api_tokens t
+             INNER JOIN users u ON u.id = t.user_id
+             WHERE t.token_hash = ?1",
+                params![hash],
+                |row| {
+                    if !row.get::<_, bool>(4)? {
+                        return Ok(Err(KeyError::Inactive));
+                    }
+                    if row.get::<_, bool>(5)? {
+                        return Ok(Err(KeyError::Revoked));
+                    }
+                    Ok(Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        parse_scopes_json(row.get(3)?)?,
+                    )))
+                },
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("query user api token failed: {e}")))?;
+        let (id, user_id, email, scopes) = match row {
+            Some(Ok(row)) => row,
+            Some(Err(reason)) => return Ok(Err(reason)),
+            None => return Ok(Err(KeyError::Invalid)),
         };
         self.check_non_market_email(&email)?;
         if !scopes.iter().any(|scope| scope == required_scope) {
@@ -8199,7 +8229,7 @@ impl AppStore {
             params![id, now.to_rfc3339()],
         )
         .map_err(|e| AppError::Internal(format!("touch user api token failed: {e}")))?;
-        Ok(Some(UserApiTokenPrincipal {
+        Ok(Ok(UserApiTokenPrincipal {
             user_id,
             email,
             scopes,
@@ -33485,29 +33515,6 @@ fn insert_default_user_api_token(
     Err(AppError::Internal(
         "failed to generate unique default api token".into(),
     ))
-}
-
-fn get_user_api_token_by_hash(
-    conn: &Connection,
-    token_hash: &str,
-) -> Result<Option<(String, String, String, Vec<String>)>, AppError> {
-    conn.query_row(
-        "SELECT t.id, t.user_id, u.email_normalized, t.scopes_json
-         FROM user_api_tokens t
-         INNER JOIN users u ON u.id = t.user_id
-         WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.status = 'active'",
-        params![token_hash],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                parse_scopes_json(row.get(3)?)?,
-            ))
-        },
-    )
-    .optional()
-    .map_err(|e| AppError::Internal(format!("query user api token failed: {e}")))
 }
 
 #[cfg(test)]

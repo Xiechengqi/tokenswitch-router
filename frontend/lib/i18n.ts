@@ -3272,7 +3272,7 @@ export const messages = {
       "No app binding is configured for this share.",
     "dashboard.shareClientBans.title": "Banned client IPs",
     "dashboard.shareClientBans.description":
-      "Only this Share's active bans. Router-wide auth bans are managed elsewhere.",
+      "Only this Share's active bans.",
     "dashboard.shareClientBans.loading": "Loading banned client IPs…",
     "dashboard.shareClientBans.empty": "No client IP is currently banned from this Share.",
     "dashboard.shareClientBans.refresh": "Refresh banned client IPs",
@@ -6734,7 +6734,7 @@ export const messages = {
     "dashboard.shareEditNoAppType": "此 share 未配置 app 绑定。",
     "dashboard.shareClientBans.title": "被封禁的客户端 IP",
     "dashboard.shareClientBans.description":
-      "仅显示此 Share 的有效封禁，不含 Router 全局认证封禁。",
+      "仅显示此 Share 的有效封禁。",
     "dashboard.shareClientBans.loading": "正在加载被封禁的客户端 IP…",
     "dashboard.shareClientBans.empty": "当前没有被此 Share 封禁的客户端 IP。",
     "dashboard.shareClientBans.refresh": "刷新被封禁的客户端 IP",

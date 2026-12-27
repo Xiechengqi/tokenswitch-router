@@ -274,7 +274,7 @@ Router 默认邮箱验证码登录，可选密码登录。`store::password_auth`
 | 新身份配额 | 10 分钟 / 小时 / 日 滑窗 | 业务 libSQL(重启不重置) |
 | 未绑定 Owner 水位 | 默认 50000,达到后暂停新身份准入 | 业务 libSQL |
 | 请求并发 | Share 级租约表 `ShareRequestRegistry`,加免费 Share IP 与图片任务两个 `KeyedConcurrencyLimiter` | 内存(`proxy.rs` `ProxyRegistry`) |
-| 认证滥用 | 10 分钟 10 次失败 → 封禁 1 小时 | 内存(`abuse.rs`) |
+| API 密钥查验 | 每地址可突发 20 次失败，每 3 秒恢复一次。相同错误缓存 60 秒，近期成功的密钥始终重新查验 | 内存(`abuse.rs`) |
 | Share 级滥用 | 同一 Share 10 分钟 10 次违规 → 封禁 1 小时 | 业务库 `share_client_bans`(`ShareAbuseTracker`) |
 | 请求体体积 | 三档上限:普通 10 MB / 视频 32 MB / 图片 48 MB(可配置) | 内存缓冲上限(`proxy.rs` `proxy_request_body_limit()`) |
 

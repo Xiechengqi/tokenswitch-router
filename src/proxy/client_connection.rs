@@ -136,7 +136,7 @@ pub(super) async fn password_owner(
 
 // The Client can attest to its own sessions, not to ownership of the user's
 // entire Router account. Never release the account key on that authority.
-const SHARE_KEY_PREFIX: &str = "ccsk_";
+pub(super) const SHARE_KEY_PREFIX: &str = "ccsk_";
 fn share_mac(key: &str, installation: &str, id: &str, host: &str) -> hmac::Hmac<sha2::Sha256> {
     use hmac::Mac;
     let mut mac = hmac::Hmac::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
@@ -163,24 +163,18 @@ pub(super) async fn invocation_principal(
     state: &ServerState,
     route: &RouteEntry,
     id: &str,
-    token: &str,
-) -> Result<Option<crate::store::UserApiTokenPrincipal>, AppError> {
+    encoded: &str,
+) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
     use crate::db::{OptionalExtension, params};
     use hmac::Mac;
-    let Some(encoded) = token.strip_prefix(SHARE_KEY_PREFIX) else {
-        return state
-            .store
-            .resolve_user_api_token(token, "share:invoke")
-            .await;
-    };
     let Some(installation) = route.installation_id() else {
-        return Ok(None);
+        return Ok(Err(KeyError::Invalid));
     };
     if encoded.len() != 43 || route.share_id() != Some(id) {
-        return Ok(None);
+        return Ok(Err(KeyError::Invalid));
     }
     let Ok(tag) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
-        return Ok(None);
+        return Ok(Err(KeyError::Invalid));
     };
     // Read only an existing active key. An invalid token must never provision one.
     let raw: Option<String> = {
@@ -194,23 +188,28 @@ pub(super) async fn invocation_principal(
             params![id,installation,route.subdomain], |r|r.get(0)).optional()
             .map_err(|_|AppError::Internal("Share key lookup failed".into()))?
     };
-    let Some(raw) = raw else { return Ok(None) };
+    let Some(raw) = raw else {
+        return Ok(Err(KeyError::Inactive));
+    };
     if share_mac(&raw, installation, id, &route.subdomain)
         .verify_slice(&tag)
         .is_err()
-        || state
-            .store
-            .installation_lease(installation)
-            .await?
-            .is_some()
     {
-        return Ok(None);
+        return Ok(Err(KeyError::Invalid));
+    }
+    if state
+        .store
+        .installation_lease(installation)
+        .await?
+        .is_some()
+    {
+        return Ok(Err(KeyError::Inactive));
     }
     let mut actor = state
         .store
-        .resolve_user_api_token(&raw, "share:invoke")
+        .lookup_user_api_token_hash(&crate::store::hash_token(&raw), "share:invoke")
         .await?;
-    if let Some(principal) = &mut actor {
+    if let Ok(principal) = &mut actor {
         principal.scopes.retain(|s| s == "share:invoke");
     }
     Ok(actor)

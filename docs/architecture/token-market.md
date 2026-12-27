@@ -201,7 +201,7 @@ curl -iN "$MARKET_BASE/responses" \
 - **工具**：支持由调用方执行的 `function`、`custom`、`local_shell`、`namespace` 和 `execution=client` 的 `tool_search`，Codex、Claude Code 和 Gemini CLI 可直接使用。联网搜索、图片生成、文件检索、代码解释器、远程 MCP 等托管工具会从请求中移除，响应头 `X-TokenSwitch-Removed-Tools` 列出名称。延迟加载的工具改为直接加载。Client 再次核对，含托管工具的订单不执行。
 - **推理内容**：Responses 的加密推理、Messages 的 `thinking` 签名和 Gemini 的 `thoughtSignature` 只能由生成它的上游账号解开。更换供给时，Router 移除或替换先前账号写入的部分，其余历史不变。Messages 使用固定思考预算时，保留当前工具循环中的内容。Chat 的 `reasoning_content` 是明文，原样保留。
 - **亲和**：会话标识用于让同一会话留在原 Share，取自请求头 `session_id`、`x-session-id`、`x-claude-code-session-id`，或正文的 `prompt_cache_key` 与 Claude Code 写在 `metadata.user_id` 中的会话部分。原值不会发给卖家。Router 按买家、Key、模型和实际供给生成上游会话与缓存范围。没有会话标识时，不同 Key 的缓存仍相互隔离。
-- **隐私**：买家的 IP 只在 Router 内用于封禁与限流，卖家可见国家或地区。市场请求不计入 Share 级客户端封禁。
+- **隐私**：买家的 IP 只在 Router 内用于黑名单检查与限流，卖家可见国家或地区。市场请求不计入 Share 级客户端封禁。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -209,8 +209,12 @@ curl -iN "$MARKET_BASE/responses" \
 | 查询 | 已建单的响应，包括上游拒绝，携带 `X-TokenSwitch-Order-Id`。向专用域名请求 `GET /v1/orders/{id}`，只能查同一 Key 的订单。准入前拒绝不建单 |
 | 主动停止 | `POST /v1/orders/{id}/cancel`。返回 `accepted`、`stopState`、计费版本、上限、收费依据、订单状态与实扣。已完成或进入终帧核验的订单不能转成停止单 |
 | 首包前查询和停止 | 建单前自行指定唯一的 `Idempotency-Key`。同一 Key 在请求头带原值调用 `POST /v1/intents/lookup` 或 `POST /v1/intents/cancel`。网页登录使用 `/v1/token-market/me/intents/` 下的对应接口。查不到时返回 `unknown`，停止先到则返回 `stopped` 并阻止随后建单。未建单标记保留 7 天，每用户每分钟至多新增 120 个、总计至多 4096 个。新购买使用新标识 |
-| 准入失败 | 401 检查 Key，403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，400 检查模型和请求字段，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限，503 无合格供给。可确定冷却下限时返回 Retry-After |
+| 密钥错误 | 401 的 `api_key_missing` 或 `api_key_ambiguous` 表示缺少凭据或同时发送多个凭据。`api_key_wrong_type` 表示误用账户或 Share 密钥。请在 `/token-market/` 获取以 `tm_live_` 开头的密钥。删除后仍能匹配的密钥返回 `api_key_revoked`，换新覆盖旧哈希后旧密钥返回 `api_key_invalid` |
+| 查验限流 | 429 `api_key_attempts_limited` 表示同一地址尝试过多不同的无效密钥。按 `Retry-After: 3` 重试。重复同一错误密钥在 60 秒缓存期内仍返回 401，近期成功的密钥照常查验 |
+| 准入失败 | 400 `model_not_found` 表示该入口不销售所请求的模型，调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限，503 无合格供给。可确定冷却下限时返回 `Retry-After` |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
+
+推理入口产生的错误保留顶层 `message` 和原有的 `code`、`details`、`errorId` 字段，另按请求协议提供 `error.message`。OpenAI 和 Messages 使用 `error.type`，Messages 还带顶层 `type: "error"`。Gemini 使用数字 `error.code` 和 `error.status`。密钥错误头和稳定代码见[协议第 9.3 节](protocol.md#93-错误host-隔离与-cors)。
 
 ## 调度与失败
 

@@ -30,6 +30,7 @@ mod geo;
 mod http_listener;
 mod ingress_context;
 mod ip_blacklist_stats;
+mod key_errors;
 mod market_access;
 mod market_alerts;
 mod market_client_trials;

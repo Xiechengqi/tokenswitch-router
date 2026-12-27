@@ -1108,12 +1108,21 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 
 ### 9.3 错误、Host 隔离与 CORS
 
-路由选择层的错误使用稳定 JSON envelope：顶层 `message` / `code` / `details`，并同时提供 OpenAI 兼容的 `error.message` / `error.type` / `error.code`。响应带 `x-share-router-error: true`。目标 Share 一旦选中，真实上游响应和既有 Share 本地错误继续按第 10.2 节原样返回，不按状态码重写。
+统一入口的错误 JSON 保留顶层 `message`、`code` 和 `details`，响应带 `x-share-router-error: true`。路由选择层同时提供 OpenAI 兼容的 `error.message`、`error.type` 和 `error.code`。目标 Share 一旦选中，真实上游响应和既有 Share 本地错误继续按第 10.2 节原样返回。
+
+统一入口、直连 Share 和 Token Market 的密钥错误都提供 `error.message`。统一入口另带 `details: {}`。OpenAI 返回 `error.type`（`authentication_error` 或 `rate_limit_error`）、`error.code` 和 `param: null`。Messages 返回顶层 `type: "error"` 以及相同的错误类型和代码。Gemini 的 `/v1beta/` 路径返回数字 `error.code` 和 `error.status`（`UNAUTHENTICATED` 或 `RESOURCE_EXHAUSTED`），稳定字符串代码仍在顶层。
+
+密钥错误响应带 `Cache-Control: no-store`、`x-share-router-error: true`、`x-tokenswitch-error-scope: router`，以及与顶层代码相同的 `x-tokenswitch-error-code`。直连 Share 还保留 `x-share-router-error-reason`，缺少密钥时为 `missing-router-api-token`，其余为 `invalid-router-api-token`。账户密钥见 `/account/security/`，市场密钥见 `/token-market/`。
 
 | HTTP | 稳定 code | 条件 |
 |---:|---|---|
-| 401 | `user_api_token_invalid` | Key 缺失、失效或 scope 不足 |
-| 403 | `user_model_route_client_banned` | 调用 IP 已被 Router 的短期滥用防护封禁；按 `Retry-After` 重试 |
+| 401 | `api_key_missing` | 缺少 API Key，不消耗查验额度 |
+| 401 | `api_key_ambiguous` | 仅 Token Market，发送了多个凭据头或同一头重复出现 |
+| 401 | `api_key_wrong_type` | 市场密钥和账户或 Share 密钥用错入口 |
+| 401 | `api_key_revoked` | 密钥哈希精确命中已撤销记录 |
+| 401 | `api_key_invalid` | 其他无效凭据，包括已被覆盖、无法再匹配的旧密钥 |
+| 429 | `api_key_attempts_limited` | 同一地址的不同错误密钥耗尽查验额度。陌生密钥按 `Retry-After: 3` 重试，过去一小时成功且仍在缓存的密钥继续正常查验。见[限流与封禁手册](../operations/runbook-share-client-bans.md) |
+| 403 | `user_api_token_scope_forbidden` | 统一入口的账户 Key 缺少 `share:invoke` 权限 |
 | 404 | `user_model_route_path_unsupported` | 统一 host 上的非白名单路径 |
 | 405 | `user_model_route_method_not_allowed` | 推理路径不是 POST |
 | 408 | `user_model_route_request_body_timeout` | 请求体读取超时 |
