@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
-import { hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
+import { blockedAiServices, hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
 import { interpolate, messages } from "@/lib/i18n";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
@@ -21,7 +21,7 @@ test("only confirmed services appear on cards and satisfy the corresponding filt
     assert.equal(renderReach(reach), "");
     assert.equal(matchesAiReach(reach, []), true);
     assert.equal(matchesAiReach(reach, ["claude"]), false);
-    assert.equal(renderReach(reach, "checkout"), "");
+    assert.deepEqual(blockedAiServices(reach), []);
   }
   const reach = { claude: ok, openai: blocked };
   assert.equal(hasAiReach(reach), true);
@@ -30,8 +30,10 @@ test("only confirmed services appear on cards and satisfy the corresponding filt
   assert.equal(matchesAiReach(reach, ["claude", "openai"]), false);
   assert.equal(matchesAiReach({ claude: ok, openai: ok }, ["claude", "openai"]), true);
   assert.match(renderReach(reach), /Claude available.*OpenAI unavailable/);
-  assert.equal(renderReach({ claude: ok }, "checkout"), "");
-  assert.match(renderReach(reach, "checkout"), /This Client cannot reach OpenAI right now/);
+  assert.deepEqual(blockedAiServices({ claude: ok }), []);
+  assert.deepEqual(blockedAiServices(reach), ["OpenAI"]);
+  const checkout = readFileSync(new URL("./client-checkout.tsx", import.meta.url), "utf8");
+  assert.match(checkout, /blockedServices\.length > 0 && \(\s*<Alert status="warning">/);
 });
 
 test("a Claude refusal and an inconclusive OpenAI check stay distinct in both languages", () => {
@@ -41,7 +43,7 @@ test("a Claude refusal and an inconclusive OpenAI check stay distinct in both la
   assert.match(renderReach(reach, "detail"), /Claude unavailable.*Checked .*OpenAI not checked.*Your account may still be restricted/);
   assert.match(renderReach(reach, "checklist"), /OpenAI not checked.*Buyers will see this result/);
   assert.match(renderReach(reach, "seller"), /Claude unavailable.*Buyers will see this result/);
-  assert.match(renderReach(reach, "checkout"), /cannot reach Claude right now/);
+  assert.deepEqual(blockedAiServices(reach), ["Claude"]);
   const zh = messages["zh-CN"];
   assert.equal(interpolate(zh["clientMarket.ai.ok"], { service: "Claude" }), "Claude 可用");
   assert.equal(interpolate(zh["clientMarket.ai.blocked"], { service: "Claude" }), "Claude 不可用");

@@ -28,6 +28,11 @@ export function hasAiReach(reach?: ClientAiReach) {
   return AI_SERVICES.some(({ key }) => aiResult(reach, key).state !== "unknown");
 }
 
+/** Names of the services this Client is confirmed unable to reach. */
+export function blockedAiServices(reach?: ClientAiReach): string[] {
+  return AI_SERVICES.filter(({ key }) => aiResult(reach, key).state === "blocked").map(({ name }) => name);
+}
+
 export function matchesAiReach(reach: ClientAiReach | undefined, required: readonly Service[]) {
   return required.every(key => aiResult(reach, key).state === "ok");
 }
