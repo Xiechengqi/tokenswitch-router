@@ -90,6 +90,7 @@ export function notificationHref(item: UserNotification): string {
     return walletTopupHref(suggestedTokenTopupUnits(available, perDay), "/token-market/?view=keys");
   }
   if (item.objectKind === "token_key") return `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}`;
+  if (item.objectKind === "token_listing") return `/token-market/?view=selling&share=${encodeURIComponent(item.objectId)}`;
   if (item.eventKind === "market_alert_matched") {
     const market = typeof item.payload.market === "string" ? item.payload.market : "";
     const criteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)

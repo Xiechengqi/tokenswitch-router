@@ -69,6 +69,8 @@ pub(in crate::token_market) struct Load {
     pub share_turn: i64,
     pub pressure: bool,
     pub quality: bool,
+    /// The upstream turned the account away again on its first retry.
+    pub refused: bool,
     pub(super) circuits: [Circuit; 2],
 }
 
@@ -199,6 +201,7 @@ pub(in crate::token_market) fn batch(
                 share_turn: row.get(5)?,
                 pressure,
                 quality: row.get(9)?,
+                refused: circuits[1].failures > 1 && circuits[1].reason == "account_refused",
                 circuits,
             })
         })?

@@ -748,7 +748,10 @@ pub(super) fn finish_tx(
             effect == Effect::Account
         };
         if fail {
-            let n = gate.failures.min(5) as usize;
+            // Nobody tells the Router that a seller signed in again, so a
+            // refused account is tried at least every half hour.
+            let most = if reason == "account_refused" { 2 } else { 5 };
+            let n = gate.failures.min(most) as usize;
             let until = if effect == Effect::Denied {
                 i64::MAX
             } else {

@@ -187,7 +187,7 @@ async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<
     Ok(())
 }
 
-async fn maintain(state: &ServerState) -> Result<()> {
+async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
     // Slow tunnel snapshots must not delay payouts, order timeouts or
     // reminders. No connection guard is held while awaiting a snapshot.
     {
@@ -223,6 +223,7 @@ async fn maintain(state: &ServerState) -> Result<()> {
         if !network.open(&c, &state.store)? {
             return Ok(());
         }
+        listing_notices::ended_tx(&c, &state.store.market_email, ts, ends)?;
         (
             crate::store::matching_shares(&c, None, Some(&state.store.market_email))?,
             supply::products(&c)?,
@@ -231,6 +232,7 @@ async fn maintain(state: &ServerState) -> Result<()> {
     for signal in shares.iter().flat_map(|(_, s)| health_signals(s)) {
         state.metrics.record_account(signal);
     }
+    let mut samples = listing_notices::Samples::default();
     for (supplier, p) in products
         .iter()
         .filter(|p| p.enabled)
@@ -244,7 +246,7 @@ async fn maintain(state: &ServerState) -> Result<()> {
             &shares,
             &p,
             ts,
-            supply::View::Catalog,
+            supply::View::Sample,
         )?;
         // Nobody sells this offer. An empty sample would say nothing more.
         if s.authorized == 0 {
@@ -261,8 +263,12 @@ async fn maintain(state: &ServerState) -> Result<()> {
                 p.api.id()
             ],
         )?;
+        drop(c);
+        samples.merge(s.samples);
     }
-    Ok(())
+    samples
+        .observe(state, network, &shares, &products, ts)
+        .await
 }
 /// The streams of the previous process are gone. Give their buyers the hold
 /// back and free the seller's slots now, not at each order's own deadline.
@@ -301,6 +307,7 @@ pub(crate) fn start(state: ServerState) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut spend_cursor = None;
+        let mut listing_ends = None;
         loop {
             interval.tick().await;
             if let Err(e) = spend_notices(&metrics, &mut spend_cursor).await {
@@ -312,7 +319,7 @@ pub(crate) fn start(state: ServerState) {
             if let Err(e) = metrics.metrics.review_buyers(now()).await {
                 tracing::warn!(error=%e,"market account evidence was not reviewed");
             }
-            if let Err(e) = maintain(&metrics).await {
+            if let Err(e) = maintain(&metrics, &mut listing_ends).await {
                 tracing::error!(error=%e,"token market sampling or review reminder failed");
             }
         }

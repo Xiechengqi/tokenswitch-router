@@ -120,6 +120,7 @@ export function names(w: Words): Record<string, string> {
     suspect: w("结果待观察", "Uncertain outcome"),
     throttled: w("池内模型短休", "Temporary model pause"),
     unknown: w("无法确认执行结果", "Unknown outcome"),
+    account_refused: w("上游拒绝了账号", "Account refused"),
     account_unavailable: w("上游账号不可用", "Account unavailable"),
     model_capacity: w("模型繁忙", "Model busy"),
     model_denied: w("模型不可访问", "Model denied"),

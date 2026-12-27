@@ -1247,9 +1247,21 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
     let refusal = (!gate)
         .then(|| failure::refusal(status, &document, &coded))
         .flatten();
+    // A lost login or a ban needs the seller, a spent quota does not.
+    let refused = refusal
+        .as_ref()
+        .is_some_and(|r| matches!(r.kind, "banned" | "login_lost"));
     let verdict = |effect, reason, retry, after| Verdict {
         refusal: refusal.clone(),
-        ..verdict(effect, reason, retry, after)
+        ..verdict(
+            effect,
+            match reason {
+                "account_unavailable" if refused => "account_refused",
+                _ => reason,
+            },
+            retry,
+            after,
+        )
     };
     if let Some(code) = local.as_deref()
         && let Some((effect, reason)) = failure::local(code)
@@ -1795,6 +1807,18 @@ mod tests {
                 (effect, retry),
                 "{status} {code}"
             );
+        }
+        // Only a lost login or a ban asks the seller to act.
+        for (status, code, reason) in [
+            (401, "", "account_refused"),
+            (401, "tokenswitch_auth_error", "account_refused"),
+            (403, "account_deactivated", "account_refused"),
+            (402, "", "account_unavailable"),
+            (402, "insufficient_quota", "account_unavailable"),
+            (429, "usage_limit_reached", "account_unavailable"),
+        ] {
+            let v = classify(reply(status, code, json!({})), true, true, now() + 2000).await;
+            assert_eq!(v.reason, reason, "{status} {code}");
         }
         let v = classify(
             reply(403, "", json!({"error":{"code":"model_access_denied"}})),

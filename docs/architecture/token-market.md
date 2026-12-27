@@ -64,6 +64,30 @@ Share 所有者须在本站注册并验证邮箱，收款身份与 Share 所有�
 
 检查各 App 的真实绑定和运行计划、供应商与 Share 开关、授权范围、配额、隧道和 65 分钟健康证据。排除 Free Share、开放拼车挂牌、未释放的拼车义务、整机租赁和整租（同账号任一 Share）。Share 市场的每日额度不排除，两边可同时挂售。目录明确拒绝时不派单。新增驱动和新增 API 的透传模型都需要目录证据，自定义来源目录未知时可由 Owner 提供逐模型的人工依据。标准 Responses 保留原有的受限探测逻辑。
 
+### 停止接单与恢复通知
+
+卖家在挂售页查看每个 Share 的接单状态。`GET /v1/token-market/me/supply` 用以下 `reason` 区分平台侧的三种暂停。不会向卖家返回站长填写的备注。
+
+| 原因 | 挂售页说明 |
+| --- | --- |
+| `finance_review` | 平台正在核对账目。页面中性显示，核对完自动恢复，卖家无需操作。 |
+| `usage_rejected` | 上报用量越界，该单未向买家收费。若可核实对应卖家、Share 和订单，`usageRejected` 提供审计时间 `atMs`、模型 `model`、上报输出 `output` 和该单上限 `outputCap`，后两项为十进制字符串。 |
+| `suspended` | 站长手动暂停。`blockScope` 为 `share` 时影响这个 Share，为 `seller` 时影响卖家的全部 Share。旧响应没有范围时只提示已暂停。 |
+
+Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合并已确认挂售的模型，任一模型可接单就不会发停止通知。下表中的“立即”指首次采样发现时入队。
+
+| 等待时间 | 原因 |
+| --- | --- |
+| 立即 | `usage_rejected`、`suspended`、挂售自行失效 `listing_ended`、授权到期 `grant_expired`、时段结束 `schedule_ended` |
+| 连续 5 分钟 | `account_refused`：上游以登录失效或封号连续拒绝两单，或 Client 上报账号认证失败。额度用尽不算 |
+| 连续 10 分钟 | `provider_unavailable`、`model_denied`、`reconfirm`、`no_selected_offer`、`model_mismatch`、`catalog_required`、`binding_missing`、`inactive`、`verification_expired`、`verification_revoked`、`source_mismatch`、`identity_conflict`、`seller_identity`、`upgrade_required`、累计额度用尽的 `grant_limit` |
+| 连续 30 分钟 | 健康检查未通过 `health` |
+| 不通知 | 未挂售、卖家主动下架、离线、平台对账、停市、等待时段、并发已满、冷却、同步、账号额度或周期额度用尽、出租中及免费 Share。离线沿用 Client 通知。 |
+
+首次观察时，仅对最近 24 小时有成功订单或新确认的挂售、已观察到可接单的挂售以及上线后新发生的自动结束事件启用提醒。Router 在 `token_market_audit` 中记录 `listing_state` 变化，计时和通知进度随通知一起提交。通过 `listing_notice_cursor` 接续读取 `listing_ended`，即使 Client 已移除授权也能识别。重启后沿用原进度。
+
+同一次停止发送一条 `token_listing_stopped`。从等待核对或健康检查变成需要卖家处理时最多追加一次。只有已发过停止通知，且至少一个挂售模型重新可接单并保持 10 分钟，才发一次 `token_listing_resumed`；中途并发已满仍算可接单，不足 10 分钟又停止的算同一次停止，不再重复通知。两种通知均可在通知设置中关闭。`account_refused` 要等试用的一单成功才开始算恢复。通知中心、邮件和 Telegram 直达 `/token-market/?view=selling&share=…`。各渠道发送前重新核对当前 Share、原因、范围和状态序号，失效的消息标记过期。
+
 ### 按时段挂售
 
 「挂售」中选择接单时段，确认后与授权一起提交。已挂售的 Share 从「挂售设置」调整。未设置过时段时默认全天。Client Web 可从市场授权行直达绑定站点的对应 Share，该链接不会改变授权。
@@ -223,7 +247,7 @@ Router 发送前复核登录或 Key、买卖双方、商品、授权、余额预
 | 上游明确封号，包括以 400 返回的 Anthropic 停用语句 | 整个账号池 | 与账号失效相同 |
 | 买家参数、内容拒绝、主动停止 | 不惩罚供给 | 按订单终态处理 |
 
-同代失败只计一次。冷却为 1、10、30、60、180、360 分钟，并遵守可信的更晚恢复时间。支持秒数与 HTTP 日期的 `Retry-After`、`resets_at`、`resets_in_seconds`、`details.resetsAt`，单次错误提供的窗口上限为 24 小时。每轮冷却后只放一个真实恢复请求，成功清零，中性结果释放探测名额。重新挂售、重启和迟到成功不重置降级。执行结果未知连续三次或在探测中出现时计一次模型故障。
+同代失败只计一次。冷却为 1、10、30、60、180、360 分钟；上游以登录失效或封号拒绝账号（`account_refused`）时最长 30 分钟，因为卖家重新登录后 Router 收不到信号。两者都遵守可信的更晚恢复时间。支持秒数与 HTTP 日期的 `Retry-After`、`resets_at`、`resets_in_seconds`、`details.resetsAt`，单次错误提供的窗口上限为 24 小时。每轮冷却后只放一个真实恢复请求，成功清零，中性结果释放探测名额。重新挂售、重启和迟到成功不重置降级。执行结果未知连续三次或在探测中出现时计一次模型故障。
 
 ### 运行参数与观测
 

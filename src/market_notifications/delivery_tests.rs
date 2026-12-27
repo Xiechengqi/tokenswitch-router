@@ -147,6 +147,39 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn listing_notices_are_optional_and_only_link_to_the_sellers_share() {
+    for (kind_name, reason) in [
+        ("token_listing_stopped", "usage_rejected"),
+        ("token_listing_resumed", "ready"),
+    ] {
+        let notice = item(
+            kind_name,
+            json!({
+                "notificationObjectId":"s/1", "share":"studio-pro", "reason":reason,
+                "email":"secret@example.org", "note":"private", "href":"https://evil.test"
+            }),
+        );
+        assert!(!kind(kind_name).unwrap().mandatory);
+        assert_eq!(purpose(&notice), Some("token_listing_notice"));
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for body in [&mail, &telegram] {
+            assert!(body.contains("studio-pro"));
+            assert!(body.contains("/token-market/?view=selling&share=s%2F1"));
+        }
+        for body in [&mail, &telegram, &html] {
+            assert!(!body.contains("secret@example.org") && !body.contains("evil.test"));
+        }
+        assert!(html.contains("View listings"));
+        assert!(telegram.contains(if reason == "ready" {
+            "已恢复接单"
+        } else {
+            "该单未向买家收费"
+        }));
+    }
+}
+
+#[test]
 fn client_ai_notice_tracks_one_lease_and_one_confirmed_outage() {
     let conn = crate::test_support::database().unwrap();
     crate::test_support::online_listing(&conn, "host", "owner", "owner@example.org");

@@ -1,5 +1,6 @@
 "use client";
 
+import { lead, supplyState } from "./supply-state";
 import { apiIds, apiNames } from "./endpoints";
 import {
   previewValueQuota,
@@ -19,7 +20,7 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { SellingTabs } from "./orders";
-import { QuotaMeter, RentalStat, StatusChip, type RentalTone } from "@/components/dashboard/share-market/rental-ui";
+import { QuotaMeter, RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { ApiError, getShareUserLimitStatus } from "@/lib/api";
 import {
   formatTokenMillions,
@@ -58,212 +59,6 @@ import {
   type Supply,
   type Words,
 } from "./common";
-
-type State = { tone: RentalTone; label: string; fix?: string };
-
-/** What a Share is doing now and, if the seller can change that, how. */
-export function supplyState(w: Words, reason: string): State {
-  const states: Record<string, State> = {
-    ready: { tone: "ok", label: w("接单中", "Selling") },
-    schedule_waiting: { tone: "idle", label: w("等待时段", "Outside hours") },
-    schedule_ended: {
-      tone: "idle",
-      label: w("时段已结束", "Window ended"),
-      fix: w("请重新设置接单时段或下架。", "Choose new hours or unlist."),
-    },
-    schedule_unconfirmed: {
-      tone: "warn",
-      label: w("时段未确认", "Unconfirmed"),
-      fix: w("新单已暂停，请核对并重新保存挂售设置。", "Orders paused. Review and save the listing again."),
-    },
-    schedule_identity: {
-      tone: "warn",
-      label: w("需确认时段", "Review hours"),
-      fix: w("账号已变更，请重新选择时段。", "The account changed. Choose selling hours again."),
-    },
-    schedule_invalid: {
-      tone: "warn",
-      label: w("时段异常", "Invalid hours"),
-      fix: w("无法读取原时段，已暂停接单。请重新设置。", "Unable to read hours. Orders paused until reset."),
-    },
-    clock_skew: {
-      tone: "warn",
-      label: w("时钟异常", "Clock skew"),
-      fix: w("请联系管理员校准 Router 时间。", "Ask the administrator to sync the Router clock."),
-    },
-    busy: { tone: "info", label: w("并发已满", "Busy") },
-    stopped: { tone: "warn", label: w("已停止接单", "Orders stopped") },
-    syncing: { tone: "info", label: w("同步中", "Syncing") },
-    eligible: { tone: "idle", label: w("未挂售", "Not listed") },
-    listing_ended: {
-      tone: "warn",
-      label: w("挂售已失效", "Listing ended"),
-      fix: w("上游绑定或授权有变动，请重新确认挂售。", "The upstream or grant changed. Confirm the listing again."),
-    },
-    cooldown: { tone: "warn", label: w("冷却中", "Cooling down") },
-    paused: { tone: "idle", label: w("市场暂停", "Market paused") },
-    health: { tone: "info", label: w("健康检查中", "Checking health") },
-    offline: {
-      tone: "danger",
-      label: w("离线", "Offline"),
-      fix: w("启动 Client 后自动恢复接单。", "Selling resumes once the Client is running."),
-    },
-    inactive: {
-      tone: "idle",
-      label: w("未启用", "Inactive"),
-      fix: w("Share 已停用或到期，请先启用。", "Enable or renew the Share first."),
-    },
-    grant_expired: {
-      tone: "warn",
-      label: w("已自动下架", "Ended"),
-      fix: w(
-        "到了设定的下架时间，重新挂售即可继续接单。",
-        "The listing reached its end time. List it again to resume.",
-      ),
-    },
-    grant_limit: {
-      tone: "warn",
-      label: w("挂售额度用完", "Limit used up"),
-      fix: w("提高额度，或等额度周期重置后自动恢复。", "Raise the limit, or wait for its window to reset."),
-    },
-    quota: { tone: "warn", label: w("账号额度用尽", "Account quota used up") },
-    provider_unavailable: {
-      tone: "danger",
-      label: w("供应商不可用", "Provider unavailable"),
-      fix: w("在 Client 中检查供应商账号。", "Check the provider account in the Client."),
-    },
-    model_denied: {
-      tone: "danger",
-      label: w("模型访问受限", "Model denied"),
-      fix: w("上游账号无权使用此模型。", "The upstream account cannot use this model."),
-    },
-    reconfirm: {
-      tone: "warn",
-      label: w("需重新授权", "Consent needed"),
-      fix: w("账号、设备或所有者已变更，确认后恢复接单。", "The account, device or owner changed. Confirm to resume."),
-    },
-    seller_identity: {
-      tone: "danger",
-      label: w("账号信息冲突", "Account conflict"),
-      fix: w(
-        "收款账号与此 Share 的所有者记录不一致，无法结算。请联系平台处理。",
-        "The payout account does not match this Share's owner record, so orders cannot settle. Contact support.",
-      ),
-    },
-    owner_missing: {
-      tone: "danger",
-      label: w("所有者未注册", "Owner not registered"),
-      fix: w("请用 Share 所有者邮箱在本站注册并验证。", "Sign up here and verify the email that owns this Share."),
-    },
-    identity_conflict: {
-      tone: "danger",
-      label: w("上游账号重复", "Duplicate account"),
-      fix: w("同一上游账号被多个 Share 使用，请只保留一个。", "Several Shares use one upstream account. Keep one."),
-    },
-    upgrade_required: {
-      tone: "warn",
-      label: w("请升级 Client", "Upgrade Client"),
-      fix: w("升级到最新版 Client 后即可挂售。", "Install the latest Client to list this Share."),
-    },
-    rental: {
-      tone: "idle",
-      label: w("出租中", "Rented"),
-      fix: w("整租、车位或 Client 租约结束并下架后可接单。", "Available after the rental ends and its listing closes."),
-    },
-    free_share: {
-      tone: "idle",
-      label: w("免费 Share", "Free Share"),
-      fix: w("关闭公开免费后可接单。", "Turn off free access to sell."),
-    },
-    suspended: {
-      tone: "danger",
-      label: w("平台已暂停", "Suspended"),
-      fix: w("请联系平台了解原因。", "Contact support for the reason."),
-    },
-    not_in_catalog: { tone: "idle", label: w("账号不支持", "Not supported") },
-    no_token_receipt: {
-      tone: "warn",
-      label: w("缺少用量回执", "No token receipt"),
-      fix: w(
-        "上游不返回可核对的 Token 用量，暂时无法按量挂售。",
-        "This upstream does not report the token usage needed for metered sales.",
-      ),
-    },
-    market_waiting: {
-      tone: "idle",
-      label: w("无匹配商品", "No matching offer"),
-      fix: w("请核对本站接收的供应商、API 和模型策略。", "Check the published supplier, API and model policies."),
-    },
-    catalog_required: {
-      tone: "warn",
-      label: w("缺少模型支持证据", "Model support unconfirmed"),
-      fix: w(
-        "请在 Client 确认该账号可用的模型，并刷新目录。",
-        "Check the account’s models in the Client and refresh the catalog.",
-      ),
-    },
-    binding_missing: {
-      tone: "warn",
-      label: w("未启用对应 API", "API disabled"),
-      fix: w("请检查供应商和 Share 的 API 开关。", "Check both the provider and Share API switches."),
-    },
-    no_selected_offer: {
-      tone: "warn",
-      label: w("已暂停 · 无匹配商品", "Paused · No matching offer"),
-      fix: w(
-        "原范围暂不可售。可在挂售设置中选择其他商品。",
-        "Your previous selection is unavailable. Choose another offer in listing settings.",
-      ),
-    },
-    verification_required: {
-      tone: "warn",
-      label: w("待核验", "Not verified"),
-      fix: w("自定义来源需由站长核验后才能接单。", "The site owner must verify custom sources before they sell."),
-    },
-    verification_expired: {
-      tone: "warn",
-      label: w("核验已到期", "Review expired"),
-      fix: w("请联系站长重新核验。", "Ask the site owner to verify it again."),
-    },
-    verification_revoked: {
-      tone: "warn",
-      label: w("核验已撤销", "Review revoked"),
-      fix: w("请联系站长了解原因。", "Ask the site owner for the reason."),
-    },
-    source_required: {
-      tone: "warn",
-      label: w("等待来源信息", "Awaiting source"),
-      fix: w("请更新 Client 并同步 Share。", "Update the Client and sync the Share."),
-    },
-    source_mismatch: { tone: "warn", label: w("请核对上游绑定", "Check upstream binding") },
-    model_mismatch: {
-      tone: "idle",
-      label: w("等待匹配模型", "No matching model"),
-      fix: w(
-        "检查固定模型或透传过滤器，挂售时选择匹配的商品。",
-        "Check the fixed model or passthrough filter, then choose matching offers.",
-      ),
-    },
-  };
-  return states[reason] ?? { tone: "idle", label: reason };
-}
-
-/** Shows the best thing any of the Share's models is doing. */
-const ORDER = ["ready", "busy", "syncing", "schedule_waiting", "eligible", "cooldown", "health", "paused"];
-function lead(list: Supply[]) {
-  const rank = (s: Supply) => {
-    const at = ORDER.indexOf(s.reason);
-    return at < 0 ? ORDER.length : at;
-  };
-  const first = [...list].sort((a, b) => Number(!!b.selected) - Number(!!a.selected) || rank(a) - rank(b))[0];
-  const waiting = ["eligible", "market_waiting", "model_mismatch", "binding_missing", "verification_required"];
-  if (first.authorized && !first.selected && waiting.includes(first.reason)) {
-    const ended = first.schedule?.ended;
-    if (ended) return { ...first, reason: ended.reason === "expired" ? "grant_expired" : "listing_ended" };
-    if (first.schedule?.confirmed) return { ...first, reason: "no_selected_offer" };
-  }
-  return first;
-}
 
 function periodNames(w: Words): Record<ShareTokenPeriod, string> {
   return {
@@ -577,6 +372,7 @@ function capacityLabel(w: Words, s: Supply) {
     binding_filtered: w("请检查供应商模型过滤设置", "Check the provider model filter"),
     supply_unreachable: w("Client 暂时无法连接", "Client unreachable"),
     model_capacity: w("上游模型繁忙", "Upstream model busy"),
+    account_refused: w("上游拒绝了这个账号", "Upstream refused the account"),
     account_unavailable: w("上游账号暂不可用", "Upstream account unavailable"),
   };
   return s.capacityReason && causes[s.capacityReason];
@@ -659,6 +455,17 @@ const mustRenew = (s: Supply) =>
 /** What this Share can sell now, at a price the seller has seen. */
 const offersOf = (list: Supply[]) => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote);
 
+function UsageEvidence({ s }: { s: Supply }) {
+  const w = useWords();
+  const usage = s.usageRejected;
+  if (s.reason !== "usage_rejected" || !usage) return null;
+  return (
+    <span className="block break-words tabular-nums">
+      {date(usage.atMs)} · {usage.model} · {w("上报输出", "Reported output")} {BigInt(usage.output).toLocaleString()} · {w("该单上限", "Order limit")} {BigInt(usage.outputCap).toLocaleString()} tokens
+    </span>
+  );
+}
+
 function ListedRow({
   list,
   totals,
@@ -681,7 +488,7 @@ function ListedRow({
   const [open, toggle] = React.useReducer((v) => !v, false);
   const id = React.useId();
   const s = lead(list);
-  const state = supplyState(w, s.reason);
+  const state = supplyState(w, s.reason, s);
   const syncing = s.reason === "syncing" || !!s.stopped;
   const disputed = totals ? sum(totals, "disputedUnits") : 0n;
   const requests = totals?.reduce((n, t) => n + t.todayRequests, 0);
@@ -704,7 +511,7 @@ function ListedRow({
       : s.syncState === "failed"
         ? w("移除授权失败，系统将继续重试。", "Removal failed. Retrying automatically.")
         : w("已停止新单，正在同步移除授权。", "New orders stopped. Removing the grant.")
-    : s.cooldownUntil && list.length === 1
+    : s.reason === "cooldown" && s.cooldownUntil && list.length === 1
       ? w("最早重新检查 ", "Next check from ") + date(s.cooldownUntil)
       : state.fix;
   const endText = !ends
@@ -786,7 +593,10 @@ function ListedRow({
           {ends ? <span className="truncate text-slate-600">{date(ends)}</span> : null}
         </div>
         {hint ? (
-          <p className="text-xs leading-5 text-amber-800 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1">{hint}</p>
+          <p className={`break-words text-xs leading-5 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1 ${stuck ? "text-amber-800" : "text-slate-600"}`}>
+            {hint}
+            <UsageEvidence s={s} />
+          </p>
         ) : null}
         <div
           className={
@@ -929,6 +739,7 @@ function EligibleRow({ list, busy, edit }: { list: Supply[]; busy: boolean; edit
         <p className={"flex min-w-0 " + muted}>
           <ModelLine list={list.filter((x) => x.available)} />
         </p>
+        {s.schedule?.ended && <p className={muted}>{supplyState(w, lead(list).reason).fix}</p>}
       </div>
       <Button
         className="h-9 shrink-0"
@@ -1046,7 +857,7 @@ export function Selling({
   const mine = all.filter(isListed);
   const stuck = mine.filter((g) => {
     const s = lead(g);
-    return s.reason !== "model_mismatch" && !!supplyState(w, s.reason).fix;
+    return !["model_mismatch", "finance_review", "health"].includes(s.reason) && !!supplyState(w, s.reason, s).fix;
   });
   const healthy = mine.filter((g) => !stuck.includes(g));
   const rest = all.filter((g) => !isListed(g));
@@ -1293,13 +1104,13 @@ export function Selling({
           <ul className={rowsBox + "border-slate-300"}>
             {blocked.map((list) => {
               const s = lead(list);
-              const state = supplyState(w, s.reason);
+              const state = supplyState(w, s.reason, s);
               return (
                 <li key={s.shareId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
                   <ShareName s={s} />
                   <StatusChip tone={state.tone}>{state.label}</StatusChip>
                   {state.fix ? (
-                    <span className="min-w-0 basis-full text-xs text-slate-600 sm:basis-auto">{state.fix}</span>
+                    <span className="min-w-0 basis-full text-xs text-slate-600 sm:basis-auto">{state.fix}<UsageEvidence s={s} /></span>
                   ) : null}
                 </li>
               );
@@ -1501,6 +1312,12 @@ function Limits({
         </p>
       ) : (
         <>
+          {["finance_review", "usage_rejected", "suspended"].includes(s.reason) && (
+            <Alert status={s.reason === "finance_review" ? "default" : "warning"}>
+              {supplyState(w, s.reason, s).fix}
+              <UsageEvidence s={s} />
+            </Alert>
+          )}
           {s.needsConsent ? (
             <label className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-900">
               <input type="checkbox" checked={confirmed} onChange={(e) => confirm(e.target.checked)} className="mt-1" />

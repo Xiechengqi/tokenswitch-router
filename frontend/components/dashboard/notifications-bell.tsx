@@ -10,6 +10,7 @@ import { getNotifications, markNotificationRead, notificationKindKey, notificati
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText } from "@/components/market/alerts/messages";
+import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
@@ -224,6 +225,12 @@ export function NotificationsBell() {
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {item.objectKind === "token_listing" ? (
+                  <p className="mt-1 break-words text-xs leading-5 text-slate-600">
+                    {typeof item.payload.share === "string" && <span className="font-medium">{item.payload.share} · </span>}
+                    {listingMessage(alertWords, item.payload.reason, item.payload.allShares === true)}
+                  </p>
+                ) : null}
                 {item.objectKind === "token_key" && typeof item.payload.label === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {item.payload.label}

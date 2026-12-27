@@ -52,7 +52,7 @@ import {
   type RouteItem,
   type RoutePage,
 } from "./route-model";
-import { supplyState } from "./selling";
+import { supplyState } from "./supply-state";
 
 type Labels = Record<string, string>;
 const RANGES = ["quarter", "day", "week"] as const;
@@ -99,7 +99,7 @@ function stateText(w: Words, labels: Labels, c: Candidate, now: number): { tone:
     case "tried":
       return { tone: "idle", text: w("本单已试过", "Already tried") };
     case "blocked":
-      return { tone: "danger", text: w("平台已暂停", "Suspended") };
+      return { tone: "danger", text: w("此 Share 已屏蔽该买家", "Buyer blocked on this Share") };
     case "seller":
       return { tone: "danger", text: w("卖家资格未通过", "Seller not eligible") };
     default: {
@@ -432,7 +432,7 @@ function Row({
       price: w("超出限价", "Over the price cap"),
       tried: w("已试过", "Already tried"),
       reach: w("用户账号数已达上限", "Buyer's account limit"),
-      blocked: w("平台已暂停", "Suspended"),
+      blocked: w("此 Share 已屏蔽该买家", "Buyer blocked on this Share"),
       seller: w("卖家资格未通过", "Seller not eligible"),
       ready: w("可用", "Ready"),
     };

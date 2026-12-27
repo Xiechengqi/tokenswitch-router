@@ -169,6 +169,29 @@ fn quota_pause(q: &crate::models::ShareUpstreamQuota, model: &str, now: i64) -> 
         .max()
 }
 
+/// Why the upstream account itself cannot serve now. `resting`: it is out of
+/// quota with a known reset time, which the scheduler handles as a cooldown.
+fn account_issue(
+    v: &crate::models::ShareAppProvider,
+    expired: bool,
+    resting: bool,
+) -> Option<&'static str> {
+    // The Client reports the refusal minutes after the first refused order.
+    // Both use one reason, or a queued notice would look outdated.
+    if crate::share_market::provider_auth_failed(v.health.as_ref()) {
+        Some("account_refused")
+    } else if expired {
+        Some("provider_unavailable")
+    } else if resting {
+        None
+    } else if v.quota_blocked == Some(true) {
+        // It comes back by itself: never tell the seller to sign in again.
+        Some("quota")
+    } else {
+        (v.available == Some(false)).then_some("provider_unavailable")
+    }
+}
+
 fn healthy(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<bool> {
     let id = &s.share_id;
     let canonical =
@@ -383,6 +406,7 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Projection {
     pub offers: Vec<Offer>,
+    pub samples: Vec<(String, &'static str)>,
     /// Listed Shares that cannot take this request at all.
     pub excluded: Vec<Candidate>,
     pub requires_receipt: bool,
@@ -403,6 +427,7 @@ fn pool_limit(n: i64) -> i64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
     Catalog,
+    Sample,
     Manage,
     Dispatch,
 }
@@ -417,6 +442,95 @@ pub(super) fn seller_finance_ready(c: &Connection, seller: &str) -> Result<bool>
         Err(e) if is_finance_hold(&e) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Never pass a free-form operator note through to a seller or route trace.
+pub(super) enum Pause {
+    Finance,
+    Seller,
+    Share,
+    Usage(String),
+}
+
+impl Pause {
+    pub(super) fn reason(&self) -> &'static str {
+        match self {
+            Self::Finance => "finance_review",
+            Self::Usage(_) => "usage_rejected",
+            Self::Seller | Self::Share => "suspended",
+        }
+    }
+
+    pub(super) fn scope(&self) -> &'static str {
+        if matches!(self, Self::Seller) {
+            "seller"
+        } else {
+            "share"
+        }
+    }
+
+    pub(super) fn evidence(
+        &self,
+        c: &Connection,
+        share: &str,
+        seller: &str,
+    ) -> Result<Option<Value>> {
+        let Self::Usage(order) = self else {
+            return Ok(None);
+        };
+        let row = c
+            .query_row(
+                "SELECT a.created_ms,o.model,a.details_json FROM token_market_audit a
+             JOIN token_market_orders o ON o.id=a.subject
+             WHERE a.subject=?1 AND a.action='usage_rejected' AND o.share_id=?2 AND o.seller=?3
+             ORDER BY a.seq DESC LIMIT 1",
+                params![order, share, seller],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(at, model, raw)| {
+            let detail = serde_json::from_str::<Value>(&raw).ok()?;
+            if detail["shareId"] != share {
+                return None;
+            }
+            Some(json!({"atMs":at, "model":model,
+                "output":detail["usage"]["output"].as_u64()?.to_string(),
+                "outputCap":detail["outputCap"].as_u64()?.to_string()}))
+        }))
+    }
+}
+
+pub(super) fn pause(
+    c: &Connection,
+    seller: &str,
+    share: &str,
+    finance_ready: bool,
+) -> Result<Option<Pause>> {
+    if !finance_ready {
+        return Ok(Some(Pause::Finance));
+    }
+    Ok(c.query_row(
+        "SELECT kind,reason FROM token_market_blocks WHERE (kind='seller' AND subject=?1)
+         OR (kind='share' AND subject=?2) ORDER BY kind LIMIT 1",
+        params![seller, share],
+        |r| {
+            Ok(if r.get::<_, String>(0)? == "seller" {
+                Pause::Seller
+            } else {
+                r.get::<_, String>(1)?
+                    .strip_prefix("usage_out_of_range:")
+                    .filter(|id| !id.is_empty())
+                    .map_or(Pause::Share, |id| Pause::Usage(id.to_owned()))
+            })
+        },
+    )
+    .optional()?)
 }
 
 pub(super) fn evaluate(
@@ -554,6 +668,8 @@ pub(super) fn evaluate(
             && admission::issue(s, market, now).is_none()
             && !matches!(known, Some((false, _)));
         let mut candidate = None;
+        let mut block_scope = None;
+        let mut rejected = None;
         let mut check = || -> Result<&'static str> {
             if stopped {
                 return Ok("stopped");
@@ -615,12 +731,8 @@ pub(super) fn evaluate(
             {
                 deadline = deadline.min(t)
             }
-            if deadline <= now
-                || (quota_until.is_none()
-                    && (v.quota_blocked == Some(true) || v.available == Some(false)))
-                || crate::share_market::provider_auth_failed(v.health.as_ref())
-            {
-                return Ok("provider_unavailable");
+            if let Some(reason) = account_issue(v, deadline <= now, quota_until.is_some()) {
+                return Ok(reason);
             }
             let Some(owner) = s.owner_email.as_deref() else {
                 return Ok("owner_missing");
@@ -643,16 +755,18 @@ pub(super) fn evaluate(
             if !identities[&seller] {
                 return Ok("seller_identity");
             }
-            if review {
-                if !finance.contains_key(&seller) {
-                    finance.insert(seller.clone(), seller_finance_ready(c, &seller)?);
-                }
-                if !finance[&seller] {
-                    return Ok("suspended");
-                }
+            if review && !finance.contains_key(&seller) {
+                finance.insert(seller.clone(), seller_finance_ready(c, &seller)?);
             }
-            if c.query_row("SELECT EXISTS(SELECT 1 FROM token_market_blocks WHERE (kind='seller' AND subject=?1) OR (kind='share' AND subject=?2))",
-                params![seller,id],|r|r.get::<_,bool>(0))?{return Ok("suspended")}
+            if let Some(block) = pause(c, &seller, id, !review || finance[&seller])? {
+                if matches!(block, Pause::Seller | Pause::Share) {
+                    block_scope = Some(block.scope());
+                }
+                if details {
+                    rejected = block.evidence(c, id, &seller)?;
+                }
+                return Ok(block.reason());
+            }
             if c.query_row("SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=?1 AND status='active' AND deleted_at IS NULL)
               OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=?1 AND status NOT IN ('released','grant_failed'))
               OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?2 AND released_at IS NULL)",params![id,installation],|r|r.get::<_,bool>(0))?
@@ -740,10 +854,11 @@ pub(super) fn evaluate(
                 "offline"
                 | "health"
                 | "provider_unavailable"
+                | "account_refused"
                 | "quota"
                 | "grant_limit"
                 | "cooldown",
-                Some(r @ ("schedule_waiting" | "schedule_ended")),
+                Some(r @ ("schedule_waiting" | "schedule_ended" | "grant_expired")),
             ) => r,
             _ => reason,
         };
@@ -761,7 +876,8 @@ pub(super) fn evaluate(
                 | "grant_expired"
                 | "schedule_waiting"
                 | "schedule_ended"
-                | "provider_unavailable" => Some("temporary"),
+                | "provider_unavailable"
+                | "account_refused" => Some("temporary"),
                 _ => None,
             };
             if let Some(k) = why {
@@ -782,6 +898,8 @@ pub(super) fn evaluate(
             }
             out.requires_receipt |= requires_receipt;
             out.offers.push(offer);
+        } else if view == View::Sample && selected {
+            out.samples.push((id.clone(), reason));
         } else if view == View::Dispatch && selected {
             out.excluded.push(Candidate::excluded(
                 id,
@@ -808,6 +926,7 @@ pub(super) fn evaluate(
                 .transpose()?;
             out.rows.push(json!({"periods":s.supported_user_token_periods,"eligible":can_sell && quote.is_some(),"api":p.api,"supplier":route,"selected":selected,"follow":follow,"quote":quote,"coefficientPpm":route.and_then(|r|p.coefficient(r)),"matched":matched,"policyMatch":policy_match,"shareId":id,"name":s.share_name,"subdomain":s.subdomain,"model":p.model,
                 "providerType":route,"verification":source.badge(now),"authorized":opt_in,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),"reason":reason,"available":can_sell,
+                "blockScope":block_scope,"usageRejected":rejected,
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),"syncState":stop.as_ref().map(|s|if s.1=="removed" && opt_in && !syncing {"changed"}else{s.1.as_str()}),
                 "capacityReason":capacity_reason,"resetMs":reset_ms,"cooldownUntil":(until>0&&until<i64::MAX).then_some(until),"defaultExpiresAt":deadline,"shareExpiresAt":date(&s.expires_at),
                 "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision),
@@ -821,6 +940,8 @@ pub(super) fn evaluate(
     for (i, (offer, load)) in out.offers.iter().zip(loads).enumerate() {
         let reason = if load.until == i64::MAX {
             "model_denied"
+        } else if load.refused && load.until > 0 {
+            "account_refused"
         } else if load.until > 0 {
             "cooldown"
         } else if load.busy {
@@ -830,10 +951,19 @@ pub(super) fn evaluate(
             pools.insert(&offer.pool);
             "ready"
         };
+        if view == View::Sample {
+            // Open for one trial order. That is not yet a recovery.
+            let trial = load.refused && reason == "ready";
+            out.samples
+                .push((offer.share.clone(), if trial { "cooldown" } else { reason }));
+        }
         if details {
             let row = &mut out.rows[positions[i]];
             row["reason"] = json!(reason);
-            if matches!(reason, "cooldown" | "busy" | "model_denied") {
+            if matches!(
+                reason,
+                "cooldown" | "busy" | "model_denied" | "account_refused"
+            ) {
                 *out.blocked.entry("temporary").or_default() += 1;
             }
             row["capacityReason"] = json!(load.reason);
@@ -876,6 +1006,37 @@ pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spent_quota_is_not_a_broken_account() {
+        let account = |state: Value| {
+            let mut v = json!({"id":"p","name":"p","app":"codex"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(state.as_object().unwrap().clone());
+            serde_json::from_value::<crate::models::ShareAppProvider>(v).unwrap()
+        };
+        let spent = account(json!({"quotaBlocked":true,"available":false}));
+        assert_eq!(account_issue(&spent, false, false), Some("quota"));
+        assert_eq!(account_issue(&spent, false, true), None);
+        let down = account(json!({"available":false}));
+        assert_eq!(
+            account_issue(&down, false, false),
+            Some("provider_unavailable")
+        );
+        let refused = account(
+            json!({"quotaBlocked":true,"health":{"healthy":false,"requests":1,"successes":0,"failures":1,"lastStatusCode":401}}),
+        );
+        assert_eq!(
+            account_issue(&refused, false, true),
+            Some("account_refused")
+        );
+        assert_eq!(account_issue(&account(json!({})), false, false), None);
+        assert_eq!(
+            account_issue(&account(json!({})), true, false),
+            Some("provider_unavailable")
+        );
+    }
 
     #[test]
     fn only_recent_scoped_quota_evidence_can_pause_a_model() {

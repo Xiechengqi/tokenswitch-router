@@ -2,12 +2,27 @@
 //! remain facts; stale requests for action must never be resurrected by mail.
 use super::*;
 
+pub(super) async fn listing_live(state: &ServerState, item: &Claimed) -> Result<bool, AppError> {
+    if !item.event_kind.starts_with("token_listing_") {
+        return Ok(true);
+    }
+    crate::token_market::listing_notices::live(state, &item.recipient_user_id, &item.payload).await
+}
+
 pub(super) fn notice_current_tx(
     conn: &Connection,
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
     let field = |key: &str| item.payload.get(key).and_then(Value::as_str);
+    if item.event_kind.starts_with("token_listing_") {
+        return crate::token_market::listing_notices::current_tx(
+            conn,
+            &item.recipient_user_id,
+            &item.event_kind,
+            &item.payload,
+        );
+    }
     if item.event_kind.starts_with("token_balance_") {
         let at = DateTime::parse_from_rfc3339(time)
             .map_err(|_| AppError::Internal("invalid token balance notice time".into()))?;

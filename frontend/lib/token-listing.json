@@ -1,0 +1,102 @@
+{
+  "ready": {
+    "zh": "现在至少有一个挂售模型可以接单。你可以在挂售页查看各模型的状态。",
+    "en": "At least one listed model can take orders again. Open your listings to check each model."
+  },
+  "finance_review": {
+    "zh": "平台正在核对账目，核对完自动恢复接单，你不用操作。",
+    "en": "The platform is checking its accounts. Orders resume automatically after the review. No action is needed."
+  },
+  "suspended": {
+    "zh": "站长已暂停这个 Share。平台核对后会恢复接单并通知你。",
+    "en": "The site owner paused this Share. The platform will resume orders after review and notify you."
+  },
+  "suspended_seller": {
+    "zh": "站长已暂停你的全部 Share。平台核对后会恢复接单并通知你。",
+    "en": "The site owner paused all your Shares. The platform will resume orders after review and notify you."
+  },
+  "usage_rejected": {
+    "zh": "一次请求上报的用量超出上限，该单未向买家收费。平台核对后会恢复接单并通知你。",
+    "en": "One request reported usage above its limit. The buyer was not charged for that order. The platform will resume orders after review and notify you."
+  },
+  "listing_ended": {
+    "zh": "设备、账号、绑定或授权发生变化，挂售已结束。请重新确认挂售。",
+    "en": "A device, account, binding or grant changed and the listing ended. Confirm the listing again."
+  },
+  "grant_expired": {
+    "zh": "到了设定的下架时间，重新挂售即可继续接单。",
+    "en": "The listing reached its end time. List it again to resume."
+  },
+  "schedule_ended": {
+    "zh": "接单时段已结束。请重新设置接单时段或下架。",
+    "en": "Your selling window ended. Choose new hours or unlist."
+  },
+  "account_refused": {
+    "zh": "上游拒绝了这个账号，通常是登录已失效。请在 Client 里重新登录，之后最迟约半小时会重新尝试接单。",
+    "en": "The upstream refused this account, usually because its sign-in expired. Sign in again in the Client. Orders are tried again within about half an hour."
+  },
+  "provider_unavailable": {
+    "zh": "上游账号不可用。请在 Client 里检查账号，登录失效时重新登录，可用后自动恢复接单。",
+    "en": "The upstream account is unavailable. Check it in the Client and sign in again if needed. Orders resume automatically when it is available."
+  },
+  "model_denied": {
+    "zh": "上游账号无权使用挂售的模型。请在 Client 里检查模型权限或改选可用的模型。",
+    "en": "The upstream account cannot use the listed models. Check model access in the Client or select available models."
+  },
+  "reconfirm": {
+    "zh": "账号、设备或授权已变更。请重新确认挂售以恢复接单。",
+    "en": "The account, device or grant changed. Confirm the listing again to resume."
+  },
+  "no_selected_offer": {
+    "zh": "原挂售范围已无可售商品。请在挂售设置中选择其他商品。",
+    "en": "None of your selected offers are available. Choose other offers in listing settings."
+  },
+  "model_mismatch": {
+    "zh": "没有匹配的模型。请检查固定模型或透传过滤器，挂售时选择匹配的商品。",
+    "en": "No model matches. Check the fixed model or passthrough filter, then choose matching offers."
+  },
+  "catalog_required": {
+    "zh": "缺少模型支持证据。请在 Client 确认该账号可用的模型，并刷新目录。",
+    "en": "Model support is unconfirmed. Check the account’s models in the Client and refresh the catalog."
+  },
+  "binding_missing": {
+    "zh": "未启用对应 API。请检查供应商和 Share 的 API 开关。",
+    "en": "The required API is disabled. Check both the provider and Share API switches."
+  },
+  "inactive": {
+    "zh": "Share 已停用或到期，请先启用或续期。",
+    "en": "The Share is inactive or expired. Enable or renew it first."
+  },
+  "verification_expired": {
+    "zh": "来源核验已到期。请重新申请核验或选择已核验的来源。",
+    "en": "Source verification expired. Request a new review or choose a verified source."
+  },
+  "verification_revoked": {
+    "zh": "来源核验已撤销。请检查上游绑定并改用已核验的来源。",
+    "en": "Source verification was revoked. Check the upstream binding and use a verified source."
+  },
+  "source_mismatch": {
+    "zh": "上游绑定与挂售记录不符。请在 Client 里核对绑定并重新确认挂售。",
+    "en": "The upstream binding changed. Check it in the Client and confirm the listing again."
+  },
+  "identity_conflict": {
+    "zh": "同一上游账号被多个 Share 使用，请只保留一个。",
+    "en": "Several Shares use one upstream account. Keep only one."
+  },
+  "seller_identity": {
+    "zh": "收款账号与 Share 所有者记录不一致，无法结算。请核对收款账号和所有者信息。",
+    "en": "The payout account does not match the Share owner. Check both records so payments can settle."
+  },
+  "upgrade_required": {
+    "zh": "Client 版本过旧。请升级到最新版并同步 Share。",
+    "en": "The Client is out of date. Upgrade to the latest version and sync the Share."
+  },
+  "grant_limit": {
+    "zh": "累计挂售额度已用完。请在挂售设置中提高额度。",
+    "en": "The lifetime listing limit is used up. Raise it in listing settings."
+  },
+  "health": {
+    "zh": "Share 尚未通过健康检查。请检查 Client 和上游服务，通过检查后自动恢复。",
+    "en": "This Share has not passed its health checks. Check the Client and upstream service. Orders resume automatically when checks pass."
+  }
+}

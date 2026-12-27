@@ -313,6 +313,38 @@ fn independent_pool_fairness_and_probe_generations() {
 }
 
 #[test]
+fn a_refused_account_is_retried_within_half_an_hour_until_an_order_succeeds() {
+    let c = memory(300);
+    let t = terms(&c);
+    let one = [offer("0", "a")];
+    let mut at = T;
+    let mut turn = |why: Option<&'static str>, rest: i64| {
+        let a = start(&c, &t, &one, at).unwrap();
+        atomic(&c, |c| {
+            let (effect, reason, http) = match why {
+                Some(why) => (Effect::Account, why, 401),
+                None => (Effect::Success, "success", 200),
+            };
+            finish_tx(c, &a.id, effect, reason, Some(http), 0, at)?;
+            settle_tx(c, &a.order, Outcome::Failed("failure"), at)
+        })
+        .unwrap();
+        let load = load(&c, &one[0], MODEL, at).unwrap();
+        assert_eq!(load.until, if rest > 0 { at + rest * 60_000 } else { 0 });
+        at += rest * 60_000 + 1;
+        load.refused
+    };
+    // One refusal may be a glitch.
+    assert!(!turn(Some("account_refused"), 1));
+    for rest in [10, 30, 30, 30] {
+        assert!(turn(Some("account_refused"), rest));
+    }
+    assert!(!turn(None, 0));
+    assert!(!turn(Some("account_unavailable"), 1));
+    assert!(!turn(Some("account_unavailable"), 10));
+}
+
+#[test]
 fn same_binding_exact_model_and_passthrough_filters() {
     use crate::models::{ShareAppProvider, ShareProviderModelPolicy::*};
     use crate::request_model_filter::{FilterMode::*, RequestModelFilter};
@@ -687,6 +719,16 @@ fn impossible_usage_costs_nothing_and_stops_the_share() {
             ("interrupted".into(), "usage_out_of_range".into())
         );
         assert!(verified_tx(&c, &a.order).unwrap());
+        let block = supply::pause(&c, "s", &share, true).unwrap().unwrap();
+        assert_eq!(block.reason(), "usage_rejected");
+        assert_eq!(
+            block.evidence(&c, &share, "s").unwrap(),
+            Some(json!({
+                "atMs": T + 1, "model": MODEL, "output": usage.output.to_string(),
+                "outputCap": BOUNDS.output_cap.to_string()
+            }))
+        );
+        assert!(block.evidence(&c, &share, "other").unwrap().is_none());
         for sql in [
             "SELECT count(*) FROM token_market_blocks WHERE kind='share' AND subject=?1",
             "SELECT count(*) FROM token_market_audit WHERE action='usage_rejected'

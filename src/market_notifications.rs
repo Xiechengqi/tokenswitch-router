@@ -421,6 +421,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "收入已解冻",
     },
     NotificationKind {
+        kind: "token_listing_stopped",
+        mandatory: false,
+        subject_en: "Your Share stopped taking Token Market orders",
+        subject_zh: "你的 Share 已停止接单",
+    },
+    NotificationKind {
+        kind: "token_listing_resumed",
+        mandatory: false,
+        subject_en: "Your Share is taking Token Market orders again",
+        subject_zh: "你的 Share 已恢复接单",
+    },
+    NotificationKind {
         kind: "token_balance_low",
         mandatory: false,
         subject_en: "Token Market balance is running low",
@@ -926,6 +938,18 @@ fn amount_text(payload: &Value) -> Option<String> {
     email::amount(payload)
 }
 
+fn listing_copy(p: &Value, language: &str) -> &'static str {
+    static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../frontend/lib/token-listing.json"))
+            .expect("listing copy")
+    });
+    let reason = match p["reason"].as_str() {
+        Some("suspended") if p["allShares"] == true => "suspended_seller",
+        other => other.unwrap_or_default(),
+    };
+    COPY[reason][language].as_str().unwrap_or_default()
+}
+
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
@@ -943,6 +967,16 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if item.event_kind.starts_with("token_listing_") {
+        let label = item.payload["share"].as_str().unwrap_or("Share");
+        let zh = listing_copy(&item.payload, "zh");
+        let en = listing_copy(&item.payload, "en");
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!("{label} · {subject_zh}。{zh}\n{label} · {subject_en}. {en}\n\n{link}"),
+        );
+    }
     if item.event_kind == "client_ai_unreachable" {
         let label = item.payload["clientLabel"].as_str().unwrap_or("Client");
         let services = item.payload["services"].as_str().unwrap_or_default();

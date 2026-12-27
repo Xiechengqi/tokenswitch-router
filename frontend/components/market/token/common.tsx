@@ -125,6 +125,8 @@ export type Supply = {
   authorized: boolean;
   needsConsent?: boolean;
   reason: string;
+  blockScope?: "seller" | "share" | null;
+  usageRejected?: { atMs: number; model: string; output: string; outputCap: string } | null;
   available: boolean;
   defaultExpiresAt: number;
   shareExpiresAt?: number | null;

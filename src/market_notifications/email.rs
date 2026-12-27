@@ -4,7 +4,7 @@
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
 //! pre-emit critique: P5 H5 E4 S5 R5 V4
 use super::{AppError, Connection, OptionalExtension, db_error, params};
-use super::{Claimed, escape_html};
+use super::{Claimed, escape_html, kind, listing_copy};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use serde_json::json;
@@ -102,6 +102,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind.starts_with("token_listing_") {
+        url.set_path("/token-market/");
+        url.query_pairs_mut()
+            .append_pair("view", "selling")
+            .append_pair("share", field(&item.payload, "notificationObjectId")?);
+        return Some(url.to_string());
+    }
     if item.event_kind == "client_ai_unreachable" {
         url.set_path("/client-market/");
         url.query_pairs_mut()
@@ -302,6 +309,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let (title, intro) = match item.event_kind.as_str() {
+        "token_listing_stopped" | "token_listing_resumed" => (
+            kind(&item.event_kind).unwrap().subject_en,
+            listing_copy(p, "en"),
+        ),
         "client_ai_unreachable" => (
             "Your rented Client cannot reach an AI service",
             "The service rejected two consecutive checks from this Client. Open Manage rental to see the latest results. These checks do not use your account.",
@@ -623,6 +634,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         ),
     };
     let mut rows: Vec<(&str, String)> = Vec::new();
+    if item.event_kind.starts_with("token_listing_")
+        && let Some(share) = field(p, "share").filter(|s| !s.contains('@'))
+    {
+        rows.push(("Share", share.into()));
+    }
     if item.event_kind == "client_ai_unreachable" {
         for (key, label) in [("clientLabel", "Client"), ("services", "Unavailable")] {
             if let Some(value) = field(p, key) {
@@ -934,6 +950,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let url = destination(item, dashboard);
     let cta = if item.event_kind.starts_with("market_access_") {
         "View request"
+    } else if item.event_kind.starts_with("token_listing_") {
+        "View listings"
     } else if item.event_kind.starts_with("token_key_limit_") {
         "Review key"
     } else if item.event_kind.starts_with("token_balance_") {

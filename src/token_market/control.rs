@@ -1029,7 +1029,7 @@ fn ledger_tx(
     }
     if admin {
         data["events"]=json!(list(c,"SELECT json_object('at',created_ms,'actor',actor,'action',action,'subject',subject,'details',json(details_json))
-            FROM token_market_audit WHERE action!='settle' AND action!='credited' ORDER BY seq DESC LIMIT 50",[])?);
+            FROM token_market_audit WHERE action NOT IN ('settle','credited','listing_state','listing_notice_cursor') ORDER BY seq DESC LIMIT 50",[])?);
         data["blocks"] = json!(list(
             c,
             "SELECT json_object('kind',kind,'subject',subject,'reason',reason) FROM token_market_blocks",

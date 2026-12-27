@@ -25,6 +25,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "client_ai_unreachable" => Some("client_ai_unreachable"),
+        "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
         "token_key_limit_low" | "token_key_limit_used" => Some("token_key_notice"),
         "market_alert_matched" => Some("market_alert"),
@@ -341,10 +342,14 @@ pub(super) async fn deliver(
         return Ok("suppressed".into());
     };
     let (recipient, content) = {
+        let live = policy::listing_live(state, item)
+            .await
+            .map_err(|e| failure(&e.to_string(), true, None))?;
         let conn = state.store.conn.lock().await;
         let time = crate::market_wallet::now();
-        if !super::notice_current_tx(&conn, item, &time)
-            .map_err(|e| failure(&e.to_string(), true, None))?
+        if !live
+            || !super::notice_current_tx(&conn, item, &time)
+                .map_err(|e| failure(&e.to_string(), true, None))?
         {
             if let Some(lease) = super::policy::suppress_obsolete_deliveries_tx(&conn, item, &time)
                 .map_err(|e| failure(&e.to_string(), true, None))?
@@ -453,11 +458,12 @@ pub(super) async fn deliver(
     let mut retry: Option<DeliveryFailure> = None;
     for (channel, envelope, ready, credential) in channels {
         let prepared = {
+            let live = policy::listing_live(state, item).await;
             let conn = state.store.conn.lock().await;
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
-            match super::notice_current_tx(&conn, item, &time) {
+            match live.and_then(|ok| Ok(ok && super::notice_current_tx(&conn, item, &time)?)) {
                 Err(e) => Err(e),
                 Ok(false) => super::policy::suppress_obsolete_deliveries_tx(&conn, item, &time)
                     .map(|lease| {
