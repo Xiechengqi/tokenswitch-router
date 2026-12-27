@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n";
-import { notificationFeed, notificationHref, notificationKindKey, type UserNotification } from "./user-notifications";
+import { notificationFeed, notificationHref, notificationKindKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
@@ -39,6 +39,77 @@ test("notification center labels cover every category and known new kind in both
     assert.ok(messages["zh-CN"][key]);
   }
   assert.equal(notificationKindKey("future_kind"), "notificationCenter.other");
+});
+
+const voucher = { quantity: 2, faceMinor: 1000, payMinor: 7200, currency: "CNY",
+  dueAt: "2026-12-27T16:30:00Z", deliveredBy: "seller", note: "PRIVATE", instructions: "PRIVATE" };
+
+test("voucher notices tell each party and the handler what happened in both languages", () => {
+  for (const [action, roles, zh, en] of [
+    ["ordered", "seller", "有人下单了", "New voucher order"],
+    ["paid", "seller", "买家已付款，请核对后交卡", "Buyer says it is paid: check and deliver"],
+    ["reminder", "seller", "还没交卡", "Still waiting for your cards"],
+    ["delivered", "buyer", "卡密已到，去兑换", "Your vouchers have arrived"],
+    ["delivered", "seller", "已交卡", "You delivered the vouchers"],
+    ["cancelled", "seller", "买家取消了订单", "Buyer cancelled the order"],
+    ["expired", "buyer seller", "订单超时未付款", "Voucher order expired unpaid"],
+    ["disputed", "buyer seller", "订单已发起争议", "Voucher dispute opened"],
+    ["disputed", "handler", "卡密订单有新争议", "New voucher dispute"],
+    ["escalated", "buyer seller", "逾期未交卡，已转入争议", "Overdue delivery escalated"],
+    ["escalated", "handler", "逾期未交卡，争议待处理", "Overdue voucher delivery needs review"],
+    ["late", "seller", "买家报告了迟到付款", "Buyer reported a late payment"],
+    ["late", "handler", "迟到付款待核对", "Late payment needs review"],
+    ["returned", "buyer seller", "争议已处理，卡密已归还卖家", "Dispute resolved: vouchers returned"],
+    ["falsePayment", "buyer seller", "已核实虚假付款", "False payment confirmed"],
+    ["clearRestriction", "buyer seller", "本单的买家限制已解除", "Buyer restriction cleared"],
+    ["lateClosed", "buyer seller", "迟付案件已结案", "Late payment case closed"],
+    ["note", "buyer seller", "订单有新证据", "Evidence added to the order"],
+  ]) {
+    for (const role of roles.split(" ")) {
+      for (const locale of ["zh-CN", "en"]) {
+        const notice = voucherOrderNotice({ ...voucher, action, role }, locale);
+        assert.ok(notice, `${action} ${role} ${locale}`);
+        assert.ok(notice.title.startsWith(locale === "en" ? en : zh));
+        assert.ok(notice.summary);
+        const text = notice.title + notice.summary;
+        assert.doesNotMatch(text, /PRIVATE|undefined|\{|Invalid Date/);
+        if (action === "paid" || action === "reminder") {
+          assert.ok(text.includes(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(voucher.dueAt))));
+          assert.equal(text.split("¥72.00").length, 2);
+        }
+      }
+    }
+  }
+});
+
+test("voucher amounts and receipts distinguish a seller delivery from an award", () => {
+  const order = { ...voucher, action: "ordered", role: "seller" };
+  assert.equal(voucherOrderNotice(order, "zh-CN")?.summary, "2 张 $10 卡密，等买家付 ¥72.00");
+  assert.equal(voucherOrderNotice(order, "en")?.summary, "2 × $10 vouchers. Waiting for the buyer to pay ¥72.00");
+  const delivery = { ...order, action: "delivered", currency: "USD", payMinor: 1234 };
+  assert.equal(voucherOrderNotice(delivery, "zh-CN")?.summary, "2 张 $10 卡密，已收 $12.34");
+  for (const locale of ["zh-CN", "en"]) {
+    const award = voucherOrderNotice({ ...delivery, deliveredBy: "handler" }, locale);
+    assert.ok(award);
+    assert.match(award.title, /争议已处理：卡密交给买家|vouchers awarded to the buyer/);
+    assert.doesNotMatch(award.summary, /12\.34|已收|receipt/);
+  }
+});
+
+test("old orders omit missing facts and unknown actions fall back to the kind title", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    for (const action of ["ordered", "paid", "delivered", "cancelled", "late", "note", "disputed"]) {
+      for (const role of ["buyer", "seller"]) {
+        const copy = voucherOrderNotice({ action, role, status: "paid", dueAt: "bad" }, locale);
+        assert.ok(copy?.title);
+        assert.doesNotMatch(copy.title + copy.summary, /undefined|\{|NaN|Invalid Date|已收|receipt of|\$|¥/);
+      }
+    }
+    assert.equal(voucherOrderNotice({ action: "paid", role: "seller" }, locale)?.summary, "");
+    const future = voucherOrderNotice({ ...voucher, action: "future", role: "seller" }, locale);
+    assert.equal(future?.title ?? messages[locale][notificationKindKey("voucher_order_updated")],
+      locale === "en" ? "Voucher order updated" : "卡密订单已更新");
+  }
 });
 
 test("earnings credits open Sell in the wallet and have a localized title", () => {

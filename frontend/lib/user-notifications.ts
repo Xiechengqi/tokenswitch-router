@@ -3,7 +3,9 @@ import { financeDeskHref } from "@/lib/finance-navigation";
 import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
-import { messages, type MessageKey } from "@/lib/i18n";
+import { interpolate, messages, type MessageKey } from "@/lib/i18n";
+import { faceLabel, money } from "./market-vouchers";
+import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketTenantHref, marketAlertHref, shareDailyHref, shareMarketHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
@@ -61,6 +63,36 @@ export function notificationKindKey(kind: string): MessageKey {
   if (key in messages.en) return key as MessageKey;
   const marketKey = `marketNotifications.kind.${kind}`;
   return (marketKey in messages.en ? marketKey : "notificationCenter.other") as MessageKey;
+}
+
+const orderCopy: Record<string, Record<string, { zh: string[]; en: string[] }>> = voucherNotices;
+
+export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
+  const lang = locale.startsWith("zh") ? "zh" : "en";
+  const action = typeof p.action === "string" ? orderCopy[p.action] : undefined;
+  // A seller receipt requires an explicit seller delivery. Older rows don't say who delivered.
+  const role = p.action === "delivered" && p.role === "seller" ? p.deliveredBy : p.role;
+  const lines = action?.[typeof role === "string" ? role : ""]?.[lang] ?? action?.default?.[lang];
+  if (!lines) return null;
+  const { quantity, faceMinor, payMinor, currency, dueAt } = p;
+  const facts: Record<string, string> = {};
+  if (typeof quantity === "number" && Number.isSafeInteger(quantity) && quantity > 0 &&
+      typeof faceMinor === "number" && Number.isSafeInteger(faceMinor) && faceMinor > 0) {
+    const face = faceLabel(faceMinor);
+    facts.cards = lang === "zh" ? `${quantity} 张 ${face} 卡密`
+      : `${quantity} × ${face} ${quantity === 1 ? "voucher" : "vouchers"}`;
+  }
+  if (typeof payMinor === "number" && Number.isSafeInteger(payMinor) && payMinor > 0 && (currency === "USD" || currency === "CNY")) {
+    facts.pay = money(payMinor, currency);
+  }
+  if (typeof dueAt === "string" && Number.isFinite(Date.parse(dueAt))) {
+    facts.dueAt = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(dueAt));
+  }
+  const [title, ...clauses] = lines;
+  return {
+    title: interpolate(title, { dueAt: facts.dueAt ?? "到期时" }),
+    summary: clauses.map(line => interpolate(line, facts)).filter(line => !line.includes("{")).join(lang === "zh" ? "，" : ". "),
+  };
 }
 
 /** Links are constructed locally; never follow a URL from notification payloads. */

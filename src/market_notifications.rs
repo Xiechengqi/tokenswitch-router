@@ -1115,6 +1115,18 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             format!("{title}{amount}\n{body}\n\n{link}{topup}"),
         );
     }
+    if item.event_kind == "voucher_order_updated" {
+        let (zh_title, zh) = email::voucher_order_copy(&item.payload, "zh");
+        let (en_title, en) = email::voucher_order_copy(&item.payload, "en");
+        let title = format!("{zh_title} / {en_title}");
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        let body = [title.as_str(), &zh, &en]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (title, format!("{body}\n\n{link}"));
+    }
     if matches!(
         item.event_kind.as_str(),
         "share_daily_down" | "share_daily_back"
@@ -1360,13 +1372,6 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
                 "{zh}\n{en}\n\n{}/vouchers/?view=selling",
                 dashboard.trim_end_matches('/')
             ),
-        );
-    }
-    if item.event_kind == "voucher_order_updated" {
-        let url = email::destination(item, dashboard).unwrap_or_else(|| dashboard.to_string());
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!("{subject_zh} / {subject_en}\n{url}"),
         );
     }
     if item.event_kind == "contract_terminated"

@@ -61,6 +61,90 @@ fn minor(amount: i64, currency: &str) -> String {
     let n = n.abs();
     format!("{sign}{currency} {}.{:02}", n / 100, n % 100)
 }
+
+fn payment_total(p: &Value, default_currency: Option<&str>) -> Option<String> {
+    let currency = field(p, "currency")
+        .filter(|c| matches!(*c, "USD" | "CNY"))
+        .or(default_currency)?;
+    Some(minor(p["payMinor"].as_i64()?, currency))
+}
+
+/// The bell shares these titles and clauses. Omit clauses whose facts were
+/// not recorded on older orders, especially unconfirmed seller receipts.
+pub(super) fn voucher_order_copy(p: &Value, lang: &str) -> (String, String) {
+    static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../frontend/lib/voucher-order-notices.json"
+        ))
+        .expect("voucher order notices")
+    });
+    let zh = lang == "zh";
+    let action = field(p, "action").unwrap_or_default();
+    let mut role = field(p, "role");
+    if action == "delivered" && role == Some("seller") {
+        role = field(p, "deliveredBy");
+    }
+    let copy = &COPY[action];
+    let Some((title, clauses)) = copy[role.unwrap_or_default()][lang]
+        .as_array()
+        .or_else(|| copy["default"][lang].as_array())
+        .and_then(|lines| lines.split_first())
+    else {
+        let generic = kind("voucher_order_updated").unwrap();
+        return (
+            (if zh {
+                generic.subject_zh
+            } else {
+                generic.subject_en
+            })
+            .into(),
+            String::new(),
+        );
+    };
+    let cards = p["quantity"]
+        .as_u64()
+        .zip(p["faceMinor"].as_u64())
+        .map(|(n, face)| {
+            let dollars = face / 100;
+            if zh {
+                format!("{n} 张 ${dollars} 卡密")
+            } else {
+                let noun = if n == 1 { "voucher" } else { "vouchers" };
+                format!("{n} x ${dollars} {noun}")
+            }
+        });
+    let due = field(p, "dueAt")
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|at| {
+            at.with_timezone(&Utc)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        });
+    let title = title
+        .as_str()
+        .unwrap()
+        .replace("{dueAt}", due.as_deref().unwrap_or("到期时"));
+    let facts = [
+        ("{cards}", cards),
+        ("{pay}", payment_total(p, None)),
+        ("{dueAt}", due),
+    ];
+    let detail = clauses
+        .iter()
+        .filter_map(|clause| {
+            let mut line = clause.as_str()?.to_owned();
+            for (token, value) in &facts {
+                if line.contains(token) {
+                    line = line.replace(token, value.as_ref()?);
+                }
+            }
+            Some(line)
+        })
+        .collect::<Vec<_>>()
+        .join(if zh { "，" } else { ". " });
+    (title, detail)
+}
+
 fn picos_usd(raw: &str) -> Option<String> {
     let picos = raw.parse::<i128>().ok().filter(|n| *n >= 0)?;
     let cents = picos / 10_000_000_000;
@@ -323,7 +407,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let daily;
-    let voucher_alert;
+    let voucher;
     let (title, intro) = match item.event_kind.as_str() {
         "share_daily_down" | "share_daily_back" => {
             daily = super::outage_copy(item);
@@ -440,10 +524,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Transfer withdrawn",
             "The scheduled transfer to the recipient below did not credit. The amount is back in your available balance.",
         ),
-        "voucher_order_updated" => (
-            "Voucher order updated",
-            "Open the order to review payment, delivery or dispute information.",
-        ),
+        "voucher_order_updated" => {
+            voucher = voucher_order_copy(p, "en");
+            (voucher.0.as_str(), voucher.1.as_str())
+        }
         "voucher_card_redeemed" => (
             "Voucher redeemed by another account",
             "Another account redeemed one of your vouchers with its code, and its value went to that account's wallet. If you did not share this code, review who could see your exported codes.",
@@ -525,8 +609,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             },
         ),
         "market_alert_matched" if field(p, "market") == Some("voucher") => {
-            voucher_alert = super::voucher_alert_copy(p, "en");
-            (voucher_alert.0.as_str(), voucher_alert.1.as_str())
+            voucher = super::voucher_alert_copy(p, "en");
+            (voucher.0.as_str(), voucher.1.as_str())
         }
         "market_alert_matched" => (
             "Now available: what you were waiting for",
@@ -790,11 +874,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     if let Some(n) = p.get("feeMinor").and_then(Value::as_i64) {
         rows.push(("Maintenance fee", minor(n, "USD")));
     }
-    if let Some(n) = p.get("payMinor").and_then(Value::as_i64) {
-        let currency = field(p, "currency")
-            .filter(|c| matches!(*c, "USD" | "CNY"))
-            .unwrap_or("USD");
-        rows.push(("Payment total", minor(n, currency)));
+    // A voucher order names its amount in the intro, unless its action is unknown.
+    if (item.event_kind != "voucher_order_updated" || title == "Voucher order updated")
+        && let Some(total) = payment_total(p, Some("USD"))
+    {
+        rows.push(("Payment total", total));
     }
     for (key, label) in [
         ("recipientEmail", "Recipient"),
@@ -1024,7 +1108,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else if item.event_kind.starts_with("client_termination_") {
         "View termination"
     } else if item.event_kind == "voucher_order_updated" {
-        "View order"
+        match (action, role) {
+            ("paid" | "reminder", "seller") => "Check the payment",
+            ("delivered", "buyer") => "Redeem now",
+            _ => "View order",
+        }
     } else if item.event_kind.starts_with("topup_") {
         "View top-up"
     } else if item.event_kind == "earnings_converted" {

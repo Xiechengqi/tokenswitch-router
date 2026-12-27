@@ -1,6 +1,9 @@
 use super::*;
 use crate::market_notifications::enqueue_user_notification_tx;
 
+const ESCALATION_MINUTES: i64 = 24 * 60;
+const REMINDER_KEY: &str = "voucher:reminder:";
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Operation {
@@ -27,15 +30,76 @@ pub(super) struct Order {
     state: String,
     version: i64,
     quantity: usize,
+    face_minor: i64,
+    pay_minor: i64,
+    currency: String,
+    paid_at: Option<String>,
     deadline: String,
     created_at: String,
     late: Option<String>,
 }
 fn order(c: &Connection, id: &str) -> Result<Order, AppError> {
-    c.query_row("SELECT id,buyer,seller,state,version,quantity,deadline,late_state,created_at FROM market_voucher_orders WHERE id=?1",params![id],|r|Ok(Order{id:r.get(0)?,buyer:r.get(1)?,seller:r.get(2)?,state:r.get(3)?,version:r.get(4)?,quantity:r.get::<_,i64>(5)? as usize,deadline:r.get(6)?,late:r.get(7)?,created_at:r.get(8)?})).optional().storage()?.ok_or_else(missing)
+    c.query_row(
+        "SELECT id,buyer,seller,state,version,quantity,deadline,late_state,created_at,
+                face_minor,price_minor*quantity,currency,paid_at
+         FROM market_voucher_orders WHERE id=?1",
+        params![id],
+        |r| {
+            Ok(Order {
+                id: r.get(0)?,
+                buyer: r.get(1)?,
+                seller: r.get(2)?,
+                state: r.get(3)?,
+                version: r.get(4)?,
+                quantity: r.get::<_, i64>(5)? as usize,
+                deadline: r.get(6)?,
+                late: r.get(7)?,
+                created_at: r.get(8)?,
+                face_minor: r.get(9)?,
+                pay_minor: r.get(10)?,
+                currency: r.get(11)?,
+                paid_at: r.get(12)?,
+            })
+        },
+    )
+    .optional()
+    .storage()?
+    .ok_or_else(missing)
 }
-fn notice(c: &Connection, o: &Order, event: &str, time: &str) -> Result<(), AppError> {
-    for (user, role) in [(&o.buyer, "buyer"), (&o.seller, "seller")] {
+fn notice(
+    c: &Connection,
+    o: &Order,
+    event: &str,
+    actor: Option<&str>,
+    time: &str,
+) -> Result<(), AppError> {
+    let mut payload = json!({
+        "orderId":o.id, "action":event, "status":o.state, "version":o.version,
+        "faceMinor":o.face_minor, "quantity":o.quantity, "payMinor":o.pay_minor, "currency":o.currency,
+    });
+    match event {
+        "ordered" => payload["dueAt"] = json!(o.deadline),
+        "paid" | "reminder" => {
+            if let Some(at) = &o.paid_at {
+                payload["dueAt"] = json!(after(at, ESCALATION_MINUTES)?);
+            }
+        }
+        "delivered" => {
+            payload["deliveredBy"] = json!(if actor == Some(&o.seller) {
+                "seller"
+            } else {
+                "handler"
+            });
+        }
+        _ => {}
+    }
+    let mut send = |user: &str, role: &str| {
+        payload["role"] = json!(role);
+        let key = match (event, role) {
+            ("reminder", _) => format!("{REMINDER_KEY}{}", o.id),
+            (_, "handler") => format!("voucher:{}:{}:handler:{user}", o.id, o.version),
+            _ => format!("voucher:{}:{}:{role}", o.id, o.version),
+        };
         enqueue_user_notification_tx(
             c,
             "buyer",
@@ -43,25 +107,25 @@ fn notice(c: &Connection, o: &Order, event: &str, time: &str) -> Result<(), AppE
             "voucher_order_updated",
             "voucher_order",
             &o.id,
-            &format!("voucher:{}:{}:{role}", o.id, o.version),
-            json!({"orderId":o.id,"action":event,"status":o.state,"role":role,"version":o.version}),
+            &key,
+            payload.clone(),
             time,
-        )?;
+        )
+    };
+    for (user, role) in [(&o.buyer, "buyer"), (&o.seller, "seller")] {
+        let skip = match event {
+            "ordered" | "paid" | "cancelled" | "late" | "reminder" => role == "buyer",
+            "disputed" | "note" => actor == Some(user),
+            _ => false,
+        };
+        if !skip {
+            send(user, role)?;
+        }
     }
     let opened = matches!(event, "disputed" | "late" | "escalated");
     if opened {
         for user in trust::independent_handlers_tx(c, &o.buyer, &o.seller)? {
-            enqueue_user_notification_tx(
-                c,
-                "buyer",
-                &user,
-                "voucher_order_updated",
-                "voucher_order",
-                &o.id,
-                &format!("voucher:{}:{}:handler:{user}", o.id, o.version),
-                json!({"orderId":o.id,"action":event,"status":o.state,"role":"handler","version":o.version}),
-                time,
-            )?;
+            send(&user, "handler")?;
         }
     }
     let closes_case=matches!(event,"delivered"|"returned"|"falsePayment"|"lateClosed") &&
@@ -88,7 +152,13 @@ fn updated(
     time: &str,
 ) -> Result<Value, AppError> {
     record(c, "order", id, event, a, note, time)?;
-    notice(c, &order(c, id)?, event, time)?;
+    notice(
+        c,
+        &order(c, id)?,
+        event,
+        a.map(|a| a.user_id.as_str()),
+        time,
+    )?;
     Ok(json!({"id":id}))
 }
 /// The financial and account limits shared by the checkout and reservation.
@@ -404,9 +474,23 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
         strike(c, &o, trust::UNPAID_STRIKE, None, "", time)?;
         updated(c, &id, "expired", None, "", time)?;
     }
-    // A missing seller cannot release cards or forfeit the buyer's claim.
-    let overdue=c.prepare("SELECT id FROM market_voucher_orders WHERE state='paid' AND julianday(paid_at)<=julianday(?1)-1 ORDER BY paid_at LIMIT 100").storage()?.query_map(params![time],|r|r.get::<_,String>(0)).storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
-    for id in overdue {
+    // Skip already reminded orders before the batch limit, but always escalate overdue ones.
+    let paid = c.prepare(
+        "SELECT id, julianday(paid_at)<=julianday(?1) AS overdue
+         FROM market_voucher_orders o
+         WHERE state='paid' AND julianday(paid_at)<=julianday(?2)
+           AND (overdue OR NOT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?3||o.id))
+         ORDER BY overdue DESC, paid_at LIMIT 100",
+    ).storage()?.query_map(
+        params![after(time, -ESCALATION_MINUTES)?, after(time, -20 * 60)?, REMINDER_KEY],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+    ).storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
+    for (id, overdue) in paid {
+        if !overdue {
+            notice(c, &order(c, &id)?, "reminder", None, time)?;
+            continue;
+        }
+        // A missing seller cannot release cards or forfeit the buyer's claim.
         c.execute("UPDATE market_voucher_orders SET state='disputed',version=version+1 WHERE id=?1 AND state='paid'",params![id]).storage()?;
         updated(c, &id, "escalated", None, "", time)?;
     }

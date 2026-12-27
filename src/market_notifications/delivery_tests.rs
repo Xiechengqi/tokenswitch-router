@@ -503,12 +503,25 @@ fn mail_has_escaped_structured_facts_safe_links_and_honest_receipt_instructions(
     assert!(text.contains("If you did not authorize this transfer"));
     let mut i = item(
         "voucher_order_updated",
-        json!({"orderId":"o&x=1","state":"paid","action":"paid","role":"seller","payMinor":7000,"currency":"CNY"}),
+        json!({"orderId":"o&x=1","status":"paid","action":"paid","role":"seller","payMinor":7000,"currency":"CNY",
+            "dueAt":"2026-10-26T20:00:00+08:00"}),
     );
     let (subject, html, text) = render_email(&i, "https://router.example");
-    assert!(subject.contains("Voucher order updated"));
-    assert!(text.contains("Payment total: CNY 70.00"));
+    assert!(subject.contains("Buyer says it is paid: check and deliver"));
+    assert_eq!(text.matches("CNY 70.00").count(), 1);
+    assert!(text.contains("2026-10-26 12:00 UTC"));
     assert!(html.contains("/vouchers/?view=selling&amp;order=o%26x%3D1"));
+    let (_, telegram) = render(&i, "https://router.example");
+    for part in [
+        "买家已付款，请核对后交卡",
+        "查收 CNY 70.00，超过 1 小时没处理会暂停接新单，2026-10-26 12:00 UTC 转为争议",
+        "Buyer says it is paid: check and deliver",
+        "Check your account for CNY 70.00",
+        "the order goes into dispute at 2026-10-26 12:00 UTC",
+        "/vouchers/?view=selling&order=o%26x%3D1",
+    ] {
+        assert!(telegram.contains(part), "{part}");
+    }
     i.payload["role"] = json!("handler");
     let (_, html, _) = render_email(&i, "https://router.example");
     assert!(html.contains("/operations/?section=finance&amp;view=vouchers&amp;voucherOrder="));
@@ -562,11 +575,85 @@ fn earnings_credit_explains_voucher_sales_and_links_to_wallet_sell() {
 }
 
 #[test]
+fn voucher_order_mail_names_each_action_and_uses_only_english_receipt_facts() {
+    let dashboard = "https://router.example";
+    for action in [
+        "ordered",
+        "paid",
+        "reminder",
+        "delivered",
+        "cancelled",
+        "expired",
+        "disputed",
+        "escalated",
+        "late",
+        "returned",
+        "falsePayment",
+        "clearRestriction",
+        "lateClosed",
+        "note",
+    ] {
+        for role in ["buyer", "seller", "handler"] {
+            let i = item(
+                "voucher_order_updated",
+                json!({
+                    "orderId":"o", "action":action, "role":role, "deliveredBy":"seller",
+                    "faceMinor":1000, "quantity":2, "currency":"USD", "payMinor":1234,
+                    "dueAt":AT, "note":"私人凭证", "instructions":"PRIVATE_ACCOUNT"
+                }),
+            );
+            let (subject, html, text) = render_email(&i, dashboard);
+            assert!(
+                subject.is_ascii() && html.is_ascii() && text.is_ascii(),
+                "{action} {role}"
+            );
+            assert!(
+                !subject.contains("Voucher order updated"),
+                "{action} {role}"
+            );
+            assert!(!text.contains("PRIVATE_ACCOUNT") && !text.contains('{'));
+            let cta = match (action, role) {
+                ("paid" | "reminder", "seller") => "Check the payment",
+                ("delivered", "buyer") => "Redeem now",
+                _ => "View order",
+            };
+            assert!(html.contains(cta) && text.contains(cta));
+            if action == "delivered" && role == "buyer" {
+                assert!(
+                    text.contains("2 x $10 vouchers")
+                        && text.contains("/vouchers/?view=mine&order=o")
+                );
+            }
+            if action == "delivered" && role == "seller" {
+                assert!(text.contains("You confirmed receipt of USD 12.34"));
+            }
+        }
+    }
+    let mut i = item(
+        "voucher_order_updated",
+        json!({"action":"delivered","role":"seller",
+        "deliveredBy":"handler","payMinor":1234,"currency":"USD"}),
+    );
+    let (subject, _, text) = render_email(&i, dashboard);
+    assert!(subject.contains("vouchers awarded to the buyer"));
+    assert!(!text.contains("receipt of") && !text.contains("USD 12.34"));
+    i.payload = json!({"action":"paid","role":"seller"});
+    let (subject, _, text) = render_email(&i, dashboard);
+    assert!(subject.contains("Buyer says it is paid") && !text.contains('{'));
+    i.payload["action"] = json!("unknown");
+    assert!(
+        render_email(&i, dashboard)
+            .0
+            .contains("Voucher order updated")
+    );
+}
+
+#[test]
 fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
     for kind in ["topup_closed_unpaid", "earnings_converted", "refund_status"] {
         assert!(purpose(&item(kind, json!({}))).is_none());
     }
-    for action in ["created", "note", "cancelled", "expired"] {
+    for action in ["ordered", "note", "cancelled", "expired"] {
         for role in ["buyer", "seller"] {
             assert!(
                 purpose(&item(
@@ -663,6 +750,16 @@ fn semantic_dedup_is_per_recipient_channel_and_action_not_mutable_order_version(
     assert!(
         matches!(prepare_tx(&conn,&other,"email","voucher_payment_reported",envelope(),true,AT).unwrap(),Prepared::Done(s) if s=="sent")
     );
+    // Even with the same event key, the reminder must get its own delivery.
+    one.payload["action"] = json!("reminder");
+    let reminder = purpose(&one).unwrap();
+    assert_ne!(
+        semantic_key(&one, reminder),
+        semantic_key(&other, "voucher_payment_reported")
+    );
+    sending(prepare_tx(&conn, &one, "email", reminder, envelope(), true, AT).unwrap());
+    one.payload["role"] = json!("buyer");
+    assert!(purpose(&one).is_none());
     assert!(matches!(
         prepare_tx(
             &conn,

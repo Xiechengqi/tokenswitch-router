@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "@/lib/dashboard-nav";
-import { getNotifications, markNotificationRead, notificationKindKey, notificationHref,
+import { getNotifications, markNotificationRead, notificationKindKey, notificationHref, voucherOrderNotice,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -211,10 +211,12 @@ export function NotificationsBell() {
         {error ? <p role="alert" className="px-4 py-2 text-xs text-destructive">{t("notificationCenter.unavailable")}</p> : null}
         <ul ref={listRef} className="max-h-[min(24rem,calc(100vh-8rem))] divide-y divide-border overflow-y-auto overscroll-contain">
           {items.map((item) => {
-            const amount = payloadAmount(item.payload);
+            const order = item.eventKind === "voucher_order_updated";
+            const amount = order ? null : payloadAmount(item.payload);
             const outage = outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
-            const alertCopy = item.category === "system" || renewal ? localizedCopy(item.payload, locale) : null;
+            const alertCopy = order ? voucherOrderNotice(item.payload, locale)
+              : item.category === "system" || renewal ? localizedCopy(item.payload, locale) : null;
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
               ? item.payload.criteria as Record<string, unknown>
               : {};

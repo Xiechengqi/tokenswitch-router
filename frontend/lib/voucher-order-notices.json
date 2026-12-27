@@ -1,0 +1,134 @@
+{
+  "ordered": {
+    "seller": {
+      "zh": ["有人下单了", "{cards}", "等买家付 {pay}"],
+      "en": ["New voucher order", "{cards}", "Waiting for the buyer to pay {pay}"]
+    },
+    "default": {
+      "zh": ["已下单", "请在 {dueAt} 前付 {pay}"],
+      "en": ["Voucher order placed", "Pay {pay} by {dueAt}"]
+    }
+  },
+  "paid": {
+    "seller": {
+      "zh": ["买家已付款，请核对后交卡", "查收 {pay}", "超过 1 小时没处理会暂停接新单，{dueAt} 转为争议"],
+      "en": ["Buyer says it is paid: check and deliver", "Check your account for {pay}", "After 1 hour without action your listings stop taking orders, and the order goes into dispute at {dueAt}"]
+    },
+    "default": {
+      "zh": ["已声明付款", "等待卖家核对收款并交卡"],
+      "en": ["Payment reported", "Waiting for the seller to check the payment and deliver"]
+    }
+  },
+  "reminder": {
+    "default": {
+      "zh": ["还没交卡，{dueAt} 转为争议", "查收 {pay} 后交卡，没收到就发起争议；处理前你的商品不接新单"],
+      "en": ["Still waiting for your cards", "Deliver after confirming receipt of {pay} or open a dispute if it has not arrived. Your listings take no new orders until then", "The order goes into dispute at {dueAt}"]
+    }
+  },
+  "delivered": {
+    "buyer": {
+      "zh": ["卡密已到，去兑换", "{cards}"],
+      "en": ["Your vouchers have arrived", "{cards}"]
+    },
+    "seller": {
+      "zh": ["已交卡", "{cards}", "已收 {pay}"],
+      "en": ["You delivered the vouchers", "{cards}", "You confirmed receipt of {pay}"]
+    },
+    "handler": {
+      "zh": ["争议已处理：卡密交给买家", "{cards}", "无需操作"],
+      "en": ["Dispute resolved: vouchers awarded to the buyer", "{cards}", "No action needed"]
+    },
+    "default": {
+      "zh": ["卡密已交付", "{cards}"],
+      "en": ["Vouchers delivered", "{cards}"]
+    }
+  },
+  "cancelled": {
+    "seller": {
+      "zh": ["买家取消了订单", "卡密还是你的，无需操作"],
+      "en": ["Buyer cancelled the order", "The vouchers are still yours. No action needed"]
+    },
+    "default": {
+      "zh": ["订单已取消", "如已转账，请报告迟到付款"],
+      "en": ["Voucher order cancelled", "If you sent money, report a late payment"]
+    }
+  },
+  "expired": {
+    "seller": {
+      "zh": ["订单超时未付款", "卡密还是你的，无需操作"],
+      "en": ["Voucher order expired unpaid", "The vouchers are still yours. No action needed"]
+    },
+    "default": {
+      "zh": ["订单超时未付款", "如已转账，请报告迟到付款"],
+      "en": ["Voucher order expired unpaid", "If you sent money, report a late payment"]
+    }
+  },
+  "disputed": {
+    "handler": {
+      "zh": ["卡密订单有新争议", "请核实双方的付款证据并裁决"],
+      "en": ["New voucher dispute", "Check both parties' payment evidence and decide who gets the vouchers"]
+    },
+    "default": {
+      "zh": ["订单已发起争议", "等待独立处理人核对，可在订单中补充证据"],
+      "en": ["Voucher dispute opened", "An independent handler will review the order. You can add evidence"]
+    }
+  },
+  "escalated": {
+    "handler": {
+      "zh": ["逾期未交卡，争议待处理", "请核实双方的付款证据并裁决"],
+      "en": ["Overdue voucher delivery needs review", "Check both parties' payment evidence and decide who gets the vouchers"]
+    },
+    "default": {
+      "zh": ["逾期未交卡，已转入争议", "等待独立处理人核对，可在订单中补充证据"],
+      "en": ["Overdue delivery escalated to a dispute", "An independent handler will review the order. You can add evidence"]
+    }
+  },
+  "late": {
+    "handler": {
+      "zh": ["迟到付款待核对", "请核实双方的付款证据，登记线下处理结果"],
+      "en": ["Late payment needs review", "Check both parties' payment evidence and record the external resolution"]
+    },
+    "seller": {
+      "zh": ["买家报告了迟到付款", "请核对收款并在订单中补充证据"],
+      "en": ["Buyer reported a late payment", "Check your account and add evidence to the order"]
+    },
+    "default": {
+      "zh": ["已报告迟到付款", "等待核对，可在订单中补充证据"],
+      "en": ["Late payment reported", "You can add evidence while the payment is under review"]
+    }
+  },
+  "returned": {
+    "default": {
+      "zh": ["争议已处理，卡密已归还卖家", "无需操作"],
+      "en": ["Dispute resolved: vouchers returned to the seller", "No action needed"]
+    }
+  },
+  "falsePayment": {
+    "buyer": {
+      "zh": ["已核实虚假付款", "卡密已归还卖家，你已被限制下单，请查看裁决"],
+      "en": ["False payment confirmed", "The vouchers went back to the seller. Your purchases are restricted. Review the decision"]
+    },
+    "default": {
+      "zh": ["已核实虚假付款", "卡密已归还卖家，无需操作"],
+      "en": ["False payment confirmed", "The vouchers went back to the seller. No action needed"]
+    }
+  },
+  "clearRestriction": {
+    "default": {
+      "zh": ["本单的买家限制已解除", "卡密归属不变，无需操作"],
+      "en": ["Buyer restriction cleared for this order", "Voucher ownership is unchanged. No action needed"]
+    }
+  },
+  "lateClosed": {
+    "default": {
+      "zh": ["迟付案件已结案", "请在订单记录中查看线下处理结果"],
+      "en": ["Late payment case closed", "Check the order history for the external resolution"]
+    }
+  },
+  "note": {
+    "default": {
+      "zh": ["订单有新证据", "请查看订单记录，必要时补充证据"],
+      "en": ["Evidence added to the order", "Review the order history and add evidence if needed"]
+    }
+  }
+}

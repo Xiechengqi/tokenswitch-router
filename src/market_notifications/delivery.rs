@@ -12,6 +12,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" | "refund_status" | "earnings_converted" => None,
         "voucher_order_updated" => match (text_field(item, "action"), text_field(item, "role")) {
             ("paid", "seller") => Some("voucher_payment_reported"),
+            ("reminder", "seller") => Some("voucher_delivery_reminder"),
             ("delivered", _) => Some("voucher_delivery"),
             ("disputed" | "escalated" | "late", _) => Some("voucher_review"),
             ("falsePayment" | "clearRestriction" | "returned" | "lateClosed", _) => {

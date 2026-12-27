@@ -194,6 +194,133 @@ fn buy(c: &Connection, a: &AuthSession, listing: &str) -> String {
         .into()
 }
 
+// Check the actual outbox recipients as well as the role used to render each notice.
+fn order_notices(c: &Connection, id: &str, action: &str, expected: &[&str]) -> Vec<Value> {
+    let (roles, payloads): (Vec<String>, Vec<Value>) = c.prepare(
+        "SELECT CASE n.recipient_user_id WHEN o.buyer THEN 'buyer' WHEN o.seller THEN 'seller'
+                    ELSE n.recipient_user_id END, n.payload_json
+         FROM market_notification_outbox n JOIN market_voucher_orders o ON o.id=n.object_id
+         WHERE n.event_kind='voucher_order_updated' AND o.id=?1 AND json_extract(n.payload_json,'$.action')=?2
+         ORDER BY n.rowid",
+    ).unwrap().query_map(params![id, action], |r| {
+        Ok((r.get(0)?, serde_json::from_str(&r.get::<_,String>(1)?).unwrap()))
+    }).unwrap().map(Result::unwrap).unzip();
+    assert_eq!(roles, expected, "{action}");
+    for (role, p) in roles.iter().zip(&payloads) {
+        assert_eq!(p["role"], role.as_str());
+        assert!(p.as_object().unwrap().keys().all(|k| matches!(
+            k.as_str(),
+            "orderId"
+                | "action"
+                | "status"
+                | "role"
+                | "version"
+                | "faceMinor"
+                | "quantity"
+                | "payMinor"
+                | "currency"
+                | "dueAt"
+                | "deliveredBy"
+        )));
+    }
+    payloads
+}
+
+#[test]
+fn voucher_reminder_keeps_the_locked_total_and_escalation_time_across_notes_and_rounds() {
+    use orders::Operation::{Note, Paid};
+    let (c, seller, buyer) = fixture(2000);
+    let now = parse_time(AT).unwrap().timestamp();
+    c.execute("INSERT INTO market_fx_rate_cache(id,rate_micros,source_timestamp,fetched_at) VALUES(1,7200000,?1,?1)", params![now-3600]).unwrap();
+    save_payment(&c, &seller, 0, &payment("CNY")).unwrap();
+    let cards = [issue(&c, &seller, 1000), issue(&c, &seller, 1000)];
+    let listing = listings::list_cards(&c, vault(), &seller, &cards, 5_000, AT).unwrap();
+    let item = listing["id"].as_str().unwrap();
+    let r = resolvers(OWNER);
+    let bought = orders::buy(&c, &buyer, &r, item, 1, 2, unit(&c, item), "192.0.2.7", AT).unwrap();
+    let id = bought["id"].as_str().unwrap();
+    let ordered = order_notices(&c, id, "ordered", &["seller"]);
+    assert_eq!(
+        ordered[0]["dueAt"],
+        view(&c, &buyer, "order", id, AT).unwrap()["deadline"]
+    );
+    orders::act(&c, &buyer, &r, id, 1, Paid, None, MIDNIGHT).unwrap();
+    let paid = order_notices(&c, id, "paid", &["seller"]);
+    let at = |hours: i64| after(MIDNIGHT, hours * 60).unwrap();
+    orders::expire_orders(&c, &at(19)).unwrap();
+    order_notices(&c, id, "reminder", &[]);
+    orders::expire_orders(&c, &at(20)).unwrap();
+    let reminder = order_notices(&c, id, "reminder", &["seller"]);
+    for p in [&ordered[0], &paid[0], &reminder[0]] {
+        assert_eq!(p["quantity"], 2);
+        assert_eq!(p["faceMinor"], 1000);
+        assert_eq!(p["payMinor"], 7200);
+        assert_eq!(p["currency"], "CNY");
+    }
+    for p in [&paid[0], &reminder[0]] {
+        assert_eq!(p["dueAt"], at(24));
+        assert_eq!(p["status"], "paid");
+        assert_eq!(p["version"], 2);
+    }
+    orders::act(
+        &c,
+        &buyer,
+        &r,
+        id,
+        2,
+        Note,
+        Some("private receipt"),
+        &at(21),
+    )
+    .unwrap();
+    order_notices(&c, id, "note", &["seller"]);
+    orders::act(&c, &seller, &r, id, 3, Note, Some("bank details"), &at(22)).unwrap();
+    order_notices(&c, id, "note", &["seller", "buyer"]);
+    for _ in 0..10 {
+        orders::expire_orders(&c, &at(23)).unwrap();
+    }
+    order_notices(&c, id, "escalated", &[]);
+    orders::expire_orders(&c, &at(24)).unwrap();
+    order_notices(&c, id, "reminder", &["seller"]);
+    let escalated = order_notices(&c, id, "escalated", &["buyer", "seller"]);
+    assert_eq!(escalated[0]["status"], "disputed");
+    assert_eq!(escalated[0]["version"], 5);
+}
+
+#[test]
+fn delivery_or_dispute_before_twenty_hours_prevents_a_reminder() {
+    use orders::Operation::{Deliver, Dispute, Paid};
+    for op in [Deliver, Dispute] {
+        let (c, seller, buyer) = fixture(100);
+        let listing = listing(&c, &seller, &issue(&c, &seller, 100));
+        let id = buy(&c, &buyer, &listing);
+        let r = resolvers(OWNER);
+        orders::act(&c, &buyer, &r, &id, 1, Paid, None, AT).unwrap();
+        let party = if op == Deliver { &seller } else { &buyer };
+        orders::act(&c, party, &r, &id, 2, op, Some("bank record"), AT).unwrap();
+        let later = after(AT, 20 * 60).unwrap();
+        orders::expire_orders(&c, &later).unwrap();
+        order_notices(&c, &id, "reminder", &[]);
+        if op == Deliver {
+            let delivery = order_notices(&c, &id, "delivered", &["buyer", "seller"]);
+            assert_eq!(delivery[1]["deliveredBy"], "seller");
+        } else {
+            order_notices(&c, &id, "disputed", &["seller"]);
+            orders::resolve(
+                &c,
+                &actor(&c, "operator"),
+                &id,
+                3,
+                orders::Decision::Return,
+                "unpaid",
+                &later,
+            )
+            .unwrap();
+            order_notices(&c, &id, "returned", &["buyer", "seller"]);
+        }
+    }
+}
+
 #[test]
 fn exactly_one_dollar_and_all_fixed_faces_are_fully_funded() {
     for face in FACES {
@@ -323,6 +450,9 @@ fn discounted_sale_reserves_across_midnight_and_credits_only_on_redemption() {
         "2026-12-02T00:01:00Z",
     )
     .unwrap();
+    order_notices(&c, &oid, "reminder", &[]);
+    let delivery = order_notices(&c, &oid, "delivered", &["buyer", "seller"]);
+    assert_eq!(delivery[1]["deliveredBy"], "handler");
     assert_eq!(balance(&c, &buyer), 0);
     assert!(redeem_own(&c, &seller, &card, MIDNIGHT).is_err());
     redeem_own(&c, &buyer, &card, "2026-12-02T00:02:00Z").unwrap();
@@ -590,6 +720,9 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
         later,
     )
     .unwrap();
+    order_notices(&c, &oid, "expired", &["buyer", "seller"]);
+    order_notices(&c, &oid, "late", &["seller"]);
+    order_notices(&c, &oid, "lateClosed", &["buyer", "seller"]);
     listings::unlist_cards(&c, &seller, std::slice::from_ref(&card), later).unwrap();
     redeem_own(&c, &seller, &card, later).unwrap();
     assert_eq!(balance(&c, &buyer), 0);
@@ -672,6 +805,9 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
         AT,
     )
     .unwrap();
+    order_notices(&c, &oid, "disputed", &["buyer"]);
+    order_notices(&c, &oid, "falsePayment", &["buyer", "seller"]);
+    order_notices(&c, &oid, "clearRestriction", &["buyer", "seller"]);
     assert!(orders::restriction(&c, &oid).unwrap().is_none());
     assert!(!read::handler_can_read(&c, &handler.user_id, &oid).unwrap());
     assert_eq!(balance(&c, &buyer), 0);
@@ -1637,6 +1773,8 @@ fn checkout_and_buy_share_the_wallet_limits_of_both_parties() {
 #[test]
 fn each_open_order_says_who_it_waits_on() {
     let (c, seller, first) = fixture(300);
+    let handler = actor(&c, "handler");
+    trust::set_dispute_handler_tx(&c, "owner", &handler.email, 0, true, AT).unwrap();
     let second = actor(&c, "second-buyer");
     let third = actor(&c, "third-buyer");
     let cards: Vec<String> = (0..3).map(|_| issue(&c, &seller, 100)).collect();
@@ -1724,6 +1862,10 @@ fn each_open_order_says_who_it_waits_on() {
     // as the seller's lapse, as `overdue_sql` counts it.
     orders::expire_orders(&c, later).unwrap();
     assert_eq!(stage(&checked, later), json!("handler"));
+    order_notices(&c, &late, "cancelled", &["seller"]);
+    order_notices(&c, &late, "late", &["seller", "handler"]);
+    order_notices(&c, &disputed, "disputed", &["buyer", "handler"]);
+    order_notices(&c, &checked, "escalated", &["buyer", "seller", "handler"]);
     assert_eq!(overdue(&checked, later), json!(true));
     // A dispute a party opened waits on the handler, not on a late seller.
     assert_eq!(stage(&disputed, later), json!("handler"));
