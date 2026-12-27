@@ -209,7 +209,7 @@ pub(super) fn require_price(cap: Option<i64>, rate: i64) -> Result<()> {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::FORBIDDEN,
             code: "token_market_price_limit",
-            message: "No available supplier within this API key's maximum price multiplier".into(),
+            message: "No available supplier within this API key's price cap. Raise the cap or choose another model.".into(),
             details: json!({"maxCoefficientPpm":cap}),
         });
     }

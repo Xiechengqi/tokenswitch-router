@@ -150,7 +150,7 @@ impl Rules {
         }
         if self.cap().is_some_and(|v| !(1..=100_000_000).contains(&v)) {
             return Err(invalid(
-                "maximum price multiplier must be between 0.000001 and 100",
+                "the price cap must be between 0.0001% and 10000% of list price",
             ));
         }
         if self.expires_ms.is_some_and(|at| {
