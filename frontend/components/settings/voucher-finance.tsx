@@ -27,12 +27,14 @@ import {
   type Actions,
 } from "@/components/dashboard/voucher-market/voucher-controls";
 import { VoucherOrders } from "@/components/dashboard/voucher-market/voucher-orders";
+import { cn } from "@/lib/utils";
 import { financeDeskHref } from "@/lib/finance-navigation";
 import { parseNonNegativeUsdMinor } from "@/lib/market-wallet-money";
 import {
   money,
-  multiplierText,
-  parseMultiplierBps,
+  parseVoucherPercent,
+  voucherPercent,
+  voucherPercentRange,
   rateText,
   voucherRead,
   type VoucherAccess,
@@ -75,8 +77,8 @@ function VoucherSettings({ actor, owner }: { actor: string; owner: boolean }) {
         setDraft(policy);
         setLimit(String(policy.outstandingMinor / 100));
         setMinutes(String(policy.paymentMinutes));
-        setLow((policy.minMultiplierBps / 10_000).toFixed(2));
-        setHigh((policy.maxMultiplierBps / 10_000).toFixed(2));
+        setLow(voucherPercent(policy.minMultiplierBps));
+        setHigh(voucherPercent(policy.maxMultiplierBps));
         setPricing(pricing);
         setError("");
       })
@@ -89,9 +91,10 @@ function VoucherSettings({ actor, owner }: { actor: string; owner: boolean }) {
   }, [work.revision]);
   const minor = parseNonNegativeUsdMinor(limit),
     windowMinutes = Number(minutes),
-    lowBps = parseMultiplierBps(low),
-    highBps = parseMultiplierBps(high);
+    lowBps = parseVoucherPercent(low),
+    highBps = parseVoucherPercent(high);
   const rangeValid = lowBps !== null && highBps !== null && lowBps <= highBps;
+  const range = rangeValid ? voucherPercentRange(lowBps, highBps) : "";
   const valid =
     !!draft &&
     minor !== null &&
@@ -163,49 +166,46 @@ function VoucherSettings({ actor, owner }: { actor: string; owner: boolean }) {
                 />
               </label>
             </div>
-            <fieldset className="grid gap-2">
-              <legend className="text-sm font-medium">{t("Seller price multiplier", "卖家售价倍率范围")}</legend>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="flex items-center gap-2 text-sm">
-                  <span className="sr-only">{t("Lowest multiplier", "最低倍率")}</span>
+            <fieldset className="grid min-w-0 gap-2">
+              <legend className="text-sm font-medium">{t("Seller prices as a percentage of face value", "卖家售价范围（占面额）")}</legend>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <label className="flex items-center gap-1.5">
+                  <span className="sr-only">{t("Lowest price", "最低售价")}</span>
                   <input
-                    className={field + " w-24 tabular-nums"}
-                    inputMode="decimal"
+                    className={cn(field, "w-20 tabular-nums")}
+                    inputMode="numeric"
                     required
                     value={low}
                     aria-invalid={!rangeValid}
                     disabled={!owner || work.busy}
                     onChange={(e) => setLow(e.target.value)}
                   />
+                  %
                 </label>
-                <span aria-hidden className="text-sm text-muted-foreground">
-                  ×&nbsp;–
-                </span>
-                <label className="flex items-center gap-2 text-sm">
-                  <span className="sr-only">{t("Highest multiplier", "最高倍率")}</span>
+                <span aria-hidden>–</span>
+                <label className="flex items-center gap-1.5">
+                  <span className="sr-only">{t("Highest price", "最高售价")}</span>
                   <input
-                    className={field + " w-24 tabular-nums"}
-                    inputMode="decimal"
+                    className={cn(field, "w-20 tabular-nums")}
+                    inputMode="numeric"
                     required
                     value={high}
                     aria-invalid={!rangeValid}
                     disabled={!owner || work.busy}
                     onChange={(e) => setHigh(e.target.value)}
                   />
+                  %
                 </label>
-                <span aria-hidden className="text-sm text-muted-foreground">
-                  ×
-                </span>
               </div>
               <p className={"text-xs " + (rangeValid ? "text-muted-foreground" : "text-destructive")}>
                 {rangeValid
                   ? t(
-                      `A card sells at its face value, at the live USD/CNY rate for CNY, times the seller's multiplier (1.00× is face value). Sellers choose ${multiplierText(lowBps!)}–${multiplierText(highBps!)}; listings outside a narrowed range sell at the nearest bound.`,
-                      `卡密售价 = 面额（人民币按实时汇率折算）× 卖家倍率，1.00× 即原价。卖家可设 ${multiplierText(lowBps!)}–${multiplierText(highBps!)}；收窄范围后，超出的挂售按最近的边界出售。`,
+                      "Sellers can enter " + range + " of face value. CNY prices use the live exchange rate. Listings outside a narrower range sell at the nearest limit.",
+                      "卖家可填 " + range + "，100% 即面额。人民币按实时汇率折算。收窄范围后，超出的挂售按最近的边界出售。",
                     )
                   : t(
-                      "Enter two multipliers from 0.01 to 10.00, the lowest first.",
-                      "请填写 0.01–10.00 之间的两个倍率，最低在前。",
+                      "Enter whole percentages from 1% to 1000%, lowest first.",
+                      "请填写 1%–1000% 之间的整数百分比，最低售价在前。",
                     )}
               </p>
               {pricing ? (

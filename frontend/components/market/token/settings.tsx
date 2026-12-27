@@ -8,7 +8,8 @@ import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
 import { SuggestDialog } from "./suggest-dialog";
-import { ApiRules, BadDiscount, Own } from "./settings-parts";
+import { priceBadge, type DiscountDraft } from "./pricing";
+import { ApiRules, BadDiscount, Discount, Own } from "./settings-parts";
 import { CUSTOM, DEFAULT_PPM, sameOffer, withApis } from "./settings-edit";
 import {
   previewOf,
@@ -34,8 +35,6 @@ import {
   field,
   heading,
   modelName,
-  multiple,
-  parseMultiple,
   muted,
   Provider,
   providerName,
@@ -269,6 +268,7 @@ export function TokenMarketSettings({
           </section>
           <CustomSources
             config={data}
+            preview={supply.items}
             decisions={draft?.verifications ?? []}
             version={version}
             stage={stage}
@@ -371,7 +371,7 @@ function SupplierGroup({
         <h4 className="flex min-w-0 flex-1 basis-60 flex-wrap items-center gap-x-3 gap-y-1 text-sm font-semibold text-slate-900">
           {id === CUSTOM ? w("模型与售价", "Models and prices") : <Provider id={id} />}
           <span className="whitespace-nowrap font-medium tabular-nums text-slate-700">
-            {w("官方价", "List")} × {multiple(config.suppliers[id])}
+            {priceBadge(config.suppliers[id], w)}
           </span>
           {apiIds
             .filter((a) => config.apiRules[id]?.includes(a))
@@ -649,7 +649,7 @@ function SaveDialog({
 function ChangeList({ changes, verifications }: { changes: Change[]; verifications: Decision[] }) {
   const w = useWords();
   const discount = (v?: number | null) =>
-    v === undefined ? undefined : v === null ? w("跟随供应商", "Supplier’s") : "× " + multiple(v);
+    v === undefined ? undefined : v === null ? w("跟随供应商", "Supplier’s") : priceBadge(v, w);
   const status = (v?: boolean) => (v === undefined ? undefined : v ? w("开放", "Published") : w("不开放", "Draft"));
   const describe = (e: Edit): [React.ReactNode, string | undefined, string | undefined] => {
     const of = "supplier" in e && e.supplier ? <Provider id={e.supplier} /> : null;
@@ -810,8 +810,8 @@ function SupplierDialog({
   const apis =
     rules[chosen] ?? config.apiRules[chosen] ?? (id ? [] : apiIds.filter((a) => max.includes(a)).slice(0, 1));
   const saved = config.suppliers[chosen];
-  const [text, setText] = React.useState(multiple(saved ?? DEFAULT_PPM));
-  const ppm = parseMultiple(text);
+  const [discount, setDiscount] = React.useState<DiscountDraft>({ ppm: saved ?? DEFAULT_PPM });
+  const { ppm } = discount;
   const products = config.products.filter((p) => chosen in p.sources);
   const rows = products.flatMap((p) => {
     const base = supply.find((v) => v.model === p.model && v.supplier === chosen)?.price?.rates["standard/base"];
@@ -821,7 +821,7 @@ function SupplierDialog({
     <Dialog
       title={id ? providerName(id, w) : w("添加供应商", "Add supplier")}
       subtitle={id ? w("默认售价折扣和接收的 API", "Default discount and accepted APIs") : undefined}
-      dirty={!!selected || text !== multiple(saved ?? DEFAULT_PPM) || !!rules[chosen]}
+      dirty={!!selected || ppm !== (saved ?? DEFAULT_PPM) || !!rules[chosen]}
       close={close}
       footer={
         <>
@@ -923,25 +923,15 @@ function SupplierDialog({
         </fieldset>
       )}
       <label className="grid gap-1">
-        <span className={muted}>{w("售价折扣（官方价倍数）", "Discount (multiple of the list price)")}</span>
-        <span className="flex items-center gap-2">
-          <input
-            className={field + " w-32"}
-            inputMode="decimal"
-            autoFocus={!!id}
-            aria-invalid={!ppm}
-            value={text}
-            onChange={(e) => setText(e.target.value.trim())}
-          />
-          <span className={muted}>{w("0.1 即一折", "0.1 is 10% of list")}</span>
-        </span>
+        <span className={muted}>{w("售价折扣", "Discount")}</span>
+        <Discount label={w("售价折扣", "Discount")} value={discount} set={setDiscount} autoFocus={!!id} />
       </label>
       {supportsOrders && <ApiRules max={max} value={apis} set={(v) => setRules({ ...rules, [chosen]: v })} />}
       {chosen && !supportsOrders && <p className={muted}>{unavailableReason(config, chosen, w)}</p>}
       {!ppm ? (
         <BadDiscount />
       ) : rows.length ? (
-        <table className="w-full text-left text-xs leading-6 tabular-nums">
+        <table className="w-full text-left text-xs leading-6 tabular-nums [overflow-wrap:anywhere]">
           <thead>
             <tr className="text-slate-500">
               <th className="font-normal">{w("买家价 / 百万 Token", "Buyer price / 1M tokens")}</th>

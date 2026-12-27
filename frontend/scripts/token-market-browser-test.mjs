@@ -971,7 +971,7 @@ try {
   assert.equal(await devin.getByRole("button", { name: "添加模型" }).count(), 1);
   await openai.getByRole("button", { name: "编辑供应商" }).click();
   await popup.getByRole("checkbox", {name:/Chat Completions/}).waitFor();
-  await popup.getByLabel("售价折扣").fill("0.2");
+  await popup.getByLabel("售价折扣").fill("2");
   await popup.getByText("$0.40").waitFor();
   await apply();
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
@@ -990,10 +990,10 @@ try {
   assert.equal(await popup.getByText("OpenAI OAuth").count(), 0);
   await popup.getByLabel("模型 ID").fill("gpt-6.1-fixture");
   await popup.getByText(/OpenAI OAuth 已在出售该模型/).waitFor();
-  await popup.getByLabel("售价折扣").fill("0.05");
+  await popup.getByLabel("售价折扣").fill("0.5");
   await apply();
   await router.getByText("$0.10 / $0.50", { exact: true }).waitFor();
-  await router.getByText("单独 × 0.05").waitFor();
+  await router.getByText("单独 · 0.5 折").waitFor();
   // Edits wait in a draft that survives a look at another tab.
   await openai.getByText("$0.40 / $2.00", { exact: true }).waitFor();
   // Custom sources: every review is listed, and a new one prices its model at once.
@@ -1006,11 +1006,11 @@ try {
   await popup.getByText("relay--home").waitFor();
   assert.equal(await popup.getByRole("checkbox", { name: "Responses", exact: true }).isChecked(), true);
   assert.equal(await popup.getByRole("checkbox", { name: "gpt-6.1-fixture" }).isChecked(), true);
-  await popup.getByLabel("GPT-6.1 Fixture 折扣").fill("0.04");
+  await popup.getByLabel("GPT-6.1 Fixture 折扣").fill("0.4");
   await popup.getByLabel(/公开说明/).fill("已核对账号");
   await popup.getByRole("button", { name: "加入草稿" }).click();
   await custom.getByText("share-relay").waitFor();
-  await custom.getByText("单独 × 0.04").waitFor();
+  await custom.getByText("单独 · 0.4 折").waitFor();
   assert.equal(configured, undefined);
   await page.getByRole("tab", { name: "模型广场", exact: true }).click();
   await page.getByRole("tab", { name: "管理", exact: true }).click();
@@ -1018,8 +1018,8 @@ try {
   await page.getByText("5 项修改未保存").waitFor();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   const save = page.getByRole("dialog").getByRole("button", { name: "保存", exact: true });
-  await popup.getByText("× 0.2", { exact: true }).waitFor();
-  await popup.getByText("+ × 0.05", { exact: true }).waitFor();
+  await popup.getByText("2 折", { exact: true }).waitFor();
+  await popup.getByText("+ 0.5 折", { exact: true }).waitFor();
   assert.equal(await save.isDisabled(), true, "resale confirmation is required");
   await page.getByRole("dialog").getByRole("checkbox").check();
   await save.click();
@@ -1127,10 +1127,10 @@ try {
   assert.equal(await create.isDisabled(), true, "consent is required");
   await dialog.getByText("同意由第三方卖家处理").click();
   await dialog.getByText("更多限制").click();
-  const cap = dialog.getByLabel(/最高价格倍率/);
-  await cap.fill("0.0000001");
-  assert.equal(await create.isDisabled(), true, "price cap accepts up to six decimals");
-  await cap.fill("0.1");
+  const cap = dialog.getByLabel(/最高价格/);
+  await cap.fill("0.000001");
+  assert.equal(await create.isDisabled(), true, "Chinese price cap accepts up to five decimals");
+  await cap.fill("1");
   await create.click();
   await dialog.getByRole("button", { name: "显示 API Key" }).click();
   await dialog.getByText(issuedKey, { exact: true }).waitFor();
@@ -1452,7 +1452,7 @@ try {
   assert.equal(receiptHref, "/token-market/?view=usage&order=" + id);
   await button("获取 API Key").click();
   await dialog.getByText("OpenRouter", { exact: true }).filter({ visible: true }).waitFor();
-  await dialog.getByText("限价为官方价 × 0.3").waitFor();
+  await dialog.getByText("最高价格 3 折").waitFor();
   await dismiss();
   await page.goto(new URL(receiptHref, page.url()).href);
   await page.getByRole("dialog").getByText(id, { exact: true }).first().waitFor();

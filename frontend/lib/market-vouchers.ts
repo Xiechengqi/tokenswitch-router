@@ -1,4 +1,5 @@
 import { authFetch, readAuthState, type AuthState } from "@/lib/auth";
+import { relativePrice } from "./market-price";
 import { ServerClock } from "@/lib/server-clock";
 import { ApiError, parseJson } from "@/lib/api";
 import { sameLoginContext } from "@/lib/password-auth";
@@ -12,7 +13,7 @@ export type VoucherPolicy = {
   version: number;
   outstandingMinor: number;
   paymentMinutes: number;
-  /** The range a seller's price multiplier may take; 10000 is the face value. */
+  /** Allowed prices in basis points of face value. */
   minMultiplierBps: number;
   maxMultiplierBps: number;
 };
@@ -127,9 +128,9 @@ export type ListingHiddenReason = "empty" | "closed" | "unverified" | "suspended
 export type Listing = Pick<VoucherPayment, "currency" | "method"> & {
   id: string;
   faceMinor: number;
-  /** Unit price now: the face value at the live rate times the multiplier. Null while a CNY rate is stale. */
+  /** Unit price at the live rate and effective percentage. Null while a CNY rate is stale. */
   priceMinor: number | null;
-  /** The seller's multiplier, and the one it sells at (clamped to the Owner's range). */
+  /** The seller's price and effective price in basis points (clamped to the Owner's range). */
   multiplierBps: number;
   effectiveBps: number;
   stock: number;
@@ -550,26 +551,40 @@ export function issueCapacity(access: Pick<VoucherAccess, "mintableUnits" | "rem
   };
 }
 
-/** The multiplier a new listing starts at: the face value. */
 export const voucherDefaultMultiplierBps = 10_000;
-/** `0.90×` */
-export function multiplierText(bps: number) {
-  return `${(bps / 10_000).toFixed(2)}×`;
+export const voucherPercent = (bps: number) => String(bps / 100);
+export const voucherPercentRange = (min: number, max: number) =>
+  voucherPercent(min) + "%" + (min === max ? "" : "–" + voucherPercent(max) + "%");
+
+/** The server accepts whole percentages of face value, in steps of 100 bps. */
+export function parseVoucherPercent(value: string, range?: Pick<VoucherPricing, "minMultiplierBps" | "maxMultiplierBps">) {
+  const text = value.replace(/\s/g, "").replaceAll("。", ".");
+  if (!/^\d+(?:\.0*)?$/.test(text)) return null;
+  const bps = Number(text) * 100;
+  if (bps < 100 || bps > 100_000) return null;
+  return range && (bps < range.minMultiplierBps || bps > range.maxMultiplierBps) ? null : bps;
 }
-/** A multiplier typed as `0.9` / `1.05`, in hundredths, or null while it is not one. */
-export function parseMultiplierBps(value: string) {
-  const text = value.trim();
-  if (!/^\d{1,2}(\.\d{0,2})?$|^\.\d{1,2}$/.test(text)) return null;
-  const bps = Math.round(Number(text) * 100) * 100;
-  return bps >= 100 && bps <= 100_000 ? bps : null;
+
+type VoucherText = (en: string, zh: string) => string;
+
+export function voucherPrice(bps: number, t: VoucherText) {
+  return relativePrice(bps * 100, (zh, en) => t(en, zh), "face");
 }
+
+export function voucherPriceLine(bps: number, rate: number | null, t: VoucherText) {
+  const price = bps === voucherDefaultMultiplierBps ? t("Face value", "按面额") : voucherPrice(bps, t);
+  if (rate !== null) return t("USD/CNY ", "汇率 ") + rateText(rate) + " · " + price;
+  if (bps === voucherDefaultMultiplierBps) return price;
+  return t(bps < voucherDefaultMultiplierBps ? "Face value, " + price : price, "面额 " + price);
+}
+
 /** `7.2000`: the USD/CNY rate a price was made with. */
 export function rateText(micros: number) {
   return (micros / 1_000_000).toFixed(4);
 }
 /**
  * The unit price the server charges: the face value, at the live rate in CNY,
- * times the multiplier clamped to the Owner's range, rounded half up, at least
+ * at the percentage clamped to the Owner's range, rounded half up, at least
  * one minor unit. Null for CNY while the rate is stale.
  */
 export function voucherUnitPrice(faceMinor: number, currency: string, bps: number, pricing: VoucherPricing) {
@@ -590,12 +605,7 @@ export function voucherSellerStep(hasCards: boolean | undefined, hasOrders: bool
 export function voucherSellQuote(pricing: VoucherPricing, locale: string) {
   const { minMultiplierBps: min, maxMultiplierBps: max } = pricing;
   const zh = locale === "zh-CN";
-  const label = (bps: number) => {
-    const delta = (bps - voucherDefaultMultiplierBps) / 100;
-    if (!delta) return zh ? "原价" : "face value";
-    if (delta < 0) return zh ? `${bps / 1000} 折` : `${-delta}% off`;
-    return zh ? `溢价 ${delta}%` : `${delta}% above face value`;
-  };
+  const label = (bps: number) => voucherPrice(bps, (en, cn) => zh ? cn : en);
   const bps = Math.min(max, Math.max(min, voucherDefaultMultiplierBps));
   const currency = pricing.usdCnyRateMicros ? "CNY" : "USD";
   const amount = money(voucherUnitPrice(100, currency, bps, pricing)!, currency);

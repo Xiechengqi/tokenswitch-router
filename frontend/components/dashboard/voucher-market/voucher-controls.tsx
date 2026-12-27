@@ -9,7 +9,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   faceLabel,
   money,
-  multiplierText,
+  voucherPrice,
   voucherRead,
   voucherWrite,
   type VoucherPage,
@@ -81,15 +81,10 @@ const errorZh: Record<string, string> = {
     "订单已有新记录，请刷新后重新核对证据。",
   "Set up how buyers pay you before listing": "请先完成收款设置，再挂售。",
   "Choose USD or CNY": "请选择美元或人民币。",
-  "Choose a price multiplier in hundredths": "倍率最多两位小数。",
-  "Choose a price multiplier within the allowed range":
-    "倍率超出允许范围，请刷新后核对。",
   "The exchange rate is unavailable; try again later":
     "人民币汇率暂时无法更新，请稍后再试。",
   "The price moved with the exchange rate; review the new price":
     "售价已随汇率变动，请核对新售价。",
-  "The lowest multiplier must not exceed the highest":
-    "最低倍率不能高于最高倍率。",
   "Select between 1 and 100 distinct cards": "请选择 1 到 100 张卡片。",
   "Only unused cards show their code":
     "只有未使用的卡片可以查看卡密，请刷新后核对。",
@@ -180,13 +175,13 @@ function successText(
       return t("Payment setup saved", "收款设置已保存");
     case "listCards":
       return t(
-        `Listed ${command.cardIds.length} card(s) at ${multiplierText(command.multiplierBps)}`,
-        `已按 ${multiplierText(command.multiplierBps)} 挂售 ${command.cardIds.length} 张`,
+        `Listed ${command.cardIds.length} card(s) at ${voucherPrice(command.multiplierBps, t)}`,
+        `已按 ${voucherPrice(command.multiplierBps, t)} 挂售 ${command.cardIds.length} 张`,
       );
     case "repriceCards":
       return t(
-        `Moved ${command.cardIds.length} card(s) to ${multiplierText(command.multiplierBps)}`,
-        `已将 ${command.cardIds.length} 张改为 ${multiplierText(command.multiplierBps)}`,
+        `Repriced ${command.cardIds.length} card(s) at ${voucherPrice(command.multiplierBps, t)}`,
+        `已将 ${command.cardIds.length} 张改为 ${voucherPrice(command.multiplierBps, t)}`,
       );
     case "unlistCards":
       return t(
@@ -246,6 +241,14 @@ export function useVoucherErrorText() {
   const { locale, t: translate } = useLocaleText();
   return (e: unknown) => {
     const message = e instanceof Error ? e.message : String(e);
+    switch (message) {
+      case "Choose a price multiplier in hundredths":
+        return t("Enter a whole percentage of face value from 1% to 1000%.", "请填写面额的 1%–1000%，只填整数。");
+      case "Choose a price multiplier within the allowed range":
+        return t("Price outside the allowed range. Refresh and check the limits.", "售价超出允许范围，请刷新后核对。");
+      case "The lowest multiplier must not exceed the highest":
+        return t("The minimum price cannot exceed the maximum.", "最低售价不能高于最高售价。");
+    }
     const coded =
       e instanceof ApiError && (buyingErrorText(e, t) || codedErrorText(e, t));
     if (coded) return coded;

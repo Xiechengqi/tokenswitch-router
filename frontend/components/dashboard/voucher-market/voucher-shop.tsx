@@ -12,10 +12,9 @@ import {
   checkVoucherReservations,
   faceLabel,
   money,
-  multiplierText,
+  voucherPriceLine,
   pendingVoucherBuy,
   pendingVoucherBuys,
-  rateText,
   voucherFaces,
   voucherMaxBatch,
   voucherPublicListings,
@@ -628,16 +627,13 @@ function VoucherBuyDialog({
                         {valid && price !== null ? money(price * n, listing.currency) : "—"}
                       </dd>
                     </div>
-                    {rate !== null && valid ? (
+                    {valid ? (
                       <div className="flex items-baseline justify-between gap-3 text-xs">
                         <dt className="shrink-0 text-slate-500">
                           {t("Priced at", "计价")}
                         </dt>
                         <dd className="min-w-0 break-words text-right tabular-nums text-slate-600">
-                          {t(
-                            `USD/CNY ${rateText(rate)} × ${multiplierText(listing.effectiveBps)}`,
-                            `汇率 ${rateText(rate)} × 倍率 ${multiplierText(listing.effectiveBps)}`,
-                          )}
+                          {voucherPriceLine(listing.effectiveBps, rate, t)}
                         </dd>
                       </div>
                     ) : null}

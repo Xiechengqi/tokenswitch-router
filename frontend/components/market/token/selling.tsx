@@ -11,6 +11,7 @@ import {
 } from "@/lib/share-value-quota";
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
+import { sellerPrice } from "./pricing";
 import { Alert, Button } from "@heroui/react";
 import { CalendarClock, ChevronDown, Clock3, Coins, Gauge, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleLine, ScheduleRow, scheduleText, useSchedule } from "./schedule-editor";
@@ -37,7 +38,6 @@ import {
   date,
   Dialog,
   Empty,
-  multiple,
   Provider,
   field,
   heading,
@@ -884,10 +884,9 @@ export function Selling({
   const priced = catalog.models.filter(
     (m) => m.price && sold.some((s) => s.model === m.model && s.providerType === m.supplier),
   );
-  const net = (priced.length ? priced : catalog.models)
-    .map((m) => (m.coefficientPpm * (10000 - catalog.commissionBps)) / 10000)
+  const prices = (priced.length ? priced : catalog.models)
+    .map((m) => m.coefficientPpm)
     .sort((a, b) => a - b);
-  const range = [...new Set([net[0], net[net.length - 1]])];
   const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision) =>
     submit.run(async () => {
       if (!remove && !catalog.email) throw Error(w("请先刷新市场报价。", "Refresh the catalog first."));
@@ -1025,15 +1024,14 @@ export function Selling({
           <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
           <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
         </div>
-        <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
+        <dl className="grid min-w-0 grid-cols-2 gap-2 [overflow-wrap:anywhere] lg:grid-cols-4">
           <RentalStat
             icon={Tag}
             label={w("到手价", "You receive")}
-            value={net.length ? range.map(multiple).join("–") + "×" : "—"}
-            unit={w("官方价", "list price")}
+            value={prices.length ? sellerPrice(prices[0], catalog.commissionBps, w, prices[prices.length - 1]) : "—"}
             hint={
               catalog.email
-                ? w("已扣服务费", "After the fee of") + " " + catalog.commissionBps / 100 + "%"
+                ? w("按官方价算，已扣服务费", "After the fee of") + " " + catalog.commissionBps / 100 + "%"
                 : w("报价暂不可用", "Pricing unavailable")
             }
           />
@@ -1388,8 +1386,8 @@ function Limits({
                       >
                         <Provider id={row.supplier!} logoOnly />
                         <span className="min-w-0 truncate">{modelName(row.model!)}</span>
-                        <span className={"tabular-nums " + (picked ? "text-sky-700" : "text-slate-500")}>
-                          × {multiple(((row.coefficientPpm ?? 0) * (10000 - fee)) / 10000)}
+                        <span className={"min-w-0 whitespace-normal tabular-nums " + (picked ? "text-sky-700" : "text-slate-500")}>
+                          {w("到手 ", "")}{sellerPrice(row.coefficientPpm ?? 0, fee, w)}
                         </span>
                       </button>
                     );
@@ -1415,8 +1413,8 @@ function Limits({
           {offers.length ? (
             <p className={"-mt-2 " + muted}>
               {w(
-                "× 后为到手价，按官方价倍数，已扣服务费。",
-                "× is what you receive, as a multiple of list price after the fee.",
+                "各模型显示的是扣除服务费后的到手价。",
+                "Each model shows what you receive after the service fee.",
               )}
             </p>
           ) : null}

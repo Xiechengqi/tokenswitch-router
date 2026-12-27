@@ -1,5 +1,5 @@
 import type { Api, Price } from "./common";
-import { multiple, parseMultiple } from "./pricing";
+import type { DiscountDraft } from "./pricing";
 import type { Editable } from "./settings-draft";
 import { CUSTOM, DEFAULT_PPM, withOffer } from "./settings-edit";
 
@@ -33,7 +33,7 @@ export function suggestionGroups(config: Editable, suppliers: SuggestedSupplier[
       models,
       missing: rows.filter((m) => !m.price),
       selected: new Set(models.length <= 20 ? models.map((m) => m.model) : []),
-      discount: multiple(config.suppliers[id] ?? DEFAULT_PPM),
+      discount: { ppm: config.suppliers[id] ?? DEFAULT_PPM } as DiscountDraft,
     }];
   });
 }
@@ -50,7 +50,7 @@ export function mergeSuggestions(config: Editable, groups: Group[]) {
   for (const { supplier, models, selected, discount } of groups) {
     const picked = models.filter((m) => m.price && selected.has(m.model));
     if (!picked.length) continue;
-    const ppm = parseMultiple(discount);
+    const { ppm } = discount;
     if (!ppm) invalid = true;
     else suppliers[supplier] = ppm;
     const prior = apiRules[supplier] ?? [];

@@ -15,7 +15,8 @@ import { modelGroups, offerStatus } from "./model-groups";
 import { firstApi } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { useThirdPartyNote } from "./trial";
-import { allowsOffer, scopeTags, type ScopeTag } from "./pricing";
+import { allowsOffer, priceBadge, scopeTags, type DiscountDraft, type ScopeTag } from "./pricing";
+import { Discount, discountError } from "./settings-parts";
 import { keyExhaustedText } from "./spend-copy";
 import {
   api,
@@ -29,8 +30,6 @@ import {
   modelName,
   money,
   money2,
-  multiple,
-  parseMultiple,
   muted,
   Provider,
   providerName,
@@ -90,6 +89,9 @@ export type KeyAccess = {
   maxCoefficientPpm?: number | null;
   initialKey?: string;
 };
+
+const capText = (ppm: number | null | undefined, w: Words) =>
+  ppm == null ? w("不限价", "No price cap") : w("最高价格 ", "Price cap · ") + priceBadge(ppm, w);
 
 const KEY_LIMIT = 20;
 
@@ -186,9 +188,7 @@ export function ModelConnection({
                   <h4 className="font-medium [overflow-wrap:anywhere]">{k.label}</h4>
                   <span className={muted}>
                     …{k.suffix} ·{" "}
-                    {k.maxCoefficientPpm == null
-                      ? w("不限价", "No price cap")
-                      : w("限价为官方价 × ", "Cap × ") + multiple(k.maxCoefficientPpm)}
+                    {capText(k.maxCoefficientPpm, w)}
                   </span>
                   {catalog.models.some(
                     (m) =>
@@ -628,7 +628,7 @@ function Row({
         )}
         {k.maxCoefficientPpm != null ? (
           <span className={"basis-full tabular-nums " + muted}>
-            {w("限价为官方价", "Price cap · list")} × {multiple(k.maxCoefficientPpm)}
+            {capText(k.maxCoefficientPpm, w)}
           </span>
         ) : null}
       </div>
@@ -846,9 +846,9 @@ function Editor({
   const [period, setPeriod] = React.useState<KeyRules["limitPeriod"] | "none">(
     saved ? (saved.limitUnits == null ? "none" : saved.limitPeriod) : "month",
   );
-  const [cap, setCap] = React.useState(saved?.maxCoefficientPpm == null ? "" : multiple(saved.maxCoefficientPpm));
-  const ceiling = parseMultiple(cap.trim()) ?? null;
-  const badCap = !!cap.trim() && ceiling == null;
+  const [cap, setCap] = React.useState<DiscountDraft>({ ppm: saved?.maxCoefficientPpm ?? null });
+  const ceiling = cap.ppm ?? null;
+  const badCap = cap.ppm === undefined;
   const [amount, setAmount] = React.useState(cents(saved?.limitUnits ?? null));
   // Number of days from now, a chosen date, or no end.
   const [expiry, setExpiry] = React.useState<"never" | "30" | "90" | "date">(saved?.expiresMs ? "date" : "never");
@@ -863,6 +863,8 @@ function Editor({
   const shared =
     new Set(reachable.map((m) => m.model)).size <
     new Set(reachable.map((m) => JSON.stringify([m.supplier, m.model]))).size;
+  const capBase = reachable.every((m) => m.model === reachable[0].model)
+    ? reachable.find((m) => m.price)?.price?.rates["standard/base"] : undefined;
   const tooLow = ceiling != null && !reachable.some((m) => m.coefficientPpm <= ceiling);
   const minor = parseNonNegativeUsdMinor(amount);
   const badAmount = period !== "none" && (minor === null || minor < 10 || minor > 1_000_000_000);
@@ -914,7 +916,7 @@ function Editor({
         });
   const thirdParty = useThirdPartyNote();
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
-  const typed = JSON.stringify([label, all, picked, period, cap, amount, expiry, day, consent]);
+  const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent]);
   const [untouched] = React.useState(typed);
   return (
     <Dialog
@@ -964,8 +966,7 @@ function Editor({
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-700">
             <Provider id={offer.supplier} />
             <span className="tabular-nums">
-              {w("限价为官方价 × ", "Cap × ")}
-              {multiple(offer.coefficientPpm)}
+              {capText(offer.coefficientPpm, w)}
             </span>
           </div>
           <p className={muted}>
@@ -1032,7 +1033,7 @@ function Editor({
             {shared ? (
               <p className={(mode === "pick" ? "mt-1.5 " : "") + muted}>
                 {w(
-                  "新会话选可用的最低价。会话进行中不换供应商，除非它不可用或超出最高倍率。",
+                  "新会话选可用的最低价。会话进行中不换供应商，除非它不可用或超过最高价格。",
                   "A new conversation takes the lowest available price and keeps that supplier until it is unavailable or over your cap.",
                 )}
               </p>
@@ -1092,11 +1093,7 @@ function Editor({
               [
                 offer
                   ? ""
-                  : ceiling == null
-                    ? w("不限价", "No price cap")
-                    : w("限价为官方价 × ", "Cap: list × ") +
-                      multiple(ceiling) +
-                      (tooLow ? w("（暂无符合的模型）", " (no model fits)") : ""),
+                  : capText(ceiling, w) + (tooLow ? w("（暂无符合的模型）", " (no model fits)") : ""),
                 expiry === "never"
                   ? w("长期有效", "Never expires")
                   : expiry === "date"
@@ -1112,27 +1109,17 @@ function Editor({
             {offer ? null : (
               <div>
                 <label className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-medium text-slate-700">
-                    {w("最高价格倍率", "Maximum price multiplier")}
-                  </span>
-                  <span className={"ml-auto " + muted}>{w("官方价", "List price")} ×</span>
-                  <input
-                    className={field + " w-28 tabular-nums"}
-                    inputMode="decimal"
-                    maxLength={12}
-                    value={cap}
-                    placeholder={w("不限", "No cap")}
-                    aria-invalid={badCap}
-                    onChange={(e) => setCap(e.target.value)}
-                  />
+                  <span className="text-xs font-medium text-slate-700">{w("最高价格", "Price cap")}</span>
+                  <Discount optional label={w("最高价格", "Price cap")} value={cap} set={setCap} base={capBase} />
                 </label>
-                <p className={"mt-1.5 " + (badCap ? "text-xs leading-5 text-rose-800" : muted)}>
-                  {badCap
-                    ? w("请输入 0.000001 至 100，最多六位小数。", "Enter 0.000001 to 100, with up to six decimals.")
-                    : tooLow
-                      ? w("所选范围内暂时没有符合限价的模型。", "No selected model currently fits this price cap.")
-                      : w("0.1 即最多付官方价的一折。", "0.1 pays at most 10% of list.")}
+                <p className={"mt-1.5 " + muted}>
+                  {w("留空不限价。高于这个价格的供应商不会被使用。", "Leave blank for no cap. Suppliers above this price won’t be used.")}
                 </p>
+                {badCap || tooLow ? (
+                  <p className="text-xs leading-5 text-rose-800">
+                    {badCap ? discountError(w) : w("所选范围内暂时没有符合限价的模型。", "No selected model currently fits this price cap.")}
+                  </p>
+                ) : null}
               </div>
             )}
             <fieldset className="min-w-0">

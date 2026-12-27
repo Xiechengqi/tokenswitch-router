@@ -369,7 +369,7 @@ export const sum = (
   rows: Summary[],
   key: "todayUnits" | "monthUnits" | "pendingUnits" | "disputedUnits" | "heldUnits" | "shortfallUnits",
 ) => rows.reduce((v, row) => v + BigInt(row[key]), 0n);
-export { multiple, parseMultiple, rate } from "./pricing";
+export { rate } from "./pricing";
 
 export function Tariff({
   price,

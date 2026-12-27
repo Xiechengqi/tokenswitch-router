@@ -83,7 +83,10 @@ function tokenStat(guide: MarketGuideResponse | undefined, w: Words) {
   if (!token || !token.open) return "";
   if (token.models <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
   const parts: string[] = [];
-  if (token.lowestPpm != null) parts.push(w(`官方价 ${priceBadge(token.lowestPpm, w)}起`, `up to ${priceBadge(token.lowestPpm, w)} official prices`));
+  if (token.lowestPpm != null) {
+    const price = priceBadge(token.lowestPpm, w);
+    parts.push(w(price + "起", (token.lowestPpm < 1_000_000 ? "up to " : "from ") + price));
+  }
   parts.push(w(`${token.models} 个模型可用`, token.models === 1 ? "1 model available" : `${token.models} models available`));
   return parts.join(" · ");
 }

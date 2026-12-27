@@ -2,6 +2,7 @@
 /* For the Router owner: where every request goes, while it happens. The page
  * reads only; routing itself is not changed from here. */
 import * as React from "react";
+import { priceBadge } from "./pricing";
 import {
   Activity,
   ArrowRight,
@@ -26,7 +27,6 @@ import {
   money,
   money4,
   More,
-  multiple,
   muted,
   Provider,
   tab,
@@ -477,7 +477,7 @@ function Row({
                       {nameOf(names, hop.shareId)}
                     </span>
                     {hop.ppm != null ? (
-                      <span className="shrink-0 tabular-nums text-slate-500">× {multiple(hop.ppm)}</span>
+                      <span className="min-w-0 tabular-nums text-slate-500">{priceBadge(hop.ppm, w)}</span>
                     ) : null}
                     <span className={"inline-flex shrink-0 items-center gap-1 tabular-nums " + INK[state.tone]}>
                       <Dot tone={state.tone} pulse={hop.finishedMs == null} />
@@ -622,7 +622,7 @@ function CandidateRow({
           </span>
         ) : null}
       </span>
-      <span className="text-right tabular-nums text-slate-600">{c.ppm == null ? "" : "× " + multiple(c.ppm)}</span>
+      <span className="text-right tabular-nums text-slate-600">{c.ppm == null ? "" : priceBadge(c.ppm, w)}</span>
       <span className={"flex min-w-0 items-center gap-1.5 " + INK[state.tone]}>
         <Dot tone={state.tone} />
         <span className="min-w-0 [overflow-wrap:anywhere]">{state.text}</span>
@@ -807,7 +807,7 @@ function Step({
           <p className="flex min-w-0 items-center gap-1.5 text-xs">
             {hop.supplier ? <Provider id={hop.supplier} logoOnly /> : null}
             <span className="min-w-0 truncate font-medium text-slate-900">{nameOf(names, hop.shareId)}</span>
-            {hop.ppm != null ? <span className="tabular-nums text-slate-600">× {multiple(hop.ppm)}</span> : null}
+            {hop.ppm != null ? <span className="tabular-nums text-slate-600">{priceBadge(hop.ppm, w)}</span> : null}
           </p>
           <dl className="grid grid-cols-[repeat(auto-fit,minmax(5.5rem,1fr))] gap-x-3 gap-y-1.5 text-xs">
             {facts.map(([label, value]) => (

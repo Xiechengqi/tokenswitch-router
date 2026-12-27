@@ -69,8 +69,8 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
       ? [
           w("马上生效", "It starts right away"),
           w(
-            `今天的额度立刻变成 $${value}，已用的不清零。补 $${value - current} × ${discountText(growRate, w)} × ${days} 天 = ${money(extra)}。${s.nextDailyUsd < current ? "下期仍按你之前改的来。" : `下期起 30 天 ${next}。`}`,
-            `Today's quota becomes $${value}; what you used stays used. You pay $${value - current} × ${discountText(growRate, w)} × ${days} days = ${money(extra)}. ${s.nextDailyUsd < current ? "The next period stays as you planned it." : `The next 30 days cost ${next}.`}`,
+            `今天的额度立刻变成 $${value}，已用的不清零。新增 $${value - current}/天 × ${days} 天，按 ${discountText(growRate, w)} 补 ${money(extra)}。${s.nextDailyUsd < current ? "下期仍按你之前改的来。" : `下期起 30 天 ${next}。`}`,
+            `Today's quota becomes $${value}. Usage so far still counts. The extra $${value - current}/day × ${days} days costs ${money(extra)} (${discountText(growRate, w)}). ${s.nextDailyUsd < current ? "The next period stays as you planned it." : `The next 30 days cost ${next}.`}`,
           ),
         ]
       : value === 0

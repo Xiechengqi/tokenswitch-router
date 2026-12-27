@@ -6,7 +6,6 @@ import {
   downloadText,
   faceLabel,
   money,
-  multiplierText,
   voucherDefaultMultiplierBps,
   voucherUnitPrice,
   type Card,
@@ -25,10 +24,10 @@ import {
   type Actions,
 } from "./voucher-controls";
 import {
-  MultiplierField,
+  VoucherPriceField,
   SellingDialog,
   Summary,
-  useMultiplier,
+  useVoucherPrice,
 } from "./voucher-selling-dialogs";
 
 /* Dialogs for a selection of cards: list or reprice them, export (reveal)
@@ -53,7 +52,7 @@ export function byFace<T extends { faceMinor: number }>(cards: T[]) {
 export const faceTotal = (cards: { faceMinor: number }[]) =>
   cards.reduce((sum, c) => sum + c.faceMinor, 0);
 
-/** The multiplier most of these cards sell at, else the seller's busiest tier, else 1.00. */
+/** Start with the most common price, then an existing listing, then face value. */
 function startingBps(cards: Card[], listings: Listing[]) {
   const counts = new Map<number, number>();
   for (const c of cards)
@@ -66,7 +65,7 @@ function startingBps(cards: Card[], listings: Listing[]) {
   return [...counts.entries()].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
 }
 
-/** Put unused cards on sale, or move listed ones to another multiplier. */
+/** List unused cards or change their price. */
 export function PriceCardsDialog({
   mode,
   cards,
@@ -87,7 +86,7 @@ export function PriceCardsDialog({
   onDone: () => void;
 }) {
   const t = useVText();
-  const multiplier = useMultiplier(pricing, startingBps(cards, listings));
+  const price = useVoucherPrice(pricing, startingBps(cards, listings));
   const groups = byFace(cards);
   const single = groups.length === 1 ? groups[0].faceMinor : undefined;
   const seen = cards.filter((c) => c.revealedAt).length;
@@ -96,11 +95,11 @@ export function PriceCardsDialog({
   );
   const unchanged =
     mode === "reprice" &&
-    cards.every((c) => c.multiplierBps === multiplier.bps);
+    cards.every((c) => c.multiplierBps === price.bps);
   const unit = (face: number) =>
-    multiplier.bps === null
+    price.bps === null
       ? null
-      : voucherUnitPrice(face, profile.currency, multiplier.bps, pricing);
+      : voucherUnitPrice(face, profile.currency, price.bps, pricing);
   return (
     <SellingDialog
       title={
@@ -110,13 +109,13 @@ export function PriceCardsDialog({
       }
       work={work}
       onCancel={onCancel}
-      canSubmit={multiplier.bps !== null && !unchanged}
+      canSubmit={price.bps !== null && !unchanged}
       onSubmit={() =>
         void work.run(
           {
             action: mode === "list" ? "listCards" : "repriceCards",
             cardIds: cards.map((c) => c.id),
-            multiplierBps: multiplier.bps!,
+            multiplierBps: price.bps!,
           },
           onDone,
         )
@@ -124,36 +123,17 @@ export function PriceCardsDialog({
       submit={
         mode === "list"
           ? t(`List ${cards.length}`, `挂售 ${cards.length} 张`)
-          : t("Save price", "保存倍率")
+          : t("Save price", "保存售价")
       }
     >
-      <MultiplierField
+      <VoucherPriceField
         currency={profile.currency}
         face={single}
         pricing={pricing}
-        value={multiplier.value}
-        onChange={multiplier.setValue}
-        bps={multiplier.bps}
+        price={price}
+        tiers={tiers}
         autoFocus
       />
-      {tiers.length ? (
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="mr-1 text-xs text-slate-500">
-            {t("Your current prices", "现有挂售倍率")}
-          </span>
-          {tiers.map((bps) => (
-            <button
-              key={bps}
-              type="button"
-              aria-pressed={multiplier.bps === bps}
-              className={cn(chip(multiplier.bps === bps), "tabular-nums")}
-              onClick={() => multiplier.setValue((bps / 10_000).toFixed(2))}
-            >
-              {multiplierText(bps)}
-            </button>
-          ))}
-        </div>
-      ) : null}
       <Summary
         rows={[
           ...groups.map(
@@ -182,8 +162,8 @@ export function PriceCardsDialog({
       {unchanged ? (
         <p className="text-xs text-slate-500">
           {t(
-            "These cards already sell at this multiplier.",
-            "这些卡片已按该倍率挂售。",
+            "These cards are already listed at this price.",
+            "这些卡片已按该售价挂售。",
           )}
         </p>
       ) : null}
@@ -198,8 +178,8 @@ export function PriceCardsDialog({
         ) : null}
         <li>
           {t(
-            "Cards at the same face and multiplier show as one offer in the shop.",
-            "同面额、同倍率的卡片在选购中合并为一个报价。",
+            "Cards with the same face value and price appear as one offer in the shop.",
+            "同面额、同售价的卡片在选购中合并为一个报价。",
           )}
         </li>
         <li>

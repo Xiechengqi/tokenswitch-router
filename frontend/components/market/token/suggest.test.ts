@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Price } from "./common";
 import type { Editable } from "./settings-draft";
+import { discountText, editDiscount } from "./pricing";
 import { CUSTOM, DEFAULT_PPM } from "./settings-edit";
 import { mergeSuggestions, suggestionGroups, type SuggestedSupplier } from "./suggest";
 
@@ -47,10 +48,11 @@ test("another supplier joins the model without changing its status, billing key 
 test("existing discounts change only on valid edits for selected groups", () => {
   const groups = suggestionGroups(existing, [offer("a", "new")]);
   assert.equal(mergeSuggestions(existing, groups).draft!.suppliers.a, 123456);
-  groups[0].discount = "0.2";
-  assert.equal(mergeSuggestions(existing, groups).draft!.suppliers.a, 200000);
+  groups[0].discount = editDiscount("1。5", "折");
+  assert.equal(discountText(groups[0].discount, "%"), "15");
+  assert.equal(mergeSuggestions(existing, groups).draft!.suppliers.a, 150000);
   assert.equal(existing.suppliers.a, 123456);
-  groups[0].discount = "0";
+  groups[0].discount = editDiscount("0", "%");
   assert.equal(mergeSuggestions(existing, groups).draft, undefined);
   groups[0].selected.clear();
   assert.equal(mergeSuggestions(existing, groups).draft, undefined);

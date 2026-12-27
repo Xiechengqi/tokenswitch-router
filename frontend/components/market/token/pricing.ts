@@ -1,21 +1,53 @@
+import { decimalText, relativePrice } from "@/lib/market-price";
 import type { KeyScope, Model, Price, Rates, Words } from "./common";
 
 type Offers = { models: Pick<Model, "model" | "supplier" | "coefficientPpm" | "price">[] };
 
-/** "0.1" as 100000, or undefined when it is not a usable discount. */
-export function parseMultiple(text: string) {
+type Unit = "折" | "%";
+/** null means empty (inherit or uncapped), undefined means invalid. */
+export type DiscountDraft = { ppm: number | null | undefined; text?: string; unit?: Unit };
+
+export function editDiscount(raw: string, unit: Unit, daily = false): DiscountDraft {
+  const text = raw.replace(/\s/g, "").replaceAll("。", ".");
+  if (!text) return { ppm: null };
+  const places = unit === "折" ? 5 : 4;
   const [whole, fraction = ""] = text.split(".");
-  const ppm = /^\d{1,3}(?:\.\d{1,6})?$/.test(text) ? Number(whole + fraction.padEnd(6, "0")) : 0;
-  return ppm >= 1 && ppm <= 100000000 ? ppm : undefined;
+  const ppm = /^\d+(?:\.\d*)?$/.test(text) && fraction.length <= (daily ? 2 : places)
+    ? Number(whole + fraction.padEnd(places, "0")) : 0;
+  const valid = daily ? ppm >= 1 && ppm <= 1_000_000 && ppm % 1000 === 0 : ppm >= 1 && ppm <= 100_000_000;
+  return { text, unit, ppm: valid ? ppm : undefined };
 }
 
-/** 100000 reads as "0.1". */
-export const multiple = (ppm: number) => String(Number((ppm / 1000000).toFixed(6)));
+/** Keep unfinished input such as "1." while editing. Never reparse a draft on a locale change. */
+export function discountText(draft: DiscountDraft, unit: Unit) {
+  if (draft.unit === unit || draft.ppm == null) return draft.text ?? "";
+  return decimalText(draft.ppm, unit === "折" ? 5 : 4);
+}
 
 export function priceBadge(ppm: number, w: Words) {
-  if (ppm === 1_000_000) return w("原价", "List price");
-  if (ppm > 1_000_000) return "× " + multiple(ppm);
-  return w(ppm / 100_000 + " 折", (1_000_000 - ppm) / 10_000 + "% off");
+  return relativePrice(ppm, w, "list");
+}
+
+export function listPriceText(ppm: number, w: Words) {
+  const badge = priceBadge(ppm, w);
+  if (ppm === 1_000_000) return badge;
+  return (ppm < 1_000_000 ? w("官方价 ", "List price, ") : w("官方价", "")) + badge;
+}
+
+/** Keep the fee in basis points until display, even when net proceeds are below one ppm. */
+export function sellerPrice(ppm: number, feeBps: number, w: Words, high = ppm): string {
+  const low = ppm * (10_000 - feeBps);
+  const top = high * (10_000 - feeBps);
+  const list = 10_000_000_000;
+  if (Math.sign(low - list) !== Math.sign(top - list)) {
+    return sellerPrice(ppm, feeBps, w) + w("至", " to ") + sellerPrice(high, feeBps, w);
+  }
+  const span = (places: number, base = 0) =>
+    decimalText(low - base, places) + (low === top ? "" : "–" + decimalText(top - base, places));
+  if (low < list) return w(span(9) + " 折", span(8) + "% of list");
+  if (low === list) return priceBadge(1_000_000, w);
+  const extra = span(8, list) + "%";
+  return w("溢价 " + extra, extra + " above list");
 }
 
 function usd(amount: bigint, decimals: number) {
@@ -92,7 +124,7 @@ function quote(price: Price, ppm: number, usage: typeof defaults) {
   };
 }
 
-/** Use one model-wide distribution with each supplier's current tariff and multiplier. */
+/** Use one model-wide distribution with each supplier's current rates. */
 export function estimate100M(price: Price, ppm: number, mix?: EstimateMix | null) {
   if (mix && Number.isSafeInteger(mix.asOfMs) && mix.asOfMs > 0) {
     const recent = quote(price, ppm, mix);

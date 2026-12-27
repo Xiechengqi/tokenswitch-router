@@ -16,20 +16,20 @@ import {
   heading,
   modelName,
   More,
-  multiple,
   muted,
-  parseMultiple,
   tab,
   useAction,
   useData,
   useWords,
   type Api,
 } from "./common";
-import { previewOf, type Config, type Decision, type Editable } from "./settings-draft";
+import { priceBadge, type DiscountDraft } from "./pricing";
+import { previewOf, type Config, type Decision, type Editable, type Preview } from "./settings-draft";
 import { CUSTOM, DEFAULT_PPM, withVerified, type CustomOffer } from "./settings-edit";
 import { BadDiscount, Discount } from "./settings-parts";
 
 const DAY = 86400000;
+type ModelEdit = { discount?: DiscountDraft; priceKey?: string };
 type Reviewed = {
   shareId: string;
   subdomain: string;
@@ -52,6 +52,7 @@ type Lookup = {
 
 export function CustomSources({
   config,
+  preview,
   decisions,
   version,
   stage,
@@ -59,6 +60,7 @@ export function CustomSources({
   children,
 }: {
   config: Config;
+  preview: Preview[];
   /** Reviews waiting in the draft. */
   decisions: Decision[];
   version: number;
@@ -167,6 +169,7 @@ export function CustomSources({
       {open ? (
         <VerifyDialog
           config={config}
+          preview={preview}
           decisions={decisions}
           id={open.id}
           seed={open.seed}
@@ -187,6 +190,7 @@ export function CustomSources({
 
 function VerifyDialog({
   config,
+  preview,
   decisions,
   id,
   seed,
@@ -195,6 +199,7 @@ function VerifyDialog({
   close,
 }: {
   config: Config;
+  preview: Preview[];
   decisions: Decision[];
   id: string;
   seed?: Reviewed;
@@ -211,7 +216,7 @@ function VerifyDialog({
   const [typed, setTyped] = React.useState<string[]>([]);
   const [adding, setAdding] = React.useState("");
   // Discount and list price of models that no custom source sells yet.
-  const [prices, setPrices] = React.useState<Record<string, { discount?: string; priceKey?: string }>>({});
+  const [prices, setPrices] = React.useState<Record<string, ModelEdit>>({});
   const [explanation, setExplanation] = React.useState(seed?.explanation ?? "");
   const [evidence, setEvidence] = React.useState("");
   const [note, setNote] = React.useState("");
@@ -269,11 +274,12 @@ function VerifyDialog({
     setModels(kept.length ? kept : [...new Set(fixed())].filter((m) => fits(next, m)));
   };
   const priced = (model: string) => sold.find((p) => p.model === model);
+  const keys = new Map(config.products.map((p) => [p.model, p.priceKey]));
   const listPrice = (model: string) =>
-    config.products.find((p) => p.model === model)?.priceKey ?? (prices[model]?.priceKey || model);
+    keys.get(model) ?? (prices[model]?.priceKey || model);
   const badDiscount = models.some((m) => {
-    const text = prices[m]?.discount;
-    return !priced(m) && !!text && !parseMultiple(text);
+    const discount = prices[m]?.discount;
+    return !priced(m) && discount && discount.ppm === undefined;
   });
   const ready =
     !!source &&
@@ -304,7 +310,7 @@ function VerifyDialog({
         .map((model) => ({
           model,
           priceKey: listPrice(model),
-          ppm: parseMultiple(prices[model]?.discount ?? "") ?? null,
+          ppm: prices[model]?.discount?.ppm ?? null,
         }));
       const next = withVerified({ ...config, verifications: decisions }, decision, offers);
       // The Router checks the source once more. Its answer belongs here, not on the page behind.
@@ -337,6 +343,8 @@ function VerifyDialog({
     });
   const check = "flex min-h-9 min-w-0 cursor-pointer items-center gap-2 text-sm";
   const fallback = config.suppliers[CUSTOM] ?? DEFAULT_PPM;
+  const rates = new Map(preview.filter((v) => !v.removed && v.price)
+    .map((v) => [keys.get(v.model), v.price!.rates["standard/base"]]));
   return (
     <Dialog
       title={w("核验来源", "Verify a source")}
@@ -431,13 +439,13 @@ function VerifyDialog({
                 {candidates.map((m) => {
                   const on = models.includes(m);
                   const offer = priced(m);
-                  const set = (v: { discount?: string; priceKey?: string }) =>
+                  const set = (v: ModelEdit) =>
                     setPrices({ ...prices, [m]: { ...prices[m], ...v } });
-                  const unknown = !config.products.some((p) => p.model === m) && !config.priceKeys.includes(m);
+                  const unknown = !keys.has(m) && !config.priceKeys.includes(m);
                   return (
                     <li key={m} className="grid gap-1 px-3 py-1.5">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <label className={check + " flex-1"}>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <label className={check + " min-w-0 flex-1 basis-32"}>
                           <input
                             type="checkbox"
                             className="shrink-0"
@@ -454,12 +462,14 @@ function VerifyDialog({
                         </label>
                         {offer ? (
                           <span className="text-sm tabular-nums text-slate-600">
-                            × {multiple(offer.sources[CUSTOM] ?? fallback)}
+                            {priceBadge(offer.sources[CUSTOM] ?? fallback, w)}
                           </span>
                         ) : on ? (
                           <Discount
                             label={modelName(m) + " " + w("折扣", "discount")}
-                            value={prices[m]?.discount ?? ""}
+                            optional
+                            value={prices[m]?.discount ?? { ppm: null }}
+                            base={rates.get(listPrice(m))}
                             fallback={fallback}
                             set={(discount) => set({ discount })}
                           />

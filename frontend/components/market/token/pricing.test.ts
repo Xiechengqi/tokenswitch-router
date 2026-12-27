@@ -1,14 +1,63 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import type { Price, Rates } from "./common";
-import { allowsOffer, estimate100M, multiple, parseMultiple, priceBadge, rate, scopeTags } from "./pricing";
+import {
+  allowsOffer, discountText, editDiscount, estimate100M, listPriceText, priceBadge, rate, scopeTags, sellerPrice,
+} from "./pricing";
 
-test("Token Market prices round-trip in integer millionths and reject out-of-range values", () => {
-  for (const rate of [1, 9, 100_000, 230_001, 1_000_000, 99_999_999, 100_000_000]) {
-    assert.equal(parseMultiple(multiple(rate)), rate);
+const zh = (value: string) => value;
+const en = (_: string, value: string) => value;
+
+test("both input units preserve every digit of a saved price", () => {
+  for (const unit of ["折", "%"] as const) {
+    for (const ppm of [1, 7, 9, 123_456, 99_999, 100_000, 230_001, 999_999, 1_000_000, 1_250_000, 99_999_999, 100_000_000]) {
+      assert.equal(editDiscount(discountText({ ppm }, unit), unit).ppm, ppm);
+    }
+    assert.equal(editDiscount("  ", unit).ppm, null);
+    for (const value of ["0", "-1", "1e-1", "10001", "NaN", "1.2.3", "1。2。3"]) {
+      assert.equal(editDiscount(value, unit).ppm, undefined);
+    }
   }
-  for (const value of ["", "0", "-1", "0.0000001", "1e-1", "100.000001", "NaN", "1.2.3"]) {
-    assert.equal(parseMultiple(value), undefined);
+  assert.equal(editDiscount("1.", "折").ppm, 100_000);
+  assert.equal(editDiscount(" 1 。 5 ", "折").ppm, 150_000);
+  assert.equal(editDiscount("15", "%").ppm, 150_000);
+  assert.equal(editDiscount("1000.00001", "折").ppm, undefined);
+  assert.equal(editDiscount("10000.0001", "%").ppm, undefined);
+  assert.equal(editDiscount("1.123456", "折").ppm, undefined);
+  assert.equal(editDiscount("1.12345", "%").ppm, undefined);
+});
+
+test("switching language converts the display and never reparses valid or invalid drafts", () => {
+  const price = editDiscount("1", "折");
+  assert.equal(discountText(price, "%"), "10");
+  assert.equal(price.ppm, 100_000);
+  assert.equal(discountText(editDiscount("10", "%"), "折"), "1");
+  const pending = editDiscount("1.", "折");
+  assert.equal(discountText(pending, "折"), "1.");
+  assert.equal(discountText(pending, "%"), "10");
+  // Invalid in its original unit, even though the same text would be valid in the other.
+  for (const [text, from, to] of [["1001", "折", "%"], ["0.00001", "%", "折"]] as const) {
+    const invalid = editDiscount(text, from);
+    assert.equal(discountText(invalid, to), text);
+    assert.equal(invalid.unit, from);
+    assert.equal(invalid.ppm, undefined);
+  }
+});
+
+test("daily prices accept only thousandths up to list price", () => {
+  assert.equal(discountText(editDiscount("0。01", "折", true), "%"), "0.1");
+  assert.equal(editDiscount("100", "%", true).ppm, 1_000_000);
+  assert.equal(editDiscount("0.01", "%", true).ppm, undefined);
+  assert.equal(editDiscount("10.01", "折", true).ppm, undefined);
+});
+
+test("Token and voucher market UI copy uses discounts and prices", () => {
+  for (const path of ["./", "../../dashboard/voucher-market/"]) {
+    const dir = new URL(path, import.meta.url);
+    for (const file of readdirSync(dir).filter((name) => name.endsWith(".tsx"))) {
+      assert.doesNotMatch(readFileSync(new URL(file, dir), "utf8"), /倍率/, file);
+    }
   }
 });
 
@@ -115,15 +164,32 @@ test("per-million rates retain their full precision, including the seller's net 
   assert.equal(rate(null, 100_000), "—");
 });
 
-test("the price badge distinguishes discounts, list price and premiums without rounding the multiplier", () => {
-  const zh = (value: string) => value;
-  const en = (_: string, value: string) => value;
+test("the price badge and bill distinguish discounts, list price and premiums", () => {
   assert.equal(priceBadge(100_000, zh), "1 折");
   assert.equal(priceBadge(100_000, en), "90% off");
   assert.equal(priceBadge(125_001, zh), "1.25001 折");
   assert.equal(priceBadge(125_001, en), "87.4999% off");
   assert.equal(priceBadge(1_000_000, zh), "原价");
-  assert.equal(priceBadge(1_250_000, zh), "× 1.25");
+  assert.equal(priceBadge(1_000_000, en), "List price");
+  assert.equal(priceBadge(1_250_000, zh), "溢价 25%");
+  assert.equal(priceBadge(1_250_000, en), "25% above list");
+  assert.equal(listPriceText(100_000, zh), "官方价 1 折");
+  assert.equal(listPriceText(100_000, en), "List price, 90% off");
+  assert.equal(listPriceText(1_250_000, zh), "官方价溢价 25%");
+  assert.equal(listPriceText(1_250_000, en), "25% above list");
+});
+
+test("seller proceeds after fees share units in a range and split at list price", () => {
+  assert.equal(sellerPrice(100_000, 1000, zh), "0.9 折");
+  assert.equal(sellerPrice(100_000, 1000, en), "9% of list");
+  assert.equal(sellerPrice(100_000, 1000, zh, 100_000), "0.9 折");
+  assert.equal(sellerPrice(100_000, 1000, en, 100_000), "9% of list");
+  assert.equal(sellerPrice(100_000, 1000, zh, 200_000), "0.9–1.8 折");
+  assert.equal(sellerPrice(100_000, 1000, en, 200_000), "9–18% of list");
+  assert.equal(sellerPrice(900_000, 0, zh, 1_250_000), "9 折至溢价 25%");
+  assert.equal(sellerPrice(900_000, 0, en, 1_250_000), "90% of list to 25% above list");
+  assert.equal(sellerPrice(1_250_000, 2000, zh), "原价");
+  assert.equal(sellerPrice(1, 1, en), "0.00009999% of list");
 });
 
 const price = { rates: {}, longContextInclusive: false, longContextThreshold: null };

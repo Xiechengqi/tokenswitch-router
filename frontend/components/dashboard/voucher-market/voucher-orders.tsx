@@ -9,8 +9,7 @@ import { ApiError } from "@/lib/api";
 import {
   faceLabel,
   money,
-  multiplierText,
-  rateText,
+  voucherPriceLine,
   voucherNow,
   voucherOrderLane,
   voucherRead,
@@ -633,15 +632,7 @@ function OrderView({
           </dd>
           {order.multiplierBps !== null ? (
             <dd className="text-xs tabular-nums text-slate-500">
-              {order.currency === "CNY" && order.fxRateMicros !== null
-                ? t(
-                    `USD/CNY ${rateText(order.fxRateMicros)} × ${multiplierText(order.multiplierBps)}`,
-                    `汇率 ${rateText(order.fxRateMicros)} × 倍率 ${multiplierText(order.multiplierBps)}`,
-                  )
-                : t(
-                    `Face value × ${multiplierText(order.multiplierBps)}`,
-                    `面额 × 倍率 ${multiplierText(order.multiplierBps)}`,
-                  )}
+              {voucherPriceLine(order.multiplierBps, order.currency === "CNY" ? order.fxRateMicros : null, t)}
             </dd>
           ) : null}
         </div>

@@ -190,7 +190,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
       <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
         <Facts
           rows={[
-            [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} × ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
+            [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} · ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
             [w("天数", "Days"), "× " + PERIOD],
             [<span key="t" className="font-semibold text-slate-900">{w("一次付清", "Pay once")}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
           ]}

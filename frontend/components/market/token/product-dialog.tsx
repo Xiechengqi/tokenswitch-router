@@ -6,13 +6,12 @@ import { Alert, Button } from "@heroui/react";
 import { CircleDollarSign } from "lucide-react";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { apiNames } from "./endpoints";
+import type { DiscountDraft } from "./pricing";
 import {
   Dialog,
   field,
   modelName,
-  multiple,
   muted,
-  parseMultiple,
   Provider,
   providerName,
   rate,
@@ -46,7 +45,7 @@ export function ProductDialog({
   const [id, setId] = React.useState(product?.model ?? "");
   const [priceKey, setPriceKey] = React.useState(product?.priceKey ?? "");
   const [enabled, setEnabled] = React.useState(product?.enabled ?? true);
-  const [text, setText] = React.useState(product?.sources[from] ? multiple(product.sources[from]) : "");
+  const [discount, setDiscount] = React.useState<DiscountDraft>({ ppm: product?.sources[from] ?? null });
   const [apis, setApis] = React.useState<Api[] | undefined>(product?.apiRules?.[from]);
   const accepted = config.apiRules[from] ?? [];
   const old = product ?? config.products.find((p) => p.model === id);
@@ -55,8 +54,8 @@ export function ProductDialog({
   const joins = !product && !!old;
   const listed = joins && from in old.sources;
   const shared = joins ? old : { model: id, priceKey: priceKey || id, enabled };
-  const invalid = !!text && !parseMultiple(text);
-  const next = withOffer(config.products, shared, from, parseMultiple(text) ?? null, apis).find((p) => p.model === id);
+  const invalid = discount.ppm === undefined;
+  const next = withOffer(config.products, shared, from, discount.ppm ?? null, apis).find((p) => p.model === id);
   const complete = !!id && !listed && (!!(apis ?? accepted).length || !!product);
   // Discounts do not change what is available, so typing one asks nothing.
   const subject = JSON.stringify([id, shared.priceKey, apis]);
@@ -91,7 +90,7 @@ export function ProductDialog({
   const live = checked?.items?.filter((v) => !v.removed) ?? [];
   const price = live.find((v) => v.price)?.price;
   const base = price?.rates["standard/base"];
-  const ppm = parseMultiple(text) ?? config.suppliers[from];
+  const ppm = discount.ppm ?? config.suppliers[from];
   const pausing = !!product?.enabled && !!checked?.items && !live.length;
   const changed = !sameOffer(product, next, from);
   const list = (ids: string[]) => ids.map((key) => providerName(key, w)).join(w("、", ", "));
@@ -117,7 +116,7 @@ export function ProductDialog({
             variant="primary"
             isDisabled={!complete || invalid || !changed || (shared.enabled && !price && !pausing)}
             onPress={() =>
-              stage({ products: withOffer(config.products, shared, from, parseMultiple(text) ?? null, apis) })
+              stage({ products: withOffer(config.products, shared, from, discount.ppm ?? null, apis) })
             }
           >
             {w("确定", "Apply")}
@@ -153,7 +152,7 @@ export function ProductDialog({
       ) : null}
       <div className="grid gap-1">
         <span className={muted}>{w("售价折扣，留空则跟随供应商", "Discount. Leave empty to follow the supplier")}</span>
-        <Discount label={w("售价折扣", "Discount")} value={text} fallback={config.suppliers[from]} set={setText} />
+        <Discount optional label={w("售价折扣", "Discount")} value={discount} fallback={config.suppliers[from]} set={setDiscount} />
       </div>
       {invalid ? <BadDiscount /> : null}
       {accepted.length > 1 || apis ? (
@@ -211,11 +210,11 @@ export function ProductDialog({
       {checked?.error ? <Alert status="danger">{checked.error}</Alert> : null}
       {base && price ? (
         <DetailRows>
-          <dl className="grid grid-cols-2 gap-3 px-3 py-3 text-xs tabular-nums">
+          <dl className="grid grid-cols-2 gap-3 px-3 py-3 text-xs tabular-nums [overflow-wrap:anywhere]">
             {[
-              [w("买家价 输入 / 输出", "Buyer in / out"), rate(base.input, ppm) + " / " + rate(base.output, ppm)],
+              [w("买家价（输入 / 输出，每百万 Token）", "Buyer in / out per 1M tokens"), rate(base.input, ppm) + " / " + rate(base.output, ppm)],
               [
-                w("卖家到手", "Seller net"),
+                w("卖家到手（每百万 Token）", "Seller net per 1M tokens"),
                 rate(base.input, ppm, 10000 - config.commissionBps) +
                   " / " +
                   rate(base.output, ppm, 10000 - config.commissionBps),
@@ -223,7 +222,7 @@ export function ProductDialog({
             ].map(([label, value]) => (
               <div key={label} className="min-w-0">
                 <dt className="text-slate-600">{label}</dt>
-                <dd className="text-sm font-semibold text-slate-900">{value}</dd>
+                <dd className="text-sm font-semibold text-slate-900">{invalid ? "—" : value}</dd>
               </div>
             ))}
             <div className="col-span-2 min-w-0">

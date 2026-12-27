@@ -10,6 +10,7 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
+import { discountText as inputText, editDiscount, type DiscountDraft } from "@/components/market/token/pricing";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
@@ -20,12 +21,13 @@ import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from 
 
 /** "0.3 折" is 30 thousandths of the official price. */
 export function useRate(initial: number) {
-  // One 折 is ten percent, so each language types its own unit.
-  const scale = useLocaleText().locale === "zh-CN" ? 100 : 10;
-  const [text, setText] = React.useState(String(initial / scale));
-  const value = Math.round(Number(text) * scale);
-  const valid = /^\d{1,3}(\.\d{0,2})?$/.test(text) && Math.abs(value - Number(text) * scale) < 0.001 && value >= 1 && value <= 1000;
-  return { text, setText, rate: valid ? value : null };
+  const unit = useLocaleText().locale === "zh-CN" ? "折" : "%";
+  const [draft, setDraft] = React.useState<DiscountDraft>({ ppm: initial * 1000 });
+  return {
+    text: inputText(draft, unit),
+    setText: (text: string) => setDraft(editDiscount(text, unit, true)),
+    rate: draft.ppm ? draft.ppm / 1000 : null,
+  };
 }
 
 type Parts = Omit<Terms, "rateMilli" | "whole">;
@@ -84,7 +86,7 @@ export function TermsFields({
               aria-invalid={rate.rate === null}
               aria-describedby={prefix + "-rate-hint"}
               value={rate.text}
-              onChange={(event) => rate.setText(event.target.value.replace("。", ".").replace(/[^\d.]/g, ""))}
+              onChange={(event) => rate.setText(event.target.value)}
             />
             {w("折", "%")}
           </span>

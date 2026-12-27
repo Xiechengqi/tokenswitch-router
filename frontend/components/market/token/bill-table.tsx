@@ -3,7 +3,8 @@
 import * as React from "react";
 import { KeyRound } from "lucide-react";
 import { billOf, microsOf, microsText } from "./bill";
-import { heading, money, multiple, muted, Provider, useWords, type Order } from "./common";
+import { listPriceText } from "./pricing";
+import { heading, money, muted, Provider, useWords, type Order } from "./common";
 import { estimated, keyText, names } from "./order-text";
 
 /** Usage, price and amount per item, down to what was paid or earned. */
@@ -54,7 +55,7 @@ export function BillTable({
         <span className="ml-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700">
           {o.supplier ? <Provider id={o.supplier} /> : null}
           <span className="tabular-nums">
-            {w("官方价", "List")} × {multiple(o.price.coefficientPpm)}
+            {listPriceText(o.price.coefficientPpm, w)}
           </span>
           {seller || admin ? null : (
             <span title="API Key" className="inline-flex min-w-0 items-center gap-1.5">

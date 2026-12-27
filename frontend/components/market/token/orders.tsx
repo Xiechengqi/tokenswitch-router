@@ -1,5 +1,6 @@
 "use client";
 import * as React from "react";
+import { priceBadge } from "./pricing";
 import { ApiError } from "@/lib/api";
 import { roundWalletUnits } from "@/lib/market-wallet-money";
 import { Alert, Button } from "@heroui/react";
@@ -36,7 +37,6 @@ import {
   modelName,
   money,
   money2,
-  multiple,
   providerName,
   muted,
   requestText,
@@ -684,12 +684,12 @@ export function Details({
           [w("预计到账", "Scheduled payout"), o.unlockMs ? date(o.unlockMs) : ""],
         ]
       : []),
-    ...(o.ceilingPpm ? [[w("本单最高倍率", "Order price cap"), "× " + multiple(o.ceilingPpm)]] : []),
+    ...(o.ceilingPpm ? [[w("本单最高价格", "Order price cap"), priceBadge(o.ceilingPpm, w)]] : []),
     ...(o.lowestPpm && o.lowestPpm < o.price.coefficientPpm
       ? [
           [
             w("低价池暂不可用", "Lower price unavailable"),
-            "× " + multiple(o.lowestPpm) + " → × " + multiple(o.price.coefficientPpm),
+            priceBadge(o.lowestPpm, w) + " → " + priceBadge(o.price.coefficientPpm, w),
           ],
         ]
       : []),
@@ -972,7 +972,7 @@ export function Details({
                         {t.verification
                           ? w("核验", "Review") + " #" + t.verification
                           : t.supplier && providerName(t.supplier, w)}{" "}
-                        × {multiple(t.decision.coefficientPpm)}
+                        {priceBadge(t.decision.coefficientPpm, w)}
                         {" · "}
                         {labels[t.decision.reason] ?? t.decision.reason}
                         {t.decision.sticky && t.decision.reason !== "session" ? " · " + w("会话命中", "Sticky") : ""}
@@ -1078,7 +1078,7 @@ function SchedulingMetrics({ stats: s }: { stats: SchedulingStats }) {
     [w("首试成功", "First attempt success"), ratio(s.firstSuccess, s.finished)],
     [w("换池挽回", "Retry success"), ratio(s.rescued, s.retried)],
     [w("订单最终成功", "Final success"), ratio(s.successful, s.finished)],
-    [w("高于最低倍率成交", "Above lowest price"), ratio(s.higher, s.successful)],
+    [w("高于最低价成交", "Above lowest price"), ratio(s.higher, s.successful)],
     [w("首次输出 P95", "First output P95"), s.firstOutputP95 == null ? "—" : s.firstOutputP95 + " ms"],
     [w("会话复用", "Session reuse"), ratio(s.sticky, s.attempts)],
     [w("均衡改变选择", "Balancing differences"), ratio(s.different, s.attempts)],

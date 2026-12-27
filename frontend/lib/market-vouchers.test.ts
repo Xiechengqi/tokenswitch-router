@@ -3,6 +3,11 @@ import test from "node:test";
 import {
   buyQuantityLimit,
   issueCapacity,
+  parseVoucherPercent,
+  voucherPercent,
+  voucherPercentRange,
+  voucherPrice,
+  voucherPriceLine,
   voucherMaxBatch,
   voucherOrderLane,
   voucherOrderOpen,
@@ -17,6 +22,41 @@ import {
 
 const pricing = { minMultiplierBps: 5_000, maxMultiplierBps: 15_000, usdCnyRateMicros: 6_690_000 };
 
+test("prices are whole percentages of face value within the policy and server limits", () => {
+  assert.equal(parseVoucherPercent("95", pricing), 9500);
+  assert.equal(voucherPercent(9500), "95");
+  assert.equal(parseVoucherPercent("1"), 100);
+  assert.equal(parseVoucherPercent("1000"), 100_000);
+  for (let bps = 100; bps <= 100_000; bps += 100) {
+    assert.equal(parseVoucherPercent(voucherPercent(bps)), bps);
+  }
+  for (const value of ["", "0", "-1", "0.95", "95.5", "1001", "1e2"]) {
+    assert.equal(parseVoucherPercent(value), null);
+  }
+  assert.equal(voucherPercentRange(5000, 15000), "50%–150%");
+  assert.equal(parseVoucherPercent("49", pricing), null);
+  assert.equal(parseVoucherPercent("50", pricing), 5000);
+  assert.equal(parseVoucherPercent("150", pricing), 15000);
+  assert.equal(parseVoucherPercent("151", pricing), null);
+  assert.equal(voucherUnitPrice(1000, "USD", parseVoucherPercent("95", pricing)!, pricing), 950);
+});
+
+test("vouchers quote discounts and premiums against face value and keep the order rate", () => {
+  const zh = (_: string, value: string) => value;
+  const en = (value: string) => value;
+  assert.equal(voucherPrice(9500, zh), "9.5 折");
+  assert.equal(voucherPrice(9500, en), "5% off");
+  assert.equal(voucherPrice(10000, zh), "原价");
+  assert.equal(voucherPrice(10000, en), "Face value");
+  assert.equal(voucherPrice(10500, zh), "溢价 5%");
+  assert.equal(voucherPrice(10500, en), "5% above face value");
+  assert.equal(voucherPriceLine(9500, 6_686_600, zh), "汇率 6.6866 · 9.5 折");
+  assert.equal(voucherPriceLine(9500, 6_686_600, en), "USD/CNY 6.6866 · 5% off");
+  assert.equal(voucherPriceLine(9500, null, zh), "面额 9.5 折");
+  assert.equal(voucherPriceLine(10000, null, zh), "按面额");
+  assert.equal(voucherPriceLine(10000, null, en), "Face value");
+});
+
 test("a $1 sale follows the market's rounding and limits in both currencies", () => {
   for (const [bps, usd, cny] of [[4_900, 50, 335], [5_000, 50, 335], [10_000, 100, 669], [15_000, 150, 1004], [15_100, 150, 1004]]) {
     assert.equal(voucherUnitPrice(100, "USD", bps, pricing), usd);
@@ -24,7 +64,7 @@ test("a $1 sale follows the market's rounding and limits in both currencies", ()
   }
   assert.deepEqual(voucherSellQuote(pricing, "zh-CN"), { price: "原价", amount: "¥6.69", range: "5 折至溢价 50%" });
   assert.deepEqual(voucherSellQuote({ ...pricing, usdCnyRateMicros: null }, "en"), {
-    price: "face value", amount: "$1.00", range: "50% off to 50% above face value",
+    price: "Face value", amount: "$1.00", range: "50% off to 50% above face value",
   });
   const discount = { ...pricing, maxMultiplierBps: 5_000 };
   assert.deepEqual(voucherSellQuote(discount, "zh-CN"), { price: "5 折", amount: "¥3.35", range: "5 折" });

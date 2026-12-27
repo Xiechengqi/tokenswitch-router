@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { Dialog, Empty, More, modelName, muted, parseMultiple, providerName, rate, useData, useWords } from "./common";
+import { Dialog, Empty, More, modelName, muted, providerName, rate, useData, useWords } from "./common";
 import { apiNames } from "./endpoints";
 import type { Config, Editable, Preview } from "./settings-draft";
 import { DEFAULT_PPM } from "./settings-edit";
@@ -90,7 +90,7 @@ function Supplier({ group, config, preview, edit }: {
   const w = useWords();
   const { supplier, shares, sellers, models, missing, selected, discount } = group;
   const name = providerName(supplier, w);
-  const ppm = parseMultiple(discount);
+  const { ppm } = discount;
   const all = !!models.length && selected.size === models.length;
   return (
     <section aria-label={name} className="grid min-w-0 grid-cols-1 rounded-xl border border-slate-300">
@@ -110,8 +110,11 @@ function Supplier({ group, config, preview, edit }: {
           {w(`${shares} 个 Share（${sellers} 位卖家）`, `${shares} Shares (${sellers} sellers)`)} · {group.apis.map((a) => apiNames[a]).join(" / ")}
         </p>
         {!!models.length && (
-          <Discount badge label={name + w("折扣", " discount")} value={discount}
-            fallback={config.suppliers[supplier] ?? DEFAULT_PPM} set={(value) => edit({ discount: value })} />
+          <label className="flex flex-wrap items-center gap-1.5">
+            {w("售价折扣", "Discount")}
+            <Discount label={name + w("折扣", " discount")} value={discount}
+              fallback={config.suppliers[supplier] ?? DEFAULT_PPM} set={(discount) => edit({ discount })} />
+          </label>
         )}
         {!ppm && <BadDiscount />}
         {group.truncated && <p className="text-xs text-amber-800">

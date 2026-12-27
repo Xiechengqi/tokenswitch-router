@@ -7,7 +7,7 @@ import {
   faceLabel,
   issueCapacity,
   money,
-  multiplierText,
+  voucherPrice,
   voucherSellerStep,
   type Listing,
   type ListingHiddenReason,
@@ -49,7 +49,7 @@ type Dialog =
 /**
  * Selling, card by card: issue from the balance (optionally listing at once),
  * then select cards to list, reprice, withdraw, export or redeem. Cards at
- * the same face and multiplier make one offer in the shop. Payment details
+ * the same face value and price make one offer in the shop. Payment details
  * live in one seller-wide setup.
  */
 export function VoucherInventory({
@@ -194,7 +194,7 @@ export function VoucherInventory({
           <ul className="grid gap-0.5 text-xs">
             {hidden.map((l) => (
               <li key={l.id} className="tabular-nums">
-                {faceLabel(l.faceMinor)} · {multiplierText(l.effectiveBps)} ·{" "}
+                {faceLabel(l.faceMinor)} · {voucherPrice(l.effectiveBps, t)} ·{" "}
                 {t(`${l.stock} card(s)`, `${l.stock} 张`)} —{" "}
                 {t(...hiddenText[l.hiddenReason!])}
               </li>

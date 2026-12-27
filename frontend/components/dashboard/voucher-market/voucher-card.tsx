@@ -5,7 +5,7 @@ import { Check, Copy, Lock, RefreshCw, RotateCw } from "lucide-react";
 import {
   faceLabel,
   money,
-  multiplierText,
+  voucherPrice,
   type Card,
   type Listing,
 } from "@/lib/market-vouchers";
@@ -166,6 +166,7 @@ export function VoucherListingCard({
                   </span>
                   {price}
                 </span>
+                {" · "}{voucherPrice(listing.effectiveBps, t)}
                 <span aria-hidden="true">{" · "}</span>
                 <span className="text-xs [overflow-wrap:anywhere]">
                   <span className="sr-only">{t("Pay by", "付款方式")}{" "}</span>
@@ -353,8 +354,8 @@ export function VoucherCard({
           <span className="font-mono">{card.id.slice(-8)}</span>
         </span>
         {priced ? (
-          <CardBadge>
-            {multiplierText(card.effectiveBps ?? card.multiplierBps!)}
+          <CardBadge className="h-auto min-h-6 max-w-full flex-wrap">
+            {voucherPrice(card.effectiveBps ?? card.multiplierBps!, t)}
             {card.priceMinor != null && card.currency ? (
               <span className="text-slate-500">
                 · {money(card.priceMinor, card.currency)}
