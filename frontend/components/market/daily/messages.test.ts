@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { outageMessage, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
+import { outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
 import { downFirst, HOUR, type Offer, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -65,6 +65,14 @@ test("seller cards allow missing fields and use the affected count and known res
   assert.match(sellingOutage(offer, HOUR, zh, at)!.title, /额度用完.*1 小时.*2 位/);
   assert.match(sellingOutage(offer, HOUR, en, at)!.fix, /888/);
   assert.match(sellingOutage({ ...offer, outageReason: "required_app_disabled", outageResetMs: null }, HOUR, zh, at)!.fix, /API 开关/);
+  const model = { ...offer, outageReason: "model_unavailable", outageResetMs: null };
+  assert.equal(
+    sellingOutage(model, HOUR, zh, at)!.fix,
+    "在 Client 里检查上游账号和模型设置。修好后用自己的 Key 调一次这个 Share，成功后立即恢复；否则等下次检测，最多 30 分钟。",
+  );
+  assert.match(sellingOutage(model, HOUR, en, at)!.fix, /^Check the upstream account and model settings/);
+  assert.equal(outageReason("model_unavailable", zh), "模型检测连续失败");
+  assert.equal(outageReason("model_unavailable", en), "Model checks keep failing");
 });
 
 test("only the seller sees the remedy and each UTC day settles separately", () => {

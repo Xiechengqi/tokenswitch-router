@@ -142,6 +142,69 @@ fn alive(c: &Connection, ts: i64) {
     .unwrap();
 }
 
+fn model_probe(c: &Connection, model: &str, status: &str, ts: i64) {
+    let checked = ts / 1000;
+    c.execute(
+        "INSERT INTO share_model_health_checks(
+            request_id,share_id,subdomain,app_type,requested_model,actual_model,status,checked_at,source)
+         VALUES(?1,?2,?2,'codex',?3,?3,?4,?5,'test')",
+        params![
+            Uuid::new_v4().to_string(),
+            SHARE,
+            model,
+            status,
+            checked
+        ],
+    )
+    .unwrap();
+    let recent = rows(
+        c,
+        "SELECT status FROM share_model_health_checks
+         WHERE share_id=?1 AND app_type='codex' AND requested_model=?2
+         ORDER BY checked_at DESC,id DESC LIMIT 3",
+        params![SHARE, model],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO share_model_health_state(
+            share_id,app_type,requested_model,actual_model,last_status,
+            last_success_at,last_failed_at,last_checked_at,recent_results_json,error_message,updated_at)
+         VALUES(?1,'codex',?2,?2,?3,
+            CASE WHEN ?3 IN ('success','degraded') THEN ?4 END,
+            CASE WHEN ?3='failed' THEN ?4 END,
+            ?4,?5,NULL,?4)
+         ON CONFLICT(share_id,app_type,requested_model) DO UPDATE SET
+            actual_model=excluded.actual_model,
+            last_status=excluded.last_status,
+            last_success_at=CASE WHEN excluded.last_status IN ('success','degraded')
+                THEN excluded.last_checked_at ELSE share_model_health_state.last_success_at END,
+            last_failed_at=CASE WHEN excluded.last_status='failed'
+                THEN excluded.last_checked_at ELSE share_model_health_state.last_failed_at END,
+            last_checked_at=excluded.last_checked_at,
+            recent_results_json=excluded.recent_results_json,
+            updated_at=excluded.updated_at",
+        params![
+            SHARE,
+            model,
+            status,
+            checked,
+            serde_json::to_string(&recent).unwrap()
+        ],
+    )
+    .unwrap();
+}
+
+fn model_unavailable_since(c: &Connection, ts: i64) -> Option<i64> {
+    crate::share_market::daily::model_unavailable_since_tx(
+        c,
+        SHARE,
+        "codex",
+        chrono::DateTime::from_timestamp_millis(ts).unwrap(),
+    )
+    .unwrap()
+}
+
 /// Nothing happened to the Share up to `ts`; then one maintenance pass.
 fn pass(c: &Connection, ts: i64) {
     alive(c, ts);
@@ -1246,6 +1309,158 @@ fn a_refused_revocation_is_repeated_and_does_not_block_other_buyers() {
     pass(&c, end + 11 * MINUTE_MS);
     assert_eq!(client(&c, true, end + 11 * MINUTE_MS), ["revoke"]);
     assert_eq!(status(&c, &id), "ended");
+}
+
+#[test]
+fn failed_model_probes_keep_one_outage_open_until_a_success() {
+    let (c, offer) = market();
+    let slot = 30 * MINUTE_MS;
+    for step in 0..3 {
+        model_probe(&c, "gpt-5", "failed", T + step * slot);
+    }
+    pass(&c, T + 2 * slot);
+    let current = || outage::current(&c, SHARE).unwrap();
+    assert_eq!(current(), Some((T, "model_unavailable".to_owned())));
+    for minutes in [21, 25, 29] {
+        let at = T + 2 * slot + minutes * MINUTE_MS;
+        pass(&c, at);
+        assert_eq!(current(), Some((T, "model_unavailable".to_owned())));
+        assert_eq!(
+            code(orders::trial(&c, &buyer("ann"), &offer, at)),
+            "DAILY_SHARE_UNAVAILABLE"
+        );
+    }
+    model_probe(&c, "gpt-5", "failed", T + 3 * slot);
+    pass(&c, T + 3 * slot);
+    assert_eq!(
+        outage::spans(&c, SHARE, 0).unwrap(),
+        [Span { from: T, to: None }]
+    );
+
+    let fixed = T + 3 * slot + MINUTE_MS;
+    model_probe(&c, "gpt-5", "success", fixed);
+    pass(&c, fixed);
+    assert_eq!(
+        outage::spans(&c, SHARE, 0).unwrap(),
+        [Span {
+            from: T,
+            to: Some(fixed)
+        }]
+    );
+    assert!(buy(&c, &buyer("ann"), &offer, 30, fixed).is_ok());
+}
+
+#[test]
+fn model_unavailable_starts_at_the_later_first_failure_after_a_usable_answer() {
+    let (c, _) = market();
+    let slot = 30 * MINUTE_MS;
+    for (model, status, at) in [
+        ("alpha", "failed", T - 4 * slot),
+        ("beta", "success", T - 5 * slot),
+        ("alpha", "degraded", T - 3 * slot),
+        ("beta", "failed", T - 3 * slot),
+        ("alpha", "failed", T - 2 * slot),
+        ("beta", "failed", T - 2 * slot),
+        ("alpha", "failed", T - slot),
+        ("beta", "failed", T - slot),
+        ("alpha", "failed", T),
+    ] {
+        model_probe(&c, model, status, at);
+    }
+    let first = T - 2 * slot;
+    assert_eq!(model_unavailable_since(&c, T), Some(first));
+
+    let worked = T - slot;
+    outage::judge_with_probe_for_test(&c, SHARE, Some(first), worked, T);
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap(),
+        Some((worked, "model_unavailable".into()))
+    );
+    outage::judge_for_test(&c, SHARE, None, None, worked, T + 1);
+    assert!(!outage::open(&c, SHARE).unwrap());
+    outage::judge_with_probe_for_test(&c, SHARE, Some(first), 0, T + 2);
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap(),
+        Some((T + 1, "model_unavailable".into()))
+    );
+}
+
+#[test]
+fn a_served_request_counts_against_failed_model_probes() {
+    let (c, _) = market();
+    let slot = 30 * MINUTE_MS;
+    let down = |ts: i64| {
+        pass(&c, ts);
+        outage::current(&c, SHARE).unwrap()
+    };
+    for step in 0..3 {
+        model_probe(&c, "gpt-5", "failed", T + step * slot);
+    }
+    // The model's own results know nothing about this request.
+    c.execute(
+        "INSERT INTO share_request_health_evidence(
+            share_id,scope_key,last_success_at,last_request_id,last_app_type,last_source,updated_at)
+         VALUES(?1,'scope',?2,'r','codex','router_proxy',?2)",
+        params![SHARE, (T + 2 * slot + MINUTE_MS) / 1000],
+    )
+    .unwrap();
+    assert_eq!(down(T + 2 * slot + MINUTE_MS), None);
+    for step in 3..5 {
+        model_probe(&c, "gpt-5", "failed", T + step * slot);
+        assert_eq!(down(T + step * slot), None);
+    }
+    model_probe(&c, "gpt-5", "failed", T + 5 * slot);
+    assert_eq!(
+        down(T + 5 * slot),
+        Some((T + 3 * slot, "model_unavailable".to_owned()))
+    );
+}
+
+#[test]
+fn model_probe_evidence_expires_after_two_missed_slots() {
+    let (c, _) = market();
+    let slot = 30 * MINUTE_MS;
+    for step in 0..3 {
+        model_probe(&c, "gpt-5", "failed", T + step * slot);
+    }
+    let last = T + 2 * slot;
+    for (minutes, wanted) in [(64, Some("model_unavailable")), (66, None)] {
+        let at = last + minutes * MINUTE_MS;
+        alive(&c, at);
+        assert_eq!(
+            crate::share_market::daily::blocking_reason_tx(
+                &c,
+                SHARE,
+                "codex",
+                chrono::DateTime::from_timestamp_millis(at).unwrap(),
+            )
+            .unwrap()
+            .as_deref(),
+            wanted
+        );
+    }
+}
+
+#[test]
+fn probes_every_slot_keep_the_exit_clock_running() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    let slot = 30 * MINUTE_MS;
+    for step in 0..=96 {
+        let at = T + step * slot;
+        model_probe(&c, "gpt-5", "failed", at);
+        pass(&c, at);
+    }
+    assert_eq!(
+        outage::spans(&c, SHARE, 0).unwrap(),
+        [Span { from: T, to: None }]
+    );
+    let end = T + 96 * slot;
+    let clock = settle::exit_view(&c, &sub(&c, &id).unwrap(), end)
+        .unwrap()
+        .unwrap();
+    assert_eq!(clock.continuous_ms, 48 * HOUR_MS);
+    assert!(clock.allowed());
 }
 
 #[test]

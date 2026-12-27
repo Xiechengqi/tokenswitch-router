@@ -36,6 +36,11 @@
       "en": ["Repeated request failures", "Test a request in the Client. Sign in again if the sign-in has expired. A success restores service."]
     },
     {
+      "reasons": ["model_unavailable"],
+      "zh": ["模型检测连续失败", "在 Client 里检查上游账号和模型设置。修好后用自己的 Key 调一次这个 Share，成功后立即恢复；否则等下次检测，最多 30 分钟。"],
+      "en": ["Model checks keep failing", "Check the upstream account and model settings in the Client. Then call this Share once with your own key: a success restores it at once. Otherwise the next check runs within 30 minutes."]
+    },
+    {
       "reasons": ["share_inactive", "share_expired", "share_expiry_invalid"],
       "zh": ["Share 已停用或到期"],
       "en": ["Share inactive or expired"],

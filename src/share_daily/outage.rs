@@ -250,11 +250,18 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
     {
         reported = None;
     }
+    let model_since = if reported.as_deref() == Some("model_unavailable") {
+        crate::share_market::daily::model_unavailable_since_tx(c, share, &app, at)?
+    } else {
+        None
+    };
     let probe: Option<i64> = c.query_row(
         "SELECT MAX(last_success_at)*1000 FROM share_model_health_state WHERE share_id=?1",
         params![share],
         |r| r.get(0),
     )?;
+    let served = crate::share_market::daily::last_success_tx(c, share, &app)?;
+    let probe = probe.max(served.map(|at| at * 1000));
     let needed = usize::try_from(policy(c)?.outage_failures).unwrap_or(3);
     let evidence = SEEN
         .lock()
@@ -274,6 +281,7 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
         share,
         reported.as_deref(),
         evidence.since(needed),
+        model_since,
         evidence.success.max(probe.unwrap_or(0)),
         ts,
     )
@@ -287,6 +295,7 @@ fn judge(
     share: &str,
     reported: Option<&str>,
     failing_since: Option<i64>,
+    probe_since: Option<i64>,
     worked: i64,
     ts: i64,
 ) -> Result<()> {
@@ -310,12 +319,20 @@ fn judge(
     let still_failing = running
         .as_ref()
         .is_some_and(|(from, reason)| reason == REQUESTS && worked <= *from);
-    let since = match (reported, failing_since) {
-        (Some(_), Some(first)) => Some(first.min(ts)),
+    let reported_since = reported.map(|reason| {
+        if reason == "model_unavailable" {
+            probe_since.unwrap_or(ts)
+        } else {
+            ts
+        }
+    });
+    let since = match (reported_since, failing_since) {
+        (Some(reported), Some(first)) => Some(reported.min(first)),
         (None, Some(first)) => Some(first),
-        (Some(_), None) => Some(ts),
+        (Some(reported), None) => Some(reported),
         (None, None) => still_failing.then_some(ts),
-    };
+    }
+    .map(|since| since.max(worked));
     match (since, &running) {
         (Some(from), None) => {
             let reason = reported.unwrap_or(REQUESTS);
@@ -418,7 +435,27 @@ pub(super) fn judge_for_test(
     worked: i64,
     ts: i64,
 ) {
-    judge(c, share, reported, failing_since, worked, ts).unwrap()
+    judge(c, share, reported, failing_since, None, worked, ts).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn judge_with_probe_for_test(
+    c: &Connection,
+    share: &str,
+    probe_since: Option<i64>,
+    worked: i64,
+    ts: i64,
+) {
+    judge(
+        c,
+        share,
+        Some("model_unavailable"),
+        None,
+        probe_since,
+        worked,
+        ts,
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

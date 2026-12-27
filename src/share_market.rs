@@ -60,7 +60,6 @@ const MARKET_RELIABILITY_MIN_OBSERVED_MINUTES: u32 = 72;
 const MANAGED_GRANT_MAX_FUTURE_SKEW_SECS: i64 = 5 * 60;
 const SHARE_RUNTIME_FRESHNESS_SECS: i64 = 15 * 60;
 const SHARE_MARKET_PUBLISH_RUNTIME_MAX_AGE_SECS: i64 = 5 * 60;
-const SHARE_MODEL_HEALTH_FRESHNESS_SECS: i64 = 20 * 60;
 const SHARE_ROUTE_HEALTH_FRESHNESS_SECS: i64 = 90;
 const SHARE_NEAR_EXPIRY_DAYS: i64 = 7;
 const MARKET_ALLOWED_APPS: [&str; 3] = ["claude", "codex", "gemini"];
@@ -1948,7 +1947,8 @@ fn confirmed_model_unavailable_tx(
                     params![
                         share_id,
                         required_app,
-                        now.timestamp() - SHARE_MODEL_HEALTH_FRESHNESS_SECS
+                        now.timestamp()
+                            - crate::share_model_health::MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS
                     ],
                     |row| {
                         Ok((
@@ -2019,15 +2019,15 @@ fn confirmed_model_unavailable_tx(
             relevant.push((unavailable, degraded));
         }
     }
-    if app_level_unavailable {
-        return Ok((true, true));
-    }
     if relevant.is_empty() {
         return Ok((false, false));
     }
+    let unavailable = app_level_unavailable || relevant.iter().all(|(unavailable, _)| *unavailable);
+    // The recent results of a model may come from the Client and leave out a
+    // served request, which proves the Share works as much as a probe does.
     Ok((
-        relevant.iter().all(|(unavailable, _)| *unavailable),
-        relevant.iter().any(|(_, degraded)| *degraded),
+        unavailable && !daily::succeeded_recently_tx(conn, share_id, required_app)?,
+        app_level_unavailable || relevant.iter().any(|(_, degraded)| *degraded),
     ))
 }
 

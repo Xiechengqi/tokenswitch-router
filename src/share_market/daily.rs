@@ -210,6 +210,85 @@ pub(crate) fn blocking_reason_tx(
     .blocking_reason)
 }
 
+/// The last time anything is known to have been served for this App: a probe,
+/// or a request, whichever model it used. In seconds.
+pub(crate) fn last_success_tx(
+    conn: &Connection,
+    share_id: &str,
+    app: &str,
+) -> Result<Option<i64>, AppError> {
+    conn.query_row(
+        "SELECT MAX(at) FROM (
+           SELECT MAX(checked_at) AS at FROM share_model_health_checks
+           WHERE share_id = ?1 AND app_type = ?2 AND status IN ('success', 'degraded')
+           UNION ALL
+           SELECT last_success_at FROM share_request_health_evidence
+           WHERE share_id = ?1 AND COALESCE(last_app_type, ?2) = ?2
+         )",
+        params![share_id, app],
+        |row| row.get(0),
+    )
+    .map_err(map_db("read last model success"))
+}
+
+/// Whether the last success is so recent that no model has failed three checks
+/// since. False while no success is known.
+pub(super) fn succeeded_recently_tx(
+    conn: &Connection,
+    share_id: &str,
+    app: &str,
+) -> Result<bool, AppError> {
+    let Some(success) = last_success_tx(conn, share_id, app)? else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT NOT EXISTS(
+           SELECT 1 FROM share_model_health_checks
+           WHERE share_id = ?1 AND app_type = ?2 AND status = 'failed' AND checked_at > ?3
+           GROUP BY requested_model HAVING COUNT(*) >= 3)",
+        params![share_id, app, success],
+        |row| row.get(0),
+    )
+    .map_err(map_db("read failures since the last success"))
+}
+
+/// When every currently fresh model entered its failing streak, in
+/// milliseconds: the first failure after the last success, not the third.
+pub(crate) fn model_unavailable_since_tx(
+    conn: &Connection,
+    share_id: &str,
+    app: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<i64>, AppError> {
+    let success = last_success_tx(conn, share_id, app)?.unwrap_or(0);
+    let now = now.timestamp();
+    conn.query_row(
+        "WITH starts AS (
+           SELECT state.requested_model, MIN(failed.checked_at) AS first_failed_at
+           FROM share_model_health_state state
+           LEFT JOIN share_model_health_checks failed
+             ON failed.share_id = state.share_id
+            AND failed.app_type = state.app_type
+            AND failed.requested_model = state.requested_model
+            AND failed.status = 'failed'
+            AND failed.checked_at > ?4
+           WHERE state.share_id = ?1 AND state.app_type = ?2 AND state.last_checked_at >= ?3
+           GROUP BY state.requested_model
+         )
+         SELECT CASE WHEN COUNT(*) > 0 AND COUNT(first_failed_at) = COUNT(*)
+                     THEN MAX(first_failed_at) * 1000 END
+         FROM starts",
+        params![
+            share_id,
+            app,
+            now - crate::share_model_health::MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS,
+            success.max(now - 24 * 60 * 60)
+        ],
+        |row| row.get(0),
+    )
+    .map_err(map_db("read model unavailable start"))
+}
+
 /// The same runtime and bound provider as required_app_hard_failure. A reset
 /// on a different account (or the daily subscription itself) is irrelevant.
 pub(crate) fn quota_reset_tx(

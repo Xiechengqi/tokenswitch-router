@@ -167,6 +167,8 @@ export function outageReason(reason: string, w: Words) {
       return w("Router 停机", "The Router was down");
     case "share_offline":
       return w("Client 离线", "The Client was offline");
+    case "model_unavailable":
+      return w("模型检测连续失败", "Model checks keep failing");
     default:
       return w("探测失败", "Checks failed") + ` (${reason})`;
   }
