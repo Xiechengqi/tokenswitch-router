@@ -255,6 +255,7 @@ function OnlineMarketView({
       setRecent(id);
       showMine();
     },
+    onOfferChanged: reload,
   });
   const shopListings = available
     .filter(listing => !providerId || listing.providerId === providerId)

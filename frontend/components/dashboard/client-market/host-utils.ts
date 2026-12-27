@@ -1,5 +1,6 @@
 import type { MessageKey } from "@/lib/i18n";
 import type { ListingAvailability, OnlineListing } from "@/lib/online-client-market";
+import type { DashboardClient } from "@/lib/types";
 
 export const CLIENT_MARKET_POLL_MS = 20_000;
 
@@ -84,10 +85,24 @@ export function onlineShopSpecLine(hardware?: { arch?: string; cpu?: number | nu
 
 type ShopAvailabilityFields = Omit<OnlineShopListing, "country">;
 
+export function preferredListingClient(clients: DashboardClient[]) {
+  const unlisted = clients.filter((c) => !c.installation.marketListed);
+  const free = unlisted.filter((c) => !c.installation.shareBuyers);
+  const choices = free.length ? free : unlisted;
+  return choices.find((c) => c.installation.marketLeaseV1 && c.clientTunnel?.online) ?? choices[0] ?? clients[0];
+}
+
+const unavailableStates = [
+  "offline", "occupied", "share_in_use", "paused", "upgrading", "switching", "upgrade_required",
+  "unavailable", "locking", "unlocking", "unlisted",
+] as const;
+
 export function onlineListingAvailability(listing: ShopAvailabilityFields): ListingAvailability {
   if (listing.state !== "listed") return "unavailable";
   if (listing.availability !== undefined) {
-    if (listing.availability !== "available") return listing.availability;
+    if (listing.availability !== "available") {
+      return unavailableStates.find((state) => state === listing.availability) ?? "unavailable";
+    }
   } else {
     // Older Router responses lack an availability reason. A failed probe alone cannot identify an offline tunnel.
     if (listing.occupied) return "occupied";
@@ -135,13 +150,13 @@ export function onlineListingCatalogVisible(listing: ShopAvailabilityFields) {
 }
 
 const marketStates = [
-  "available", "offline", "occupied", "paused", "upgrading", "switching", "unavailable",
-  "locking", "unlocking", "starting", "active", "ending", "cleaning", "released",
+  "available", ...unavailableStates, "starting", "active", "ending", "cleaning", "released",
 ] as const;
 
 export function onlineStatusKey(state: string) {
-  if (state === "upgrade_required") return "clientMarket.shop.upgrade";
   const known = marketStates.find(value => value === state);
+  if (known === "upgrade_required") return "clientMarket.shop.upgrade";
+  if (known === "share_in_use") return "online.occupied";
   return known ? (`online.${known}` as const) : "online.unknown";
 }
 

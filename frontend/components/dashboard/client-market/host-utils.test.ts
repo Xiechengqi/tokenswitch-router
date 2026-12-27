@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {clientMarketWorkspaceFromQuery,clientMarketTenantFromQuery,onlineShopSpecLine,
-  onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,
+  onlineListingAvailability,onlineListingBuyerAction,onlineListingDirectlyRentable,onlineListingApprovable,onlineListingApprovalPending,onlineListingCatalogVisible,onlineListingInStock,onlineListingRentable,onlineStatusKey,preferredListingClient,
   aggregateOnlineShopCountries,shopContinentForCountry,SHOP_CONTINENTS,shopReliability,
   sortShopListings,matchesShopQuery,endReasonKey} from "./host-utils";
 
@@ -58,9 +58,14 @@ test("region availability uses the signed-in buyer's terms", () => {
 test("cards use the shared availability reason and apply self-rental eligibility separately", () => {
   const listing = { state: "listed", occupied: false, healthy: false, exclusiveManagement: true };
   assert.equal(onlineListingAvailability(listing), "unavailable");
-  for (const availability of ["upgrading", "switching", "offline", "unavailable", "occupied"] as const) {
+  for (const availability of ["upgrading", "switching", "offline", "unavailable", "occupied", "share_in_use"] as const) {
     assert.equal(onlineListingAvailability({ ...listing, availability }), availability);
   }
+  assert.equal(onlineListingAvailability({ ...listing, availability: "future_state" as never }), "unavailable");
+  assert.equal(onlineListingRentable({ ...listing, availability: "share_in_use" as const }), false);
+  assert.equal(onlineListingRentable({ ...listing, availability: "future_state" as never }), false);
+  assert.equal(onlineStatusKey("share_in_use"), "online.occupied");
+  assert.equal(onlineStatusKey("future_state"), "online.unknown");
   assert.equal(onlineListingAvailability({ ...listing, availability: "available", owned: true }), "upgrade_required");
   const available = { ...listing, availability: "available" as const };
   const gated = { ...available, buyerAction: "request_access" as const };
@@ -78,6 +83,27 @@ test("cards use the shared availability reason and apply self-rental eligibility
   assert.equal(onlineListingDirectlyRentable({ ...available, buyerAction: "login" }), true);
   assert.equal(onlineListingBuyerAction({ ...available, owned: true, ownerRental: true }, true), "self_rent");
   assert.equal(onlineListingDirectlyRentable({ ...available, buyerAction: "unavailable" }), false);
+});
+
+
+test("the listing picker prefers a Client without Share buyers", () => {
+  const client = (id: string, shareBuyers: number, listed = false) => ({
+    installation: {
+      id,
+      platform: "linux",
+      appVersion: "1",
+      createdAt: "2026-01-01T00:00:00Z",
+      lastSeenAt: "2026-01-01T00:00:00Z",
+      marketLeaseV1: true,
+      marketListed: listed,
+      shareBuyers,
+    },
+    clientTunnel: { ownerEmail: "seller@example.test", subdomain: id, tunnelUrl: "", enabled: true, online: true, routeState: "connected" },
+  }) as never;
+  const busyFirst = [client("busy", 3), client("free", 0)];
+  assert.equal(preferredListingClient(busyFirst)?.installation.id, "free");
+  assert.equal(preferredListingClient([client("busy", 3), client("also-busy", 1)])?.installation.id, "busy");
+  assert.equal(preferredListingClient([client("listed", 0, true), client("free", 0)])?.installation.id, "free");
 });
 
 test("shop continents keep ISO regions distinct and group unknown codes as other", () => {

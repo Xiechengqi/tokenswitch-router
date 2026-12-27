@@ -12,6 +12,7 @@ import {
   buildDashboardHref,
   clientMarketMineHref,
   DASHBOARD_CLIENTS_PATH,
+  shareMarketHref,
 } from "@/lib/dashboard-nav";
 import {
   listingBlocker,
@@ -21,8 +22,9 @@ import {
   type ListingPreflight,
 } from "@/lib/online-client-market";
 import type { DashboardClient } from "@/lib/types";
-import { ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
+import { preferredListingClient, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
 import { ClientPickRow } from "./online-shop";
+import { ClientShareUseList } from "./client-share-use";
 import { ListingTermsFields } from "./client-listing-terms";
 import { useClientPaidAccessPolicy } from "./use-client-paid-access";
 import {
@@ -41,7 +43,7 @@ type Issue =
   | "submit_uncertain"
   | "verify_uncertain";
 // `wait`: nothing to do from here (the seller finishes it elsewhere, or it clears by itself).
-type Remedy = "listing" | "client" | "verifyProvider" | "recheck" | "signIn" | "wait";
+type Remedy = "listing" | "client" | "verifyProvider" | "recheck" | "signIn" | "shares" | "wait";
 const remedies: Record<Issue, Remedy> = {
   already_listed: "listing",
   listing_changed: "recheck",
@@ -49,7 +51,7 @@ const remedies: Record<Issue, Remedy> = {
   inactive: "client",
   upgrade_required: "client",
   offline: "client",
-  share_in_use: "wait",
+  share_in_use: "shares",
   workspace_busy: "wait",
   control_unavailable: "recheck",
   egress_unverified: "recheck",
@@ -70,6 +72,7 @@ const actionLabels = {
   verifyProvider: "clientMarket.listing.verifyProvider",
   recheck: "clientMarket.listing.recheck",
   signIn: "clientMarket.listing.signIn",
+  shares: "clientMarket.listing.manageShares",
 } as const;
 const focus = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2";
 
@@ -156,10 +159,7 @@ export function ClientListingAddDialog({
           if (mine.some((c) => c.installation.id === current)) return current;
           // A deep link to a missing device must not silently offer a different one.
           if (current !== null) return "";
-          const eligible = mine.find(
-            (c) => !c.installation.marketListed && c.installation.marketLeaseV1 && c.clientTunnel?.online,
-          );
-          return (eligible || mine[0])?.installation.id ?? null;
+          return preferredListingClient(mine)?.installation.id ?? null;
         });
       })
       .catch(() => {
@@ -233,6 +233,8 @@ export function ClientListingAddDialog({
       ? "clientMarket.listing.unknownStatus"
       : "clientMarket.listing.blocked";
   const showPricing = !!check?.ready && (!issue || paidOnly);
+  // Older seat listings block even before anyone rents a seat.
+  const shareBuyers = check?.shareUse?.buyers ?? selected?.installation.shareBuyers ?? 0;
   const remedy = issue ? remedies[issue] : null;
 
   const refresh = React.useCallback(() => {
@@ -384,10 +386,11 @@ export function ClientListingAddDialog({
       );
     if (!clients || checking) return null;
     const action = clients.length ? remedy : "client";
-    if (action === "client" || action === "listing") {
+    if (action === "client" || action === "listing" || action === "shares") {
       const links = {
         client: clientHref,
         listing: clientMarketMineHref(selectedId),
+        shares: shareMarketHref({ workspace: "selling" }),
       };
       return (
         <a
@@ -526,7 +529,14 @@ export function ClientListingAddDialog({
                       sharedPaidAccess={sharedPaidAccess}
                     />
                     {!paidOnly && (
-                      <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.notice")}</p>
+                      <div className="grid gap-1">
+                        <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.notice")}</p>
+                        {selected?.installation.sharesOnSale && !selected.installation.shareBuyers ? (
+                          <p className="text-xs leading-5 text-muted-foreground">
+                            {t("clientMarket.listing.sharesOnSale", { count: selected.installation.sharesOnSale })}
+                          </p>
+                        ) : null}
+                      </div>
                     )}
                   </form>
                 )}
@@ -543,8 +553,11 @@ export function ClientListingAddDialog({
                     >
                       <strong className="text-sm font-semibold">{t(issueHeading)}</strong>
                       <p className="text-sm leading-5 text-muted-foreground">
-                        {t(`clientMarket.listing.blocker.${issue}`)}
+                        {issue === "share_in_use" && !shareBuyers
+                          ? t("clientMarket.listing.blocker.seat_listed")
+                          : t(`clientMarket.listing.blocker.${issue}`, { count: shareBuyers })}
                       </p>
+                      {issue === "share_in_use" && check?.shareUse ? <ClientShareUseList shareUse={check.shareUse} /> : null}
                     </div>
                   )
                 )}

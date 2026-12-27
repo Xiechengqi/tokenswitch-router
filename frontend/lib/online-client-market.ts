@@ -5,7 +5,7 @@ import { authFetch, type AuthState } from "@/lib/auth";
 import type { MarketWalletQuoteFunding } from "@/lib/types";
 
 export type ListingAvailability =
-  | "available" | "occupied" | "paused" | "upgrade_required" | "offline" | "upgrading"
+  | "available" | "occupied" | "share_in_use" | "paused" | "upgrade_required" | "offline" | "upgrading"
   | "switching" | "unavailable" | "locking" | "unlocking" | "unlisted";
 
 export type ClientBuyerAction = "rent" | "self_rent" | "request_access" | "login" | "unavailable";
@@ -77,7 +77,20 @@ export type ListingBlocker =
   | "egress_unverified" | "hardware_unavailable" | "provider_verification"
   | "email_verification" | "provider_paused" | "provider_conflict";
 
+export type ClientShareUse = {
+  buyers: number;
+  shares: {
+    shareId: string;
+    name: string;
+    buyers: number;
+    endsMs: number | null;
+    trial: boolean;
+    renewable: boolean;
+  }[];
+};
+
 export type ListingPreflight = {
+  shareUse?: ClientShareUse | null;
   ready: boolean;
   paidReady: boolean;
   paidBlocker?: ListingBlocker | null;
@@ -159,6 +172,7 @@ export type OnlineLease = {
 } & ClientLeaseTermFields;
 export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
 export type OnlineSellerItem = {
+  shareUse?: ClientShareUse;
   terminationId: string | null;
   id: string;
   listingId: string | null;

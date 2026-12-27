@@ -214,6 +214,7 @@ export type Offer = Offered &
   };
 export type Candidate = Offered & {
   shareId: string;
+  clientListed: boolean;
   offerId: string | null;
   capacity: Capacity | null;
   /** The group plan this Share could deliver, if any. */

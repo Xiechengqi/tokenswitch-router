@@ -107,7 +107,7 @@ test("Client listing dialog: Router select, no consent checkbox, no dividers, tr
   const dialog = readFileSync(new URL("./client-listing-add-dialog.tsx", import.meta.url), "utf8");
   const terms = ["./client-listing-terms.tsx", "./client-listing-terms-draft.ts"].map((file) => readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
   assert.match(dialog, /<CompactSelect/);
-  assert.doesNotMatch(dialog, /<select\b|type="checkbox"|border-t|shareMarketHref|listing\.change"/);
+  assert.doesNotMatch(dialog, /<select\b|type="checkbox"|border-t|listing\.change"/);
   assert.match(dialog, /acknowledged: true/);
   // A re-check keeps the last result instead of flashing back to "checking".
   assert.match(dialog, /const lastProbe = probe\?\.id === selectedId \? probe : null;/);
@@ -185,4 +185,40 @@ test("the listing picker shows each Client in two lines: flag, name and state; t
   // Flag, then the subdomain, then the state dot.
   assert.match(row, /<CountryFlag[\s\S]*?\{name\}<\/span>\s*<span\s+role="img"\s+aria-label=\{stateLabel\}/);
   assert.match(row, /const ip = client\.installation\.publicIp;/);
+  assert.match(row, /rowShareBuyers/);
+});
+
+test("Share use blocks and guides whole-Client listing without a polling loop", () => {
+  const dialog = readFileSync(new URL("./client-listing-add-dialog.tsx", import.meta.url), "utf8");
+  const shared = readFileSync(new URL("./client-share-use.tsx", import.meta.url), "utf8");
+  assert.match(dialog, /preferredListingClient\(mine\)/);
+  assert.match(dialog, /share_in_use: "shares"/);
+  assert.match(dialog, /shareMarketHref\(\{ workspace: "selling" \}\)/);
+  assert.match(dialog, /ClientShareUseList shareUse=\{check\.shareUse\}/);
+  assert.match(dialog, /clientMarket\.listing\.sharesOnSale/);
+  assert.match(shared, /slice\(0, 4\)/);
+  assert.match(shared, /clientMarket\.shareUse\.renewable/);
+  const waitLoop = dialog.slice(dialog.indexOf('issue !== "workspace_busy"'), dialog.indexOf('issue !== "workspace_busy"') + 180);
+  assert.doesNotMatch(waitLoop, /share_in_use/);
+});
+
+test("a Share-busy seller card is amber but not attention, explains itself, and keeps its actions", () => {
+  const source = readFileSync(new URL("./seller-workspace.tsx", import.meta.url), "utf8");
+  const attention = source.slice(source.indexOf("ATTENTION_STATES"), source.indexOf("ATTENTION_STATES") + 180);
+  assert.doesNotMatch(attention, /share_in_use/);
+  assert.match(source, /item\.state === "share_in_use" \? "attention"/);
+  assert.match(source, /clientMarket\.shareUse\.sellerLine/);
+  assert.match(source, /<ClientShareUseList shareUse=\{shareUse\} \/>/);
+  assert.match(source, /shareMarketHref\(\{ workspace: "selling" \}\)/);
+  assert.match(source, /!attention\(item\) \? editButton\(listing\) : null/);
+  assert.match(source, /!attention\(item\) \? pauseButton\(item, listing\) : null/);
+});
+
+test("a lost checkout race closes back to the refreshed shop and says nothing was charged", () => {
+  const checkout = readFileSync(new URL("./client-checkout.tsx", import.meta.url), "utf8");
+  const market = readFileSync(new URL("./online-market.tsx", import.meta.url), "utf8");
+  assert.match(checkout, /class OfferUnavailable extends Error/);
+  assert.match(checkout, /toast\.warning\(t\("lease\.gone"\)\)/);
+  assert.match(checkout, /reset\(\);\s+toast\.warning/);
+  assert.match(market, /onOfferChanged: reload/);
 });

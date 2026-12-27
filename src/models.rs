@@ -4682,6 +4682,10 @@ pub struct DashboardMapPoint {
 pub struct InstallationView {
     pub market_lease_v1: bool,
     pub market_listed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_buyers: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares_on_sale: Option<i64>,
     pub id: String,
     pub platform: String,
     pub app_version: String,

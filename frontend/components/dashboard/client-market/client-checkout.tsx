@@ -69,14 +69,18 @@ function hasDefiniteRejection(cause: unknown) {
   return cause instanceof ApiError && [400, 403, 404, 409, 410, 422].includes(cause.status);
 }
 
+class OfferUnavailable extends Error {}
+
 export function useClientCheckout({
   listings,
   authenticated,
   onReceipt,
+  onOfferChanged,
 }: {
   listings: OnlineListing[];
   authenticated: boolean;
   onReceipt: (leaseId: string, state?: string) => void;
+  onOfferChanged?: () => void;
 }) {
   const { locale, t } = useLocaleText();
   const { session } = useAuth();
@@ -186,7 +190,7 @@ export function useClientCheckout({
     quoteRequest.current = request;
     const current = latest ? await getOnlineListing(listing.installationId, request.signal, auth) : listing;
     if (!isCurrent() || request.signal.aborted) return;
-    if (!current || !onlineListingRentable(current)) throw new Error(t("lease.unavailable"));
+    if (!current || !onlineListingRentable(current)) throw new OfferUnavailable(t("lease.gone"));
     const requestedAt = performance.now();
     const next = await onlineRequest<OnlineQuote>(`installations/${encodeURIComponent(current.installationId)}/quote`, "POST", {
       revision: current.revision,
@@ -266,7 +270,16 @@ export function useClientCheckout({
       remember(null);
       if (cause instanceof ApiError && cause.status === 409 && !cause.code?.startsWith("CLIENT_TRIAL")) {
         setAck(false);
-        await requote(selected, auto, isCurrent, true);
+        try {
+          await requote(selected, auto, isCurrent, true);
+        } catch (next) {
+          if (!(next instanceof OfferUnavailable)) throw next;
+          if (!isCurrent()) return;
+          reset();
+          toast.warning(t("lease.gone"));
+          onOfferChanged?.();
+          return;
+        }
         if (isCurrent()) setNotice(t("lease.requoted"));
         return;
       }

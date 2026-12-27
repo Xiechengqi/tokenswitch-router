@@ -265,6 +265,9 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
               </option>
             ))}
           </select>
+          {share.clientListed ? (
+            <p className={sub}>{w("这台 Client 也在整台出租。有人买下这个 Share 后，整台会暂停出租，直到买家用完。", "This Client is also listed for rent. If someone buys this Share, the Client won’t be available to rent until they finish using it.")}</p>
+          ) : null}
           {blocked(share) ? (
             <p role="status" className="text-xs leading-5 text-amber-800">{shareReason(blocked(share), w)}</p>
           ) : (

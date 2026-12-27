@@ -280,8 +280,16 @@ export function ClientPickRow({
           title={stateLabel}
           className={cn("size-1.5 shrink-0 rounded-full", CLIENT_STATE_DOT[state] ?? "bg-slate-300")}
         />
+        {client.installation.shareBuyers ? (
+          <span className="ml-auto shrink-0 rounded bg-amber-50 px-1.5 text-[10px] font-medium leading-4 text-amber-800">
+            {t("clientMarket.listing.rowShareBuyers", { count: client.installation.shareBuyers })}
+          </span>
+        ) : null}
         {client.installation.marketListed ? (
-          <span className="ml-auto shrink-0 rounded bg-slate-100 px-1.5 text-[10px] font-medium leading-4 text-slate-500">
+          <span className={cn(
+            "shrink-0 rounded bg-slate-100 px-1.5 text-[10px] font-medium leading-4 text-slate-500",
+            client.installation.shareBuyers ? "" : "ml-auto",
+          )}>
             {t("clientMarket.listing.rowListed")}
           </span>
         ) : null}

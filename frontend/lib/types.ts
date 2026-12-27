@@ -251,6 +251,9 @@ export type DashboardClient = {
     marketLeaseV1?: boolean;
     /** Listed or leased on the online Client Market; exempt from offline removal. */
     marketListed?: boolean;
+    /** Only the verified owner sees Share Market counts. */
+    shareBuyers?: number;
+    sharesOnSale?: number;
     id: string;
     platform: string;
     appVersion: string;

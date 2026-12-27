@@ -14162,6 +14162,7 @@ impl AppStore {
             live_model_health_status_by_share,
             client_tunnels,
             market_capable,
+            share_counts,
             mut current_rentals,
             lease_bound_shares,
             lifecycle_owners,
@@ -14244,6 +14245,7 @@ impl AppStore {
                     .and_then(|rows| rows.collect::<crate::db::Result<HashMap<_, _>>>())
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 },
+                crate::share_daily::views::client_counts(&conn, viewer_email)?,
                 {
                     // The tenant's identity is private to the two parties and
                     // Router administrators; everyone else only sees that the
@@ -14394,6 +14396,8 @@ impl AppStore {
                 market_listed: market_capable
                     .get(&installation.id)
                     .is_some_and(|(_, listed, _)| *listed),
+                share_buyers: share_counts.get(&installation.id).map(|counts| counts.0),
+                shares_on_sale: share_counts.get(&installation.id).map(|counts| counts.1),
                 id: installation.id.clone(),
                 platform: installation.platform.clone(),
                 app_version: installation.app_version.clone(),

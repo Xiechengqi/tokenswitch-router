@@ -462,20 +462,88 @@ pub(super) struct Candidate {
     pub view: Value,
 }
 
+/// Counts for the owner's Client picker. A trial converting to paid use and
+/// several Shares bought by the same person still count as one buyer.
+pub(crate) fn client_counts(
+    c: &Connection,
+    owner: Option<&str>,
+) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+    let Some(owner) = owner.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Default::default());
+    };
+    Ok(rows(
+        c,
+        "WITH uses AS (
+            SELECT installation_id,buyer_id,NULL AS on_sale FROM online_client_share_buyers
+            UNION ALL
+            SELECT installation_id,NULL,share_id FROM share_daily_offers WHERE status='active'
+         )
+         SELECT i.id,count(DISTINCT buyer_id),count(DISTINCT on_sale)
+         FROM installations i LEFT JOIN uses ON uses.installation_id=i.id
+         WHERE i.owner_verified_at IS NOT NULL AND lower(trim(i.owner_email))=lower(?1)
+         GROUP BY i.id",
+        params![owner.trim()],
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+    )?
+    .into_iter()
+    .collect())
+}
+
+/// Owner only. Include prepaid orders waiting for their first reset, without
+/// projecting future renewals. Seat rentals have no daily period.
+pub(crate) fn client_share_use(c: &Connection, installation: &str) -> Result<Option<Value>> {
+    let shares = rows(
+        c,
+        "WITH live AS (SELECT * FROM online_client_share_buyers WHERE installation_id=?1)
+         SELECT b.share_id,coalesce(s.subdomain,b.share_id),count(DISTINCT b.buyer_id),
+                max(coalesce(d.period_first_day+?2,(
+                    SELECT max(first_day+days) FROM share_daily_lots
+                    WHERE subscription_id=d.id AND kind='base' AND status IN ('scheduled','pending')
+                )))*?3, max(d.trial_ends_ms), coalesce(max(o.status!='closed' AND (d.kind='trial'
+                    OR (coalesce(d.next_daily_usd,1)>0 AND d.seller_declined=0))),0),
+                (SELECT count(DISTINCT buyer_id) FROM live)
+         FROM live b LEFT JOIN shares s ON s.share_id=b.share_id
+         LEFT JOIN share_daily_subscriptions d ON d.id=b.daily_id
+         LEFT JOIN share_daily_offers o ON o.id=d.offer_id
+         GROUP BY b.share_id ORDER BY 2,1",
+        params![installation, PERIOD_DAYS, DAY_MS],
+        |r| {
+            let paid: Option<i64> = r.get(3)?;
+            let trial: Option<i64> = r.get(4)?;
+            Ok((
+                r.get::<_, i64>(6)?,
+                json!({
+                    "shareId": r.get::<_,String>(0)?, "name": r.get::<_,String>(1)?,
+                    "buyers": r.get::<_,i64>(2)?, "endsMs": paid.max(trial),
+                    "trial": trial > paid, "renewable": r.get::<_,bool>(5)?,
+                }),
+            ))
+        },
+    )?;
+    let Some(&(buyers, _)) = shares.first() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        json!({"buyers": buyers, "shares": shares.into_iter().map(|(_,s)| s).collect::<Vec<_>>()}),
+    ))
+}
+
 pub(super) fn candidates(
     c: &Connection,
     seller: &offers::Seller,
     ts: i64,
 ) -> Result<Vec<Candidate>> {
-    let shares: Vec<String> = rows(
+    let shares: Vec<(String, bool)> = rows(
         c,
-        "SELECT share_id FROM shares WHERE lower(owner_email)=lower(?1) ORDER BY subdomain LIMIT 200",
+        "SELECT s.share_id,coalesce(l.state='listed',0) FROM shares s
+         LEFT JOIN online_client_listings l ON l.installation_id=s.installation_id
+         WHERE lower(s.owner_email)=lower(?1) ORDER BY s.subdomain LIMIT 200",
         params![seller.email],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
     let mut out = Vec::new();
-    for id in shares {
+    for (id, client_listed) in shares {
         let Some(share) = daily::share_tx(c, &id)? else {
             continue;
         };
@@ -491,6 +559,7 @@ pub(super) fn candidates(
             view: json!({
                 "shareId": id,
                 "shareName": shown.name,
+                "clientListed": client_listed,
                 "appType": share.app,
                 "providerType": offers::provider_type(share.capability.as_ref()),
                 "provider": shown.provider,

@@ -6,6 +6,7 @@ use crate::{
     db::{Connection, OptionalExtension, Transaction, params},
     error::AppError,
     models::AuthSession,
+    share_daily::views::client_share_use,
 };
 use axum::{
     Json, Router,
@@ -475,7 +476,7 @@ impl ListingBlocker {
             Offline => (StatusCode::CONFLICT, "Client must be online"),
             ShareInUse => (
                 StatusCode::CONFLICT,
-                "finish existing Share Market listings and seat rentals first",
+                "wait for Share buyers to finish and close any seat listings first",
             ),
             WorkspaceBusy => (StatusCode::CONFLICT, "Client workspace is busy"),
             ControlUnavailable => (
@@ -601,8 +602,8 @@ fn paid_listing_blocker(
 fn readiness(c: &Connection, id: &str, email: &str) -> Result<Readiness, AppError> {
     c.query_row("SELECT i.owner_verified_at IS NOT NULL,
         i.lifecycle='active' AND i.client_activated_at IS NOT NULL AND coalesce(t.enabled,0)=1,
-        i.market_lease_v1=1, NOT EXISTS(SELECT 1 FROM share_market_listings l WHERE l.installation_id=i.id AND
-            (l.status='active' OR EXISTS(SELECT 1 FROM share_market_subscriptions sub WHERE sub.listing_id=l.id AND sub.released_at IS NULL))),
+        i.market_lease_v1=1, NOT EXISTS(SELECT 1 FROM online_client_share_buyers WHERE installation_id=i.id)
+            AND NOT EXISTS(SELECT 1 FROM share_market_listings WHERE installation_id=i.id AND status='active'),
         NOT EXISTS(SELECT 1 FROM online_client_listings l WHERE l.installation_id=i.id AND l.state!='unlisted'
             AND NOT (l.state='locking' AND l.check_json IS NULL AND l.challenge_until IS NOT NULL AND l.challenge_until<unixepoch())),
         EXISTS(SELECT 1 FROM online_client_listings l WHERE l.installation_id=i.id AND l.unlist_pending=1)
@@ -705,10 +706,15 @@ async fn preflight(
         .active_client_route_for_installation(&id)
         .await
         .is_some();
-    let (checks, paid_blocker) = {
+    let (checks, paid_blocker, share_use) = {
         let c = s.store.conn.lock().await;
         let checks = readiness(&c, &id, &a.email)?;
-        (checks, paid_listing_blocker(&c, &a)?)
+        let share_use = if checks.owner_verified && !checks.share_clear {
+            client_share_use(&c, &id)?
+        } else {
+            None
+        };
+        (checks, paid_listing_blocker(&c, &a)?, share_use)
     };
     let blocker = checks
         .initial_blocker()
@@ -719,7 +725,7 @@ async fn preflight(
     let mut result = json!({
         "checks": checks, "online": online, "paidReady": paid_blocker.is_none(), "paidBlocker": paid_blocker, "workspace": false,
         "hardware": false, "egress": false, "ready": false, "blocker": blocker,
-        "probeStatus": "skipped", "countryCode": null,
+        "probeStatus": "skipped", "countryCode": null, "shareUse": share_use,
         "aiReach": ai_reach::public(&Value::Null, stamp()),
     });
     if blocker.is_some() {
@@ -1901,6 +1907,8 @@ impl LeaseTerm {
 #[serde(rename_all = "camelCase")]
 struct SellerItem {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_use: Option<Value>,
     listing_id: Option<String>,
     label: String,
     state: String,
@@ -2086,6 +2094,7 @@ fn seller_items(
             |row| {
                 Ok(SellerItem {
                     id: row.get(0)?,
+                    share_use: None,
                     listing_id: row.get(6)?,
                     label: row.get(1)?,
                     state: row.get(2)?,
@@ -2118,6 +2127,9 @@ fn seller_items(
         .market()?;
     let mut items = items;
     for item in items.iter_mut() {
+        if item.state == "share_in_use" {
+            item.share_use = client_share_use(conn, &item.id)?;
+        }
         if let Some(from) = item.billing_from {
             if let Some(billed) = crate::client_market_audit::billed_time_tx(conn, &item.id, from)?
             {
@@ -2319,6 +2331,88 @@ pub(crate) async fn alias(
 mod inventory_tests {
     use super::*;
 
+    fn share_daily_row(
+        conn: &Connection,
+        tag: &str,
+        installation: &str,
+        buyer: &str,
+        status: &str,
+    ) {
+        let offer = format!("offer-{tag}");
+        let share = format!("share-{tag}");
+        conn.execute(
+            "INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
+             total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,created_ms,updated_ms)
+             VALUES(?1,?2,?3,'seller','seller@example.test','codex','subscription',100,10,50,1,'active',1,1)",
+            params![offer, share, installation],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+             provider_user_id,entitlement_id,status,period_first_day,created_ms,updated_ms)
+             VALUES(?1,'paid',?2,?3,?4,?5,?5||'@example.test','seller',?1,?6,21000,1,1)",
+            params![format!("daily-{tag}"), offer, share, installation, buyer, status],
+        )
+        .unwrap();
+    }
+
+    fn second_daily_buyer(conn: &Connection, tag: &str, installation: &str, buyer: &str) {
+        conn.execute(
+            "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+             provider_user_id,entitlement_id,status,period_first_day,created_ms,updated_ms)
+             VALUES(?1,'paid',?2,?3,?4,?5,?5||'@example.test','seller',?1,'active',21000,1,1)",
+            params![
+                format!("daily-second-{tag}"),
+                format!("offer-{tag}"),
+                format!("share-{tag}"),
+                installation,
+                buyer
+            ],
+        )
+        .unwrap();
+    }
+
+    fn seat_row(conn: &Connection, tag: &str, installation: &str) {
+        let listing = format!("seat-listing-{tag}");
+        let seat = format!("seat-{tag}");
+        conn.execute(
+            "INSERT INTO share_market_listings(id,share_id,installation_id,owner_user_id,owner_email,status,created_at,updated_at)
+             VALUES(?1,?2,?3,'seller','seller@example.test','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![listing, format!("seat-share-{tag}"), installation],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO share_market_seats(id,listing_id,position,status,token_period_json,created_at,updated_at)
+             VALUES(?1,?2,1,'occupied','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![seat, listing],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO share_market_subscriptions(id,seat_id,listing_id,share_id,installation_id,entitlement_id,
+             owner_user_id,owner_email,renter_user_id,renter_email,status,token_period_json,offer_revision,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?1,'seller','seller@example.test',?6,?6||'@example.test','occupied','[]',1,
+                    '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![
+                format!("seat-sub-{tag}"),
+                seat,
+                listing,
+                format!("seat-share-{tag}"),
+                installation,
+                format!("seat-buyer-{tag}")
+            ],
+        )
+        .unwrap();
+    }
+
+    fn supply_state(conn: &Connection, installation: &str) -> (String, bool) {
+        conn.query_row(
+            "SELECT availability,supply_status='idle' FROM online_client_supply WHERE installation_id=?1",
+            params![installation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn public_listing_label_hides_the_subdomain_of_alias_leased_clients() {
         assert_eq!(
@@ -2405,6 +2499,222 @@ mod inventory_tests {
             assert_eq!(availability, expected);
             assert_eq!(idle, expected == "available");
         }
+    }
+
+    #[test]
+    fn supply_places_share_use_directly_before_available() {
+        let conn = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        share_daily_row(&conn, "view", "physical", "buyer-view", "active");
+        assert_eq!(
+            supply_state(&conn, "physical"),
+            ("share_in_use".into(), false)
+        );
+
+        crate::test_support::online_lease(
+            &conn,
+            "lease-view",
+            "physical",
+            "seller",
+            "client-renter",
+            "2026-01-01T00:00:00Z",
+        );
+        assert_eq!(supply_state(&conn, "physical").0, "occupied");
+        conn.execute(
+            "UPDATE online_client_leases SET state='released',released_at=unixepoch()",
+            [],
+        )
+        .unwrap();
+        assert_eq!(supply_state(&conn, "physical").0, "share_in_use");
+
+        conn.execute(
+            "UPDATE online_client_listings SET paused_at=1 WHERE installation_id='physical'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(supply_state(&conn, "physical").0, "paused");
+        conn.execute(
+            "UPDATE online_client_listings SET paused_at=NULL WHERE installation_id='physical'",
+            [],
+        )
+        .unwrap();
+
+        for (probe_error, expected) in [
+            ("tunnel_offline", "offline"),
+            ("upgrading", "upgrading"),
+            ("switching", "switching"),
+        ] {
+            conn.execute(
+                "UPDATE online_client_listings SET probe_error=?1 WHERE installation_id='physical'",
+                params![probe_error],
+            )
+            .unwrap();
+            assert_eq!(supply_state(&conn, "physical").0, expected);
+        }
+        conn.execute(
+            "UPDATE online_client_listings SET probe_error=NULL WHERE installation_id='physical'",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE installations SET market_lease_v1=0 WHERE id='physical'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(supply_state(&conn, "physical").0, "upgrade_required");
+        conn.execute(
+            "UPDATE installations SET market_lease_v1=1 WHERE id='physical'",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE online_client_listings SET healthy=0,observed_at=unixepoch()-601 WHERE installation_id='physical'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(supply_state(&conn, "physical").0, "unavailable");
+        conn.execute(
+            "UPDATE online_client_listings SET healthy=1,observed_at=unixepoch() WHERE installation_id='physical'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(supply_state(&conn, "physical").0, "share_in_use");
+
+        conn.execute("UPDATE share_daily_subscriptions SET status='ended'", [])
+            .unwrap();
+        assert_eq!(supply_state(&conn, "physical"), ("available".into(), true));
+    }
+
+    #[test]
+    fn readiness_uses_daily_buyers_and_keeps_the_old_seat_rules() {
+        let conn = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        let ready = || readiness(&conn, "physical", "seller@example.test").unwrap();
+        assert!(ready().share_clear);
+
+        share_daily_row(&conn, "readiness", "physical", "buyer-readiness", "active");
+        assert!(!ready().share_clear);
+        conn.execute("UPDATE share_daily_subscriptions SET status='ended'", [])
+            .unwrap();
+        assert!(ready().share_clear);
+
+        // Seats can only go on sale while the Client itself is not listed.
+        conn.execute("UPDATE online_client_listings SET state='unlisted'", [])
+            .unwrap();
+        seat_row(&conn, "active", "physical");
+        assert!(!ready().share_clear);
+        conn.execute(
+            "UPDATE share_market_subscriptions SET released_at='2026-01-02T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !ready().share_clear,
+            "an active seat listing still blocks publication"
+        );
+        conn.execute("UPDATE share_market_listings SET status='closed'", [])
+            .unwrap();
+        assert!(ready().share_clear);
+
+        seat_row(&conn, "rented", "physical");
+        conn.execute(
+            "UPDATE share_market_listings SET status='closed' WHERE id='seat-listing-rented'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !ready().share_clear,
+            "an unreleased seat rental still blocks publication"
+        );
+        conn.execute(
+            "UPDATE share_market_subscriptions SET released_at='2026-01-02T00:00:00Z' WHERE id='seat-sub-rented'",
+            [],
+        )
+        .unwrap();
+        assert!(ready().share_clear);
+    }
+
+    #[test]
+    fn share_use_stays_owner_only_and_never_carries_buyer_emails() {
+        let conn = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        conn.execute(
+            "INSERT INTO installation_client_tunnels(installation_id,owner_email,subdomain,enabled,created_at,updated_at)
+             VALUES('physical','seller@example.test','physical-label',1,'2026-01-01','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        share_daily_row(&conn, "inventory", "physical", "buyer-one", "active");
+        second_daily_buyer(&conn, "inventory", "physical", "buyer-two");
+        let rows = seller_items(
+            &conn,
+            &SellerInventoryScope {
+                seller_id: "seller",
+                ..Default::default()
+            },
+            -1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "share_in_use");
+        let use_json = rows[0].share_use.clone().unwrap();
+        assert_eq!(use_json["buyers"], 2);
+        assert_eq!(use_json["shares"][0]["buyers"], 2);
+        assert_eq!(use_json["shares"][0]["endsMs"], 1_816_992_000_000_i64);
+        assert_eq!(use_json["shares"][0]["renewable"], true);
+        assert!(!use_json.to_string().contains("buyer-one@example.test"));
+        assert!(!use_json.to_string().contains("buyer-two@example.test"));
+        conn.execute("UPDATE share_daily_subscriptions SET next_daily_usd=0", [])
+            .unwrap();
+        let cancelled = crate::share_daily::views::client_share_use(&conn, "physical").unwrap();
+        assert_eq!(cancelled.unwrap()["shares"][0]["renewable"], false);
+
+        assert!(readiness(&conn, "physical", "other@example.test").is_err());
+        assert!(
+            seller_items(
+                &conn,
+                &SellerInventoryScope {
+                    seller_id: "other",
+                    ..Default::default()
+                },
+                -1,
+                0,
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_quote_taken_before_a_share_sale_cannot_commit_afterwards() {
+        let conn = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        let buyer = crate::market_finance_auth::test_session(&conn, "buyer-race");
+        let quote_id = {
+            let tx = conn.transaction().unwrap();
+            let quote = create_quote(
+                &tx,
+                "physical",
+                &buyer,
+                &Quote {
+                    revision: 1,
+                    auto_renew: false,
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            quote["id"].as_str().unwrap().to_owned()
+        };
+        share_daily_row(&conn, "race", "physical", "share-buyer", "active");
+        let tx = conn.transaction().unwrap();
+        let error = commit_quote(&tx, &quote_id, &buyer, false).unwrap_err();
+        assert!(
+            matches!(error, AppError::Conflict(ref message) if message.contains("availability or offer changed")),
+            "{error:?}"
+        );
     }
 
     #[test]

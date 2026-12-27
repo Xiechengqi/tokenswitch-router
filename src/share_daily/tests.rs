@@ -30,6 +30,39 @@ fn buyer(name: &str) -> Buyer {
     }
 }
 
+fn client_lease(c: &Connection, state: &str) {
+    c.execute(
+        "INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,
+         cycle_price_minor,updated_at,healthy,observed_at,check_json)
+         VALUES('client-a','seller','seller@example.org','listed',1,1,0,unixepoch(),1,unixepoch(),
+         json_object('exclusiveManagement',json('true')))",
+        [],
+    )
+    .unwrap();
+    crate::test_support::online_lease(
+        c,
+        "client-lease",
+        "client-a",
+        "seller",
+        "renter",
+        "2026-01-01T00:00:00Z",
+    );
+    c.execute(
+        "UPDATE online_client_leases SET state=?1,activated_at=NULL WHERE id='client-lease'",
+        params![state],
+    )
+    .unwrap();
+}
+
+fn client_lease_reason(error: &AppError) -> String {
+    match error {
+        AppError::Coded { details, .. } => {
+            details["reason"].as_str().unwrap_or_default().to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
 fn user(c: &Connection, name: &str, ts: i64) {
     c.execute(
         "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at) VALUES(?1,?2,?3,?3,?3)",
@@ -1361,6 +1394,43 @@ fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
         usage::capacity(&c, SHARE, at + 4 * DAY_MS).unwrap(),
         Value::Null
     );
+}
+
+#[test]
+fn a_starting_client_lease_refuses_daily_purchase_trial_and_group_binding() {
+    let (c, offer) = market();
+    user(&c, "renter", T);
+    let ann = buyer("ann");
+    let quote = atomic(&c, |c| orders::quote(c, &ann, &offer, 30, false, T)).unwrap();
+    let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+    join(&c, "ann", &pool, 30, T).unwrap();
+    join(&c, "bob", &pool, 60, T).unwrap();
+    assert_eq!(pool_state(&c, &pool).0, "reached");
+    delivered(&c, "share-b", "ChatGPT Pro 20x", T);
+
+    client_lease(&c, "starting");
+    let purchase = atomic(&c, |c| {
+        orders::purchase(c, &ann, &quote.id, "purchase-during-client-lease", T)
+    })
+    .unwrap_err();
+    assert_eq!(purchase.code(), Some("DAILY_SHARE_UNAVAILABLE"));
+    assert_eq!(client_lease_reason(&purchase), "client_lease");
+    let trial = atomic(&c, |c| orders::trial(c, &buyer("bob"), &offer, T)).unwrap_err();
+    assert_eq!(trial.code(), Some("DAILY_SHARE_UNAVAILABLE"));
+    assert_eq!(client_lease_reason(&trial), "client_lease");
+    let bound = atomic(&c, |c| pools::bind(c, &seller(), &pool, "share-b", T)).unwrap_err();
+    assert_eq!(bound.code(), Some("DAILY_SHARE_NOT_SELLABLE"));
+    assert_eq!(client_lease_reason(&bound), "client_lease");
+
+    c.execute(
+        "UPDATE online_client_leases SET state='released',released_at=unixepoch() WHERE id='client-lease'",
+        [],
+    )
+    .unwrap();
+    atomic(&c, |c| {
+        orders::purchase(c, &ann, &quote.id, "purchase-after-client-lease", T)
+    })
+    .unwrap();
 }
 
 fn seller() -> offers::Seller {

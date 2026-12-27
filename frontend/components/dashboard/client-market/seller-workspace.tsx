@@ -44,6 +44,8 @@ import { ClientReclaimDialog, type ClientReclaimTarget } from "./client-reclaim-
 import { endReasonKey, onlineStatusKey } from "./host-utils";
 import { ONLINE_CLIENT_CARD_GRID_CLASS, OnlineClientCard, OnlineSellingToolbar, useBilledTime } from "./online-shop";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
+import { shareMarketHref } from "@/lib/dashboard-nav";
+import { ClientShareUseList } from "./client-share-use";
 
 const NO_TERMINATIONS: ReadonlyMap<string, ClientTerminationHostSummary> = new Map();
 const ATTENTION_STATES = new Set(["offline", "locking", "unlocking", "starting", "ending", "cleaning", "upgrade_required", "unavailable"]);
@@ -305,11 +307,14 @@ export function SellerWorkspace({
     const cancellable = pendingReclaim && (item.reclaimEffectiveAt ?? 0) * 1000 > Date.now();
     const retrying = !rented && (item.syncRetryAvailable ?? (item.state === "locking" || item.state === "unlocking"));
     const term = rented ? clientLeaseTermText(clientLeaseTerm(item), t, date, (seconds) => trialDuration(seconds, locale)) : "";
-    const status = pendingReclaim
-      ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
-      : !rented && item.hostSyncPending
-        ? t("online.hostSyncPending")
-        : t(!rented && item.paused ? "online.paused" : onlineStatusKey(item.state));
+    const shareUse = item.state === "share_in_use" ? item.shareUse : undefined;
+    const status = shareUse
+      ? t("clientMarket.shop.shareInUse")
+      : pendingReclaim
+        ? t("clientMarket.reclaim.scheduledShort", { date: date(item.reclaimEffectiveAt) })
+        : !rented && item.hostSyncPending
+          ? t("online.hostSyncPending")
+          : t(!rented && item.paused ? "online.paused" : onlineStatusKey(item.state));
     const unlist = item.listingId && item.state !== "unlisted" && listing?.state !== "unlisted" && !item.hostSyncPending ? (
       <Button size="sm" variant={item.state === "offline" ? "outline" : "ghost"} className="h-9"
         isDisabled={busy} onPress={() => setUnlisting({ installationId: item.listingId!, name: nameOf(item) })}>{t("online.unlist")}</Button>
@@ -321,7 +326,7 @@ export function SellerWorkspace({
         name={nameOf(item)}
         price={price(item.cyclePriceMinor)}
         status={status}
-        tone={attention(item) || item.paused ? "attention" : rented ? "good" : "neutral"}
+        tone={attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
         detail={rented ? (
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
@@ -338,6 +343,20 @@ export function SellerWorkspace({
             {item.title ? <span>{item.label}</span> : null}
             {item.cyclePriceMinor > 0 ? (
               <span>{t(listing?.accessPolicy === "approval" ? "clientMarket.shop.policyApprovalLine" : "clientMarket.shop.policyOpenLine")}</span>
+            ) : null}
+            {shareUse ? (
+              <>
+                <span>{t("clientMarket.shareUse.sellerLine", { count: shareUse.buyers })}</span>
+                <ClientShareUseList shareUse={shareUse} />
+                <a
+                  className="w-fit rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  href={shareMarketHref({ workspace: "selling" })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {t("clientMarket.shareUse.manage")}
+                </a>
+              </>
             ) : null}
           </>
         )}
