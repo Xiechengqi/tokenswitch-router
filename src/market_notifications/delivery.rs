@@ -30,6 +30,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         }
         "client_ai_unreachable" => Some("client_ai_unreachable"),
         "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
+        "token_source_verified" | "token_source_declined" => Some("token_source_decision"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
         "token_key_limit_low" | "token_key_limit_used" => Some("token_key_notice"),
         "market_alert_matched" => Some("market_alert"),

@@ -563,6 +563,16 @@ pub const KINDS: &[NoticeKind] = &[
         Some("Review the order and payment evidence in the finance desk."),
         Some("请在财务工作台核对订单及付款凭证。"),
     ),
+    action(
+        "market_token_source_review_requested",
+        NO_FLAP,
+        "Custom source review requested",
+        "有新的自定义来源核验申请",
+        "{summary}",
+        "{summary}",
+        Some("Open Token Market settings and review the custom source queue."),
+        Some("请打开 Token 市场设置，处理自定义来源核验队列。"),
+    ),
     attention(
         "market_token_review_due",
         NO_FLAP,
@@ -634,7 +644,9 @@ pub const KINDS: &[NoticeKind] = &[
         "整租账号疑似被卖家私用",
         "Share {shareId}: {percent}% of the provider's window is not explained by metered requests",
         "Share {shareId}：官方已用比例中有 {percent}% 找不到对应的请求",
-        Some("Ask the seller, then confirm or ignore it under Share Market, Manage. A confirmation lets the buyer leave with a refund."),
+        Some(
+            "Ask the seller, then confirm or ignore it under Share Market, Manage. A confirmation lets the buyer leave with a refund.",
+        ),
         Some("请先问卖家，再到「Share 市场 → 管理」确认或忽略。确认后买家可以退出并退款。"),
     ),
     attention(

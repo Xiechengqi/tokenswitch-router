@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { Supply } from "./common";
 import { lead, listingMessage, supplyState } from "./supply-state";
@@ -40,4 +41,23 @@ test("an unselected model cannot hide a stop, but one selected model can take or
   assert.equal(lead([row("reconfirm", { selected: false, schedule: {
     scheduleRevision: 1, plan: null, open: false, windows: [], ended: { reason: "source_changed", atMs: 1 },
   } })]).reason, "listing_ended");
+});
+
+test("custom-source review actions and states are written in both languages", () => {
+  assert.match(listingMessage(zh, "verification_expired")!, /申请核验」提交给站长/);
+  assert.match(listingMessage(en, "verification_expired")!, /Ask for review/);
+  assert.match(listingMessage(zh, "verification_revoked")!, /申请核验」重新提交/);
+  assert.match(listingMessage(en, "verification_revoked")!, /Ask for review/);
+  const seller = readFileSync(new URL("./source-review.tsx", import.meta.url), "utf8");
+  for (const text of [
+    "申请核验", "Ask for review", "已于 ", "Asked on ",
+    " 申请核验，结果会通知你", " for review; you will be told the result", "撤回", "Withdraw", "未通过：", "Declined: ",
+    "写明上游是谁、怎么证明模型是真的。不要填 API Key。",
+    "Say who the upstream is and how the model can be checked. Never enter an API key.",
+    "提交申请", "Submit request",
+  ]) assert.ok(seller.includes(text), text);
+  const owner = readFileSync(new URL("./custom-sources.tsx", import.meta.url), "utf8");
+  for (const text of ["待核验", "Needs review", "核验", "Review", "不通过", "Decline", "不通过原因", "Reason"]) {
+    assert.ok(owner.includes(text), text);
+  }
 });

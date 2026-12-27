@@ -102,11 +102,17 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
-    if item.event_kind.starts_with("token_listing_") {
+    if item.event_kind.starts_with("token_listing_") || item.event_kind.starts_with("token_source_")
+    {
+        let share = if item.event_kind.starts_with("token_source_") {
+            field(&item.payload, "shareId").or(field(&item.payload, "notificationObjectId"))?
+        } else {
+            field(&item.payload, "notificationObjectId")?
+        };
         url.set_path("/token-market/");
         url.query_pairs_mut()
             .append_pair("view", "selling")
-            .append_pair("share", field(&item.payload, "notificationObjectId")?);
+            .append_pair("share", share);
         return Some(url.to_string());
     }
     if item.event_kind == "client_ai_unreachable" {
@@ -352,6 +358,14 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             } else {
                 "The Client rental has ended. The amount shown is the total unused rent returned as platform credit for this termination, not a new top-up or an external cash refund. Open the termination record to review the settlement."
             },
+        ),
+        "token_source_verified" => (
+            "Custom source verified",
+            "The custom source for your Share has been verified. It can now be listed for Token Market orders.",
+        ),
+        "token_source_declined" => (
+            "Custom source review declined",
+            "The custom source for your Share was not approved. Review the reason in your selling view, correct the source or the request, and ask again when allowed.",
         ),
         "token_balance_low" => (
             "Token Market balance is running low",
@@ -649,6 +663,16 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         && let Some(share) = field(p, "share").filter(|s| !s.contains('@'))
     {
         rows.push(("Share", share.into()));
+    }
+    if item.event_kind.starts_with("token_source_") {
+        if let Some(share) = field(p, "share").filter(|s| !s.contains('@')) {
+            rows.push(("Share", share.into()));
+        }
+        if item.event_kind == "token_source_declined"
+            && let Some(reason) = field(p, "reason")
+        {
+            rows.push(("Reason", reason.into()));
+        }
     }
     if item.event_kind == "client_ai_unreachable" {
         for (key, label) in [("clientLabel", "Client"), ("services", "Unavailable")] {
@@ -967,7 +991,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "See what is available"
     } else if item.event_kind.starts_with("market_access_") {
         "View request"
-    } else if item.event_kind.starts_with("token_listing_") {
+    } else if item.event_kind.starts_with("token_listing_")
+        || item.event_kind.starts_with("token_source_")
+    {
         "View listings"
     } else if item.event_kind.starts_with("token_key_limit_") {
         "Review key"

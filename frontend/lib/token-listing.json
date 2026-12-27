@@ -68,12 +68,12 @@
     "en": "The Share is inactive or expired. Enable or renew it first."
   },
   "verification_expired": {
-    "zh": "来源核验已到期。请重新申请核验或选择已核验的来源。",
-    "en": "Source verification expired. Request a new review or choose a verified source."
+    "zh": "来源核验已到期。点「申请核验」提交给站长复核。",
+    "en": "Source verification expired. Use “Ask for review” to send it to the site owner."
   },
   "verification_revoked": {
-    "zh": "来源核验已撤销。请检查上游绑定并改用已核验的来源。",
-    "en": "Source verification was revoked. Check the upstream binding and use a verified source."
+    "zh": "来源核验已撤销。检查上游后，点「申请核验」重新提交给站长。",
+    "en": "Source verification was revoked. Check the upstream, then use “Ask for review” to send it again."
   },
   "source_mismatch": {
     "zh": "上游绑定与挂售记录不符。请在 Client 里核对绑定并重新确认挂售。",

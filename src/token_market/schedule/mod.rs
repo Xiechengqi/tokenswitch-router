@@ -270,7 +270,7 @@ pub(super) fn previous_plan(
         .filter(|plan| plan.spans(now(), FOREVER).is_ok()))
 }
 
-fn owned(
+pub(super) fn owned(
     c: &Connection,
     user: &AuthSession,
     id: &str,

@@ -631,6 +631,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0200_online_client_share_use.sql"),
     ),
     (201, include_str!("../schema/0201_voucher_alerts.sql")),
+    (
+        202,
+        include_str!("../schema/0202_token_source_requests.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1585,7 +1589,7 @@ mod tests {
     // Migration 197 adds up what each Share used and keeps the tier budgets.
     // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 424;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 425;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -7936,5 +7940,54 @@ mod tests {
             )
             .unwrap();
         assert!(sql.contains("'voucher'"));
+    }
+
+    #[test]
+    fn migration_202_allows_one_open_source_request_per_share() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 201);
+        conn.execute_batch(
+            "INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,client_activated_at)
+             VALUES('i','i','linux','1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','fixture','2026-01-01T00:00:00Z');
+             INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at,subdomain)
+             VALUES('sh','pool','i','Share','o@example.test','codex',-1,0,0,'active','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z','2026-01-01T00:00:00Z','share');",
+        )
+        .unwrap();
+        upgrade_schema_through(&conn, 202);
+        conn.execute(
+            "INSERT INTO token_source_requests(id,share_id,seller,market,identity,models,note,created_ms)
+             VALUES('one','sh','seller','token@router.test','identity','[]','',10)",
+            [],
+        )
+        .unwrap();
+        assert!(conn.execute(
+            "INSERT INTO token_source_requests(id,share_id,seller,market,identity,models,note,created_ms)
+             VALUES('two','sh','seller','token@router.test','identity','[]','',11)",
+            [],
+        ).is_err());
+        assert!(conn.execute(
+            "INSERT INTO token_source_requests(id,share_id,seller,market,identity,models,note,created_ms,closed_ms)
+             VALUES('bad','sh','seller','token@router.test','identity','[]','',12,12)",
+            [],
+        ).is_err());
+        conn.execute(
+            "UPDATE token_source_requests SET closed_ms=20,outcome='withdrawn' WHERE id='one'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_source_requests(id,share_id,seller,market,identity,models,note,created_ms)
+             VALUES('two','sh','seller','token@router.test','identity','[]','',21)",
+            [],
+        )
+        .unwrap();
+        let strict: bool = conn
+            .query_row(
+                "SELECT sql LIKE '%) STRICT%' FROM sqlite_schema WHERE type='table' AND name='token_source_requests'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(strict);
     }
 }

@@ -10,6 +10,7 @@ import {
   valuePreviewBlocker,
 } from "@/lib/share-value-quota";
 import { VerificationBadge } from "@/components/common/market-verification";
+import { SourceReview } from "./source-review";
 import * as React from "react";
 import { sellerPrice } from "./pricing";
 import { Alert, Button } from "@heroui/react";
@@ -475,6 +476,8 @@ function ListedRow({
   version,
   busy,
   stuck,
+  suggestions,
+  reload,
   edit,
 }: {
   list: Supply[];
@@ -484,6 +487,8 @@ function ListedRow({
   busy: boolean;
   /** Waiting for the seller to do something. */
   stuck: boolean;
+  suggestions: string[];
+  reload: () => void;
   edit: (s: Supply, remove: boolean) => void;
 }) {
   const w = useWords();
@@ -595,10 +600,11 @@ function ListedRow({
           {ends ? <span className="truncate text-slate-600">{date(ends)}</span> : null}
         </div>
         {hint ? (
-          <p className={`break-words text-xs leading-5 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1 ${stuck ? "text-amber-800" : "text-slate-600"}`}>
+          <div className={`break-words text-xs leading-5 max-lg:mt-1 lg:order-last lg:col-span-full lg:mt-1 ${stuck ? "text-amber-800" : "text-slate-600"}`}>
             {hint}
             <UsageEvidence s={s} />
-          </p>
+            <SourceReview s={s} suggestions={suggestions} done={reload} />
+          </div>
         ) : null}
         <div
           className={
@@ -1003,6 +1009,8 @@ export function Selling({
             version={version}
             busy={submit.busy}
             stuck={stuck}
+            suggestions={catalog.models.map((m) => m.model)}
+            reload={reload}
             edit={(s, remove) => {
               submit.clear();
               select({ s, remove });
@@ -1124,6 +1132,7 @@ export function Selling({
                   {state.fix ? (
                     <span className="min-w-0 basis-full text-xs text-slate-600 sm:basis-auto">{state.fix}<UsageEvidence s={s} /></span>
                   ) : null}
+                  <SourceReview s={s} suggestions={catalog.models.map((m) => m.model)} done={reload} />
                 </li>
               );
             })}

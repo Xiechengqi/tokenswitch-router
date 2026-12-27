@@ -70,6 +70,14 @@ Share 所有者须在本站注册并验证邮箱，收款身份与 Share 所有�
 
 检查各 App 的真实绑定和运行计划、供应商与 Share 开关、授权范围、配额、隧道和 65 分钟健康证据。排除 Free Share、开放拼车挂牌、未释放的拼车义务、整机租赁和整租（同账号任一 Share）。Share 市场的每日额度不排除，两边可同时挂售。目录明确拒绝时不派单。新增驱动和新增 API 的透传模型都需要目录证据，自定义来源目录未知时可由 Owner 提供逐模型的人工依据。标准 Responses 保留原有的受限探测逻辑。
 
+### 自定义来源核验申请
+
+自填上游地址的 Share 未通过 Owner 核验前不能接单。卖家在挂售页使用「申请核验」提交 `POST /v1/token-market/me/supply/{share}/review`：正文为 1–20 个当前绑定可提供的模型和可选说明，说明最多 300 字，必须是纯文本；疑似 `sk-…` 或 `Bearer …` 密钥的文本会被拒绝。接口要求有效卖家会话和 Share 所有权。每个 Share 同时最多一条未结申请，重复提交返回原申请；每个卖家最多 5 条未结申请。`DELETE` 同一路径用于撤回。
+
+申请记录保存在 `token_source_requests`，并快照申请时的来源 `identity`。被拒绝后同一身份需等待 24 小时；来源身份变化后可立即重新申请，旧申请关闭为 `stale`。`GET /v1/token-market/me/supply` 在对应行返回 `review`：`open` 含提交时间，`declined` 含原因和 `retryMs`。申请本身不改变核验徽章、路由或供给资格。
+
+Owner 在「自定义来源」顶部看到 `GET /v1/admin/token-market/verifications` 返回的 `requests` 队列（最多 100 条，旧的在前；身份已变化的行在同一读取中关闭为 `stale`）。「核验」仍进入原有设置草稿和保存事务，批准提交时同一事务把该 Share 的未结申请关闭为 `approved`；「不通过」调用 `POST /v1/admin/token-market/verifications/requests/{id}/decline`，填写 1–300 字原因并写入审计。新申请只给 Owner 发一次 `token_source_review_requested` 信号；批准和拒绝分别给卖家发送可按请求 ID 去重的 `token_source_verified`、`token_source_declined`。没有申请的核验不发送卖家通知。卖家说明不进入给 Owner 的邮件正文，页面始终按纯文本显示。
+
 ### 停止接单与恢复通知
 
 卖家在挂售页查看每个 Share 的接单状态。`GET /v1/token-market/me/supply` 用以下 `reason` 区分平台侧的三种暂停。不会向卖家返回站长填写的备注。

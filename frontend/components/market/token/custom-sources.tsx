@@ -41,6 +41,16 @@ type Reviewed = {
   explanation: string;
   expiresMs: number;
 };
+type Requested = {
+  id: string;
+  shareId: string;
+  subdomain: string;
+  seller: string;
+  apis: Api[];
+  models: string[];
+  note: string;
+  createdMs: number;
+};
 type Lookup = {
   shareId: string;
   subdomain: string;
@@ -57,6 +67,7 @@ export function CustomSources({
   version,
   stage,
   changed,
+  refresh,
   children,
 }: {
   config: Config;
@@ -67,15 +78,19 @@ export function CustomSources({
   stage: (change: Partial<Editable>) => void;
   /** A review was revoked, which is saved at once. */
   changed: (revision: number, id: string) => void;
+  /** Reload settings and verification queues after an immediate close. */
+  refresh: () => void;
   /** What these sources charge. */
   children?: React.ReactNode;
 }) {
   const w = useWords();
-  const { data, error } = useData<{ items: Reviewed[] }>("admin/verifications", version);
+  const { data, error } = useData<{ items: Reviewed[]; requests?: Requested[] }>("admin/verifications", version);
   // An empty ID asks for one first.
   const [open, setOpen] = React.useState<{ id: string; seed?: Reviewed }>();
+  const [decline, setDecline] = React.useState<Requested>();
   const drafted = new Set(decisions.map((d) => d.shareId));
   const saved = (data?.items ?? []).filter((v) => !drafted.has(v.shareId));
+  const requested = (data?.requests ?? []).filter((r) => !drafted.has(r.shareId));
   const status = (v: Reviewed): ["ok" | "warn" | "idle", string] => {
     if (v.status === "verified")
       return v.expiresMs - Date.now() < 7 * DAY
@@ -88,7 +103,7 @@ export function CustomSources({
   };
   const scope = (v: { apis: Api[]; models: string[] }) =>
     v.models.map(modelName).join(w("、", ", ")) + " · " + v.apis.map((a) => apiNames[a]).join(" · ");
-  const count = saved.length + decisions.length;
+  const count = saved.length + decisions.length + requested.length;
   const row = "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3";
   return (
     <section aria-labelledby="tm-custom" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
@@ -109,7 +124,46 @@ export function CustomSources({
         </Button>
       </div>
       {error ? <Alert status="danger">{error}</Alert> : null}
-      {count ? (
+      {requested.length ? (
+        <section aria-labelledby="tm-source-requests" className="grid min-w-0 gap-2">
+          <h4 id="tm-source-requests" className={heading.replace("text-slate-500", "text-amber-700")}>
+            {w("待核验", "Needs review")}
+            <span className="ml-1.5 tabular-nums text-amber-600">{requested.length}</span>
+          </h4>
+          <ul className="divide-y divide-amber-200 rounded-xl border border-amber-300 bg-amber-50">
+            {requested.map((r) => (
+              <li key={r.id} className={row}>
+                <div className="grid min-w-0 flex-1 basis-64 gap-0.5">
+                  <span className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+                    <span className="min-w-0 break-all" title={r.shareId}>{r.subdomain || r.shareId}</span>
+                    <StatusChip tone="warn">{w("待站长核验", "Awaiting owner review")}</StatusChip>
+                  </span>
+                  <span className={"break-words " + muted}>{r.seller} · {scope(r)}</span>
+                  {r.note ? <span className="whitespace-pre-wrap break-words text-xs leading-5 text-slate-700">{r.note}</span> : null}
+                  <span className={muted}>{w("提交于 ", "Asked ")}{date(r.createdMs)}</span>
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    className="h-9"
+                    variant="outline"
+                    onPress={() => setOpen({
+                      id: r.shareId,
+                      seed: { shareId: r.shareId, subdomain: r.subdomain, status: "", listed: false, apis: r.apis, models: r.models, explanation: "", expiresMs: 0 },
+                    })}
+                  >
+                    {w("核验", "Review")}
+                  </Button>
+                  <Button size="sm" className="h-9" variant="outline" onPress={() => setDecline(r)}>
+                    {w("不通过", "Decline")}
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {(saved.length + decisions.length) ? (
         <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
           {decisions.map((d) => (
             <li key={d.shareId} className={row}>
@@ -157,7 +211,7 @@ export function CustomSources({
             );
           })}
         </ul>
-      ) : data ? (
+      ) : data && !requested.length ? (
         <Empty>
           {w("还没有核验过的来源", "No verified sources")}
           <span className="mt-1 block text-xs text-slate-400">
@@ -166,6 +220,16 @@ export function CustomSources({
         </Empty>
       ) : null}
       {children}
+      {decline ? (
+        <DeclineDialog
+          request={decline}
+          close={() => setDecline(undefined)}
+          done={() => {
+            setDecline(undefined);
+            refresh();
+          }}
+        />
+      ) : null}
       {open ? (
         <VerifyDialog
           config={config}
@@ -185,6 +249,52 @@ export function CustomSources({
         />
       ) : null}
     </section>
+  );
+}
+
+function DeclineDialog({ request, close, done }: { request: Requested; close: () => void; done: () => void }) {
+  const w = useWords();
+  const { busy, error, run } = useAction();
+  const [reason, setReason] = React.useState("");
+  const id = React.useId();
+  const valid = reason.trim().length > 0 && reason.length <= 300;
+  const submit = () =>
+    run(async () => {
+      await api("admin/verifications/requests/" + encodeURIComponent(request.id) + "/decline", "POST", {
+        reason: reason.trim(),
+      });
+      done();
+    });
+  return (
+    <Dialog
+      title={w("不通过核验申请", "Decline review request")}
+      subtitle={request.subdomain || request.shareId}
+      dirty={!!reason.trim()}
+      close={() => {
+        if (!busy) close();
+      }}
+      footer={
+        <Button className="h-11" variant="primary" isDisabled={busy || !valid} onPress={submit}>
+          {w("确认不通过", "Confirm decline")}
+        </Button>
+      }
+    >
+      {error ? <Alert status="danger">{error}</Alert> : null}
+      <div className="grid gap-1">
+        <label className={muted} htmlFor={id + "-reason"}>
+          {w("不通过原因", "Reason")}
+        </label>
+        <textarea
+          id={id + "-reason"}
+          autoFocus
+          className={field + " min-h-24 resize-y py-2"}
+          maxLength={300}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+        />
+        <p className={muted}>{w("会通知卖家；不要填写链接或密钥。", "The seller is notified. Do not enter links or keys.")}</p>
+      </div>
+    </Dialog>
   );
 }
 
@@ -243,7 +353,7 @@ function VerifyDialog({
           w("请输入准确的 Share ID 或本站 Share 卡片链接。", "Enter a Share ID or a Share card link from this site."),
         );
       const v = await api<Lookup>("admin/verifications/" + encodeURIComponent(shareId));
-      const known = v.current ?? (seed?.shareId === v.shareId ? seed : undefined);
+      const known = seed?.shareId === v.shareId ? seed : v.current;
       const has = v.sources.map((s) => s.api);
       const targets = fixed(v);
       // One fixed model behind every API is the common case: nothing to choose.

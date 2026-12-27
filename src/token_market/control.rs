@@ -41,6 +41,10 @@ pub(crate) fn router() -> Router<ServerState> {
             put(enroll).delete(leave),
         )
         .route(
+            "/v1/token-market/me/supply/:share/review",
+            post(source_requests::ask).delete(source_requests::withdraw),
+        )
+        .route(
             "/v1/token-market/me/keys",
             get(keys::list).post(keys::create),
         )
@@ -61,6 +65,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route(
             "/v1/admin/token-market/verifications/:id",
             get(admission::lookup),
+        )
+        .route(
+            "/v1/admin/token-market/verifications/requests/:id/decline",
+            post(source_requests::decline),
         )
         .route("/v1/admin/token-market/verifications/revoke", post(revoke))
         .route("/v1/admin/token-market/settings", get(settings).put(update))
@@ -412,6 +420,16 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         !matching.contains(&id) && unmatched.insert(id)
     });
     for row in &mut rows {
+        if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
+            let fixed = source_requests::fixed_models(s);
+            if !fixed.is_empty() {
+                row["customModels"] = json!(fixed);
+            }
+            if let Some(review) = source_requests::view(&c, install, s, &state.store.market_email)?
+            {
+                row["review"] = review;
+            }
+        }
         if row["reason"] == "model_mismatch"
             && let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id)
         {

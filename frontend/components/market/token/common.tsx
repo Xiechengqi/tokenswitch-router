@@ -105,6 +105,8 @@ export type Product = {
 };
 export type Supply = {
   verification?: import("@/lib/types").MarketVerification;
+  review?: { state: "open" | "declined"; createdMs: number; reason?: string | null; retryMs?: number | null };
+  customModels?: string[];
   api?: Api;
   supplier?: string;
   eligible?: boolean;

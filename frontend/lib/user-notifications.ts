@@ -95,6 +95,10 @@ export function notificationHref(item: UserNotification): string {
   }
   if (item.objectKind === "token_key") return `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}`;
   if (item.objectKind === "token_listing") return `/token-market/?view=selling&share=${encodeURIComponent(item.objectId)}`;
+  if (item.objectKind === "token_source_request") {
+    const share = typeof item.payload.shareId === "string" ? item.payload.shareId : "";
+    return "/token-market/?view=selling" + (share ? `&share=${encodeURIComponent(share)}` : "");
+  }
   if (item.eventKind === "market_alert_matched") {
     const market = typeof item.payload.market === "string" ? item.payload.market : "";
     const criteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)

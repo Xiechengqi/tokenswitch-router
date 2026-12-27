@@ -272,6 +272,7 @@ export function TokenMarketSettings({
             decisions={draft?.verifications ?? []}
             version={version}
             stage={stage}
+            refresh={refresh}
             changed={(rev, id) => {
               if (draft && draft.base === rev - 1)
                 setDraft({

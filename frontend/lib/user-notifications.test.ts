@@ -26,7 +26,7 @@ test("notification center labels cover every category and known new kind in both
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
     "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
-    "token_listing_stopped", "token_listing_resumed"];
+    "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined"];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
@@ -98,6 +98,7 @@ test("notification links use existing local routes and cannot follow payload URL
   assert.equal(notificationHref({ ...item, objectKind: "token_balance", objectId: "buyer", payload: { href: "https://evil.test" } }), `/account/wallet/?amount=1.00&returnTo=${encodeURIComponent("/token-market/?view=keys")}`);
   assert.equal(notificationHref({ ...item, objectKind: "token_key", objectId: "key/1", payload: { href: "javascript:alert(1)" } }), "/token-market/?view=keys&edit=key%2F1");
   assert.equal(notificationHref({ ...item, objectKind: "token_listing", objectId: "s&1", payload: { href: "https://evil.test" } }), "/token-market/?view=selling&share=s%261");
+  assert.equal(notificationHref({ ...item, objectKind: "token_source_request", objectId: "request/1", payload: { shareId: "s&1", href: "https://evil.test" } }), "/token-market/?view=selling&share=s%261");
   assert.equal(notificationHref({ ...item, category: "system" }), "/metrics/?tab=alerts");
   assert.equal(notificationHref({ ...item, category: "system", objectKind: "incident", objectId: "a/b?c", payload: { href: "https://invalid.test/" } }), "/metrics/?tab=alerts&incident=a%2Fb%3Fc");
   const access = { ...item, objectKind: "market_access_request", objectId: "mar/1" };

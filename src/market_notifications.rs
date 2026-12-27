@@ -452,6 +452,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "你的 Share 已恢复接单",
     },
     NotificationKind {
+        kind: "token_source_verified",
+        mandatory: false,
+        subject_en: "Custom source verified",
+        subject_zh: "自定义来源已核验",
+    },
+    NotificationKind {
+        kind: "token_source_declined",
+        mandatory: false,
+        subject_en: "Custom source review declined",
+        subject_zh: "自定义来源核验未通过",
+    },
+    NotificationKind {
         kind: "token_balance_low",
         mandatory: false,
         subject_en: "Token Market balance is running low",
@@ -1150,6 +1162,18 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         return (
             format!("{subject_zh} / {subject_en}"),
             format!("{label} · {subject_zh}。{zh}\n{label} · {subject_en}. {en}\n\n{link}"),
+        );
+    }
+    if item.event_kind.starts_with("token_source_") {
+        let label = item.payload["share"].as_str().unwrap_or("Share");
+        let reason = item.payload["reason"]
+            .as_str()
+            .map(|reason| format!("\n原因 / Reason: {reason}"))
+            .unwrap_or_default();
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        return (
+            format!("{subject_zh} / {subject_en}"),
+            format!("{label} · {subject_zh}\n{label} · {subject_en}{reason}\n\n{link}"),
         );
     }
     if item.event_kind == "client_ai_unreachable" {

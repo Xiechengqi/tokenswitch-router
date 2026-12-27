@@ -29,7 +29,7 @@ pub(super) fn grant<'a>(s: &'a Share, market: &str) -> Option<&'a ShareUserGrant
 }
 /// Pre-approval is about the installed source. The independently issued
 /// seller consent is checked by Listing on every allocation and permit.
-fn identity(install: &str, s: &Share, market: &str) -> Option<String> {
+pub(super) fn identity(install: &str, s: &Share, market: &str) -> Option<String> {
     if s.capacity_pool_id.is_empty() || s.market_source.as_ref()?.version != Some(2) {
         return None;
     }
@@ -203,7 +203,7 @@ pub(super) struct Source {
     key: Option<String>,
 }
 impl Source {
-    fn load(c: &Connection, install: &str, s: &Share, market: &str) -> Result<Self> {
+    pub(super) fn load(c: &Connection, install: &str, s: &Share, market: &str) -> Result<Self> {
         let mut review = Review::load(c, &s.share_id)?;
         let key = identity(install, s, market);
         if review.id != 0 && review.retired.is_none() && key.as_ref() != Some(&review.key) {
@@ -515,6 +515,7 @@ impl Batch<'_> {
                     json!({"version":id,"operation":op,"apis":d.apis,"models":d.models,"expiresMs":d.expires_ms}),
                     self.ts,
                 )?;
+                source_requests::approve_tx(c, s, &d.identity, self.ts)?;
             }
             v.review = Review {
                 id,
@@ -582,7 +583,7 @@ pub(super) async fn list(State(s): State<crate::ServerState>, h: HeaderMap) -> R
     let ts = now();
     crate::market_finance_auth::require_live_session_tx(&c, &actor, &time(ts)?)?;
     Ok(Json(
-        json!({"items": reviewed(&c, &s.store.market_email, ts)?}),
+        json!({"items": reviewed(&c, &s.store.market_email, ts)?,"requests": source_requests::queue(&c,&s.store.market_email,ts)?}),
     ))
 }
 fn reviewed(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
@@ -915,6 +916,263 @@ mod tests {
         share.user_grants.get_mut(MARKET).unwrap().role = "token_market".into();
         share.support.codex = false;
         assert_eq!(issue(&share, MARKET, 99), Some("binding_missing"));
+    }
+
+    const TS: i64 = 1_800_000_000_000;
+    fn user(id: &str, email: &str) -> crate::models::AuthSession {
+        let at = chrono::DateTime::from_timestamp_millis(TS).unwrap();
+        crate::models::AuthSession {
+            financial_proof_id: None,
+            session_id: format!("session-{id}"),
+            user_id: id.into(),
+            email: email.into(),
+            auth_source_kind: "auth_device".into(),
+            auth_source_id: format!("device-{id}"),
+            access_token_hash: format!("access-{id}"),
+            refresh_token_hash: format!("refresh-{id}"),
+            access_expires_at: at + chrono::Duration::days(1),
+            refresh_expires_at: at + chrono::Duration::days(2),
+            created_at: at,
+            last_used_at: at,
+        }
+    }
+    fn ask(
+        c: &Connection,
+        s: &Share,
+        u: &crate::models::AuthSession,
+        model: &str,
+        note: &str,
+        ts: i64,
+    ) -> Result<Value> {
+        // A request belongs to a stored Share, as it does in the running Router.
+        c.execute("INSERT OR IGNORE INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,client_activated_at)
+            VALUES('i','i','linux','1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','fixture','2026-01-01T00:00:00Z')",[])?;
+        c.execute("INSERT OR IGNORE INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at,subdomain)
+            VALUES(?1,?1,'i',?1,?2,'codex',-1,0,0,'active','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1)",params![s.share_id,u.email])?;
+        source_requests::ask_tx(
+            c,
+            u,
+            "i",
+            s,
+            MARKET,
+            source_requests::Ask {
+                models: vec![model.into()],
+                note: note.into(),
+            },
+            ts,
+        )
+    }
+
+    #[test]
+    fn source_review_asks_once_and_never_makes_the_source_sellable() {
+        let c = crate::test_support::database().unwrap();
+        let s = sample();
+        let u = user("seller", "seller@example.org");
+        let before = Source::load(&c, "i", &s, MARKET).unwrap();
+        assert_eq!(before.waiting(&s, TS), "verification_required");
+        let first = ask(&c, &s, &u, "astra", "upstream operator", TS).unwrap();
+        let id = first["request"]["id"].as_str().unwrap();
+        let second = ask(&c, &s, &u, "astra", "upstream operator", TS + 1).unwrap();
+        assert_eq!(second["request"]["id"], id);
+        assert_eq!(second["existing"], true);
+        let signals: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM operator_alert_signal_outbox WHERE entity_kind='token_source_request' AND entity_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(signals, 1);
+        let after = Source::load(&c, "i", &s, MARKET).unwrap();
+        assert_eq!(after.waiting(&s, TS), "verification_required");
+        assert_eq!(after.route(&s, Api::Responses, "astra", TS), None);
+        assert!(after.badge(TS).is_none());
+        assert_eq!(
+            source_requests::view(&c, "i", &s, MARKET).unwrap().unwrap()["state"],
+            "open"
+        );
+    }
+
+    #[test]
+    fn source_review_decline_notice_twenty_four_hours_and_identity_change() {
+        let c = crate::test_support::database().unwrap();
+        let mut s = sample();
+        let seller = user("seller", "seller@example.org");
+        let owner = user("owner", "owner@example.org");
+        let first = ask(&c, &s, &seller, "astra", "", TS).unwrap();
+        let id = first["request"]["id"].as_str().unwrap().to_owned();
+        source_requests::decline_tx(
+            &c,
+            &owner,
+            &id,
+            source_requests::Decline {
+                reason: "catalog proof is missing".into(),
+            },
+            TS + 10,
+        )
+        .unwrap();
+        let outcome: (String, String) = c
+            .query_row(
+                "SELECT outcome,reason FROM token_source_requests WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ("declined".into(), "catalog proof is missing".into())
+        );
+        let notices: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind='token_source_declined' AND dedupe_key=?1",
+                params![format!("token-source-request:{id}:declined")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notices, 1);
+        assert!(ask(&c, &s, &seller, "astra", "", TS + 100).is_err());
+        let retry = TS + 10 + source_requests::RETRY_AFTER_MS;
+        assert!(ask(&c, &s, &seller, "astra", "", retry).is_ok());
+
+        let c = crate::test_support::database().unwrap();
+        let first = ask(&c, &s, &seller, "astra", "", TS).unwrap();
+        source_requests::decline_tx(
+            &c,
+            &owner,
+            first["request"]["id"].as_str().unwrap(),
+            source_requests::Decline {
+                reason: "not enough proof".into(),
+            },
+            TS + 10,
+        )
+        .unwrap();
+        s.app_providers.codex[0].model_policy = Some(Policy::Single {
+            upstream_model: "astra-new".into(),
+        });
+        assert!(ask(&c, &s, &seller, "astra-new", "", TS + 100).is_ok());
+    }
+
+    #[test]
+    fn source_review_identity_change_stales_the_old_open_request() {
+        let c = crate::test_support::database().unwrap();
+        let mut s = sample();
+        let u = user("seller", "seller@example.org");
+        let first = ask(&c, &s, &u, "astra", "", TS).unwrap();
+        let id = first["request"]["id"].as_str().unwrap().to_owned();
+        s.market_source.as_mut().unwrap().binding = "c".repeat(64);
+        assert!(
+            source_requests::view(&c, "i", &s, MARKET)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ask(&c, &s, &u, "astra", "", TS + 1).is_ok());
+        let outcome: String = c
+            .query_row(
+                "SELECT outcome FROM token_source_requests WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "stale");
+    }
+
+    #[test]
+    fn source_review_approval_closes_once_and_notifies_the_seller_once() {
+        let c = crate::test_support::database().unwrap();
+        let s = sample();
+        let u = user("seller", "seller@example.org");
+        let key = identity("i", &s, MARKET).unwrap();
+        let first = ask(&c, &s, &u, "astra", "", TS).unwrap();
+        let id = first["request"]["id"].as_str().unwrap().to_owned();
+        source_requests::approve_tx(&c, &s, &key, TS + 10).unwrap();
+        source_requests::approve_tx(&c, &s, &key, TS + 11).unwrap();
+        let outcome: String = c
+            .query_row(
+                "SELECT outcome FROM token_source_requests WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "approved");
+        let notices: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM market_notification_outbox WHERE event_kind='token_source_verified' AND dedupe_key=?1",
+                params![format!("token-source-request:{id}:approved")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notices, 1);
+        let before: i64 = c
+            .query_row("SELECT COUNT(*) FROM market_notification_outbox", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        source_requests::approve_tx(&c, &s, &key, TS + 12).unwrap();
+        let after: i64 = c
+            .query_row("SELECT COUNT(*) FROM market_notification_outbox", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "verification without an open request sends no notice"
+        );
+    }
+
+    #[test]
+    fn source_review_rejects_noncustom_key_notes_and_the_sixth_open_request() {
+        let c = crate::test_support::database().unwrap();
+        let mut s = sample();
+        let u = user("seller", "seller@example.org");
+        assert!(ask(&c, &s, &u, "astra", "sk-secretsecret", TS).is_err());
+        assert!(ask(&c, &s, &u, "astra", "Bearer abcdefabcdefabcdef", TS).is_err());
+        s.market_source = None;
+        assert!(ask(&c, &s, &u, "astra", "", TS).is_err());
+        for n in 0..5 {
+            let mut share = sample();
+            share.share_id = format!("share-{n}");
+            ask(&c, &share, &u, "astra", "", TS).unwrap();
+        }
+        let mut sixth = sample();
+        sixth.share_id = "share-6".into();
+        assert!(ask(&c, &sixth, &u, "astra", "", TS).is_err());
+    }
+
+    #[test]
+    fn source_review_ownership_and_endpoint_authentication_rules() {
+        assert!(include_str!("source_requests.rs").contains("write_owner_session"));
+        assert!(include_str!("source_requests.rs").contains("write_session"));
+        assert!(include_str!("control.rs").contains("me/supply/:share/review"));
+        let c = crate::test_support::database().unwrap();
+        let at = time(TS).unwrap();
+        let later = time(TS + 86_400_000).unwrap();
+        for (id, email) in [
+            ("seller", "seller@example.org"),
+            ("other", "other@example.org"),
+        ] {
+            c.execute(
+                "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at) VALUES(?1,?2,?3,?3,?3)",
+                params![id,email,at],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO user_sessions(id,user_id,auth_source_kind,auth_source_id,access_token_hash,refresh_token_hash,access_expires_at,refresh_expires_at,created_at,last_used_at)
+                 VALUES(?1,?2,'auth_device',?3,?4,?5,?6,?6,?7,?7)",
+                params![format!("session-{id}"),id,format!("device-{id}"),format!("access-{id}"),format!("refresh-{id}"),later,at],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,client_activated_at)
+            VALUES('i','i','linux','1',?1,?1,'fixture',?1)",params![at]).unwrap();
+        c.execute("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at,subdomain,share_access_policy_version)
+            VALUES('share','pool','i','Share','seller@example.org','codex',-1,0,0,'active',?1,'2099-01-01T00:00:00Z',?1,'share',16)",params![at]).unwrap();
+        let seller = user("seller", "seller@example.org");
+        let other = user("other", "other@example.org");
+        assert!(schedule::owned(&c, &seller, "share", TS).is_ok());
+        assert!(matches!(
+            schedule::owned(&c, &other, "share", TS),
+            Err(AppError::Forbidden(_))
+        ));
     }
 
     #[test]
