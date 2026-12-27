@@ -1959,3 +1959,105 @@ fn an_order_needs_someone_independent_to_settle_a_dispute() {
         .unwrap();
     assert_eq!(strikes, 0);
 }
+
+fn alert_stock(c: &Connection, user: &str) -> i64 {
+    let admins = [
+        "owner@example.test",
+        "issuer@example.test",
+        "handler@example.test",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    purchasable_face_minor_tx(c, user, OWNER, &admins, AT).unwrap()
+}
+
+#[test]
+fn voucher_alert_stock_sums_face_value_across_sellers_but_not_the_buyer() {
+    let (c, seller, buyer) = fixture(3_000);
+    let second = actor(&c, "second");
+    crate::market_wallet::credit_verified_topup_tx(
+        &c,
+        &second.user_id,
+        "second-balance",
+        1_000,
+        "topup",
+        AT,
+    )
+    .unwrap();
+    let first = issue(&c, &seller, 1_000);
+    listing(&c, &seller, &first);
+    let other = issue(&c, &second, 1_000);
+    listing(&c, &second, &other);
+    assert_eq!(alert_stock(&c, &buyer.user_id), 2_000);
+    let amount = |usd: i64| crate::market_alerts::Criteria::Voucher {
+        amount_usd: Some(usd),
+    };
+    assert!(crate::market_alerts::worker::voucher_matches(2_000, &amount(20)).0);
+    assert!(!crate::market_alerts::worker::voucher_matches(2_000, &amount(21)).0);
+    assert!(
+        crate::market_alerts::worker::voucher_matches(
+            1,
+            &crate::market_alerts::Criteria::Voucher { amount_usd: None }
+        )
+        .0
+    );
+
+    // A buyer's own listing is visible in the shop marked mine, but is not
+    // stock they can buy and never feeds their alert.
+    crate::market_wallet::credit_verified_topup_tx(
+        &c,
+        &buyer.user_id,
+        "buyer-balance",
+        1_000,
+        "topup",
+        AT,
+    )
+    .unwrap();
+    let own = issue(&c, &buyer, 1_000);
+    listing(&c, &buyer, &own);
+    assert_eq!(alert_stock(&c, &buyer.user_id), 2_000);
+}
+
+#[test]
+fn voucher_alert_stock_stops_with_the_public_shop_rules() {
+    let (c, seller, buyer) = fixture(1_000);
+    let card = issue(&c, &seller, 1_000);
+    let item = listing(&c, &seller, &card);
+    assert_eq!(alert_stock(&c, &buyer.user_id), 1_000);
+
+    c.execute("UPDATE market_wallet_policy SET transfers_paused=1", [])
+        .unwrap();
+    assert_eq!(alert_stock(&c, &buyer.user_id), 0);
+    c.execute("UPDATE market_wallet_policy SET transfers_paused=0", [])
+        .unwrap();
+
+    let now = parse_time(AT).unwrap().timestamp();
+    c.execute(
+        "INSERT OR REPLACE INTO market_fx_rate_cache(id,rate_micros,source_timestamp,fetched_at) VALUES(1,7200000,?1,?1)",
+        params![now - 3_600],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE market_voucher_listings SET currency='CNY' WHERE id=?1",
+        params![item],
+    )
+    .unwrap();
+    assert_eq!(alert_stock(&c, &buyer.user_id), 1_000);
+    c.execute(
+        "UPDATE market_fx_rate_cache SET source_timestamp=?1",
+        params![now - 3 * 24 * 3_600],
+    )
+    .unwrap();
+    assert_eq!(alert_stock(&c, &buyer.user_id), 0);
+
+    c.execute("UPDATE market_voucher_listings SET currency='USD'", [])
+        .unwrap();
+    c.execute(
+        "INSERT INTO market_finance_reconciliation_cases(id,code,object_kind,object_id,status,created_at)
+         VALUES('hold','voucher_orphan_journal','journal','j','open',?1)",
+        params![AT],
+    )
+    .unwrap();
+    assert_eq!(alert_stock(&c, &buyer.user_id), 0);
+}

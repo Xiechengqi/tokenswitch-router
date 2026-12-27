@@ -62,11 +62,14 @@ export function BalanceErrandRow({
   state,
   framed = true,
   className,
+  extra,
 }: {
   state: BalanceErrandState;
   /** Inside the wallet's existing status strip the row supplies no second card. */
   framed?: boolean;
   className?: string;
+  /** A page-specific next step inside the same row. */
+  extra?: React.ReactNode;
 }) {
   const { t, locale } = useLocaleText();
   const errand = state.errand;
@@ -93,6 +96,7 @@ export function BalanceErrandRow({
           : t("balanceErrand.short", { label: errand.label, amount: missing })}
       </p>
       <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+        {extra}
         {action}
         <button
           type="button"

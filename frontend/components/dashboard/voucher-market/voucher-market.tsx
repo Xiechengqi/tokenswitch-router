@@ -16,6 +16,7 @@ import * as React from "react";
 import { Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import { MarketRefreshButton } from "../market-refresh-button";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSearchParams } from "next/navigation";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
@@ -476,6 +477,7 @@ function SignedInMarket({
       {/* Kept mounted once opened so a card selection survives a tab switch. */}
       {visitedSelling ? (
         <div hidden={view !== "selling"} className="grid min-w-0 gap-5">
+          <BuyersWaiting market="voucher" version={work.revision} />
           <VoucherOrders
             work={sellingWork}
             role="seller"

@@ -380,6 +380,7 @@ export function marketAlertHref(market: string, criteria: Record<string, unknown
       continent: typeof criteria.continent === "string" ? criteria.continent : undefined,
     });
   }
+  if (market === "voucher") return voucherMarketHref({ view: "shop" });
   return "/";
 }
 

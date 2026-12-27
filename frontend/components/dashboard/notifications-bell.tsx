@@ -9,7 +9,7 @@ import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "@/lib/dashboard-nav";
 import { getNotifications, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
-import { alertCriteriaText } from "@/components/market/alerts/messages";
+import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
 import { outageMessage, renewalTopup } from "@/components/market/daily/messages";
@@ -215,6 +215,12 @@ export function NotificationsBell() {
             const outage = outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = item.category === "system" || renewal ? localizedCopy(item.payload, locale) : null;
+            const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
+              ? item.payload.criteria as Record<string, unknown>
+              : {};
+            const voucherCopy = item.eventKind === "market_alert_matched" && item.payload.market === "voucher"
+              ? voucherAlertNotificationText(voucherCriteria, alertWords)
+              : null;
             const topup = renewal && renewalTopup(item.payload.shortfallUnits);
             const retired = item.payload.reason === "rule_replaced";
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
@@ -222,7 +228,7 @@ export function NotificationsBell() {
               <div className="min-w-0 flex-1">
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
                 <p className={cn("break-words", !item.readAt && "font-semibold")}>
-                  {outage?.title || alertCopy?.title || t(notificationKindKey(item.eventKind), {
+                  {outage?.title || alertCopy?.title || voucherCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
                   })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
@@ -262,7 +268,7 @@ export function NotificationsBell() {
                 ) : null}
                 {item.eventKind === "market_alert_matched" && typeof item.payload.market === "string" && item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria) ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
-                    {alertCriteriaText(item.payload.market as "token" | "share" | "client", item.payload.criteria as Record<string, unknown>, alertWords, alertNames)}
+                    {voucherCopy?.body ?? alertCriteriaText(item.payload.market as "token" | "share" | "client" | "voucher", item.payload.criteria as Record<string, unknown>, alertWords, alertNames)}
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}

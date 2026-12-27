@@ -285,6 +285,42 @@ pub(super) fn public_listings(
     Ok(out)
 }
 
+/// Total face value in minor units of the cards this buyer could really buy
+/// now, across every public listing except their own. The loop deliberately
+/// reads `public_listings` itself: active stock, seller eligibility, wallet
+/// pause, resolver coverage, outflow limits and the CNY rate stay in the one
+/// shop projection instead of being copied here.
+pub(super) fn purchasable_face_minor(
+    c: &Connection,
+    user: &str,
+    resolvers: &trust::Resolvers<'_>,
+    time: &str,
+) -> Result<i64, AppError> {
+    let mut q = PublicQuery::default();
+    let mut total = 0_i128;
+    loop {
+        let page = public_listings(c, Some(user), resolvers, &q, time)?;
+        let Some(items) = page["items"].as_array() else {
+            break;
+        };
+        for item in items {
+            if item["mine"].as_bool() == Some(false) && item["purchasable"].as_bool() == Some(true)
+            {
+                total += i128::from(item["faceMinor"].as_i64().unwrap_or(0))
+                    * i128::from(item["stock"].as_i64().unwrap_or(0).max(0));
+            }
+        }
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        if next.is_empty() || next == q.before {
+            break;
+        }
+        q.before = next.to_owned();
+    }
+    Ok(i64::try_from(total).unwrap_or(i64::MAX))
+}
+
 /// The caller's cards, one by one, newest first. A card is the caller's while
 /// they hold it, after they redeemed it, after another account redeemed it
 /// from them, or while a code they exported before on-site codes is unused.

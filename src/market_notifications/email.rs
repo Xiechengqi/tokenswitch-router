@@ -317,6 +317,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
     let daily;
+    let voucher_alert;
     let (title, intro) = match item.event_kind.as_str() {
         "share_daily_down" | "share_daily_back" => {
             daily = super::outage_copy(item);
@@ -509,6 +510,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
                 "The seller did not approve your request for this Share. You were not charged."
             },
         ),
+        "market_alert_matched" if field(p, "market") == Some("voucher") => {
+            voucher_alert = super::voucher_alert_copy(p, "en");
+            (voucher_alert.0.as_str(), voucher_alert.1.as_str())
+        }
         "market_alert_matched" => (
             "Now available: what you were waiting for",
             "What you asked to be notified about is available now. Nothing is reserved for you: it is first come, first served. Follow the link below to buy it before it is gone.",
@@ -913,6 +918,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
                     )
                 }
             }
+            Some("voucher") => match criteria["amountUsd"].as_i64() {
+                Some(amount) => format!("Vouchers for ${amount} or more"),
+                None => "Any voucher card".to_owned(),
+            },
             Some("client") => match criteria["country"].as_str().and_then(clean_text) {
                 Some(country) => format!("A Client in {country}"),
                 None => match criteria["continent"].as_str() {
@@ -954,7 +963,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if item.event_kind.starts_with("market_access_") {
+    let cta = if item.event_kind == "market_alert_matched" {
+        "See what is available"
+    } else if item.event_kind.starts_with("market_access_") {
         "View request"
     } else if item.event_kind.starts_with("token_listing_") {
         "View listings"

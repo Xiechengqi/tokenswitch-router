@@ -18,6 +18,9 @@ test("canonical criteria fold meaningless differences away", () => {
   assert.deepEqual(canonicalAlertCriteria("share", { whole: false, dailyUsd: 30, provider: "anthropic" }), { whole: false, dailyUsd: 30, provider: "anthropic" });
   // The raw providerType is not a condition any more: only the family key is.
   assert.deepEqual(canonicalAlertCriteria("share", { whole: false, dailyUsd: 30, providerType: "claude" }), { whole: false, dailyUsd: 30 });
+  assert.deepEqual(canonicalAlertCriteria("voucher", {}), {});
+  assert.deepEqual(canonicalAlertCriteria("voucher", { amountUsd: 33 }), { amountUsd: 33 });
+  assert.deepEqual(canonicalAlertCriteria("voucher", { amountUsd: 2.5 }), {});
 });
 
 test("criteria equality is key-order independent", () => {
@@ -41,6 +44,23 @@ test("criteria text reads naturally in both languages", () => {
   assert.equal(alertCriteriaText("client", { country: "US" }, zh), "US的 Client");
   assert.equal(alertCriteriaText("client", { continent: "asia" }, en), "A Client in Asia");
   assert.equal(alertCriteriaText("client", {}, zh), "任何地区的 Client");
+  assert.equal(alertCriteriaText("voucher", {}, zh), "任意卡密");
+  assert.equal(alertCriteriaText("voucher", {}, en), "Any voucher card");
+  assert.equal(alertCriteriaText("voucher", { amountUsd: 33 }, zh), "够 $33 的卡密");
+  assert.equal(alertCriteriaText("voucher", { amountUsd: 33 }, en), "Vouchers for $33 or more");
+});
+
+test("voucher notification copy is exact in both languages", async () => {
+  const { voucherAlertNotificationText } = await import("./messages");
+  assert.deepEqual(voucherAlertNotificationText({ amountUsd: 33 }, zh), {
+    title: "卡密有货了",
+    body: "有够 $33 的卡密在售，去看看。先到先得，不预留。",
+  });
+  assert.deepEqual(voucherAlertNotificationText({ amountUsd: 33 }, en), {
+    title: "Vouchers are on sale",
+    body: "Vouchers for $33 or more are on sale. First come, first served; nothing is reserved.",
+  });
+  assert.equal(voucherAlertNotificationText({}, zh).body, "有卡密在售，去看看。先到先得，不预留。");
 });
 
 test("stored intents expire after ten minutes and reject junk", () => {
@@ -56,6 +76,8 @@ test("stored intents expire after ten minutes and reject junk", () => {
   assert.equal(readAlertIntent(now)?.market, "share");
   store.set(MARKET_ALERT_INTENT_KEY, JSON.stringify({ market: "share", criteria: { whole: true }, at: now - 11 * 60_000 }));
   assert.equal(readAlertIntent(now), null);
+  store.set(MARKET_ALERT_INTENT_KEY, JSON.stringify({ market: "voucher", criteria: { amountUsd: 33 }, at: now }));
+  assert.equal(readAlertIntent(now)?.market, "voucher");
   store.set(MARKET_ALERT_INTENT_KEY, JSON.stringify({ market: "mars", criteria: {}, at: now }));
   assert.equal(readAlertIntent(now), null);
   store.set(MARKET_ALERT_INTENT_KEY, "not json");

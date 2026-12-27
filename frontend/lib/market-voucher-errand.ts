@@ -64,3 +64,11 @@ export function sortVoucherErrandListings<T>(
     })
     .map(({ item }) => item);
 }
+
+/** The stock-alert condition for an open balance errand. Whole dollars only;
+ * more than the API's $1,000 ceiling cannot be represented truthfully. */
+export function voucherErrandAlertCriteria(shortfallMinor: number): Record<string, unknown> | null {
+  if (!Number.isFinite(shortfallMinor) || shortfallMinor <= 0) return {};
+  const amountUsd = Math.ceil(shortfallMinor / 100);
+  return amountUsd <= 1000 ? { amountUsd } : null;
+}

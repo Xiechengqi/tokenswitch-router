@@ -443,6 +443,7 @@ fn market_alert_email_stays_ascii_even_when_criteria_data_is_not() {
         }
         assert!(!text.contains("模型") && !text.contains("供应商") && !text.contains("日本"));
         assert!(text.contains("None. First come, first served."), "{text}");
+        assert!(html.contains("See what is available") && !html.contains("View wallet"));
     }
     let item = item(
         "market_alert_matched",

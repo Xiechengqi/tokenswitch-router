@@ -330,3 +330,4 @@ separate and is not versioned here.
 | 0196 | `0196_share_daily_whole.sql` | Whole Shares rented to one buyer: the mode on offers and subscriptions, what the seller's side used per day, private-use records, and the provider's percentage next to metered usage |
 | 0197 | `0197_subscription_usage.sql` | Subscription value per tier and hourly token sums per Share, with triggers that mark changed hours. Display only |
 | 0199 | `0199_market_alerts.sql` | Stock alerts across the three markets: conditions, scan state and the one-time notification marker |
+| 0201 | `0201_voucher_alerts.sql` | Vouchers join the stock-alert markets; existing alerts and indexes are preserved |

@@ -384,6 +384,20 @@ fn transferable(c: &Connection) -> Result<WalletPolicy, AppError> {
     }
     Ok(policy)
 }
+/// The voucher shop's total face stock for one buyer, using the public
+/// listing projection. `owner`/`admins` are the same resolver inputs its HTTP
+/// endpoint builds from server state.
+pub(crate) fn purchasable_face_minor_tx(
+    c: &Connection,
+    user: &str,
+    owner: Option<&str>,
+    admins: &std::collections::HashSet<String>,
+    time: &str,
+) -> Result<i64, AppError> {
+    let resolvers = trust::Resolvers::new(owner, admins);
+    read::purchasable_face_minor(c, user, &resolvers, time)
+}
+
 pub(crate) fn outgoing_units_tx(c: &Connection, user: &str, time: &str) -> Result<i64, AppError> {
     let minor: i64 = c.query_row("SELECT COALESCE(SUM(minor),0) FROM market_voucher_flow WHERE sender=?1 AND (settled_at IS NULL OR date(settled_at)>=date(?2))",params![user,time],|r|r.get(0)).storage()?;
     // `units_from_minor` refuses 0, and most accounts have no voucher outflow.

@@ -80,7 +80,10 @@ async fn create(
     Json(input): Json<Create>,
 ) -> Answer {
     let me = session(&state, &headers).await?;
-    if !matches!(input.market.as_str(), "token" | "share" | "client") {
+    if !matches!(
+        input.market.as_str(),
+        "token" | "share" | "client" | "voucher"
+    ) {
         return Err(invalid("unknown market"));
     }
     let (criteria, canonical, key) = validate(&input.market, &input.criteria)?;
@@ -260,7 +263,10 @@ async fn demand(
     headers: HeaderMap,
 ) -> Answer {
     let me = session(&state, &headers).await?;
-    if !matches!(query.market.as_str(), "token" | "share" | "client") {
+    if !matches!(
+        query.market.as_str(),
+        "token" | "share" | "client" | "voucher"
+    ) {
         return Err(invalid("unknown market"));
     }
     let c = state.store.conn.lock().await;

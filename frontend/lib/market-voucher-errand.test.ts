@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sortVoucherErrandListings, voucherErrandCoverage } from "./market-voucher-errand";
+import { sortVoucherErrandListings, voucherErrandAlertCriteria, voucherErrandCoverage } from "./market-voucher-errand";
 
 const pricing = { usdCnyRateMicros: 7_200_000 };
 const listing = (over: { stock?: number; priceMinor?: number; currency?: "USD" | "CNY" } = {}) => ({
@@ -58,4 +58,11 @@ test("covering listings sort cheapest first and ties keep server order", () => {
     return { ...cover(100), covers: false, compareMicros: null };
   });
   assert.deepEqual(sorted, [first, second, expensive, uncovered]);
+});
+
+test("an errand rounds its missing balance up to whole-dollar alert criteria", () => {
+  assert.deepEqual(voucherErrandAlertCriteria(3299), { amountUsd: 33 });
+  assert.deepEqual(voucherErrandAlertCriteria(3300), { amountUsd: 33 });
+  assert.deepEqual(voucherErrandAlertCriteria(0), {});
+  assert.equal(voucherErrandAlertCriteria(100001), null);
 });

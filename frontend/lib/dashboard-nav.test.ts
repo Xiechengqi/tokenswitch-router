@@ -163,6 +163,7 @@ test("market alert hrefs dispatch per market and drop junk", () => {
   assert.equal(marketAlertHref("share", { whole: true }), "/share-market/?view=shop&whole=1");
   assert.equal(marketAlertHref("client", { country: "US", continent: "europe" }), "/client-market/?country=US");
   assert.equal(marketAlertHref("client", { continent: "asia" }), "/client-market/?continent=asia");
+  assert.equal(marketAlertHref("voucher", { amountUsd: 33 }), "/vouchers/?view=shop");
   // Never reflect a payload URL: unknown markets and junk fields go home.
   assert.equal(marketAlertHref("mars", { link: "https://evil.example" }), "/");
   assert.equal(marketAlertHref("client", {}), "/client-market/");

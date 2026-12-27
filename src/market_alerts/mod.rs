@@ -1,4 +1,4 @@
-//! Stock alerts across the token, share and client markets.
+//! Stock alerts across the token, share, client and voucher markets.
 //!
 //! A buyer records one small condition at the exact place where the shop had
 //! nothing for them. A scanner reuses the same catalog projections the pages
@@ -98,6 +98,9 @@ pub(crate) enum Criteria {
     Client {
         continent: Option<String>,
         country: Option<String>,
+    },
+    Voucher {
+        amount_usd: Option<i64>,
     },
 }
 
@@ -199,6 +202,34 @@ pub(crate) fn validate(market: &str, input: &Value) -> Result<(Criteria, Value, 
                     daily_usd: None,
                     provider,
                 },
+                canonical.clone(),
+                canonical_key(&canonical),
+            ))
+        }
+        "voucher" => {
+            for key in object.keys() {
+                if key != "amountUsd" {
+                    return Err(invalid("voucher criteria only know \"amountUsd\""));
+                }
+            }
+            let amount_usd = match object.get("amountUsd") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let amount = value
+                        .as_i64()
+                        .filter(|amount| (1..=1000).contains(amount))
+                        .ok_or_else(|| {
+                            invalid("amountUsd must be a whole dollar amount between 1 and 1000")
+                        })?;
+                    Some(amount)
+                }
+            };
+            let canonical = match amount_usd {
+                Some(amount) => json!({"amountUsd": amount}),
+                None => json!({}),
+            };
+            Ok((
+                Criteria::Voucher { amount_usd },
                 canonical.clone(),
                 canonical_key(&canonical),
             ))
@@ -324,6 +355,7 @@ fn parse_criteria(market: &str, canonical: &Value) -> Criteria {
                 continent: None,
                 country: None,
             },
+            "voucher" => Criteria::Voucher { amount_usd: None },
             _ => Criteria::Token { model: None },
         })
 }
@@ -410,6 +442,7 @@ pub(crate) fn deep_link(market: &str, criteria: &Criteria) -> String {
             format!("/client-market/?continent={}", encode(continent))
         }
         ("client", _) => "/client-market/".to_owned(),
+        ("voucher", _) => "/vouchers/?view=shop".to_owned(),
         _ => "/".to_owned(),
     }
 }

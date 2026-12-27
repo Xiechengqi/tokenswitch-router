@@ -137,6 +137,29 @@ fn criteria_validation_and_normalization() {
     assert!(validate("client", &json!({"continent": "all"})).is_err());
     assert!(validate("client", &json!({"continent": "antarctica"})).is_err());
     assert!(validate("client", &json!({"region": "asia"})).is_err());
+
+    // Voucher: empty is any card; otherwise a whole-dollar amount in range.
+    let (criteria, canonical, key) = validate("voucher", &json!({"amountUsd": 33})).unwrap();
+    assert_eq!(
+        criteria,
+        Criteria::Voucher {
+            amount_usd: Some(33)
+        }
+    );
+    assert_eq!(canonical, json!({"amountUsd": 33}));
+    assert_eq!(key, r#"{"amountUsd":33}"#);
+    assert_eq!(
+        validate("voucher", &json!({})).unwrap().0,
+        Criteria::Voucher { amount_usd: None }
+    );
+    for bad in [
+        json!({"amountUsd": 0}),
+        json!({"amountUsd": 1001}),
+        json!({"amountUsd": 2.5}),
+        json!({"amountUsd": 10, "face": 1000}),
+    ] {
+        assert!(validate("voucher", &bad).is_err(), "{bad}");
+    }
     assert!(validate("mars", &json!({})).is_err());
 }
 
@@ -843,4 +866,48 @@ fn client_stock_alerts_count_applicable_listings_but_prefer_directly_rentable_st
         ),
         (true, Some(1500), false),
     );
+}
+
+#[test]
+fn voucher_alerts_notify_exactly_once_and_link_to_the_shop() {
+    let c = market_db();
+    let alert = insert(&c, "ann", "voucher", &json!({"amountUsd": 33}), T);
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &alert, (true, None, false), T)
+    })
+    .unwrap();
+    assert_eq!(outbox(&c, &alert.id), 0);
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &alert, (true, None, false), T + 60_000)
+    })
+    .unwrap();
+    assert_eq!(outbox(&c, &alert.id), 1);
+    atomic(&c, |c| {
+        worker::writeback_tx(c, &alert, (true, None, false), T + 120_000)
+    })
+    .unwrap();
+    assert_eq!(outbox(&c, &alert.id), 1);
+    assert_eq!(
+        deep_link(
+            "voucher",
+            &Criteria::Voucher {
+                amount_usd: Some(33)
+            }
+        ),
+        "/vouchers/?view=shop"
+    );
+}
+
+#[test]
+fn voucher_demand_counts_people_without_identity() {
+    let c = market_db();
+    insert(&c, "ann", "voucher", &json!({"amountUsd": 33}), T);
+    insert(&c, "bob", "voucher", &json!({"amountUsd": 33}), T);
+    insert(&c, "seller", "voucher", &json!({}), T);
+    let items = routes::demand_tx(&c, "voucher", "seller", T).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["criteria"], json!({"amountUsd": 33}));
+    assert_eq!(items[0]["people"], 2);
+    let text = json!(items).to_string();
+    assert!(!text.contains("ann") && !text.contains("bob") && !text.contains("user_id"));
 }

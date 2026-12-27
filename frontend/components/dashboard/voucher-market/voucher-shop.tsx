@@ -6,6 +6,9 @@
 import * as React from "react";
 import { MarketRefreshButton } from "../market-refresh-button";
 import { BalanceErrandRow, useBalanceErrandState } from "@/components/market/balance-errand-row";
+import { AlertButton } from "@/components/market/alerts/alert-button";
+import { MyAlerts } from "@/components/market/alerts/my-alerts";
+import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { Button, Modal } from "@heroui/react";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
 import {
@@ -27,7 +30,7 @@ import {
   type VoucherCheckout,
   type VoucherPricing,
 } from "@/lib/market-vouchers";
-import { sortVoucherErrandListings, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
+import { sortVoucherErrandListings, voucherErrandAlertCriteria, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
 import { shortfallMinor as walletShortfallMinor } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import {
@@ -203,6 +206,7 @@ export function VoucherShop({
     work.revision,
     showMine ? 0 : work.pulse,
   );
+  const alerts = useMarketAlerts("voucher", { onAvailable: () => void load("", true) });
   const errandState = useBalanceErrandState();
   const missingMinor = errandState.errand && !errandState.covered && errandState.missingUnits
     ? walletShortfallMinor(errandState.missingUnits)
@@ -222,7 +226,14 @@ export function VoucherShop({
     [missingMinor, loadedItems, coverageMap],
   );
   const anyCover = [...coverageMap.values()].some((coverage) => coverage.covers);
-  const splitCovers = !anyCover && [...coverageMap.values()].reduce((sum, coverage) => sum + coverage.upToMinor, 0) >= missingMinor;
+  const coverageTotalMinor = [...coverageMap.values()].reduce((sum, coverage) => sum + coverage.upToMinor, 0);
+  const splitCovers = !anyCover && coverageTotalMinor >= missingMinor;
+  // Only the whole list can say there is too little; the empty shop has its own button.
+  const shortStock = !!missingMinor && !face && !loading && !!items.length && !market?.next && coverageTotalMinor < missingMinor;
+  const voucherCriteria = voucherErrandAlertCriteria(missingMinor || face);
+  const reminder = voucherCriteria === null ? null : (
+    <AlertButton market="voucher" criteria={voucherCriteria} alerts={alerts} />
+  );
   const faces = [0, ...voucherFaces];
 
   const buy = (listing: Listing) => {
@@ -309,10 +320,11 @@ export function VoucherShop({
           ))}
         </div>
         {intro}
+        <MyAlerts market="voucher" alerts={alerts} />
         <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
       </div>
 
-      <BalanceErrandRow state={errandState} />
+      <BalanceErrandRow state={errandState} extra={shortStock ? reminder : null} />
 
       {authed && !buying && hasPendingBuy ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
@@ -386,6 +398,7 @@ export function VoucherShop({
                 )
               : t("No cards for sale right now.", "暂无在售卡密。")}
           </p>
+          {reminder ? <div className="mt-3 flex justify-center">{reminder}</div> : null}
           {onSell ? (
             <p className="mt-1 text-xs text-slate-400">
               {t("Have spare balance? ", "有闲置余额？")}

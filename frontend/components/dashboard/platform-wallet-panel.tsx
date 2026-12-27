@@ -19,6 +19,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { UnderlineTabs } from "@/components/common/underline-tabs";
 import { useVoucherView } from "@/components/dashboard/voucher-market/voucher-controls";
 import { BalanceErrandRow, useBalanceErrandState } from "@/components/market/balance-errand-row";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { WALLET_PRIMARY_BUTTON } from "@/components/market/wallet-primitives";
 import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-topup-form";
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
@@ -64,6 +65,7 @@ function WalletSellPanel({ version }: { version: number }) {
   const { budget, belowMinimum, canSell } = issueCapacity(data);
   return (
     <div className="grid min-w-0 gap-3 text-sm leading-6 text-slate-600">
+      <BuyersWaiting market="voucher" version={version} />
       <p>{t("walletPage.sell.intro")}</p>
       <p className="flex flex-wrap items-baseline gap-x-2">
         {t("walletPage.sell.balance")}

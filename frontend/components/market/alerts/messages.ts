@@ -2,7 +2,7 @@
  * bilingual through the `w` function the caller passes in. */
 
 export type AlertCriteria = Record<string, unknown>;
-export type AlertMarket = "token" | "share" | "client";
+export type AlertMarket = "token" | "share" | "client" | "voucher";
 
 export const MARKET_ALERT_LIMIT = 10;
 /** Guest intent in sessionStorage: created automatically once signed in. */
@@ -23,6 +23,11 @@ export type MarketAlert = {
 export function canonicalAlertCriteria(market: AlertMarket, criteria: AlertCriteria): AlertCriteria {
   if (market === "token") {
     return typeof criteria.model === "string" && criteria.model ? { model: criteria.model } : {};
+  }
+  if (market === "voucher") {
+    return typeof criteria.amountUsd === "number" && Number.isSafeInteger(criteria.amountUsd) && criteria.amountUsd >= 1 && criteria.amountUsd <= 1000
+      ? { amountUsd: criteria.amountUsd }
+      : {};
   }
   if (market === "share") {
     const out: AlertCriteria = {};
@@ -60,6 +65,11 @@ export function alertCriteriaText(market: AlertMarket, criteria: AlertCriteria, 
     return typeof criteria.model === "string" && criteria.model
       ? w(`模型 ${criteria.model}`, `Model ${criteria.model}`)
       : w("任何模型", "Any model");
+  }
+  if (market === "voucher") {
+    return typeof criteria.amountUsd === "number"
+      ? w(`够 $${criteria.amountUsd} 的卡密`, `Vouchers for $${criteria.amountUsd} or more`)
+      : w("任意卡密", "Any voucher card");
   }
   if (market === "share") {
     const provider = typeof criteria.provider === "string" && criteria.provider
@@ -115,7 +125,7 @@ export function readAlertIntent(now = Date.now()): StoredAlertIntent | null {
     if (!raw) return null;
     const value = JSON.parse(raw) as StoredAlertIntent;
     if (!value || typeof value !== "object") return null;
-    if (!["token", "share", "client"].includes(value.market)) return null;
+    if (!["token", "share", "client", "voucher"].includes(value.market)) return null;
     if (!value.criteria || typeof value.criteria !== "object" || Array.isArray(value.criteria)) return null;
     if (typeof value.at !== "number" || now - value.at > MARKET_ALERT_INTENT_MS) return null;
     return value;
@@ -130,4 +140,15 @@ export function clearAlertIntent() {
   } catch {
     /* The intent is only a convenience. */
   }
+}
+
+/** Exact voucher stock-alert notification copy, shared by the bell tests and rendering. */
+export function voucherAlertNotificationText(criteria: AlertCriteria, w: AlertWords): { title: string; body: string } {
+  const amount = typeof criteria.amountUsd === "number" ? criteria.amountUsd : 0;
+  return {
+    title: w("卡密有货了", "Vouchers are on sale"),
+    body: amount
+      ? w(`有够 $${amount} 的卡密在售，去看看。先到先得，不预留。`, `Vouchers for $${amount} or more are on sale. First come, first served; nothing is reserved.`)
+      : w("有卡密在售，去看看。先到先得，不预留。", "Vouchers are on sale. First come, first served; nothing is reserved."),
+  };
 }

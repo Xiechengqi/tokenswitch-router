@@ -630,6 +630,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         200,
         include_str!("../schema/0200_online_client_share_use.sql"),
     ),
+    (201, include_str!("../schema/0201_voucher_alerts.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -7896,5 +7897,44 @@ mod tests {
             )
             .unwrap();
         assert!(!c2c_enabled);
+    }
+    #[test]
+    fn migration_201_keeps_market_alerts_and_the_active_unique_index() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 200);
+        conn.execute_batch(
+            "INSERT INTO market_alerts(id,user_id,market,criteria_json,criteria_key,status,matched_ms,created_ms,expires_ms,notified_ms)
+             VALUES('mal_active','ann','share','{}','{}','active',123,10,1000,NULL),
+                   ('mal_done','ann','share','{}','{}','notified',123,10,1000,900)",
+        )
+        .unwrap();
+        upgrade_schema_through(&conn, 201);
+        let rows: (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT COUNT(*),SUM(matched_ms) FROM market_alerts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, (2, Some(246)));
+        assert!(conn.execute(
+            "INSERT INTO market_alerts(id,user_id,market,criteria_json,criteria_key,status,created_ms,expires_ms)
+             VALUES('mal_duplicate','ann','share','{}','{}','active',20,1000)",
+            [],
+        ).is_err());
+        conn.execute(
+            "INSERT INTO market_alerts(id,user_id,market,criteria_json,criteria_key,status,created_ms,expires_ms)
+             VALUES('mal_voucher','ann','voucher','{}','{}','active',20,1000)",
+            [],
+        )
+        .unwrap();
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='market_alerts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("'voucher'"));
     }
 }

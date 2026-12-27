@@ -155,6 +155,34 @@ pub(crate) fn client_matches(value: &Value, criteria: &Criteria) -> Match {
     }
 }
 
+/// Voucher criteria match the total face stock the buyer could purchase now.
+/// With no amount any purchasable card is enough; with one, stock may be
+/// split across sellers because the buyer can place several orders.
+pub(crate) fn voucher_matches(total_minor: i64, criteria: &Criteria) -> Match {
+    let Criteria::Voucher { amount_usd } = criteria else {
+        return (false, None, false);
+    };
+    let needed = amount_usd.map_or(1, |amount| amount.saturating_mul(100));
+    (total_minor >= needed, None, false)
+}
+
+async fn voucher_stock(state: &ServerState, user: &str) -> Result<i64> {
+    let admins = state.dynamic.read().await.admin_emails.clone();
+    let time = crate::market_wallet::now();
+    let c = state.store.conn.lock().await;
+    crate::market_vouchers::purchasable_face_minor_tx(
+        &c,
+        user,
+        state.config.router_owner_email.as_deref(),
+        &admins,
+        &time,
+    )
+}
+
+async fn voucher_available(state: &ServerState, user: &str, criteria: &Criteria) -> Result<Match> {
+    Ok(voucher_matches(voucher_stock(state, user).await?, criteria))
+}
+
 pub(crate) async fn available(state: &ServerState, alert: &Alert, email: &str) -> Result<bool> {
     Ok(probe(state, alert, email).await?.0)
 }
@@ -182,6 +210,7 @@ async fn probe(state: &ServerState, alert: &Alert, email: &str) -> Result<Match>
             )
             .await
         }
+        "voucher" => voucher_available(state, &alert.user_id, &alert.criteria).await,
         _ => Ok((false, None, false)),
     }
 }
@@ -251,6 +280,7 @@ async fn round(state: &ServerState) -> Result<()> {
     let mut token_cache: std::collections::HashMap<String, bool> = Default::default();
     let mut client_cache: std::collections::HashMap<String, std::sync::Arc<Value>> =
         Default::default();
+    let mut voucher_cache: std::collections::HashMap<String, i64> = Default::default();
     let mut cursor: Option<(i64, String)> = None;
     loop {
         let due: Vec<Pending> = {
@@ -264,8 +294,15 @@ async fn round(state: &ServerState) -> Result<()> {
             .last()
             .map(|pending| (pending.alert.created_ms, pending.alert.id.clone()));
         for pending in due {
-            if let Err(error) =
-                scan_one(state, &pending, ts, &mut token_cache, &mut client_cache).await
+            if let Err(error) = scan_one(
+                state,
+                &pending,
+                ts,
+                &mut token_cache,
+                &mut client_cache,
+                &mut voucher_cache,
+            )
+            .await
             {
                 tracing::warn!(alert = %pending.alert.id, error = %error, "market alert scan item failed");
             }
@@ -279,6 +316,7 @@ async fn scan_one(
     ts: i64,
     token_cache: &mut std::collections::HashMap<String, bool>,
     client_cache: &mut std::collections::HashMap<String, std::sync::Arc<Value>>,
+    voucher_cache: &mut std::collections::HashMap<String, i64>,
 ) -> Result<()> {
     let alert = &pending.alert;
     let found = match alert.market.as_str() {
@@ -310,6 +348,19 @@ async fn scan_one(
                 }
             };
             client_matches(&catalog, &alert.criteria)
+        }
+        "voucher" => {
+            // One buyer's public stock total serves both their any-card alert
+            // and every amount they are waiting for.
+            let total = match voucher_cache.get(&alert.user_id) {
+                Some(total) => *total,
+                None => {
+                    let total = voucher_stock(state, &alert.user_id).await?;
+                    voucher_cache.insert(alert.user_id.clone(), total);
+                    total
+                }
+            };
+            voucher_matches(total, &alert.criteria)
         }
         _ => probe(state, alert, &pending.email).await?,
     };

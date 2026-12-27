@@ -1060,6 +1060,33 @@ fn outage_copy(item: &Claimed) -> (String, String) {
 
 const EARNINGS_USAGE_EN: &str = "Spend your balance, send it to others, or sell it as vouchers on the voucher market. Buyers pay you directly. The platform does not offer withdrawals.";
 
+/// Voucher stock-alert copy. `{}` waits for any card; an amount is the face
+/// total across one or more sellers.
+fn voucher_alert_copy(payload: &Value, language: &str) -> (String, String) {
+    let amount = payload["criteria"]["amountUsd"].as_i64();
+    if language == "zh" {
+        (
+            "卡密有货了".into(),
+            match amount {
+                Some(amount) => format!("有够 ${amount} 的卡密在售，去看看。先到先得，不预留。"),
+                None => "有卡密在售，去看看。先到先得，不预留。".into(),
+            },
+        )
+    } else {
+        (
+            "Vouchers are on sale".into(),
+            match amount {
+                Some(amount) => format!(
+                    "Vouchers for ${amount} or more are on sale. First come, first served; nothing is reserved."
+                ),
+                None => {
+                    "Vouchers are on sale. First come, first served; nothing is reserved.".into()
+                }
+            },
+        )
+    }
+}
+
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
@@ -1098,6 +1125,23 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
+    if item.event_kind == "market_alert_matched"
+        && item.payload.get("market").and_then(Value::as_str) == Some("voucher")
+    {
+        let zh = voucher_alert_copy(&item.payload, "zh");
+        let en = voucher_alert_copy(&item.payload, "en");
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        return (
+            format!("{} / {}", zh.0, en.0),
+            format!(
+                "{}
+{}
+
+{link}",
+                zh.1, en.1
+            ),
+        );
+    }
     if item.event_kind.starts_with("token_listing_") {
         let label = item.payload["share"].as_str().unwrap_or("Share");
         let zh = listing_copy(&item.payload, "zh");
