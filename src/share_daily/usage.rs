@@ -31,6 +31,18 @@ fn latest(c: &Connection, s: &Sub) -> Result<Option<crate::share_value_pricing::
     Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
+pub(super) fn ever_used(c: &Connection, s: &Sub) -> Result<bool> {
+    if s.trial {
+        return Ok(latest(c, s)?.is_some_and(|p| p.used_picos.parse::<i128>().is_ok_and(|n| n > 0)));
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM share_daily_usage WHERE subscription_id=?1
+         AND (CAST(used_picos AS INTEGER)>0 OR unpriced_requests>0))",
+        params![s.id],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn spent_trial(c: &Connection, s: &Sub) -> Result<bool> {
     let limit = policy(c)?.trial_usd_micros;
     Ok(latest(c, s)?.is_some_and(|status| {
@@ -65,9 +77,10 @@ pub(super) fn snapshot_at_tx(
         return Ok(());
     };
     let changed = c.execute(
-        "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
-         SELECT id,?3,?4,?5,0,?6 FROM share_daily_subscriptions WHERE entitlement_id=?1 AND share_id=?2 AND kind='paid'
+        "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms,unpriced_requests)
+         SELECT id,?3,?4,?5,0,?6,?7 FROM share_daily_subscriptions WHERE entitlement_id=?1 AND share_id=?2 AND kind='paid'
          ON CONFLICT(subscription_id,day) DO UPDATE SET used_picos=excluded.used_picos,watermark=excluded.watermark,
+            unpriced_requests=MAX(unpriced_requests,excluded.unpriced_requests),
             received_ms=excluded.received_ms WHERE final=0 AND excluded.watermark>=watermark",
         params![
             entitlement,
@@ -75,7 +88,8 @@ pub(super) fn snapshot_at_tx(
             day_of(status.window_starts_at_ms),
             status.used_picos,
             i64::try_from(status.usage_watermark).unwrap_or(i64::MAX),
-            ts
+            ts,
+            i64::try_from(status.unpriced_requests.unwrap_or(0)).unwrap_or(i64::MAX)
         ],
     )?;
     if changed == 1

@@ -4,6 +4,7 @@ use super::*;
 use crate::market_wallet as wallet;
 use orders::Buyer;
 
+mod connection;
 mod interruptions;
 mod renewals;
 mod whole_share;

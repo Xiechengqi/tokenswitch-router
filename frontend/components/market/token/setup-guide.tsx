@@ -2,10 +2,10 @@
 
 import * as React from "react";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { CopyValue, maskKey, muted, tab, useStatusNames, useWords, type Api } from "./common";
+import { CopyValue, muted, tab, useStatusNames, useWords, type Api } from "./common";
 import { apiNames } from "./endpoints";
 import type { OfferStatus } from "./model-groups";
-import { apiOf, setupSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
+import { apiOf, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
 
 /** How to call one model, by the tool in use. With a key, what is copied is ready to paste. */
 export function SetupGuide({
@@ -16,6 +16,7 @@ export function SetupGuide({
   setApi,
   secret,
   statusOf,
+  share,
 }: {
   baseUrl: string;
   model: string;
@@ -25,23 +26,27 @@ export function SetupGuide({
   /** The buyer's key. Shown masked, copied in full. */
   secret?: string;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
-  statusOf: (api: Api) => OfferStatus;
+  statusOf?: (api: Api) => OfferStatus;
+  /** Shares keep the address and account key rows just below these steps. */
+  share?: { loading: boolean; sampleModel?: string | null };
 }) {
   const w = useWords();
   const names = useStatusNames();
   const mark = (id: Api) =>
-    statusOf(id) === "ready" ? null : <span className="font-normal text-slate-500">{names[statusOf(id)]}</span>;
+    !statusOf || statusOf(id) === "ready" ? null : <span className="font-normal text-slate-500">{names[statusOf(id)]}</span>;
   // A tool stands for its API. These two take whichever API is selected.
   const [free, setFree] = React.useState<"curl" | "other">();
-  const tool: Tool = free ?? toolOf(api);
-  const placeholder = "<" + w("你的 API Key", "YOUR_API_KEY") + ">";
-  const steps = (key: string) => (tool === "other" ? [] : setupSteps(tool, { baseUrl, model, key, api }));
-  const shown = steps(secret ? maskKey(secret) : placeholder);
-  const copied = steps(secret ?? placeholder);
+  const [powershell, setPowershell] = React.useState(false);
+  React.useEffect(() => setPowershell(/^win/i.test(navigator.platform)), []);
+  const tools = toolsFor(apis, !share || !!(model || share.sampleModel));
+  const tool: Tool = free && tools.includes(free) ? free : toolOf(api);
+  const steps = pasteSteps(tool, {
+    baseUrl, model, key: secret || "", api, share: !!share, sampleModel: share?.sampleModel, powershell,
+  }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">
       <div role="group" aria-label={w("接入工具", "Client")} className="flex flex-wrap gap-1">
-        {toolsFor(apis).map((id) => {
+        {tools.map((id) => {
           const own = apiOf(id);
           return (
             <button
@@ -77,37 +82,55 @@ export function SetupGuide({
           ))}
         </div>
       ) : null}
+      {tool !== "other" && tool !== "curl" ? (
+        <div role="group" aria-label={w("终端", "Shell")} className="flex flex-wrap gap-1">
+          {["macOS / Linux", "Windows PowerShell"].map((label, i) => (
+            <button key={label} type="button" className={tab(powershell === !!i)}
+              aria-pressed={powershell === !!i} onClick={() => setPowershell(!!i)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {tool === "other" ? (
         <>
-          <CopyValue label={w("API 地址", "API address")} value={baseUrl} />
-          <CopyValue label={w("模型 ID", "Model ID")} value={model} />
-          <p className={muted}>
+          {!share && <CopyValue label={w("API 地址", "API address")} value={baseUrl} />}
+          {model && <CopyValue label={w("模型 ID", "Model ID")} value={model} disabled={share?.loading} />}
+          {!share && <p className={muted}>
             {w("支持的 API：", "APIs: ") + apis.map((id) => apiNames[id]).join(w("、", ", "))}
             {w("。地址带不带 /v1 都可以。", ". The address works with or without /v1.")}
-          </p>
+          </p>}
         </>
       ) : (
         <>
-          {shown.map((step, i) => (
+          {tool === "codex" && <p className={muted}>
+            {model
+              ? w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model 和 model_provider 两行放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model and model_provider at the very top.")
+              : w("已有 config.toml 时，先删掉旧的 TokenSwitch 配置，再把 model_provider 放到文件最上面。", "If you already have a config.toml, remove any older TokenSwitch settings, then put model_provider at the very top.")}
+          </p>}
+          {steps.map((step, i) => (
             <CopyValue
               key={tool + i}
               label={
-                (shown.length > 1 ? i + 1 + ". " : "") +
+                (steps.length > 1 ? i + 1 + ". " : "") +
                 (step.target === "terminal"
                   ? w("在终端运行", "Run in a terminal")
                   : w("写入 ", "Add to ") + step.target)
               }
-              value={copied[i].code}
-              masked={step.code === copied[i].code ? undefined : step.code}
+              value={step.code}
+              masked={step.masked}
+              disabled={share?.loading}
             />
           ))}
           <p className={muted}>
-            {secret
+            {share?.loading ? w("正在读取 API Key…", "Loading your API key…") : secret
               ? w(
                   "屏幕上隐去了 Key，复制的内容已带完整 Key，可直接粘贴。",
                   "The key is masked here. What you copy carries it in full.",
                 )
-              : w("获取 API Key 后，可复制已填好 Key 的命令。", "Get an API key to copy these with the key filled in.")}
+              : share
+                ? w("请把命令中的 <你的 API Key> 换成自己的密钥。", "Replace <YOUR_API_KEY> with your account key.")
+                : w("获取 API Key 后，可复制已填好 Key 的命令。", "Get an API key to copy these with the key filled in.")}
           </p>
         </>
       )}

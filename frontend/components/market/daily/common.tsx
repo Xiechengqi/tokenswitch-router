@@ -61,7 +61,7 @@ export function useDaily<T>(path: string | null, version = 0, pollMs = 0) {
         running = false;
       }
     };
-    void load();
+    if (!pollMs || !document.hidden) void load();
     const refresh = () => {
       if (!document.hidden) void load();
     };
@@ -130,7 +130,7 @@ export const choice =
 export const chosen = "bg-sky-100 font-semibold text-sky-800";
 export const other = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
 
-export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" }) {
+export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children?: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" }) {
   const tones = {
     warn: "border-amber-300 bg-amber-50 text-amber-950",
     danger: "border-rose-300 bg-rose-50 text-rose-950",

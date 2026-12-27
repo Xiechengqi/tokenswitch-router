@@ -259,6 +259,42 @@ pub(crate) fn quota_reset_tx(
         .max())
 }
 
+/// Only the bound runtime's public model ID may appear in a buyer's curl example.
+pub(crate) fn sample_model_tx(
+    conn: &Connection,
+    share: &str,
+    app: &str,
+) -> Result<Option<String>, AppError> {
+    use crate::models::ShareProviderModelPolicy;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT app_runtimes_json FROM shares WHERE share_id=?1 AND app_type=?2
+         AND trim(json_extract(bindings_json, '$.' || ?2)) != ''",
+            params![share, app],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let runtimes = raw
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let Some(runtime) = app_runtime(&runtimes, app) else {
+        return Ok(None);
+    };
+    let Some(probe) = &runtime.model_probe else {
+        return Ok(None);
+    };
+    let model = &probe.wire_model;
+    let allowed = match &runtime.model_policy {
+        Some(ShareProviderModelPolicy::Single { upstream_model }) => upstream_model == model,
+        Some(ShareProviderModelPolicy::Passthrough { request_filter }) => {
+            request_filter.as_ref().is_none_or(|f| f.allows(model))
+        }
+        None => false,
+    };
+    Ok((allowed && !model.trim().is_empty()).then(|| model.clone()))
+}
+
 pub(crate) struct DailyShare {
     pub installation: String,
     pub owner_email: String,

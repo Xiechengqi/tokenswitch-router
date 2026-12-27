@@ -303,6 +303,7 @@ try {
     });
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
+  const keyReady = page.getByText("sk-fixtu••••secret", { exact: true });
   async function checkCardLink(card) {
     const before = page.url();
     await card.getByRole("button", { name: "Share card link" }).click();
@@ -382,15 +383,17 @@ try {
   }
   await rent();
   await button("Connect now").click();
-  await button("Show").waitFor();
+  await keyReady.waitFor();
   assert.equal(new URL(page.url()).search, "?tab=mine&focusKind=share&focusId=s1");
   assert.equal(await page.getByText("sk-fixture-secret").count(), 0);
   await button("Copy").first().click();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "https://rented.router.test");
   await page.getByRole("button",{name:/^Cop(y|ied)$/}).nth(1).click();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "sk-fixture-secret");
-  await button("Show").click();
-  await page.getByText("sk-fixture-secret").waitFor();
+  const setup = page.getByRole("region", { name: "Configure your AI tool" });
+  await setup.getByRole("button", { name: /Copy 2/ }).click();
+  assert((await page.evaluate(() => navigator.clipboard.readText())).includes("sk-fixture-secret"));
+  assert(!((await page.getByRole("dialog").innerHTML()).includes("sk-fixture-secret")));
   assert(await page.locator('[role="dialog"]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
   assert(!JSON.stringify(events).includes("secret"));
   assert.deepEqual(new Set(events.map((e) => e.event)), new Set(["opened", "address_copied", "key_copied"]));
@@ -400,10 +403,10 @@ try {
   assert.equal(await page.locator('[data-share-id="forbidden"] [data-connect-share]').count(), 0);
   assert.equal(await page.getByRole("dialog").count(), 0);
   await button("Connect").click();
-  await button("Show").waitFor();
-  await page.getByText("Configure your AI tool").click();
+  await keyReady.waitFor();
+  await setup.waitFor();
   assert.equal(await page.getByRole("region", { name: "OpenAI Images API" }).count(), 0);
-  await page.getByText("Codex · ~/.codex/config.toml").click();
+  await setup.getByRole("button", { name: "Codex", pressed: true }).waitFor();
   await page.getByRole("tabpanel", { name: "Connect" }).getByText("[model_providers.tokenswitch]", { exact: false }).waitFor();
   await page.getByRole("tab", { name: "Test" }).click();
   await page.getByText("Copy includes your API Key").waitFor();
@@ -458,7 +461,7 @@ try {
   await rent();
   await button("Check later").click();
   await page.getByRole("link", { name: "Connect now" }).click();
-  await button("Show").waitFor();
+  await keyReady.waitFor();
   state = "inactive";
   await page.goto("https://router.test/?tab=mine&focusKind=share&focusId=s1&action=connect&rental=sub1");
   await page.getByText(/This rental is not active/).waitFor();
@@ -469,15 +472,15 @@ try {
   state = "ready";
   await rent();
   await button("Connect now").click();
-  await button("Show").waitFor();
+  await keyReady.waitFor();
   await page.evaluate(() => {
     localStorage.removeItem("tokenswitch_router_auth_v2");
     window.dispatchEvent(new Event("router-auth-changed"));
   });
-  await button("Show").waitFor({ state: "detached" });
+  await keyReady.waitFor({ state: "detached" });
   pricing = "trial";
   await rent();
-  await button("Show").waitFor();
+  await keyReady.waitFor();
   initial = "failed";
   await rent();
   await page.getByText("Share activation failed", { exact: true }).waitFor();
@@ -545,7 +548,7 @@ try {
   assert.equal(await page.locator("#share-market-catalog-s1").count(), 0);
   await page.getByRole("button", {name:/^Mine 1$/}).click();
   await button("Connect").click();
-  await button("Show").waitFor();
+  await keyReady.waitFor();
   assert.equal(new URL(page.url()).pathname, "/share-market/");
   await page.goto("https://router.test/share-market/?view=catalog&scope=mine&subscriptionId=past");
   const pastDetail = page.getByRole("dialog");

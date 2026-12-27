@@ -5,7 +5,8 @@ use crate::{ServerState, models::AuthSession};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
+    response::Response,
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -18,6 +19,18 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/share-daily/trials", post(trial))
         .route("/v1/share-daily/me/subscriptions", get(mine))
         .route("/v1/share-daily/me/subscriptions/:id", get(detail))
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/calls",
+            get(calls).layer(axum::middleware::map_response(
+                |mut response: Response| async move {
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("private, no-store"),
+                    );
+                    response
+                },
+            )),
+        )
         .route(
             "/v1/share-daily/me/subscriptions/:id/expansion-quotes",
             post(expansion_quote),
@@ -215,11 +228,28 @@ async fn detail(
 ) -> Answer {
     let who = session(&state, &headers).await?;
     let c = state.store.conn.lock().await;
-    let s = sub(&c, &id)?;
-    if s.buyer != who.user_id {
-        return Err(missing("subscription"));
-    }
+    let s = views::buyer_sub(&c, &who.user_id, &id)?;
     Ok(Json(views::detail(&c, &s, false, now())?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CallsQuery {
+    /// Left out by the first request, which only asks for the server's clock.
+    since_ms: Option<i64>,
+}
+
+async fn calls(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<CallsQuery>,
+) -> Answer {
+    let who = session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    let ts = now();
+    let since = query.since_ms.unwrap_or(ts);
+    Ok(Json(views::calls(&c, &who.user_id, &id, since, ts)?))
 }
 
 #[derive(Deserialize)]

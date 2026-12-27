@@ -6,10 +6,12 @@ import { ArrowRight, Check, ChevronDown, Copy, ExternalLink, ImageIcon, LogIn, M
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
-import { canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
+import { activeRental, canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
 import { shareImageApi } from "@/lib/share-image-api";
 import { recordShareOnboarding } from "@/lib/api";
 import { DASHBOARD_ACCOUNT_SECURITY_PATH } from "@/lib/dashboard-nav";
+import { getClientSeatContext } from "@/lib/client-share-market";
+import { maskKey } from "@/components/market/token/setup";
 import { ShareSetupGuide } from "./share-setup-guide";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { ShareConnectionTestRow } from "@/components/dashboard/share-connection-test";
@@ -62,15 +64,6 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   const token = credentials.value?.token;
   const apiTokenPlain = credentials.value?.apiToken || "";
   const tokenBusy = credentials.loading || authenticated && !credentials.matchesActor;
-  const tokenError = credentials.error ? t("dashboard.connectDialog.localTest.keyUnavailable") : "";
-
-  const apiKeyDisplay = React.useMemo(() => {
-    // 优先明文；缺明文（老库没补 plaintext 列）才回落到 prefix + 遮罩 + 提示。
-    if (apiTokenPlain) return apiTokenPlain;
-    if (token?.prefix) return `${token.prefix}${"•".repeat(16)}`;
-    return "";
-  }, [apiTokenPlain, token?.prefix]);
-  const apiKeyIsPlaintext = !!apiTokenPlain;
 
   const requestLogin = React.useCallback(() => {
     if (typeof window === "undefined") return;
@@ -182,43 +175,21 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                     {t("onboard.offline")}
                   </p>
                 )}
-                <div className="grid gap-4">
-                  <BaseUrlRow t={t} baseUrl={baseUrl} shareId={share.shareId}
-                    hint={shareAppLabel
-                      ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
-                      : t("dashboard.connectDialog.appShared")} />
-                  <ApiKeyRow key={credentials.actor} shareId={share.shareId}
-                    t={t}
-                    state={
-                      loading || (authenticated && tokenBusy)
-                        ? "loading"
-                        : !authenticated
-                          ? "unauth"
-                          : tokenError
-                            ? "error"
-                            : "revealable"
-                    }
-                    apiKeyDisplay={apiKeyDisplay}
-                    apiKeyIsPlaintext={apiKeyIsPlaintext}
-                    tokenError={tokenError}
-                    requestLogin={requestLogin}
-                  />
-                  {credentials.error ? (
-                    <Button variant="ghost" size="sm" className="justify-self-start" onPress={credentials.retry}>
-                      {t("common.retry")}
-                    </Button>
-                  ) : null}
-                </div>
+                <ConnectionFields
+                  shareId={share.shareId} baseUrl={baseUrl} credentials={credentials}
+                  apps={canConnect ? shareApps : []} runtimes={share.appRuntimes}
+                  requestLogin={requestLogin}
+                  hint={shareAppLabel
+                    ? t("dashboard.connectDialog.appSharedSingle", { app: shareAppLabel })
+                    : t("dashboard.connectDialog.appShared")}
+                />
                 {share.freeAccess && (
                   <p role="note" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
                     {locale.startsWith("zh") ? "使用前请查看公开规则。封禁永久有效，完整邮箱将公开，只有 Share 所有者可解除。" : "Review the public rules before use. Blocks are permanent and publish your full email until removed by the Share owner."}
                   </p>
                 )}
                 {canConnect && (
-                  <>
-                    <ShareImageApiGuide key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
-                    <ShareSetupGuide apps={shareApps} baseUrl={baseUrl} />
-                  </>
+                  <ShareImageApiGuide key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
                 )}
               </div>
               <div
@@ -304,31 +275,6 @@ function useOnboarding(shareId: string | undefined, actor: string, error?: boole
 const FIELD_LABEL = "text-xs font-medium text-slate-600";
 const FIELD_BOX = "flex min-h-10 items-center gap-1 rounded-lg border border-input bg-slate-50 py-1 pl-3 pr-1 text-slate-900";
 
-function BaseUrlRow({
-  shareId,
-  t,
-  baseUrl,
-  hint,
-}: {
-  t: ReturnType<typeof useLocaleText>["t"];
-  baseUrl: string;
-  shareId: string;
-  hint?: string;
-}) {
-  return (
-    <div className="grid gap-1.5">
-      <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>
-      <div className={FIELD_BOX}>
-        <div className="min-w-0 flex-1 break-all font-mono text-xs leading-5">
-          {baseUrl || "-"}
-        </div>
-        <CopyButton value={baseUrl} t={t} onCopied={() => recordShareOnboarding(shareId, "address_copied")} />
-      </div>
-      {hint ? <p className="text-xs leading-5 text-slate-500">{hint}</p> : null}
-    </div>
-  );
-}
-
 function ShareImageApiGuide({ share, baseUrl, email }: { share: ShareView; baseUrl: string; email: string }) {
   const { t } = useLocaleText();
   const [expanded, setExpanded] = React.useState<string>();
@@ -398,70 +344,70 @@ function ShareImageApiGuide({ share, baseUrl, email }: { share: ShareView; baseU
   );
 }
 
-type ApiKeyState =
-  | "loading"
-  | "unauth"
-  | "revealable"
-  | "error";
-
-function ApiKeyRow({
-  shareId,
-  t,
-  state,
-  apiKeyDisplay,
-  apiKeyIsPlaintext,
-  tokenError,
-  requestLogin,
-}: {
-  t: ReturnType<typeof useLocaleText>["t"];
+type ConnectionProps = {
   shareId: string;
-  state: ApiKeyState;
-  apiKeyDisplay: string;
-  apiKeyIsPlaintext: boolean;
-  tokenError: string;
+  apps?: readonly string[];
+  models?: string[];
+  sampleModel?: string | null;
+  children?: React.ReactNode;
+};
+
+function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, models, sampleModel, hint, requestLogin, children }: ConnectionProps & {
+  baseUrl: string;
+  credentials: ReturnType<typeof useShareConnectionToken>;
+  runtimes?: ShareView["appRuntimes"];
+  hint?: string;
   requestLogin: () => void;
 }) {
-  const [shown, setShown] = React.useState(false);
+  const { t } = useLocaleText();
+  const { session, loading } = useAuth();
+  const busy = loading || credentials.loading || (!!session?.authenticated && !credentials.matchesActor);
+  const key = credentials.value?.apiToken || "";
+  const prefix = credentials.value?.token?.prefix;
   return (
-    <div className="grid gap-1.5">
-      <span className={FIELD_LABEL}>{t("dashboard.connectDialog.apiKey")}</span>
-      {state === "loading" ? (
-        <div className="flex min-h-10 items-center rounded-lg border border-input bg-slate-50 px-3 text-sm text-slate-500">
-          ···
+    <div className="grid min-w-0 gap-3">
+      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} secret={key} loading={busy}
+        runtimes={runtimes} models={models} sampleModel={sampleModel} />
+      {children}
+      <div className="grid min-w-0 gap-1.5">
+        <span className={FIELD_LABEL}>{t("dashboard.connectDialog.baseUrl")}</span>
+        <div className={FIELD_BOX}>
+          <code className="min-w-0 flex-1 break-all text-xs leading-5">{baseUrl || "-"}</code>
+          <CopyButton value={busy ? "" : baseUrl} t={t} onCopied={() => recordShareOnboarding(shareId, "address_copied")} />
         </div>
-      ) : state === "unauth" ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 py-2 pl-3 pr-2 text-sm text-amber-900">
-          <span>{t("dashboard.connectDialog.loginRequired")}</span>
-          <div>
-            <Button variant="primary" size="sm" onClick={requestLogin}>
-              <LogIn className="h-4 w-4" />
-              {t("dashboard.connectDialog.loginAction")}
+        {hint && <p className="text-xs leading-5 text-slate-500">{hint}</p>}
+      </div>
+      <div className="grid min-w-0 gap-1.5">
+        <span className={FIELD_LABEL}>{t("dashboard.connectDialog.apiKey")}</span>
+        {busy ? (
+          <div className={FIELD_BOX}>···</div>
+        ) : !session?.authenticated ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            {t("dashboard.connectDialog.loginRequired")}
+            <Button variant="primary" size="sm" className="h-9" onPress={requestLogin}>
+              <LogIn className="h-4 w-4" />{t("dashboard.connectDialog.loginAction")}
             </Button>
           </div>
-        </div>
-      ) : state === "error" ? (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-          {tokenError || "error"}
-        </div>
-      ) : (
-        // revealable
-        <div className="grid gap-2">
-          <div className={`${FIELD_BOX} flex-wrap`}>
-            <div className="min-w-0 flex-1 basis-24 break-all font-mono text-xs leading-5">
-              {apiKeyIsPlaintext && !shown ? "••••••••••••••••" : apiKeyDisplay || "-"}
-            </div>
-            {apiKeyIsPlaintext && <Button variant="ghost" size="sm" aria-pressed={shown} onPress={() => setShown(!shown)}>{t(shown ? "onboard.hide" : "onboard.reveal")}</Button>}
-            <CopyButton value={apiKeyIsPlaintext ? apiKeyDisplay : ""} t={t} onCopied={() => recordShareOnboarding(shareId, "key_copied")} />
+        ) : credentials.error ? (
+          <div className="flex flex-wrap items-center gap-2 text-sm text-rose-800">
+            {t("dashboard.connectDialog.localTest.keyUnavailable")}
+            <Button variant="outline" size="sm" className="h-9" onPress={credentials.retry}>{t("common.retry")}</Button>
           </div>
-          <p className="text-xs leading-5 text-slate-500">{t("onboard.key")}</p>
-          {apiKeyIsPlaintext ? null : (
-            <a href={DASHBOARD_ACCOUNT_SECURITY_PATH} className="inline-flex items-center gap-1 text-xs text-primary underline">
-              <ExternalLink className="h-3 w-3" />
-              {t("dashboard.connectDialog.maskedHint")}
-            </a>
-          )}
-        </div>
-      )}
+        ) : (
+          <>
+            <div className={FIELD_BOX}>
+              <code className="min-w-0 flex-1 break-all text-xs leading-5">{key ? maskKey(key) : (prefix || "") + "••••••••"}</code>
+              <CopyButton key={credentials.actor} value={key} t={t} onCopied={() => recordShareOnboarding(shareId, "key_copied")} />
+            </div>
+            <p className="text-xs leading-5 text-slate-500">{t("onboard.key")}</p>
+            {!key && (
+              <a href={DASHBOARD_ACCOUNT_SECURITY_PATH} className="inline-flex items-center gap-1 text-xs text-primary underline">
+                <ExternalLink className="size-3 shrink-0" />{t("dashboard.connectDialog.maskedHint")}
+              </a>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -510,7 +456,7 @@ function CopyButton({
         disabled={!value}
         title={label}
         aria-label={label}
-        className="inline-flex size-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+        className="inline-flex size-9 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
       >
         <Copy className="h-4 w-4" />
       </button>
@@ -533,38 +479,28 @@ function CopyButton({
 
 export { ROUTER_OPEN_LOGIN_EVENT };
 
-/**
- * Base URL and API Key for one Share, without the dialog chrome. Used right
- * after renting a seat so the buyer can start immediately.
- */
-export function ShareConnectCredentials({ subdomain, shareId, apps = [] }: { subdomain: string; shareId: string; apps?: string[] }) {
-  const { t } = useLocaleText();
+/** Seat recovery receipts can arrive without an app list. Resolve it only when opened. */
+export function ShareConnectCredentials({ subdomain, apps, ...props }: ConnectionProps & { subdomain: string }) {
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
   const credentials = useShareConnectionToken(!loading && authenticated, session?.user?.id, session?.user?.email);
+  const { shareId } = props;
   useOnboarding(authenticated ? shareId : undefined, credentials.actor, credentials.error);
+  const [recovered, recover] = React.useState<string[]>();
+  React.useEffect(() => {
+    recover(undefined);
+    if (apps?.length || !authenticated) return;
+    const controller = new AbortController();
+    void getClientSeatContext(shareId, {}, controller.signal).then(({ subscriptions, listing }) => {
+      const rental = subscriptions.find((s) => activeRental(s.status)) ?? subscriptions[0];
+      if (!controller.signal.aborted) recover(rental?.apps?.length ? rental.apps
+        : listing?.supportedApps ?? [rental?.appType ?? listing?.appType ?? ""]);
+    }).catch(() => { /* The address and key remain available. */ });
+    return () => controller.abort();
+  }, [apps?.length, shareId, authenticated, credentials.actor]);
   const baseUrl = typeof window !== "undefined" && subdomain ? `https://${subdomain}.${window.location.host}` : "";
-  const token = credentials.value?.token;
-  const apiTokenPlain = credentials.value?.apiToken || "";
-  const tokenBusy = credentials.loading || (authenticated && !credentials.matchesActor);
-  const tokenError = credentials.error ? t("dashboard.connectDialog.localTest.keyUnavailable") : "";
-  const apiKeyDisplay = apiTokenPlain || (token?.prefix ? `${token.prefix}${"•".repeat(16)}` : "");
-  const requestLogin = () => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT));
   return (
-    <div className="grid gap-3">
-      <BaseUrlRow t={t} baseUrl={baseUrl} shareId={shareId} />
-      <ApiKeyRow key={credentials.actor} shareId={shareId}
-        t={t}
-        state={loading || (authenticated && tokenBusy) ? "loading" : !authenticated ? "unauth" : tokenError ? "error" : "revealable"}
-        apiKeyDisplay={apiKeyDisplay}
-        apiKeyIsPlaintext={!!apiTokenPlain}
-        tokenError={tokenError}
-        requestLogin={requestLogin}
-      />
-      <ShareSetupGuide apps={apps} baseUrl={baseUrl} />
-      {credentials.error ? (
-        <Button variant="ghost" size="sm" className="justify-self-start" onPress={credentials.retry}>{t("common.retry")}</Button>
-      ) : null}
-    </div>
+    <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={baseUrl} credentials={credentials}
+      requestLogin={() => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT))} />
   );
 }

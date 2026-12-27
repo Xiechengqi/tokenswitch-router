@@ -102,6 +102,8 @@ export type RenewalSummary = {
 };
 export type Subscription = Offered & {
   id: string;
+  everUsed?: boolean;
+  sampleModel?: string | null;
   kind: "trial" | "paid";
   status: "pending" | "active" | "renewing" | "closing" | "ended";
   revision: number;

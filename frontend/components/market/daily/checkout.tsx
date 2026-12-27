@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { Block, daily, discountText, Facts, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
 import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
+import { ConnectDialog } from "./connect-dialog";
 import { Estimate } from "./whole";
 
 export const FOOTER = "min-h-11 px-5";
@@ -221,7 +222,9 @@ export function Progress({ id, amount, trial, close }: { id: string; amount?: bi
   const clock = useClock();
   const { session } = useAuth();
   const [settled, settle] = React.useState(false);
-  const { data } = useDaily<Detail>("me/subscriptions/" + id, 0, settled ? 0 : 2000);
+  const [connecting, connect] = React.useState(false);
+  const [version, refresh] = React.useReducer((v: number) => v + 1, 0);
+  const { data } = useDaily<Detail>("me/subscriptions/" + id, version, settled ? 0 : 2000);
   const scheduled = !!data?.pending?.scheduled;
   const failed = !!data && (data.status === "closing" || data.status === "ended");
   const running = data?.status === "active" && !data.pending;
@@ -232,6 +235,8 @@ export function Progress({ id, amount, trial, close }: { id: string; amount?: bi
     settle(true);
     if (actor) notifyMarketBalanceChanged(actor);
   }, [over, actor]);
+  const ready = running && !!data.shareName;
+  if (ready && connecting) return <ConnectDialog s={data} close={close} changed={refresh} />;
   const steps = trial
     ? [w("申请试用", "Ask for a trial"), w("等待车主的 Client 确认", "Wait for the seller's Client"), w("开放额度", "Open the quota")]
     : [w(`冻结 ${money(amount ?? 0n)}`, `Reserve ${money(amount ?? 0n)}`), w("等待车主的 Client 确认", "Wait for the seller's Client"), w("扣款并开放额度", "Charge and open the quota")];
@@ -241,7 +246,14 @@ export function Progress({ id, amount, trial, close }: { id: string; amount?: bi
     <Dialog
       title={title}
       close={close}
-      footer={<Button variant="primary" className={FOOTER} onPress={close}>{over ? w("查看我的订阅", "My subscriptions") : w("先关掉，稍后再看", "Close; it goes on")}</Button>}
+      footer={
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant={ready ? "outline" : "primary"} className={FOOTER} onPress={close}>
+            {over ? w("查看我的订阅", "My subscriptions") : w("先关掉，稍后再看", "Close for now")}
+          </Button>
+          {ready && <Button variant="primary" className={FOOTER} onPress={() => connect(true)}>{w("接入工具", "Connect a tool")}</Button>}
+        </div>
+      }
     >
       {scheduled ? (
         <p className="leading-6 text-slate-700">

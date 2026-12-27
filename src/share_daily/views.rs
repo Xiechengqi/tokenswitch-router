@@ -11,6 +11,7 @@ fn number(units: Option<i64>) -> String {
 
 struct Shown {
     name: Option<String>,
+    parallel_limit: Option<i64>,
     provider: Value,
     identity: Value,
     models: Vec<String>,
@@ -25,7 +26,9 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
             |r| r.get(0),
         )
         .optional()?;
-    let (identity, capability) = daily::share_tx(c, share)?.map_or((Value::Null, None), |share| {
+    let bound = daily::share_tx(c, share)?;
+    let parallel_limit = bound.as_ref().and_then(|s| s.parallel_limit);
+    let (identity, capability) = bound.map_or((Value::Null, None), |share| {
         (json!(share.identity), share.capability)
     });
     let mut models: Vec<String> = capability
@@ -36,6 +39,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
     models.dedup();
     Ok(Shown {
         name,
+        parallel_limit,
         provider: capability.as_ref().map_or(Value::Null, |capability| {
             json!({"family": capability.provider_family, "name": capability.provider_name})
         }),
@@ -159,7 +163,7 @@ pub(crate) fn catalog(
                 None => true,
             };
         let shown = shown(c, &o.share)?;
-        let limit = daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit);
+        let limit = shown.parallel_limit;
         items.push(json!({
             "id": o.id,
             "revision": o.revision,
@@ -227,7 +231,6 @@ fn summary(
     let open = open_lot(c, &s.id)?;
     let clock = settle::exit_view(c, s, ts)?;
     let rate = s.renewal_rate.unwrap_or(o.rate);
-    let limit = daily::share_tx(c, &s.share)?.and_then(|share| share.parallel_limit);
     let policy = policy(c)?;
     let left = (o.total - sold(c, &s.share)?).max(0);
     let refunded: Option<i64> = c.query_row(
@@ -255,7 +258,7 @@ fn summary(
         "nextDailyUsd": s.next(),
         "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
         "lockedRateMilli": s.locked_rate,
-        "parallelLimit": orders::concurrency(s.whole, s.current, &policy, limit),
+        "parallelLimit": orders::concurrency(s.whole, s.current, &policy, shown.parallel_limit),
         "periodSeq": s.seq,
         "periodStartMs": s.first_day.map(|day| day * DAY_MS),
         "periodEndMs": s.period_end().map(|day| day * DAY_MS),
@@ -305,9 +308,13 @@ fn summary(
     if seller {
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
-    } else if !s.trial {
-        view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
-        view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);
+    } else {
+        view["everUsed"] = json!(usage::ever_used(c, s)?);
+        view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
+        if !s.trial {
+            view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
+            view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);
+        }
     }
     Ok(view)
 }
@@ -328,6 +335,43 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         .map(|s| summary(c, s, false, ts, plan.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
+}
+
+pub(super) fn buyer_sub(c: &Connection, user: &str, id: &str) -> Result<Sub> {
+    let s = sub(c, id)?;
+    if s.buyer != user {
+        return Err(missing("subscription"));
+    }
+    Ok(s)
+}
+
+pub(super) fn calls(c: &Connection, user: &str, id: &str, since: i64, ts: i64) -> Result<Value> {
+    let s = buyer_sub(c, user, id)?;
+    let start = since.max(ts - HOUR_MS).max(s.created);
+    // The index stores seconds. Check the precise boundary too, including
+    // calls in the same second as the purchase or the opening of the dialog.
+    let call = c.query_row(
+        "SELECT COALESCE(started_at_ms,created_at*1000) AS at_ms,status_code,client_family,request_model
+         FROM share_request_logs INDEXED BY idx_share_request_logs_user_email_created
+         WHERE user_email=?1 AND is_health_check=0 AND created_at BETWEEN ?2 AND ?3
+           AND share_id=?4 AND request_kind='text' AND at_ms BETWEEN ?5 AND ?6
+         ORDER BY created_at DESC,at_ms DESC,request_id DESC LIMIT 1",
+        params![s.email, start / 1000, ts / 1000, s.share, start, ts],
+        |r| {
+            let status: i64 = r.get(1)?;
+            let tool = match r.get::<_, Option<String>>(2)?.as_deref() {
+                Some("codex") => Some("codex"),
+                Some(f) if f.starts_with("claude") => Some("claude"),
+                Some(f) if f.starts_with("gemini") => Some("gemini"),
+                _ => None,
+            };
+            Ok(json!({
+                "atMs": r.get::<_, i64>(0)?, "ok": (200..300).contains(&status), "status": status,
+                "tool": tool, "model": r.get::<_, String>(3)?,
+            }))
+        },
+    ).optional()?;
+    Ok(json!({"call": call, "nowMs": ts}))
 }
 
 /// Every day, every lot and every outage behind the money.

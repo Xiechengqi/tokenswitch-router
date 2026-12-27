@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apiOf, firstApi, setupSteps, toolOf, toolsFor } from "./setup";
+import { apiOf, firstApi, pasteSteps, policyModels, setupSteps, toolOf, toolsFor } from "./setup";
 
 const target = { baseUrl: "https://token.example.org", model: "m-1", key: "tm_live_x", api: "messages" as const };
 
@@ -47,4 +47,96 @@ test("quotes for the shell", () => {
   const [{ code }] = setupSteps("curl", { ...target, model: "it's" });
   assert.match(code, /^curl -N 'https:\/\/token\.example\.org\/v1\/messages' \\\n/);
   assert.match(code, /"model":"it'\\''s"/);
+});
+
+const share = { ...target, share: true, key: "account-fixture-key-only" };
+
+test("Share tabs and native steps follow the app, a missing list leaves the CLI in charge", () => {
+  for (const tool of ["claude", "codex", "gemini"] as const) {
+    const api = apiOf(tool)!;
+    assert.deepEqual(toolsFor([api]), [tool, "curl", "other"]);
+    assert.deepEqual(toolsFor([api], false), [tool, "other"]);
+    const fixed = setupSteps(tool, { ...share, api }).map((s) => s.code).join("\n");
+    assert.ok(fixed.includes(share.model));
+    assert.ok(fixed.includes(share.key));
+    const open = { ...share, api, model: "", sampleModel: "probe-model" };
+    const native = setupSteps(tool, open).map((s) => s.code).join("\n");
+    assert.doesNotMatch(native, /<MODEL>|probe-model|^model =|ANTHROPIC_\w*MODEL|gemini -m/m);
+    assert.ok(native.endsWith(tool));
+    const [curl] = setupSteps("curl", open);
+    assert.match(curl.code, /probe-model/);
+    assert.doesNotMatch(curl.code, /<MODEL>/);
+    assert.deepEqual(setupSteps("curl", { ...open, sampleModel: null }), []);
+  }
+  assert.deepEqual(policyModels({ mode: "single", upstreamModel: "fixed" }), ["fixed"]);
+  assert.deepEqual(policyModels({ mode: "passthrough", requestFilter: { mode: "allowlist", models: ["b", "a"] } }), ["b", "a"]);
+  assert.deepEqual(policyModels({ mode: "passthrough", requestFilter: { mode: "denylist", models: ["x"] } }), []);
+  assert.deepEqual(policyModels(undefined), []);
+});
+
+test("Share Codex keeps the catalog and provider, with the model above the table", () => {
+  const [config, shell] = setupSteps("codex", { ...share, model: 'm"1' });
+  assert.ok(config.code.startsWith('model = "m\\"1"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"\n'));
+  assert.ok(config.code.includes('[model_providers.tokenswitch]'));
+  assert.ok(config.code.includes('model_catalog_url = "https://token.example.org/v1/models"'));
+  assert.ok(config.code.includes('env_key = "TOKENSWITCH_API_KEY"'));
+  assert.doesNotMatch(config.code, /http_headers|account-fixture/);
+  assert.equal(shell.code, "export TOKENSWITCH_API_KEY='" + share.key + "'\ncodex");
+});
+
+test("PowerShell quotes literal values in both markets. curl is always POSIX", () => {
+  for (const plan of [share, target]) {
+    const input = { ...plan, model: "it's", key: "don't $expand", powershell: true };
+    assert.match(setupSteps("claude", input)[0].code, /\$env:ANTHROPIC_MODEL = 'it''s'/);
+    assert.match(setupSteps("codex", input)[1].code, / = 'don''t \$expand'\ncodex$/);
+    assert.match(setupSteps("gemini", input)[0].code, /gemini -m 'it''s'$/);
+    assert.deepEqual(setupSteps("curl", input), setupSteps("curl", { ...input, powershell: false }));
+  }
+});
+
+test("Share curl uses standard endpoints and the selected model before the sample", () => {
+  for (const [api, path] of [
+    ["messages", "/v1/messages"], ["responses", "/v1/responses"], ["gemini", "/v1beta/models/m-1:streamGenerateContent?alt=sse"],
+  ] as const) {
+    const [{ code }] = setupSteps("curl", { ...share, api, sampleModel: "unused" });
+    assert.ok(code.startsWith("curl -N '" + share.baseUrl + path + "'"));
+    assert.ok(code.includes(api === "gemini" ? "x-goog-api-key: " + share.key : "Authorization: Bearer " + share.key));
+    assert.ok(code.includes(share.model));
+    assert.doesNotMatch(code, /unused|<MODEL>|x-tokenswitch|[?&]agent=/i);
+  }
+});
+
+test("commands show only a mask and copy the full key, or a placeholder on a legacy account", () => {
+  const placeholder = "<你的 API Key>";
+  for (const tool of ["claude", "codex", "gemini", "curl"] as const) {
+    for (const key of [share.key, "short"]) {
+      const steps = pasteSteps(tool, { ...share, key }, placeholder);
+      const shown = steps.map((s) => s.masked ?? s.code).join("\n");
+      assert.ok(!shown.includes(key));
+      assert.match(shown, /••••/);
+      assert.equal(steps.map((s) => s.code).join("\n").split(key).length, 2);
+      assert.doesNotMatch(shown, /<MODEL>/);
+    }
+    assert.ok(pasteSteps(tool, { ...share, key: "" }, placeholder).some((s) => s.code.includes(placeholder)));
+  }
+});
+
+test("Token Market default commands stay byte for byte identical", () => {
+  const code = (tool: "claude" | "codex" | "gemini" | "curl") => setupSteps(tool, target).map((s) => s.code);
+  assert.deepEqual(code("claude"), [
+    "export ANTHROPIC_BASE_URL='https://token.example.org'\nexport ANTHROPIC_AUTH_TOKEN='tm_live_x'\nexport ANTHROPIC_MODEL='m-1'\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL='m-1'\nclaude",
+  ]);
+  assert.deepEqual(code("codex"), [
+    'model = "m-1"\nmodel_provider = "tokenswitch"\n\n[model_providers.tokenswitch]\nname = "TokenSwitch"\nbase_url = "https://token.example.org/v1"\nenv_key = "TOKEN_MARKET_KEY"\nwire_api = "responses"',
+    "export TOKEN_MARKET_KEY='tm_live_x'\ncodex",
+  ]);
+  assert.deepEqual(code("gemini"), [
+    "export GOOGLE_GEMINI_BASE_URL='https://token.example.org'\nexport GEMINI_API_KEY='tm_live_x'\ngemini -m 'm-1'",
+  ]);
+  assert.deepEqual(code("curl"), [[
+    "curl -N 'https://token.example.org/v1/messages'",
+    "  -H 'Authorization: Bearer tm_live_x'",
+    "  -H 'Content-Type: application/json'",
+    `  -d '{"model":"m-1","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}],"stream":true}'`,
+  ].join(" \\\n")]);
 });

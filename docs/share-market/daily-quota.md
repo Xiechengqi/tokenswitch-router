@@ -97,6 +97,17 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
 
+### 接入与首次请求
+
+按日购买、整租和试用生效后，点「接入工具」（Connect a tool）即可复制配置。也可以从「我的订阅」的「连接」（Connect）进入。模型和密钥的填写规则见[账户市场接入步骤](../market/account-market-ux.md#接入工具)。
+
+- 买家的订阅列表和详情返回 `everUsed`。付费订阅只要有一天 `used_picos > 0` 或 `unpriced_requests > 0` 就算用过，跨日不会重新提示。试用按最新额度投影的 `used_picos > 0` 判断。卖家视图不返回该字段。
+- 买家的 `sampleModel` 取当前绑定应用运行时探针的 `wireModel`。固定模型必须匹配，透传模型必须通过请求过滤器。缺少探针、绑定或许可时返回 `null`。只有在 `models` 为空时，curl 才用这个示例值。
+- 「测试连接」（Test connection）调用 `POST /v1/shares/:id/test-connection`，只传 `app`，会消耗少量额度。测试结果和工具请求分开显示。测试也可能使 `everUsed` 变为真。
+- 接入弹窗打开且页面可见时，每 4 秒查询 `GET /v1/share-daily/me/subscriptions/:id/calls?sinceMs=<打开时间毫秒>`。只查询本人在该 Share 上的文本请求，排除健康检查。第一次不带 `sinceMs`，只取响应里的 `nowMs` 校正浏览器时间。起点取打开时间、订阅创建时间、一小时前的最晚值，含起点。其他用户访问返回 404，响应带 `Cache-Control: private, no-store`。
+- 没有请求时返回 `{"call":null}`。有请求时只返回最新一条的 `atMs`、`ok`、`status`、`tool`、`model`。HTTP 2xx 算成功。工具可为 `claude`、`codex`、`gemini` 或 `null`，模型取请求中的 ID。弹窗忽略测试时间内未识别工具的请求，同时发出的 curl 也可能被忽略。可等测试结束后再发一次。
+- 首次成功后停止查询并刷新订阅。失败时给出 HTTP 状态和下一步，继续等重试。90 秒仍未收到请求时提示检查终端、配置和登录账号。关闭弹窗即停止查询。
+
 ## Client 协作
 
 Router 在心跳中声明 `dailyQuotaV1`。Client 声明支持后才能挂售：

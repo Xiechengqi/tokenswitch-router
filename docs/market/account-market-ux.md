@@ -72,6 +72,15 @@
 - 管理员查账沿用相同名称，仍逐笔展示最近的流水及预留变化。
   余额核对、日期游标和来源清单见[平台钱包契约](../wallet/market-platform-wallet.md#钱包账单接口)。
 
+## 接入工具
+
+Share 每日额度、整租或试用显示「已生效」（It is ready）后，主按钮「接入工具」（Connect a tool）直接打开这份订阅的配置，次按钮「查看我的订阅」（My subscriptions）返回订阅列表。卡片标题栏保留「连接」（Connect）。仅当订阅已生效、没有停服且 `everUsed` 明确为 `false` 时，卡片补充未使用提示和接入按钮。拼团和预订等生效后再提示，旧版 Router 缺少该字段时不提示。
+
+1. 每日订阅、旧车位结账、租赁详情、Client 的租赁恢复卡片和仪表盘接入页共用这套步骤。按 Share 支持的应用先展示 Claude Code、Codex 或 Gemini CLI。多个模型默认选第一项，可以切换。仪表盘从运行时的固定模型或允许列表取值。没有列表时提示「这个 Share 不限定模型，工具用自己的默认模型」，省略工具的模型设置。有可用的模型或探测示例才提供 curl。
+2. Share 和 Token 市场共用命令生成与复制组件。终端默认随浏览器平台，可切换 macOS / Linux 和 Windows PowerShell。curl 固定使用 POSIX 语法。已有 `~/.codex/config.toml` 时先删掉旧的 TokenSwitch 配置，再把 `model`（如有）和 `model_provider` 放在文件最上方。Share 的 Codex 配置使用 `TOKENSWITCH_API_KEY`，保留模型目录地址和 `web_search` 设置。
+3. 屏幕隐藏密钥，复制的命令带完整密钥。加载中禁用复制。浏览器不让访问剪贴板时，才展开这一条的明文供手动复制。旧账户只有前缀时，请从密钥行进入账户安全，重置后更新已配置的应用。使用「其他工具」（Other clients）时，可分别复制模型 ID（如有）、API 地址和账户密钥。
+4. 每日订阅的「确认接通」（Check the connection）可测试 Share，也可等实际工具发来请求。测试会消耗少量额度。成功时显示工具、请求模型和时间，失败时给出处理方法。详见[首次请求和用量口径](../share-market/daily-quota.md#接入与首次请求)。
+
 ## 我的订阅与续订余额
 
 `GET /v1/share-daily/me/subscriptions` 的 `renewalSummary` 提供未来 30 天自动续订合计 `totalUnits`、可用余额 `availableUnits`、第一份不够的到期时间 `firstShortfallMs` 和补足全部所需的 `shortfallUnits`。金额都是账本单位的十进制字符串。`pausedCount`、`pausedUnits` 是因余额不足已暂停、等待扣款的份数和金额，`shortfallUnits` 把它们一起算进去，因为充值会先付这些订阅。没有自动续订也没有待扣款的暂停订阅时汇总为 `null`，页面隐藏这一行。

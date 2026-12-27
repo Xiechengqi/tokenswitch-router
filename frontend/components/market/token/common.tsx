@@ -13,6 +13,7 @@ import type { OfferStatus } from "./model-groups";
 import { rate, type EstimateMix } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
 import { lowRunwayText } from "./spend-copy";
+import { maskKey } from "./setup";
 export { providerName } from "./suppliers";
 
 export type Words = (zh: string, en: string) => string;
@@ -595,14 +596,13 @@ export function Risk({ children, more }: { children: React.ReactNode; more: Reac
     </details>
   );
 }
-/** Enough of a key to tell it from another one. */
-export const maskKey = (key: string) => key.slice(0, 8) + "••••" + key.slice(-6);
 export function CopyValue({
   label,
   hideLabel = false,
   value,
   secret,
   masked,
+  disabled,
 }: {
   label: string;
   /** The label is already next to the box. */
@@ -611,10 +611,13 @@ export function CopyValue({
   secret?: "hidden" | "visible";
   /** Shown instead of the value until a copy fails and the reader needs the real one. */
   masked?: string;
+  disabled?: boolean;
 }) {
   const [copied, setCopied] = React.useState(false);
   const [error, setError] = React.useState(false);
-  const [hidden, hide] = React.useState(secret === "hidden" || masked !== undefined);
+  // The key may arrive after the first render, so only a choice is kept as state.
+  const [choice, hide] = React.useState<boolean>();
+  const hidden = choice ?? (secret === "hidden" || masked !== undefined);
   const w = useWords();
   return (
     <div className="grid min-w-0 gap-1">
@@ -641,8 +644,9 @@ export function CopyValue({
         ) : null}
         <Button
           isIconOnly
+          isDisabled={disabled}
           aria-label={w("复制", "Copy") + " " + label}
-          className="size-9 shrink-0"
+          className="size-9 shrink-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           variant="ghost"
           onPress={async () => {
             try {

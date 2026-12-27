@@ -5,10 +5,11 @@ import { Alert, Button } from "@heroui/react";
 import { KeyRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
-import { ShareConnectCredentials } from "@/components/dashboard/share-connect-dialog";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { cn } from "@/lib/utils";
+import { ConnectDialog } from "./connect-dialog";
+import { firstUse } from "./connection";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
@@ -76,7 +77,7 @@ export function Subscriptions({
           {forecast.href ? <a className="button button--primary h-9 shrink-0 text-sm" href={forecast.href}>{forecast.action}</a> : null}
         </div>
       ) : null}
-      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} autoAdjust={!!autoAdjust && s.id === focus} adjustHandled={adjustHandled} />))}
+      {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} changed={changed} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} autoAdjust={!!autoAdjust && s.id === focus} adjustHandled={adjustHandled} />))}
       {past.length ? (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-past">
           <div className="flex items-center gap-2">
@@ -104,36 +105,50 @@ export function Subscriptions({
   );
 }
 
-function Connect({ s }: { s: Subscription }) {
+function CardHeader({ s, changed, tag, children }: {
+  s: Subscription; changed: () => void; tag: React.ReactNode; children: React.ReactNode;
+}) {
   const w = useWords();
   const [open, setOpen] = React.useState(false);
-  if (!s.shareName || s.status !== "active") return null;
+  const [called, setCalled] = React.useState(false);
+  const connect = s.shareName && s.status === "active";
   return (
     <>
-      <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}><KeyRound aria-hidden className="size-4" />{w("连接", "Connect")}</Button>
-      {open ? (
-        <Dialog title={w("连接到你的 Agent", "Connect your agent")} subtitle={`${planName(s)} · ${s.shareName}`} close={() => setOpen(false)}>
-          <ShareConnectCredentials shareId={s.shareId} subdomain={s.shareName} apps={[s.appType]} />
-        </Dialog>
-      ) : null}
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <Who offered={s} tag={tag} />
+        <div className="flex flex-wrap gap-2">
+          {connect && (
+            <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}>
+              <KeyRound aria-hidden className="size-4" />{w("连接", "Connect")}
+            </Button>
+          )}
+          {children}
+        </div>
+      </header>
+      {connect && !called && firstUse(s) && (
+        <Notice compact
+          title={s.kind === "trial"
+            ? w("还没有调用过。试用到时间就停止。", "No calls yet. The trial stops when its time is up.")
+            : w("还没有调用过。额度每天重置，没用完不结转。", "No calls yet. Quota resets daily and unused quota does not roll over.")}
+          action={<Button size="sm" variant="primary" className="h-9" onPress={() => setOpen(true)}>{w("接入工具", "Connect a tool")}</Button>}
+        />
+      )}
+      {connect && open && <ConnectDialog s={s} close={() => setOpen(false)} changed={() => { setCalled(true); changed(); }} />}
     </>
   );
 }
 
-function TrialCard({ s, policy, buy }: { s: Subscription; policy?: Policy; buy: () => void }) {
+function TrialCard({ s, policy, buy, changed }: { s: Subscription; policy?: Policy; buy: () => void; changed: () => void }) {
   const w = useWords();
   const now = useNow();
   const total = (policy?.trialUsdMicros ?? 1_000_000) / 1_000_000;
   const spent = used(s.usedTodayPicos);
   return (
     <article className={card}>
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <Who offered={s} tag={<Tag tone={s.status === "pending" ? "idle" : "ok"}>{s.status === "pending" ? w("正在开通", "Starting") : w("试用中", "Trial")}</Tag>} />
-        <div className="flex gap-2">
-          <Connect s={s} />
-          <Button size="sm" variant="primary" className="h-9" onPress={buy}>{w("正式购买", "Buy it")}</Button>
-        </div>
-      </header>
+      <CardHeader s={s} changed={changed}
+        tag={<Tag tone={s.status === "pending" ? "idle" : "ok"}>{s.status === "pending" ? w("正在开通", "Starting") : w("试用中", "Trial")}</Tag>}>
+        <Button size="sm" variant="primary" className="h-9" onPress={buy}>{w("正式购买", "Buy it")}</Button>
+      </CardHeader>
       <div className="mt-4 grid max-w-xl gap-2">
         <Meter spent={spent} quota={total} caption={w("试用额度", "trial quota")} />
         <p className={sub}>
@@ -238,21 +253,18 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   const daysLeft = Math.max(0, Math.round((end - (Math.floor(now / DAY) + 1) * DAY) / DAY));
   return (
     <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <Who offered={s} tag={<><Tag tone={state.tone}>{state.text}</Tag>{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>} />
-        <div className="flex flex-wrap gap-2">
-          <Connect s={s} />
-          {s.whole && (active || s.status === "renewing") ? (
-            s.nextDailyUsd === 0 ? (
-              <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => void keep(s.currentDailyUsd)}>{w("恢复续订", "Renew after all")}</Button>
-            ) : (
-              <Button size="sm" variant="outline" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => cancel(true)}>{w("到期取消", "Cancel at the end")}</Button>
-            )
-          ) : active || s.status === "renewing" ? (
-            <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => openAdjust()}>{w("调整额度", "Change quota")}</Button>
-          ) : null}
-        </div>
-      </header>
+      <CardHeader s={s} changed={refresh}
+        tag={<><Tag tone={state.tone}>{state.text}</Tag>{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>}>
+        {s.whole && (active || s.status === "renewing") ? (
+          s.nextDailyUsd === 0 ? (
+            <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => void keep(s.currentDailyUsd)}>{w("恢复续订", "Renew after all")}</Button>
+          ) : (
+            <Button size="sm" variant="outline" className="h-9" isDisabled={!!s.pending || task.busy} onPress={() => cancel(true)}>{w("到期取消", "Cancel at the end")}</Button>
+          )
+        ) : active || s.status === "renewing" ? (
+          <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => openAdjust()}>{w("调整额度", "Change quota")}</Button>
+        ) : null}
+      </CardHeader>
 
       {outage ? (
         <Notice tone="danger" title={outage.title} action={
