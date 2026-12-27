@@ -446,8 +446,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         review::clear_resolved_alert(c, id, now)?;
     }
     if let Some(attempt) = attempt {
-        c.execute("UPDATE token_market_attempts SET finished_ms=?2,result=?3 WHERE id=?1 AND finished_ms IS NULL",
-            params![attempt,now,reason])?;
+        scheduler::release_tx(c, &attempt, now, reason, None, None)?;
         if !(strict && phase == "awaiting_usage") {
             c.execute(
                 "UPDATE token_market_circuits SET probe=NULL WHERE probe=?1",

@@ -459,8 +459,8 @@ function Row({
             <span className="text-slate-600">
               {obstacles.length
                 ? obstacles.map(([code, n]) => obstacle(code) + (n > 1 ? " ×" + n : "")).join(w("、", ", "))
-                : item.reason === "model_temporarily_unavailable"
-                  ? w("没有 Share 挂售此模型", "No Share is listed for this model")
+                : item.reason === "model_temporarily_unavailable" || item.reason === "market_busy"
+                  ? labels[item.reason]
                   : w("未进入选路", "Stopped before routing")}
             </span>
           ) : (
@@ -846,8 +846,8 @@ function Step({
       ) : loaded ? (
         <p className={muted}>
           {decision
-            ? decision.reason === "model_temporarily_unavailable"
-              ? w("当时没有 Share 挂售此模型。", "No Share was listed for this model at that moment.")
+            ? decision.reason === "model_temporarily_unavailable" || decision.reason === "market_busy"
+              ? labels[decision.reason]
               : w("请求在选路之前就被拒绝。", "The request was refused before routing.")
             : w(
                 "没有留下候选记录（早于此功能，或已超过 7 天）。",

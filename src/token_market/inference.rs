@@ -330,8 +330,8 @@ fn header_text(h: &HeaderMap, name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
-// A request may wait once. Take no SQL locks, probe or transaction across
-// this sleep. A full queue falls back immediately to normal price selection.
+// The one short wait before switching price, home or group, or replacing
+// a refused attempt. A full queue falls back to normal price selection.
 static WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 static QUEUED: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(Mutex::default);
 
@@ -390,6 +390,27 @@ async fn capacity_wait(buyer: &str, ms: i64) -> i64 {
     let start = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(ms as u64)).await;
     start.elapsed().as_millis() as i64
+}
+
+pub(super) fn refusal_reason(error: &AppError) -> &'static str {
+    match error {
+        AppError::Coded {
+            code: "model_temporarily_unavailable",
+            details,
+            ..
+        } if details["reason"] == "busy" => "market_busy",
+        AppError::RateLimited { .. } => "rate_limited",
+        _ => error.code().unwrap_or("rejected"),
+    }
+}
+
+pub(super) fn count_refusal(c: &Connection, model: &str, reason: &str, ts: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO token_market_refusals(minute,model,reason)
+        VALUES(?1,?2,?3) ON CONFLICT(minute,model,reason) DO UPDATE SET requests=requests+1",
+        params![ts / 60000, model, reason],
+    )?;
+    Ok(())
 }
 /// Keep what the panel needs to explain this choice. Never blocks the request.
 fn record(
@@ -501,16 +522,18 @@ async fn execute(
     let mut ceiling = None;
     let mut budget = wait_budget(deadline);
     let mut waited_ms = 0;
+    let mut ticket: Option<queue::Ticket<'_>> = None;
     let tag = std::cell::OnceCell::<String>::new();
     let admitted = loop {
-        let snapshot = supply::Snapshot::new(state).await;
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
         let known = std::cell::Cell::new(false);
-        let queued = std::time::Instant::now();
         let result = {
+            let snapshot = supply::Snapshot::new(state).await;
+            let queued = std::time::Instant::now();
             let c = state.store.conn.lock().await;
             let locked = std::time::Instant::now();
+            let closed = state.metrics.closed_buyer(&b.uid);
             let mut candidates = 0;
             let result = atomic(&c, |c| {
                 let ts = now();
@@ -526,7 +549,7 @@ async fn execute(
                     ));
                 }
                 let (active,count):(i64,i64)=c.query_row("SELECT (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL),
-                (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND started_ms>?2)",params![b.uid,start-60000],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND started_ms>?2)",params![b.uid,ts-60000],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 if active >= 16
                     || count >= 120
                     || ((active > 0 || count >= 6) && billing::free_drops_tx(c, &b.uid, ts)? >= 10)
@@ -615,7 +638,7 @@ async fn execute(
                 candidates = projection.offers.len();
                 *trace.borrow_mut() = projection.excluded;
                 if projection.offers.is_empty() {
-                    return Err(inactive());
+                    return Err(unavailable(&model, false));
                 }
                 let id = billing::begin_with_ceiling_tx(
                     c,
@@ -652,13 +675,27 @@ async fn execute(
                         waited_ms,
                         class: traffic(&request),
                         trace: Some(&trace),
-                        closed: state.metrics.closed_buyer(&b.uid),
+                        closed,
                     },
                     &|offer| supply::confirm_seller(c, offer, ts),
                 )?;
                 c.execute("UPDATE token_market_attempts SET initial_sources=?2 WHERE id=?1 AND position=1",params![attempt.id,encode(&product.sources.keys().collect::<Vec<_>>())?])?;
                 Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
             });
+            // Register after rollback, before a finisher can take the lock.
+            if !closed
+                && result
+                    .as_ref()
+                    .is_err_and(|e| refusal_reason(e) == "market_busy")
+            {
+                if let Some(slot) = &ticket {
+                    slot.still_busy();
+                } else {
+                    ticket = queue::QUEUE.join(&b.uid, &model, deadline - now());
+                }
+            } else {
+                ticket = None;
+            }
             drop(c);
             tracing::debug!(
                 lock_us = locked.duration_since(queued).as_micros() as u64,
@@ -670,8 +707,17 @@ async fn execute(
             );
             result
         };
+        if let Some(slot) = &ticket {
+            let since = tokio::time::Instant::now();
+            if slot.wait().await {
+                waited_ms += since.elapsed().as_millis() as i64;
+                budget = 0;
+                continue;
+            }
+            ticket.take();
+        }
         if matches!(&result,Err(e) if e.code()==Some(scheduler::WAIT)) {
-            waited_ms = capacity_wait(&b.uid, budget).await;
+            waited_ms += capacity_wait(&b.uid, budget).await;
             budget = 0;
             continue;
         }
@@ -687,13 +733,16 @@ async fn execute(
                 Ok(&a.id),
                 seen,
             ),
-            Err(e) if known.get() => {
-                let reason = e.code().unwrap_or(match e {
-                    AppError::RateLimited { .. } => "rate_limited",
-                    _ => "rejected",
-                });
-                record(state, &b, &request, trace, 1, None, Err(reason), seen)
-            }
+            Err(e) if known.get() => record(
+                state,
+                &b,
+                &request,
+                trace,
+                1,
+                None,
+                Err(refusal_reason(e)),
+                seen,
+            ),
             _ => {}
         }
         if let Err(e) = &result {
@@ -703,13 +752,13 @@ async fn execute(
             ) {
                 state.store.token_market_rejections.record(&b.uid, &b.key);
             }
-            if let Some(reason @ ("model_temporarily_unavailable" | "token_market_price_limit")) =
-                e.code()
-            {
+            let reason = refusal_reason(e);
+            if matches!(
+                reason,
+                "model_temporarily_unavailable" | "market_busy" | "token_market_price_limit"
+            ) {
                 let c = state.store.conn.lock().await;
-                if let Err(err)=c.execute("INSERT INTO token_market_refusals(minute,model,reason)
-                    VALUES(?1,?2,?3) ON CONFLICT(minute,model,reason) DO UPDATE SET requests=requests+1",
-                    params![now()/60000,model,reason]){
+                if let Err(err) = count_refusal(&c, &model, reason, now()) {
                     tracing::warn!(error=%err,"market refusal counter unavailable");
                 }
             }
@@ -1078,7 +1127,7 @@ async fn forward(
                         }
                         billing::settle_tx(c, &a.order, Outcome::Failed(reason), ts)?;
                         let err = retry_error.unwrap_or_else(inactive);
-                        Ok((None, Some(with_recovery_tx(c, &a.order, err, ts)?)))
+                        Ok((None, Some(with_recovery_tx(c, &a, err, ts)?)))
                     })?
                 };
                 if result.1.as_ref().and_then(AppError::code) != Some(scheduler::WAIT) {
@@ -1086,9 +1135,7 @@ async fn forward(
                     if retry {
                         let outcome = match &result {
                             (Some(next), _) => Ok(next.id.as_str()),
-                            (None, e) => {
-                                Err(e.as_ref().and_then(AppError::code).unwrap_or("rejected"))
-                            }
+                            (None, e) => Err(e.as_ref().map(refusal_reason).unwrap_or("rejected")),
                         };
                         record(
                             state,
@@ -1169,7 +1216,12 @@ async fn forward(
             guard.settled();
             if !readable {
                 let c = state.store.conn.lock().await;
-                return Err(with_recovery_tx(&c, &a.order, inactive(), now())?);
+                return Err(with_recovery_tx(
+                    &c,
+                    &a,
+                    unavailable(&a.model, false),
+                    now(),
+                )?);
             }
             ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         };
@@ -1181,7 +1233,7 @@ async fn forward(
 // provide the earliest known recovery time for a future, distinct order.
 pub(super) fn with_recovery_tx(
     c: &Connection,
-    order: &str,
+    a: &Attempt,
     err: AppError,
     ts: i64,
 ) -> Result<AppError> {
@@ -1193,13 +1245,16 @@ pub(super) fn with_recovery_tx(
     else {
         return Ok(err);
     };
-    let hint:Option<i64>=c.query_row("SELECT min(retry_at_ms) FROM token_market_attempts WHERE order_id=?1 AND retry_at_ms>?2 AND retry_at_ms<9223372036854775807",params![order,ts],|r|r.get(0))?;
+    if details["reason"] == "busy" {
+        return Ok(err);
+    }
+    let hint:Option<i64>=c.query_row("SELECT min(retry_at_ms) FROM token_market_attempts WHERE order_id=?1 AND retry_at_ms>?2 AND retry_at_ms<9223372036854775807",params![a.order,ts],|r|r.get(0))?;
     if hint.is_some_and(|t| {
         details["retryAfterSeconds"]
             .as_i64()
             .is_none_or(|s| t - ts < s.saturating_mul(1000))
     }) {
-        return Ok(unavailable_until(hint, ts));
+        return Ok(unavailable_until(&a.model, hint, ts));
     }
     Ok(err)
 }
@@ -1900,15 +1955,31 @@ mod tests {
             response.headers()["x-tokenswitch-error-code"],
             "api_key_invalid"
         );
-        let response =
-            inference_error(&config, "/v1/messages", unavailable_until(Some(4000), 1000));
+        let response = inference_error(
+            &config,
+            "/v1/messages",
+            unavailable_until("m", Some(4000), 1000),
+        );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "3");
         let json = payload(response).await;
         assert_eq!(json["error"]["type"], "overloaded_error");
         assert_eq!(json["code"], "model_temporarily_unavailable");
+        assert_eq!(json["details"]["reason"], "no_supply");
+        assert_eq!(json["message"], "No seller of m is available right now.");
         assert_eq!(json["details"]["retryAfterSeconds"], 3);
         assert!(json["errorId"].is_string());
+        let response = inference_error(&config, "/v1/responses", unavailable("m", true));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        let json = payload(response).await;
+        assert_eq!(json["code"], "model_temporarily_unavailable");
+        assert_eq!(json["details"]["reason"], "busy");
+        assert_eq!(json["details"]["retryAfterSeconds"], 5);
+        assert_eq!(
+            json["message"],
+            "All sellers of m are busy right now. Retry in a few seconds."
+        );
         let response = inference_error(
             &config,
             "/v1beta/models/example",
@@ -1919,6 +1990,30 @@ mod tests {
         assert_eq!(json["error"]["status"], "INTERNAL");
         assert_eq!(json["error"]["message"], "internal error");
         assert!(!json.to_string().contains("secret"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoking_a_key_while_queued_refuses_the_next_admission() {
+        let c = crate::test_support::database().unwrap();
+        auth::test_session(&c, "buyer");
+        let vault = KeyVault::for_test();
+        let rules = serde_json::from_value(json!({"label":"test","limitPeriod":"day"})).unwrap();
+        let (id, raw) = keys::create_tx(&c, &vault, "buyer", rules, now()).unwrap();
+        let b = principal(&c, &vault, &raw, &hash(&raw)).unwrap().unwrap();
+        verify(&c, &b, now()).unwrap();
+        let q = queue::Queue::default();
+        let slot = q.join(&b.uid, "m", 60_000).unwrap();
+        c.execute(
+            "UPDATE token_market_keys SET revoked_ms=?2 WHERE id=?1",
+            params![id, now()],
+        )
+        .unwrap();
+        q.released("m");
+        assert!(slot.wait().await);
+        assert!(matches!(
+            atomic(&c, |c| verify(c, &b, now())),
+            Err(AppError::Unauthorized(_))
+        ));
     }
 
     #[test]
@@ -2196,7 +2291,7 @@ mod tests {
         assert_eq!(judge(r, false, true).await, (Effect::Neutral, true));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelling_a_wait_releases_its_per_buyer_slot() {
         let held: Vec<_> = (0..3).map(|_| Waiter::acquire("one").unwrap()).collect();
         let pending = tokio::spawn(capacity_wait("one", 500));

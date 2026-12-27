@@ -1118,6 +1118,7 @@ async fn main() -> Result<()> {
         result = &mut ssh_task => ServiceExit::Ssh(result),
         result = &mut http_task => ServiceExit::Http(result),
     };
+    token_market::shutdown();
     let _ = background_shutdown_tx.send(true);
 
     let service_result = match exit {

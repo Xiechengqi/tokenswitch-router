@@ -2,12 +2,30 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { Supply } from "./common";
-import { lead, listingMessage, supplyState } from "./supply-state";
+import { busyHint, lead, listingMessage, listingParallel, supplyState } from "./supply-state";
 
 const zh = (text: string) => text;
 const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
+
+test("only a new listing starts at three or the Share's lower limit", () => {
+  for (const [limit, expected] of [[0, "3"], [1, "1"], [2, "2"], [8, "3"]] as const)
+    assert.equal(listingParallel(row("eligible", { authorized: false, shareParallelLimit: limit })), expected);
+  const existing = row("ready", { policy: { tokenPeriod: "day", parallelLimit: 1 } });
+  assert.equal(listingParallel(existing), "1");
+  assert.equal(listingParallel(row("ready", { policy: { tokenPeriod: "day" } })), "");
+});
+
+test("only small listings show today's market-wide missed requests", () => {
+  const listing = (parallelLimit: number) =>
+    row("ready", { busyToday: 4, policy: { tokenPeriod: "day", parallelLimit } });
+  assert.match(busyHint(zh, listing(1))!, /市场.*4 次请求.*调高并发/);
+  assert.match(busyHint(en, listing(2))!, /market missed 4 requests.*all sellers were busy/);
+  assert.equal(busyHint(en, listing(3)), undefined);
+  assert.equal(busyHint(en, { ...listing(1), busyToday: 0 }), undefined);
+  assert.equal(busyHint(zh, { ...listing(2), authorized: false }), undefined);
+});
 
 test("finance review stays neutral and usage rejection explains the unpaid order in both languages", () => {
   assert.equal(supplyState(zh, "finance_review").tone, "idle");

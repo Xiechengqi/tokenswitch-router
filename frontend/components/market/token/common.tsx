@@ -133,6 +133,8 @@ export type Supply = {
   available: boolean;
   defaultExpiresAt: number;
   shareExpiresAt?: number | null;
+  shareParallelLimit?: number;
+  busyToday?: number;
   cooldownUntil?: number;
   capacityReason?: string | null;
   resetMs?: number | null;
@@ -319,6 +321,7 @@ export type SchedulingStats = {
   sticky: number;
   different: number;
   qualityDifferent: number;
+  capacityRefusals: number;
   busy: number;
   waited: number;
   meanWaitMs: number | null;

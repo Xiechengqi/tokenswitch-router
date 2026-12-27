@@ -21,7 +21,7 @@ import {
 } from "./common";
 import { sampleRequest } from "./endpoints";
 import { offerStatus } from "./model-groups";
-import { readPreview } from "./preview";
+import { readPreview, unavailableText } from "./preview";
 import { spendShowsBalanceWarning } from "./spend-copy";
 
 export function useThirdPartyNote() {
@@ -198,14 +198,17 @@ export function TrialPane({
       if (!id && r.status >= 400 && r.status < 500) remember("", nonce);
       if (r.status === 409 && !id)
         throw Error(w("报价或请求状态已变化，请核对价格后重试。", "The quote changed. Check the price and try again."));
-      if (!r.ok || !r.body)
+      if (!r.ok || !r.body) {
+        const error = await r.json().catch(() => ({}));
+        if (!id && error.code === "model_temporarily_unavailable") remember("", nonce);
         throw new Error(
           r.status === 402
             ? w("余额不足，至少需要 $0.10", "At least $0.10 is required")
             : r.status === 503
-              ? w("暂时没有可用供给，请稍后重试", "No supply is currently available. Try again later.")
-              : (await r.json().catch(() => ({}))).message || w("请求失败", "Request failed"),
+              ? unavailableText(w, m.model, error.details?.reason)
+              : error.message || w("请求失败", "Request failed"),
         );
+      }
       if (r.status === 202) {
         const state = await queryIntent(nonce, "lookup");
         setOrder(state.orderId ?? id);

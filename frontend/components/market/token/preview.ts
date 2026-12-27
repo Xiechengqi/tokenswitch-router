@@ -1,3 +1,16 @@
+import type { Words } from "./common";
+
+export function unavailableText(w: Words, model: string, reason: unknown) {
+  if (reason === "busy")
+    return w(
+      `${model} 的卖家现在都在忙，请过几秒再试。`,
+      `All sellers of ${model} are busy right now. Retry in a few seconds.`,
+    );
+  if (reason === "no_supply")
+    return w(`目前没有卖家能提供 ${model}。`, `No seller of ${model} is available right now.`);
+  return w("服务暂时不可用，请稍后重试。", "Service temporarily unavailable. Try again later.");
+}
+
 /** Read text from complete SSE events. Settlement belongs to the order API.
  * Limit partial data even if a third-party provider never sends a delimiter. */
 export async function readPreview(

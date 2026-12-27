@@ -1,6 +1,6 @@
 "use client";
 
-import { lead, supplyState } from "./supply-state";
+import { busyHint, lead, listingParallel, supplyState } from "./supply-state";
 import { apiIds, apiNames } from "./endpoints";
 import {
   previewValueQuota,
@@ -105,7 +105,7 @@ function draftOf(s: Supply): Draft {
     reason: "",
     amount: p?.valueQuota ? microsToUsdInput(p.valueQuota.limitUsdMicros) : tokensToMillionsInput(p?.tokenLimit),
     period: p?.tokenPeriod ?? "lifetime",
-    parallel: p ? String(p.parallelLimit ?? "") : "1",
+    parallel: listingParallel(s),
     end: endOf(s),
   };
 }
@@ -140,6 +140,7 @@ function policyOf(s: Supply, d: Draft): ShareUserPolicy | null {
 
 function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft) => void }) {
   const w = useWords();
+  const parallelHelp = React.useId();
   const usd = draft.usd;
   const names = periodNames(w);
   const fixed = false;
@@ -236,11 +237,18 @@ function TermFields({ s, draft, set }: { s: Supply; draft: Draft; set: (d: Draft
             min="1"
             max="10000"
             className={field + " w-full"}
+            aria-describedby={parallelHelp}
             value={draft.parallel}
             placeholder={w("不限", "No limit")}
             onChange={(e) => set({ ...draft, parallel: e.target.value })}
           />
         </label>
+        <p id={parallelHelp} className={"mt-1 " + muted}>
+          {w(
+            "同时能接几个请求。设为 1 时，一个长回答期间不接其他单。",
+            "How many requests you can take at once. At 1, you can’t take another order until a long reply finishes.",
+          )}
+        </p>
       </div>
     </div>
   );
@@ -507,6 +515,7 @@ function ListedRow({
   const plan = s.schedule?.plan;
   // With nothing to sell, only a confirmed listing can still change its limits or hours.
   const settable = offersOf(list).length > 0 || (!!s.schedule?.confirmed && s.authorized && !s.needsConsent);
+  const demand = settable && !mustRenew(s) && busyHint(w, s);
   // Offers the seller left out are no problem of this listing.
   const chosen = list.filter((x) => x.selected);
   const hint = s.stopped
@@ -606,10 +615,11 @@ function ListedRow({
             <SourceReview s={s} suggestions={suggestions} done={reload} />
           </div>
         ) : null}
+        {demand ? <p className={`mt-1 lg:order-last lg:col-span-full ${muted}`}>{demand}</p> : null}
         <div
           className={
             "flex items-center justify-end max-lg:-mr-11 max-lg:mt-2 max-lg:empty:hidden" +
-            (stuck || open ? "" : " max-lg:hidden")
+            (stuck || open || demand ? "" : " max-lg:hidden")
           }
         >
           {settable ? (

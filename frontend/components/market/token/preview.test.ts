@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readPreview } from "./preview";
+import { readPreview, unavailableText } from "./preview";
+
+test("a preview distinguishes busy sellers from absent supply in both languages", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.match(unavailableText(zh, "m", "busy"), /m.*都在忙.*过几秒/);
+  assert.match(unavailableText(zh, "m", "no_supply"), /没有卖家.*m/);
+  assert.equal(unavailableText(en, "m", "busy"), "All sellers of m are busy right now. Retry in a few seconds.");
+  assert.equal(unavailableText(en, "m", "no_supply"), "No seller of m is available right now.");
+});
 
 async function read(raw: string, api: import("./common").Api = "responses") {
   const bytes = new TextEncoder().encode(raw);

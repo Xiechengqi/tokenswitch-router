@@ -270,6 +270,8 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
         ), waits AS (
             SELECT max(decision_json->>'waitedMs') AS ms FROM attempts
             WHERE decision_json->>'waitedMs'>0 GROUP BY order_id
+        ), refusals AS (
+            SELECT reason,sum(requests) AS n FROM token_market_refusals WHERE minute>?1/60000 GROUP BY reason
         )
         SELECT json_object('attempts',count(*),
           'orders',count(*) FILTER(WHERE position=1),
@@ -288,14 +290,40 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
           'streams',count(*) FILTER(WHERE decision_json->>'class' IN ('stream','reasoning') AND result IS NOT NULL),
           'topSeller',(SELECT count(*) FROM attempts GROUP BY seller ORDER BY count(*) DESC LIMIT 1),
           'topPool',(SELECT count(*) FROM attempts GROUP BY pool ORDER BY count(*) DESC LIMIT 1),
-          'busy',count(*) FILTER(WHERE result IN ('account_busy','share_busy','client_busy','grant_busy')),
+          'capacityRefusals',count(*) FILTER(WHERE result IN ('account_busy','share_busy','client_busy','grant_busy')),
           'waited',(SELECT count(*) FROM waits),
           'meanWaitMs',(SELECT cast(round(avg(ms)) AS INTEGER) FROM waits),
           'firstOutputP95',(SELECT ms FROM delays ORDER BY ms LIMIT 1 OFFSET (SELECT max(0,(count(*)*95+99)/100-1) FROM delays)),
-          'unavailable',(SELECT coalesce(sum(requests),0) FROM token_market_refusals WHERE minute>?1/60000 AND reason='model_temporarily_unavailable'),
-          'capped',(SELECT coalesce(sum(requests),0) FROM token_market_refusals WHERE minute>?1/60000 AND reason='token_market_price_limit')
+          'unavailable',(SELECT coalesce(sum(n),0) FROM refusals WHERE reason IN ('model_temporarily_unavailable','market_busy')),
+          'busy',coalesce((SELECT n FROM refusals WHERE reason='market_busy'),0),
+          'capped',coalesce((SELECT n FROM refusals WHERE reason='token_market_price_limit'),0)
         ) FROM attempts",params![from],|r|r.get(0))?;
     decode(&row)
+}
+
+/// A model can be listed through multiple APIs on one Share. Count it once,
+/// including models picked up by a listing that follows its supplier.
+pub(super) fn busy_today(c: &Connection, rows: &[Value], ts: i64) -> Result<BTreeMap<String, i64>> {
+    let counts = c
+        .prepare(
+            "SELECT model,sum(requests) FROM token_market_refusals
+        WHERE reason='market_busy' AND minute BETWEEN ?1 AND ?2 GROUP BY model",
+        )?
+        .query_map(params![ts / 86_400_000 * 1440, ts / 60_000], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<crate::db::Result<BTreeMap<_, _>>>()?;
+    let mut seen = BTreeSet::new();
+    let mut totals = BTreeMap::new();
+    for row in rows.iter().filter(|r| r["matched"] == true) {
+        if let (Some(share), Some(model)) = (row["shareId"].as_str(), row["model"].as_str())
+            && let Some(n) = counts.get(model)
+            && seen.insert((share, model))
+        {
+            *totals.entry(share.to_owned()).or_default() += n;
+        }
+    }
+    Ok(totals)
 }
 
 async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
@@ -419,8 +447,11 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         r["model"] = Value::Null;
         !matching.contains(&id) && unmatched.insert(id)
     });
+    let busy = busy_today(&c, &rows, ts)?;
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
+            row["shareParallelLimit"] = json!(s.parallel_limit);
+            row["busyToday"] = json!(busy.get(&s.share_id).copied().unwrap_or_default());
             let fixed = source_requests::fixed_models(s);
             if !fixed.is_empty() {
                 row["customModels"] = json!(fixed);

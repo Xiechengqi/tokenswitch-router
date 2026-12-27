@@ -1679,6 +1679,167 @@ fn pending(c: &Connection, t: &pricing::Terms, now: i64) -> Result<String> {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_busy_admission_holds_nothing_and_delivery_releases_capacity_once() {
+    use futures_util::FutureExt;
+    use tokio::time::{Duration, Instant};
+
+    let c = memory(500);
+    let t = terms(&c);
+    let mut o = offer("pool", "a");
+    o.concurrency = 1;
+    // Isolate the process-wide release signal from other fixtures.
+    let model = "queue-test";
+    let admit = |key: &str, waited_ms| {
+        atomic(&c, |c| {
+            let ts = T + waited_ms;
+            let order = begin_tx(
+                c,
+                &Purchase {
+                    api: Api::Responses,
+                    buyer: "b",
+                    key: "web",
+                    idem: key,
+                    hash: "hash",
+                    model,
+                    terms: &t,
+                    deadline: T + 60_000,
+                    bounds: BOUNDS,
+                },
+                ts,
+            )?;
+            select_tx(
+                c,
+                &order,
+                std::slice::from_ref(&o),
+                None,
+                ts,
+                Options {
+                    may_wait: waited_ms == 0,
+                    waited_ms,
+                    ..Default::default()
+                },
+                &any,
+            )
+        })
+    };
+    let first = admit("first", 0).unwrap();
+    let err = admit("next", 0).unwrap_err();
+    assert_eq!(inference::refusal_reason(&err), "market_busy");
+    let ticket = queue::QUEUE.join("b", model, 60_000).unwrap();
+    let last = queue::QUEUE.join("c", model, 60_000).unwrap();
+    let start = Instant::now();
+    assert_eq!(ticket.wait().now_or_never(), None);
+    tokio::time::advance(Duration::from_millis(750)).await;
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().held_units,
+        MINIMUM
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    atomic(&c, |c| {
+        release_tx(
+            c,
+            &first.id,
+            T + 750,
+            "completed",
+            Some("verifying"),
+            Some(200),
+        )
+    })
+    .unwrap();
+    assert_eq!(ticket.wait().now_or_never(), Some(true));
+    let next = admit("next", start.elapsed().as_millis() as i64).unwrap();
+    drop(ticket);
+    finish_tx(
+        &c,
+        &first.id,
+        Effect::Success,
+        "completed",
+        Some(200),
+        0,
+        T + 800,
+    )
+    .unwrap();
+    assert_eq!(last.wait().now_or_never(), None);
+    let wait: i64 = c
+        .query_row(
+            "SELECT decision_json->>'waitedMs' FROM token_market_attempts WHERE id=?1",
+            params![next.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wait, 750);
+}
+
+#[test]
+fn only_an_eligible_busy_offer_can_queue() {
+    let c = memory(500);
+    catalog(&c);
+    let t = terms(&c);
+    let mut r = rules(None, "total");
+    r.scope = None;
+    r.max_coefficient_ppm = Some(Some(100_000));
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", r, T).unwrap();
+    let reject = |offers: &[Offer]| {
+        inference::refusal_reason(&start_as(&c, &key, &t, offers, T).unwrap_err())
+    };
+    let mut o = offer("p", "s");
+    o.binding.provider_type = "codex".into();
+    assert_eq!(reject(&[]), "model_temporarily_unavailable");
+    o.coefficient_ppm = 200_000;
+    assert_eq!(reject(std::slice::from_ref(&o)), "token_market_price_limit");
+    o.router_active = o.share_limit;
+    assert_ne!(reject(std::slice::from_ref(&o)), "market_busy");
+    o.coefficient_ppm = 100_000;
+    o.quota_until = Some(T + 5000);
+    assert_eq!(
+        reject(std::slice::from_ref(&o)),
+        "model_temporarily_unavailable"
+    );
+    o.quota_until = None;
+    assert_eq!(reject(std::slice::from_ref(&o)), "market_busy");
+    start(&c, &t, &[offer("p", "s")], T).unwrap();
+    o.unconfirmed = true;
+    assert_eq!(reject(&[o]), "model_temporarily_unavailable");
+}
+
+#[test]
+fn refusal_totals_include_busy_and_sellers_count_each_listed_model_once_per_utc_day() {
+    let c = memory(500);
+    let midnight = T / 86_400_000 * 86_400_000;
+    for (model, reason, ts) in [
+        ("a", "market_busy", midnight - 1),
+        ("a", "market_busy", midnight),
+        ("a", "market_busy", midnight),
+        ("b", "market_busy", midnight),
+        ("c", "market_busy", midnight),
+        ("a", "model_temporarily_unavailable", midnight),
+        ("a", "token_market_price_limit", midnight),
+    ] {
+        inference::count_refusal(&c, model, reason, ts).unwrap();
+    }
+    let stats = control::scheduling_summary(&c, midnight).unwrap();
+    assert_eq!(stats["unavailable"], 6);
+    assert_eq!(stats["busy"], 5);
+    assert_eq!(stats["capacityRefusals"], 0);
+    assert_eq!(stats["capped"], 1);
+    let rows = [
+        json!({"shareId":"one","model":"a","matched":true,"api":"chat"}),
+        json!({"shareId":"one","model":"a","matched":true,"api":"responses"}),
+        json!({"shareId":"one","model":"b","matched":true}),
+        json!({"shareId":"one","model":"c","matched":false}),
+        json!({"shareId":"two","model":"a","matched":true}),
+    ];
+    let busy = control::busy_today(&c, &rows, midnight).unwrap();
+    assert_eq!(busy["one"], 3);
+    assert_eq!(busy["two"], 2);
+}
+
 #[test]
 fn a_wait_rolls_back_the_hold_and_a_requote_ranks_by_the_frozen_rate() {
     let c = memory(500);
@@ -2010,15 +2171,14 @@ fn a_declined_order_preserves_an_earlier_pools_known_retry_window() {
     assert_eq!(load(&c, &a.offer, MODEL, T).unwrap().until, T + 7200000);
     assert_eq!(load(&c, &a.offer, "another-model", T).unwrap().until, 0);
     let retry = |err| {
-        let AppError::Coded { details, .. } =
-            inference::with_recovery_tx(&c, &a.order, err, T).unwrap()
+        let AppError::Coded { details, .. } = inference::with_recovery_tx(&c, &a, err, T).unwrap()
         else {
             panic!("missing rejection")
         };
         details["retryAfterSeconds"].as_i64()
     };
     assert_eq!(retry(inactive()), Some(7200));
-    assert_eq!(retry(unavailable_until(Some(T + 2001), T)), Some(3));
+    assert_eq!(retry(unavailable_until(MODEL, Some(T + 2001), T)), Some(3));
     assert_eq!(retry(billing::require_price(Some(1), 2).unwrap_err()), None);
 }
 

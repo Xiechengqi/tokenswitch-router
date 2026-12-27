@@ -553,6 +553,11 @@ pub(super) fn select_tx(
         *rejected.entry("seller").or_default() += 1;
     }
     let settled = chosen.as_ref().is_some_and(|x| x.distance == 0);
+    // Only an initial dispatch with no alternative may enter the longer
+    // queue. Price, home, group and replacement waits stay on the short path.
+    if chosen.is_none() && used.is_empty() && busy_rate.is_some() {
+        return Err(unavailable(&model, true));
+    }
     if options.may_wait
         && !settled
         && (full_home
@@ -581,14 +586,11 @@ pub(super) fn select_tx(
         if let Some(rate) = over {
             rates.check(rate)?;
         }
-        return Err(unavailable_until(
-            if busy_rate.is_some() {
-                Some(now + 1000)
-            } else {
-                retry
-            },
-            now,
-        ));
+        return Err(if busy_rate.is_some() {
+            unavailable(&model, true)
+        } else {
+            unavailable_until(&model, retry, now)
+        });
     };
     let sticky = distance == 0;
     // Only an unchanged binding proves who wrote the history.
@@ -690,6 +692,37 @@ pub(super) fn select_tx(
     })
 }
 
+/// Delivery can release a slot well before verification or settlement.
+/// Signal only the first transition. The admission lock fences readers until
+/// commit, and a rollback can cause at most an unnecessary re-check.
+pub(super) fn release_tx(
+    c: &Connection,
+    id: &str,
+    now: i64,
+    reason: &str,
+    effect: Option<&str>,
+    http: Option<u16>,
+) -> Result<()> {
+    let model: Option<String> = c
+        .query_row(
+            "UPDATE token_market_attempts SET finished_ms=?2,result=?3,effect=coalesce(?4,effect),
+         http_status=coalesce(?5,http_status) WHERE id=?1 AND finished_ms IS NULL RETURNING model",
+            params![id, now, reason, effect, http.map(i64::from)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(model) = model {
+        queue::QUEUE.released(&model);
+    } else if let Some(effect) = effect.filter(|e| *e != "verifying") {
+        c.execute(
+            "UPDATE token_market_attempts SET result=?2,effect=?3,http_status=?4
+                   WHERE id=?1 AND effect='verifying'",
+            params![id, reason, effect, http.map(i64::from)],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn finish_tx(
     c: &Connection,
     id: &str,
@@ -727,10 +760,7 @@ pub(super) fn finish_tx(
         now,
         retry_at,
     )?;
-    c.execute(
-        "UPDATE token_market_attempts SET finished_ms=coalesce(finished_ms,?2),result=?3,http_status=?4,effect=?5 WHERE id=?1",
-        params![id, now, reason, http.map(i64::from),effect.name()],
-    )?;
+    release_tx(c, id, now, reason, Some(effect.name()), http)?;
     for (i, scope) in scopes(&pool, &model, decode::<Binding>(&binding)?.api)
         .iter()
         .enumerate()

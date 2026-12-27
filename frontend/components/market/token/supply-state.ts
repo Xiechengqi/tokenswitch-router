@@ -2,6 +2,22 @@ import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
 
+export function listingParallel(s: Supply) {
+  if (s.policy) return String(s.policy.parallelLimit ?? "");
+  const limit = s.shareParallelLimit ?? 0;
+  return String(limit > 0 ? Math.min(3, limit) : 3);
+}
+
+export function busyHint(w: Words, s: Supply) {
+  const n = s.busyToday ?? 0;
+  const limit = s.policy?.parallelLimit;
+  if (!s.authorized || s.stopped || n <= 0 || (limit !== 1 && limit !== 2)) return;
+  return w(
+    `今天市场上这些模型有 ${n} 次请求因为卖家都在忙没接上，可以调高并发。`,
+    `Today the market missed ${n} ${n === 1 ? "request" : "requests"} for these models because all sellers were busy. You can raise your parallel limit.`,
+  );
+}
+
 export function listingMessage(w: Words, reason: unknown, allShares = false) {
   const key = reason === "suspended" && allShares ? "suspended_seller" : reason;
   if (typeof key !== "string" || !Object.hasOwn(copy, key)) return;

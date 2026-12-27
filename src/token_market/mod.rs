@@ -26,6 +26,8 @@ pub(crate) mod routes;
 use routes::Api;
 mod panel;
 mod pricing;
+mod queue;
+pub(crate) use queue::shutdown;
 mod request;
 mod review;
 pub(crate) mod schedule;
@@ -75,16 +77,31 @@ fn audit(
 }
 
 fn inactive() -> AppError {
+    unavailable("this model", false)
+}
+
+fn unavailable(model: &str, busy: bool) -> AppError {
+    let (message, details) = if busy {
+        (
+            format!("All sellers of {model} are busy right now. Retry in a few seconds."),
+            json!({"reason":"busy","retryAfterSeconds":5}),
+        )
+    } else {
+        (
+            format!("No seller of {model} is available right now."),
+            json!({"reason":"no_supply"}),
+        )
+    };
     AppError::Coded {
         status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
         code: "model_temporarily_unavailable",
-        message: "No eligible supply for this model".into(),
-        details: json!({}),
+        message,
+        details,
     }
 }
 
-fn unavailable_until(until: Option<i64>, ts: i64) -> AppError {
-    let mut err = inactive();
+fn unavailable_until(model: &str, until: Option<i64>, ts: i64) -> AppError {
+    let mut err = unavailable(model, false);
     if let Some(end) = until.filter(|&t| t > ts && t < i64::MAX)
         && let AppError::Coded { details, .. } = &mut err
     {

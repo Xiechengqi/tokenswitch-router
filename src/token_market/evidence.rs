@@ -283,9 +283,18 @@ pub(super) fn deliver(
         };
     c.execute("UPDATE token_market_contracts SET delivered_ms=?2,due_ms=?3,session_json=?4 WHERE order_id=?1",params![a.order,ts,deadline,scheduler::pending_session(a)?])?;
     // Release capacity, retaining the generation fence on any half-open probe.
-    c.execute("UPDATE token_market_attempts SET finished_ms=?2,effect='verifying',result=?3,http_status=200 WHERE id=?1 AND finished_ms IS NULL",
- params![a.id,ts,if obs.truncated{"truncated"}else{"completed"}])?;
-    Ok(())
+    scheduler::release_tx(
+        c,
+        &a.id,
+        ts,
+        if obs.truncated {
+            "truncated"
+        } else {
+            "completed"
+        },
+        Some("verifying"),
+        Some(200),
+    )
 }
 
 #[derive(Default)]
