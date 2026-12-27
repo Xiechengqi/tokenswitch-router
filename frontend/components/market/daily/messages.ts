@@ -1,6 +1,58 @@
 /* What went wrong or why something is not possible, in one plain sentence. */
 import { ApiError } from "@/lib/api";
-import { duration, HOUR, money, type Words } from "./model";
+import { interpolate } from "@/lib/i18n";
+import outage from "@/lib/share-daily-outage.json";
+import listing from "@/lib/token-listing.json";
+import { duration, HOUR, money, type Offer, type Subscription, type Words } from "./model";
+
+function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number) => string) {
+  const cause = outage.seller.find((entry) => entry.reasons.includes(String(reason))) ?? outage.seller.at(-1)!;
+  const shared = listing[cause.listing as keyof typeof listing];
+  const label = w(cause.zh[0], cause.en[0]);
+  const fix = shared ? w(shared.zh, shared.en) : w(cause.zh[1], cause.en[1]);
+  return { label, fix: typeof reset === "number" ? fix + w(`预计 ${at(reset)} 重置。`, ` Expected reset: ${at(reset)}.`) : fix };
+}
+
+function buyerCause(reason: unknown, w: Words) {
+  const cause = outage.buyer[reason === "offline" || reason === "quota" ? reason : "account"];
+  return w(cause.zh, cause.en);
+}
+
+export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) => string) {
+  if (!o.outage || !o.outageReason || o.outageSinceMs == null) return;
+  const { label, fix } = sellerCause(o.outageReason, o.outageResetMs, w, at);
+  const elapsed = duration(now - o.outageSinceMs, w);
+  const count = o.affectedBuyers ?? o.buyers;
+  return {
+    title: w(`${label} · 已停 ${elapsed} · 影响 ${count} 位买家`, `${label} · Down for ${elapsed} · Buyers affected: ${count}`),
+    fix,
+  };
+}
+
+export function subscriptionOutage(s: Subscription, w: Words) {
+  if (s.kind !== "paid" || s.status !== "active" || !s.outage || s.exit?.allowed || !s.outageReason) return;
+  return {
+    title: w("车主那边出了问题，你的设置没错", "The issue is on the seller's side. Your settings are fine."),
+    detail: buyerCause(s.outageReason, w) + w("。停服期间按时长自动退款，当天结束后结算。", ". Downtime refunds are automatic and settle at the end of each UTC day."),
+    action: w("先用 Token 市场", "Use the Token Market"),
+  };
+}
+
+export function outageMessage(kind: string, p: Record<string, unknown>, w: Words) {
+  if (kind !== "share_daily_down" && kind !== "share_daily_back") return;
+  const back = kind === "share_daily_back";
+  const seller = p.role === "provider";
+  const template = seller ? (back ? outage.providerBack : outage.providerDown) : (back ? outage.buyerBack : outage.buyerDown);
+  const cause = sellerCause(p.reason, p.outageResetMs, w, (ms) => new Date(ms).toLocaleString(w("zh-CN", "en")));
+  const fill = (i: number) => interpolate(w(template.zh[i], template.en[i]), {
+    share: typeof p.share === "string" ? p.share : "Share",
+    reason: seller ? cause.label : buyerCause(p.reason, w),
+    action: cause.fix,
+    count: Number(p.affectedBuyers ?? 0),
+    duration: duration(Number(p.downMs ?? 0), w),
+  });
+  return { title: fill(0), detail: fill(1) };
+}
 
 /** Why the Share cannot be used or sold. The server's word for it is stable. */
 export function shareReason(reason: string | null | undefined, w: Words) {

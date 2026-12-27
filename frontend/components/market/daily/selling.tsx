@@ -11,9 +11,9 @@ import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
-import { Block, card, daily, Discount, discountText, label, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { shareReason } from "./messages";
-import { cost, DAY, dayFee, family, familyKeyName, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { sellingOutage, shareReason } from "./messages";
+import { cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -137,15 +137,17 @@ export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: It
     bump();
     changed();
   };
-  const mine = offers.data?.items ?? [];
+  // A Share that is down comes first, it is losing money right now.
+  const mine = downFirst(offers.data?.items ?? []);
   const open = mine.filter((offer) => offer.status !== "closed");
   // A closed listing still matters while somebody is using what they paid for.
   const closed = mine.filter((offer) => offer.status === "closed" && offer.buyers > 0);
   const free = (shares.data?.items ?? []).filter((share) => !share.offerId);
   const error = shares.error || offers.error;
   // The form is the page until something is on sale, one button afterwards.
-  const [adding, add] = React.useState(!!focus);
-  const form = !!shares.data && !!free.length && !!offers.data && (adding || !open.length);
+  const [adding, add] = React.useState<boolean>();
+  const target = [...open, ...closed].find((offer) => offer.shareId === focus);
+  const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
       <BuyersWaiting market="share" version={version} names={alertNames} />
@@ -171,7 +173,7 @@ export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: It
                 <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
               ) : null}
             </div>
-            {list.map((offer) => <Listing key={offer.id} offer={offer} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
+            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
           </section>
         ) : null,
       )}
@@ -352,10 +354,15 @@ function Rents({ rents }: { rents: number[] }) {
   );
 }
 
-function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Policy; shop: Item[]; changed: () => void }) {
+function Listing({ offer, focused, policy, shop, changed }: { offer: Offer; focused: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
+  const outage = sellingOutage(offer, now, w, clock.at);
+  const place = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    if (focused) place.current?.scrollIntoView({ block: "start" });
+  }, [focused]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data } = useDaily<Offer>("me/offers/" + offer.id, version + offer.revision + offer.soldDailyUsd, 60_000);
   const [editing, edit] = React.useState(false);
@@ -384,7 +391,7 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
       refresh();
     });
   return (
-    <article className={card}>
+    <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-inset ring-sky-200")}>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <Who
           offered={offer}
@@ -408,6 +415,7 @@ function Listing({ offer, policy, shop, changed }: { offer: Offer; policy?: Poli
           </div>
         )}
       </header>
+      {outage ? <Notice compact tone="danger" title={outage.title}>{outage.fix}</Notice> : null}
       {offer.whole ? (
         renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>
       ) : (

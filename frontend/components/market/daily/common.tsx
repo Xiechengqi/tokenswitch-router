@@ -130,6 +130,19 @@ export const choice =
 export const chosen = "bg-sky-100 font-semibold text-sky-800";
 export const other = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
 
+export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" }) {
+  const tones = {
+    warn: "border-amber-300 bg-amber-50 text-amber-950",
+    danger: "border-rose-300 bg-rose-50 text-rose-950",
+  };
+  return (
+    <div role={tone === "danger" ? "alert" : "status"} className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border", compact ? "mt-3 px-3 py-2 text-xs leading-5" : "mt-4 px-4 py-3 text-sm leading-6", tones[tone])}>
+      <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
+      {action}
+    </div>
+  );
+}
+
 export function Tag({ tone = "sky", children }: { tone?: "sky" | "ok" | "warn" | "danger" | "idle"; children: React.ReactNode }) {
   const tones = {
     sky: "bg-sky-100 text-sky-800",

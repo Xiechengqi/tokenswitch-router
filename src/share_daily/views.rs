@@ -208,6 +208,7 @@ pub(crate) fn catalog(
 
 fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
     let o = offer(c, &s.offer)?;
+    let outage = outage::current(c, &s.share)?;
     let shown = shown(c, &s.share)?;
     let today = day_of(ts);
     let used = usage::on(c, &s.id, today)?.map(|(used, _)| used.to_string());
@@ -281,7 +282,9 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
             "rateMilli": s.locked_rate.unwrap_or(o.rate).min(o.rate),
             "days": s.period_end().map_or(0, |end| end - today),
         })),
-        "outage": outage::open(c, &s.share)?,
+        "outage": outage.is_some(),
+        "outageSinceMs": outage.as_ref().map(|(start, _)| start),
+        "outageReason": outage.as_ref().map(|(_, reason)| if seller {reason.as_str()} else {outage::buyer_reason(reason)}),
         "exit": clock.map(|clock| json!({
             "allowed": clock.allowed(),
             "reason": clock.breach.unwrap_or("outage"),
@@ -363,8 +366,10 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
          AND COALESCE(ended_ms,?3)>=?2 AND started_ms<=?3 ORDER BY started_ms DESC LIMIT 500",
         params![s.share, s.created, ts],
         |r| {
+            let reason: String = r.get(2)?;
             Ok(
-                json!({"startedMs": r.get::<_, i64>(0)?, "endedMs": r.get::<_, Option<i64>>(1)?, "reason": r.get::<_, String>(2)?}),
+                json!({"startedMs": r.get::<_, i64>(0)?, "endedMs": r.get::<_, Option<i64>>(1)?,
+                "reason": if seller {reason.as_str()} else {outage::buyer_reason(&reason)}}),
             )
         },
     )?;
@@ -490,6 +495,18 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
     )?;
     let parts = sold_parts(c, &o.share)?;
     let sold: i64 = parts.iter().sum();
+    let outage = outage::current(c, &o.share)?;
+    let reason = outage.as_ref().map(|(_, reason)| reason.as_str());
+    let affected: i64 = if outage.is_some() {
+        c.query_row(
+            "SELECT COUNT(*) FROM share_daily_subscriptions WHERE offer_id=?1
+             AND kind='paid' AND status IN ('active','renewing')",
+            params![o.id],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
     Ok(json!({
         "id": o.id,
         "shareId": o.share,
@@ -515,7 +532,11 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "capacity": usage::capacity(c, &o.share, ts)?,
         "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
         "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
-        "outage": outage::open(c, &o.share)?,
+        "outage": outage.is_some(),
+        "outageReason": reason,
+        "outageSinceMs": outage.as_ref().map(|(start, _)| start),
+        "outageResetMs": if reason == Some("quota_blocked") { daily::quota_reset_tx(c, &o.share, ts)? } else { None },
+        "affectedBuyers": affected,
         "settledUnits": number(fees),
         "refundedUnits": number(refunds),
         "commissionUnits": number(commissions),

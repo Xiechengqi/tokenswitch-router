@@ -1,4 +1,4 @@
-//! English-only transactional receipts. The template admits structured facts,
+//! English transactional receipts and bilingual Share outage alerts. The template admits structured facts,
 //! never seller descriptions, notes, raw gateway errors or payment secrets.
 //! Hallmark · component: financial receipt · genre: modern-minimal
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
@@ -219,6 +219,9 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.set_path("/share-market/");
         if field(&item.payload, "role") == Some("provider") {
             url.query_pairs_mut().append_pair("view", "selling");
+            if let Some(share) = field(&item.payload, "shareId") {
+                url.query_pairs_mut().append_pair("focus", share);
+            }
         } else {
             url.query_pairs_mut().append_pair("view", "mine");
             if let Some(id) = field(&item.payload, "subscriptionId") {
@@ -308,7 +311,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let p = &item.payload;
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
+    let outage;
     let (title, intro) = match item.event_kind.as_str() {
+        "share_daily_down" | "share_daily_back" => {
+            outage = super::outage_copy(item);
+            (outage.0.as_str(), outage.1.as_str())
+        }
         "token_listing_stopped" | "token_listing_resumed" => (
             kind(&item.event_kind).unwrap().subject_en,
             listing_copy(p, "en"),
@@ -962,6 +970,15 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View rental"
     } else if matches!(
         item.event_kind.as_str(),
+        "share_daily_down" | "share_daily_back"
+    ) {
+        if role == "provider" {
+            "查看挂售 / View listings"
+        } else {
+            "查看订阅 / View subscription"
+        }
+    } else if matches!(
+        item.event_kind.as_str(),
         "share_daily_quota_low" | "share_daily_quota_used"
     ) {
         "Review quota"
@@ -985,7 +1002,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
     let body = format!(
         "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}",
-        escape_html(intro)
+        escape_html(intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
     let footer = if outgoing {

@@ -205,6 +205,19 @@ fn an_account_in_use_cannot_be_rented_out_as_a_whole() {
 }
 
 #[test]
+fn the_whole_share_renter_is_notified_of_a_real_outage() {
+    let (c, _, _) = rented();
+    assert!(whole::limit_reached(&c, "pro", "quota_blocked", T).unwrap());
+    pass(&c, T);
+    assert_eq!(notes(&c, "ann", "share_daily_down"), 0);
+    outage::judge_for_test(&c, "pro", Some("requests_failing"), None, 0, T + 1);
+    pass(&c, T + 1 + 10 * MINUTE_MS);
+    for user in ["seller", "ann"] {
+        assert_eq!(notes(&c, user, "share_daily_down"), 1);
+    }
+}
+
+#[test]
 fn only_lost_time_is_refunded_and_the_providers_limit_is_not_lost_time() {
     let (c, _, id) = rented();
     let day = day_of(T) + 1;

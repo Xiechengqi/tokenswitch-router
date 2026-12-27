@@ -210,6 +210,55 @@ pub(crate) fn blocking_reason_tx(
     .blocking_reason)
 }
 
+/// The same runtime and bound provider as required_app_hard_failure. A reset
+/// on a different account (or the daily subscription itself) is irrelevant.
+pub(crate) fn quota_reset_tx(
+    conn: &Connection,
+    share: &str,
+    ts: i64,
+) -> Result<Option<i64>, AppError> {
+    let Some(s) = load_share_availability_record_tx(conn, share)? else {
+        return Ok(None);
+    };
+    let bindings =
+        serde_json::from_str::<BTreeMap<String, String>>(&s.bindings_json).unwrap_or_default();
+    let runtimes = s
+        .app_runtimes_json
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let providers = s
+        .app_providers_json
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let runtime = app_runtime(&runtimes, &s.app_type).and_then(|r| r.quota.as_ref());
+    let bound = app_provider_candidates(&providers, &s.app_type)
+        .iter()
+        .find(|p| {
+            bindings
+                .get(&s.app_type)
+                .is_some_and(|id| id.trim() == p.id)
+        })
+        .and_then(|p| p.quota.as_ref());
+    let future = |raw: Option<&str>| {
+        parse_optional_runtime_time(raw)
+            .map(|t| t.timestamp_millis())
+            .filter(|&t| t > ts)
+    };
+    Ok([runtime, bound]
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            future(q.blocked_until.as_deref()).or_else(|| {
+                q.tiers
+                    .iter()
+                    .filter(|t| t.utilization >= 100.0 && t.model_family.is_none())
+                    .filter_map(|t| future(t.resets_at.as_deref()))
+                    .max()
+            })
+        })
+        .max())
+}
+
 pub(crate) struct DailyShare {
     pub installation: String,
     pub owner_email: String,

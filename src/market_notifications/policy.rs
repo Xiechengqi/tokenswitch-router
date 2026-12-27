@@ -110,6 +110,9 @@ pub(super) fn notice_current_tx(
             ).optional().map_err(db_error("recheck Client AI notice"))?.flatten();
             Ok(!services.is_empty() && ai_reach::blocked_since(&ai_reach::stored(check), since.timestamp(), now) == services)
         }
+        "share_daily_down" | "share_daily_back" => crate::share_daily::outage_notices::current_tx(
+            conn, &item.recipient_user_id, &item.event_kind, &item.payload,
+        ),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let (Some(id), Some(day), Some(daily)) = (
                 field("subscriptionId"),

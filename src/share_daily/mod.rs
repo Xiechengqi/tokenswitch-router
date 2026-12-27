@@ -25,6 +25,7 @@ mod money;
 pub(crate) mod offers;
 pub(crate) mod orders;
 pub(crate) mod outage;
+pub(crate) mod outage_notices;
 mod pools;
 mod renewal;
 mod routes;

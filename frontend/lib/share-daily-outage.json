@@ -1,0 +1,83 @@
+{
+  "seller": [
+    {
+      "reasons": ["authentication_failed"],
+      "zh": ["上游拒绝了这个账号", "登录可能已失效。在 Client 里重新登录后自动恢复。"],
+      "en": ["Upstream sign-in failed", "Sign in again in the Client. Service resumes automatically."]
+    },
+    {
+      "reasons": ["quota_blocked"],
+      "zh": ["账号额度用完", "等待上游额度重置，之后自动恢复。"],
+      "en": ["Account quota used up", "Service resumes automatically when the upstream quota resets."]
+    },
+    {
+      "reasons": ["share_tokens_exhausted"],
+      "zh": ["Share 总额度用完", "在 Client 里提高 Share 的总额度。"],
+      "en": ["Share token limit reached", "Raise the Share's token limit in the Client."]
+    },
+    {
+      "reasons": ["provider_disabled"],
+      "zh": ["供应商已停用", "在 Client 里启用绑定的供应商。"],
+      "en": ["Provider disabled", "Enable the linked provider in the Client."]
+    },
+    {
+      "reasons": ["binding_missing", "binding_unresolved"],
+      "zh": ["上游绑定缺失", "在 Client 里重新绑定可用的供应商。"],
+      "en": ["Missing provider binding", "Link an available provider in the Client."]
+    },
+    {
+      "reasons": ["share_offline"],
+      "zh": ["Client 离线", "检查网络并启动 Client，重新连接后自动恢复。"],
+      "en": ["Client offline", "Check the network and start the Client. Service resumes on reconnection."]
+    },
+    {
+      "reasons": ["requests_failing"],
+      "zh": ["请求连续失败", "在 Client 里测试请求。提示登录失效就重新登录，请求成功后自动恢复。"],
+      "en": ["Repeated request failures", "Test a request in the Client. Sign in again if the sign-in has expired. A success restores service."]
+    },
+    {
+      "reasons": ["share_inactive", "share_expired", "share_expiry_invalid"],
+      "zh": ["Share 已停用或到期"],
+      "en": ["Share inactive or expired"],
+      "listing": "inactive"
+    },
+    {
+      "reasons": ["required_app_disabled"],
+      "zh": ["所需 API 已关闭"],
+      "en": ["Required API disabled"],
+      "listing": "binding_missing"
+    },
+    {
+      "reasons": ["share_contract_upgrade_required", "contract_incompatible"],
+      "zh": ["需要升级 Client"],
+      "en": ["Client update needed"],
+      "listing": "upgrade_required"
+    },
+    {
+      "reasons": [],
+      "zh": ["Share 暂时不可用", "检查 Client 的连接和上游账号，再测试请求。"],
+      "en": ["Share unavailable", "Check the Client connection and upstream account, then test a request."]
+    }
+  ],
+  "buyer": {
+    "account": { "zh": "车主的账号暂时不可用", "en": "The seller's account is temporarily unavailable" },
+    "quota": { "zh": "账号额度用完", "en": "The seller's account is out of quota" },
+    "offline": { "zh": "车主的设备离线", "en": "The seller's device is offline" }
+  },
+  "providerDown": {
+    "zh": ["{share} 停服：{reason}", "{count} 位买家用不了。停服期间按时长退款，当天收入会减少。{action}"],
+    "en": ["{share} is down: {reason}", "Buyers affected: {count}. Refunds for downtime reduce that day's earnings. {action}"]
+  },
+  "providerBack": {
+    "zh": ["{share} 已恢复", "停了 {duration}。"],
+    "en": ["{share} is back online", "Downtime was {duration}."]
+  },
+  "buyerDown": {
+    "zh": ["{share} 暂时用不了", "{reason}。问题在车主那边，不是你的 Key 或设置。停服期间按时长自动退款，当天结束后结算。急用可以先去 Token 市场按量用。"],
+    "en": ["{share} is temporarily unavailable", "{reason}. Your key and settings are fine. Downtime refunds are automatic and settle at the end of each UTC day. For urgent requests, use the pay-as-you-go Token Market."]
+  },
+  "buyerBack": {
+    "zh": ["{share} 又能用了", "停了 {duration}。退款按 UTC 日逐日结算，每天结束后结算当天的部分。"],
+    "en": ["{share} is available again", "Downtime was {duration}. Refunds settle separately at the end of each UTC day."]
+  }
+}

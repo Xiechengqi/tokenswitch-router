@@ -28,6 +28,7 @@ const VISIBLE: &str = "WITH visible AS (
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
+            'share_daily_down', 'share_daily_back',
             'token_key_limit_low', 'token_key_limit_used',
             'token_listing_stopped', 'token_listing_resumed'
         ) THEN 'service' ELSE 'wallet' END AS category,

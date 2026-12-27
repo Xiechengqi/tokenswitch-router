@@ -201,6 +201,24 @@ pub(super) fn open(c: &Connection, share: &str) -> Result<bool> {
     )
 }
 
+pub(super) fn current(c: &Connection, share: &str) -> Result<Option<(i64, String)>> {
+    Ok(c.query_row(
+        "SELECT started_ms,reason FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL",
+        params![share],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
+/// Keep provider and binding diagnostics on the seller's side.
+pub(super) fn buyer_reason(reason: &str) -> &'static str {
+    match reason {
+        "share_offline" => "offline",
+        "quota_blocked" | "share_tokens_exhausted" => "quota",
+        _ => "account",
+    }
+}
+
 pub(super) fn spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
     rows(
         c,
@@ -276,13 +294,7 @@ fn judge(
     if seen >= ts {
         return Ok(());
     }
-    let running: Option<(i64, String)> = c
-        .query_row(
-            "SELECT started_ms,reason FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL",
-            params![share],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let running = current(c, share)?;
     let last_end: i64 = c.query_row(
         "SELECT COALESCE(MAX(ended_ms),0) FROM share_daily_outages WHERE share_id=?1",
         params![share],

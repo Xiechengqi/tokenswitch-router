@@ -12,9 +12,9 @@ import { walletTopupHref } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
-import { card, daily, discountText, Facts, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { endReason } from "./messages";
-import { canExpand, cost, dailyQuotaState, DAY, dayFee, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type Subscription } from "./model";
+import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { endReason, subscriptionOutage } from "./messages";
+import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type Subscription } from "./model";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
@@ -47,7 +47,7 @@ export function Subscriptions({
   const w = useWords();
   const clock = useClock();
   const [ended, showEnded] = React.useState(false);
-  const running = (items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial"));
+  const running = downFirst((items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial")));
   const past = (items ?? []).filter((s) => !running.includes(s));
   React.useEffect(() => {
     if (focus && past.some((s) => s.id === focus)) showEnded(true);
@@ -151,19 +151,6 @@ function Meter({ spent, quota, caption }: { spent: number; quota: number; captio
   );
 }
 
-function Notice({ title, children, action, tone = "warn" }: { title: string; children: React.ReactNode; action?: React.ReactNode; tone?: "warn" | "danger" }) {
-  const tones = {
-    warn: "border-amber-300 bg-amber-50 text-amber-950",
-    danger: "border-rose-300 bg-rose-50 text-rose-950",
-  };
-  return (
-    <div role={tone === "danger" ? "alert" : "status"} className={cn("mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm leading-6", tones[tone])}>
-      <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
-      {action}
-    </div>
-  );
-}
-
 function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHandled }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: boolean; adjustHandled?: () => void }) {
   const w = useWords();
   const clock = useClock();
@@ -201,6 +188,9 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
       refresh();
     });
   const active = s.status === "active";
+  const outage = subscriptionOutage(s, w);
+  const interrupted = s.outage && !!s.outageReason;
+  const downMs = s.outageSinceMs == null ? s.exit?.continuousMs : now - s.outageSinceMs;
   const quota = active && !s.whole && !s.outage ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
   const expandable = canExpand(s) && !s.pending;
   React.useEffect(() => {
@@ -225,7 +215,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
         : s.status === "closing"
           ? { tone: "idle" as const, text: w("正在结束", "Ending") }
           : s.outage
-            ? { tone: "danger" as const, text: s.exit?.continuousMs ? w(`已中断 ${duration(s.exit.continuousMs, w)}`, `Down for ${duration(s.exit.continuousMs, w)}`) : w("中断中", "Down") }
+            ? { tone: "danger" as const, text: downMs ? w(`已中断 ${duration(downMs, w)}`, `Down for ${duration(downMs, w)}`) : w("中断中", "Down") }
             : quota === "exhausted"
               ? { tone: "danger" as const, text: w("今日额度已用完", "Daily quota used up") }
               : quota === "low"
@@ -252,6 +242,13 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
         </div>
       </header>
 
+      {outage ? (
+        <Notice tone="danger" title={outage.title} action={
+          <a className="button button--outline h-9 text-sm" href="/token-market/">{outage.action}</a>
+        }>
+          {outage.detail}
+        </Notice>
+      ) : null}
       {quota !== "normal" ? (
         <Notice
           tone={quota === "exhausted" ? "danger" : "warn"}
@@ -340,13 +337,13 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
               </>
             ) : active ? (
               <>
-                <Meter spent={used(s.usedTodayPicos)} quota={s.currentDailyUsd} caption={w("今日额度", "today")} />
-                <p className={cn(sub, "tabular-nums")}>
+                <Meter spent={used(s.usedTodayPicos)} quota={s.currentDailyUsd} caption={interrupted ? w("今日已用", "used today") : w("今日额度", "today")} />
+                {!interrupted && <p className={cn(sub, "tabular-nums")}>
                   {w(
                     `还剩 $${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)}，${duration(s.resetsAtMs - now, w)}后重置`,
                     `$${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)} left, resets in ${duration(s.resetsAtMs - now, w)}`,
                   )}
-                </p>
+                </p>}
               </>
             ) : null}
             <div className="mt-2">

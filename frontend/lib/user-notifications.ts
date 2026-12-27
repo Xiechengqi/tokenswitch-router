@@ -4,7 +4,7 @@ import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
-import { clientMarketTenantHref, marketAlertHref, shareDailyHref, voucherMarketHref } from "./dashboard-nav";
+import { clientMarketTenantHref, marketAlertHref, shareDailyHref, shareMarketHref, voucherMarketHref } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
 export type UserNotification = {
@@ -69,6 +69,9 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
+    if (item.payload.role === "provider" && (item.eventKind === "share_daily_down" || item.eventKind === "share_daily_back")) {
+      return shareMarketHref({ workspace: "selling", shareId: item.objectId });
+    }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
     return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;
   }

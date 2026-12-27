@@ -181,6 +181,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每日额度申诉有更新",
     },
     NotificationKind {
+        kind: "share_daily_down",
+        mandatory: false,
+        subject_en: "Share subscription interrupted",
+        subject_zh: "Share 订阅停服",
+    },
+    NotificationKind {
+        kind: "share_daily_back",
+        mandatory: false,
+        subject_en: "Share subscription restored",
+        subject_zh: "Share 订阅已恢复",
+    },
+    NotificationKind {
         kind: "share_daily_quota_low",
         mandatory: false,
         subject_en: "Daily quota is running low",
@@ -950,9 +962,106 @@ fn listing_copy(p: &Value, language: &str) -> &'static str {
     COPY[reason][language].as_str().unwrap_or_default()
 }
 
+/// The bell, subscription cards and both delivery channels share the same
+/// allowlisted descriptions. Never interpolate a raw diagnostic into a notice.
+fn outage_copy(item: &Claimed) -> (String, String) {
+    static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../frontend/lib/share-daily-outage.json"))
+            .expect("outage copy")
+    });
+    let p = &item.payload;
+    let seller = p["role"] == "provider";
+    let back = item.event_kind == "share_daily_back";
+    let template = &COPY[match (seller, back) {
+        (true, false) => "providerDown",
+        (true, true) => "providerBack",
+        (false, false) => "buyerDown",
+        (false, true) => "buyerBack",
+    }];
+    let share = p["share"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        })
+        .unwrap_or("Share");
+    let reason = p["reason"].as_str().unwrap_or_default();
+    let causes = COPY["seller"].as_array().unwrap();
+    let cause = causes
+        .iter()
+        .find(|c| c["reasons"].as_array().unwrap().iter().any(|r| r == reason))
+        .unwrap_or_else(|| causes.last().unwrap());
+    let minutes = (p["downMs"].as_i64().unwrap_or(0) + 30_000) / 60_000;
+    let localized = |lang: &str| {
+        let zh = lang == "zh";
+        let duration = match (minutes / 60, minutes % 60, zh) {
+            (0, m, true) => format!("{m} 分钟"),
+            (0, m, false) => format!("{m} min"),
+            (h, 0, true) => format!("{h} 小时"),
+            (h, 0, false) => format!("{h} h"),
+            (h, m, true) => format!("{h} 小时 {m} 分"),
+            (h, m, false) => format!("{h} h {m} min"),
+        };
+        let label = if seller {
+            cause[lang][0].as_str().unwrap()
+        } else {
+            COPY["buyer"][reason][lang]
+                .as_str()
+                .unwrap_or_else(|| COPY["buyer"]["account"][lang].as_str().unwrap())
+        };
+        let mut action = cause[lang][1]
+            .as_str()
+            .unwrap_or_else(|| listing_copy(&json!({"reason": cause["listing"]}), lang))
+            .to_owned();
+        if let Some(at) = p["outageResetMs"]
+            .as_i64()
+            .and_then(DateTime::from_timestamp_millis)
+        {
+            action.push_str(
+                &at.format(if zh {
+                    "预计 %m-%d %H:%M UTC 重置。"
+                } else {
+                    " Expected reset: %b %d %H:%M UTC."
+                })
+                .to_string(),
+            );
+        }
+        let fill = |index: usize| {
+            template[lang][index]
+                .as_str()
+                .unwrap()
+                .replace("{share}", share)
+                .replace(
+                    "{count}",
+                    &p["affectedBuyers"].as_u64().unwrap_or(0).to_string(),
+                )
+                .replace("{duration}", &duration)
+                .replace("{reason}", label)
+                .replace("{action}", &action)
+        };
+        (fill(0), fill(1))
+    };
+    let (title, body) = localized("en");
+    let (zh_title, zh_body) = localized("zh");
+    (
+        format!("{zh_title} / {title}"),
+        format!("{zh_body}\n\n{body}"),
+    )
+}
+
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
+    if matches!(
+        item.event_kind.as_str(),
+        "share_daily_down" | "share_daily_back"
+    ) {
+        let (title, body) = outage_copy(item);
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        return (title.clone(), format!("{title}\n{body}\n\n{link}"));
+    }
     let entry = kind(&item.event_kind);
     let subject_en = entry.map_or("Wallet update", |entry| entry.subject_en);
     let subject_zh = entry.map_or("钱包通知", |entry| entry.subject_zh);

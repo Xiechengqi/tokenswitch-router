@@ -12,6 +12,7 @@ import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
+import { outageMessage } from "@/components/market/daily/messages";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 
@@ -212,6 +213,7 @@ export function NotificationsBell() {
         <ul ref={listRef} className="max-h-[min(24rem,calc(100vh-8rem))] divide-y divide-border overflow-y-auto overscroll-contain">
           {items.map((item) => {
             const amount = payloadAmount(item.payload);
+            const outage = outageMessage(item.eventKind, item.payload, alertWords);
             const alertCopy = item.category === "system" ? systemAlertCopy(item.payload, locale) : null;
             const retired = item.payload.reason === "rule_replaced";
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
@@ -219,7 +221,7 @@ export function NotificationsBell() {
               <div className="min-w-0 flex-1">
                 <p className="mb-0.5 text-[11px] text-muted-foreground">{t(`notificationCenter.category.${item.category}`)}</p>
                 <p className={cn("break-words", !item.readAt && "font-semibold")}>
-                  {alertCopy?.title || t(notificationKindKey(item.eventKind), {
+                  {outage?.title || alertCopy?.title || t(notificationKindKey(item.eventKind), {
                     services: typeof item.payload.services === "string" ? item.payload.services : "",
                   })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
@@ -240,7 +242,8 @@ export function NotificationsBell() {
                 {item.objectKind === "token_balance" && typeof item.payload.availableUnits === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">{formatWalletUnits(item.payload.availableUnits as string)}</p>
                 ) : null}
-                {item.objectKind === "share_daily" && typeof item.payload.share === "string" ? (
+                {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
+                : item.objectKind === "share_daily" && typeof item.payload.share === "string" ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {item.payload.share}
                     {typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}

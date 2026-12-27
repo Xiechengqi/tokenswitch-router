@@ -15,10 +15,11 @@ enum Job {
     Price,
     Turn,
     Resume,
+    Outage,
     Exit,
     Settle,
 }
-const JOBS: [Job; 11] = [
+const JOBS: [Job; 12] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
@@ -28,6 +29,7 @@ const JOBS: [Job; 11] = [
     Job::Price,
     Job::Turn,
     Job::Resume,
+    Job::Outage,
     Job::Exit,
     Job::Settle,
 ];
@@ -72,6 +74,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
             "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 LIMIT 500",
             ts,
         ),
+        Job::Outage => outage_notices::due(c, ts),
         // Only Shares with recent trouble, a notice to take back, or a renter
         // who may leave for other reasons as well.
         Job::Exit => ids(
@@ -109,6 +112,7 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
         Job::Price => renewal::lock_price(c, id, ts),
         Job::Turn => renewal::turn(c, id, ts),
         Job::Resume => renewal::resume(c, id, ts),
+        Job::Outage => outage_notices::sweep(c, id, ts),
         Job::Exit => outage::notice(c, id, ts),
         Job::Settle => settle::lot_days(c, id, ts),
     }

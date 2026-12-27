@@ -147,6 +147,51 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn daily_outages_explain_both_sides_in_both_channels() {
+    for (role, link) in [
+        ("provider", "/share-market/?view=selling&focus=sh%2F1"),
+        ("buyer", "/share-market/?view=mine&daily=sub%2F1"),
+    ] {
+        for name in ["share_daily_down", "share_daily_back"] {
+            let notice = item(
+                name,
+                json!({
+                    "share":"studio-pro","role":role,"shareId":"sh/1","subscriptionId":"sub/1",
+                    "reason":"authentication_failed","affectedBuyers":4,"downMs":7_800_000,
+                    "account":"secret@example.org","href":"https://evil.test"
+                }),
+            );
+            assert!(!kind(name).unwrap().mandatory);
+            assert_eq!(purpose(&notice), Some("share_daily_outage_notice"));
+            let (_, html, mail) = render_email(&notice, "https://router.example");
+            let (_, telegram) = render(&notice, "https://router.example");
+            for text in [&mail, &telegram] {
+                assert!(text.contains(link) && text.contains("studio-pro"));
+                if name == "share_daily_back" {
+                    assert!(text.contains("2 小时 10 分") && text.contains("2 h 10 min"));
+                } else if role == "provider" {
+                    assert!(
+                        text.contains("4 位买家")
+                            && text.contains("重新登录")
+                            && text.contains("Sign in again")
+                    );
+                } else {
+                    assert!(text.contains("按时长自动退款") && text.contains("Token Market"));
+                    assert!(!text.contains("重新登录"));
+                }
+            }
+            for text in [&mail, &telegram, &html] {
+                assert!(
+                    !text.contains("secret@example.org")
+                        && !text.contains("authentication_failed")
+                        && !text.contains("evil.test")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn listing_notices_are_optional_and_only_link_to_the_sellers_share() {
     for (kind_name, reason) in [
         ("token_listing_stopped", "usage_rejected"),
@@ -260,7 +305,7 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
 }
 
 #[test]
-fn every_financial_email_is_english_and_uses_the_shared_layout() {
+fn financial_receipts_stay_english_and_only_share_outage_alerts_are_bilingual() {
     for kind in KINDS {
         let item = item(
             kind.kind,
@@ -271,7 +316,8 @@ fn every_financial_email_is_english_and_uses_the_shared_layout() {
         );
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            assert!(output.is_ascii(), "{}", kind.kind);
+            let bilingual = matches!(kind.kind, "share_daily_down" | "share_daily_back");
+            assert_eq!(output.is_ascii(), !bilingual, "{}", kind.kind);
             for secret in [
                 "内部原始状态",
                 "中文私密备注",

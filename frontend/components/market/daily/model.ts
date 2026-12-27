@@ -129,6 +129,8 @@ export type Subscription = Offered & {
   } | null;
   expansion: { availableDailyUsd: number; rateMilli: number; days: number } | null;
   outage: boolean;
+  outageReason?: "account" | "quota" | "offline" | null;
+  outageSinceMs?: number | null;
   exit: { allowed: boolean; reason: "outage" | "private_use" | "downgraded" | null; continuousMs: number; weekMs: number; requiredMs: number } | null;
   trialEndsMs: number | null;
   endReason: string | null;
@@ -188,6 +190,10 @@ export type Offer = Offered &
     capacity: Capacity | null;
     uptimeMilli: number | null;
     outage: boolean;
+    outageReason?: string | null;
+    outageSinceMs?: number | null;
+    outageResetMs?: number | null;
+    affectedBuyers?: number;
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
@@ -444,6 +450,9 @@ export function planName(offered: Pick<Offered, "providerIdentity" | "subscripti
     .map((word) => (/^\d/.test(word) ? word : word[0].toUpperCase() + word.slice(1)));
   return words.length > 1 ? words.join(" ") : `${familyName(offered)} ${words[0]}`;
 }
+
+/** What is down right now first, the rest in the order it came. */
+export const downFirst = <T extends { outage: boolean }>(list: T[]) => [...list].sort((a, b) => Number(b.outage) - Number(a.outage));
 
 /** Hours a day was down, from the outages themselves: today is not settled. */
 export function downOn(outages: Detail["outages"], day: number, now: number) {
