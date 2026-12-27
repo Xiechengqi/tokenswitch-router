@@ -249,3 +249,11 @@ test("Alipay displays exact fen and accepts only the order-bound fresh checkout"
     { perpay: null }, { perpay: { review: true, expiresAt } }, { buyerAbandonedAt: expiresAt }, { status: "credited" },
   ]) assert.equal(verifiedPerpayCheckoutUrl({ ...order, ...change }, gateway), null);
 });
+
+test("a checkout's deep link survives as the way back from a top-up", () => {
+  for (const path of [
+    "/share-market/?view=catalog&buy=offer-1&dailyUsd=30&start=now",
+    "/share-market/?view=mine&daily=sub-1&adjust=1",
+    "/client-market/?focus=install-1&rent=1",
+  ]) assert.equal(safeMarketReturnPath(path), path);
+});

@@ -6,6 +6,7 @@ import { Check, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { Dialog } from "@/components/market/token/common";
+import { clearBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
@@ -68,10 +69,16 @@ export function usePayment(quote: Quote | undefined, again: () => void) {
     changed,
   };
 }
-export function TopUp({ quote, purpose, onFunded }: { quote: Quote; purpose: string; onFunded: () => void }) {
+export function TopUp({ quote, purpose, onFunded, returnPath, errandLabel }: {
+  quote: Quote;
+  purpose: string;
+  onFunded: () => void;
+  returnPath?: string | null;
+  errandLabel?: string;
+}) {
   const needed = BigInt(quote.funding.availableUnits) + BigInt(quote.funding.shortfallUnits);
   return (
-    <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} suggestedAmount={suggestedTopupAmount(quote.funding.shortfallUnits)} idPrefix="daily-topup" onFunded={onFunded} />
+    <InPlaceTopup active purpose={purpose} requiredUnits={needed.toString()} suggestedAmount={suggestedTopupAmount(quote.funding.shortfallUnits)} idPrefix="daily-topup" returnPath={returnPath} errandLabel={errandLabel} onFunded={onFunded} />
   );
 }
 /** `refund` arrives with the order, so it is not part of the balance yet. */
@@ -92,14 +99,14 @@ export function Balance({ quote, amount, refund = 0n }: { quote?: Quote; amount:
   );
 }
 
-export function Buy({ item, wanted, close, done }: { item: Item; wanted: number; close: () => void; done: (id: string) => void }) {
+export function Buy({ item, wanted, initialStart, close, done }: { item: Item; wanted: number; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
   const options = choices(item);
   const [amount, setAmount] = React.useState(() => nearest(options, wanted) ?? wanted);
   const left = nextReset(now) - now;
-  const [today, setToday] = React.useState(left > 6 * HOUR);
+  const [today, setToday] = React.useState(initialStart ? initialStart === "now" : left > 6 * HOUR);
   const { quote, error, again } = useQuote(options.length ? "quotes" : null, { offerId: item.id, dailyUsd: amount, start: today ? "now" : "next" });
   const pay = usePayment(quote, again);
   const task = useTask();
@@ -109,12 +116,18 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
   const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
   const rate = quote?.rateMilli ?? item.rateMilli;
   const title = item.whole ? w(`整租 ${planName(item)}`, `Rent the whole ${planName(item)}`) : w(`购买 ${planName(item)}`, `Buy ${planName(item)}`);
+  const { session } = useAuth();
+  const offerPath = `/share-market/?view=catalog&buy=${encodeURIComponent(item.id)}&`;
+  const returnPath = `${offerPath}dailyUsd=${amount}&start=${today ? "now" : "next"}`;
+  const errandLabel = item.whole
+    ? w(`整租 ${planName(item)}`, `Whole ${planName(item)}`)
+    : w(`${planName(item)} 每天 $${amount}`, `${planName(item)}, $${amount}/day`);
 
   if (ordered) return <Progress id={ordered} amount={total} close={() => done(ordered)} />;
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className={FOOTER} onPress={pay.closeTopup}>{w("返回订单", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`这笔订单还差 ${charge(pay.short)}`, `This order is ${charge(pay.short)} short`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`这笔订单还差 ${charge(pay.short)}`, `This order is ${charge(pay.short)} short`)} returnPath={returnPath} errandLabel={errandLabel} onFunded={pay.funded} />
       </Dialog>
     );
   const order = () =>
@@ -124,6 +137,7 @@ export function Buy({ item, wanted, close, done }: { item: Item; wanted: number;
       try {
         const made = await daily<Subscription>("subscriptions", "POST", { quoteId: quote.id, requestKey: requestKey.current.key });
         pay.changed();
+        if (session?.user?.id) clearBalanceErrand(session.user.id, offerPath);
         setOrdered(made.id);
       } catch (reason) {
         again();

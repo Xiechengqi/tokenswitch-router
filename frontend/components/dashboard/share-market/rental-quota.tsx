@@ -213,6 +213,7 @@ function ChangeConfirm({ change }: { change: RentalChange }) {
           active
           purpose={`${current.title} ${current.subject}`}
           idPrefix={"quota-" + current.key}
+          returnPath="/share-market/?view=mine"
           requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
           suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
           onBusyChange={change.setCharging}

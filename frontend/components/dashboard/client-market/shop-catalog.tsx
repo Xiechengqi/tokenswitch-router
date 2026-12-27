@@ -164,6 +164,18 @@ export function ShopCatalog({
   ) : null;
   React.useEffect(() => setPage(1), [continent, country, query, rentableOnly, serviceFilter, sort]);
   React.useEffect(() => setSelectedId(focusId), [focusId]);
+  // `rent=1` comes from an order that waited for balance: reopen that rental once.
+  const reopen = searchParams.get("rent") === "1" && authenticated && selected?.installationId === focusId ? selected : null;
+  React.useEffect(() => {
+    if (!reopen) return;
+    // The rental dialog alone: with `focus` left in, the details drawer opens over it.
+    updateSearch((params) => {
+      params.delete("rent");
+      params.delete("focus");
+    });
+    setSelectedId(null);
+    onRent(reopen);
+  }, [reopen]);
 
   const selectCountry = (code: string) => {
     const next = parseCountry(code);
@@ -309,7 +321,7 @@ export function ShopCatalog({
         </section>
       )}
       <ClientDetailDrawer
-        listing={selected}
+        listing={reopen ? null : selected}
         authenticated={authenticated}
         busy={busy}
         onClose={closeDetails}

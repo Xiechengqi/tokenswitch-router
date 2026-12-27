@@ -18,6 +18,7 @@ import { MarketBuyerDisputesList } from "@/components/dashboard/market-buyer-dis
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { UnderlineTabs } from "@/components/common/underline-tabs";
 import { useVoucherView } from "@/components/dashboard/voucher-market/voucher-controls";
+import { BalanceErrandRow, useBalanceErrandState } from "@/components/market/balance-errand-row";
 import { WALLET_PRIMARY_BUTTON } from "@/components/market/wallet-primitives";
 import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-topup-form";
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
@@ -29,10 +30,11 @@ import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions
 import { useWalletData } from "@/components/wallet/use-wallet-data";
 import { ApiError } from "@/lib/api";
 import { voucherMarketHref, WALLET_ACTIONS_ID } from "@/lib/dashboard-nav";
+import { saveBalanceErrand } from "@/lib/balance-errand";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/lib/market-vouchers";
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
-import { safeMarketReturnPath } from "@/lib/market-wallet-money";
+import { parseUsdMinor, safeMarketReturnPath } from "@/lib/market-wallet-money";
 
 export { WalletActionButton } from "@/components/market/wallet-topup-form";
 
@@ -89,6 +91,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   const isOwner = session?.canManageFinance === true;
   const data = useWalletData(actorId, initialWallet, rememberKey);
   const { wallet } = data;
+  const errandState = useBalanceErrandState(wallet.availableUnits);
 
   const linkedTask = params.get("task");
   const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
@@ -165,6 +168,15 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
     return () => { active = false; if (timer) clearTimeout(timer); };
   }, [returnedTopupId]);
 
+  const rememberVoucherErrand = () => {
+    const minor = suggestedAmount ? parseUsdMinor(suggestedAmount) : null;
+    if (!actorId || !returnPath || minor === null || minor <= 0) return;
+    saveBalanceErrand(actorId, {
+      requiredUnits: (BigInt(wallet.availableUnits) + BigInt(minor) * 86_400n).toString(),
+      returnPath,
+      label: t("balanceErrand.orderLabel"),
+    });
+  };
   const refresh = () => {
     setRefreshError("");
     void reload().catch(() => setRefreshError(t("walletPage.refreshFailed")));
@@ -203,7 +215,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
         )}
       />
 
-      {showReturned || returnPath ? (
+      {showReturned || returnPath || errandState.errand ? (
         <div role="status" aria-live="polite" className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
           {showReturned ? (
             <span className="flex items-center gap-2">
@@ -211,7 +223,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               {t(`walletPage.topupState.${returnedState}`)}
             </span>
           ) : <span />}
-          {returnPath ? (
+          {errandState.errand ? (
+            <BalanceErrandRow state={errandState} framed={false} />
+          ) : returnPath ? (
             <Link href={returnPath} className="inline-flex min-h-11 items-center whitespace-nowrap font-medium text-accent underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
               {t(credited ? "walletPage.returnedToMarket" : "walletPage.returnWhilePending")}<ArrowUpRight className="ml-1 size-4" aria-hidden="true" />
             </Link>
@@ -251,12 +265,13 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               onBusyChange={setFormBusy}
               onOrderCreated={data.replaceTopup}
               onReload={reload}
+              onNavigate={rememberVoucherErrand}
               voucherLink={false}
             />
             <WalletUsageNote onNavigate={() => { setTab("sell"); focusActions(); }} />
           </div>
           <div {...panel("redeem")}>
-            {actorId ? <WalletVoucherRedeem actor={actorId} embedded /> : null}
+            {actorId ? <WalletVoucherRedeem actor={actorId} embedded onNavigate={rememberVoucherErrand} /> : null}
           </div>
           <div {...panel("send")}>
             {prefill ? (

@@ -9,6 +9,7 @@ import {
   type Card,
   type Listing,
 } from "@/lib/market-vouchers";
+import type { VoucherErrandCoverage } from "@/lib/market-voucher-errand";
 import { cn } from "@/lib/utils";
 import { useStatus, useVText } from "./voucher-controls";
 
@@ -113,11 +114,13 @@ export function VoucherListingCard({
   listing,
   authed,
   busy,
+  coverage,
   onBuy,
 }: {
   listing: Listing;
   authed: boolean;
   busy: boolean;
+  coverage?: VoucherErrandCoverage;
   onBuy: () => void;
 }) {
   const t = useVText();
@@ -177,6 +180,19 @@ export function VoucherListingCard({
                 {t("Per $1 of balance", "每 $1 余额")}{" "}
                 <span className="whitespace-nowrap tabular-nums">{perDollar}</span>
               </p>
+              {coverage ? (
+                <p className="voucher-muted mt-0.5 text-xs">
+                  {coverage.covers && coverage.totalMinor !== null
+                    ? t(
+                        `${coverage.neededQuantity} ${coverage.neededQuantity === 1 ? "card covers" : "cards cover"} it for ${money(coverage.totalMinor, currency)}`,
+                        `买 ${coverage.neededQuantity} 张够用，付 ${money(coverage.totalMinor, currency)}`,
+                      )
+                    : t(
+                        `Not enough: up to ${money(coverage.upToMinor)} here`,
+                        `不够用，这里最多买 ${money(coverage.upToMinor)}`,
+                      )}
+                </p>
+              ) : null}
             </div>
           </div>
           <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-2">

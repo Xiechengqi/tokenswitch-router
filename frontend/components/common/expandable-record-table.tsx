@@ -162,7 +162,7 @@ export function ExpandableRecordTable<T>({
                   ))}
                   <td className="px-1 py-1.5 text-right">
                     <Button
-                      size="sm" variant="ghost" isIconOnly className="min-h-11 min-w-11 focus-visible:outline-offset-[-2px]"
+                      size="sm" variant="ghost" isIconOnly className="min-h-11 min-w-11 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-0"
                       data-record-expand
                       aria-label={t(open ? "recordTable.collapse" : "recordTable.expand", { name: label })}
                       aria-expanded={open} aria-controls={open ? detailId : undefined}

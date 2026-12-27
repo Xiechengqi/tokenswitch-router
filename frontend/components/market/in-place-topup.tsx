@@ -12,6 +12,7 @@ import { Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WalletTopupForm } from "@/components/market/wallet-topup-form";
+import { saveBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged, subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
 import {
   getMarketWallet,
@@ -107,6 +108,8 @@ export function InPlaceTopup({
   requiredUnits,
   suggestedAmount,
   idPrefix = "in-place-topup",
+  returnPath: errandReturnPath,
+  errandLabel,
   onBusyChange,
   onFunded,
 }: {
@@ -117,6 +120,10 @@ export function InPlaceTopup({
   /** Dollars with two decimals; already clamped to the top-up range. */
   suggestedAmount: string | null;
   idPrefix?: string;
+  /** Canonical deep link back to this checkout, after transient URL parameters are gone. */
+  returnPath?: string | null;
+  /** Short plain-text name of the thing being bought. Defaults to the purpose line. */
+  errandLabel?: string;
   onBusyChange?: (busy: boolean) => void;
   onFunded: (wallet: MarketWallet) => void;
 }) {
@@ -129,8 +136,9 @@ export function InPlaceTopup({
   onFundedRef.current = onFunded;
 
   React.useEffect(() => {
-    if (active) setReturnPath(safeMarketReturnPath(`${window.location.pathname}${window.location.search}`));
-  }, [active]);
+    const explicit = safeMarketReturnPath(errandReturnPath ?? null);
+    if (active) setReturnPath(explicit ?? safeMarketReturnPath(`${window.location.pathname}${window.location.search}`));
+  }, [active, errandReturnPath]);
 
   React.useEffect(() => {
     if (!active || !current || funded.current) return;
@@ -141,6 +149,13 @@ export function InPlaceTopup({
   }, [active, current, requiredUnits]);
 
   const missing = current ? BigInt(requiredUnits) - BigInt(current.wallet.availableUnits) : null;
+  const rememberErrand = React.useCallback(() => {
+    if (actor && returnPath) saveBalanceErrand(actor, {
+      requiredUnits,
+      returnPath,
+      label: errandLabel ?? purpose,
+    });
+  }, [actor, returnPath, requiredUnits, errandLabel, purpose]);
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -173,6 +188,7 @@ export function InPlaceTopup({
           onBusyChange={onBusyChange}
           onOrderCreated={(order) => { setOrdered(true); addOrder(order); }}
           onReload={reload}
+          onNavigate={rememberErrand}
         />
       ) : !error ? (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">

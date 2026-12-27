@@ -13,6 +13,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { ApiError } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
+import { clearBalanceErrand } from "@/lib/balance-errand";
 import { trialHours } from "@/lib/client-checkout";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { updateShareAfterTrial } from "@/lib/market-wallet-api";
@@ -74,6 +75,7 @@ export function ClientAfterTrialDialog({
     setNotice("");
     try {
       await updateShareAfterTrial(contractId, to, to === "continue" ? "end" : "continue");
+      if (session?.user?.id) clearBalanceErrand(session.user.id, "/client-market/?view=catalog&scope=mine");
       if (!current()) return;
       if (session?.user?.id) notifyMarketBalanceChanged(session.user.id);
       onClose();
@@ -113,6 +115,7 @@ export function ClientAfterTrialDialog({
                 requiredUnits={(BigInt(funding.availableUnits) + BigInt(funding.shortfallUnits)).toString()}
                 suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
                 idPrefix="client-after-trial-topup"
+                returnPath="/client-market/?view=catalog&scope=mine"
                 onBusyChange={setTopupBusy}
                 onFunded={() => {
                   setFunding(null);

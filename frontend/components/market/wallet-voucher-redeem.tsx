@@ -20,8 +20,9 @@ import {
 } from "@/components/dashboard/voucher-market/voucher-code-field";
 import { voucherMarketHref } from "@/lib/dashboard-nav";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
+import { redeemVoucherCardsQuietly } from "@/components/dashboard/voucher-market/voucher-redeem";
 import {
-  faceLabel, money, voucherRead, VOUCHER_CODES_PER_SUBMIT as MAX_CODES,
+  faceLabel, money, VOUCHER_CODES_PER_SUBMIT as MAX_CODES,
   type Card, type VoucherCardPage, type VoucherCardSummary,
 } from "@/lib/market-vouchers";
 
@@ -71,26 +72,17 @@ export function WalletVoucherRedeem({ actor, disabled = false, onBusyChange, emb
     setHeldResult(null);
     codeRun.reset();
     work.setError("");
-    const rounds = Math.ceil(row.held / 50) + 1;
     setProgress({ done: 0, count: row.held });
     let cards = 0;
     let minor = 0;
     try {
-      for (let round = 0; round < rounds; round++) {
-        const page = await voucherRead<VoucherCardPage>("cards", { state: "held", face: String(row.faceMinor), before: "" });
-        const ids = page.items
-          .filter((card) => card.state === "held" && !card.frozen && !card.handedOffAt && !card.handoffReviewAt)
-          .map((card) => card.id);
-        if (!ids.length) break;
-        const receipt = await work.run({ action: "redeemCards", cardIds: ids }, undefined, { success: "", quiet: true });
-        if (!receipt) break;
-        const redeemed = receipt.quantity ?? ids.length;
-        // A round that redeems nothing would only repeat itself.
-        if (!redeemed) break;
-        cards += redeemed;
-        minor += receipt.creditedMinor ?? 0;
-        setProgress({ done: cards, count: row.held });
-      }
+      const result = await redeemVoucherCardsQuietly({
+        query: { face: String(row.faceMinor) },
+        run: work.run,
+        onProgress: (done) => setProgress({ done, count: row.held }),
+      });
+      cards = result.cards;
+      minor = result.minor;
     } catch (e) {
       work.setError(e instanceof Error ? e.message : String(e));
     }

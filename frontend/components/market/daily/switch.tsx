@@ -3,7 +3,9 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
 import { Dialog, Empty } from "@/components/market/token/common";
+import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, Progress, TopUp, usePayment, useQuote } from "./checkout";
 import { daily, Discount, Facts, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
@@ -25,6 +27,8 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   const requestKey = React.useRef({ quote: "", key: "" });
   const { whole } = from;
   const title = w("换一个 Share", "Switch to another Share");
+  const { session } = useAuth();
+  const returnPath = `/share-market/?view=mine&daily=${encodeURIComponent(from.id)}`;
   const total = quote ? BigInt(quote.amountUnits) : chosen ? cost(amount, chosen.rateMilli) : 0n;
   const refund = BigInt(quote?.refundUnits ?? 0);
   const due = total - refund;
@@ -33,7 +37,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className={FOOTER} onPress={pay.closeTopup}>{w("返回订单", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`算上退款还差 ${charge(pay.short)}`, `Still ${charge(pay.short)} short after the refund`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`算上退款还差 ${charge(pay.short)}`, `Still ${charge(pay.short)} short after the refund`)} returnPath={returnPath} errandLabel={w(`把 ${planName(from)} 换成新的 Share`, `Switching ${planName(from)}`)} onFunded={pay.funded} />
       </Dialog>
     );
   const order = () =>
@@ -43,6 +47,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       try {
         const made = await daily<Subscription>(`me/subscriptions/${from.id}/switch`, "POST", { quoteId: quote.id, requestKey: requestKey.current.key });
         pay.changed();
+        if (session?.user?.id) clearBalanceErrand(session.user.id, returnPath);
         setOrdered(made.id);
       } catch (reason) {
         again();

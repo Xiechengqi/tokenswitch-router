@@ -6,10 +6,11 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { ApiError, createMarketAccessRequest } from "@/lib/api";
+import { clearBalanceErrand } from "@/lib/balance-errand";
 import { readAuthState } from "@/lib/auth";
 import { trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
-import { formatWalletUnits, suggestedTopupAmount } from "@/lib/market-wallet-money";
+import { formatUnitsCentsDown, formatUnitsCentsUp, suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { validPaidWalletQuoteFunding } from "@/lib/market-wallet-quote";
 import {
   clientDisplayName,
@@ -144,6 +145,7 @@ export function useClientCheckout({
   const fundingValid = !paid || validPaidWalletQuoteFunding(funding, quote.terms.cyclePriceMinor);
   const shortfall = paid && !trialOnly && fundingValid && funding?.shortfallUnits !== "0";
   const funded = !paid || trialOnly || (fundingValid && funding?.shortfallUnits === "0");
+  const returnPath = selected ? `/client-market/?focus=${encodeURIComponent(selected.installationId)}&rent=1` : null;
 
   const reset = () => {
     quoteRequest.current?.abort();
@@ -241,6 +243,7 @@ export function useClientCheckout({
     void run((isCurrent) => requote(listing, false, isCurrent));
   }
   function receipt({ leaseId, state }: Receipt) {
+    if (session?.user?.id && returnPath) clearBalanceErrand(session.user.id, returnPath);
     remember(null);
     reset();
     onReceipt(leaseId, state);
@@ -369,10 +372,12 @@ export function useClientCheckout({
             ) : topupOpen && quoteReady && funding && selected && fundingValid ? (
               <InPlaceTopup
                 active
-                purpose={t("marketWallet.shortfall", { amount: formatWalletUnits(funding.shortfallUnits, "$", locale) })}
+                purpose={t("marketWallet.shortfall", { amount: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 requiredUnits={(BigInt(funding.requiredUnits) + BigInt(funding.committedUnits)).toString()}
                 suggestedAmount={suggestedTopupAmount(funding.shortfallUnits)}
                 idPrefix="client-rent-topup"
+                returnPath={returnPath}
+                errandLabel={selected ? clientDisplayName(selected) : undefined}
                 onBusyChange={setTopupBusy}
                 onFunded={() =>
                   void run(async (isCurrent) => {
@@ -473,8 +478,8 @@ export function useClientCheckout({
                 {paid && !trialOnly && fundingValid && funding ? (
                   <p className={cn("text-xs leading-5 tabular-nums", shortfall ? "font-medium text-destructive" : "text-muted-foreground")} aria-live="polite">
                     {shortfall
-                      ? t("clientMarket.checkout.fundingShort", { balance: formatWalletUnits(funding.availableUnits, "$", locale), missing: formatWalletUnits(funding.shortfallUnits, "$", locale) })
-                      : t("clientMarket.checkout.fundingOk", { balance: formatWalletUnits(funding.availableUnits, "$", locale) })}
+                      ? t("clientMarket.checkout.fundingShort", { balance: formatUnitsCentsDown(funding.availableUnits, "$", locale), missing: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })
+                      : t("clientMarket.checkout.fundingOk", { balance: formatUnitsCentsDown(funding.availableUnits, "$", locale) })}
                   </p>
                 ) : null}
                 {paid && !trialOnly && !fundingValid ? <p role="alert" className="text-destructive">{t("marketWallet.shortcutUnavailable")}</p> : null}
@@ -518,22 +523,22 @@ export function useClientCheckout({
                         <dl className="grid gap-1.5 tabular-nums">
                           <div className="flex justify-between gap-3">
                             <dt>{t("clientMarket.shop.firstPeriod")}</dt>
-                            <dd>{formatWalletUnits(funding.requiredUnits, "$", locale)}</dd>
+                            <dd>{formatUnitsCentsUp(funding.requiredUnits, "$", locale)}</dd>
                           </div>
                           <div className="flex justify-between gap-3">
                             <dt>{t("marketWallet.available")}</dt>
-                            <dd>{formatWalletUnits(funding.availableUnits, "$", locale)}</dd>
+                            <dd>{formatUnitsCentsDown(funding.availableUnits, "$", locale)}</dd>
                           </div>
                           {funding.committedUnits !== "0" ? (
                             <div className="flex justify-between gap-3">
                               <dt>{t("clientMarket.shop.otherPayments")}</dt>
-                              <dd>{formatWalletUnits(funding.committedUnits, "$", locale)}</dd>
+                              <dd>{formatUnitsCentsUp(funding.committedUnits, "$", locale)}</dd>
                             </div>
                           ) : null}
                           {!trialOnly && funding.shortfallUnits !== "0" ? (
                             <div className="flex justify-between gap-3 font-semibold text-foreground">
                               <dt>{t("clientMarket.shop.balanceGap")}</dt>
-                              <dd>{formatWalletUnits(funding.shortfallUnits, "$", locale)}</dd>
+                              <dd>{formatUnitsCentsUp(funding.shortfallUnits, "$", locale)}</dd>
                             </div>
                           ) : null}
                         </dl>

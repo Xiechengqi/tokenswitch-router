@@ -12,9 +12,9 @@ import { isHistorySubscription } from "@/components/dashboard/share-market/subsc
 import { useDaily, useWords } from "./common";
 import { Buy, Trial } from "./checkout";
 import { Manage } from "./manage";
-import { WHOLE, type Catalog, type Item, type Pools, type RenewalSummary, type Subscription } from "./model";
+import { refusal, WHOLE, type Catalog, type Item, type Pools, type RenewalSummary, type Subscription } from "./model";
 import { Groups } from "./pools";
-import { viewOf, type View } from "./route";
+import { buyDeepLinkOf, viewOf, type View } from "./route";
 import { Selling } from "./selling";
 import { Shop } from "./shop";
 import { Subscriptions } from "./subscriptions";
@@ -23,7 +23,7 @@ export type CatalogState = { data?: Catalog; loading: boolean; error?: string; r
 
 export function DailyMarket({ catalog, params }: { catalog: CatalogState; params: URLSearchParams }) {
   const w = useWords();
-  const { session } = useAuth();
+  const { session, loading: authLoading } = useAuth();
   const authed = !!session?.authenticated;
   const owner = authed && !!session?.isAdmin;
   const selling = !!catalog.data?.policy.salesEnabled;
@@ -40,6 +40,23 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [linkedFamily, setLinkedFamily] = React.useState(() => params.get("family") ?? "");
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
+  const [buyLinkFailed, setBuyLinkFailed] = React.useState(false);
+  const [buyLink, setBuyLink] = React.useState(() => buyDeepLinkOf(params));
+  const [buyStart, setBuyStart] = React.useState<"now" | "next">();
+  const openBuy = React.useCallback((item: Item, start?: "now" | "next") => {
+    setBuyLinkFailed(false);
+    setBuyStart(start);
+    buy(item);
+  }, []);
+  // `buy`/`start` are consumed once they have selected the checkout; a reload
+  // must not order again, and the buyer still has to press Pay.
+  React.useEffect(() => {
+    if (!buyLink) return;
+    replaceCurrentSearch((query) => {
+      query.delete("buy");
+      query.delete("start");
+    });
+  }, [buyLink]);
   const [focus, setFocus] = React.useState(params.get("daily") ?? "");
   const [adjustTarget, setAdjustTarget] = React.useState(() => (params.get("adjust") === "1" ? params.get("daily") ?? "" : ""));
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
@@ -62,6 +79,21 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   if (owner) items.push({ id: "manage", label: w("管理", "Manage"), ariaLabel: w("管理", "Manage") });
   const [requested, setView] = React.useState<View>(() => viewOf(params));
   const view = items.find((item) => item.id === requested)?.id ?? "catalog";
+  React.useEffect(() => {
+    const linked = buyDeepLinkOf(params);
+    if (linked) setBuyLink(linked);
+  }, [params]);
+  React.useEffect(() => {
+    if (!buyLink || buying || trying || !catalog.data || view !== "catalog" || authLoading || !authed) return;
+    const item = catalog.data.items.find((found) => found.id === buyLink.offerId);
+    const amount = item?.whole ? WHOLE : buyLink.dailyUsd;
+    if (item && !item.own && !item.subscriptionId && refusal(item, amount) === null) {
+      want(buyLink.dailyUsd);
+      rentWhole(!!item.whole);
+      openBuy(item, buyLink.start);
+    } else setBuyLinkFailed(true);
+    setBuyLink(null);
+  }, [buyLink, catalog.data, buying, trying, authed, authLoading, view, openBuy]);
   // A notification opened while the page is up only changes the address.
   const address = params.toString();
   React.useEffect(() => {
@@ -126,6 +158,12 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         </Alert>
       ) : null}
       {view === "catalog" ? (
+        <>
+        {buyLinkFailed ? (
+          <p role="status" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700">
+            {w("这个挂售现在买不了，下面是同额度的其他选择。", "That offer can't be bought right now. Here are others for the same amount.")}
+          </p>
+        ) : null}
         <Shop
           data={catalog.data}
           loading={catalog.loading}
@@ -137,10 +175,11 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           linkedFamily={linkedFamily}
           want={(daily) => { rentWhole(false); want(daily); }}
           rentWhole={() => rentWhole(true)}
-          buy={buy}
+          buy={(item) => openBuy(item)}
           tryOut={tryOut}
           openMine={(id) => show("mine", id)}
         />
+        </>
       ) : view === "pools" ? (
         <Groups
           data={pools.data}
@@ -173,7 +212,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             buy={(offerId) => {
               const item = catalog.data?.items.find((found) => found.id === offerId);
               show("catalog");
-              if (item && item.availableDailyUsd >= item.minDailyUsd) buy(item);
+              if (item && item.availableDailyUsd >= item.minDailyUsd) openBuy(item);
             }}
           />
           {seats.rented ? legacy(shareMarketHref({ workspace: "catalog", seats: true }) + "&scope=mine", w(`你还有 ${seats.rented} 个旧车位在租，按原来的规则用到结束。`, `You still rent ${seats.rented} seats under their old rules.`)) : null}
@@ -193,7 +232,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           {legacy("/share-market/?view=audit", w("旧车位的审计记录在原来的页面。", "The audit trail of seats is on the old page."))}
         </>
       )}
-      {buying ? <Buy key={buying.id} item={buying} wanted={wanted} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
+      {buying ? <Buy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
       {trying && catalog.data ? <Trial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
   );

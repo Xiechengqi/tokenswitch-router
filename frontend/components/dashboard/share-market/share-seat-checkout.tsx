@@ -467,6 +467,7 @@ export function useShareSeatCheckout({
               requiredUnits={requiredUnits}
               suggestedAmount={topupAmount}
               idPrefix="share-rent-topup"
+              returnPath="/share-market/?view=mine"
               onBusyChange={setTopupBusy}
               onFunded={() => void funded()}
             />

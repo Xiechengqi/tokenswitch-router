@@ -6,6 +6,7 @@ import {
   type RecordTableColumn,
 } from "@/components/common/expandable-record-table";
 import { ApiError } from "@/lib/api";
+import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import {
   faceLabel,
   money,
@@ -37,6 +38,7 @@ import {
   useVoucherList,
   type Actions,
 } from "./voucher-controls";
+import { readOrderRedeemable, redeemVoucherCardsQuietly } from "./voucher-redeem";
 
 export { voucherWaiting, type VoucherWaiting };
 
@@ -572,6 +574,29 @@ function OrderView({
         reason: note.trim(),
       });
   };
+  const redeemableOrder = !admin && order?.role === "buyer" && order.state === "delivered";
+  const [orderRedeemable, setOrderRedeemable] = React.useState<{ count: number; minor: number } | null>(null);
+  React.useEffect(() => {
+    setOrderRedeemable(null);
+    if (!redeemableOrder) return;
+    let live = true;
+    void readOrderRedeemable(id)
+      .then((value) => { if (live) setOrderRedeemable(value); })
+      .catch(() => undefined);
+    return () => { live = false; };
+  }, [id, redeemableOrder, work.revision]);
+  const redeemOrder = async () => {
+    if (!orderRedeemable?.count || work.busy) return;
+    try {
+      const result = await redeemVoucherCardsQuietly({ query: { search: id }, run: work.run });
+      if (!result.cards) return;
+      setOrderRedeemable({ count: 0, minor: 0 });
+      work.refresh();
+      if (work.actor) notifyMarketBalanceChanged(work.actor);
+    } catch (cause) {
+      work.setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
   const readError = error ? (
     <div
       role="alert"
@@ -755,14 +780,32 @@ function OrderView({
           </section>
         )}
       {!admin && buyer && order.state === "delivered" && (
-        <Button
-          size="sm"
-          variant="primary"
-          className={cn(actionButton, "justify-self-start")}
-          onPress={() => onInventory?.(id)}
-        >
-          {t("Open this order’s cards", "查看并兑换本单卡密")}
-        </Button>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          {orderRedeemable?.count ? (
+            <>
+              <Button
+                size="sm"
+                variant="primary"
+                className={cn(actionButton, "justify-self-start")}
+                isDisabled={work.busy}
+                onPress={() => void redeemOrder()}
+              >
+                {t(`Redeem all to balance (${money(orderRedeemable.minor)})`, `全部兑换到余额（${money(orderRedeemable.minor)}）`)}
+              </Button>
+              <p className="basis-full text-xs text-slate-500">
+                {t("Redeemed cards can't be resold.", "兑换后不能再转卖。")}
+              </p>
+            </>
+          ) : null}
+          <Button
+            size="sm"
+            variant="outline"
+            className={cn(actionButton, "justify-self-start")}
+            onPress={() => onInventory?.(id)}
+          >
+            {t("Open this order’s cards", "查看本单卡密")}
+          </Button>
+        </div>
       )}
       {(reviewable ||
         late ||

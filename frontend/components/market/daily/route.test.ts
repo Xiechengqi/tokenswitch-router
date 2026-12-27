@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { shareDailyHref, shareMarketHref, shareMarketTenantHref } from "@/lib/dashboard-nav";
-import { isSeatLink, viewOf } from "./route";
+import { buyDeepLinkOf, isSeatLink, viewOf } from "./route";
 
 const at = (href: string) => new URL(href, "https://router.test").searchParams;
 
@@ -26,4 +26,17 @@ test("every link lands on its tab", () => {
   assert.equal(viewOf(at("/share-market/?view=manage")), "manage");
   assert.equal(viewOf(at("/share-market/?view=pools")), "pools");
   assert.equal(viewOf(at("/share-market/?view=unknown")), "catalog");
+});
+
+test("buy deep links parse amount and start exactly", () => {
+  assert.deepEqual(
+    buyDeepLinkOf(at("/share-market/?view=catalog&buy=offer-1&dailyUsd=30&start=next")),
+    { offerId: "offer-1", dailyUsd: 30, start: "next" },
+  );
+  for (const href of [
+    "/share-market/?view=catalog&buy=offer-1&dailyUsd=30&start=later",
+    "/share-market/?view=catalog&buy=offer-1&dailyUsd=30",
+    "/share-market/?view=catalog&buy=../x&dailyUsd=30&start=now",
+    "/share-market/?view=catalog&buy=offer-1&dailyUsd=abc&start=now",
+  ]) assert.equal(buyDeepLinkOf(at(href)), null, href);
 });

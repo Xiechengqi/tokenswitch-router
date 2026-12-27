@@ -200,19 +200,21 @@ export function WalletUsageNote({ busy, onNavigate }: { busy?: boolean; onNaviga
  * way in, so it takes the form's place instead of a dead-end notice.
  * `onNavigate` closes a dialog that outlives the route change.
  */
-export function VoucherBuyPanel({ onNavigate }: { onNavigate?: () => void }) {
+export function VoucherBuyPanel({ amount, onNavigate }: { amount?: string | null; onNavigate?: () => void }) {
   const { t } = useLocaleText();
+  const usd = amount ? `$${amount}` : "";
   return (
     <div className="grid min-w-0 content-start justify-items-start gap-3 rounded-lg border border-slate-300 bg-slate-50 p-4">
       <p className="flex items-center gap-2 text-sm font-semibold text-slate-900">
         <Ticket className="size-4 shrink-0 text-accent" aria-hidden />
         {t("walletVoucher.ctaTitle")}
       </p>
-      <p className="text-sm leading-6 text-slate-600">{t("walletVoucher.ctaBody")}</p>
+      <p className="text-sm leading-6 text-slate-600">{t(amount ? "walletVoucher.ctaShortfall" : "walletVoucher.ctaBody", { amount: usd })}</p>
       <Link href={voucherMarketHref({ view: "shop" })} onClick={onNavigate} className={`${WALLET_PRIMARY_BUTTON} w-full focus-visible:outline-offset-[-2px] sm:w-auto`}>
-        {t("walletVoucher.cta")}
+        {t(amount ? "walletVoucher.ctaAmount" : "walletVoucher.cta", { amount: usd })}
         <ArrowRight className="size-4 transition-transform duration-200 group-hover:translate-x-1 motion-reduce:transition-none" aria-hidden />
       </Link>
+      {amount ? <p className="text-xs leading-5 text-slate-500">{t("walletVoucher.ctaKept")}</p> : null}
     </div>
   );
 }
@@ -751,7 +753,7 @@ export function WalletTopupForm({
     return (
       <div className="grid min-w-0 gap-3">
         {wallet.mode === "shadow" ? <p className="text-sm text-muted-foreground">{t("marketWallet.shadow")}</p> : null}
-        <VoucherBuyPanel onNavigate={onNavigate} />
+        <VoucherBuyPanel amount={returnPath ? suggestedAmount : null} onNavigate={onNavigate} />
       </div>
     );
 

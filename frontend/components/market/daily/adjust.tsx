@@ -2,7 +2,9 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
+import { useAuth } from "@/components/auth/auth-provider";
 import { Dialog } from "@/components/market/token/common";
+import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, TopUp, usePayment, useQuote } from "./checkout";
 import { choice, chosen, daily, discountText, label, other, Stepper, sub, Tag, useClock, useTask, useWords } from "./common";
@@ -31,11 +33,13 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   const extra = quote ? BigInt(quote.amountUnits) : cost(value - current, growRate, days);
   const next = money(cost(value, rate));
   const title = w("调整额度", "Change the quota");
+  const { session } = useAuth();
+  const returnPath = `/share-market/?view=mine&daily=${encodeURIComponent(s.id)}&adjust=1`;
 
   if (pay.topup && quote)
     return (
       <Dialog title={title} close={close} footer={<Button variant="outline" className="min-h-11 px-5" onPress={pay.closeTopup}>{w("返回", "Back")}</Button>}>
-        <TopUp quote={quote} purpose={w(`这次扩容还差 ${charge(pay.short)}`, `Growing is ${charge(pay.short)} short`)} onFunded={pay.funded} />
+        <TopUp quote={quote} purpose={w(`这次扩容还差 ${charge(pay.short)}`, `Growing is ${charge(pay.short)} short`)} returnPath={returnPath} errandLabel={w(`${planName(s)} 扩容`, `More quota on ${planName(s)}`)} onFunded={pay.funded} />
       </Dialog>
     );
 
@@ -47,6 +51,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
           if (requestKey.current.quote !== quote.id) requestKey.current = { quote: quote.id, key: crypto.randomUUID() };
           await daily(`me/subscriptions/${s.id}/expansions`, "POST", { quoteId: quote.id, requestKey: requestKey.current.key });
           pay.changed();
+          if (session?.user?.id) clearBalanceErrand(session.user.id, returnPath);
         } else await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd: value, revision: s.revision });
       } catch (reason) {
         again();

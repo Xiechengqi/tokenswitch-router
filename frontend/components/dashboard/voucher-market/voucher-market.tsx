@@ -450,6 +450,7 @@ function SignedInMarket({
           work={shopWork}
           onOrdered={(id) => choose("mine", { order: id })}
           onSell={() => chooseTab("selling")}
+          buyerAllowance={access?.buyer}
           mine={{
             selected: view === "mine",
             count: waiting.buying,

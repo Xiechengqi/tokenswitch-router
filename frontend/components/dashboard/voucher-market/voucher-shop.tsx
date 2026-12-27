@@ -5,6 +5,7 @@
  * buyer has reserved cards. */
 import * as React from "react";
 import { MarketRefreshButton } from "../market-refresh-button";
+import { BalanceErrandRow, useBalanceErrandState } from "@/components/market/balance-errand-row";
 import { Button, Modal } from "@heroui/react";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
 import {
@@ -22,9 +23,12 @@ import {
   type Listing,
   type PublicVoucherMarket,
   type VoucherBuy,
+  type VoucherBuyerAllowance,
   type VoucherCheckout,
   type VoucherPricing,
 } from "@/lib/market-vouchers";
+import { sortVoucherErrandListings, voucherErrandCoverage, type VoucherErrandCoverage } from "@/lib/market-voucher-errand";
+import { shortfallMinor as walletShortfallMinor } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import {
   actionButton,
@@ -155,6 +159,7 @@ export function VoucherShop({
   onOrdered,
   onSell,
   mine,
+  buyerAllowance,
 }: {
   intro?: React.ReactNode;
   authed: boolean;
@@ -173,6 +178,8 @@ export function VoucherShop({
     onChange: (mine: boolean) => void;
     view: React.ReactNode;
   };
+  /** The account-wide order allowance already read by the market; no extra request. */
+  buyerAllowance?: VoucherBuyerAllowance;
 }) {
   const t = useVText();
   const voucherErrorText = useVoucherErrorText();
@@ -196,7 +203,26 @@ export function VoucherShop({
     work.revision,
     showMine ? 0 : work.pulse,
   );
-  const items = market?.items ?? [];
+  const errandState = useBalanceErrandState();
+  const missingMinor = errandState.errand && !errandState.covered && errandState.missingUnits
+    ? walletShortfallMinor(errandState.missingUnits)
+    : 0;
+  const loadedItems = market?.items ?? [];
+  const coverageMap = React.useMemo(() => {
+    const map = new Map<string, VoucherErrandCoverage>();
+    if (!missingMinor || !market) return map;
+    for (const listing of loadedItems) {
+      if (listing.mine || listing.purchasable === false || listing.priceMinor === null) continue;
+      map.set(listing.id, voucherErrandCoverage(listing, missingMinor, market.pricing, buyerAllowance?.availableMinor));
+    }
+    return map;
+  }, [missingMinor, market, loadedItems, buyerAllowance?.availableMinor]);
+  const items = React.useMemo(
+    () => missingMinor ? sortVoucherErrandListings(loadedItems, (listing) => coverageMap.get(listing.id)) : loadedItems,
+    [missingMinor, loadedItems, coverageMap],
+  );
+  const anyCover = [...coverageMap.values()].some((coverage) => coverage.covers);
+  const splitCovers = !anyCover && [...coverageMap.values()].reduce((sum, coverage) => sum + coverage.upToMinor, 0) >= missingMinor;
   const faces = [0, ...voucherFaces];
 
   const buy = (listing: Listing) => {
@@ -286,6 +312,8 @@ export function VoucherShop({
         <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
       </div>
 
+      <BalanceErrandRow state={errandState} />
+
       {authed && !buying && hasPendingBuy ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
           <span role="status">
@@ -373,6 +401,12 @@ export function VoucherShop({
         </div>
       ) : null}
 
+      {!showMine && missingMinor && splitCovers ? (
+        <p role="status" className="text-sm text-slate-600">
+          {t(`No single listing covers ${money(missingMinor)}. You can split it over several orders.`, `没有一个挂售够 ${money(missingMinor)}，可以分几单买。`)}
+        </p>
+      ) : null}
+
       {!showMine && items.length ? (
         <ul className={VOUCHER_CARD_GRID}>
           {items.map((listing) => (
@@ -381,6 +415,7 @@ export function VoucherShop({
               listing={listing}
               authed={authed}
               busy={work.busy || receiptCheck === "checking"}
+              coverage={coverageMap.get(listing.id)}
               onBuy={() => buy(listing)}
             />
           ))}
@@ -401,6 +436,7 @@ export function VoucherShop({
           listing={buying}
           paymentMinutes={market.paymentMinutes}
           pricing={market.pricing}
+          initialQuantity={coverageMap.get(buying.id)?.neededQuantity}
           work={work}
           onClose={() => setBuying(null)}
           onChanged={() => void load("", true)}
@@ -418,6 +454,7 @@ function VoucherBuyDialog({
   listing: opened,
   paymentMinutes,
   pricing: openedPricing,
+  initialQuantity = 1,
   work,
   onClose,
   onChanged,
@@ -426,6 +463,7 @@ function VoucherBuyDialog({
   listing: Listing;
   paymentMinutes: number;
   pricing: VoucherPricing;
+  initialQuantity?: number;
   work: Actions;
   onClose: () => void;
   /** The listing changed under the buyer; the shop rereads its cards. */
@@ -475,7 +513,10 @@ function VoucherBuyDialog({
   }, [readLimit]);
   const limit = buyQuantityLimit(listing.faceMinor, checkout?.stock ?? listing.stock, checkout);
   const max = limit.max;
-  const [quantity, setN] = React.useState(1);
+  const [quantity, setN] = React.useState(() => Math.max(1, Math.floor(initialQuantity)));
+  React.useEffect(() => {
+    if (checkout) setN((value) => Math.min(value, Math.max(1, max)));
+  }, [checkout, max]);
   const n = Math.min(quantity, Math.max(1, max));
   const gone =
     changed === "gone" || changed === "rate" || changed === "unavailable";
