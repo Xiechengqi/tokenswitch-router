@@ -533,15 +533,15 @@ pub(super) fn view(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
     )
 }
 
-pub(super) fn days(c: &Connection, s: &Sub) -> Result<Vec<Value>> {
+pub(super) fn days(c: &Connection, s: &Sub, seller: bool) -> Result<Vec<Value>> {
     rows(
         c,
-        "SELECT day,renter_picos,counted_picos FROM share_daily_self_use WHERE subscription_id=?1 ORDER BY day DESC LIMIT 120",
+        "SELECT day,renter_picos,counted_picos,renter_requests FROM share_daily_self_use WHERE subscription_id=?1 ORDER BY day DESC LIMIT 120",
         params![s.id],
         |r| {
             Ok(
                 json!({"day": r.get::<_, i64>(0)?, "usedPicos": r.get::<_, String>(1)?, "selfPicos": r.get::<_, String>(2)?,
-                "final": false}),
+                "final": false, "hasRequests": !seller && r.get::<_, i64>(3)? > 0}),
             )
         },
     )

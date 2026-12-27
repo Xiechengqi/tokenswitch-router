@@ -2,13 +2,14 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { KeyRound } from "lucide-react";
+import { ChevronDown, KeyRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { cn } from "@/lib/utils";
 import { ConnectDialog } from "./connect-dialog";
+import { Usage } from "./day-usage";
 import { firstUse } from "./connection";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
@@ -177,6 +178,8 @@ function Meter({ spent, quota, caption }: { spent: number; quota: number; captio
   );
 }
 
+type DaySelection = { day?: number; open: boolean; scroll?: boolean };
+
 function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHandled }: { s: Subscription; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: boolean; adjustHandled?: () => void }) {
   const w = useWords();
   const clock = useClock();
@@ -218,6 +221,10 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   const interrupted = s.outage && !!s.outageReason;
   const downMs = s.outageSinceMs == null ? s.exit?.continuousMs : now - s.outageSinceMs;
   const quota = active && !s.whole && !s.outage ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
+  const today = Math.floor(now / DAY);
+  const [selection, select] = React.useState<DaySelection>();
+  React.useEffect(() => select(undefined), [quota, today, s.periodStartMs]);
+  const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
   const expandable = canExpand(s) && !s.pending;
   React.useEffect(() => {
     if (!autoAdjust) return;
@@ -250,7 +257,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                 : { tone: "ok" as const, text: w("正常", "Working") };
   // What leaving gives back: the days that have not begun. Today is settled
   // on top, for the part that could not be used.
-  const daysLeft = Math.max(0, Math.round((end - (Math.floor(now / DAY) + 1) * DAY) / DAY));
+  const daysLeft = Math.max(0, Math.round((end - (today + 1) * DAY) / DAY));
   return (
     <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
       <CardHeader s={s} changed={refresh}
@@ -278,11 +285,16 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
           tone={quota === "exhausted" ? "danger" : "warn"}
           title={quota === "exhausted" ? w("今日额度已用完，新请求会被拒绝", "Today's quota is used up; new requests are refused") : w("今日额度已用 80% 以上", "Over 80% of today's quota is used")}
           action={
-            s.pending ? null : expandable ? (
-              <Button size="sm" variant="primary" className="h-9" onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
-            ) : (
-              <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
-            )
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {s.pending ? null : expandable ? (
+                <Button size="sm" variant="primary" className="h-9" onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
+              ) : (
+                <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
+              )}
+              <Button size="sm" variant="ghost" className="h-9" onPress={() => select({ day: today, open: true, scroll: true })}>
+                {w("看花在哪了", "See where it went")}
+              </Button>
+            </div>
           }
         >
           {quota === "exhausted"
@@ -395,7 +407,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
               />
             </div>
           </div>
-          {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}
+          {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}
         </div>
       ) : null}
       {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
@@ -434,26 +446,36 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
 }
 
 /** Thirty days: how full each was, when it was down, and what came back. */
-function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => void }) {
+function Calendar({ s, subscription, selected, select, now, changed }: {
+  s: Detail; subscription: Subscription; selected: DaySelection; select: (selection: DaySelection) => void; now: number; changed: () => void;
+}) {
   const w = useWords();
   const clock = useClock();
+  const section = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (selected.scroll) section.current?.scrollIntoView({ block: "start" });
+  }, [selected]);
   const first = Math.floor(s.periodStartMs! / DAY);
   const today = Math.floor(now / DAY);
   const settled = new Map(s.days.map((day) => [day.day, day]));
-  const usage = new Map(s.usage.map((day) => [day.day, used(day.usedPicos)]));
-  const own = new Map(s.usage.map((day) => [day.day, used(day.selfPicos)]));
+  const usage = new Map(s.usage.map((day) => [day.day, day]));
+  // The summary refreshes more often than the 30-day calendar.
+  const live = subscription.resetsAtMs === (today + 1) * DAY ? subscription.usedTodayPicos : null;
   // Without a quota the fullest day sets the scale.
-  const peak = Math.max(s.capacity?.dailyUsd ?? 0, 1, ...usage.values());
+  const peak = Math.max(s.capacity?.dailyUsd ?? 0, 1, used(live), ...s.usage.map((day) => used(day.usedPicos)));
   const days = Array.from({ length: PERIOD }, (_, index) => {
     const day = first + index;
     const bill = settled.get(day);
-    return { day, bill, future: day > today, used: usage.get(day) ?? 0, quota: s.whole ? peak : bill?.quotaUsd || s.currentDailyUsd, down: bill ? bill.downSeconds * 1000 : downOn(s.outages, day, now) };
+    const record = usage.get(day);
+    const picos = (day === today ? live : null) ?? record?.usedPicos;
+    return { day, bill, future: day > today, used: used(picos), hasUsage: record?.hasRequests || BigInt(picos ?? 0) > 0n,
+      quota: s.whole ? peak : bill?.quotaUsd || s.currentDailyUsd, down: bill ? bill.downSeconds * 1000 : downOn(s.outages, s.lots, day, now) };
   });
   const seen = days.filter((day) => !day.future);
-  const [chosenDay, choose] = React.useState<number>();
-  const shown = seen.find((day) => day.day === chosenDay) ?? seen.findLast((day) => day.down > 60_000) ?? seen.at(-1);
+  const shown = seen.find((day) => day.day === selected.day) ?? seen.findLast((day) => day.down > 60_000) ?? seen.at(-1);
   const [claiming, claim] = React.useState(false);
   if (!shown) return null;
+  const own = used(usage.get(shown.day)?.selfPicos);
   const bill = shown.bill;
   const claimed = s.claims.find((c) => c.day === shown.day);
   const text = claimed && !claimed.resolvedMs
@@ -482,7 +504,7 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
               type="button"
               aria-pressed={shown.day === day.day}
               aria-label={`${clock.day(day.day * DAY)}: $${day.used.toFixed(2)}` + (s.whole ? "" : ` / $${day.quota}`) + (day.down >= 60_000 ? w(`，中断 ${duration(day.down, w)}`, `, down ${duration(day.down, w)}`) : "")}
-              onClick={() => choose(day.day)}
+              onClick={() => select({ day: day.day, open: selected.open })}
               className={cn(
                 "relative h-9 overflow-hidden rounded-md bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 day.day === shown.day ? "ring-2 ring-inset ring-slate-700" : day.day === today ? "ring-2 ring-inset ring-accent" : "hover:bg-slate-200",
@@ -498,7 +520,7 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
       <p aria-live="polite" className={cn(sub, "tabular-nums")}>
         <b className="font-semibold text-slate-900">{clock.day(shown.day * DAY)}</b>{" "}
         {s.whole
-          ? w(`用了 $${shown.used.toFixed(2)}，卖家自查 $${(own.get(shown.day) ?? 0).toFixed(2)}。`, `$${shown.used.toFixed(2)} used; the seller's checks $${(own.get(shown.day) ?? 0).toFixed(2)}.`)
+          ? w(`用了 $${shown.used.toFixed(2)}，卖家自查 $${own.toFixed(2)}。`, `$${shown.used.toFixed(2)} used. The seller’s checks used $${own.toFixed(2)}.`)
           : w(`用了 $${shown.used.toFixed(2)} / $${shown.quota}。`, `$${shown.used.toFixed(2)} of $${shown.quota} used.`)} {text}{" "}
         {bill?.claimable && !claimed && bill.claimableUntilMs > now ? (
           <button type="button" className="rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => claim(true)}>
@@ -506,6 +528,15 @@ function Calendar({ s, now, changed }: { s: Detail; now: number; changed: () => 
           </button>
         ) : null}
       </p>
+      {shown.hasUsage && (
+        <div ref={section} className="grid min-w-0 scroll-mt-24 gap-2">
+          <Button size="sm" variant="ghost" className="h-9 justify-self-start" aria-expanded={selected.open}
+            onPress={() => select({ day: shown.day, open: !selected.open })}>
+            {w("花在哪了", "Where it went")}<ChevronDown aria-hidden className={cn("size-4", selected.open && "rotate-180")} />
+          </Button>
+          {selected.open && <Usage subscription={subscription} day={shown.day} />}
+        </div>
+      )}
       <div aria-hidden className={cn(sub, "flex flex-wrap gap-x-4")}>
         {([["bg-[#93b4ff]", s.whole ? w("用量", "Used") : w("已用额度", "Used")], ["bg-rose-600", w("当天有中断", "Down that day")], ["border border-slate-300 bg-white", w("还没到", "To come")]] as const).map(([color, name]) => (
           <span key={name} className="inline-flex items-center gap-1.5"><i className={cn("size-2.5 rounded-sm", color)} />{name}</span>

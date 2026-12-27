@@ -179,13 +179,14 @@ export type Detail = Subscription & {
     rateMilli: number;
     firstDay: number;
     days: number;
+    appliedMs: number | null;
     amountUnits: string;
     status: string;
     failure: string | null;
     createdMs: number;
   }[];
   days: SettledDay[];
-  usage: { day: number; usedPicos: string; selfPicos?: string }[];
+  usage: { day: number; usedPicos: string; selfPicos?: string; hasRequests: boolean }[];
   outages: { startedMs: number; endedMs: number | null; reason: string }[];
   claims: Claim[];
 };
@@ -475,10 +476,14 @@ export function planName(offered: Pick<Offered, "providerIdentity" | "subscripti
 /** What is down right now first, the rest in the order it came. */
 export const downFirst = <T extends { outage: boolean }>(list: T[]) => [...list].sort((a, b) => Number(b.outage) - Number(a.outage));
 
-/** Hours a day was down, from the outages themselves: today is not settled. */
-export function downOn(outages: Detail["outages"], day: number, now: number) {
-  const from = day * DAY;
-  const to = Math.min(from + DAY, now);
+/** Settlement shows the longest downtime of any lot covering this day. */
+export function downOn(outages: Detail["outages"], lots: Pick<Detail["lots"][number], "firstDay" | "days" | "appliedMs">[], day: number, now: number) {
+  const to = Math.min((day + 1) * DAY, now);
+  let from = to;
+  for (const lot of lots) {
+    if (lot.appliedMs != null && lot.firstDay <= day && day < lot.firstDay + lot.days)
+      from = Math.min(from, Math.max(day * DAY, lot.appliedMs));
+  }
   return outages.reduce(
     (sum, o) => sum + Math.max(0, Math.min(o.endedMs ?? now, to) - Math.max(o.startedMs, from)),
     0,

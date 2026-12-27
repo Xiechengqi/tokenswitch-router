@@ -108,9 +108,19 @@ test("time and concurrency", () => {
   assert.equal(parallel(15, 10), 4);
   assert.equal(parallel(30, 10), 5);
   assert.equal(parallel(500, 10), 10);
+});
+
+test("daily downtime starts with the earliest applied lot covering that day", () => {
   const outages = [{ startedMs: DAY - HOUR, endedMs: DAY + HOUR, reason: "" }, { startedMs: DAY + 5 * HOUR, endedMs: null, reason: "" }];
-  assert.equal(downOn(outages, 1, DAY + 7 * HOUR), 3 * HOUR);
-  assert.equal(downOn(outages, 0, DAY + 7 * HOUR), HOUR);
+  const now = DAY + 7 * HOUR;
+  const base = { firstDay: 0, days: 1, appliedMs: 0 };
+  const renewal = { firstDay: 1, days: 30, appliedMs: DAY + HOUR / 2 };
+  const expansion = { ...renewal, appliedMs: DAY + 6 * HOUR };
+  assert.equal(downOn(outages, [base], 0, now), HOUR);
+  assert.equal(downOn(outages, [{ ...base, days: 2 }], 1, now), 3 * HOUR);
+  assert.equal(downOn(outages, [base, { ...renewal, appliedMs: null }], 1, now), 0);
+  assert.equal(downOn(outages, [base, renewal], 1, now), 2.5 * HOUR);
+  assert.equal(downOn(outages, [expansion, renewal], 1, now), 2.5 * HOUR);
 });
 
 test("a replacement works with the same agent and is the same product if possible", () => {

@@ -21,15 +21,11 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/share-daily/me/subscriptions/:id", get(detail))
         .route(
             "/v1/share-daily/me/subscriptions/:id/calls",
-            get(calls).layer(axum::middleware::map_response(
-                |mut response: Response| async move {
-                    response.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        header::HeaderValue::from_static("private, no-store"),
-                    );
-                    response
-                },
-            )),
+            get(calls).layer(axum::middleware::map_response(private)),
+        )
+        .route(
+            "/v1/share-daily/me/subscriptions/:id/usage",
+            get(day_usage).layer(axum::middleware::map_response(private)),
         )
         .route(
             "/v1/share-daily/me/subscriptions/:id/expansion-quotes",
@@ -80,6 +76,14 @@ pub(crate) fn router() -> Router<ServerState> {
 }
 
 type Answer = Result<Json<Value>>;
+
+async fn private(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
 
 async fn session(state: &ServerState, headers: &HeaderMap) -> Result<AuthSession> {
     crate::api::resolve_router_session(state, headers)
@@ -250,6 +254,38 @@ async fn calls(
     let ts = now();
     let since = query.since_ms.unwrap_or(ts);
     Ok(Json(views::calls(&c, &who.user_id, &id, since, ts)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DayQuery {
+    day: i64,
+}
+
+async fn day_usage(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<DayQuery>,
+) -> Answer {
+    let who = crate::api::resolve_router_session(&state, &headers).await?;
+    let day = {
+        let c = state.store.conn.lock().await;
+        breakdown::Day::read(
+            &c,
+            who.as_ref().map(|u| u.user_id.as_str()),
+            &id,
+            query.day,
+            now(),
+            i64::from(state.config.request_log_retention_days),
+        )?
+    };
+    if day.expired {
+        return Ok(Json(day.expired_view()));
+    }
+    let book = state.store.price_book(&day.sub.installation).await?;
+    let c = state.store.conn.lock().await;
+    Ok(Json(day.view(&c, |model, at| book.at(model, at))?))
 }
 
 #[derive(Deserialize)]

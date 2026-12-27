@@ -37,3 +37,17 @@ export function readyPercent(m: Model) {
     ? ((100 * (m.readyMinutes ?? m.availableMinutes - m.busyMinutes)) / m.sampleMinutes).toFixed(1) + "%"
     : "—";
 }
+
+/** `gpt-6.1-sol` reads as "GPT-6.1 Sol". Other IDs are shown as they are. */
+export function modelName(id: string) {
+  const word = (v: string) => v[0].toUpperCase() + v.slice(1);
+  const [, version, rest] = /^gpt-(\d[\w.]*)((?:-[a-z0-9.]+)*)$/i.exec(id) ?? [];
+  if (version) return ["GPT-" + version, ...rest.split("-").filter(Boolean).map(word)].join(" ");
+  if (!/^(claude|gemini)(-[a-z0-9.]+)+$/i.test(id)) return id;
+  // claude-opus-4-5-20251101: a short number pair is a version, a long one a date.
+  return id
+    .replace(/-(\d{1,2})-(\d{1,2})(?=-|$)/, "-$1.$2")
+    .split("-")
+    .map(word)
+    .join(" ");
+}

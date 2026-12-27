@@ -345,6 +345,15 @@ pub(super) fn buyer_sub(c: &Connection, user: &str, id: &str) -> Result<Sub> {
     Ok(s)
 }
 
+pub(super) fn tool(family: Option<&str>) -> Option<&'static str> {
+    match family {
+        Some("codex") => Some("codex"),
+        Some(f) if f.starts_with("claude") => Some("claude"),
+        Some(f) if f.starts_with("gemini") => Some("gemini"),
+        _ => None,
+    }
+}
+
 pub(super) fn calls(c: &Connection, user: &str, id: &str, since: i64, ts: i64) -> Result<Value> {
     let s = buyer_sub(c, user, id)?;
     let start = since.max(ts - HOUR_MS).max(s.created);
@@ -359,12 +368,7 @@ pub(super) fn calls(c: &Connection, user: &str, id: &str, since: i64, ts: i64) -
         params![s.email, start / 1000, ts / 1000, s.share, start, ts],
         |r| {
             let status: i64 = r.get(1)?;
-            let tool = match r.get::<_, Option<String>>(2)?.as_deref() {
-                Some("codex") => Some("codex"),
-                Some(f) if f.starts_with("claude") => Some("claude"),
-                Some(f) if f.starts_with("gemini") => Some("gemini"),
-                _ => None,
-            };
+            let tool = tool(r.get::<_, Option<String>>(2)?.as_deref());
             Ok(json!({
                 "atMs": r.get::<_, i64>(0)?, "ok": (200..300).contains(&status), "status": status,
                 "tool": tool, "model": r.get::<_, String>(3)?,
@@ -403,17 +407,21 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
                 "disputed": r.get::<_, i64>(10)? > 0, "claimRefunded": r.get::<_, i64>(11)? > 0}))
         },
     )?;
-    let usage = rows(
-        c,
-        "SELECT day,used_picos,final FROM share_daily_usage WHERE subscription_id=?1 ORDER BY day DESC LIMIT 120",
-        params![s.id],
-        |r| {
-            Ok(
-                json!({"day": r.get::<_, i64>(0)?, "usedPicos": r.get::<_, String>(1)?, "final": r.get::<_, bool>(2)?}),
-            )
-        },
-    )?;
-    let usage = if s.whole { whole::days(c, s)? } else { usage };
+    let usage = if s.whole {
+        whole::days(c, s, seller)?
+    } else {
+        rows(
+            c,
+            "SELECT day,used_picos,final,unpriced_requests>0 OR used_picos!='0' FROM share_daily_usage WHERE subscription_id=?1 ORDER BY day DESC LIMIT 120",
+            params![s.id],
+            |r| {
+                Ok(
+                    json!({"day": r.get::<_, i64>(0)?, "usedPicos": r.get::<_, String>(1)?, "final": r.get::<_, bool>(2)?,
+                    "hasRequests": !seller && r.get::<_, bool>(3)?}),
+                )
+            },
+        )?
+    };
     let outages = rows(
         c,
         "SELECT started_ms,ended_ms,reason FROM share_daily_outages WHERE share_id=?1

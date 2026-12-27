@@ -1,0 +1,206 @@
+//! A buyer's explanation of one metered UTC day. Logs never replace the meter.
+use super::*;
+use crate::{
+    model_price_catalog::execution_price,
+    model_pricing::{ModelPrice, ServiceTier},
+    share_value_pricing::{ExecutionModelPrice, PICOS_PER_USD, ValueTokens},
+};
+use std::collections::BTreeMap;
+
+pub(super) struct Day {
+    pub sub: Sub,
+    pub expired: bool,
+    start: i64,
+    end: i64,
+    used: i128,
+}
+
+#[derive(Default)]
+struct Model {
+    price: Option<ExecutionModelPrice>,
+    amount: Option<i128>,
+    requests: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+}
+
+// Keep only the two short lists, even on a busy day.
+fn keep<K: Ord>(list: &mut Vec<(K, Value)>, key: K, row: impl FnOnce() -> Value) {
+    let i = list.partition_point(|(k, _)| *k >= key);
+    if i < 20 {
+        list.insert(i, (key, row()));
+        list.truncate(20);
+    }
+}
+
+fn requests<K>(list: Vec<(K, Value)>) -> Vec<Value> {
+    list.into_iter().map(|(_, row)| row).collect()
+}
+
+impl Day {
+    pub fn read(
+        c: &Connection,
+        user: Option<&str>,
+        id: &str,
+        day: i64,
+        ts: i64,
+        retention: i64,
+    ) -> Result<Self> {
+        let sub = views::buyer_sub(c, user.ok_or_else(|| missing("subscription"))?, id)?;
+        if !(0..=day_of(ts)).contains(&day) {
+            return Err(missing("subscription day"));
+        }
+        // An expansion adds quota, not service time. Closing stops service
+        // even if the Client acknowledges revocation later.
+        let (applied, stop): (i64, i64) = c.query_row(
+            "SELECT l.applied_ms, COALESCE(
+                (SELECT MIN(created_ms) FROM share_daily_events WHERE subject=?1 AND kind='closing'),
+                s.ended_ms, ?3)
+             FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+             WHERE l.subscription_id=?1 AND l.kind='base' AND l.status!='failed' AND l.applied_ms IS NOT NULL
+               AND l.first_day<=?2 AND l.first_day+l.days>?2",
+            params![id, day, ts+1], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?.ok_or_else(|| missing("subscription day"))?;
+        let start = (day * DAY_MS).max(applied).max(sub.created);
+        let end = ((day + 1) * DAY_MS).min(stop).min(ts + 1);
+        if start >= end {
+            return Err(missing("subscription day"));
+        }
+        let used = if sub.whole {
+            c.query_row(
+                "SELECT renter_picos FROM share_daily_self_use WHERE subscription_id=?1 AND day=?2",
+                params![id, day],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+        } else {
+            usage::on(c, id, day)?.map_or(0, |(n, _)| n)
+        };
+        Ok(Self {
+            sub,
+            start,
+            end,
+            used,
+            expired: end <= ts - retention * DAY_MS,
+        })
+    }
+
+    pub fn expired_view(&self) -> Value {
+        json!({"expired": true, "usedPicos": self.used.to_string()})
+    }
+
+    pub fn view<'a>(
+        &self,
+        c: &Connection,
+        price_at: impl Fn(&str, i64) -> Option<&'a ModelPrice>,
+    ) -> Result<Value> {
+        let mut models = BTreeMap::<String, Model>::new();
+        let (mut latest, mut expensive) = (Vec::new(), Vec::new());
+        let mut explained = 0;
+        let mut logs = c.prepare(
+            "SELECT COALESCE(started_at_ms,created_at*1000) AS at_ms,
+                lower(COALESCE(NULLIF(trim(actual_model),''),trim(model))),
+                COALESCE(NULLIF(trim(effective_service_tier),''),client_service_tier,'standard'),
+                input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0),
+                client_family,status_code
+             FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
+             WHERE user_email=?1 AND is_health_check=0 AND created_at BETWEEN ?2 AND ?3
+               AND share_id=?4 AND at_ms>=?5 AND at_ms<?6
+               AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
+               AND NOT EXISTS(SELECT 1 FROM token_market_orders WHERE id=l.request_id)
+             ORDER BY created_at DESC",
+        )?;
+        let rows = logs.query_map(
+            params![
+                self.sub.email,
+                self.start / 1000,
+                (self.end - 1) / 1000,
+                self.sub.share,
+                self.start,
+                self.end
+            ],
+            |r| {
+                let tier =
+                    ServiceTier::parse(&r.get::<_, String>(2)?).unwrap_or(ServiceTier::Standard);
+                let n = |i: usize| r.get::<_, u64>(i);
+                let writes = n(6)?;
+                let short = n(7)?.min(writes);
+                let long = n(8)?.min(writes - short);
+                let tokens = ValueTokens {
+                    fresh_input: n(3)?,
+                    output: n(4)?,
+                    cache_read: n(5)?,
+                    cache_write5m: short,
+                    cache_write1h: long,
+                    cache_write_unknown: writes - short - long,
+                };
+                let tool = views::tool(r.get::<_, Option<String>>(9)?.as_deref());
+                let status: i64 = r.get(10)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    tier,
+                    tokens,
+                    writes,
+                    tool,
+                    status,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (at, key, tier, tokens, writes, tool, status) = row?;
+            let cached = tokens.cache_read + writes;
+            let model = models.entry(key.clone()).or_insert_with_key(|key| Model {
+                price: price_at(key, (self.end - 1) / 1000).and_then(execution_price),
+                ..Default::default()
+            });
+            let amount = model
+                .price
+                .as_ref()
+                .and_then(|p| p.price(tier.as_str(), &tokens).ok())
+                .map(|p| p.usage_picos);
+            if let Some(n) = amount {
+                *model.amount.get_or_insert(0) += n;
+                explained += n;
+            }
+            model.input += tokens.fresh_input;
+            model.cached += cached;
+            model.output += tokens.output;
+            model.requests += 1;
+            let row = || {
+                json!({"atMs":at,"model":key,"tool":tool,"status":status,
+                "input":tokens.fresh_input,"cached":cached,"output":tokens.output,"amount":amount.map(|n|n.to_string())})
+            };
+            keep(&mut latest, at, row);
+            keep(&mut expensive, (amount, at), row);
+        }
+        // A request refused before it reached a model used nothing: list only.
+        models.remove("");
+        let mut models: Vec<_> = models.into_iter().collect();
+        models.sort_by_key(|(_, m)| std::cmp::Reverse(m.amount));
+        let models: Vec<_> = models
+            .into_iter()
+            .map(|(name, m)| {
+                json!({
+                    "model": name, "amount": m.amount.map(|n|n.to_string()), "requests":m.requests,
+                    "input":m.input, "cached":m.cached, "output":m.output
+                })
+            })
+            .collect();
+        let other = self.used - explained;
+        let other = if other > PICOS_PER_USD / 100 {
+            other
+        } else {
+            0
+        };
+        Ok(json!({
+            "expired": false, "usedPicos": self.used.to_string(),
+            "otherPicos": other.to_string(),
+            "models": models, "requests": {"latest": requests(latest), "expensive": requests(expensive)}
+        }))
+    }
+}

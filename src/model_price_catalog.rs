@@ -352,56 +352,11 @@ impl PricingCatalog {
         at_unix: i64,
     ) -> Result<crate::share_value_pricing::PricingSnapshot, crate::share_value_pricing::ValueError>
     {
-        use crate::share_value_pricing::{
-            CacheWritePolicy, ContextInputBasis, ExecutionModelPrice, ExecutionRates,
-            PricingSnapshot, TARIFF_POLICY,
-        };
-        let rate = |value: MicrosPer1M| Some(value.max(0).to_string());
+        use crate::share_value_pricing::{PricingSnapshot, TARIFF_POLICY};
         let mut models = BTreeMap::new();
         for (key, price) in self.effective_models(at_unix) {
-            let contexts: &[ContextTier] = if price.long_context_threshold.is_some() {
-                &[ContextTier::Base, ContextTier::Long]
-            } else {
-                &[ContextTier::Base]
-            };
-            let mut rates = BTreeMap::new();
-            for tier in ServiceTier::ALL {
-                for &context in contexts {
-                    let Some((set, _)) = crate::model_pricing::resolve_rates(price, tier, context)
-                    else {
-                        continue;
-                    };
-                    let write_5m = rate(set.cache_write_5m_micros_per_1m);
-                    rates.insert(
-                        format!("{}/{}", tier.as_str(), context.as_str()),
-                        ExecutionRates {
-                            input: rate(set.input_micros_per_1m),
-                            output: rate(set.output_micros_per_1m),
-                            cache_read: rate(set.cache_read_micros_per_1m),
-                            cache_write1h: set
-                                .cache_write_1h_micros_per_1m
-                                .map_or_else(|| write_5m.clone(), rate),
-                            cache_write5m: write_5m,
-                            cache_write_policy: CacheWritePolicy::Both,
-                        },
-                    );
-                }
-            }
-            let complete = ServiceTier::LEGACY.iter().all(|tier| {
-                contexts.iter().all(|context| {
-                    rates.contains_key(&format!("{}/{}", tier.as_str(), context.as_str()))
-                })
-            });
-            // A model without a standard base row cannot be priced at all.
-            if !complete {
+            let Some(model) = execution_price(price) else {
                 continue;
-            }
-            let model = ExecutionModelPrice {
-                resources: Default::default(),
-                context_input_basis: ContextInputBasis::RawInput,
-                long_context_threshold: price.long_context_threshold,
-                long_context_inclusive: price.long_context_inclusive,
-                rates,
             };
             // One malformed catalog row must not take every other model's
             // USD quota down with it.
@@ -429,6 +384,56 @@ impl PricingCatalog {
             exact_aliases,
         })
     }
+}
+
+/// The same tariff for a single model, including historical and owner prices.
+pub(crate) fn execution_price(
+    price: &ModelPrice,
+) -> Option<crate::share_value_pricing::ExecutionModelPrice> {
+    use crate::share_value_pricing::{
+        CacheWritePolicy, ContextInputBasis, ExecutionModelPrice, ExecutionRates,
+    };
+    let rate = |value: MicrosPer1M| Some(value.max(0).to_string());
+    let contexts: &[ContextTier] = if price.long_context_threshold.is_some() {
+        &[ContextTier::Base, ContextTier::Long]
+    } else {
+        &[ContextTier::Base]
+    };
+    let mut rates = BTreeMap::new();
+    for tier in ServiceTier::ALL {
+        for &context in contexts {
+            let Some((set, _)) = crate::model_pricing::resolve_rates(price, tier, context) else {
+                continue;
+            };
+            let write_5m = rate(set.cache_write_5m_micros_per_1m);
+            rates.insert(
+                format!("{}/{}", tier.as_str(), context.as_str()),
+                ExecutionRates {
+                    input: rate(set.input_micros_per_1m),
+                    output: rate(set.output_micros_per_1m),
+                    cache_read: rate(set.cache_read_micros_per_1m),
+                    cache_write1h: set
+                        .cache_write_1h_micros_per_1m
+                        .map_or_else(|| write_5m.clone(), rate),
+                    cache_write5m: write_5m,
+                    cache_write_policy: CacheWritePolicy::Both,
+                },
+            );
+        }
+    }
+    let complete = ServiceTier::LEGACY.iter().all(|tier| {
+        contexts
+            .iter()
+            .all(|context| rates.contains_key(&format!("{}/{}", tier.as_str(), context.as_str())))
+    });
+    // A model without a standard base row cannot be priced at all.
+    complete.then_some(ExecutionModelPrice {
+        resources: Default::default(),
+        context_input_basis: ContextInputBasis::RawInput,
+        long_context_threshold: price.long_context_threshold,
+        long_context_inclusive: price.long_context_inclusive,
+        rates,
+    })
 }
 
 // ---------------------------------------------------------------------------

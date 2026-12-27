@@ -32,7 +32,7 @@ export async function daily<T>(path: string, method = "GET", data?: unknown, sig
 
 /** Keeps the last answer while a newer one is on its way, and after a failed
  * refresh. Access that was taken away clears it. */
-export function useDaily<T>(path: string | null, version = 0, pollMs = 0) {
+export function useDaily<T>(path: string | null, version: number | object = 0, pollMs = 0) {
   const w = useWords();
   const words = React.useRef(w);
   words.current = w;

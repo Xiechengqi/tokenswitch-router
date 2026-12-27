@@ -388,3 +388,21 @@ fn a_smaller_plan_lets_the_renter_leave() {
     assert!(!pools::smaller("claude_pro", "chatgpt_pro_5x"));
     assert!(!pools::smaller("chatgpt_pro_20x", "chatgpt_pro_5x"));
 }
+
+#[test]
+fn whole_day_explains_only_the_renters_meter_and_requests() {
+    let (c, _, id) = rented();
+    report(&c, &id, 0.8, vec![], T + HOUR_MS);
+    day_usage::log(&c, "buyer", T, "mine", 1);
+    day_usage::log(&c, "owner", T, "theirs", 1);
+    c.execute_batch(
+        "UPDATE share_request_logs SET share_id='pro';
+        UPDATE share_request_logs SET user_email='seller@example.org' WHERE request_id='owner';",
+    )
+    .unwrap();
+    let day = breakdown::Day::read(&c, Some("ann"), &id, day_of(T), T + HOUR_MS, 30).unwrap();
+    let view = day.view(&c, |_, _| None).unwrap();
+    assert_eq!(view["usedPicos"], dollars(70.0));
+    assert_eq!(view["models"].as_array().unwrap().len(), 1);
+    assert_eq!(view["models"][0]["model"], "mine");
+}

@@ -1,0 +1,166 @@
+use super::*;
+use crate::model_pricing::{ContextTier, ServiceTier};
+use crate::store::share_value_quotas::owner_prices::{OwnerRates, owner_model_price};
+use axum::response::IntoResponse;
+
+pub(super) fn log(c: &Connection, id: &str, at: i64, model: &str, input: i64) {
+    c.execute(
+        "INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,
+            app_type,model,request_model,actual_model,status_code,latency_ms,input_tokens,output_tokens,
+            cache_read_tokens,cache_creation_tokens,is_streaming,user_email,client_family,created_at,started_at_ms,error_message)
+         VALUES(?1,'client-a',?2,?2,'p','p','codex','alias','asked',?3,200,1,?4,0,0,0,0,?5,'claude-code',?6,?7,'private')",
+        params![id, SHARE, model, input, buyer("ann").email, at/1000, at],
+    ).unwrap();
+}
+
+fn view(c: &Connection, id: &str, ts: i64) -> Value {
+    let day = breakdown::Day::read(c, Some("ann"), id, day_of(T), ts, 30).unwrap();
+    let mut price = owner_model_price(
+        "a",
+        "",
+        &OwnerRates {
+            input: 1_000_000,
+            output: 2_000_000,
+            cache_read: 125_000,
+            cache_write_5m: 1_000_000,
+            cache_write_1h: None,
+        },
+    );
+    price
+        .rates
+        .get_mut(&(ServiceTier::Priority, ContextTier::Base))
+        .unwrap()
+        .input_micros_per_1m = 2_000_000;
+    day.view(c, |model, _| (model != "unknown").then_some(&price))
+        .unwrap()
+}
+
+#[test]
+fn prices_once_per_call_and_merges_tiers_without_losing_fractional_micros() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    log(&c, "standard", T, "A", 1_000_000);
+    log(&c, "fast", T + 1, "a", 1_000_000);
+    log(&c, "cheap", T + 2, "b", 1_000_000);
+    c.execute_batch("UPDATE share_request_logs SET effective_service_tier='priority' WHERE request_id='fast';
+        UPDATE share_request_logs SET output_tokens=5,cache_read_tokens=1 WHERE request_id='standard';").unwrap();
+    let total = 4_000_010_125_000;
+    snapshot(&c, &id, total, T + 3, 1);
+    let v = view(&c, &id, T + 3);
+    let sum = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["amount"].as_str().unwrap().parse::<i128>().unwrap())
+            .sum::<i128>()
+    };
+    assert_eq!(v["usedPicos"], total.to_string());
+    assert_eq!(v["otherPicos"], "0");
+    assert_eq!(sum(&v["models"]), total);
+    assert_eq!(sum(&v["requests"]["latest"]), total);
+    assert_eq!(
+        v["models"][0],
+        json!({"model":"a","requests":2,"amount":"3000010125000","input":2_000_000,"cached":1,"output":5})
+    );
+    assert_eq!(v["requests"]["expensive"][0]["atMs"], T + 1);
+    assert_eq!(v["requests"]["latest"][0]["tool"], "claude");
+    assert!(!v.to_string().contains("private"));
+}
+
+#[test]
+fn only_the_buyer_sees_calls_between_activation_and_stop_even_within_one_second() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let first = buy(&c, &ann, &offer, 30, T).unwrap();
+    client(&c, true, T + 2);
+    for user in [Some("bob"), Some("seller"), Some("admin"), None] {
+        let error = breakdown::Day::read(&c, user, &first, day_of(T), T + 3, 30)
+            .err()
+            .unwrap();
+        assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
+    }
+    atomic(&c, |c| settle::stop(c, &sub(c, &first)?, "exit", T + 4)).unwrap();
+    client(&c, true, T + 5);
+    let second = subscribed(&c, &ann, &offer, 30, T + 6);
+    for i in [1, 2, 4, 5, 6, 8] {
+        log(&c, &i.to_string(), T + i, "a", 1);
+    }
+    for (id, offset) in [(&first, 2), (&second, 6)] {
+        let v = view(&c, id, T + 7);
+        assert_eq!(v["models"][0]["requests"], 1);
+        assert_eq!(v["requests"]["latest"][0]["atMs"], T + offset);
+    }
+}
+
+#[test]
+fn excludes_probes_other_accounts_and_market_orders_and_keeps_unpriced_failures() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    let hold = wallet::reserve_wallet_tx(
+        &c,
+        "ann",
+        "token_order",
+        "order",
+        "generation",
+        USD,
+        None,
+        &time(T).unwrap(),
+    )
+    .unwrap();
+    c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,
+        deadline_ms,status,input_estimate,input_cap,output_cap,reserve_units)
+        VALUES('order','ann','key','order','req','a','{}',?1,1,10,'active',0,1,1,?2)",params![hold,USD]).unwrap();
+    c.execute("INSERT INTO token_market_attempts(id,order_id,position,seller,share_id,model,pool,binding,generation,account_generation,started_ms)
+        VALUES('attempt','order',1,'seller',?1,'a','pool','{}',1,1,1)",params![SHARE]).unwrap();
+    for key in ["order", "attempt", "probe", "bob", "elsewhere"] {
+        log(&c, key, T, "a", 1_000_000);
+    }
+    log(&c, "mine", T + 1, "unknown", 100);
+    log(&c, "refused", T + 1, "", 0);
+    c.execute_batch(
+        "UPDATE share_request_logs SET is_health_check=1 WHERE request_id='probe';
+        UPDATE share_request_logs SET share_id='another' WHERE request_id='elsewhere';
+        UPDATE share_request_logs SET user_email='bob@example.org' WHERE request_id='bob';
+        UPDATE share_request_logs SET status_code=503 WHERE request_id='mine';
+        UPDATE share_request_logs SET model='',status_code=403 WHERE request_id='refused';",
+    )
+    .unwrap();
+    snapshot(&c, &id, 10_000_000_000, T + 2, 1);
+    let v = view(&c, &id, T + 2);
+    assert_eq!(v["models"].as_array().unwrap().len(), 1);
+    assert!(v["models"][0]["amount"].is_null());
+    let latest = v["requests"]["latest"].as_array().unwrap();
+    assert_eq!(
+        latest.len(),
+        2,
+        "a refused request is listed, but no model used it"
+    );
+    assert!(latest.iter().any(|r| r["status"] == 503));
+    assert_eq!(v["otherPicos"], "0");
+    snapshot(&c, &id, 120_000_000_000, T + 3, 2);
+    assert_eq!(view(&c, &id, T + 3)["otherPicos"], "120000000000");
+}
+
+#[test]
+fn lists_are_bounded_independently_and_expiry_keeps_only_the_meter() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    used(&c, &id, day_of(T), 1, true);
+    for n in 0..45 {
+        log(&c, &n.to_string(), T + n, "a", 45 - n);
+    }
+    log(&c, "tomorrow", (day_of(T) + 1) * DAY_MS, "a", 100);
+    let v = view(&c, &id, T + DAY_MS);
+    assert_eq!(v["models"][0]["requests"], 45);
+    for (key, offset) in [("latest", 25), ("expensive", 19)] {
+        let list = v["requests"][key].as_array().unwrap();
+        assert_eq!(list.len(), 20);
+        assert_eq!(list[19]["atMs"], T + offset);
+    }
+    let day = breakdown::Day::read(&c, Some("ann"), &id, day_of(T), T + 31 * DAY_MS, 30).unwrap();
+    assert!(day.expired);
+    assert_eq!(
+        day.expired_view(),
+        json!({"usedPicos":"1000000000000","expired":true})
+    );
+}

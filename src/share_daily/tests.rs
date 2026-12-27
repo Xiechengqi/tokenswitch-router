@@ -5,6 +5,7 @@ use crate::market_wallet as wallet;
 use orders::Buyer;
 
 mod connection;
+mod day_usage;
 mod interruptions;
 mod renewals;
 mod whole_share;
