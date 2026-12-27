@@ -455,11 +455,23 @@ pub(super) fn get(
                 'faces',(SELECT json_group_array(json_object('faceMinor',f.face_minor,'quantity',f.n)) FROM (SELECT v.face_minor,COUNT(*) AS n FROM market_voucher_export_items i JOIN market_voucher_cards v ON v.id=i.card_id WHERE i.export_id=x.id GROUP BY v.face_minor ORDER BY v.face_minor) f)) FROM market_voucher_exports x WHERE holder=?1 AND id<?2 ORDER BY id DESC LIMIT 51",
             params![user, before],
         )?)),
-        "paymentProfile" => Ok(json!({"payment": json_rows(
-            c,
-            "SELECT json_object('currency',currency,'method',method,'instructions',instructions,'qr',qr,'version',version,'updatedAt',updated_at) FROM market_voucher_seller_payment WHERE seller=?1",
-            params![user],
-        )?.into_iter().next()})),
+        "paymentProfile" => {
+            // Empty stock doesn't imply a first issue. Even a legacy export
+            // redeemed by someone else still has its original issuer.
+            let has_cards: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_voucher_batches WHERE issuer=?1)
+                     OR EXISTS(SELECT 1 FROM market_voucher_cards WHERE holder=?1)
+                     OR EXISTS(SELECT 1 FROM market_voucher_cards WHERE redeemed_by=?1)
+                     OR EXISTS(SELECT 1 FROM market_voucher_cards WHERE redeemed_from=?1)",
+                params![user], |row| row.get(0),
+            ).storage()?;
+            let payment = json_rows(
+                c,
+                "SELECT json_object('currency',currency,'method',method,'instructions',instructions,'qr',qr,'version',version,'updatedAt',updated_at) FROM market_voucher_seller_payment WHERE seller=?1",
+                params![user],
+            )?.into_iter().next();
+            Ok(json!({"payment": payment, "hasCards": has_cards}))
+        }
         "listings" | "myListings" => {
             let own = q.view == "myListings";
             let wallet = crate::market_wallet_policy::policy_tx(c)?;

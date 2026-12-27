@@ -49,7 +49,7 @@ import {
   topupBounds,
   walletTopupCheckoutHref,
 } from "@/lib/market-wallet-money";
-import { voucherMarketHref } from "@/lib/dashboard-nav";
+import { voucherMarketHref, WALLET_SELL_HREF } from "@/lib/dashboard-nav";
 import { topupMethodOptions, type TopupMethod } from "@/lib/topup-methods";
 import { quoteWalletTopup, type TopupQuote } from "@/lib/wallet-policy-api";
 import { walletErrorText } from "@/lib/wallet-errors";
@@ -176,6 +176,21 @@ export function WalletActionButton({
           : <CreditCard className="size-4" aria-hidden="true" />}
       {label}
     </button>
+  );
+}
+
+export function WalletUsageNote({ busy, onNavigate }: { busy?: boolean; onNavigate: () => void }) {
+  const { t } = useLocaleText();
+  const [before, after] = t("walletPage.topupNote").split("{sell}");
+  const sell = t("walletPage.sellLink");
+  return (
+    <p className="text-xs leading-5 text-muted-foreground">
+      {before}{busy ? sell : (
+        <Link href={WALLET_SELL_HREF} scroll={false} onClick={onNavigate} className="font-medium text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">
+          {sell}
+        </Link>
+      )}{after}
+    </p>
   );
 }
 

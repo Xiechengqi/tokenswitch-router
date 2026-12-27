@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { Alert, Button } from "@heroui/react";
-import { Check, ExternalLink } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
@@ -14,7 +14,8 @@ import { DASHBOARD_CLIENTS_PATH } from "@/lib/dashboard-nav";
 import { formatDateTime, formatRelativeTime } from "@/lib/utils";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { sellerStartState, type SellerActivity, type SellerMarket } from "./seller-start-state";
-import { CopyValue, heading, useWords } from "./token/common";
+import { SellBalanceLink, SellerSteps } from "./seller-steps";
+import { CopyValue, useWords } from "./token/common";
 
 type Options = SellerActivity & {
   enabled: boolean;
@@ -176,24 +177,17 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
   }
 
   return (
-    <section aria-labelledby="seller-start" className="grid min-w-0 gap-3 rounded-xl border border-input bg-white p-4 text-sm shadow-sm [&_.button]:!outline-offset-[-2px]">
-      <h3 id="seller-start" className={heading}>{w("开始挂售", "Start selling")}</h3>
-      <ol className="grid min-w-0 gap-4" aria-live="polite">
-        {steps.map((step, index) => (
-          <li key={step} aria-current={index === current ? "step" : undefined} className="flex min-w-0 items-start gap-2.5">
-            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-slate-100 text-xs font-semibold text-slate-700">
-              {index < current ? <Check className="size-4 text-emerald-700" aria-label={w("已完成", "Done")} /> : index + 1}
-            </span>
-            <div className="grid min-w-0 flex-1 gap-2">
-              <p className={index === current ? "font-semibold leading-6 text-slate-900" : "leading-6 text-slate-600"}>
-                {titles[step]}
-                {step === "price" && <span className="ml-2 inline-block text-xs font-normal text-slate-600">{price}{fee}</span>}
-              </p>
-              {index === current && action()}
-            </div>
-          </li>
-        ))}
-      </ol>
-    </section>
+    <SellerSteps current={current} steps={steps.map((step, index) => ({
+      title: <>
+        {titles[step]}
+        {step === "price" && (
+          <span className="ml-2 inline-block text-xs font-normal text-slate-600">
+            {price}{fee}{w("。收入进平台余额，可消费，也可", ". Earnings go into your balance. Spend them or ")}
+            <SellBalanceLink>{w("在卡密市场卖出", "sell them on the voucher market")}</SellBalanceLink>{w("。", ".")}
+          </span>
+        )}
+      </>,
+      content: index === current && action(),
+    }))} />
   );
 }

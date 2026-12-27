@@ -12,7 +12,7 @@ import {
 import { VerificationBadge } from "@/components/common/market-verification";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { CalendarClock, ChevronDown, Clock3, Coins, Gauge, Hourglass, ReceiptText, Tag, Wallet } from "lucide-react";
+import { CalendarClock, ChevronDown, Clock3, Coins, Gauge, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleLine, ScheduleRow, scheduleText, useSchedule } from "./schedule-editor";
 import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
@@ -21,7 +21,7 @@ import { MarketRefreshButton } from "@/components/dashboard/market-refresh-butto
 import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSellerStart } from "@/components/market/seller-start";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
-import { SellingTabs } from "./orders";
+import { PendingEarnings, SellingTabs } from "./orders";
 import { QuotaMeter, RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { ApiError, getShareUserLimitStatus } from "@/lib/api";
 import {
@@ -1050,13 +1050,7 @@ export function Selling({
             value={totals ? money2(sum(totals, "monthUnits")) : "—"}
             exact={totals && money(sum(totals, "monthUnits"))}
           />
-          <RentalStat
-            icon={Hourglass}
-            label={w("待到账", "Pending")}
-            value={totals ? money2(sum(totals, "pendingUnits")) : "—"}
-            exact={totals && money(sum(totals, "pendingUnits"))}
-            hint={w("成交 7 天后入钱包", "Paid after 7 days")}
-          />
+          <PendingEarnings rows={totals} />
         </dl>
       </>}
       {error ? <Alert status="danger">{error}</Alert> : null}

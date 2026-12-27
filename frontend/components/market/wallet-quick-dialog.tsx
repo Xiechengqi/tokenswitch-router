@@ -12,7 +12,7 @@ import Link from "next/link";
 import { Button, Modal } from "@heroui/react";
 import { ArrowUpRight, Loader2, WalletCards } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { WalletTopupForm } from "@/components/market/wallet-topup-form";
+import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-topup-form";
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
 import { useWalletSnapshot } from "@/components/market/in-place-topup";
 import { DASHBOARD_ACCOUNT_WALLET_PATH, voucherMarketHref } from "@/lib/dashboard-nav";
@@ -80,7 +80,7 @@ export function WalletQuickDialog({ open, onOpenChange }: { open: boolean; onOpe
                   onNavigate={() => onOpenChange(false)}
                   voucherLink={false}
                 />
-                <p className="text-xs leading-5 text-muted-foreground">{t("walletPage.topupNote")}</p>
+                <WalletUsageNote busy={busy} onNavigate={close} />
               </div>
             ) : null}
             {actor ? <WalletVoucherRedeem actor={actor} disabled={topupBusy} onBusyChange={setRedeemBusy} onNavigate={() => onOpenChange(false)} /> : null}

@@ -488,9 +488,10 @@ function SignedInMarket({
             }}
             onWaiting={view === "selling" ? waiting.reportSeller : undefined}
           >
-            {access ? (
+            {(hasOrders) => access ? (
               <VoucherInventory
                 access={access}
+                hasOrders={hasOrders}
                 work={sellingWork}
                 orderFilter={view === "selling" ? linked.cardOrder : ""}
                 onClearFilter={() => choose("selling", { order: linked.order })}

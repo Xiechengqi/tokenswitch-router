@@ -4,7 +4,7 @@ import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
-import { clientMarketTenantHref, marketAlertHref, shareDailyHref, shareMarketHref, voucherMarketHref } from "./dashboard-nav";
+import { clientMarketTenantHref, marketAlertHref, shareDailyHref, shareMarketHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
 export type UserNotification = {
@@ -65,6 +65,7 @@ export function notificationKindKey(kind: string): MessageKey {
 
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
+  if (item.eventKind === "earnings_converted") return WALLET_SELL_HREF;
   if (item.objectKind === "share_termination" || item.eventKind === "share_termination_updated") {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
   }

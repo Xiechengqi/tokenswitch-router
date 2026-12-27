@@ -73,7 +73,7 @@ export function VoucherOrders({
    * Rendered between the orders that need the caller and the rest, which
    * then become a later section (Selling: the inventory sits there).
    */
-  children?: React.ReactNode;
+  children?: (hasOrders: boolean | undefined) => React.ReactNode;
 }) {
   const t = useVText(),
     status = useStatus();
@@ -391,7 +391,7 @@ export function VoucherOrders({
     return (
       <div className="grid min-w-0 gap-5">
         {attentionLane}
-        {children}
+        {children(query || search || id || list.error || rows.length ? true : firstPage ? false : undefined)}
         {hidden ? null : (
           <section
             aria-labelledby={allId}

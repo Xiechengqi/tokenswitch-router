@@ -1051,6 +1051,8 @@ fn outage_copy(item: &Claimed) -> (String, String) {
     )
 }
 
+const EARNINGS_USAGE_EN: &str = "Spend your balance, send it to others, or sell it as vouchers on the voucher market. Buyers pay you directly. The platform does not offer withdrawals.";
+
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
@@ -1291,6 +1293,7 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         );
     }
     if item.event_kind == "earnings_converted" {
+        let link = email::destination(item, dashboard).unwrap_or_default();
         let id = item
             .payload
             .get("conversionId")
@@ -1300,9 +1303,8 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         return (
             format!("{subject_zh} / {subject_en}"),
             format!(
-                "{subject_zh}：{amount}。可消费或转出，不可提现或转回收益。转换编号：{id}。\n\
-             {subject_en}: {amount}. Available for services or sending to other users, not withdrawal or conversion back to earnings. Reference: {id}.\n\n{}/account/wallet/",
-                dashboard.trim_end_matches('/')
+                "{subject_zh}：{amount}。余额可消费、转给他人，或在卡密市场卖给其他用户。买家直接付款给你，平台不提供提现。转换编号：{id}。\n\
+                 {subject_en}: {amount}. {EARNINGS_USAGE_EN} Reference: {id}.\n\n{link}"
             ),
         );
     }

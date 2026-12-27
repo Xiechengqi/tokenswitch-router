@@ -14,6 +14,7 @@ import { ClockAlert, Pause, PencilLine, Play, RotateCcw, Undo2 } from "lucide-re
 import { approveMarketAccessRequest, getMarketAccessDashboard, rejectMarketAccessRequest, updateMarketAccessPolicy } from "@/lib/api";
 import type { MarketAccessDashboard, MarketAccessRequest } from "@/lib/types";
 import { WALLET_INPUT } from "@/components/market/wallet-primitives";
+import { SellBalanceLink } from "@/components/market/seller-steps";
 import { ExpandableRecordTable, RecordDetailList, type RecordTableColumn } from "@/components/common/expandable-record-table";
 import { MarketPagination } from "@/components/dashboard/share-market/market-pagination";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -186,6 +187,8 @@ export function SellerWorkspace({
   const visibleAttention = shown.filter(attention);
   const visibleListed = shown.filter((item) => !attention(item) && !sellerItemRented(item));
   const visibleRented = shown.filter((item) => !attention(item) && sellerItemRented(item));
+  const hasIncome = (item: OnlineSellerItem) => BigInt(item.incomeUnits ?? "0") > 0n;
+  const firstEarned = !installationId && [...visibleAttention, ...visibleRented].find((item) => sellerItemRented(item) && hasIncome(item));
   const price = (minor: number) => (minor ? formatUsdMoney(minor, locale) + t("online.perMonth") : t("online.free"));
   const date = (sec: number | null | undefined) =>
     sec ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(sec * 1000)) : "—";
@@ -325,7 +328,9 @@ export function SellerWorkspace({
             <ViolationBadge count={item.violations30d} />
             {term ? <span>{term}</span> : null}
             {billed(item)}
-            {item.incomeUnits != null ? <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })}</span> : null}
+            {item.incomeUnits != null ? (
+              <span>{t("clientMarket.seller.incomeLine", { amount: income(item) })} {item === firstEarned && <SellBalanceLink />}</span>
+            ) : null}
             {item.paused ? <span className="text-amber-700">{t("online.paused")}</span> : null}
           </>
         ) : (
@@ -495,6 +500,7 @@ export function SellerWorkspace({
             {t("lease.history")}{history?.page ? <span className="ml-1.5 tabular-nums text-muted-foreground">{history.page.total}</span> : null}
           </summary>
           {historyOpen ? <div className="mt-2 grid gap-3">
+            {!firstEarned && history?.page?.items.some(hasIncome) && <div><SellBalanceLink /></div>}
             {!history ? <p role="status" className="text-sm text-muted-foreground">{t("common.loading")}</p>
               : !history.page ? <Alert status="danger">
                 {t("clientMarket.shop.historyUnavailable")}

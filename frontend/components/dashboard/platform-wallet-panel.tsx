@@ -2,9 +2,7 @@
 
 /* Platform balance.
  * Layout: balance and needs attention (only when something does) beside one
- * card with three tabs, top up (official top-up when open, otherwise the
- * voucher market), redeem vouchers (with a link to buy them) and send, all
- * worked in place → one activity list. Every tab stays mounted while hidden,
+ * card to top up, redeem, send or sell → one activity list. Forms stay mounted
  * so a draft, a pasted code or a transfer under review survives switching.
  * Security, limits and corrections are fixed rules enforced by the server;
  * nothing here asks people to manage them. */
@@ -13,13 +11,15 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@heroui/react";
-import { ArrowUpRight, CheckCircle2, Clock3, RefreshCw, WalletCards } from "lucide-react";
+import { ArrowRight, ArrowUpRight, CheckCircle2, Clock3, RefreshCw, WalletCards } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { AccountSectionHeader } from "@/components/dashboard/account-section";
 import { MarketBuyerDisputesList } from "@/components/dashboard/market-buyer-disputes-list";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { UnderlineTabs } from "@/components/common/underline-tabs";
-import { WalletTopupForm } from "@/components/market/wallet-topup-form";
+import { useVoucherView } from "@/components/dashboard/voucher-market/voucher-controls";
+import { WALLET_PRIMARY_BUTTON } from "@/components/market/wallet-primitives";
+import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-topup-form";
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
 import { WalletTransferPanel } from "@/components/dashboard/wallet-transfer-panel";
 import { WalletBalanceHero } from "@/components/wallet/wallet-balance-hero";
@@ -28,15 +28,16 @@ import { WalletOwnerAudit, WALLET_AUDIT_ID } from "@/components/wallet/wallet-ow
 import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions";
 import { useWalletData } from "@/components/wallet/use-wallet-data";
 import { ApiError } from "@/lib/api";
-import { WALLET_ACTIONS_ID } from "@/lib/dashboard-nav";
+import { voucherMarketHref, WALLET_ACTIONS_ID } from "@/lib/dashboard-nav";
 import { subscribeMarketBalanceChanged } from "@/lib/market-balance-events";
+import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/lib/market-vouchers";
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
 import { safeMarketReturnPath } from "@/lib/market-wallet-money";
 
 export { WalletActionButton } from "@/components/market/wallet-topup-form";
 
 type TransferPrefill = { email: string; amount: string } | null;
-type WalletTab = "topup" | "redeem" | "send";
+type WalletTab = "topup" | "redeem" | "send" | "sell";
 const TABS_ID = "wallet-actions";
 
 /** Brings the action card into view; links, the navbar and the ledger land here. */
@@ -45,6 +46,39 @@ const focusActions = () => {
   card?.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   card?.focus({ preventScroll: true });
 };
+
+function WalletSellPanel({ version }: { version: number }) {
+  const { t, locale } = useLocaleText();
+  // The policy read includes the public pricing and trading flag (outflowsOpen)
+  // alongside the user's issue limit, without downloading the shop's listings.
+  const { data, error, loading, retry } = useVoucherView<VoucherAccess>("policy", version);
+  if (loading) return <p role="status" className="text-sm text-slate-600">{t("common.loading")}</p>;
+  if (error || !data) return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+      {t("walletPage.sell.error")}
+      <Button variant="outline" size="sm" className="h-9" onPress={retry}>{t("common.retry")}</Button>
+    </div>
+  );
+  const { budget, belowMinimum, canSell } = issueCapacity(data);
+  return (
+    <div className="grid min-w-0 gap-3 text-sm leading-6 text-slate-600">
+      <p>{t("walletPage.sell.intro")}</p>
+      <p className="flex flex-wrap items-baseline gap-x-2">
+        {t("walletPage.sell.balance")}
+        <strong className="break-all text-xl font-semibold tabular-nums text-slate-900">{money(budget)}</strong>
+      </p>
+      {data.outflowsOpen
+        ? <p>{t("walletPage.sell.quote", voucherSellQuote(data.pricing, locale))}</p>
+        : <p role="status">{t("walletPage.sell.closed")}</p>}
+      {belowMinimum && <p className="text-amber-800">{t("walletPage.sell.minimum")}</p>}
+      {canSell && (
+        <Link href={voucherMarketHref({ view: "selling" })} className={`${WALLET_PRIMARY_BUTTON} focus-visible:outline-offset-[-2px] sm:justify-self-start`}>
+          {t("walletPage.sell.action")}<ArrowRight className="size-4" aria-hidden />
+        </Link>
+      )}
+    </div>
+  );
+}
 
 /** `rememberKey` keeps the latest balance for the next visit to paint at once. */
 export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWallet: MarketWallet; rememberKey?: string }) {
@@ -56,7 +90,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   const data = useWalletData(actorId, initialWallet, rememberKey);
   const { wallet } = data;
 
-  const [tab, setTab] = React.useState<WalletTab>(params.get("task") === "transfer" ? "send" : "topup");
+  const linkedTask = params.get("task");
+  const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
+  const [tab, setTab] = React.useState<WalletTab>(linkedTab ?? "topup");
   const [prefill, setPrefill] = React.useState<TransferPrefill>(null);
   const [formBusy, setFormBusy] = React.useState(false);
   // A transfer under review: changing its prefill would drop the quote.
@@ -64,11 +100,10 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   const [refreshError, setRefreshError] = React.useState("");
 
   // Links from notifications and other pages land on the matching card.
-  const linkedTask = params.get("task");
   React.useEffect(() => {
-    if (linkedTask === "transfer") { setTab("send"); focusActions(); }
+    if (linkedTab) { setTab(linkedTab); focusActions(); }
     if (linkedTask === "audit" && isOwner) document.getElementById(WALLET_AUDIT_ID)?.scrollIntoView({ block: "start" });
-  }, [linkedTask, isOwner]);
+  }, [linkedTask, linkedTab, isOwner]);
 
   // Returning from checkout: follow that order until it settles.
   const returnedTopupId = params.get("topup");
@@ -145,6 +180,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
     { id: "topup" as const, label: t("walletPage.topupLabel") },
     { id: "redeem" as const, label: t("walletPage.tab.redeem") },
     { id: "send" as const, label: t("walletPage.tab.send") },
+    { id: "sell" as const, label: t("walletPage.tab.sell") },
   ];
   const panel = (id: WalletTab) => ({
     id: `${TABS_ID}-panel-${id}`,
@@ -217,7 +253,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               onReload={reload}
               voucherLink={false}
             />
-            <p className="text-xs leading-5 text-muted-foreground">{t("walletPage.topupNote")}</p>
+            <WalletUsageNote onNavigate={() => { setTab("sell"); focusActions(); }} />
           </div>
           <div {...panel("redeem")}>
             {actorId ? <WalletVoucherRedeem actor={actorId} embedded /> : null}
@@ -239,6 +275,9 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               onBusyChange={setTransferBusy}
               onTransferred={reload}
             />
+          </div>
+          <div {...panel("sell")}>
+            {tab === "sell" && actorId && <WalletSellPanel key={actorId} version={wallet.version} />}
           </div>
         </section>
       </div>

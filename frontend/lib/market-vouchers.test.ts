@@ -2,14 +2,58 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buyQuantityLimit,
+  issueCapacity,
   voucherMaxBatch,
   voucherOrderLane,
   voucherOrderOpen,
+  voucherSellerStep,
+  voucherSellQuote,
+  voucherUnitPrice,
   voucherWaiting,
   type Order,
   type VoucherOrderLimitReason,
   type VoucherOrderStage,
 } from "./market-vouchers";
+
+const pricing = { minMultiplierBps: 5_000, maxMultiplierBps: 15_000, usdCnyRateMicros: 6_690_000 };
+
+test("a $1 sale follows the market's rounding and limits in both currencies", () => {
+  for (const [bps, usd, cny] of [[4_900, 50, 335], [5_000, 50, 335], [10_000, 100, 669], [15_000, 150, 1004], [15_100, 150, 1004]]) {
+    assert.equal(voucherUnitPrice(100, "USD", bps, pricing), usd);
+    assert.equal(voucherUnitPrice(100, "CNY", bps, pricing), cny);
+  }
+  assert.deepEqual(voucherSellQuote(pricing, "zh-CN"), { price: "原价", amount: "¥6.69", range: "5 折至溢价 50%" });
+  assert.deepEqual(voucherSellQuote({ ...pricing, usdCnyRateMicros: null }, "en"), {
+    price: "face value", amount: "$1.00", range: "50% off to 50% above face value",
+  });
+  const discount = { ...pricing, maxMultiplierBps: 5_000 };
+  assert.deepEqual(voucherSellQuote(discount, "zh-CN"), { price: "5 折", amount: "¥3.35", range: "5 折" });
+  const premium = { ...pricing, minMultiplierBps: 15_000, usdCnyRateMicros: null };
+  assert.deepEqual(voucherSellQuote(premium, "zh-CN"), { price: "溢价 50%", amount: "$1.50", range: "溢价 50%" });
+});
+
+test("selling needs an open market and $1 after both the balance and issue limit", () => {
+  const access = { mintableUnits: "8640000", remainingIssueMinor: 500, outflowsOpen: true };
+  assert.equal(issueCapacity(access).canSell, true);
+  const paused = issueCapacity({ ...access, outflowsOpen: false });
+  assert.equal(paused.canSell, false);
+  assert.equal(paused.max(100), 1);
+  for (const limited of [{ mintableUnits: "8639999" }, { remainingIssueMinor: 99 }]) {
+    const capacity = issueCapacity({ ...access, ...limited });
+    assert.equal(capacity.budget, 99);
+    assert.equal(capacity.belowMinimum, true);
+    assert.equal(capacity.canSell, false);
+  }
+});
+
+test("only first-time sellers see setup, and a saved account advances to issuing", () => {
+  assert.equal(voucherSellerStep(false, false, false), 0);
+  assert.equal(voucherSellerStep(false, false, true), 1);
+  assert.equal(voucherSellerStep(true, false, false), null);
+  assert.equal(voucherSellerStep(false, true, true), null);
+  assert.equal(voucherSellerStep(undefined, false, false), null);
+  assert.equal(voucherSellerStep(false, undefined, false), null);
+});
 
 const allowance = (maxMinor: number, reason: VoucherOrderLimitReason = "perOrder") => ({
   maxMinor,

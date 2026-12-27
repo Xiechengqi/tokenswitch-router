@@ -57,7 +57,7 @@ export function MeterLegend({ tone, soft, label, value }: { tone: RentalTone; so
 }
 
 /** A number worth reading at a glance. Lay several out in `RentalStats`. */
-export function RentalStat({ icon: Icon, label, value, exact, unit, hint }: {
+export function RentalStat({ icon: Icon, label, value, exact, unit, hint, children }: {
   icon: LucideIcon;
   label: string;
   value: string;
@@ -65,6 +65,7 @@ export function RentalStat({ icon: Icon, label, value, exact, unit, hint }: {
   exact?: string;
   unit?: string;
   hint?: string;
+  children?: React.ReactNode;
 }) {
   return (
     <div className="grid min-w-0 content-start gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2.5">
@@ -75,6 +76,7 @@ export function RentalStat({ icon: Icon, label, value, exact, unit, hint }: {
         <strong title={exact} className="text-base font-semibold tabular-nums text-slate-900 sm:text-lg">{value}</strong>
         {unit ? <span className="ml-1 text-xs text-slate-600">/ {unit}</span> : null}
         {hint ? <span className="block truncate text-[11px] leading-4 text-slate-600" title={hint}>{hint}</span> : null}
+        {children}
       </dd>
     </div>
   );

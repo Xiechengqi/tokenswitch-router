@@ -270,9 +270,14 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if item.event_kind == "earnings_converted" {
+        url.set_path("/account/wallet/");
+        url.query_pairs_mut().append_pair("task", "sell");
+        return Some(url.to_string());
+    }
     let provider = matches!(
         item.event_kind.as_str(),
-        "earnings_converted" | "earnings_held" | "earnings_released" | "commission_policy_changed"
+        "earnings_held" | "earnings_released" | "commission_policy_changed"
     );
     url.set_path(if provider {
         "/account/provider-settings/"
@@ -445,10 +450,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Provider service fee updated",
             "The rate below applies to new service periods from the effective time. Committed periods stay unchanged. Automatic income credit has no additional service fee.",
         ),
-        "earnings_converted" => (
-            "Earnings credited to wallet",
-            "Matured provider earnings are available in your platform wallet for services, voucher trades or transfers. Cash withdrawal is not provided.",
-        ),
+        "earnings_converted" => ("Earnings credited to wallet", super::EARNINGS_USAGE_EN),
         "earnings_held" => (
             "Provider earnings on hold",
             "Affected earnings are held while the related issue is reviewed. Review your income records for details.",
@@ -988,6 +990,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View order"
     } else if item.event_kind.starts_with("topup_") {
         "View top-up"
+    } else if item.event_kind == "earnings_converted" {
+        "How to sell your balance"
     } else if item.event_kind.starts_with("earnings_")
         || item.event_kind == "commission_policy_changed"
         || matches!(

@@ -22,6 +22,7 @@ import {
 import { CompactSelect } from "@/components/common/compact-select";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
+import { SellBalanceLink } from "@/components/market/seller-steps";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import {
   api,
@@ -84,6 +85,22 @@ export type Operation = {
   /** What happens to it. */
   hint?: string;
 };
+
+export function PendingEarnings({ rows }: { rows?: Ledger["summary"] }) {
+  const w = useWords();
+  const pending = rows && sum(rows, "pendingUnits");
+  return (
+    <RentalStat
+      icon={Hourglass}
+      label={w("待到账", "Pending")}
+      value={pending === undefined ? "—" : money2(pending)}
+      exact={pending === undefined ? undefined : money(pending)}
+      hint={w("成交 7 天后入钱包", "Paid after 7 days")}
+    >
+      {rows?.some((row) => row.firstSaleMs || BigInt(row.pendingUnits) > 0n || BigInt(row.monthUnits) > 0n) && <SellBalanceLink />}
+    </RentalStat>
+  );
+}
 
 /** The seller's two pages: what is listed, and what it earned. */
 export function SellingTabs({ earnings, choose }: { earnings: boolean; choose: (earnings: boolean) => void }) {
@@ -272,13 +289,7 @@ export function Orders({
               exact={money(sum(rows, "monthUnits"))}
             />
             {seller ? (
-              <RentalStat
-                icon={Hourglass}
-                label={w("待到账", "Pending")}
-                value={money2(sum(rows, "pendingUnits"))}
-                exact={money(sum(rows, "pendingUnits"))}
-                hint={w("成交 7 天后入钱包", "Paid after 7 days")}
-              />
+              <PendingEarnings rows={rows} />
             ) : (
               <RentalStat
                 icon={Hourglass}

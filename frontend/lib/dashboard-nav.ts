@@ -9,6 +9,7 @@ export const DASHBOARD_PROVIDERS_PATH = "/providers/";
 export const DASHBOARD_GATEWAY_PATH = "/gateway/";
 export const DASHBOARD_ACCOUNT_PATH = "/account/";
 export const DASHBOARD_ACCOUNT_WALLET_PATH = "/account/wallet/";
+export const WALLET_SELL_HREF = `${DASHBOARD_ACCOUNT_WALLET_PATH}?task=sell`;
 /** The balance page section the navbar balance focuses when that page is open. */
 export const WALLET_ACTIONS_ID = "wallet-actions";
 export const DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH = "/account/provider-settings/";

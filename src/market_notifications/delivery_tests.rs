@@ -463,6 +463,26 @@ fn integer_amounts_preserve_useful_precision_without_raw_ledger_units() {
     );
 }
 #[test]
+fn earnings_credit_explains_voucher_sales_and_links_to_wallet_sell() {
+    let notice = item(
+        "earnings_converted",
+        json!({"conversionId":"credit-1","amountUnits":"8640000"}),
+    );
+    let dashboard = "https://router.example/";
+    let (_, html, text) = render_email(&notice, dashboard);
+    let (_, telegram) = render(&notice, dashboard);
+    for body in [&html, &text, &telegram] {
+        assert!(body.contains("https://router.example/account/wallet/?task=sell"));
+        assert!(body.contains("voucher market"));
+        assert!(body.contains("Buyers pay you directly"));
+        assert!(body.contains("does not offer withdrawals"));
+    }
+    assert!(telegram.contains("在卡密市场卖给其他用户"));
+    assert!(telegram.contains("平台不提供提现"));
+    assert!(telegram.contains("USD 1.00") && telegram.contains("credit-1"));
+}
+
+#[test]
 fn recipient_and_purpose_policy_suppresses_noise_without_erasing_history() {
     for kind in ["topup_closed_unpaid", "earnings_converted", "refund_status"] {
         assert!(purpose(&item(kind, json!({}))).is_none());

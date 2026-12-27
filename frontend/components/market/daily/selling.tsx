@@ -3,6 +3,7 @@
 import * as React from "react";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSellerStart } from "@/components/market/seller-start";
+import { SellBalanceLink } from "@/components/market/seller-steps";
 import { Alert, Button } from "@heroui/react";
 import { Loader2, Plus } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -153,7 +154,9 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const error = shares.error || offers.error;
   // The form is the page until something is on sale, one button afterwards.
   const [adding, add] = React.useState<boolean>();
-  const target = [...open, ...closed].find((offer) => offer.shareId === focus);
+  const visible = [...open, ...closed];
+  const target = visible.find((offer) => offer.shareId === focus);
+  const firstEarned = visible.find((offer) => BigInt(offer.escrowUnits) > 0n || BigInt(offer.creditedUnits) > 0n);
   const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
@@ -181,7 +184,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
                 <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
               ) : null}
             </div>
-            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
+            {list.map((offer) => <Listing key={offer.id} offer={offer} focused={offer === target} showSellLink={offer === firstEarned} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
           </section>
         ) : null,
       )}
@@ -362,7 +365,7 @@ function Rents({ rents }: { rents: number[] }) {
   );
 }
 
-function Listing({ offer, focused, policy, shop, changed }: { offer: Offer; focused: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
+function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offer: Offer; focused: boolean; showSellLink: boolean; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -442,8 +445,13 @@ function Listing({ offer, focused, policy, shop, changed }: { offer: Offer; focu
             [w("已进钱包", "Paid out"), offer.creditedUnits],
             [w("退给买家", "Refunded"), offer.refundedUnits],
           ] as const
-        ).map(([name, value]) => (
-          <div key={name}><dt className={sub}>{name}</dt><dd className="text-sm font-semibold text-slate-900">{money(value)}</dd></div>
+        ).map(([name, value], index) => (
+          <div key={name}>
+            <dt className={sub}>{name}</dt>
+            <dd className="flex flex-wrap items-baseline gap-x-2 text-sm font-semibold text-slate-900">
+              {money(value)}{index === 0 && showSellLink && <SellBalanceLink />}
+            </dd>
+          </div>
         ))}
       </dl>
       {buyers.length ? (

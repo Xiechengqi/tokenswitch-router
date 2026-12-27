@@ -1112,6 +1112,18 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
 }
 
 #[test]
+fn seller_setup_remembers_issued_cards_even_after_redemption() {
+    let (c, seller, buyer) = fixture(100);
+    let has_cards = |user| view(&c, user, "paymentProfile", "", AT).unwrap()["hasCards"].clone();
+    assert_eq!(has_cards(&seller), json!(false));
+    let card = issue(&c, &seller, 100);
+    assert_eq!(has_cards(&seller), json!(true));
+    redeem_own(&c, &seller, &card, AT).unwrap();
+    assert_eq!(has_cards(&seller), json!(true));
+    assert_eq!(has_cards(&buyer), json!(false));
+}
+
+#[test]
 fn selected_cards_redeem_together_and_show_one_by_one() {
     let (c, seller, _) = fixture(1_300);
     let cards: Vec<String> = (0..3).map(|_| issue(&c, &seller, 100)).collect();

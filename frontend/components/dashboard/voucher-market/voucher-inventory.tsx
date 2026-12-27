@@ -2,10 +2,13 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Plus, Wallet } from "lucide-react";
+import { SellerSteps } from "@/components/market/seller-steps";
 import {
   faceLabel,
+  issueCapacity,
   money,
   multiplierText,
+  voucherSellerStep,
   type Listing,
   type ListingHiddenReason,
   type VoucherAccess,
@@ -24,7 +27,6 @@ import {
 import { VoucherCardGrid } from "./voucher-cards";
 import {
   IssueDialog,
-  issueCapacity,
   PaymentDialog,
 } from "./voucher-selling-dialogs";
 
@@ -52,17 +54,19 @@ type Dialog =
  */
 export function VoucherInventory({
   access,
+  hasOrders,
   work,
   orderFilter,
   onClearFilter,
 }: {
   access: VoucherAccess;
+  hasOrders: boolean | undefined;
   work: Actions;
   orderFilter: string;
   onClearFilter: () => void;
 }) {
   const t = useVText();
-  const payment = useVoucherView<{ payment: VoucherPaymentProfile | null }>(
+  const payment = useVoucherView<{ payment: VoucherPaymentProfile | null; hasCards?: boolean }>(
     "paymentProfile",
     work,
   );
@@ -100,6 +104,30 @@ export function VoucherInventory({
     setDialog(null);
   };
   const ready = !!payment.data && !payment.loading && !own.loading;
+  const checking = !payment.data && payment.loading || !payment.data?.hasCards && hasOrders === undefined;
+  const step = orderFilter || listings.length ? null : voucherSellerStep(payment.data?.hasCards, hasOrders, !!profile);
+  const canList = !!profile && access.outflowsOpen;
+  const canIssue = ready && !work.busy && !capacity.belowMinimum;
+  const issue = () => open({ kind: "issue" });
+  const setupButton = (
+    <Button size="sm" variant={step === 0 ? "primary" : "outline"} className="h-9 min-w-0 max-w-full shrink justify-self-start"
+      isDisabled={!payment.data || work.busy} onPress={() => open({ kind: "payment" })}>
+      <Wallet className="size-4 shrink-0" aria-hidden />
+      {step === 0 ? t("Set up a payment account", "设置收款账户") : t("Payment setup", "收款设置")}
+      {profile ? (
+        <span className="min-w-0 max-w-[9rem] truncate font-normal text-slate-500">· {profile.method} {profile.currency}</span>
+      ) : payment.data && step === null ? (
+        <span className="font-normal text-amber-700">· {t("not set", "未设置")}</span>
+      ) : null}
+    </Button>
+  );
+  const issueButton = (
+    <Button size="sm" variant={listings.length || step === 0 ? "outline" : "primary"} className="h-9 shrink-0"
+      isDisabled={!canIssue || (step !== null && !canList)} onPress={issue}>
+      <Plus className="size-4" aria-hidden />
+      {step === null ? t("Issue cards", "制卡") : t("Issue and list", "制卡并挂售")}
+    </Button>
+  );
 
   return (
     <section aria-labelledby="voucher-stock" className="grid min-w-0 gap-3">
@@ -113,37 +141,12 @@ export function VoucherInventory({
             {money(capacity.budget)}
           </span>
         </span>
-        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-9 min-w-0 max-w-full shrink"
-            isDisabled={!payment.data || work.busy}
-            onPress={() => open({ kind: "payment" })}
-          >
-            <Wallet className="h-4 w-4 shrink-0" aria-hidden />
-            {t("Payment setup", "收款设置")}
-            {profile ? (
-              <span className="min-w-0 max-w-[9rem] truncate font-normal text-slate-500">
-                · {profile.method} {profile.currency}
-              </span>
-            ) : payment.data ? (
-              <span className="font-normal text-amber-700">
-                · {t("not set", "未设置")}
-              </span>
-            ) : null}
-          </Button>
-          <Button
-            size="sm"
-            variant={listings.length ? "outline" : "primary"}
-            className="h-9 shrink-0"
-            isDisabled={!ready || work.busy || capacity.budget < 100}
-            onPress={() => open({ kind: "issue" })}
-          >
-            <Plus className="h-4 w-4" aria-hidden />
-            {t("Issue cards", "制卡")}
-          </Button>
-        </div>
+        {!checking && step === null && (
+          <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+            {setupButton}
+            {issueButton}
+          </div>
+        )}
       </div>
 
       {!access.outflowsOpen ? (
@@ -200,16 +203,54 @@ export function VoucherInventory({
         </div>
       ) : null}
 
-      <VoucherCardGrid
-        mode="selling"
-        work={work}
-        orderFilter={orderFilter}
-        onClearFilter={onClearFilter}
-        access={access}
-        profile={profile}
-        listings={listings}
-        onNeedPayment={() => open({ kind: "payment" })}
-      />
+      {checking ? (
+        <p role="status" className="text-sm text-slate-600">{t("Loading…", "加载中…")}</p>
+      ) : step !== null ? (
+        <SellerSteps current={step} steps={[
+          {
+            title: t("Buyers pay directly into your account", "买家直接付款到你的收款账户"),
+            content: setupButton,
+          },
+          {
+            title: t("Turn your balance into vouchers and set a price", "用平台余额制卡，自己定价"),
+            content: <>
+              {capacity.belowMinimum && (
+                <p className="text-xs leading-5 text-amber-800">
+                  {t("You need at least $1 available to issue a card.", "可制卡余额不足，最低 $1 才能制卡。")}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {issueButton}
+                {!canList && (
+                  <Button size="sm" variant="ghost" className="h-9" isDisabled={!canIssue} onPress={issue}>
+                    {t("Issue without listing", "仅制卡")}
+                  </Button>
+                )}
+              </div>
+            </>,
+          },
+          {
+            title: t("Verify payment before releasing the cards", "买家付款后，核实到账再确认交卡"),
+            content: (
+              <p className="text-xs leading-5 text-slate-600">
+                {t("Check your own account. A screenshot alone isn’t proof of payment. A handler on this site decides disputes.",
+                  "不要只看截图，以自己账户到账为准。有争议由本站处理人裁决。")}
+              </p>
+            ),
+          },
+        ]} />
+      ) : (
+        <VoucherCardGrid
+          mode="selling"
+          work={work}
+          orderFilter={orderFilter}
+          onClearFilter={onClearFilter}
+          access={access}
+          profile={profile}
+          listings={listings}
+          onNeedPayment={() => open({ kind: "payment" })}
+        />
+      )}
 
       {dialog?.kind === "issue" ? (
         <IssueDialog

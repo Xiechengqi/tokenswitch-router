@@ -41,6 +41,14 @@ test("notification center labels cover every category and known new kind in both
   assert.equal(notificationKindKey("future_kind"), "notificationCenter.other");
 });
 
+test("earnings credits open Sell in the wallet and have a localized title", () => {
+  const credit = { ...item, eventKind: "earnings_converted", objectKind: "earning_conversion", payload: { href: "https://invalid.test" } };
+  assert.equal(notificationHref(credit), "/account/wallet/?task=sell");
+  const key = notificationKindKey(credit.eventKind);
+  assert.equal(messages["zh-CN"][key], "收益已转入平台余额");
+  assert.equal(messages.en[key], "Earnings credited to your balance");
+});
+
 test("notification links use existing local routes and cannot follow payload URLs", () => {
   assert.equal(notificationHref({ ...item, eventKind: "client_workspace_ready", objectKind: "client_lease", objectId: "lease/1" }),
     "/?tab=mine&focusKind=clientLease&focusId=lease%2F1&action=workspace");

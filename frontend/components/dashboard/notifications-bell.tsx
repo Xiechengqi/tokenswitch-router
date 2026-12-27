@@ -227,6 +227,9 @@ export function NotificationsBell() {
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
                 {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {item.eventKind === "earnings_converted" && (
+                  <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
+                )}
                 {item.objectKind === "token_listing" ? (
                   <p className="mt-1 break-words text-xs leading-5 text-slate-600">
                     {typeof item.payload.share === "string" && <span className="font-medium">{item.payload.share} · </span>}

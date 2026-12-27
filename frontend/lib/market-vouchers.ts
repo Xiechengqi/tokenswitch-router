@@ -536,6 +536,20 @@ export function money(minor: number | bigint, currency = "USD") {
   const symbol = currencySymbol[currency];
   return symbol ? symbol + amount : `${currency} ${amount}`;
 }
+/** How much of the wallet one face can turn into cards. */
+export function issueCapacity(access: Pick<VoucherAccess, "mintableUnits" | "remainingIssueMinor" | "outflowsOpen">) {
+  const available = Number(BigInt(access.mintableUnits) / 86400n);
+  const budget = Math.min(available, access.remainingIssueMinor);
+  return {
+    available,
+    /** What can be issued now: the wallet or the outstanding card limit. */
+    budget,
+    belowMinimum: budget < voucherFaces[0],
+    canSell: access.outflowsOpen && budget >= voucherFaces[0],
+    max: (face: number) => Math.min(voucherMaxBatch, Math.floor(budget / face)),
+  };
+}
+
 /** The multiplier a new listing starts at: the face value. */
 export const voucherDefaultMultiplierBps = 10_000;
 /** `0.90×` */
@@ -566,6 +580,29 @@ export function voucherUnitPrice(faceMinor: number, currency: string, bps: numbe
   const minor = (BigInt(faceMinor) * BigInt(rate) * BigInt(effective) + scale / 2n) / scale;
   return Math.max(1, Number(minor));
 }
+/** Only a confirmed empty history starts the guide. Older servers omit hasCards. */
+export function voucherSellerStep(hasCards: boolean | undefined, hasOrders: boolean | undefined, hasPayment: boolean) {
+  if (hasCards !== false || hasOrders !== false) return null;
+  return hasPayment ? 1 : 0;
+}
+
+/** A $1 card at face value, or the nearest price the current range allows. */
+export function voucherSellQuote(pricing: VoucherPricing, locale: string) {
+  const { minMultiplierBps: min, maxMultiplierBps: max } = pricing;
+  const zh = locale === "zh-CN";
+  const label = (bps: number) => {
+    const delta = (bps - voucherDefaultMultiplierBps) / 100;
+    if (!delta) return zh ? "原价" : "face value";
+    if (delta < 0) return zh ? `${bps / 1000} 折` : `${-delta}% off`;
+    return zh ? `溢价 ${delta}%` : `${delta}% above face value`;
+  };
+  const bps = Math.min(max, Math.max(min, voucherDefaultMultiplierBps));
+  const currency = pricing.usdCnyRateMicros ? "CNY" : "USD";
+  const amount = money(voucherUnitPrice(100, currency, bps, pricing)!, currency);
+  const range = min === max ? label(min) : `${label(min)}${zh ? "至" : " to "}${label(max)}`;
+  return { price: label(bps), amount, range };
+}
+
 /** A face value: whole dollars without cents (`$10`). */
 export function faceLabel(minor: number) {
   return minor % 100 === 0

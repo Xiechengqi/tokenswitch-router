@@ -4,6 +4,7 @@ import { Button, Modal } from "@heroui/react";
 import { CircleDot } from "lucide-react";
 import {
   faceLabel,
+  issueCapacity,
   money,
   multiplierText,
   parseMultiplierBps,
@@ -16,7 +17,6 @@ import {
   type VoucherPayment,
   type VoucherPaymentProfile,
   type VoucherPricing,
-  voucherMaxBatch,
 } from "@/lib/market-vouchers";
 import { cn } from "@/lib/utils";
 import {
@@ -264,18 +264,6 @@ export function MultiplierField({
       </span>
     </div>
   );
-}
-
-/** How much of the wallet one face can turn into cards. */
-export function issueCapacity(access: VoucherAccess) {
-  const available = Number(BigInt(access.mintableUnits) / 86400n);
-  const budget = Math.min(available, access.remainingIssueMinor);
-  return {
-    available,
-    /** What can be issued now: the wallet or the outstanding card limit. */
-    budget,
-    max: (face: number) => Math.min(voucherMaxBatch, Math.floor(budget / face)),
-  };
 }
 
 /** The multiplier new cards of a face start at: the seller's busiest tier for it, else the face value. */
