@@ -1,6 +1,6 @@
 # 首页市场导购（Market guide）
 
-首页用「你要怎么用？」回答买家该进 Token、Share 还是 Client 市场。游客和登录买家都能看到；买家可以收起，收起状态只保存在当前浏览器的 `localStorage`（`tokenswitch.market-guide.collapsed`）。收起状态在浏览器绘制前读取，避免先展开再收起。
+首页用「你要怎么用？」帮助买家和卖家选择市场。游客和登录用户都能看到。收起状态只保存在当前浏览器的 `localStorage`（`tokenswitch.market-guide.collapsed`）。收起状态在浏览器绘制前读取，避免先展开再收起。
 
 ## 页面行为
 
@@ -8,12 +8,33 @@
   - 「偶尔用，或给程序调用」→ `/token-market/`
   - 「每天都用 AI 写代码」→ `/share-market/`
   - 「已有订阅，想要一台固定的机器」→ `/client-market/`
+- 三张卡下方的「有闲置账号或机器？挂出来卖」随指引收起。按量卖 Token、按天卖额度、出租 Client 分别进入 `/token-market/?view=selling`、`/share-market/?view=selling`、`/client-market/?view=selling`。
 - 卡片实时数字来自 `GET /v1/market-guide`。市场关闭、接口部分失败时没有数字和报错；市场开着但没有可买库存时写「暂时没货，可设提醒」。三张卡不是 `aria-live` 区域，避免 30 秒刷新反复播报。
 - Token 与 Share 都开放、并且至少一个产品在任一额度有 Share 价格时，对比区出现。首次请求未返回前显示同区域骨架；请求失败或返回后没有可比产品时骨架收起。
 - 产品顺序固定为 ChatGPT、Claude、Gemini、Grok。产品按钮列出所有任一额度可比较的产品；只有一个产品时按钮隐藏，标题写成「ChatGPT：哪个更划算」/「ChatGPT: which is cheaper」。多个产品时标题仍是「哪个更划算」。
 - 对比输入：每日用量 `$15/$30/$60/$120`（沿用轻度、日常、重度、团队说法），每月使用 1–30 天，默认 22 天。当前产品在某个额度没有 Share 时，该额度按钮仍显示但禁用，并用 `title`/无障碍名称说明「这个额度暂时没有」。切到当前额度不可用的产品时，界面自动落到数值最近的可用额度；计算和 Share 深链都使用落档后的额度。
 - Token 与 Share 价格分别是链接；Share 链接携带 `view=shop&dailyUsd=<额度>&family=<产品>`。便宜的一边用 `font-semibold text-slate-900`，另一边用 `font-normal text-slate-600`；同价时两边样式相同。Share 价格若来自不稳定库存，价格后显示与商店相同的「常中断」/「Often down」警告标签。
 - 对比结果保留 `aria-live`，底部说明固定为「用量按官方 API 价格折算；Token 按实际用量计费，这里是估算。」
+
+## 开始挂售
+
+三个市场都显示「挂售」页签。游客可以看步骤，点「登录后开始」登录。Client 市场的「审计」仍需审计权限。
+
+| 当前状态 | 挂售页的下一步 |
+| --- | --- |
+| 还没有 Client | 在 Linux 主机上用 root 执行安装命令。命令只在登录后显示，使用当前账号的邮箱 |
+| 没有在线的自有 Client，且有待首次登录的安装 | `pendingClients` 最多列出 3 台最近 7 天用当前邮箱安装、在线且待确认的 Client，最新的在前。点「打开 Client」在新标签页登录确认，确认后自动进入下一步。不是你装的就不要登录 |
+| Client 全部离线 | 启动 Client 或检查网络，无需重新安装 |
+| Client 在线，还没有 Share | Token 和 Share 卖家可以打开自有 Client，登录账号并建 Share。最多列出三台，更多机器点「查看全部」 |
+| 已有 Share | 回到市场查看挂售条件、不可售原因或定价表单 |
+| 出租 Client | 安装上线后直接选择 Client 定价，无需建 Share |
+
+引导只展开当前步骤，有人等待时在下方显示「买家在等」。服务费取自当前市场报价或 `GET /v1/market-wallet/commission-policy`。已有挂售或收益记录的卖家继续使用原工作区。Token 新卖家看不到空收益卡，仍可展开「额度与收益怎么算」。
+
+登录后的挂售页通过 `GET /v1/client-market/online/seller-summary` 读取自己的进度。引导未完成且页面可见时每 10 秒更新，切回页面立即更新。检测到新 Share 后重新读取市场库存。
+
+- `ownedClients` 只统计名下仍有效的安装，排除已回收或卸载的机器。`onlineClients` 按当前在线连接和已启用的隧道计数。`clients` 只列出本人可打开的控制台，包含安装 ID、名称和地址，不含密钥或租客信息。
+- `shareCount` 按 Share 所有者统计。`hasTokenListings` 包括已生效后下架的 Token 挂售。Client 的 `listed`、`rented`、`history` 和 `canSell` 继续保留。这个私有接口不影响首页公开统计。
 
 ## 公开接口
 

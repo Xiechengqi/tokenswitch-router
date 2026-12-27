@@ -217,6 +217,7 @@ export function MarketGuide() {
     {
       key: "token",
       href: "/token-market/",
+      sell: w("按量卖 Token", "Sell tokens by usage"),
       usage: w("偶尔用，或给程序调用", "Occasional use, or calls from a program"),
       description: w("按用量付费，用多少付多少。", "Pay per use, only for what you use."),
       market: w("Token 市场", "Token Market"),
@@ -225,6 +226,7 @@ export function MarketGuide() {
     {
       key: "share",
       href: "/share-market/",
+      sell: w("按天卖额度", "Sell daily quota"),
       usage: w("每天都用 AI 写代码", "You code with AI every day"),
       description: w("每天固定额度，按 30 天付。", "A fixed daily quota, prepaid for 30 days."),
       market: w("Share 市场", "Share Market"),
@@ -233,6 +235,7 @@ export function MarketGuide() {
     {
       key: "client",
       href: "/client-market/",
+      sell: w("出租 Client", "Rent out a Client"),
       usage: w("已有订阅，想要一台固定的机器", "Already subscribed and want a dedicated machine"),
       description: w("把自己的订阅放上去独占使用。", "Put your own subscription on it for exclusive use."),
       market: w("Client 市场", "Client Market"),
@@ -309,6 +312,16 @@ export function MarketGuide() {
             </Link>
           ))}
         </div>
+
+        <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
+          <span>{w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
+          {cards.map((card) => (
+            <Link key={card.key} href={card.href + "?view=selling"}
+              className={cn("inline-flex h-9 items-center rounded font-medium text-accent hover:underline", cardFocus)}>
+              {card.sell}
+            </Link>
+          ))}
+        </p>
 
         {compareOpen && selected && comparison ? (
           <section aria-label={compareTitle} className="grid min-w-0 gap-3 rounded-xl border border-border bg-white p-4 shadow-sm">

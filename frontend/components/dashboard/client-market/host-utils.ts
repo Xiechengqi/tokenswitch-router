@@ -7,8 +7,7 @@ export const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
 
 export type ClientMarketWorkspace = "catalog" | "selling" | "audit";
 
-/** The requested tab. Whether the viewer may see it is decided later, once the
- * seller summary and session capability are known. */
+/** Only the audit tab requires a session capability. */
 export function clientMarketWorkspaceFromQuery(view: string | null, tab: string | null): ClientMarketWorkspace {
   if (view === "selling" || view === "audit") return view;
   if (!view && tab === "mine") return "selling";

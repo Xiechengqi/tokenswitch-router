@@ -19,7 +19,8 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ClientTerminationDialog } from "@/components/market/client-termination-dialog";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { ApiError } from "@/lib/api";
-import { getClientSellerSummary, getCurrentClientSellerItems, type ClientSellerSummary } from "@/lib/client-seller-summary";
+import { getCurrentClientSellerItems } from "@/lib/client-seller-summary";
+import { useSellerStart } from "@/components/market/seller-start";
 import {
   getOnlineListings,
   getOwnedOnlineListings,
@@ -100,8 +101,6 @@ function OnlineMarketView({
   const authenticated = Boolean(actor);
   const [catalog, setCatalog] = React.useState<OnlineListing[] | null>(null);
   const [inventory, setInventory] = React.useState<SellerInventory | null>(null);
-  const [sellerSummary, setSellerSummary] = React.useState<ClientSellerSummary | null>(null);
-  const [summaryFailed, setSummaryFailed] = React.useState(false);
   const [reloadVersion, setReloadVersion] = React.useState(0);
   const [loadError, setLoadError] = React.useState<{ view: ClientMarketWorkspace; message: string } | null>(null);
   const [loadingView, setLoadingView] = React.useState<ClientMarketWorkspace | null>(null);
@@ -113,8 +112,7 @@ function OnlineMarketView({
   const requested = explicitDestination
     ? clientMarketWorkspaceFromQuery(params.get("view"), params.get("tab"))
     : rememberedWorkspace ?? "catalog";
-  const showSelling = authenticated && (sellerSummary?.canSell === true || sellerSummary === null && requested === "selling");
-  const view = (requested === "selling" && showSelling) || (requested === "audit" && canAudit) ? requested : "catalog";
+  const view = requested === "audit" && !canAudit ? "catalog" : requested;
   const providerId = params.get("provider");
   const focusId = params.get("focus");
   const addOpen = params.get("add") === "1";
@@ -127,25 +125,17 @@ function OnlineMarketView({
     });
   }, [view]);
 
-  React.useEffect(() => {
-    if (!authenticated) return;
-    const controller = new AbortController();
-    void getClientSellerSummary(controller.signal)
-      .then((summary) => {
-        if (controller.signal.aborted) return;
-        setSellerSummary(summary);
-        setSummaryFailed(false);
-      })
-      .catch((cause) => {
-        if (controller.signal.aborted) return;
-        if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) setSellerSummary(null);
-        setSummaryFailed(true);
-      });
-    return () => controller.abort();
-  }, [authenticated, reloadVersion]);
+  const onAddOpen = () => updateSearch((next) => next.set("add", "1"));
+  const { guide } = useSellerStart("client", {
+    enabled: view === "selling",
+    version: reloadVersion,
+    hasListings: !!inventory?.items.length,
+    onList: onAddOpen,
+  });
+  const showInventory = view === "selling" && authenticated && (!guide || addOpen);
 
   React.useEffect(() => {
-    if (view === "audit") return;
+    if (view !== "catalog" && !showInventory) return;
     const controller = new AbortController();
     let busy = false;
     let timer: number | undefined;
@@ -190,7 +180,7 @@ function OnlineMarketView({
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [reloadVersion, t, view]);
+  }, [reloadVersion, t, view, showInventory]);
 
   const terminationWork = useClientTerminationWorkspace(view === "audit" ? undefined : actor);
   const terminations = React.useMemo(
@@ -273,51 +263,50 @@ function OnlineMarketView({
       : listing);
   const workspaceItems = [
     { id: "catalog" as const, label: t("market.tab.catalog") },
-    ...(showSelling ? [{ id: "selling" as const, label: t("market.tab.selling") }] : []),
+    { id: "selling" as const, label: t("market.tab.selling") },
     ...(canAudit ? [{ id: "audit" as const, label: t("market.tab.audit") }] : []),
   ];
   const viewError = loadError?.view === view ? loadError.message : "";
 
-  if (!authenticated && params.get("scope") === "mine") return (
+  if (view === "catalog" && !authenticated && params.get("scope") === "mine") return (
     <div className="mx-auto py-12"><Button onPress={() => window.dispatchEvent(new Event("router-open-login"))}>{t("nav.login")}</Button></div>
   );
   return (
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
-      {workspaceItems.length > 1 && (
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-          <SegmentedControl value={view} onChange={selectWorkspace} ariaLabel={t("clientMarket.shop.workspaceLabel")} size="sm" items={workspaceItems} />
-          {view === "selling" && <MarketRefreshButton busy={loadingView === view} onRefresh={reload} />}
-        </div>
-      )}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+        <SegmentedControl value={view} onChange={selectWorkspace} ariaLabel={t("clientMarket.shop.workspaceLabel")} size="sm" items={workspaceItems} />
+        {view === "selling" && authenticated && <MarketRefreshButton busy={loadingView === view} onRefresh={reload} />}
+      </div>
       {view !== "audit" ? checkout.pendingBanner : null}
-      {viewError || (view === "selling" && summaryFailed && sellerSummary === null) ? (
+      {viewError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
-          {viewError || t("clientMarket.shop.sellerUnavailable")}
+          {viewError}
           <Button size="sm" variant="ghost" className="h-9" onPress={reload}>{t("common.retry")}</Button>
         </div>
       ) : null}
       {view === "audit" ? (
         <ClientRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
-        inventory || !viewError ? <div className="grid min-w-0 gap-4">
+        <div className="grid min-w-0 gap-4">
+          {!showInventory && guide}
           <BuyersWaiting market="client" version={reloadVersion} names={clientAlertNames} />
-          <SellerWorkspace
-          listings={inventory?.listings ?? []}
-          items={inventory?.items ?? []}
-          loaded={inventory !== null}
-          addOpen={addOpen}
-          initialInstallation={params.get("installation")}
-          onAddOpen={() => updateSearch((next) => next.set("add", "1"))}
-          onAddClose={() => updateSearch((next) => {
-            next.delete("add");
-            next.delete("installation");
-          })}
-          onChanged={reload}
-          revision={reloadVersion}
-          terminations={terminations}
-          onTerminationOpen={openTermination}
-        />
-        </div> : null
+          {showInventory && (inventory || !viewError) && <SellerWorkspace
+            listings={inventory?.listings ?? []}
+            items={inventory?.items ?? []}
+            loaded={inventory !== null}
+            addOpen={addOpen}
+            initialInstallation={params.get("installation")}
+            onAddOpen={onAddOpen}
+            onAddClose={() => updateSearch((next) => {
+              next.delete("add");
+              next.delete("installation");
+            })}
+            onChanged={reload}
+            revision={reloadVersion}
+            terminations={terminations}
+            onTerminationOpen={openTermination}
+          />}
+        </div>
       ) : mine || catalog || !viewError ? (
         <DashboardDataProvider enabled={mine}>
           <ShopCatalog

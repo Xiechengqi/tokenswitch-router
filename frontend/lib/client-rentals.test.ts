@@ -94,7 +94,7 @@ test("buyer checkout reveals the rented workspace in the catalog and the market 
   assert.match(online, /canAudit=\{!!actor && session\?\.canAuditClientMarket === true\}/);
   assert.match(online, /canAudit \? \[\{ id: "audit" as const/);
   assert.match(online, /view === "audit" \? \([\s\S]*?<ClientRentalAuditPanel/);
-  assert.match(online, /showSelling \? \[\{ id: "selling" as const/);
+  assert.match(online, /\n\s+\{ id: "selling" as const, label: t\("market.tab.selling"\)/);
   assert.match(online, /next\.set\("scope", "mine"\)/);
   assert.match(online, /revision=\{auditRevision\}/);
   assert.match(source("components/dashboard/client-market/client-checkout.tsx"), /onReceipt\(leaseId,\s*state\)/);

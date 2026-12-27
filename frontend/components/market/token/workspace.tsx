@@ -9,7 +9,6 @@ import { publicPages } from "@/lib/public-pages";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
-import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
 import { spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
@@ -51,8 +50,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     items.push(
       { id: "keys", label: w("API Key", "API keys") },
       { id: "usage", label: w("我的用量", "My usage") },
-      { id: "selling", label: w("挂售", "Sell") },
     );
+  items.push({ id: "selling", label: w("挂售", "Sell") });
   if (owner) items.push({ id: "manage", label: w("管理", "Manage") });
   const [offer, setOffer] = React.useState(
     params.get("offer") ?? (params.get("model") ? "_/" + params.get("model") : ""),
@@ -153,13 +152,13 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     <main className={marketPage}>
       <MarketHeader<View>
         title={titleOf(w)}
-        intro={authed ? intro[view] : descriptionOf(w)}
+        intro={authed || view === "selling" ? intro[view] : descriptionOf(w)}
         view={view}
         items={items}
         show={(next) => {
           if (next !== view || usage.mode === "earnings") changeView(next);
         }}
-        signIn={authed ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
+        signIn={authed || view === "selling" ? undefined : w("登录后调用或挂售", "Sign in to call or sell")}
       />
       {!authed && requested === "selling" && params.has("share") && (
         <Alert status="accent">
@@ -221,7 +220,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           refresh={bump}
           openUsage={(keyId) => changeView("usage", { mode: "usage", keyId })}
         />
-      ) : view === "selling" && usage.mode === "earnings" ? (
+      ) : view === "selling" && authed && usage.mode === "earnings" ? (
         <Orders
           mode="earnings"
           back={() => changeView("selling")}
@@ -232,15 +231,13 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           refresh={bump}
         />
       ) : view === "selling" && data ? (
-        <>
-          <BuyersWaiting market="token" />
-          <Selling
-            catalog={data}
-            version={version}
-            refresh={bump}
-            openEarnings={() => changeView("selling", { mode: "earnings" })}
-          />
-        </>
+        <Selling
+          authed={authed}
+          catalog={data}
+          version={version}
+          refresh={bump}
+          openEarnings={() => changeView("selling", { mode: "earnings" })}
+        />
       ) : view === "manage" ? (
         <Manage draft={draft} setDraft={setDraft} version={version} refresh={bump} />
       ) : view === "usage" ? (

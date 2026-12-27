@@ -673,9 +673,10 @@ export function ClientBoard({
       clearRegionFilters();
     };
     const sync = () => {
-      if (workspaceIntent(location.search)) openMine("client");
+      const mine = windowHasMineClientListTab();
+      if (workspaceIntent(location.search) || (mine && new URLSearchParams(location.search).get("view") === "client")) openMine("client");
       else if (readConnectIntent(location.search)) openMine("share");
-      else setUrlMine(windowHasMineClientListTab());
+      else setUrlMine(mine);
     };
     sync();
     window.addEventListener("popstate", sync);

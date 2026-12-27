@@ -18,6 +18,8 @@ import type { ScheduleEdit, ScheduleFeed } from "./schedule";
 import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
+import { BuyersWaiting } from "@/components/market/alerts/demand";
+import { useSellerStart } from "@/components/market/seller-start";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { SellingTabs } from "./orders";
 import { QuotaMeter, RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
@@ -786,11 +788,13 @@ function Section({
 }
 
 export function Selling({
+  authed,
   catalog,
   version,
   refresh,
   openEarnings,
 }: {
+  authed: boolean;
   catalog: Catalog;
   version: number;
   refresh: () => void;
@@ -798,7 +802,7 @@ export function Selling({
 }) {
   const w = useWords();
   const [tick, reload] = React.useReducer((n) => n + 1, 0);
-  const supply = useData<ScheduleFeed & { items: Supply[]; revision: number }>("me/supply", version + tick, 15000);
+  const supply = useData<ScheduleFeed & { items: Supply[]; revision: number }>(authed ? "me/supply" : null, version + tick, 15000);
   const feed = supply.data;
   React.useEffect(() => {
     if (!feed?.serverNowMs) return;
@@ -814,7 +818,7 @@ export function Selling({
       document.removeEventListener("visibilitychange", visible);
     };
   }, [feed]);
-  const earnings = useData<Ledger>("me/earnings?summaryOnly=true", version, 30000);
+  const earnings = useData<Ledger>(authed ? "me/earnings?summaryOnly=true" : null, version, 30000);
   const [selected, select] = React.useState<{ s: Supply; remove: boolean }>();
   const pendingId = React.useRef<{ request: string; id: string } | null>(null);
   const submit = useAction();
@@ -864,6 +868,16 @@ export function Selling({
   const eligible = rest.filter((g) => g.some((x) => x.available));
   const blocked = rest.filter((g) => !eligible.includes(g));
   const totals = earnings.data?.summary;
+  const hasShares = !!all.length || !!Object.keys(feed?.schedules ?? {}).length;
+  const { guide, hasSales } = useSellerStart("token", {
+    enabled: !authed || !!(feed && totals),
+    hasShares,
+    hasListings: !!mine.length,
+    hasEarnings: !!totals?.length,
+    commissionBps: catalog.email ? catalog.commissionBps : undefined,
+    refreshShares: reload,
+    version,
+  });
   const today = totals?.reduce((n, t) => n + t.todayRequests, 0);
   // What this seller can sell, at the price of the supplier behind it.
   const sold = all.flat().filter((s) => s.reason !== "model_mismatch" && (s.authorized || s.available));
@@ -1002,45 +1016,49 @@ export function Selling({
   const error = supply.error || earnings.error || (!selected && submit.error);
   return (
     <div className="grid min-w-0 gap-5">
+      {guide}
+      <BuyersWaiting market="token" />
       {notice ? <Alert status="accent">{notice}</Alert> : null}
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <SellingTabs earnings={false} choose={(earnings) => earnings && openEarnings()} />
-        <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
-        <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
-      </div>
-      <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
-        <RentalStat
-          icon={Tag}
-          label={w("到手价", "You receive")}
-          value={net.length ? range.map(multiple).join("–") + "×" : "—"}
-          unit={w("官方价", "list price")}
-          hint={
-            catalog.email
-              ? w("已扣服务费", "After the fee of") + " " + catalog.commissionBps / 100 + "%"
-              : w("报价暂不可用", "Pricing unavailable")
-          }
-        />
-        <RentalStat
-          icon={Coins}
-          label={w("今日净收益", "Net today")}
-          value={totals ? money2(sum(totals, "todayUnits")) : "—"}
-          exact={totals && money(sum(totals, "todayUnits"))}
-          hint={today === undefined ? undefined : requestText(w, today)}
-        />
-        <RentalStat
-          icon={Wallet}
-          label={w("本月净收益", "Net this month")}
-          value={totals ? money2(sum(totals, "monthUnits")) : "—"}
-          exact={totals && money(sum(totals, "monthUnits"))}
-        />
-        <RentalStat
-          icon={Hourglass}
-          label={w("待到账", "Pending")}
-          value={totals ? money2(sum(totals, "pendingUnits")) : "—"}
-          exact={totals && money(sum(totals, "pendingUnits"))}
-          hint={w("成交 7 天后入钱包", "Paid after 7 days")}
-        />
-      </dl>
+      {hasSales && <>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <SellingTabs earnings={false} choose={(earnings) => earnings && openEarnings()} />
+          <span className={"ml-auto " + muted}>{w("按 UTC 日期统计", "Days in UTC")}</span>
+          <MarketRefreshButton busy={supply.loading || earnings.loading} onRefresh={refresh} />
+        </div>
+        <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
+          <RentalStat
+            icon={Tag}
+            label={w("到手价", "You receive")}
+            value={net.length ? range.map(multiple).join("–") + "×" : "—"}
+            unit={w("官方价", "list price")}
+            hint={
+              catalog.email
+                ? w("已扣服务费", "After the fee of") + " " + catalog.commissionBps / 100 + "%"
+                : w("报价暂不可用", "Pricing unavailable")
+            }
+          />
+          <RentalStat
+            icon={Coins}
+            label={w("今日净收益", "Net today")}
+            value={totals ? money2(sum(totals, "todayUnits")) : "—"}
+            exact={totals && money(sum(totals, "todayUnits"))}
+            hint={today === undefined ? undefined : requestText(w, today)}
+          />
+          <RentalStat
+            icon={Wallet}
+            label={w("本月净收益", "Net this month")}
+            value={totals ? money2(sum(totals, "monthUnits")) : "—"}
+            exact={totals && money(sum(totals, "monthUnits"))}
+          />
+          <RentalStat
+            icon={Hourglass}
+            label={w("待到账", "Pending")}
+            value={totals ? money2(sum(totals, "pendingUnits")) : "—"}
+            exact={totals && money(sum(totals, "pendingUnits"))}
+            hint={w("成交 7 天后入钱包", "Paid after 7 days")}
+          />
+        </dl>
+      </>}
       {error ? <Alert status="danger">{error}</Alert> : null}
       {feed && feed.scheduleVersion !== 1 && (
         <Alert status="warning">
@@ -1060,47 +1078,49 @@ export function Selling({
           {listedRows(healthy, false)}
         </Section>
       ) : null}
-      <Section id="tm-eligible" title={w("可挂售", "Ready to list")} count={eligible.length} first={!mine.length}>
-        {eligible.length ? (
-          <>
+      {(eligible.length > 0 || hasSales || (hasShares && !blocked.length)) && (
+        <Section id="tm-eligible" title={w("可挂售", "Ready to list")} count={eligible.length} first={!mine.length}>
+          {eligible.length ? (
+            <>
+              <p className={muted}>
+                {w("挂售前请确认上游账号允许转售。", "Make sure the upstream account permits resale before listing.")}
+              </p>
+              <ul className={rowsBox + "border-slate-300"}>
+                {eligible.map((list) => (
+                  <EligibleRow
+                    key={list[0].shareId}
+                    edit={(s) => {
+                      submit.clear();
+                      select({ s, remove: false });
+                    }}
+                    list={list}
+                    busy={submit.busy || !catalog.email}
+                  />
+                ))}
+              </ul>
+            </>
+          ) : supply.data && mine.length ? (
             <p className={muted}>
-              {w("挂售前请确认上游账号允许转售。", "Make sure the upstream account permits resale before listing.")}
-            </p>
-            <ul className={rowsBox + "border-slate-300"}>
-              {eligible.map((list) => (
-                <EligibleRow
-                  key={list[0].shareId}
-                  edit={(s) => {
-                    submit.clear();
-                    select({ s, remove: false });
-                  }}
-                  list={list}
-                  busy={submit.busy || !catalog.email}
-                />
-              ))}
-            </ul>
-          </>
-        ) : supply.data && mine.length ? (
-          <p className={muted}>
-            {w(
-              "没有更多可挂售的 Share。需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
-              "No other Shares to list. A Share must be online, healthy, not rented or free, and of an accepted account type.",
-            )}
-          </p>
-        ) : supply.data ? (
-          <Empty>
-            {w("还没有可挂售的 Share", "No Shares to list yet")}
-            <p className="mt-1 text-xs text-slate-500">
               {w(
-                "需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
-                "A Share must be online, healthy, not rented or free, and of an accepted account type.",
+                "没有更多可挂售的 Share。需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
+                "No other Shares to list. A Share must be online, healthy, not rented or free, and of an accepted account type.",
               )}
             </p>
-          </Empty>
-        ) : null}
-      </Section>
+          ) : supply.data ? (
+            <Empty>
+              {w("还没有可挂售的 Share", "No Shares to list yet")}
+              <p className="mt-1 text-xs text-slate-500">
+                {w(
+                  "需要在线、健康、未出租、未公开免费，且账号类型被市场接受。",
+                  "A Share must be online, healthy, not rented or free, and of an accepted account type.",
+                )}
+              </p>
+            </Empty>
+          ) : null}
+        </Section>
+      )}
       {blocked.length ? (
-        <Section id="tm-blocked" title={w("暂不可挂售", "Not available")} count={blocked.length} first={false}>
+        <Section id="tm-blocked" title={w("暂不可挂售", "Not available")} count={blocked.length} first={!hasSales && !eligible.length}>
           <ul className={rowsBox + "border-slate-300"}>
             {blocked.map((list) => {
               const s = lead(list);

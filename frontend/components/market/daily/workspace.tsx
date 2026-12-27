@@ -57,8 +57,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         ariaLabel: w("我的订阅", "My subscriptions"),
         label: <>{w("我的订阅", "My subscriptions")}{running ? <span className="ml-1.5 tabular-nums text-slate-500">{running}</span> : null}</>,
       },
-      { id: "selling", label: w("挂售", "Sell"), ariaLabel: w("挂售", "Sell") },
     );
+  items.push({ id: "selling", label: w("挂售", "Sell"), ariaLabel: w("挂售", "Sell") });
   if (owner) items.push({ id: "manage", label: w("管理", "Manage"), ariaLabel: w("管理", "Manage") });
   const [requested, setView] = React.useState<View>(() => viewOf(params));
   const view = items.find((item) => item.id === requested)?.id ?? "catalog";
@@ -118,7 +118,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         view={view}
         items={items}
         show={(next) => next !== view && show(next)}
-        signIn={authed ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
+        signIn={authed || view === "selling" ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
       />
       {catalog.data && !selling ? (
         <Alert status="warning">
@@ -179,6 +179,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         </>
       ) : view === "selling" ? (
         <Selling
+          authed={authed}
           shop={catalog.data?.items ?? []}
           focus={params.get("focus") ?? undefined}
           changed={changed}

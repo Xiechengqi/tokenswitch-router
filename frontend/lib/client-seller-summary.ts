@@ -5,6 +5,11 @@ import { onlineRequest, type OnlineSellerItem } from "./online-client-market";
  * past rentals to look back on. */
 export type ClientSellerSummary = {
   ownedClients: number;
+  onlineClients: number;
+  clients: { id: string; name: string; url: string }[];
+  pendingClients: { name: string; url: string; createdAt: number }[];
+  shareCount: number;
+  hasTokenListings: boolean;
   listed: number;
   rented: number;
   history: number;
@@ -14,11 +19,17 @@ export type ClientSellerSummary = {
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 export function parseClientSellerSummary(value: unknown): ClientSellerSummary {
-  const v = value as Record<string, unknown> | null;
-  if (!v || typeof v !== "object" || !["ownedClients", "listed", "rented", "history"].every((key) => count(v[key])) || typeof v.canSell !== "boolean") {
+  const v = value as ClientSellerSummary | null;
+  if (!v || ![v.ownedClients, v.onlineClients, v.shareCount, v.listed, v.rented, v.history].every(count)
+    || v.onlineClients > v.ownedClients || !Array.isArray(v.clients) || v.clients.length > v.onlineClients
+    || !v.clients.every((c) => c && [c.id, c.name, c.url].every((s) => typeof s === "string" && s.trim()))
+    || !Array.isArray(v.pendingClients) || v.pendingClients.length > 3
+    || !v.pendingClients.every((c) => c && typeof c.name === "string" && c.name.trim()
+      && typeof c.url === "string" && /^https?:\/\//i.test(c.url) && count(c.createdAt) && Number.isFinite(new Date(c.createdAt).getTime()))
+    || typeof v.hasTokenListings !== "boolean" || typeof v.canSell !== "boolean") {
     throw new Error("Invalid Client seller summary");
   }
-  return v as unknown as ClientSellerSummary;
+  return v;
 }
 
 export async function getClientSellerSummary(signal?: AbortSignal) {

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
+import { useSellerStart } from "@/components/market/seller-start";
 import { Alert, Button } from "@heroui/react";
 import { Loader2, Plus } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -124,21 +125,27 @@ function Peers({ rate, peers }: { rate: number; peers: number[] }) {
   );
 }
 
-export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
+export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const alertNames = React.useMemo(() => ({
     providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
   }), [locale]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
-  const shares = useDaily<{ policy: Policy; items: Candidate[] }>("me/candidates", version, 60_000);
-  const offers = useDaily<{ items: Offer[] }>("me/offers", version, 20_000);
+  const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
+  const offers = useDaily<{ items: Offer[] }>(authed ? "me/offers" : null, version, 20_000);
   const refresh = () => {
     bump();
     changed();
   };
   // A Share that is down comes first, it is losing money right now.
   const mine = downFirst(offers.data?.items ?? []);
+  const { guide, hasSales } = useSellerStart("share", {
+    enabled: !authed || !!(shares.data && offers.data),
+    hasShares: !!shares.data?.items.length,
+    hasListings: !!mine.length || !!legacy,
+    refreshShares: bump,
+  });
   const open = mine.filter((offer) => offer.status !== "closed");
   // A closed listing still matters while somebody is using what they paid for.
   const closed = mine.filter((offer) => offer.status === "closed" && offer.buyers > 0);
@@ -150,11 +157,12 @@ export function Selling({ shop, focus, changed, startGroup, legacy }: { shop: It
   const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
+      {guide}
       <BuyersWaiting market="share" version={version} names={alertNames} />
       {error ? <Alert status="danger">{error}</Alert> : null}
       {!shares.data && shares.loading ? (
         <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>
-      ) : shares.data && !shares.data.items.length ? (
+      ) : hasSales && shares.data && !shares.data.items.length ? (
         <Empty>
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>

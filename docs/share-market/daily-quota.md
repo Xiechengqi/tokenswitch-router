@@ -73,6 +73,7 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 | `salesEnabled` 关闭 | 所有人看到原来的车位市场。管理员多一条提示，可从 `?view=manage` 进入新页面 |
 | `salesEnabled` 打开 | 新的选购、我的订阅、挂售，管理员另有管理页 |
 
+- 游客也能打开 `?view=selling` 查看[开始挂售](../market/market-guide.md#开始挂售)步骤。新卖家在 Client 里建好 Share 后，挂售页自动读取候选。已有 Share、挂售记录或旧车位挂售的卖家继续看原有表单、列表和提示。
 - 开启后不能再新建、增加或重新打开车位，接口返回 `SHARE_SEATS_RETIRED`。已租出的车位按原规则用到结束。
 - 指向车位的旧链接（带 `subscriptionId`、`seatId`、`legacy` 等参数）始终打开原来的页面，判断在 `route.ts` 的 `isSeatLink`。
 - 选购页先选每日额度，再按 30 天总价排序。近 7 天可用率低的商品标“常中断”，排在后面，也不参与“最低价”。

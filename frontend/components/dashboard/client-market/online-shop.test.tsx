@@ -125,7 +125,7 @@ test("Client catalog keeps checkout in Mine and refresh in the filter row", () =
   assert.match(shop, /mine\.select[\s\S]+SHOP_CONTINENTS\.map/);
   assert.match(catalog, /mine\?\.selected \? mine\.content/);
   assert.doesNotMatch(market, /clientMarketTenantHref/);
-  assert.match(market, /workspaceItems.length > 1/);
+  assert.match(market, /<SegmentedControl value=\{view\}[^>]+items=\{workspaceItems\}/);
   assert.match(catalog, /<ClientShopFilters\s+refreshButton=/);
   assert.doesNotMatch(market, /workspaceHref|router\.push/);
   assert.match(market, /!rentedIds\.has\(listing\.installationId\)/);
@@ -172,7 +172,7 @@ test("Client remembers the market tab and gives explicit catalog links precedenc
   assert.match(market, /useMarketTabPreference\("client"\)/);
   assert.match(market, /explicitDestination\s*\? clientMarketWorkspaceFromQuery/);
   assert.match(market, /"provider", "focus"/);
-  assert.match(market, /if \(view === "audit"\) return/);
+  assert.match(market, /if \(view !== "catalog" && !showInventory\) return/);
 });
 
 test("the listing picker shows each Client in two lines: flag, name and state; then IP and facts", () => {
