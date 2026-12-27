@@ -64,6 +64,7 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/admin/token-market/verifications/revoke", post(revoke))
         .route("/v1/admin/token-market/settings", get(settings).put(update))
+        .route("/v1/admin/token-market/suggestions", get(suggest::list))
         .route("/v1/admin/token-market/preview", post(preview))
         .route("/v1/admin/token-market/orders", get(history))
         .route("/v1/admin/token-market/scheduling", get(scheduling))
@@ -1217,6 +1218,16 @@ fn validate_suppliers(
     Ok(())
 }
 
+pub(super) fn valid_model_id(model: &str) -> bool {
+    model.len() <= 200
+        && !matches!(
+            model.to_ascii_lowercase().as_str(),
+            "auto" | "default" | "default-model" | "*" | "latest"
+        )
+        && !model.contains(char::is_whitespace)
+        && crate::share_value_pricing::valid_model_key(model)
+}
+
 fn validate(config: &Settings) -> Result<()> {
     let mut unique = std::collections::HashSet::new();
     let priced = |ppm: &i64| (1..=100_000_000).contains(ppm);
@@ -1232,17 +1243,11 @@ fn validate(config: &Settings) -> Result<()> {
         return Err(invalid("invalid supplier price or product count"));
     }
     for p in &config.products {
-        if p.model.len() > 200
-            || matches!(
-                p.model.to_ascii_lowercase().as_str(),
-                "auto" | "default" | "default-model" | "*" | "latest"
-            )
-            || p.model.contains(char::is_whitespace)
+        if !valid_model_id(&p.model)
             || p.sources.is_empty()
             || p.sources.iter().any(|(id, own)| {
                 !config.suppliers.contains_key(id) || own.as_ref().is_some_and(|v| !priced(v))
             })
-            || !crate::share_value_pricing::valid_model_key(&p.model)
             || !unique.insert(&p.model)
             || !crate::share_value_pricing::valid_model_key(&p.price_key)
         {
@@ -1449,6 +1454,20 @@ async fn update(
         validate_suppliers(&config, &rates, &current)?;
         for p in &mut config.products {
             p.configure(&config.api_rules);
+        }
+        let accepts_orders =
+            |p: &Product| p.enabled && p.effective.values().any(|apis| !apis.is_empty());
+        if config.enabled
+            && (!current.iter().any(accepts_orders) || !config.products.iter().any(accepts_orders))
+            && !c.query_row(
+                "SELECT enabled FROM token_market_settings WHERE id=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(invalid(
+                "save at least one enabled model before accepting orders",
+            ));
         }
         if !config.confirm_pause && loses_last_api(&current, &config.products) {
             return Err(AppError::Conflict(

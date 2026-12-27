@@ -30,6 +30,7 @@ mod review;
 pub(crate) mod schedule;
 mod scheduler;
 pub(crate) mod spend;
+mod suggest;
 mod supply;
 
 pub(crate) use estimates::EstimateBook;

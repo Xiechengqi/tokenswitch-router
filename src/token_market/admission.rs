@@ -10,6 +10,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use supply::{Product, Snapshot};
 
 pub(super) const VERIFIED: &str = "router_verified";
+
+/// Source checks that do not depend on a seller listing or an owner review.
+pub(super) fn waiting(s: &Share) -> Option<&'static str> {
+    if s.market_source.as_ref().and_then(|v| v.version) != Some(2) {
+        return Some("upgrade_required");
+    }
+    Api::execution_problem(s)
+}
+
 pub(super) fn grant<'a>(s: &'a Share, market: &str) -> Option<&'a ShareUserGrant> {
     s.user_grants.get(market).filter(|g| {
         g.active
@@ -246,10 +255,7 @@ impl Source {
         }
     }
     pub fn waiting(&self, s: &Share, ts: i64) -> &'static str {
-        if s.market_source.as_ref().and_then(|v| v.version) != Some(2) {
-            return "upgrade_required";
-        }
-        if let Some(reason) = Api::execution_problem(s) {
+        if let Some(reason) = waiting(s) {
             return reason;
         }
         if self.review.status(ts) == "expired" {

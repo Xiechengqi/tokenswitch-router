@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Alert } from "@heroui/react";
 import { apiIds, apiNames } from "./endpoints";
+import { priceBadge } from "./pricing";
 import { field, multiple, muted, parseMultiple, tab, useWords, type Api } from "./common";
 
 const apps = { responses: "Codex", chat: "Codex", messages: "Claude", gemini: "Gemini" };
@@ -51,24 +52,29 @@ export function Discount({
   value,
   fallback,
   set,
+  badge,
 }: {
   label: string;
   value: string;
   fallback: number;
   set: (text: string) => void;
+  badge?: boolean;
 }) {
+  const w = useWords();
+  const ppm = parseMultiple(value);
   return (
-    <span className="flex shrink-0 items-center gap-1.5 text-sm text-slate-600">
-      ×
+    <span className="flex shrink-0 flex-wrap items-center gap-1.5 text-sm text-slate-600">
+      {badge ? w("折扣", "Discount") : "×"}
       <input
         className={field + " w-24 tabular-nums"}
         inputMode="decimal"
         aria-label={label}
-        aria-invalid={!!value && !parseMultiple(value)}
+        aria-invalid={(badge || !!value) && !ppm}
         placeholder={multiple(fallback)}
         value={value}
         onChange={(e) => set(e.target.value.trim())}
       />
+      {badge && ppm ? <span className="text-xs tabular-nums">{priceBadge(ppm, w)}</span> : null}
     </span>
   );
 }

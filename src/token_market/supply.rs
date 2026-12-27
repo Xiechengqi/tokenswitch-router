@@ -169,9 +169,27 @@ fn quota_pause(q: &crate::models::ShareUpstreamQuota, model: &str, now: i64) -> 
         .max()
 }
 
+pub(super) fn share_issue(s: &ShareDescriptor, deadline: i64, now: i64) -> Option<&'static str> {
+    if s.free_access || s.personal_only == Some(true) {
+        Some("free_share")
+    } else if s.share_status != "active"
+        || deadline <= now
+        || s.capacity_pool_id.is_empty()
+        || s.subdomain == "-"
+    {
+        Some("inactive")
+    } else {
+        None
+    }
+}
+
+pub(super) fn quota_spent(s: &ShareDescriptor) -> bool {
+    s.token_limit > 0 && s.tokens_used >= s.token_limit
+}
+
 /// Why the upstream account itself cannot serve now. `resting`: it is out of
 /// quota with a known reset time, which the scheduler handles as a cooldown.
-fn account_issue(
+pub(super) fn account_issue(
     v: &crate::models::ShareAppProvider,
     expired: bool,
     resting: bool,
@@ -686,15 +704,8 @@ pub(super) fn evaluate(
             if active.is_some() && !opt_in {
                 return Ok("identity_conflict");
             }
-            if s.free_access || s.personal_only == Some(true) {
-                return Ok("free_share");
-            }
-            if s.share_status != "active"
-                || deadline <= now
-                || s.capacity_pool_id.is_empty()
-                || s.subdomain == "-"
-            {
-                return Ok("inactive");
+            if let Some(reason) = share_issue(s, deadline, now) {
+                return Ok(reason);
             }
 
             if let Some(reason) = schedule_reason
@@ -706,7 +717,7 @@ pub(super) fn evaluate(
             {
                 return Ok(reason);
             }
-            if s.token_limit > 0 && s.tokens_used >= s.token_limit {
+            if quota_spent(s) {
                 return Ok("quota");
             }
             let v = provider.ok_or_else(inactive)?;

@@ -42,8 +42,27 @@ pub(super) fn freeze(
     product_revision: i64,
     commission: &crate::market_commission::Terms,
 ) -> Result<Terms> {
-    let model = catalog.price_at(key, at / 1000).ok_or_else(invalid)?;
     let tier = ServiceTier::parse(tier).ok_or_else(invalid)?;
+    let price = tariff(catalog, key, tier, at)?;
+    Ok(Terms {
+        price_key: key.into(),
+        price_revision: catalog.revision().into(),
+        coefficient_ppm,
+        commission_bps: commission.rate_bps,
+        commission_version: commission.policy_version,
+        product_revision,
+        tier: tier.as_str().into(),
+        price,
+    })
+}
+
+pub(super) fn tariff(
+    catalog: &PricingCatalog,
+    key: &str,
+    tier: ServiceTier,
+    at: i64,
+) -> Result<ExecutionModelPrice> {
+    let model = catalog.price_at(key, at / 1000).ok_or_else(invalid)?;
     let mut rates = std::collections::BTreeMap::new();
     for ctx in [ContextTier::Base, ContextTier::Long] {
         if ctx == ContextTier::Long && model.long_context_threshold.is_none() {
@@ -85,16 +104,7 @@ pub(super) fn freeze(
         resources: Default::default(),
     };
     price.validate().map_err(|_| invalid())?;
-    Ok(Terms {
-        price_key: key.into(),
-        price_revision: catalog.revision().into(),
-        coefficient_ppm,
-        commission_bps: commission.rate_bps,
-        commission_version: commission.policy_version,
-        product_revision,
-        tier: tier.as_str().into(),
-        price,
-    })
+    Ok(price)
 }
 
 impl Terms {

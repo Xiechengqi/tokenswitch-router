@@ -10212,6 +10212,33 @@ mod tests {
     mod share_user_limits;
 
     #[tokio::test]
+    async fn token_market_suggestions_require_the_router_owner() {
+        let config = proxy_test_config("market-suggestions");
+        let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
+        let token = "suggestions-member-token";
+        {
+            let c = state.store.conn.lock().await;
+            let member = crate::market_finance_auth::test_session(&c, "member");
+            c.execute(
+                "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+                crate::db::params![
+                    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(token)),
+                    member.session_id
+                ],
+            )
+            .unwrap();
+        }
+        let app = crate::token_market::control::router().with_state(state);
+        let request = Request::builder()
+            .uri("/v1/admin/token-market/suggestions")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn financial_http_signatures_fence_tampering_replay_and_share_control_hosts() {
         let config = proxy_test_config("financial-http");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));

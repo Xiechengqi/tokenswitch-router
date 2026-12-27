@@ -20,6 +20,8 @@
 
 ## 添加供应商
 
+站长可用「从在线 Share 添加」批量建草稿。`GET /v1/admin/token-market/suggestions` 仅供 Router Owner 读取。它按当前在线路由、Share 状态、签名执行能力和模型策略聚合供应商、API、模型及去重的 Share 和卖家数，不要求卖家已经授权或挂售，不返回邮箱、Share 名或 ID。固定策略只取上游模型，透传只读当前绑定的有效签名目录，应用请求过滤和模型封禁。目录未到计入 `pendingCatalogs`，自定义来源计入 `custom`，其余排除原因见 `skipped`。同名标准档费率不完整时 `price` 为 `null`。每个供应商先列有价模型，同类按 Share 数降序、模型 ID 升序，最多 300 个，超出标记 `truncated`。选择结果沿用设置版本 `revision` 和原有预览、价格戳与确认流程。开放接单前须已保存至少一个启用且有接收 API 的模型，停单不受此限。
+
 「管理 → 设置 → 添加供应商」使用 Client 的可创建供应商目录。可以搜索名称、品牌或 API，已添加的条目自动隐藏。同一品牌的订阅、API Key 和地区版本分别定价。历史兼容条目仍能显示在订单中。
 
 每项直接显示买家可用的 API。Claude OAuth 可选择 Messages。OpenAI OAuth、Devin OAuth、CodeBuddy OAuth 和 WorkBuddy OAuth 可分别配置 Messages、Responses、Chat Completions。Muse OAuth 还可配置 Gemini。Muse Web 仅提供固定网页对话，不支持工具。它的上游不返回 Token 用量，由 Router 按收到和转发的文字自行计量。自定义来源仅接受逐张核验过的 Share、API 和指定模型。

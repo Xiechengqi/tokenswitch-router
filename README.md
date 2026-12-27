@@ -104,6 +104,7 @@ flowchart TD
 ```
 
 - **[站内 Token 市场](docs/architecture/token-market.md)** 在 `/token-market/` 按模型和来源报价。[买家](https://docs.tokenswitch.org/token-market/quickstart/)使用付费体验或专用 `tm_live_…` Key 按已开放的 API 调用文本模型。[卖家](https://docs.tokenswitch.org/token-market/selling/)只在「挂售」选择 API、模型、额度和时段。Owner 在「管理 → 设置」配置接收策略、价格及自定义来源的逐张核验。首次启用前需检查域名、许可和双端版本。
+  - 站长首次开通时，在「供应商与售价」点「从在线 Share 添加」。每组有官方价的新模型不超过 20 个时默认全选，更多时请手选。新供应商默认 1 折，已有供应商沿用原折扣。核对买家价，点「加入草稿」并保存至少一个开放模型，再点「开放接单」。全站最多 100 个模型，同一模型增加来源不占新名额。缺价时用「添加模型」指定计费模型，自定义来源在页面下方单独核验。实际供给还需卖家授权挂售。
 - **统一模型入口**:每个区域可选 `https://api.<TUNNEL_DOMAIN>`,用户在「模型中枢」维护精确 `(App, 请求模型) → Share` 映射,同一把 API Key 路由多个有权限的 Share;不存在默认 Share,映射不授予权限,候选失败按序切换、字节流出即锁死。直连 Share 子域名继续生效
 - **信任体系**:Ed25519 身份 + 一次性 SSH lease + HMAC control secret;Client 拒绝未经 Router 签名的推理调用(ingress 新鲜度 ≤30s 前 / ≤5s 未来)
 - **边界策略**:client tunnel 仅放行静态资源与登录回调;`/web-api/*` 需 owner/admin;`/api/*`、`/v1/*`、`/_ctl/*` 不经隧道暴露;流式接口只接受 `Authorization` header

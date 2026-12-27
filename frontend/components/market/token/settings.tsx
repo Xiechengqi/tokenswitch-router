@@ -7,6 +7,7 @@ import { apiNames, apiIds } from "./endpoints";
 import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
+import { SuggestDialog } from "./suggest-dialog";
 import { ApiRules, BadDiscount, Own } from "./settings-parts";
 import { CUSTOM, DEFAULT_PPM, sameOffer, withApis } from "./settings-edit";
 import {
@@ -46,7 +47,11 @@ import {
   type Product,
 } from "./common";
 
-type Editing = "open" | "save" | { supplier?: string } | { product?: Product; from: string };
+type Editing = "open" | "save" | "suggest" | { supplier?: string } | { product?: Product; from: string };
+
+const receives = (config: Config, p: Product, id: string) =>
+  config.apiRules[id]?.some((a) => p.apiRules?.[id]?.includes(a) ?? true) ?? false;
+
 export function TokenMarketSettings({
   onChanged,
   draft,
@@ -68,7 +73,7 @@ export function TokenMarketSettings({
       },
     [stored, draft],
   );
-  const [saved, setSaved] = React.useState(false);
+  const [saved, setSaved] = React.useState<"first" | "saved">();
   const [editing, edit] = React.useState<Editing>();
   const [supply, setSupply] = React.useState<{
     items: Preview[];
@@ -97,9 +102,15 @@ export function TokenMarketSettings({
     return () => controller.abort();
   }, [data]);
   const open = (next: Editing) => {
-    setSaved(false);
+    setSaved(undefined);
     edit(next);
   };
+  const canOpen = stored?.products.some((p) => p.enabled && Object.keys(p.sources).some((id) => receives(stored, p, id)));
+  const switchButton = (
+    <Button size="sm" className="h-9" variant="outline" isDisabled={!stored?.enabled && !canOpen} onPress={() => open("open")}>
+      {stored?.enabled ? w("停止接单", "Turn off") : w("开放接单", "Turn on")}
+    </Button>
+  );
   const problem = error || supply.error;
   const suppliers = Object.keys(data?.suppliers ?? {})
     .filter((id) => id !== CUSTOM)
@@ -141,7 +152,14 @@ export function TokenMarketSettings({
   return (
     <div className="grid min-w-0 gap-5">
       {problem ? <Alert status="danger">{problem}</Alert> : null}
-      {saved ? <Alert status="success">{w("设置已保存", "Settings saved")}</Alert> : null}
+      {saved && (
+        <Alert status="success">
+          <div className="flex flex-wrap items-center gap-3">
+            {w("设置已保存", "Settings saved")}
+            {saved === "first" && !stored?.enabled && canOpen && switchButton}
+          </div>
+        </Alert>
+      )}
       {data && stored ? (
         <>
           {draft ? (
@@ -191,13 +209,13 @@ export function TokenMarketSettings({
                 hint={
                   data.enabled && !data.open
                     ? w("全站资金暂停或市场邮箱冲突", "Router finance is paused, or the market email is taken")
-                    : undefined
+                    : !stored.enabled && !canOpen
+                      ? draft?.products.length
+                        ? w("先保存修改", "Save your changes first")
+                        : w("先添加至少一个模型", "Add at least one model first")
+                      : undefined
                 }
-                action={
-                  <Button size="sm" className="h-9" variant="outline" onPress={() => open("open")}>
-                    {data.enabled ? w("停止接单", "Turn off") : w("开放接单", "Turn on")}
-                  </Button>
-                }
+                action={switchButton}
               />
               <DetailRow
                 icon={Percent}
@@ -231,6 +249,15 @@ export function TokenMarketSettings({
                 size="sm"
                 className="ml-auto h-9 shrink-0"
                 variant={suppliers.length ? "outline" : "primary"}
+                onPress={() => open("suggest")}
+              >
+                <Plus className="size-4" />
+                {w("从在线 Share 添加", "Add from online Shares")}
+              </Button>
+              <Button
+                size="sm"
+                className="h-9 shrink-0"
+                variant="outline"
                 isDisabled={suppliers.length >= 50}
                 onPress={() => open({ supplier: undefined })}
               >
@@ -258,7 +285,9 @@ export function TokenMarketSettings({
           >
             {CUSTOM in data.suppliers ? group(CUSTOM) : null}
           </CustomSources>
-          {typeof editing === "object" && "supplier" in editing ? (
+          {editing === "suggest" ? (
+            <SuggestDialog config={data} preview={supply.items} stage={stage} close={() => edit(undefined)} />
+          ) : typeof editing === "object" && "supplier" in editing ? (
             <SupplierDialog
               config={data}
               id={editing.supplier}
@@ -283,7 +312,7 @@ export function TokenMarketSettings({
                 if (editing === "save") setDraft(undefined);
                 else if (draft?.base === stored.revision) setDraft({ ...draft, base: draft.base + 1 });
                 edit(undefined);
-                setSaved(true);
+                setSaved(editing === "save" && !stored.enabled && !canOpen ? "first" : "saved");
                 onChanged?.();
                 refresh();
               }}
@@ -394,7 +423,7 @@ function SupplierGroup({
               unsaved={unsaved(p, id)}
               preview={supply.filter((v) => v.supplier === id && v.model === p.model && !v.removed)}
               loading={loading}
-              receives={apiIds.some((a) => config.apiRules[id]?.includes(a) && (p.apiRules?.[id]?.includes(a) ?? true))}
+              receives={receives(config, p, id)}
               edit={() => edit({ product: p, from: id })}
             />
           ))}

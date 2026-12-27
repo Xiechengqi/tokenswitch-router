@@ -783,36 +783,43 @@ mod tests {
             );
         }
     }
+    impl Catalogs {
+        pub(crate) async fn seed_market_catalog(&self, id: &str, models: HashSet<String>) {
+            let key = Key {
+                id: id.into(),
+                installation: "install".into(),
+                domain: "test".into(),
+                scope: "a".repeat(64),
+                revision: 1,
+                provider: "provider".into(),
+                app: "codex".into(),
+                version: None,
+                blocks: 0,
+                policy: "null".into(),
+                zen: false,
+            };
+            self.observe(id, "install", Some(key.scope.clone())).await;
+            let handle = self.slot(&key, Read::Manual).unwrap();
+            let value = Arc::new(Catalog {
+                when: Instant::now(),
+                body: Bytes::new(),
+                filtered: vec![],
+                etag: String::new(),
+                models,
+                updated: 100,
+            });
+            *handle.current.write().unwrap() = Some(value);
+        }
+    }
+
     #[tokio::test]
     async fn market_respects_a_fresh_denial_during_catalog_refresh() {
         let cache = Catalogs::default();
-        let key = Key {
-            id: "share".into(),
-            installation: "install".into(),
-            domain: "test".into(),
-            scope: "a".repeat(64),
-            revision: 1,
-            provider: "provider".into(),
-            app: "codex".into(),
-            version: None,
-            blocks: 0,
-            policy: "null".into(),
-            zen: false,
-        };
         cache
-            .observe("share", "install", Some(key.scope.clone()))
+            .seed_market_catalog("share", ["allowed".to_owned()].into())
             .await;
-        let handle = cache.slot(&key, Read::Manual).unwrap();
+        let handle = cache.slots.read().unwrap().values().next().unwrap().clone();
         let _refresh = handle.refresh.lock().await;
-        let value = Arc::new(Catalog {
-            when: Instant::now(),
-            body: Bytes::new(),
-            filtered: vec![],
-            etag: String::new(),
-            models: ["allowed".to_owned()].into_iter().collect(),
-            updated: 100,
-        });
-        *handle.current.write().unwrap() = Some(value);
         let status = |rev, model: &str| {
             cache.market_support("share", "install", rev, "codex", "provider", model)
         };
@@ -873,7 +880,7 @@ impl Catalogs {
             |models, updated| (models.contains(model), updated),
         )
     }
-    fn with_market_catalog<T>(
+    pub(crate) fn with_market_catalog<T>(
         &self,
         id: &str,
         installation: &str,
