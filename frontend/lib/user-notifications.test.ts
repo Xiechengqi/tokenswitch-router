@@ -1,10 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n";
-import { notificationFeed, notificationHref, notificationKindKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
+
+test("seller receipts use the Router's localized snapshot and link to the matching seller view", () => {
+  for (const { zh, en, href, payload, ...fields } of sellerNotices) {
+    const notice = { ...item, ...fields, payload: { ...payload, href: "https://evil.test",
+      titleZh: zh[0], title: en[0], summaryZh: zh[1], summaryEn: en[1] } };
+    assert.equal(notificationHref(notice), href);
+    for (const [locale, [title, summary]] of [["zh-CN", zh], ["en", en]] as const) {
+      assert.deepEqual(localizedNotice(notice, locale), { title, summary });
+      assert.doesNotMatch(summary, /\$0\.00\b/);
+    }
+  }
+});
 
 test("notification center validates the envelope and isolates malformed events", () => {
   const page = notificationFeed({ items: [item, { ...item, createdAt: "bad" }, { ...item, payload: null },
@@ -26,10 +39,14 @@ test("notification center labels cover every category and known new kind in both
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
     "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
-    "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined"];
+    "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
+    "market_sold", "seller_income_week", "client_ai_unreachable",
+    ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];
   for (const kind of labeled) {
     const key = notificationKindKey(kind);
     assert.notEqual(key, "notificationCenter.other");
+    const type = notificationTypeKey(kind);
+    assert.doesNotMatch(messages.en[type] + messages["zh-CN"][type], /[{]/, kind);
     assert.ok(messages.en[key]);
     assert.ok(messages["zh-CN"][key]);
   }

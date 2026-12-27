@@ -51,7 +51,7 @@ fn field<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
 
 /// The `field` rule for one string already in hand: user-influenced data that
 /// is not clean ASCII never reaches the email.
-fn clean_text(raw: &str) -> Option<&str> {
+pub(super) fn clean_text(raw: &str) -> Option<&str> {
     (!raw.is_empty() && raw.len() <= 320 && raw.is_ascii() && !raw.chars().any(char::is_control))
         .then_some(raw)
 }
@@ -186,7 +186,16 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
-    if item.event_kind.starts_with("token_listing_") || item.event_kind.starts_with("token_source_")
+    if item.event_kind == "market_sold" && field(&item.payload, "market") == Some("client") {
+        url.set_path("/client-market/");
+        url.query_pairs_mut()
+            .append_pair("view", "selling")
+            .append_pair("focus", field(&item.payload, "installationId")?);
+        return Some(url.to_string());
+    }
+    if item.event_kind.starts_with("token_listing_")
+        || item.event_kind.starts_with("token_source_")
+        || item.event_kind == "market_sold"
     {
         let share = if item.event_kind.starts_with("token_source_") {
             field(&item.payload, "shareId").or(field(&item.payload, "notificationObjectId"))?
@@ -367,7 +376,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     let provider = matches!(
         item.event_kind.as_str(),
-        "earnings_held" | "earnings_released" | "commission_policy_changed"
+        "earnings_held" | "earnings_released" | "commission_policy_changed" | "seller_income_week"
     );
     url.set_path(if provider {
         "/account/provider-settings/"
@@ -409,6 +418,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
+        "market_sold" | "seller_income_week" => {
+            let copy = super::seller::copy(&item.event_kind, p, true);
+            daily = (copy.title_en, copy.en);
+            (daily.0.as_str(), daily.1.as_str())
+        }
         "share_daily_down" | "share_daily_back" => {
             daily = super::outage_copy(item);
             (daily.0.as_str(), daily.1.as_str())
@@ -629,7 +643,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
         "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
-            daily = super::renewal::bilingual(item).unwrap();
+            daily = super::bilingual(item).unwrap();
             (daily.0.as_str(), daily.1.as_str())
         }
         "share_daily_ended" => (
@@ -1075,7 +1089,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "See what is available"
     } else if item.event_kind.starts_with("market_access_") {
         "View request"
-    } else if item.event_kind.starts_with("token_listing_")
+    } else if item.event_kind == "market_sold"
+        || item.event_kind.starts_with("token_listing_")
         || item.event_kind.starts_with("token_source_")
     {
         "View listings"
@@ -1118,6 +1133,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else if item.event_kind == "earnings_converted" {
         "How to sell your balance"
     } else if item.event_kind.starts_with("earnings_")
+        || item.event_kind == "seller_income_week"
         || item.event_kind == "commission_policy_changed"
         || matches!(
             item.event_kind.as_str(),

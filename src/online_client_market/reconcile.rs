@@ -264,10 +264,56 @@ fn record(c: &Connection, lease: &Rental, events: &[AccessEvent]) -> Result<(), 
     .market()?;
     Ok(())
 }
+fn notify_seller(
+    c: &Connection,
+    id: &str,
+    l: &Rental,
+    contract: Option<&str>,
+    at: &str,
+) -> Result<(), AppError> {
+    let mut payload = json!({"market":"client","clientLabel":l.label,"installationId":id});
+    if let Some(contract) = contract {
+        // The grant is a technical deadline. The paid period starts at activation,
+        // and a short trial can end well before the grant expires.
+        let (price, trial, paid): (i64, Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT k.cycle_price_minor,
+                    CASE WHEN k.status='trialing' THEN strftime('%Y-%m-%dT%H:%M:%SZ',
+                        k.activated_at,'+'||k.trial_seconds_remaining||' seconds') END,
+                    p.period_end
+             FROM market_platform_contracts k LEFT JOIN market_platform_periods p
+               ON p.contract_id=k.id AND p.sequence=1 WHERE k.id=?1",
+                params![contract],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .market()?;
+        payload["priceMinor"] = json!(price);
+        payload["trialUntil"] = json!(trial);
+        payload["paidUntil"] = json!(paid);
+    } else {
+        payload["priceMinor"] = json!(0);
+    }
+    crate::market_notifications::enqueue_user_notification_tx(
+        c,
+        "provider",
+        &l.seller,
+        "market_sold",
+        "client_lease",
+        &l.id,
+        &format!("market_sold:client:{}", l.id),
+        payload,
+        at,
+    )
+}
+
 fn activate(c: &Connection, id: &str, l: &Rental, now: i64) -> Result<(), AppError> {
+    if l.state != "starting" {
+        return Ok(());
+    }
     let at = iso(now)?;
-    if let Some(contract) = wallet::contract_for_product_tx(c, "client_host", &l.id)? {
-        wallet::activate_contract_tx(c, &contract, &at, &at)?;
+    let contract = wallet::contract_for_product_tx(c, "client_host", &l.id)?;
+    if let Some(contract) = &contract {
+        wallet::activate_contract_tx(c, contract, &at, &at)?;
     }
     let (days, free_seconds): (Option<u32>, i64) = c
         .query_row(
@@ -295,6 +341,11 @@ fn activate(c: &Connection, id: &str, l: &Rental, now: i64) -> Result<(), AppErr
     c.execute("UPDATE public_hosts SET lifecycle='active',revision=revision+1,updated_at=?2 WHERE subject_id=?1 AND kind='client' AND lifecycle='disabled'",params![l.id,at]).market()?;
     c.execute("INSERT OR IGNORE INTO user_notification_events(id,scope,recipient_email,category,event_kind,object_kind,object_id,payload_json,created_at_ms)
         VALUES(?1,'user',?2,'client','client_workspace_ready','client_lease',?3,?4,?5)",params![format!("lease:{}:ready",l.id),l.email,l.id,json!({"clientLabel":l.label}).to_string(),now*1000]).market()?;
+    if l.buyer != l.seller
+        && let Err(error) = notify_seller(c, id, l, contract.as_deref(), &at)
+    {
+        tracing::warn!(%error, "Client sale notice failed");
+    }
     Ok(())
 }
 fn release(c: &Connection, l: &Rental, now: i64) -> Result<(), AppError> {
@@ -1578,6 +1629,53 @@ mod tests {
             &at,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn activation_tells_only_the_seller_once_without_tenant_identity() {
+        for trial in [None, Some(0), Some(24)] {
+            let c = crate::test_support::database().unwrap();
+            let tx = c.transaction().unwrap();
+            match trial {
+                Some(hours) => paid_listing(&tx, hours),
+                None => listed(&tx),
+            }
+            let buyer = actor("alpha");
+            commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+            let rental = current(&tx, "physical").unwrap().unwrap();
+            let now = stamp();
+            activate(&tx, "physical", &rental, now).unwrap();
+            let active = current(&tx, "physical").unwrap().unwrap();
+            activate(&tx, "physical", &active, now + 1).unwrap();
+            let (count, recipient, raw): (i64, String, String) = tx
+                .query_row(
+                    "SELECT count(*),recipient_user_id,payload_json FROM market_notification_outbox
+                 WHERE event_kind='market_sold'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(recipient, rental.seller);
+            assert!(!raw.contains(&buyer.user_id) && !raw.contains(&buyer.email));
+            let p: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(p["clientLabel"], rental.label);
+            assert_eq!(p["installationId"], "physical");
+            assert_eq!(p["priceMinor"], if trial.is_some() { 1000 } else { 0 });
+            assert_eq!(p["paidUntil"].is_string(), trial == Some(0));
+            assert_eq!(p["trialUntil"].is_string(), trial == Some(24));
+            if trial == Some(24) {
+                assert_eq!(
+                    p["trialUntil"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<chrono::DateTime<Utc>>()
+                        .unwrap()
+                        .timestamp(),
+                    now + 86400
+                );
+            }
+        }
     }
 
     #[test]

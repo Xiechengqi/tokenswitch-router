@@ -6,8 +6,9 @@ use axum::{
     http::{HeaderMap, header},
     routing::get,
 };
-use chrono::NaiveDate;
+use chrono::{DateTime, Datelike, Days, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     ServerState,
@@ -375,6 +376,132 @@ fn days_tx(
     Ok(days)
 }
 
+fn income_week(now: DateTime<Utc>) -> Option<NaiveDate> {
+    let day = now.weekday().num_days_from_monday();
+    if day > 2 || (day == 0 && now.hour() < 6) {
+        return None;
+    }
+    Some(now.date_naive() - Days::new(7 + u64::from(day)))
+}
+
+// Discover only seller IDs here. Each seller's figures come from the same
+// income days as the dashboard, under a separate, short connection lock.
+fn weekly_sellers_tx(conn: &Connection, start: NaiveDate) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "WITH sellers(user) AS (
+            SELECT provider_user_id FROM market_provider_income_view
+            WHERE date(fulfilled_at)>=?1 AND date(fulfilled_at)<?2
+            UNION SELECT l.provider_user_id FROM share_daily_lots l
+            JOIN share_daily_settlements d ON d.lot_id=l.id
+            WHERE d.payout!='none' AND d.day>=unixepoch(?1)/86400 AND d.day<unixepoch(?2)/86400
+            UNION SELECT subject FROM token_market_daily WHERE audience='seller' AND gross>0
+            AND settlement_day>=unixepoch(?1)/86400 AND settlement_day<unixepoch(?2)/86400
+         ) SELECT user FROM sellers WHERE NOT EXISTS(
+            SELECT 1 FROM market_notification_outbox WHERE event_kind='seller_income_week'
+            AND object_kind='income_week' AND object_id=?1 AND recipient_user_id=user)
+         AND NOT EXISTS(SELECT 1 FROM market_notification_preferences
+            WHERE user_id=user AND event_kind='seller_income_week' AND enabled=0) ORDER BY user",
+        )
+        .map_err(db_error("prepare weekly income recipients"))?;
+    stmt.query_map(
+        params![start.to_string(), (start + Days::new(7)).to_string()],
+        |r| r.get(0),
+    )
+    .map_err(db_error("query weekly income recipients"))?
+    .collect::<Result<_, _>>()
+    .map_err(db_error("read weekly income recipients"))
+}
+
+fn queue_income_week_tx(
+    conn: &Connection,
+    seller: &str,
+    start: NaiveDate,
+    at: &str,
+) -> Result<(), AppError> {
+    // One page covers both weeks even if every day earned income.
+    let days = days_tx(conn, seller, Some(&(start + Days::new(7)).to_string()))?;
+    let prior = (start - Days::new(7)).to_string();
+    let start = start.to_string();
+    let mut previous = 0;
+    let mut week = IncomeDay::default();
+    let mut sources = std::collections::BTreeMap::new();
+    for day in &days {
+        if day.day < prior {
+            break;
+        }
+        if day.day < start {
+            previous += day.net_units;
+            continue;
+        }
+        week.net_units += day.net_units;
+        week.share_units += day.share_units;
+        week.client_units += day.client_units;
+        week.token_units += day.token_units;
+        week.credited_units += day.credited_units;
+        week.pending_units += day.pending_units;
+        if day.unlock_at.is_some() && (week.unlock_at.is_none() || day.unlock_at < week.unlock_at) {
+            week.unlock_at.clone_from(&day.unlock_at);
+        }
+        for item in &day.items {
+            let source = sources
+                .entry((&item.market, &item.source_id))
+                .or_insert((&item.label, 0));
+            source.1 += item.net_units;
+        }
+    }
+    if week.net_units < crate::market_common::MONEY_UNITS_PER_MINOR {
+        return Ok(());
+    }
+    let best = sources
+        .into_values()
+        .max_by_key(|(_, units)| *units)
+        .filter(|(label, units)| {
+            *units > 0
+                && label
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty() && !s.contains('@'))
+        });
+    crate::market_notifications::enqueue_user_notification_tx(
+        conn,
+        "provider",
+        seller,
+        "seller_income_week",
+        "income_week",
+        &start,
+        &format!("seller_income_week:{start}:{seller}"),
+        json!({
+            "netUnits":week.net_units.to_string(), "shareUnits":week.share_units.to_string(),
+            "clientUnits":week.client_units.to_string(), "tokenUnits":week.token_units.to_string(),
+            "previousUnits":(previous > 0).then(|| previous.to_string()),
+            "creditedUnits":week.credited_units.to_string(), "pendingUnits":week.pending_units.to_string(),
+            "unlockAt":week.unlock_at, "bestLabel":best.map(|b| b.0), "bestUnits":best.map(|b| b.1.to_string()),
+        }),
+        at,
+    )
+}
+
+pub(crate) async fn queue_weekly_income(
+    state: &ServerState,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let Some(start) = income_week(now) else {
+        return Ok(());
+    };
+    let sellers = {
+        let conn = state.store.conn.lock().await;
+        weekly_sellers_tx(&conn, start)?
+    };
+    let at = now.to_rfc3339();
+    for seller in sellers {
+        let conn = state.store.conn.lock().await;
+        if let Err(error) = queue_income_week_tx(&conn, &seller, start, &at) {
+            tracing::warn!(%error, "weekly seller income notice deferred");
+        }
+    }
+    Ok(())
+}
+
 async fn list_days(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -514,6 +641,71 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn weekly_window_starts_monday_at_six_utc_and_ends_after_wednesday() {
+        let start = NaiveDate::from_ymd_opt(2026, 12, 21);
+        let week = |at: &str| income_week(at.parse().unwrap());
+        assert_eq!(week("2026-12-28T05:59:59Z"), None);
+        assert_eq!(week("2026-12-28T06:00:00Z"), start);
+        assert_eq!(week("2026-12-30T23:59:59Z"), start);
+        assert_eq!(week("2026-12-31T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn weekly_notice_matches_income_days_once_and_skips_empty_tiny_and_disabled_weeks() {
+        let c = crate::test_support::database().unwrap();
+        let at = "2026-12-28T06:00:00Z";
+        let start = income_week(at.parse().unwrap()).unwrap();
+        let day = start.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() / 86400;
+        assert!(weekly_sellers_tx(&c, start).unwrap().is_empty());
+        seed_daily(&c, "seller", "a", "mon", day, "credited", 0);
+        seed_daily(&c, "seller", "a", "sun", day + 6, "pending", 43200);
+        seed_token(&c, "seller", "token", "b", day + 2, "pending");
+        seed_token(&c, "seller", "previous", "b", day - 7, "credited");
+        seed_token(&c, "seller", "older", "b", day - 8, "credited");
+        seed_token(&c, "seller", "today", "b", day + 7, "pending");
+        seed_token(&c, "prior-only", "prior", "c", day - 1, "credited");
+        seed_daily(&c, "tiny", "d", "tiny", day, "pending", DAILY_FEE - 1);
+        seed_token(&c, "off", "off", "e", day, "pending");
+        c.execute(
+            "INSERT INTO market_notification_preferences VALUES('off','seller_income_week',0,?1)",
+            params![at],
+        )
+        .unwrap();
+        c.execute("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,app_type,token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at)
+             VALUES('a','pool','client','studio-pro','codex',-1,0,0,'active','t','2099-01-01T00:00:00Z','t')",[]).unwrap();
+
+        let sellers = weekly_sellers_tx(&c, start).unwrap();
+        assert_eq!(sellers, ["seller", "tiny"]);
+        for _ in 0..2 {
+            for seller in &sellers {
+                queue_income_week_tx(&c, seller, start, at).unwrap();
+            }
+        }
+        assert_eq!(weekly_sellers_tx(&c, start).unwrap(), ["tiny"]);
+        let (n, seller, raw): (i64, String, String) = c.query_row(
+            "SELECT count(*),recipient_user_id,payload_json FROM market_notification_outbox WHERE event_kind='seller_income_week'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((n, seller.as_str()), (1, "seller"));
+        let p: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let days = days_tx(&c, &seller, Some(&day_text(day + 7))).unwrap();
+        let week = &days[..3];
+        for (key, sum) in [
+            ("netUnits", week.iter().map(|d| d.net_units).sum::<i64>()),
+            ("shareUnits", week.iter().map(|d| d.share_units).sum()),
+            ("clientUnits", week.iter().map(|d| d.client_units).sum()),
+            ("tokenUnits", week.iter().map(|d| d.token_units).sum()),
+            ("pendingUnits", week.iter().map(|d| d.pending_units).sum()),
+            ("creditedUnits", week.iter().map(|d| d.credited_units).sum()),
+            ("previousUnits", days[3].net_units),
+        ] {
+            assert_eq!(p[key], sum.to_string(), "{key}");
+        }
+        assert_eq!(p["bestLabel"], "studio-pro");
+        assert_eq!(p["bestUnits"], p["shareUnits"]);
+        assert_eq!(p["unlockAt"], days[1].unlock_at.as_deref().unwrap());
     }
 
     #[test]

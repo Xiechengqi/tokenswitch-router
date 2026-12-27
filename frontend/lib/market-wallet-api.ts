@@ -846,6 +846,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "share_daily_renewal", "share_daily_renewal_short", "share_daily_paused",
   "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
   "token_listing_stopped", "token_listing_resumed",
+  "market_sold", "seller_income_week",
   "contract_terminating_soon", "contract_terminated", "refund_status", "dispute_resolved",
   "earnings_held", "earnings_released", "earnings_converted",
   "wallet_transfer_sent", "wallet_transfer_received",

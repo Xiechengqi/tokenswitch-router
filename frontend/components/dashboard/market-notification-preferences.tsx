@@ -9,18 +9,13 @@ import { Lock } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { WalletSectionLabel } from "@/components/market/wallet-primitives";
-import { messages, type MessageKey } from "@/lib/i18n";
 import {
   getMarketNotificationPreferences,
   updateMarketNotificationPreferences,
   type MarketNotificationPreference,
 } from "@/lib/market-wallet-api";
+import { notificationTypeKey } from "@/lib/user-notifications";
 import { cn } from "@/lib/utils";
-
-function kindKey(kind: string): MessageKey {
-  const key = `marketNotifications.kind.${kind}`;
-  return (key in messages.en ? key : "marketNotifications.kind.other") as MessageKey;
-}
 
 export function MarketNotificationPreferences() {
   const { t } = useLocaleText();
@@ -63,7 +58,7 @@ export function MarketNotificationPreferences() {
     return (
       <li key={item.eventKind} className="flex min-h-11 items-center justify-between gap-3 py-1.5">
         <label htmlFor={id} className={cn("min-w-0 text-sm", item.mandatory ? "text-muted-foreground" : "cursor-pointer text-foreground")}>
-          {t(kindKey(item.eventKind))}
+          {t(notificationTypeKey(item.eventKind))}
         </label>
         {item.mandatory ? (
           <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">

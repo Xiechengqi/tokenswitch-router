@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "@/lib/dashboard-nav";
-import { getNotifications, markNotificationRead, notificationKindKey, notificationHref, voucherOrderNotice,
+import { getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -22,18 +22,6 @@ function payloadAmount(payload: Record<string, unknown>) {
   if (typeof payload.amountMinor === "number" && Number.isSafeInteger(payload.amountMinor)) return formatMinorUsd(payload.amountMinor);
   if (typeof payload.amountUnits === "string" && /^-?\d+$/.test(payload.amountUnits)) return formatWalletUnits(payload.amountUnits);
   return null;
-}
-
-/** Localized Owner alerts and subscription notices from the Router. */
-function localizedCopy(payload: Record<string, unknown>, locale: string) {
-  const zh = locale.startsWith("zh");
-  const title = zh && typeof payload.titleZh === "string" && payload.titleZh
-    ? payload.titleZh
-    : typeof payload.title === "string" ? payload.title : null;
-  const summary = zh && typeof payload.summaryZh === "string" && payload.summaryZh
-    ? payload.summaryZh
-    : !zh && typeof payload.summaryEn === "string" ? payload.summaryEn : null;
-  return { title, summary };
 }
 
 /** A business-event feed, independent from email delivery and chat unread state. */
@@ -215,8 +203,7 @@ export function NotificationsBell() {
             const amount = order ? null : payloadAmount(item.payload);
             const outage = outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
-            const alertCopy = order ? voucherOrderNotice(item.payload, locale)
-              : item.category === "system" || renewal ? localizedCopy(item.payload, locale) : null;
+            const alertCopy = localizedNotice(item, locale);
             const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)
               ? item.payload.criteria as Record<string, unknown>
               : {};
@@ -239,7 +226,7 @@ export function NotificationsBell() {
                 {item.eventKind === "earnings_converted" && (
                   <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
                 )}
-                {item.objectKind === "token_listing" ? (
+                {item.objectKind === "token_listing" && item.eventKind !== "market_sold" ? (
                   <p className="mt-1 break-words text-xs leading-5 text-slate-600">
                     {typeof item.payload.share === "string" && <span className="font-medium">{item.payload.share} · </span>}
                     {listingMessage(alertWords, item.payload.reason, item.payload.allShares === true)}

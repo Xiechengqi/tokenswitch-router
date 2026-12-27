@@ -6,7 +6,7 @@ import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
 import { faceLabel, money } from "./market-vouchers";
 import voucherNotices from "./voucher-order-notices.json";
-import { clientMarketTenantHref, marketAlertHref, shareDailyHref, shareMarketHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
+import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
 export type UserNotification = {
@@ -58,6 +58,12 @@ export async function markNotificationRead(id: string, through?: string) {
   ));
 }
 
+/** Settings name a type; the bell's own titles may hold values from one notice. */
+export function notificationTypeKey(kind: string): MessageKey {
+  const key = `marketNotifications.kind.${kind}`;
+  return key in messages.en ? (key as MessageKey) : notificationKindKey(kind);
+}
+
 export function notificationKindKey(kind: string): MessageKey {
   const key = `notificationCenter.kind.${kind}`;
   if (key in messages.en) return key as MessageKey;
@@ -95,8 +101,26 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   };
 }
 
+/** The Router renders seller and renewal notices from the same snapshot as Telegram. */
+export function localizedNotice(item: UserNotification, locale: string) {
+  const { eventKind, category, payload } = item;
+  if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
+  if (category !== "system" && !["market_sold", "seller_income_week", "share_daily_renewal",
+    "share_daily_renewal_short", "share_daily_paused"].includes(eventKind)) return null;
+  const zh = locale.startsWith("zh");
+  const title = zh && typeof payload.titleZh === "string" && payload.titleZh
+    ? payload.titleZh
+    : typeof payload.title === "string" ? payload.title : null;
+  const summary = zh ? payload.summaryZh : payload.summaryEn;
+  return { title, summary: typeof summary === "string" ? summary : null };
+}
+
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
+  if (item.eventKind === "seller_income_week") return PROVIDER_INCOME_HREF;
+  if (item.eventKind === "market_sold" && item.objectKind === "client_lease") {
+    return clientMarketMineHref(typeof item.payload.installationId === "string" ? item.payload.installationId : undefined);
+  }
   if (item.eventKind === "earnings_converted") return WALLET_SELL_HREF;
   if (item.objectKind === "share_termination" || item.eventKind === "share_termination_updated") {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;

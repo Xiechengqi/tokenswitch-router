@@ -178,9 +178,13 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
-        if item.payload.get("shortfallUnits").is_some()
+        if (item.payload.get("shortfallUnits").is_some()
+            || matches!(
+                item.event_kind.as_str(),
+                "market_sold" | "seller_income_week"
+            ))
             && let Some(copy) =
-                crate::market_notifications::renewal::copy(&item.event_kind, &item.payload)
+                crate::market_notifications::localized_copy(&item.event_kind, &item.payload)
         {
             item.payload["titleZh"] = json!(copy.title_zh);
             item.payload["title"] = json!(copy.title_en);

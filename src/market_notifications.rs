@@ -40,10 +40,11 @@ mod delivery_tests;
 mod diagnostics;
 mod email;
 mod policy;
-pub(crate) mod renewal;
+mod renewal;
 mod safety;
 #[cfg(test)]
 mod safety_tests;
+mod seller;
 mod tracking;
 use policy::notice_current_tx;
 
@@ -126,6 +127,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         mandatory: false,
         subject_en: "Daily quota is active",
         subject_zh: "每日额度已生效",
+    },
+    NotificationKind {
+        kind: "market_sold",
+        mandatory: false,
+        subject_en: "Sale notifications",
+        subject_zh: "卖出通知",
+    },
+    NotificationKind {
+        kind: "seller_income_week",
+        mandatory: false,
+        subject_en: "Weekly income summary",
+        subject_zh: "每周收入汇总",
     },
     NotificationKind {
         kind: "share_daily_sold",
@@ -516,6 +529,13 @@ pub(crate) fn enqueue_user_notification_tx(
         return Err(AppError::Internal(
             "invalid market notification recipient".into(),
         ));
+    }
+    // The outbox also feeds the bell. Skip opted-out seller notices here and
+    // check preferences again at delivery in case they changed while queued.
+    if matches!(event_kind, "market_sold" | "seller_income_week")
+        && opted_out_tx(conn, recipient_user_id, event_kind)?
+    {
+        return Ok(());
     }
     conn.execute(
         "INSERT OR IGNORE INTO market_notification_outbox
@@ -926,6 +946,16 @@ struct Recipient {
     opted_out: bool,
 }
 
+fn opted_out_tx(conn: &Connection, user: &str, event: &str) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM market_notification_preferences
+         WHERE user_id=?1 AND event_kind=?2 AND enabled=0)",
+        params![user, event],
+        |row| row.get(0),
+    )
+    .map_err(db_error("read notification preference"))
+}
+
 fn recipient_tx(conn: &Connection, item: &Claimed) -> Result<Recipient, AppError> {
     let email: Option<String> = conn
         .query_row(
@@ -948,16 +978,7 @@ fn recipient_tx(conn: &Connection, item: &Claimed) -> Result<Recipient, AppError
         .map_err(db_error("read notification telegram binding"))?
         .flatten();
     let opted_out = !kind(&item.event_kind).is_some_and(|kind| kind.mandatory)
-        && conn
-            .query_row(
-                "SELECT enabled FROM market_notification_preferences
-                 WHERE user_id = ?1 AND event_kind = ?2",
-                params![item.recipient_user_id, item.event_kind],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(db_error("read notification preference"))?
-            .is_some_and(|enabled| enabled == 0);
+        && opted_out_tx(conn, &item.recipient_user_id, &item.event_kind)?;
     Ok(Recipient {
         email,
         telegram_chat,
@@ -1101,8 +1122,30 @@ fn voucher_alert_copy(payload: &Value, language: &str) -> (String, String) {
 
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
+pub(crate) struct LocalizedCopy {
+    pub title_zh: String,
+    pub title_en: String,
+    pub zh: String,
+    pub en: String,
+}
+
+pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+    match event {
+        "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
+        _ => renewal::copy(event, p),
+    }
+}
+
+fn bilingual(item: &Claimed) -> Option<(String, String)> {
+    let c = localized_copy(&item.event_kind, &item.payload)?;
+    Some((
+        format!("{} / {}", c.title_zh, c.title_en),
+        format!("{}\n\n{}", c.zh, c.en),
+    ))
+}
+
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
-    if let Some((title, body)) = renewal::bilingual(item) {
+    if let Some((title, body)) = bilingual(item) {
         let link = email::destination(item, dashboard).unwrap_or_default();
         let amount = amount_text(&item.payload)
             .map(|n| format!(" · {n}"))
@@ -1586,6 +1629,10 @@ pub async fn run_service(
                     });
                 if result.is_err() {
                     tracing::warn!("market funding reminders deferred");
+                }
+                drop(conn);
+                if let Err(error) = crate::market_provider_finance::queue_weekly_income(&state, Utc::now()).await {
+                    tracing::warn!(%error, "weekly seller income pass deferred");
                 }
             }
             _ = interval.tick() => {

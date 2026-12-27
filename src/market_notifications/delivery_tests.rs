@@ -263,6 +263,61 @@ fn daily_outages_explain_both_sides_in_both_channels() {
 }
 
 #[test]
+fn seller_receipts_share_the_bells_bilingual_examples_and_send_ascii_email() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../frontend/lib/seller-notices.test.json")).unwrap();
+    for case in cases {
+        let event = case["eventKind"].as_str().unwrap();
+        let mut notice = item(event, case["payload"].clone());
+        notice.payload["notificationObjectId"] = case["objectId"].clone();
+        notice.payload["buyerEmail"] = json!("private@example.test");
+        notice.payload["buyerName"] = json!("PRIVATE_NAME");
+        assert!(!kind(event).unwrap().mandatory);
+        assert_eq!(purpose(&notice), Some(event));
+        let copy = localized_copy(event, &notice.payload).unwrap();
+        assert_eq!(json!([copy.title_zh, copy.zh]), case["zh"]);
+        assert_eq!(json!([copy.title_en, copy.en]), case["en"]);
+        let (_, telegram) = render(&notice, "https://router.example");
+        let (subject, html, mail) = render_email(&notice, "https://router.example");
+        assert!(subject.is_ascii() && html.is_ascii() && mail.is_ascii());
+        assert!(subject.contains(&copy.title_en) && mail.contains(&copy.en));
+        assert!(telegram.contains(&copy.zh) && telegram.contains(&copy.en));
+        for body in [&mail, &telegram] {
+            assert!(body.contains(case["href"].as_str().unwrap()));
+        }
+        for body in [&telegram, &subject, &html, &mail] {
+            assert!(!body.contains("private@example.test") && !body.contains("PRIVATE_NAME"));
+        }
+    }
+}
+
+#[test]
+fn only_an_active_lease_can_still_announce_a_rental() {
+    let c = crate::test_support::database().unwrap();
+    crate::test_support::online_listing(&c, "host", "user", "seller@example.org");
+    crate::test_support::online_lease(&c, "lease", "host", "user", "tenant", AT);
+    let sale = item(
+        "market_sold",
+        json!({"market":"client","notificationObjectId":"lease"}),
+    );
+    assert!(notice_current_tx(&c, &sale, AT).unwrap());
+    c.execute(
+        "UPDATE online_client_leases SET state='ending' WHERE id='lease'",
+        [],
+    )
+    .unwrap();
+    assert!(!notice_current_tx(&c, &sale, AT).unwrap());
+    let token = item(
+        "market_sold",
+        json!({"market":"token","share":"星光","model":"型号","netUnits":"1"}),
+    );
+    assert!(notice_current_tx(&c, &token, AT).unwrap());
+    let (subject, html, mail) = render_email(&token, "https://router.example");
+    assert!(subject.is_ascii() && html.is_ascii() && mail.is_ascii());
+    assert!(notice_current_tx(&c, &item("seller_income_week", json!({})), AT).unwrap());
+}
+
+#[test]
 fn listing_notices_are_optional_and_only_link_to_the_sellers_share() {
     for (kind_name, reason) in [
         ("token_listing_stopped", "usage_rejected"),

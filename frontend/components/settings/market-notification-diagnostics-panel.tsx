@@ -9,6 +9,7 @@ import { InfoHint } from "@/components/common/info-hint";
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { messages, type MessageKey } from "@/lib/i18n";
+import { notificationTypeKey } from "@/lib/user-notifications";
 import { deliveryState, providerFailureCount, type MarketNotificationDiagnostics } from "@/lib/market-notification-diagnostics";
 
 export function MarketNotificationDiagnosticsPanel() {
@@ -40,8 +41,8 @@ export function MarketNotificationDiagnosticsPanel() {
     return key in messages.en ? t(key as MessageKey) : value;
   };
   const kindLabel = (kind: string) => {
-    const key = `marketNotifications.kind.${kind}`;
-    return key in messages.en ? t(key as MessageKey) : kind;
+    const key = notificationTypeKey(kind);
+    return key === "notificationCenter.other" ? kind : t(key);
   };
   return <Card className="rounded-lg">
     <Card.Header className="flex-row items-start justify-between gap-4 space-y-0">

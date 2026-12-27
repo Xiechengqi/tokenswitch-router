@@ -188,6 +188,62 @@ fn a_finance_hold_excludes_only_affected_sellers_until_resolved() {
 }
 
 #[test]
+fn first_paid_sale_is_per_share_even_across_days_and_opt_out() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let settle = |share: &str, at, outcome| {
+        let a = start(&c, &t, &[offer(share, share)], at).unwrap();
+        atomic(&c, |c| settle_tx(c, &a.order, outcome, at)).unwrap();
+        billed(&c, &a.order)
+    };
+    let count = || {
+        c.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE event_kind='market_sold'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    for (i, outcome) in [
+        Outcome::Interrupted("network"),
+        Outcome::Failed("failure"),
+        complete(0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(settle("a", T + i as i64, outcome).1, 0);
+        assert_eq!(count(), 0);
+    }
+    let (_, paid, fee) = settle("a", T + 3, complete(5000));
+    assert_eq!(count(), 1);
+    let raw: String = c.query_row(
+        "SELECT payload_json FROM market_notification_outbox WHERE event_kind='market_sold'
+         AND recipient_user_id='s' AND object_kind='token_listing' AND object_id='a' AND mandatory=0",
+        [], |r| r.get(0)).unwrap();
+    let p: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p["share"], "a");
+    assert_eq!(p["model"], t.price_key);
+    assert_eq!(p["netUnits"], (paid - fee).to_string());
+    for at in [T + 4, T + 86400000] {
+        assert!(settle("a", at, complete(5000)).1 > 0);
+        assert_eq!(count(), 1);
+    }
+    assert!(settle("b", T + 86400001, complete(5000)).1 > 0);
+    assert_eq!(count(), 2);
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('s','market_sold',0,'now')",
+        [],
+    )
+    .unwrap();
+    settle("c", T + 86400002, complete(5000));
+    c.execute("UPDATE market_notification_preferences SET enabled=1", [])
+        .unwrap();
+    settle("c", T + 2 * 86400000, complete(5000));
+    assert_eq!(count(), 2);
+}
+
+#[test]
 fn exact_price_shortfall_maturity_and_audit() {
     let c = memory(12);
     let t = terms(&c);

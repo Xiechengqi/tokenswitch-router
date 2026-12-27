@@ -294,6 +294,39 @@ pub(super) enum Outcome<'a> {
     Failed(&'a str),
 }
 
+// Run before the settlement trigger adds this order. Probe today's exact
+// primary key first, then its seller/Share prefix only for a new paid bucket.
+fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Result<()> {
+    let sale = c.query_row(
+        "SELECT o.seller,o.share_id,
+            coalesce((SELECT coalesce(nullif(subdomain,''),CASE WHEN instr(share_name,'@')=0
+                THEN nullif(share_name,'') END) FROM shares WHERE share_id=o.share_id),o.share_id),
+            o.model
+         FROM token_market_orders o WHERE o.id=?1 AND o.share_id IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
+               AND subject=o.seller AND share_id=o.share_id AND model=o.model
+               AND start_day=o.started_ms/86400000 AND settlement_day=?2/86400000 AND first_sale_ms IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
+               AND subject=o.seller AND share_id=o.share_id AND first_sale_ms IS NOT NULL)",
+        params![id, now],
+        |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?)),
+    ).optional()?;
+    if let Some((seller, share, label, model)) = sale {
+        crate::market_notifications::enqueue_user_notification_tx(
+            c,
+            "provider",
+            &seller,
+            "market_sold",
+            "token_listing",
+            &share,
+            &format!("market_sold:token:{share}"),
+            json!({"market":"token","share":label,"model":model,"netUnits":net.to_string()}),
+            at,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64) -> Result<()> {
     let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,
         a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result FROM token_market_orders o
@@ -433,6 +466,11 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         json!({"status":status,"due":due,"paid":paid,"fee":fee,"reason":reason}),
         now,
     )?;
+    if paid > 0
+        && let Err(error) = first_sale_tx(c, id, paid - fee, now, &at)
+    {
+        tracing::warn!(%error, "Token Market first sale notice failed");
+    }
     let changed=c.execute("UPDATE token_market_orders SET status=?2,reason=?3,usage_json=?4,retry_ms=NULL,
         due_units=?5,paid_units=?6,fee_units=?7,remainder_before=?8,remainder_after=?9,fee_before=?10,fee_after=?11,
         settlement_seq=?12,settled_ms=?13,completed_ms=coalesce(completed_ms,?13),

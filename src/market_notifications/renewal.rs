@@ -1,13 +1,6 @@
 //! The bell, email and Telegram describe the same funding snapshot.
 use super::*;
 
-pub(crate) struct Copy {
-    pub title_zh: &'static str,
-    pub title_en: &'static str,
-    pub zh: String,
-    pub en: String,
-}
-
 fn cents(p: &Value) -> i64 {
     let units = p["shortfallUnits"]
         .as_str()
@@ -16,7 +9,7 @@ fn cents(p: &Value) -> i64 {
     crate::market_common::ceil_minor_units(units)
 }
 
-pub(crate) fn copy(event: &str, p: &Value) -> Option<Copy> {
+pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     if !matches!(
         event,
         "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused"
@@ -98,20 +91,12 @@ pub(crate) fn copy(event: &str, p: &Value) -> Option<Copy> {
             format!("Your balance covers the renewal. It will be charged automatically at {at}."),
         )
     };
-    Some(Copy {
-        title_zh,
-        title_en,
+    Some(LocalizedCopy {
+        title_zh: title_zh.into(),
+        title_en: title_en.into(),
         zh,
         en,
     })
-}
-
-pub(super) fn bilingual(item: &Claimed) -> Option<(String, String)> {
-    let c = copy(&item.event_kind, &item.payload)?;
-    Some((
-        format!("{} / {}", c.title_zh, c.title_en),
-        format!("{}\n\n{}", c.zh, c.en),
-    ))
 }
 
 /// Same bounds and return path as walletTopupHref. Keep the subscription

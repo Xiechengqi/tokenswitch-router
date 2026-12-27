@@ -1,0 +1,51 @@
+[
+  {
+    "eventKind": "market_sold", "objectKind": "client_lease", "objectId": "lease",
+    "payload": { "market": "client", "installationId": "host/1", "clientLabel": "hempro", "priceMinor": 2000, "paidUntil": "2027-01-27T12:00:00Z" },
+    "href": "/client-market/?view=selling&focus=host%2F1",
+    "zh": ["hempro 已租出", "US$20.00/月，已付到 1月27日。每段服务的收入在履约 7 天后自动进入平台余额。租约期间工作区归租客使用。"],
+    "en": ["hempro has been rented", "$20.00 per month, paid through Jan 27. Earnings are automatically credited to your platform balance 7 days after each service period is delivered. The renter has exclusive use of the workspace during the lease."]
+  },
+  {
+    "eventKind": "market_sold", "objectKind": "client_lease", "objectId": "trial",
+    "payload": { "market": "client", "installationId": "host", "clientLabel": "hempro", "priceMinor": 2000, "trialUntil": "2027-01-03T00:00:00Z" },
+    "href": "/client-market/?view=selling&focus=host",
+    "zh": ["hempro 已租出", "试用中，到 1月3日。租约期间工作区归租客使用。"],
+    "en": ["hempro has been rented", "On trial until Jan 3. The renter has exclusive use of the workspace during the lease."]
+  },
+  {
+    "eventKind": "market_sold", "objectKind": "client_lease", "objectId": "free",
+    "payload": { "market": "client", "installationId": "host", "clientLabel": "hempro", "priceMinor": 0 },
+    "href": "/client-market/?view=selling&focus=host",
+    "zh": ["hempro 已租出", "免费租用。租约期间工作区归租客使用。"],
+    "en": ["hempro has been rented", "Rented for free. The renter has exclusive use of the workspace during the lease."]
+  },
+  {
+    "eventKind": "market_sold", "objectKind": "token_listing", "objectId": "s&1",
+    "payload": { "market": "token", "share": "studio-pro", "model": "GPT-6.1 Sol", "netUnits": "106272" },
+    "href": "/token-market/?view=selling&share=s%261",
+    "zh": ["studio-pro 在 Token 市场卖出第一单", "GPT-6.1 Sol，你得 $0.0123，7 天后自动进入平台余额。之后的收入每周汇总一次。"],
+    "en": ["studio-pro made its first Token Market sale", "You earned $0.0123 after fees on GPT-6.1 Sol. It will be credited to your platform balance automatically in 7 days. Future earnings are summarized weekly."]
+  },
+  {
+    "eventKind": "market_sold", "objectKind": "token_listing", "objectId": "s",
+    "payload": { "market": "token", "share": "studio", "model": "Sol", "netUnits": "1" },
+    "href": "/token-market/?view=selling&share=s",
+    "zh": ["studio 在 Token 市场卖出第一单", "Sol，本单收入不到 $0.01，7 天后自动进入平台余额。之后的收入每周汇总一次。"],
+    "en": ["studio made its first Token Market sale", "You earned less than $0.01 after fees on Sol. It will be credited to your platform balance automatically in 7 days. Future earnings are summarized weekly."]
+  },
+  {
+    "eventKind": "seller_income_week", "objectKind": "income_week", "objectId": "2026-12-21",
+    "payload": { "netUnits": "106617600", "shareUnits": "69984000", "clientUnits": "0", "tokenUnits": "36633600", "previousUnits": "79833600", "bestLabel": "studio-pro", "bestUnits": "52012800", "creditedUnits": "17280000", "pendingUnits": "89337600", "unlockAt": "2026-12-30T00:00:00Z" },
+    "href": "/account/provider-settings/?tab=income",
+    "zh": ["上周收入 $12.34", "Share $8.10 · Token $4.24。比前一周多 $3.10。最多的是 studio-pro，$6.02。已进余额 $2.00。待到账 $10.34，最早 12月30日 到账。"],
+    "en": ["You earned $12.34 last week", "Share $8.10 / Token $4.24. $3.10 more than the week before. studio-pro earned the most at $6.02. $2.00 already credited. $10.34 pending, starting Dec 30."]
+  },
+  {
+    "eventKind": "seller_income_week", "objectKind": "income_week", "objectId": "2026-12-14",
+    "payload": { "netUnits": "86400", "clientUnits": "86400", "tokenUnits": "0", "shareUnits": "0", "previousUnits": null, "creditedUnits": "0", "pendingUnits": "0" },
+    "href": "/account/provider-settings/?tab=income",
+    "zh": ["上周收入 $0.01", "Client $0.01。"],
+    "en": ["You earned $0.01 last week", "Client $0.01."]
+  }
+]

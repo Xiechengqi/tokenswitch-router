@@ -46,6 +46,11 @@ pub(super) fn notice_current_tx(
         );
     }
     match item.event_kind.as_str() {
+        "market_sold" if field("market") == Some("client") => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE id=?1 AND seller_id=?2
+             AND state='active' AND cutoff_at IS NULL AND released_at IS NULL)",
+            params![field("notificationObjectId"),item.recipient_user_id],|r|r.get(0))
+            .map_err(db_error("recheck rented Client")),
         "service_status_summary" => conn.query_row("SELECT EXISTS(SELECT 1 FROM market_notification_service_digests
             WHERE user_id=?1 AND queued_version=?2)",
             params![item.recipient_user_id,item.payload.get("digestVersion").and_then(Value::as_i64)],|r|r.get(0))
