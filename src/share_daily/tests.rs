@@ -5,6 +5,7 @@ use crate::market_wallet as wallet;
 use orders::Buyer;
 
 mod interruptions;
+mod renewals;
 mod whole_share;
 
 /// 10:00 UTC on some day.

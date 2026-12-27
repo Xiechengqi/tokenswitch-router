@@ -71,8 +71,21 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
     )
 }
 
-fn end_ms(s: &Sub) -> i64 {
+pub(super) fn end_ms(s: &Sub) -> i64 {
     s.period_end().unwrap_or(0) * DAY_MS
+}
+
+pub(super) fn waiting_reason(c: &Connection, s: &Sub) -> Result<Option<String>> {
+    if s.status != "renewing" {
+        return Ok(None);
+    }
+    Ok(c.query_row(
+        "SELECT json_extract(detail_json,'$.reason') FROM share_daily_events
+         WHERE subject=?1 AND kind='renewal_waiting' ORDER BY seq DESC LIMIT 1",
+        params![s.id],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 /// Fixes the price of the next period and tells the buyer what it will cost.
@@ -85,12 +98,11 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
     if s.next() == 0 || s.declined || o.status == "closed" {
         return Ok(());
     }
-    let confirm = o.rate > s.locked_rate.unwrap_or(o.rate);
+    let confirm = o.rate > s.locked_rate.unwrap_or(o.rate) && !s.confirmed;
     c.execute(
         "UPDATE share_daily_subscriptions SET renewal_rate_milli=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, o.rate, ts],
     )?;
-    let amount = units(day_fee(s.next(), o.rate) * PERIOD_DAYS);
     event(
         c,
         &s.id,
@@ -99,6 +111,15 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         json!({"rateMilli": o.rate, "dailyUsd": s.next(), "confirm": confirm}),
         ts,
     )?;
+    let at = end_ms(&s);
+    if at <= ts {
+        return Ok(());
+    }
+    let plan = renewal_plan::plan(c, &s.buyer, ts, at, Some(id))?;
+    let Some(due) = plan.get(id) else {
+        return Ok(());
+    };
+    let held = finance_held(c, &s)?;
     notify(
         c,
         "buyer",
@@ -106,13 +127,15 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         "share_daily_renewal",
         &s,
         &s.seq.to_string(),
-        json!({"amountUnits": amount, "dailyUsd": s.next(), "confirm": confirm, "atMs": end_ms(&s)}),
+        json!({"amountUnits": units(due.amount), "dailyUsd": (!s.whole).then(|| s.next()), "confirm": confirm,
+               "atMs": at, "periodSeq": s.seq, "financeHold": held,
+               "shortfallUnits": units(if held { 0 } else { due.shortfall() })}),
         ts,
     )
 }
 
 /// Why there will be no next period, if so.
-fn refusal(s: &Sub, o: &Offer) -> Option<&'static str> {
+pub(super) fn refusal(s: &Sub, o: &Offer) -> Option<&'static str> {
     if s.next() == 0 {
         Some("cancelled")
     } else if s.declined {
@@ -142,17 +165,13 @@ pub(super) fn turn(c: &Connection, id: &str, ts: i64) -> Result<()> {
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);
     let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
-    if outage::open(c, &s.share)? {
-        return pause(c, &s, "unavailable", OUTAGE_MS, amount, ts);
-    }
-    if !funded(c, &s, amount, ts)? {
-        return pause(c, &s, "balance", FUND_MS, amount, ts);
+    if let Some(reason) = waiting_for(c, &s, amount, ts)? {
+        return pause(c, &s, reason, amount, ts);
     }
     renew(c, &s, rate, amount, ts)
 }
 
-/// Balance that is short and balance that is frozen both mean: not now.
-fn funded(c: &Connection, s: &Sub, amount: i64, ts: i64) -> Result<bool> {
+pub(super) fn finance_held(c: &Connection, s: &Sub) -> Result<bool> {
     use crate::market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx, is_finance_hold};
     match ensure_finance_scopes_safe_tx(
         c,
@@ -161,10 +180,21 @@ fn funded(c: &Connection, s: &Sub, amount: i64, ts: i64) -> Result<bool> {
             FinanceScope::Provider(&s.seller),
         ],
     ) {
-        Err(error) if is_finance_hold(&error) => return Ok(false),
-        other => other?,
+        Err(error) if is_finance_hold(&error) => Ok(true),
+        other => other.map(|_| false),
     }
-    Ok(orders::funding(c, &s.buyer, amount, ts)?["shortfallUnits"] == "0")
+}
+
+fn waiting_for(c: &Connection, s: &Sub, amount: i64, ts: i64) -> Result<Option<&'static str>> {
+    Ok(if finance_held(c, s)? {
+        Some("finance_hold")
+    } else if outage::open(c, &s.share)? {
+        Some("unavailable")
+    } else if orders::funding(c, &s.buyer, amount, ts)?.shortfall_units > 0 {
+        Some("balance")
+    } else {
+        None
+    })
 }
 
 /// Access is already there, so the money can be taken at once.
@@ -219,7 +249,7 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
         json!({"lotId": lot_id, "dailyUsd": daily, "rateMilli": rate, "amountUnits": units(amount)}),
         ts,
     )?;
-    let detail = json!({"renewed": true, "dailyUsd": daily, "amountUnits": units(amount)});
+    let detail = json!({"renewed": true, "dailyUsd": (!s.whole).then_some(daily), "amountUnits": units(amount)});
     notify(
         c,
         "buyer",
@@ -243,15 +273,21 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
 }
 
 /// Unpaid time is not served. The quota stays reserved until the deadline.
-fn pause(c: &Connection, s: &Sub, reason: &str, wait: i64, amount: i64, ts: i64) -> Result<()> {
-    let deadline = ts + wait;
+fn pause(c: &Connection, s: &Sub, reason: &str, amount: i64, ts: i64) -> Result<()> {
+    let deadline = match reason {
+        "finance_hold" => None,
+        "unavailable" => Some(s.deadline.unwrap_or(ts + OUTAGE_MS)),
+        _ => Some(s.deadline.unwrap_or(ts + FUND_MS)),
+    };
     c.execute(
         "UPDATE share_daily_subscriptions SET status='renewing',renewal_deadline_ms=?2,
          renewal_rate_milli=COALESCE(renewal_rate_milli,(SELECT rate_milli FROM share_daily_offers WHERE id=offer_id)),
          revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, deadline, ts],
     )?;
-    control::revoke(c, &sub(c, &s.id)?, ts)?;
+    if s.status == "active" {
+        control::revoke(c, &sub(c, &s.id)?, ts)?;
+    }
     event(
         c,
         &s.id,
@@ -260,14 +296,22 @@ fn pause(c: &Connection, s: &Sub, reason: &str, wait: i64, amount: i64, ts: i64)
         json!({"reason": reason, "deadlineMs": deadline}),
         ts,
     )?;
+    let short = if reason == "balance" {
+        renewal_plan::plan(c, &s.buyer, ts, ts, None)?
+            .get(&s.id)
+            .map_or(0, |d| d.shortfall())
+    } else {
+        0
+    };
     notify(
         c,
         "buyer",
         &s.buyer,
         "share_daily_paused",
         s,
-        &s.seq.to_string(),
-        json!({"reason": reason, "deadlineMs": deadline, "amountUnits": units(amount)}),
+        &format!("{}:{reason}", s.seq),
+        json!({"reason": reason, "deadlineMs": deadline, "amountUnits": units(amount),
+               "periodSeq": s.seq, "shortfallUnits": units(short)}),
         ts,
     )
 }
@@ -284,11 +328,20 @@ pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);
     let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
-    let down = outage::open(c, &s.share)?;
-    let ready = !down && funded(c, &s, amount, ts)?;
-    if !ready || recently_failed(c, &s.id, ts)? {
+    if let Some(reason) = waiting_for(c, &s, amount, ts)? {
+        // A reconciliation hold has no expiry. On release start a full
+        // grace period for any remaining obstacle, even after a long hold.
+        if reason != "finance_hold" && s.deadline.is_some_and(|deadline| deadline <= ts) {
+            return close(c, &s, reason, ts);
+        }
+        if waiting_reason(c, &s)?.as_deref() != Some(reason) {
+            return pause(c, &s, reason, amount, ts);
+        }
+        return Ok(());
+    }
+    if recently_failed(c, &s.id, ts)? {
         if s.deadline.is_some_and(|deadline| deadline <= ts) {
-            return close(c, &s, if down { "unavailable" } else { "balance" }, ts);
+            return close(c, &s, "balance", ts);
         }
         return Ok(());
     }

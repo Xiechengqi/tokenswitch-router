@@ -90,6 +90,10 @@ fn one_buyer_gets_everything_for_a_fixed_price() {
     assert_eq!(client(&c, true, T), ["upsert unlimited"]);
     assert_eq!(status(&c, &id), "active");
     assert_eq!(wallet_of(&c, "ann"), (1000 * USD - COST, 0));
+    assert_eq!(
+        views::mine(&c, &buyer("ann"), T).unwrap()["renewalSummary"]["totalUnits"],
+        units(COST)
+    );
     let view = seen(&c, &id, T);
     assert_eq!(view["parallelLimit"], 8);
     assert_eq!(view["expansion"], Value::Null);

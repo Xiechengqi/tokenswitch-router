@@ -91,6 +91,15 @@ export type Rental = {
   allowancePicos: string;
   violations: { day: number; source: string; gapMilli: number | null }[];
 };
+export type RenewalSummary = {
+  totalUnits: string;
+  availableUnits: string;
+  firstShortfallMs: number | null;
+  /** Renewals that already stopped for lack of money; a top-up pays them first. */
+  pausedCount?: number;
+  pausedUnits?: string;
+  shortfallUnits: string;
+};
 export type Subscription = Offered & {
   id: string;
   kind: "trial" | "paid";
@@ -119,6 +128,8 @@ export type Subscription = Offered & {
     confirmed: boolean;
     declined: boolean;
     deadlineMs: number | null;
+    shortfallUnits?: string;
+    waitingReason?: "balance" | "finance_hold" | "unavailable" | null;
   } | null;
   pending: {
     expand: boolean;

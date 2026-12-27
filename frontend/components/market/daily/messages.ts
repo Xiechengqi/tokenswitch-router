@@ -1,9 +1,68 @@
 /* What went wrong or why something is not possible, in one plain sentence. */
 import { ApiError } from "@/lib/api";
 import { interpolate } from "@/lib/i18n";
+import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
-import { duration, HOUR, money, type Offer, type Subscription, type Words } from "./model";
+import { duration, HOUR, money, type Offer, type RenewalSummary, type Subscription, type Words } from "./model";
+
+export function renewalTopup(short: unknown) {
+  if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
+}
+
+export function renewalSummary(plan: RenewalSummary | null | undefined, w: Words, day: (ms: number) => string) {
+  if (!plan) return;
+  const total = money(plan.totalUnits);
+  const balance = formatUnitsCentsDown(plan.availableUnits);
+  const amounts = w(`未来 30 天自动扣款 ${total} · 可用余额 ${balance}`, `Auto-renewals in the next 30 days ${total} · Available ${balance}`);
+  if (plan.pausedCount) {
+    const href = renewalTopup(plan.shortfallUnits);
+    const gap = formatUnitsCentsUp(plan.shortfallUnits);
+    const later = plan.totalUnits === "0" ? "" : w(` · 未来 30 天自动扣款 ${total}`, ` · Auto-renewals in the next 30 days ${total}`);
+    const head = w(`${plan.pausedCount} 份已暂停，等待扣款 ${money(plan.pausedUnits ?? "0")}${later} · 可用余额 ${balance}`,
+      `${plan.pausedCount} paused, waiting for ${money(plan.pausedUnits ?? "0")}${later} · Available ${balance}`);
+    return href
+      ? { text: head + w(`，全部续上还差 ${gap}`, `. You need ${gap} more to renew them all.`), href, action: w(`充值 ${gap}`, `Top up ${gap}`) }
+      : { text: head + w("，够用，正在恢复", ", enough to resume") };
+  }
+  if (plan.firstShortfallMs == null) return { text: amounts + w("，够用", ", enough to renew") };
+  const date = day(plan.firstShortfallMs);
+  const gap = formatUnitsCentsUp(plan.shortfallUnits);
+  return {
+    text: amounts + w(` · 余额只够续到 ${date}，还差 ${gap}`, ` · First shortfall on ${date}. You need ${gap} more.`),
+    href: renewalTopup(plan.shortfallUnits),
+    action: w(`充值 ${gap}`, `Top up ${gap}`),
+  };
+}
+
+export function renewalPause(s: Subscription, w: Words, at: (ms: number) => string) {
+  if (s.status !== "renewing" || !s.renewal) return;
+  const { waitingReason, deadlineMs, shortfallUnits } = s.renewal;
+  if (waitingReason === "finance_hold" && !s.pending) return {
+    title: w("平台正在核对资金，续订会在恢复后自动继续，不用充值", "The platform is checking funds. Renewal will resume automatically. No top-up is needed."),
+    detail: w("核对期间不收费，也不计入 24 小时保留期。", "There is no charge during the review. Your 24-hour grace period is on hold."),
+  };
+  const until = deadlineMs ? at(deadlineMs) : "";
+  if (s.outage || waitingReason === "unavailable") return {
+    title: w("到期时正好中断，恢复后自动续上", "The Share was down at renewal. It will renew after recovery."),
+    detail: w(`保留到 ${until}，暂停期间不收费。`, `Reserved until ${until}. There is no charge during the pause.`),
+  };
+  const href = renewalTopup(shortfallUnits);
+  if (!shortfallUnits || !href || s.pending) return {
+    title: w("正在自动恢复订阅", "Your subscription is resuming"),
+    detail: w("暂停期间不收费，不用重复充值。", "There is no charge during the pause. No further top-up is needed."),
+  };
+  const gap = formatUnitsCentsUp(shortfallUnits);
+  // Renewals that came due first are paid first, so the gap can exceed this price.
+  const shared = BigInt(shortfallUnits) > BigInt(s.renewal.amountUnits);
+  return {
+    title: shared
+      ? w(`余额不够续订，连同先扣款的订阅还差 ${gap}`, `You need ${gap} more to renew, including subscriptions charged first`)
+      : w(`余额不够续订，还差 ${gap}`, `You need ${gap} more to renew`),
+    detail: w(`请在 ${until} 前补足，补足后自动恢复，逾期将结束订阅。暂停期间不收费。`, `Top up by ${until} to resume automatically or the subscription will end. There is no charge during the pause.`),
+    href,
+  };
+}
 
 function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number) => string) {
   const cause = outage.seller.find((entry) => entry.reasons.includes(String(reason))) ?? outage.seller.at(-1)!;

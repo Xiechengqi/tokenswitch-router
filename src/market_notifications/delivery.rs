@@ -25,6 +25,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
+        "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
+            Some("share_daily_renewal_notice")
+        }
         "client_ai_unreachable" => Some("client_ai_unreachable"),
         "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),

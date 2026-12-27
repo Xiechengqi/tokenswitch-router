@@ -40,6 +40,7 @@ mod delivery_tests;
 mod diagnostics;
 mod email;
 mod policy;
+pub(crate) mod renewal;
 mod safety;
 #[cfg(test)]
 mod safety_tests;
@@ -143,6 +144,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         mandatory: false,
         subject_en: "Daily quota renews in 3 days",
         subject_zh: "每日额度将在 3 天后续订",
+    },
+    NotificationKind {
+        kind: "share_daily_renewal_short",
+        mandatory: true,
+        subject_en: "Insufficient balance for renewal within 24 hours",
+        subject_zh: "24 小时内续订，余额不够",
     },
     NotificationKind {
         kind: "share_daily_paused",
@@ -1056,6 +1063,19 @@ const EARNINGS_USAGE_EN: &str = "Spend your balance, send it to others, or sell 
 /// Short bilingual text. It names the state change and the amount; detail
 /// stays behind the authenticated wallet page link.
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
+    if let Some((title, body)) = renewal::bilingual(item) {
+        let link = email::destination(item, dashboard).unwrap_or_default();
+        let amount = amount_text(&item.payload)
+            .map(|n| format!(" · {n}"))
+            .unwrap_or_default();
+        let topup = renewal::topup(item, &link)
+            .map(|url| format!("\n去充值 / Top up\n{url}"))
+            .unwrap_or_default();
+        return (
+            title.clone(),
+            format!("{title}{amount}\n{body}\n\n{link}{topup}"),
+        );
+    }
     if matches!(
         item.event_kind.as_str(),
         "share_daily_down" | "share_daily_back"

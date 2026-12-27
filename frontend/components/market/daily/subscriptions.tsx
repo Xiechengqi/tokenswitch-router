@@ -8,17 +8,17 @@ import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareConnectCredentials } from "@/components/dashboard/share-connect-dialog";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
-import { walletTopupHref } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { endReason, subscriptionOutage } from "./messages";
-import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type Subscription } from "./model";
+import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
+import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, PERIOD, planName, suggestedDailyUsd, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
 export function Subscriptions({
   items,
+  summary,
   loading,
   error,
   policy,
@@ -32,6 +32,7 @@ export function Subscriptions({
   adjustHandled,
 }: {
   items?: Subscription[];
+  summary?: RenewalSummary | null;
   loading: boolean;
   error?: string;
   policy?: Policy;
@@ -46,6 +47,9 @@ export function Subscriptions({
 }) {
   const w = useWords();
   const clock = useClock();
+  // Money under review is neither short nor enough. The paused cards explain it.
+  const reviewing = items?.some((s) => s.renewal?.waitingReason === "finance_hold");
+  const forecast = reviewing ? undefined : renewalSummary(summary, w, clock.day);
   const [ended, showEnded] = React.useState(false);
   const running = downFirst((items ?? []).filter((s) => s.status !== "ended" && !(s.status === "closing" && s.kind === "trial")));
   const past = (items ?? []).filter((s) => !running.includes(s));
@@ -64,6 +68,13 @@ export function Subscriptions({
           <p>{w("还没有订阅。", "No subscriptions yet.")}</p>
           <Button variant="outline" size="sm" className="mt-3 h-9" onPress={shop}>{w("去选购", "Go to the shop")}</Button>
         </Empty>
+      ) : null}
+      {forecast ? (
+        <div role="status" className={cn("flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm tabular-nums",
+          forecast.href ? "rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-amber-950" : "text-slate-700")}>
+          <span className="min-w-0 leading-6">{forecast.text}</span>
+          {forecast.href ? <a className="button button--primary h-9 shrink-0 text-sm" href={forecast.href}>{forecast.action}</a> : null}
+        </div>
       ) : null}
       {running.map((s) => (s.kind === "trial" ? <TrialCard key={s.id} s={s} policy={policy} buy={() => buy(s.offerId)} /> : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open} autoAdjust={!!autoAdjust && s.id === focus} adjustHandled={adjustHandled} />))}
       {past.length ? (
@@ -201,6 +212,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   }, [adjustHandled, autoAdjust, expandable, quota, s]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
+  const pause = renewalPause(s, w, clock.at);
   // The price is fixed three days before the end. Until then the seller may
   // still change it, and a higher one is never charged without consent.
   const dearer = !!renewal && !renewal.confirmed && renewal.rateMilli > (s.lockedRateMilli ?? renewal.rateMilli);
@@ -300,15 +312,9 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
           )}
         </Notice>
       ) : null}
-      {s.status === "renewing" ? (
-        <Notice
-          title={s.outage ? w("到期时正好中断，恢复后自动续上", "It was down when the period ended; it renews once it works again") : w(`续订需要 ${money(renewal?.amountUnits ?? 0)}，余额不够`, `The renewal needs ${money(renewal?.amountUnits ?? 0)}; your balance is too low`)}
-          action={s.outage ? null : <a className="button button--primary h-9 text-sm" href={walletTopupHref(renewal?.amountUnits ?? "0", "/share-market/?view=mine")}>{w("去充值", "Top up")}</a>}
-        >
-          {w(
-            `${s.whole ? "这个 Share" : "额度"}先替你留着，${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""} 前${s.outage ? "没恢复" : "没充够"}就结束，不扣款。暂停期间不能用，也不收钱。`,
-            `Your quota is kept until ${renewal?.deadlineMs ? clock.at(renewal.deadlineMs) : ""}. The pause is not charged.`,
-          )}
+      {pause ? (
+        <Notice title={pause.title} action={pause.href ? <a className="button button--primary h-9 text-sm" href={pause.href}>{w("去充值", "Top up")}</a> : null}>
+          {pause.detail}
         </Notice>
       ) : null}
       {s.pending && !s.pending.scheduled && s.status !== "renewing" ? (
@@ -368,7 +374,9 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                           ? w("等你确认新价格", "Waiting for you to accept the price")
                           : dearer
                             ? s.whole ? w(`车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `Now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`) : w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
-                          : s.whole ? w(`自动续订，扣 ${money(renewal?.amountUnits ?? 0)}`, `Renews, ${money(renewal?.amountUnits ?? 0)} charged`) : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`))),
+                          : <>{s.whole ? w(`自动续订，扣 ${money(renewal?.amountUnits ?? 0)}`, `Renews, ${money(renewal?.amountUnits ?? 0)} charged`) : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`)}
+                              {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n ? <span className="ml-2 font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span> : null}
+                            </>)),
                   ],
                   ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                 ]}

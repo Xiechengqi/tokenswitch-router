@@ -13,13 +13,14 @@ enum Job {
     Trial,
     Heal,
     Price,
+    Short,
     Turn,
     Resume,
     Outage,
     Exit,
     Settle,
 }
-const JOBS: [Job; 12] = [
+const JOBS: [Job; 13] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
@@ -27,6 +28,7 @@ const JOBS: [Job; 12] = [
     Job::Trial,
     Job::Heal,
     Job::Price,
+    Job::Short,
     Job::Turn,
     Job::Resume,
     Job::Outage,
@@ -64,14 +66,16 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
              AND period_first_day+30<=?1 LIMIT 500",
             day_of(ts + renewal::LOCK_MS),
         ),
+        Job::Short => renewal_plan::short_buyers(c, ts),
         Job::Turn => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND period_first_day+30<=?1 LIMIT 500",
+            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND period_first_day+30<=?1
+             ORDER BY period_first_day,id LIMIT 500",
             day_of(ts),
         ),
         Job::Resume => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 LIMIT 500",
+            "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 ORDER BY period_first_day,id LIMIT 500",
             ts,
         ),
         Job::Outage => outage_notices::due(c, ts),
@@ -110,6 +114,7 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
         Job::Trial => renewal::trial(c, id, ts),
         Job::Heal => control::heal(c, id, ts),
         Job::Price => renewal::lock_price(c, id, ts),
+        Job::Short => renewal_plan::remind(c, id, ts),
         Job::Turn => renewal::turn(c, id, ts),
         Job::Resume => renewal::resume(c, id, ts),
         Job::Outage => outage_notices::sweep(c, id, ts),

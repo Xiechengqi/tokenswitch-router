@@ -29,6 +29,7 @@ const VISIBLE: &str = "WITH visible AS (
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_daily_down', 'share_daily_back',
+            'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_key_limit_low', 'token_key_limit_used',
             'token_listing_stopped', 'token_listing_resumed'
         ) THEN 'service' ELSE 'wallet' END AS category,
@@ -176,6 +177,17 @@ fn feed_tx(
         .map_err(db_error("read notification center"))?;
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
+    for item in &mut items {
+        if item.payload.get("shortfallUnits").is_some()
+            && let Some(copy) =
+                crate::market_notifications::renewal::copy(&item.event_kind, &item.payload)
+        {
+            item.payload["titleZh"] = json!(copy.title_zh);
+            item.payload["title"] = json!(copy.title_en);
+            item.payload["summaryZh"] = json!(copy.zh);
+            item.payload["summaryEn"] = json!(copy.en);
+        }
+    }
     let next_cursor = more
         .then(|| items.last().map(|item| item.id.clone()))
         .flatten();

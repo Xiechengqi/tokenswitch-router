@@ -342,7 +342,7 @@ fn save_quote(
         amount_units: units(amount),
         parallel_limit: concurrency(o.whole, total, policy, share_limit),
         expires_ms: ts + QUOTE_MS,
-        funding: funding(c, &buyer.id, amount, ts)?,
+        funding: json!(funding(c, &buyer.id, amount, ts)?),
     };
     // Unused quotes are worthless after they expire.
     c.execute(
@@ -378,28 +378,35 @@ fn save_quote(
 
 /// Balance next to the price. Money other running contracts need today comes
 /// first, exactly as for a seat.
-pub(super) fn funding(c: &Connection, buyer: &str, amount: i64, ts: i64) -> Result<Value> {
+pub(super) fn funding(
+    c: &Connection,
+    buyer: &str,
+    amount: i64,
+    ts: i64,
+) -> Result<market_wallet::WalletQuoteFunding> {
     let wallet = market_wallet::wallet_snapshot_tx(c, buyer)?;
     let committed =
         crate::market_platform_contracts::prior_due_funding_units_tx(c, buyer, None, &time(ts)?)?;
-    let short = (amount + committed - wallet.available_units).max(0);
-    Ok(json!({
-        "assetCode": "USD",
-        "availableUnits": units(wallet.available_units),
-        "heldUnits": units(wallet.held_units),
-        "committedUnits": units(committed),
-        "requiredUnits": units(amount),
-        "shortfallUnits": units(short),
-    }))
+    let total = amount
+        .checked_add(committed)
+        .ok_or_else(|| AppError::Internal("wallet funding commitments overflow".into()))?;
+    Ok(market_wallet::WalletQuoteFunding {
+        asset_code: wallet.asset_code,
+        available_units: wallet.available_units,
+        held_units: wallet.held_units,
+        committed_units: committed,
+        required_units: amount,
+        shortfall_units: total.saturating_sub(wallet.available_units).max(0),
+    })
 }
 
 pub(super) fn require_funding(c: &Connection, buyer: &str, amount: i64, ts: i64) -> Result<()> {
     let funding = funding(c, buyer, amount, ts)?;
-    if funding["shortfallUnits"] != "0" {
+    if funding.shortfall_units != 0 {
         return Err(conflict(
             "MARKET_WALLET_REQUIRED",
             "Insufficient platform balance",
-            funding,
+            json!(funding),
         ));
     }
     Ok(())

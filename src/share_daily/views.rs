@@ -206,7 +206,13 @@ pub(crate) fn catalog(
     Ok(json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}))
 }
 
-fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
+fn summary(
+    c: &Connection,
+    s: &Sub,
+    seller: bool,
+    ts: i64,
+    due: Option<&renewal_plan::Due>,
+) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
     let shown = shown(c, &s.share)?;
@@ -299,6 +305,9 @@ fn summary(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<Value> {
     if seller {
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
+    } else if !s.trial {
+        view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
+        view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);
     }
     Ok(view)
 }
@@ -313,11 +322,12 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         params![buyer.id],
         sub_row,
     )?;
+    let plan = renewal_plan::plan(c, &buyer.id, ts, ts + PERIOD_DAYS * DAY_MS, None)?;
     let items = subs
         .iter()
-        .map(|s| summary(c, s, false, ts))
+        .map(|s| summary(c, s, false, ts, plan.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"items": items}))
+    Ok(json!({"items": items, "renewalSummary": plan.summary()}))
 }
 
 /// Every day, every lot and every outage behind the money.
@@ -379,7 +389,10 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
         params![s.id],
         claim_row,
     )?;
-    let mut view = summary(c, s, seller, ts)?;
+    let plan = (!seller && !s.trial)
+        .then(|| renewal_plan::plan(c, &s.buyer, ts, renewal::end_ms(s), None))
+        .transpose()?;
+    let mut view = summary(c, s, seller, ts, plan.as_ref().and_then(|p| p.get(&s.id)))?;
     view["lots"] = lots.into();
     view["days"] = days.into();
     view["usage"] = usage.into();
@@ -558,7 +571,7 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
     let mut view = offer_view(c, o, ts)?;
     view["subscriptions"] = subs
         .iter()
-        .map(|s| summary(c, s, true, ts))
+        .map(|s| summary(c, s, true, ts, None))
         .collect::<Result<Vec<_>>>()?
         .into();
     Ok(view)

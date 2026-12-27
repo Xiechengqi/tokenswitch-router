@@ -147,6 +147,77 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn renewal_channels_show_the_gap_and_link_to_the_card_and_top_up() {
+    let price = "share_daily_renewal";
+    let short = "share_daily_renewal_short";
+    assert!(kind(short).unwrap().mandatory);
+    let gap = 12 * 8_640_000;
+    for (event, details, zh, en, topup) in [
+        (price, json!({}), "请留足余额", "Keep enough balance", false),
+        (
+            price,
+            json!({"shortfallUnits":"0"}),
+            "余额足够，到期自动扣款",
+            "automatically",
+            false,
+        ),
+        (
+            price,
+            json!({"shortfallUnits":gap.to_string()}),
+            "余额不够续订",
+            "interruption",
+            true,
+        ),
+        (
+            price,
+            json!({"confirm":true,"shortfallUnits":gap.to_string()}),
+            "请先确认",
+            "higher price",
+            true,
+        ),
+        (
+            short,
+            json!({"count":2,"shortfallUnits":gap.to_string()}),
+            "2 份订阅",
+            "24 hours",
+            true,
+        ),
+        (
+            "share_daily_paused",
+            json!({"reason":"finance_hold"}),
+            "不用充值",
+            "No top-up",
+            false,
+        ),
+    ] {
+        let mut notice = item(event, details);
+        notice.payload["subscriptionId"] = json!("s/1");
+        notice.payload["atMs"] = json!(1_800_000_000_000_i64);
+        assert_eq!(purpose(&notice), Some("share_daily_renewal_notice"));
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        for text in [&mail, &telegram] {
+            assert!(text.contains(zh) && text.contains(en));
+            assert!(text.contains("/share-market/?view=mine&daily=s%2F1"));
+            if event != "share_daily_paused" {
+                assert!(text.contains("UTC"));
+            }
+            if topup {
+                assert!(
+                    text.contains("$12.00")
+                        && text.contains("returnTo=%2Fshare-market%2F%3Fview%3Dmine")
+                );
+            } else {
+                assert!(!text.contains("余额不够"));
+            }
+        }
+        for text in [&mail, &telegram, &html] {
+            assert_eq!(text.contains("/account/wallet/?amount=12.00"), topup);
+        }
+    }
+}
+
+#[test]
 fn daily_outages_explain_both_sides_in_both_channels() {
     for (role, link) in [
         ("provider", "/share-market/?view=selling&focus=sh%2F1"),
@@ -305,7 +376,7 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
 }
 
 #[test]
-fn financial_receipts_stay_english_and_only_share_outage_alerts_are_bilingual() {
+fn financial_receipts_stay_english_and_only_share_service_alerts_are_bilingual() {
     for kind in KINDS {
         let item = item(
             kind.kind,
@@ -316,7 +387,14 @@ fn financial_receipts_stay_english_and_only_share_outage_alerts_are_bilingual() 
         );
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            let bilingual = matches!(kind.kind, "share_daily_down" | "share_daily_back");
+            let bilingual = matches!(
+                kind.kind,
+                "share_daily_down"
+                    | "share_daily_back"
+                    | "share_daily_renewal"
+                    | "share_daily_renewal_short"
+                    | "share_daily_paused"
+            );
             assert_eq!(output.is_ascii(), !bilingual, "{}", kind.kind);
             for secret in [
                 "内部原始状态",

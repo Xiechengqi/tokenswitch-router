@@ -12,7 +12,7 @@ import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText } from "@/components/market/alerts/messages";
 import { listingMessage } from "@/components/market/token/supply-state";
 import { familyKeyName } from "@/components/market/daily/model";
-import { outageMessage } from "@/components/market/daily/messages";
+import { outageMessage, renewalTopup } from "@/components/market/daily/messages";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
 
@@ -24,9 +24,8 @@ function payloadAmount(payload: Record<string, unknown>) {
   return null;
 }
 
-/** Localized title/summary for an Owner alert, straight from the mirrored
- * payload the Router writes; legacy rows keep the raw English title. */
-function systemAlertCopy(payload: Record<string, unknown>, locale: string) {
+/** Localized Owner alerts and subscription notices from the Router. */
+function localizedCopy(payload: Record<string, unknown>, locale: string) {
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
     ? payload.titleZh
@@ -214,7 +213,9 @@ export function NotificationsBell() {
           {items.map((item) => {
             const amount = payloadAmount(item.payload);
             const outage = outageMessage(item.eventKind, item.payload, alertWords);
-            const alertCopy = item.category === "system" ? systemAlertCopy(item.payload, locale) : null;
+            const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
+            const alertCopy = item.category === "system" || renewal ? localizedCopy(item.payload, locale) : null;
+            const topup = renewal && renewalTopup(item.payload.shortfallUnits);
             const retired = item.payload.reason === "rule_replaced";
             return <li key={item.id} className={cn("flex items-start gap-3 px-4 py-3 text-sm", !item.readAt && "bg-accent/[0.03]")}>
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", item.readAt ? "bg-transparent" : "bg-accent")} aria-hidden="true" />
@@ -246,7 +247,7 @@ export function NotificationsBell() {
                   <p className="mt-1 break-words text-xs text-muted-foreground">{formatWalletUnits(item.payload.availableUnits as string)}</p>
                 ) : null}
                 {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : item.objectKind === "share_daily" && typeof item.payload.share === "string" ? (
+                : item.objectKind === "share_daily" && typeof item.payload.share === "string" && !(Number(item.payload.count) > 1) ? (
                   <p className="mt-1 break-words text-xs text-muted-foreground">
                     {item.payload.share}
                     {typeof item.payload.dailyUsd === "number" ? ` · $${item.payload.dailyUsd}${alertWords("/天", " a day")}` : ""}
@@ -265,10 +266,10 @@ export function NotificationsBell() {
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
+                {alertCopy?.summary ? <p className="mt-0.5 break-words text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>
-                    {alertCopy?.summary ? <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{alertCopy.summary}</p> : null}
                     {resolved ? <span className={cn("mt-1 inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium", retired ? "text-muted-foreground" : "border-emerald-200 bg-emerald-50 text-emerald-700")}>{t(retired ? "metrics.llm.ruleReplaced" : "notificationCenter.resolvedBadge")}</span> : null}
                   </>;
                 })() : null}
@@ -281,6 +282,7 @@ export function NotificationsBell() {
                 {item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
                 ) : null}
+                {topup ? <a href={topup} className="button button--primary ml-3 mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{alertWords("去充值", "Top up")}</a> : null}
               </div>
               {!item.readAt ? <button type="button" aria-label={t("marketNotifications.markRead")} title={t("marketNotifications.markRead")} disabled={!!busyId} onClick={() => void markRead(item.id)}
                 className="inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-40">

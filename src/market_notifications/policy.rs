@@ -110,6 +110,12 @@ pub(super) fn notice_current_tx(
             ).optional().map_err(db_error("recheck Client AI notice"))?.flatten();
             Ok(!services.is_empty() && ai_reach::blocked_since(&ai_reach::stored(check), since.timestamp(), now) == services)
         }
+        "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
+            let at = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid daily renewal notice time".into()))?;
+            crate::share_daily::renewal_plan::current_tx(conn, &item.recipient_user_id,
+                &item.event_kind, &item.payload, at.timestamp_millis())
+        }
         "share_daily_down" | "share_daily_back" => crate::share_daily::outage_notices::current_tx(
             conn, &item.recipient_user_id, &item.event_kind, &item.payload,
         ),

@@ -12,7 +12,7 @@ import { isHistorySubscription } from "@/components/dashboard/share-market/subsc
 import { useDaily, useWords } from "./common";
 import { Buy, Trial } from "./checkout";
 import { Manage } from "./manage";
-import { WHOLE, type Catalog, type Item, type Pools, type Subscription } from "./model";
+import { WHOLE, type Catalog, type Item, type Pools, type RenewalSummary, type Subscription } from "./model";
 import { Groups } from "./pools";
 import { viewOf, type View } from "./route";
 import { Selling } from "./selling";
@@ -28,7 +28,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const owner = authed && !!session?.isAdmin;
   const selling = !!catalog.data?.policy.salesEnabled;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
-  const mine = useDaily<{ items: Subscription[] }>(authed ? "me/subscriptions" : null, version, 15_000);
+  const mine = useDaily<{ items: Subscription[]; renewalSummary: RenewalSummary | null }>(authed ? "me/subscriptions" : null, version, 15_000);
   const pools = useDaily<Pools>(authed ? "pools" : "pools?guest", version, 30_000);
   const [starting, start] = React.useState(false);
   const seats = useSeats(authed);
@@ -159,6 +159,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         <>
           <Subscriptions
             items={mine.data?.items}
+            summary={mine.data?.renewalSummary}
             loading={mine.loading}
             error={mine.error}
             policy={catalog.data?.policy}

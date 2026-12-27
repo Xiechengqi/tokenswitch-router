@@ -28,6 +28,7 @@ pub(crate) mod outage;
 pub(crate) mod outage_notices;
 mod pools;
 mod renewal;
+pub(crate) mod renewal_plan;
 mod routes;
 mod settle;
 mod switch;

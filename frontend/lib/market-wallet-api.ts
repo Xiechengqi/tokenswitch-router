@@ -833,6 +833,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",
   "share_daily_down", "share_daily_back",
+  "share_daily_renewal", "share_daily_renewal_short", "share_daily_paused",
   "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
   "token_listing_stopped", "token_listing_resumed",
   "contract_terminating_soon", "contract_terminated", "refund_status", "dispute_resolved",

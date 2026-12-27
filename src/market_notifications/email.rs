@@ -1,4 +1,4 @@
-//! English transactional receipts and bilingual Share outage alerts. The template admits structured facts,
+//! English transactional receipts and bilingual Share alerts. The template admits structured facts,
 //! never seller descriptions, notes, raw gateway errors or payment secrets.
 //! Hallmark · component: financial receipt · genre: modern-minimal
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
@@ -316,11 +316,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let p = &item.payload;
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
-    let outage;
+    let daily;
     let (title, intro) = match item.event_kind.as_str() {
         "share_daily_down" | "share_daily_back" => {
-            outage = super::outage_copy(item);
-            (outage.0.as_str(), outage.1.as_str())
+            daily = super::outage_copy(item);
+            (daily.0.as_str(), daily.1.as_str())
         }
         "token_listing_stopped" | "token_listing_resumed" => (
             kind(&item.event_kind).unwrap().subject_en,
@@ -525,14 +525,10 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_renewal" => (
-            "Daily quota renews in 3 days",
-            "Review the renewal price in the Share Market. A higher price needs your confirmation; without it the subscription simply ends.",
-        ),
-        "share_daily_paused" => (
-            "Daily quota paused, renewal pending",
-            "The next period could not start yet and nothing was charged. Service resumes by itself once the wallet balance is sufficient and the Share is available.",
-        ),
+        "share_daily_renewal" | "share_daily_renewal_short" | "share_daily_paused" => {
+            daily = super::renewal::bilingual(item).unwrap();
+            (daily.0.as_str(), daily.1.as_str())
+        }
         "share_daily_ended" => (
             "Daily quota subscription ended",
             "The subscription ended. Days that were paid for but not delivered are refunded to the buyer's wallet.",
@@ -972,7 +968,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View rental"
     } else if matches!(
         item.event_kind.as_str(),
-        "share_daily_down" | "share_daily_back"
+        "share_daily_down"
+            | "share_daily_back"
+            | "share_daily_renewal"
+            | "share_daily_renewal_short"
+            | "share_daily_paused"
     ) {
         if role == "provider" {
             "查看挂售 / View listings"
@@ -1004,8 +1004,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View wallet"
     };
     let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
+    let topup = url
+        .as_deref()
+        .and_then(|url| super::renewal::topup(item, url));
+    let topup_html = topup.as_ref().map(|u| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">去充值 / Top up</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}",
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{topup_html}",
         escape_html(intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
@@ -1021,9 +1025,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         .collect::<Vec<_>>()
         .join("\n");
     let text = format!(
-        "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}\n\n{footer}",
+        "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}{}\n\n{footer}",
         amount.unwrap_or_default(),
-        url.as_deref().unwrap_or("Sign in to your Router account")
+        url.as_deref().unwrap_or("Sign in to your Router account"),
+        topup
+            .map(|u| format!("\n\n去充值 / Top up\n{u}"))
+            .unwrap_or_default()
     );
     (format!("TokenSwitch: {title}"), html, text)
 }

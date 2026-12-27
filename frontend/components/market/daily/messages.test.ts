@@ -1,11 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { outageMessage, sellingOutage, subscriptionOutage } from "./messages";
+import { outageMessage, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
 import { downFirst, HOUR, type Offer, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
 const active = { kind: "paid", status: "active", outage: true, outageSinceMs: 0, outageReason: "offline" } as Subscription;
+
+test("the renewal row shows the server total, first short date and full funding gap", () => {
+  const units = (cents: number) => String(cents * 86_400);
+  const plan = { totalUnits: units(29280), availableUnits: units(31892), firstShortfallMs: null, shortfallUnits: "0" };
+  assert.equal(renewalSummary(null, zh, String), undefined);
+  assert.equal(renewalSummary(plan, zh, String)?.text, "未来 30 天自动扣款 $292.80 · 可用余额 $318.92，够用");
+  assert.equal(renewalSummary(plan, en, String)?.href, undefined);
+  const short = { ...plan, availableUnits: units(25160), firstShortfallMs: 15, shortfallUnits: units(4120) };
+  const row = renewalSummary(short, zh, (day) => `1月${day}日`)!;
+  assert.match(row.text, /余额只够续到 1月15日，还差 \$41\.20/);
+  assert.equal(row.action, "充值 $41.20");
+  assert.equal(row.href, "/account/wallet/?amount=41.20&returnTo=%2Fshare-market%2F%3Fview%3Dmine");
+  assert.match(renewalSummary(short, en, String)!.text, /First shortfall on 15/);
+  const paused = { ...short, totalUnits: units(1320), availableUnits: units(880), pausedCount: 2, pausedUnits: units(16560), shortfallUnits: units(17000) };
+  const both = renewalSummary(paused, zh, String)!;
+  assert.equal(both.text, "2 份已暂停，等待扣款 $165.60 · 未来 30 天自动扣款 $13.20 · 可用余额 $8.80，全部续上还差 $170.00");
+  assert.match(both.href!, /amount=170\.00&/);
+  assert.doesNotMatch(renewalSummary({ ...paused, totalUnits: "0" }, zh, String)!.text, /未来 30 天/);
+  assert.equal(renewalSummary({ ...paused, shortfallUnits: "0" }, zh, String)!.href, undefined);
+});
+
+test("a pause offers the remaining gap only while the buyer needs to act", () => {
+  const paused = (reason: string, gap = "108000000") => ({
+    status: "renewing", renewal: { waitingReason: reason, shortfallUnits: gap, deadlineMs: 123, amountUnits: "388800000" },
+  } as Subscription);
+  const balance = renewalPause(paused("balance"), zh, String)!;
+  assert.match(balance.title, /还差 \$12\.50/);
+  assert.match(balance.detail, /123/);
+  assert.match(balance.href!, /amount=12\.50&/);
+  assert.match(renewalPause(paused("balance", "400000000"), zh, String)!.title, /连同先扣款的订阅还差/);
+  assert.equal(renewalPause(paused("balance", "0"), en, String)?.href, undefined);
+  assert.equal(renewalPause(paused("unavailable"), zh, String)?.href, undefined);
+  const hold = renewalPause(paused("finance_hold"), zh, String)!;
+  assert.match(hold.title, /平台正在核对资金.*不用充值/);
+  assert.doesNotMatch(hold.title + hold.detail, /余额不够|123/);
+  assert.equal(hold.href, undefined);
+  assert.match(renewalPause(paused("finance_hold"), en, String)!.title, /No top-up/);
+});
 
 test("an interruption explains the seller's problem without repeating an exit or renewal notice", () => {
   const cn = subscriptionOutage(active, zh)!;

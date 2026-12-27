@@ -23,7 +23,7 @@ test("notification center labels cover every category and known new kind in both
   // Owner alerts render their localized title from the payload, so the kind
   // label may fall back to the generic account update.
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
-    ...["started", "sold", "failed", "renewal", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
+    ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
     "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
     "token_listing_stopped", "token_listing_resumed"];
@@ -73,6 +73,9 @@ test("notification links use existing local routes and cannot follow payload URL
     const notice = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two" };
     assert.equal(notificationHref({ ...notice, payload: { role: "buyer" } }), "/share-market/?view=mine&daily=one%2Ftwo");
     assert.equal(notificationHref({ ...notice, payload: { role: "provider" } }), "/share-market/?view=selling&focus=one%2Ftwo");
+  }
+  for (const eventKind of ["share_daily_renewal", "share_daily_renewal_short", "share_daily_paused"]) {
+    assert.equal(notificationHref({ ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1");
   }
   for (const eventKind of ["share_daily_quota_low", "share_daily_quota_used"]) {
     assert.equal(notificationHref({ ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1&adjust=1");
