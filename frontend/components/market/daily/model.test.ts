@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { marketTarget, offerParams } from "./route";
+import { offerShare, poolShare } from "./share";
 import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
@@ -229,4 +231,53 @@ test("the selected family survives exactly the stockouts the spec cares about", 
   assert.equal(selectedFamily({ value: "anthropic", pinned: false }, wholeKeys), "");
   // No choice at all is no filter.
   assert.equal(selectedFamily({ value: "", pinned: true }, quotaKeys), "");
+});
+
+test("a sent group comes before all sections only once, with a notice for expired and unknown links", () => {
+  const other = pool({ id: "other", status: "reached", own: true });
+  for (const group of [pool(), pool({ member: held }), pool({ own: true }), pool({ own: true, status: "reached" })]) {
+    const { linked, urgent, mine, open, past, gone } = poolSections([other, group], group.id);
+    assert.deepEqual([...linked, ...urgent, ...mine, ...open, ...past], [group, other]);
+    assert.equal(gone, false);
+  }
+  assert.equal(poolSections([other]).gone, false);
+  assert.equal(poolSections([other], "unknown").gone, true);
+  for (const status of ["failed", "bound"] as const)
+    assert.equal(poolSections([pool({ status })], "g").gone, true);
+});
+
+const zh = (zh: string) => zh;
+const en = (_: string, en: string) => en;
+
+test("the invite quotes the displayed amount, deadline and missing quota or room", () => {
+  const open = pool({ subscriptionLevel: "SuperGrok", rateMilli: 50, totalDailyUsd: 300, targetDailyUsd: 90 });
+  const reached = { ...open, status: "reached" as const, availableDailyUsd: 210 };
+  const invite = poolShare(open, 30, "12月28日 03:20", zh);
+  assert.equal(invite.href, "/share-market/?view=pools&pool=g");
+  assert.equal(invite.text, "SuperGrok 拼团，0.5 折：每天 $30 额度，30 天 $45.00。\n还差 $60/天 成团，12月28日 03:20 前。没成团全额退。");
+  assert.equal(poolShare(open, 30, "Dec 28 03:20", en).text,
+    "SuperGrok group, 95% off. $30 a day for 30 days: $45.00.\nNeeds $60 a day more by Dec 28 03:20. Nothing is charged if it fails.");
+  assert.match(poolShare(reached, 60, "12月29日 03:20", zh).text, /每天 \$60 额度，30 天 \$90.00。\n已成团，还能加入 \$210\/天/);
+  assert.match(poolShare(reached, 60, "Dec 29 03:20", en).text, /\$90.00.\nTarget met. \$210 a day left. Delivery due by Dec 29 03:20/);
+});
+
+test("a shop link keeps the amount, even if the offer moves to the unavailable list", () => {
+  const listing = item({ subscriptionLevel: "ChatGPT Pro 20x", rateMilli: 22 });
+  assert.equal(offerShare(listing, 30, zh).text, "ChatGPT Pro 20x，每天 $30 额度，30 天 $19.80（0.22 折）");
+  const shared = offerShare(listing, 60, en);
+  assert.equal(shared.text, "ChatGPT Pro 20x, $60 a day for 30 days: $39.60 (97.8% off)");
+  const params = new URL(shared.href, "https://router.test").searchParams;
+  const changed = { ...listing, availableDailyUsd: 45 };
+  const target = marketTarget(params, [changed]);
+  assert.equal(target.dailyUsd, 60);
+  assert.equal(target.linked, changed);
+  assert.equal(refusal(changed, target.dailyUsd!), "not_enough");
+  assert.equal(target.gone, false);
+  assert.equal(marketTarget(params).gone, false);
+  assert.equal(marketTarget(params, []).gone, true);
+  const whole = { ...listing, whole: true, rateMilli: 100 };
+  assert.equal(offerShare(whole, 60, zh).text, "ChatGPT Pro 20x 整租，30 天 $30.00");
+  assert.equal(offerShare(whole, 60, en).text, "ChatGPT Pro 20x, whole Share for 30 days: $30.00");
+  assert.equal(offerShare(whole, 60, en).href, "/share-market/?offer=a&dailyUsd=10&whole=1");
+  assert.equal(marketTarget(offerParams(whole, 60), [whole]).linked, whole);
 });

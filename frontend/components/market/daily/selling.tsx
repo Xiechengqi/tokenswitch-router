@@ -16,7 +16,9 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { sellingOutage, shareReason } from "./messages";
-import { cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { offerShare } from "./share";
+import { ShareButton } from "./share-button";
+import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -375,6 +377,8 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
   const clock = useClock();
   const now = useNow();
   const outage = sellingOutage(offer, now, w, clock.at);
+  const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
+  const amount = listed && choices(listed)[0];
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
     if (focused) place.current?.scrollIntoView({ block: "start" });
@@ -418,11 +422,12 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
                   : offer.whole && offer.buyers ? <Tag tone="ok">{w("已整租出去", "Rented")}</Tag> : <Tag tone="ok">{offer.whole ? w("整租待租", "For rent") : w("在售", "On sale")}</Tag>
           }
         >
-          {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${offer.minDailyUsd}/天`, `from $${offer.minDailyUsd} a day`)}</>}
+          {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${amount ?? offer.minDailyUsd}/天`, `from $${amount ?? offer.minDailyUsd} a day`)}</>}
           {offer.uptimeMilli === null ? null : ` · ${w("近 7 天可用", "7-day uptime")} ${percent(offer.uptimeMilli)}`}
         </Who>
         {offer.status === "closed" ? null : (
           <div className="flex flex-wrap gap-2">
+            {listed && amount && !refusal(listed, amount) ? <ShareButton {...offerShare(offer, amount, w)} /> : null}
             <Button size="sm" variant="outline" className="h-9" isDisabled={!policy} onPress={() => edit(true)}>{w("修改", "Edit")}</Button>
             <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => void set(offer.status === "paused" ? "resume" : "pause")}>
               {offer.status === "paused" ? w("恢复销售", "Resume") : w("暂停销售", "Pause")}

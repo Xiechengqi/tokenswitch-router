@@ -5,14 +5,14 @@ import { Check, Minus, Plus } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useWords } from "@/components/market/token/common";
-import { priceBadge } from "@/components/market/token/pricing";
+import { discountText } from "./share";
 import { ApiError, parseJson } from "@/lib/api";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { explain } from "./messages";
 import { percent, planName, STEP, type Offered } from "./model";
 
-export { useWords };
+export { discountText, useWords };
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
@@ -114,10 +114,13 @@ export function useClock() {
   return React.useMemo(() => {
     const day = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" });
     const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    const zoned = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
     return {
       day: (ms: number) => day.format(ms),
       time: (ms: number) => time.format(ms),
       at: (ms: number) => `${day.format(ms)} ${time.format(ms)}`,
+      /** For text that is read elsewhere, maybe in another time zone. */
+      zoned: (ms: number) => `${day.format(ms)} ${zoned.format(ms)}`,
     };
   }, [locale]);
 }
@@ -159,9 +162,8 @@ export function Tag({ tone = "sky", children }: { tone?: "sky" | "ok" | "warn" |
 }
 /** 28 reads "0.28 折" in Chinese and "97.2% off" in English. */
 export function Discount({ rate }: { rate: number }) {
-  return <Tag>{priceBadge(rate * 1000, useWords())}</Tag>;
+  return <Tag>{discountText(rate, useWords())}</Tag>;
 }
-export const discountText = (rate: number, w: ReturnType<typeof useWords>) => priceBadge(rate * 1000, w);
 
 export function Who({ offered, tag, children }: { offered: Offered; tag?: React.ReactNode; children?: React.ReactNode }) {
   return (

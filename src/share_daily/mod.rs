@@ -57,6 +57,14 @@ fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+pub(crate) fn public_pools(c: &Connection, ts: i64) -> Result<Value> {
+    pools::list(c, None, ts)
+}
+
+pub(crate) fn monthly_price_cents(daily: i64, rate: i64) -> i64 {
+    monthly_units_to_cents(day_fee(daily, rate) * PERIOD_DAYS)
+}
+
 fn time(ms: i64) -> Result<String> {
     DateTime::from_timestamp_millis(ms)
         .map(|at| at.to_rfc3339())

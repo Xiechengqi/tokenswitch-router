@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { WHOLE } from "./model";
 import { shareDailyHref, shareMarketHref, shareMarketTenantHref } from "@/lib/dashboard-nav";
-import { buyDeepLinkOf, isSeatLink, viewOf } from "./route";
+import { buyDeepLinkOf, isSeatLink, marketTarget, offerParams, poolParams, takeIntent, viewOf } from "./route";
 
 const at = (href: string) => new URL(href, "https://router.test").searchParams;
 
@@ -39,4 +40,49 @@ test("buy deep links parse amount and start exactly", () => {
     "/share-market/?view=catalog&buy=../x&dailyUsd=30&start=now",
     "/share-market/?view=catalog&buy=offer-1&dailyUsd=abc&start=now",
   ]) assert.equal(buyDeepLinkOf(at(href)), null, href);
+});
+
+test("shared addresses locate one item without opening a dialog", () => {
+  const group = poolParams("sdg_123");
+  assert.equal(group.toString(), "view=pools&pool=sdg_123");
+  assert.equal(marketTarget(group).pool, "sdg_123");
+  assert.equal(takeIntent(group), null);
+  const offer = offerParams({ id: "sdo_1", whole: false }, 60);
+  assert.equal(offer.toString(), "offer=sdo_1&dailyUsd=60");
+  assert.equal(marketTarget(offer).offer, "sdo_1");
+  assert.equal(takeIntent(offer), null);
+  for (const id of ["", "../x", "a/b", "<script>", "x y", "x".repeat(257)]) {
+    assert.equal(marketTarget(poolParams(id)).pool, undefined);
+    const bad = offerParams({ id, whole: false }, 30);
+    bad.set("intent", "buy");
+    assert.equal(marketTarget(bad, []).gone, false);
+    assert.equal(takeIntent(bad), null);
+  }
+  for (const amount of ["-5", "30x", "30.5", "31", "100005"]) {
+    offer.set("dailyUsd", amount);
+    assert.equal(marketTarget(offer).offer, undefined);
+  }
+});
+
+test("a guest press survives a login reload and is consumed once, leaving the public address", () => {
+  for (const [action, params] of [
+    ["join", poolParams("sdg_1")],
+    ["buy", offerParams({ id: "sdo_1", whole: false }, 60)],
+    ["trial", offerParams({ id: "sdo_1", whole: false }, 60)],
+    ["buy", offerParams({ id: "sdo_2", whole: true }, 60)],
+  ] as const) {
+    const original = params.toString();
+    params.set("intent", action);
+    const signedIn = new URLSearchParams(params.toString());
+    const intent = takeIntent(signedIn);
+    assert.ok(intent);
+    assert.equal(intent.action, action);
+    if (intent.action === "join") assert.equal(intent.pool, "sdg_1");
+    else assert.equal(intent.dailyUsd, intent.whole ? WHOLE : 60);
+    assert.equal(signedIn.toString(), original);
+    assert.equal(takeIntent(new URLSearchParams(signedIn)), null);
+  }
+  const checkout = at("/share-market/?buy=sdo_1&dailyUsd=60&start=next");
+  assert.equal(takeIntent(checkout)?.action, "buy");
+  assert.equal(takeIntent(checkout), null);
 });

@@ -11,10 +11,12 @@ import type { AppLocale } from "@/lib/i18n";
 import type { PublicProviderIdentity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, TopUp, usePayment, useQuote } from "./checkout";
-import { Block, card, choice, chosen, daily, Discount, Facts, label, loginRequested, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { Block, card, choice, chosen, daily, Discount, Facts, label, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { shareReason } from "./messages";
-import { charge, choices, cost, dayFee, family, HOUR, joined, money, nearest, nextReset, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
+import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuota, money, nearest, nextReset, poolDeadline, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
 import { TermsFields, useRate } from "./selling";
+import { poolShare } from "./share";
+import { ShareButton } from "./share-button";
 
 /** A plan nobody has yet still shows the product's name and logo. */
 function promised(plan: Pick<Plan, "subscriptionLevel" | "category" | "appType">, locale: AppLocale): Offered {
@@ -33,35 +35,42 @@ type Props = {
   data?: Pools;
   loading: boolean;
   error?: string;
-  authed: boolean;
   wanted: number;
   shop: Item[];
-  starting: boolean;
-  start: (open: boolean) => void;
+  linkedPool?: string;
+  dialog?: "start" | Pool;
+  open: (next?: "start" | Pool) => void;
   changed: () => void;
   openMine: (subscription: string) => void;
   openSelling: () => void;
 };
 
-export function Groups({ data, loading, error, authed, wanted, shop, starting, start, changed, openMine, openSelling }: Props) {
+export function Groups({ data, loading, error, wanted, shop, linkedPool, dialog, open: setDialog, changed, openMine, openSelling }: Props) {
   const w = useWords();
   const clock = useClock();
-  const [joining, join] = React.useState<Pool>();
+  const joining = dialog !== "start" ? dialog : undefined;
+  const [invite, setInvite] = React.useState("");
+  const done = (id: string) => {
+    setDialog();
+    setInvite(id);
+    changed();
+  };
   const [binding, bind] = React.useState<Pool>();
-  const { urgent, mine, open, past } = poolSections(data?.items ?? []);
+  const { linked, gone, urgent, mine, open, past } = poolSections(data?.items ?? [], linkedPool);
   const blocked = data?.blockedUntilMs;
   const sections = [
+    ["linked", w("发给你的拼团", "The group you were sent"), linked],
     ["urgent", w("等你上线", "Waiting for your Share"), urgent],
     ["mine", w("我的拼团", "My groups"), mine],
     ["open", w("可以参加", "Open to join"), open],
   ] as const;
   const creator = (
-    <Button size="sm" variant={data?.items.length ? "outline" : "primary"} className="h-9 shrink-0" isDisabled={!data || !!blocked} onPress={() => (authed ? start(true) : loginRequested())}>
+    <Button size="sm" variant={data?.items.length ? "outline" : "primary"} className="h-9 shrink-0" isDisabled={!data || !!blocked} onPress={() => setDialog("start")}>
       <Plus aria-hidden className="size-4" />
       {w("发起拼团", "Start a group")}
     </Button>
   );
-  const row = (pool: Pool) => <Group key={pool.id} pool={pool} wanted={wanted} join={() => (authed ? join(pool) : loginRequested())} bind={() => bind(pool)} changed={changed} />;
+  const row = (pool: Pool) => <Group key={pool.id} pool={pool} wanted={wanted} deadline={clock.zoned(poolDeadline(pool))} fresh={invite === pool.id} join={() => setDialog(pool)} bind={() => bind(pool)} changed={changed} />;
   return (
     <div className="grid min-w-0 gap-5">
       {error ? <Alert status="danger">{error}</Alert> : null}
@@ -75,7 +84,12 @@ export function Groups({ data, loading, error, authed, wanted, shop, starting, s
         <Alert status="warning">{w(`你上次成团后没有上线，${clock.at(blocked)} 之后才能再发起。`, `Your last group was not delivered. You can start another one after ${clock.at(blocked)}.`)}</Alert>
       ) : null}
       {!data && loading ? <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p> : null}
-      {data && !urgent.length && !mine.length && !open.length ? (
+      {data && gone ? (
+        <p role="status" className="text-sm text-slate-700">
+          {w("这个拼团已经结束。", "This group is over.")}{" "}
+          <a className="font-medium underline" href="/share-market/">{w("去选购", "Visit the shop")}</a>
+        </p>
+      ) : data && !sections.some(([, , list]) => list.length) ? (
         <Empty>
           <p>{w("现在没有正在进行的拼团。", "No group is running right now.")}</p>
           <p className="mt-1 text-xs text-slate-600">{w("想卖订阅又怕没人买？发起一个，凑够买家再去买账号。", "Not sure anyone will buy? Start one and buy the account once enough buyers are in.")}</p>
@@ -85,7 +99,7 @@ export function Groups({ data, loading, error, authed, wanted, shop, starting, s
         list.length ? (
           <section key={key} className="grid min-w-0 gap-3" aria-labelledby={"daily-pool-" + key}>
             <h3 id={"daily-pool-" + key} className={cn(heading, key === "urgent" && "text-amber-700")}>
-              {title}<span className={cn("ml-1.5 tabular-nums", key === "urgent" ? "text-amber-600" : "text-slate-400")}>{list.length}</span>
+              {title}{key !== "linked" ? <span className={cn("ml-1.5 tabular-nums", key === "urgent" ? "text-amber-600" : "text-slate-400")}>{list.length}</span> : null}
             </h3>
             <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-3">{list.map(row)}</div>
           </section>
@@ -99,8 +113,8 @@ export function Groups({ data, loading, error, authed, wanted, shop, starting, s
           </ul>
         </section>
       ) : null}
-      {joining ? <Join key={joining.id} pool={data?.items.find((pool) => pool.id === joining.id) ?? joining} wanted={wanted} hours={data?.deliverHours ?? 24} close={() => join(undefined)} done={() => { join(undefined); changed(); }} /> : null}
-      {starting && data && authed && !blocked ? <Start data={data} shop={shop} close={() => start(false)} done={() => { start(false); changed(); }} /> : null}
+      {joining ? <Join key={joining.id} pool={data?.items.find((pool) => pool.id === joining.id) ?? joining} wanted={wanted} hours={data?.deliverHours ?? 24} close={() => setDialog()} done={() => done(joining.id)} /> : null}
+      {dialog === "start" && data && !blocked ? <Start data={data} shop={shop} close={() => setDialog()} done={done} /> : null}
       {binding ? <Bind pool={binding} close={() => bind(undefined)} done={() => { bind(undefined); changed(); openSelling(); }} /> : null}
     </div>
   );
@@ -112,7 +126,6 @@ const rest = (pool: Pool) => {
   const at = pool.soldParts.indexOf(pool.member!.dailyUsd);
   return pool.soldParts.filter((_, index) => index !== at);
 };
-const booked = (pool: Pool) => pool.totalDailyUsd - pool.availableDailyUsd;
 
 function Record({ pool }: { pool: Pool }) {
   const w = useWords();
@@ -126,18 +139,28 @@ function Record({ pool }: { pool: Pool }) {
   );
 }
 
-function Group({ pool, wanted, join, bind, changed }: { pool: Pool; wanted: number; join: () => void; bind: () => void; changed: () => void }) {
+function Group({ pool, wanted, deadline, fresh, join, bind, changed }: { pool: Pool; wanted: number; deadline: string; fresh: boolean; join: () => void; bind: () => void; changed: () => void }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const now = useNow();
   const task = useTask();
   const [asking, ask] = React.useState(false);
   const reached = pool.status === "reached";
-  const left = (reached ? pool.bindByMs! : pool.closesMs) - now;
-  const missing = Math.max(0, pool.targetDailyUsd - booked(pool));
+  const left = poolDeadline(pool) - now;
+  const missing = missingQuota(pool);
   const full = poolFull(pool);
   const mine = joined(pool) ? pool.member! : undefined;
   const shown = mine?.dailyUsd ?? nearest(choices(pool), wanted) ?? pool.minDailyUsd;
+  const price = money(cost(shown, pool.rateMilli));
+  const invite = !reached && missing > 0 && (pool.own || !!mine);
+  const share = !full && left > 0
+    ? <ShareButton {...poolShare(pool, shown, deadline, w)} invite={invite} quiet={!invite} />
+    : null;
+  const prompt = fresh && invite && !!share;
+  const place = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    if (prompt) place.current?.scrollIntoView({ block: "center" });
+  }, [prompt]);
   const act = (action: "leave" | "cancel") =>
     task.run(async () => {
       await daily(action === "leave" ? `pools/${pool.id}/leave` : `me/pools/${pool.id}/cancel`, "POST");
@@ -145,10 +168,11 @@ function Group({ pool, wanted, join, bind, changed }: { pool: Pool; wanted: numb
       changed();
     });
   return (
-    <article className={cn(card, "flex flex-col gap-4")}>
+    <article ref={place} className={cn(card, "flex flex-col gap-4")}>
       <header className="flex min-w-0 items-start justify-between gap-3">
         <Who offered={promised(pool, locale)} tag={<Discount rate={pool.rateMilli} />}>
           <Record pool={pool} />
+          {pool.own && share ? <span className="block tabular-nums">{w(`每天 $${shown}，30 天 ${price}`, `$${shown} a day, ${price} for 30 days`)}</span> : null}
         </Who>
         {reached ? <Tag tone="ok">{w("已成团", "Going ahead")}</Tag> : null}
       </header>
@@ -156,7 +180,7 @@ function Group({ pool, wanted, join, bind, changed }: { pool: Pool; wanted: numb
         <Block total={pool.totalDailyUsd} sold={rest(pool)} mine={mine?.dailyUsd} target={pool.targetDailyUsd} />
         <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
           <span>
-            {missing
+            {missing && !prompt
               ? <>{w("还差 ", "Needs ")}<b className="font-semibold text-slate-900">${missing}</b>{w("/天 成团", " a day more")}</>
               : <>{w("已预订 ", "Reserved ")}<b className="font-semibold text-slate-900">${booked(pool)}</b>{w("/天", " a day")}</>}
             {w(`，${pool.soldParts.length} 人`, ` · ${pool.soldParts.length} in`)}
@@ -172,7 +196,7 @@ function Group({ pool, wanted, join, bind, changed }: { pool: Pool; wanted: numb
       </div>
       <div className="mt-auto flex min-w-0 flex-wrap items-end justify-between gap-3">
         <p className="tabular-nums">
-          <b className="block text-lg font-semibold leading-6 text-slate-900">{money(pool.own ? cost(booked(pool), pool.rateMilli) : mine ? mine.amountUnits : cost(shown, pool.rateMilli))}</b>
+          <b className="block text-lg font-semibold leading-6 text-slate-900">{pool.own ? money(cost(booked(pool), pool.rateMilli)) : mine ? money(mine.amountUnits) : price}</b>
           <span className={sub}>
             {pool.own
               ? w("已预订的 30 天收入", "reserved for 30 days")
@@ -181,21 +205,30 @@ function Group({ pool, wanted, join, bind, changed }: { pool: Pool; wanted: numb
                 : w(`30 天 · $${shown}/天`, `30 days · $${shown} a day`)}
           </span>
         </p>
-        {pool.own ? (
-          <div className="flex gap-2">
-            <Button size="sm" variant="ghost" className="h-9" onPress={() => ask(true)}>{reached ? w("放弃", "Give up") : w("取消", "Cancel")}</Button>
-            {reached ? <Button size="sm" variant="primary" className="h-9 px-4" onPress={bind}>{w("上线", "Deliver")}</Button> : null}
-          </div>
-        ) : mine ? (
-          reached ? <span className={sub}>{w("等车主上线", "Waiting for the Share")}</span> : <Button size="sm" variant="outline" className="h-9" onPress={() => ask(true)}>{w("退出", "Leave")}</Button>
-        ) : pool.blockedReason ? (
-          <span className={sub}>{shareReason(pool.blockedReason, w)}</span>
-        ) : full ? (
-          <span className={sub}>{full === "buyers_full" ? w(`已满 ${pool.maxBuyers} 人`, `Full with ${pool.maxBuyers} buyers`) : w("已订满", "Fully reserved")}</span>
-        ) : (
-          <Button size="sm" variant="primary" className="h-9 px-4" isDisabled={left <= 0} onPress={join}>{w("参团", "Join")}</Button>
-        )}
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {prompt ? null : share}
+          {pool.own ? (
+            <div className="flex gap-2">
+              <Button size="sm" variant="ghost" className="h-9" onPress={() => ask(true)}>{reached ? w("放弃", "Give up") : w("取消", "Cancel")}</Button>
+              {reached ? <Button size="sm" variant="primary" className="h-9 px-4" onPress={bind}>{w("上线", "Deliver")}</Button> : null}
+            </div>
+          ) : mine ? (
+            reached ? <span className={sub}>{w("等车主上线", "Waiting for the Share")}</span> : <Button size="sm" variant="outline" className="h-9" onPress={() => ask(true)}>{w("退出", "Leave")}</Button>
+          ) : pool.blockedReason ? (
+            <span className={sub}>{shareReason(pool.blockedReason, w)}</span>
+          ) : full ? (
+            <span className={sub}>{full === "buyers_full" ? w(`已满 ${pool.maxBuyers} 人`, `Full with ${pool.maxBuyers} buyers`) : w("已订满", "Fully reserved")}</span>
+          ) : (
+            <Button size="sm" variant="primary" className="h-9 px-4" isDisabled={left <= 0} onPress={join}>{w("参团", "Join")}</Button>
+          )}
+        </div>
       </div>
+      {prompt ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+          <span className="text-sm text-slate-700">{w(`发给朋友，还差 $${missing}/天 成团`, `Send it to friends: $${missing} a day to go`)}</span>
+          {share}
+        </div>
+      ) : null}
       {task.error ? <Alert status="danger">{task.error}</Alert> : null}
       <ConfirmAlertDialog
         open={asking}
@@ -328,7 +361,7 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
   );
 }
 
-function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: () => void; done: () => void }) {
+function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: () => void; done: (id: string) => void }) {
   const w = useWords();
   const { locale } = useLocaleText();
   const task = useTask();
@@ -347,8 +380,8 @@ function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: 
   const go = () =>
     task.run(async () => {
       if (rate.rate === null) return;
-      await daily("me/pools", "POST", { plan: plan.id, terms: { ...terms, rateMilli: rate.rate }, targetDailyUsd: goal, closeInDays: days });
-      done();
+      const pool = await daily<Pool>("me/pools", "POST", { plan: plan.id, terms: { ...terms, rateMilli: rate.rate }, targetDailyUsd: goal, closeInDays: days });
+      done(pool.id);
     });
   return (
     <Dialog

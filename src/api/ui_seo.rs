@@ -1,6 +1,7 @@
 //! Next exports the same per-route metadata it uses after hydration. At
 //! request time we add the serving origin, indexing policy and an anonymous
-//! snapshot. No user-agent sniffing or rewriting Next's flight data.
+//! snapshot. Shared items also replace the matching metadata in the initial
+//! Next payload so the same title survives hydration.
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use axum::body::Body;
@@ -10,11 +11,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ServerState;
+use crate::{ServerState, market_alerts::provider_family_name, share_daily};
 
 #[derive(Deserialize)]
 struct PublicPage {
     name: String,
+    title: String,
     description: String,
 }
 
@@ -659,6 +661,183 @@ fn shell_asset_path(route_path: &str) -> String {
     }
 }
 
+struct ShareLink {
+    id: String,
+    group: bool,
+    daily: i64,
+}
+
+impl ShareLink {
+    fn parse(path: &str, query: Option<&str>) -> Option<Self> {
+        if path != "/share-market/" {
+            return None;
+        }
+        let params = url::form_urlencoded::parse(query?.as_bytes());
+        let get = |name: &str| params.clone().find(|(key, _)| key == name).map(|(_, v)| v);
+        let group = get("pool").is_some();
+        let id = get(if group { "pool" } else { "offer" })?;
+        if id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        let daily = get("dailyUsd").map_or(Some(30), |n| n.parse().ok())?;
+        if !(5..=100_000).contains(&daily) || daily % 5 != 0 {
+            return None;
+        }
+        Some(Self {
+            id: id.into_owned(),
+            group,
+            daily,
+        })
+    }
+
+    async fn load(&self, state: &ServerState) -> Option<(String, String)> {
+        let c = state.store.conn.lock().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let catalog = if self.group {
+            share_daily::public_pools(&c, now)
+        } else {
+            share_daily::views::catalog(&c, None, self.daily, None, now)
+        }
+        .ok()?;
+        self.metadata(&catalog, now)
+    }
+
+    fn metadata(&self, catalog: &Value, now: i64) -> Option<(String, String)> {
+        let item = catalog["items"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == self.id)?;
+        let name = plan_name(item);
+        let rate = item["rateMilli"].as_i64()?;
+        let price = |amount| money_minor_to_usd(share_daily::monthly_price_cents(amount, rate));
+        // Never quote a price that the page would not let the reader pay.
+        let blocked = !item["blockedReason"].is_null();
+        let nearest = item["nearestDailyUsd"].as_i64();
+        if blocked && nearest.is_none() {
+            return Some((
+                format!("{name} | TokenSwitch"),
+                "Not on sale right now. See similar plans on the Share market.".to_owned(),
+            ));
+        }
+        if item["whole"] == true {
+            let total = price(item["totalDailyUsd"].as_i64()?);
+            return Some((
+                format!("{name}, whole Share | TokenSwitch"),
+                format!("Rent the whole Share for 30 days: ${total}."),
+            ));
+        }
+        let discount = if rate == 1000 {
+            "List price".to_owned()
+        } else {
+            format!("{}% off", (1000 - rate) as f64 / 10.0)
+        };
+        let kind = if self.group { " group" } else { "" };
+        let title = format!("{name}{kind}, {discount} | TokenSwitch");
+        let mut daily = nearest.filter(|_| blocked).unwrap_or(self.daily);
+        let mut status = String::new();
+        if self.group {
+            let reached = match item["status"].as_str()? {
+                "open" => false,
+                "reached" => true,
+                _ => return None,
+            };
+            let deadline = item[if reached { "bindByMs" } else { "closesMs" }].as_i64()?;
+            if deadline <= now {
+                return None;
+            }
+            let end = chrono::DateTime::from_timestamp_millis(deadline)?;
+            let by = end.format("%b %-d, %H:%M UTC");
+            let left = item["availableDailyUsd"].as_i64()?;
+            let min = item["minDailyUsd"].as_i64()?;
+            // Match the card: the nearest portion that leaves a sellable remainder.
+            daily = (min..=left)
+                .step_by(5)
+                .filter(|n| *n == left || left - n >= min)
+                .min_by_key(|n| n.abs_diff(self.daily))
+                .unwrap_or(min);
+            status = if reached {
+                format!(" Target met. ${left} a day left. Delivery due by {by}.")
+            } else {
+                let missing =
+                    item["targetDailyUsd"].as_i64()? - (item["totalDailyUsd"].as_i64()? - left);
+                format!(" Needs ${missing} a day more by {by}. Nothing is charged if it fails.")
+            };
+        }
+        Some((
+            title,
+            format!("${daily} a day for 30 days: ${}.{status}", price(daily)),
+        ))
+    }
+}
+
+/// The name the shop card shows: `planName` in
+/// `frontend/components/market/daily/model.ts`. A bare `plus` or `Pro 20x`
+/// needs the product's name in front.
+fn plan_name(item: &Value) -> String {
+    let identity = &item["providerIdentity"];
+    let provider = item["providerType"].as_str().unwrap_or("Share");
+    let category = identity["category"].as_str().filter(|c| *c != "unknown");
+    let display = identity["displayName"].as_str();
+    let product = matches!(category, Some("anthropic" | "openai" | "xai" | "google"))
+        .then(|| provider_family_name(category.unwrap_or_default()));
+    let level = item["subscriptionLevel"].as_str().unwrap_or("").trim();
+    if level.is_empty() {
+        return category.and(display).unwrap_or(provider).to_owned();
+    }
+    if level.contains(|c: char| c.is_ascii_uppercase() || c == ' ') {
+        return match product {
+            Some(p) if !level.to_lowercase().contains(&p.to_lowercase()) => format!("{p} {level}"),
+            _ => level.to_owned(),
+        };
+    }
+    let words: Vec<String> = level
+        .split(['_', '-'])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    if words.len() > 1 {
+        return words.join(" ");
+    }
+    let family = product.as_deref().or(display).unwrap_or(provider);
+    format!("{family} {}", words.concat())
+}
+
+// Flight strings are JSON inside a JavaScript string. A leading dollar sign
+// must be doubled or React interprets a price as a reference to another row.
+fn flight_string(value: &str) -> String {
+    let value = if value.starts_with('$') {
+        format!("${value}")
+    } else {
+        value.to_owned()
+    };
+    let quoted = json!(json!(value).to_string()).to_string();
+    escape_json_for_html(&quoted[1..quoted.len() - 1])
+}
+
+fn replace_share_metadata(shell: &mut String, title: &str, description: &str) {
+    let page = &PAGES["/share-market/"];
+    let Some(end) = shell.find("</head>") else {
+        return;
+    };
+    let mut payload = shell.split_off(end);
+    for (old, new) in [(&page.description, description), (&page.title, title)] {
+        *shell = shell.replace(&escape_html(old), &escape_html(new));
+        payload = payload.replace(&flight_string(old), &flight_string(new));
+    }
+    shell.push_str(&payload);
+}
+
 async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
     match path {
         "/" => {
@@ -701,7 +880,7 @@ async fn seo_document_response(
     path: &str,
     robots: Option<&'static str>,
 ) -> Response {
-    let Some(shell) = shell_html(&shell_asset_path(path)) else {
+    let Some(mut shell) = shell_html(&shell_asset_path(path)) else {
         return not_found_document_response(&doc.method);
     };
     let origin = canonical_origin(state, &doc.host);
@@ -711,8 +890,16 @@ async fn seo_document_response(
     // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
     if robots.is_none() && path != "/login/" && doc.method == Method::GET {
         preview = preview_intro(&PAGES[path]);
+        let snapshot = async {
+            if let Some(link) = ShareLink::parse(path, doc.query.as_deref())
+                && let Some((title, description)) = link.load(state).await
+            {
+                replace_share_metadata(&mut shell, &title, &description);
+            }
+            snapshot(state, path).await
+        };
         if let Ok(Some(body)) =
-            tokio::time::timeout(std::time::Duration::from_millis(750), snapshot(state, path)).await
+            tokio::time::timeout(std::time::Duration::from_millis(750), snapshot).await
         {
             preview.push_str(&body);
         }
@@ -881,6 +1068,177 @@ mod tests {
             assert_eq!(
                 robots_meta_for(true, RouteClass::Public, "/share-market/", Some(query)),
                 None
+            );
+        }
+    }
+
+    fn share_document(path: &str, query: &str, item: &Value) -> String {
+        let page = &PAGES["/share-market/"];
+        let (t, d) = (&page.title, &page.description);
+        let mut shell = format!(
+            r#"<head><title>{t}</title><meta name="description" content="{d}"/>
+            <meta property="og:title" content="{t}"/><meta property="og:description" content="{d}"/>
+            <meta name="twitter:title" content="{t}"/><meta name="twitter:description" content="{d}"/></head>
+            <body>{PREVIEW}</div><script>self.__next_f.push([1,"[\"{t}\",\"{d}\"]"])</script></body>"#
+        );
+        if let Some(link) = ShareLink::parse(path, Some(query))
+            && let Some((title, description)) =
+                link.metadata(&json!({"items":[item]}), 1_798_420_000_000)
+        {
+            replace_share_metadata(&mut shell, &title, &description);
+        }
+        inject_shell(
+            shell,
+            &head_injection("https://example.test", path, None),
+            "",
+        )
+        .unwrap()
+    }
+
+    fn check_share_tags(html: &str, title: &str, description: &str) {
+        let (head, payload) = html.split_once("</head>").unwrap();
+        assert_eq!(head.matches("<title>").count(), 1);
+        assert!(head.contains(&format!("<title>{}</title>", escape_html(title))));
+        for (attr, text) in [
+            (r#"name="description""#, description),
+            (r#"property="og:title""#, title),
+            (r#"property="og:description""#, description),
+            (r#"name="twitter:title""#, title),
+            (r#"name="twitter:description""#, description),
+        ] {
+            assert_eq!(head.matches(attr).count(), 1);
+            assert!(head.contains(&format!(r#"{attr} content="{}""#, escape_html(text))));
+        }
+        assert!(head.contains(r#"rel="canonical" href="https://example.test/share-market/""#));
+        assert!(!html.contains("private@example.test") && !html.contains("private-share"));
+        let js = payload
+            .split_once("[1,")
+            .unwrap()
+            .1
+            .split_once("])</script>")
+            .unwrap()
+            .0;
+        let row: String = serde_json::from_str(js).unwrap();
+        let values: [String; 2] = serde_json::from_str(&row).unwrap();
+        assert_eq!(values[0], title);
+        assert_eq!(
+            values[1],
+            if description.starts_with('$') {
+                format!("${description}")
+            } else {
+                description.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn public_group_tags_follow_target_and_expiry() {
+        let path = "/share-market/";
+        let query = "view=pools&pool=g";
+        let mut group = json!({"id":"g","status":"open","subscriptionLevel":"SuperGrok","rateMilli":50,
+            "totalDailyUsd":300,"minDailyUsd":30,"availableDailyUsd":270,"targetDailyUsd":90,
+            "closesMs":1_798_428_000_000_i64,"bindByMs":1_798_514_400_000_i64,
+            "sellerEmail":"private@example.test","shareName":"private-share"});
+        let title = "SuperGrok group, 95% off | TokenSwitch";
+        check_share_tags(
+            &share_document(path, query, &group),
+            title,
+            "$30 a day for 30 days: $45.00. Needs $60 a day more by Dec 28, 03:20 UTC. Nothing is charged if it fails.",
+        );
+        group["status"] = json!("reached");
+        group["availableDailyUsd"] = json!(210);
+        check_share_tags(
+            &share_document(path, query, &group),
+            title,
+            "$30 a day for 30 days: $45.00. Target met. $210 a day left. Delivery due by Dec 29, 03:20 UTC.",
+        );
+        let original = share_document(path, "", &group);
+        assert_eq!(
+            share_document(path, "view=pools&pool=missing", &group),
+            original
+        );
+        group["bindByMs"] = json!(1);
+        assert_eq!(share_document(path, query, &group), original);
+        for status in ["failed", "bound"] {
+            group["status"] = json!(status);
+            assert_eq!(share_document(path, query, &group), original);
+        }
+    }
+
+    #[test]
+    fn public_offer_tags_escape_html_and_flight_and_leave_other_routes_alone() {
+        let path = "/share-market/";
+        let query = "offer=o&dailyUsd=60";
+        let name = r#"Pro "20x" & '</title></script><script>bad"#;
+        let mut item = json!({"id":"o","subscriptionLevel":name,"rateMilli":22,"whole":false,
+            "email":"private@example.test","shareName":"private-share"});
+        let html = share_document(path, query, &item);
+        check_share_tags(
+            &html,
+            &format!("{name}, 97.8% off | TokenSwitch"),
+            "$60 a day for 30 days: $39.60.",
+        );
+        assert!(!html.contains("<script>bad"));
+        assert!(html.contains("&quot;20x&quot; &amp; &#39;&lt;/title&gt;"));
+        item["whole"] = json!(true);
+        item["totalDailyUsd"] = json!(10);
+        item["subscriptionLevel"] = json!("ChatGPT Pro 20x");
+        check_share_tags(
+            &share_document(path, "offer=o&dailyUsd=10&whole=1", &item),
+            "ChatGPT Pro 20x, whole Share | TokenSwitch",
+            "Rent the whole Share for 30 days: $6.60.",
+        );
+        let original = share_document(path, "", &item);
+        for bad in ["offer=gone", "offer=../o", "offer=o&dailyUsd=30x"] {
+            assert_eq!(share_document(path, bad, &item), original);
+        }
+        for other in ["/", "/client-market/", "/token-market/"] {
+            assert_eq!(
+                share_document(other, query, &item),
+                share_document(other, "", &item)
+            );
+        }
+    }
+
+    #[test]
+    fn linked_plans_are_named_as_on_the_shop_card() {
+        for (level, category, name) in [
+            (json!("Pro 20x"), "openai", "ChatGPT Pro 20x"),
+            (json!("ChatGPT Pro 20x"), "openai", "ChatGPT Pro 20x"),
+            (json!("plus"), "openai", "ChatGPT Plus"),
+            (json!("claude_max_20x"), "anthropic", "Claude Max 20x"),
+            (json!("SuperGrok Heavy"), "xai", "SuperGrok Heavy"),
+            (json!("AI Ultra"), "google", "Gemini AI Ultra"),
+            (json!("pro"), "custom", "Newbie Pro"),
+            (json!(null), "custom", "Newbie"),
+            (json!(" "), "unknown", "codex"),
+        ] {
+            let item = json!({"subscriptionLevel":level,"providerType":"codex",
+                "providerIdentity":{"category":category,"displayName":"Newbie"}});
+            assert_eq!(plan_name(&item), name);
+        }
+        assert_eq!(plan_name(&json!({})), "Share");
+    }
+
+    #[test]
+    fn offer_tags_never_quote_an_amount_that_cannot_be_bought() {
+        let path = "/share-market/";
+        let query = "offer=o&dailyUsd=60";
+        let mut item = json!({"id":"o","subscriptionLevel":"ChatGPT Plus","rateMilli":50,
+            "whole":false,"blockedReason":"not_enough","nearestDailyUsd":30});
+        check_share_tags(
+            &share_document(path, query, &item),
+            "ChatGPT Plus, 95% off | TokenSwitch",
+            "$30 a day for 30 days: $45.00.",
+        );
+        item["blockedReason"] = json!("sold_out");
+        item["nearestDailyUsd"] = json!(null);
+        for whole in [false, true] {
+            item["whole"] = json!(whole);
+            check_share_tags(
+                &share_document(path, query, &item),
+                "ChatGPT Plus | TokenSwitch",
+                "Not on sale right now. See similar plans on the Share market.",
             );
         }
     }

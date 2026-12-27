@@ -27,7 +27,7 @@ import {
   type Spend,
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
-import { CopyId, Discount, estimates, HourBars, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
+import { CopyId, Discount, estimates, HourBars, idOf, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { cn } from "@/lib/utils";
 import { AlertButton } from "@/components/market/alerts/alert-button";
@@ -36,8 +36,6 @@ import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { modelGroups, offerStatus, readyPercent, type ModelGroup } from "./model-groups";
 import { priceBadge } from "./pricing";
 import { Recovery } from "./trial";
-
-const idOf = (m: Model) => m.supplier + "/" + m.model;
 
 export function Models({
   data,

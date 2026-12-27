@@ -258,20 +258,27 @@ export type Pool = {
 export type Pools = { policy: Policy; plans: Plan[]; maxCloseDays: number; deliverHours: number; blockedUntilMs: number | null; items: Pool[] };
 
 export const joined = (pool: Pool) => pool.member?.status === "held";
+export const runningPool = (pool: Pool) => pool.status === "open" || pool.status === "reached";
+export const poolDeadline = (pool: Pool) => pool.status === "reached" ? pool.bindByMs! : pool.closesMs;
+export const booked = (pool: Pool) => pool.totalDailyUsd - pool.availableDailyUsd;
+export const missingQuota = (pool: Pool) => Math.max(0, pool.targetDailyUsd - booked(pool));
 /** Why nobody else can join, or null. */
 export function poolFull(pool: Pool) {
   if (pool.soldParts.length >= pool.maxBuyers) return "buyers_full";
   return choices(pool).length ? null : "sold_out";
 }
 /** What concerns the viewer first, then what they can join, then the past. */
-export function poolSections(items: Pool[]) {
-  const running = items.filter((pool) => pool.status === "open" || pool.status === "reached");
+export function poolSections(items: Pool[], target?: string) {
+  const running = items.filter((pool) => runningPool(pool) && pool.id !== target);
+  const linked = items.filter((pool) => runningPool(pool) && pool.id === target);
   const involved = (pool: Pool) => pool.own || joined(pool);
   return {
+    linked,
+    gone: !!target && !linked.length,
     urgent: running.filter((pool) => pool.own && pool.status === "reached"),
     mine: running.filter((pool) => involved(pool) && !(pool.own && pool.status === "reached")),
     open: running.filter((pool) => !involved(pool)),
-    past: items.filter((pool) => !running.includes(pool)),
+    past: items.filter((pool) => !runningPool(pool)),
   };
 }
 /** The smallest purchase with which the target can always be met. */

@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { Calculator, Check, CirclePlay, Copy, KeyRound, ReceiptText, ShieldCheck, Wrench } from "lucide-react";
 import { VerificationBadge } from "@/components/common/market-verification";
+import { ShareButton } from "@/components/market/daily/share-button";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { SegmentedControl } from "@/components/common/segmented-control";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
@@ -30,6 +31,8 @@ import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./
 import { estimate100M, priceBadge } from "./pricing";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
+
+export const idOf = (m: Model) => m.supplier + "/" + m.model;
 
 const DOTS: Record<OfferStatus, string> = {
   ready: "bg-emerald-500",
@@ -343,6 +346,8 @@ export function ModelDrawer({
   const [prompt, setPrompt] = React.useState("");
   const [running, setRunning] = React.useState(false);
   const offer = group.offers.find((m) => m.supplier === supplier) ?? group.offers[0];
+  const price = estimates(offer)?.now;
+  const sharePrice = price ? price + w(" / 1 亿 Token", " per 100M tokens") : offer.price ? priceBadge(offer.coefficientPpm, w) : names.unpriced;
   const endpoints = offer.endpoints ?? [offer];
   // Stay on the chosen API while its supply comes and goes.
   const m = { ...(endpoints.find((v) => v.api === api) ?? offer), endpoints };
@@ -392,6 +397,7 @@ export function ModelDrawer({
             </Drawer.Heading>
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
               <CopyId id={group.model} />
+              <ShareButton href={"/token-market/?" + new URLSearchParams({ offer: idOf(offer) })} text={modelName(group.model) + " · " + sharePrice} />
               {m.supplier === "router_verified" ? <VerificationBadge model={m.model} /> : null}
               {alertSlot}
             </div>

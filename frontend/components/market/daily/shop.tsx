@@ -13,8 +13,10 @@ import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { Block, choice, chosen, Discount, discountText, label, loginRequested, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { Block, choice, chosen, Discount, discountText, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
 import { shareReason } from "./messages";
+import { offerShare } from "./share";
+import { ShareButton } from "./share-button";
 import { Estimate, PrivateRecord } from "./whole";
 import {
   choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
@@ -50,7 +52,7 @@ export function Shop({
   loading,
   error,
   refresh,
-  authed,
+  linkedOffer,
   wanted,
   whole,
   want,
@@ -64,7 +66,7 @@ export function Shop({
   loading: boolean;
   error?: string;
   refresh: () => void;
-  authed: boolean;
+  linkedOffer?: string;
   wanted: number;
   whole: boolean;
   want: (daily: number) => void;
@@ -82,21 +84,25 @@ export function Shop({
   const alerts = useMarketAlerts("share", { onAvailable: refresh });
   const [picked, setPicked] = React.useState<{ value: string; pinned: boolean }>({ value: "", pinned: false });
   const [sort, setSort] = React.useState<Sort>("price");
-  const [open, setOpen] = React.useState("");
+  const [open, setOpen] = React.useState(linkedOffer ?? "");
+  const target = React.useRef<HTMLLIElement>(null);
   React.useEffect(() => {
+    if (linkedOffer) {
+      setPicked({ value: "", pinned: true });
+      setOpen(linkedOffer);
+      const frame = requestAnimationFrame(() => target.current?.scrollIntoView({ block: "center" }));
+      return () => cancelAnimationFrame(frame);
+    }
+    if (linkedFamily) {
+      setPicked({ value: linkedFamily, pinned: true });
+      return;
+    }
     try {
-      const linked = new URLSearchParams(window.location.search).get("family");
-      if (linked) setPicked({ value: linked, pinned: true });
-      else setPicked({ value: localStorage.getItem(REMEMBERED) ?? "", pinned: false });
+      setPicked({ value: localStorage.getItem(REMEMBERED) ?? "", pinned: false });
     } catch {
       /* The choice is only a convenience. */
     }
-  }, []);
-  // A notification opened while the page is up re-filtered through the
-  // workspace: the address change arrives as this prop.
-  React.useEffect(() => {
-    if (linkedFamily) setPicked({ value: linkedFamily, pinned: true });
-  }, [linkedFamily]);
+  }, [linkedOffer, linkedFamily]);
   const choose = (next: string) => {
     setPicked({ value: next, pinned: true });
     try {
@@ -273,7 +279,7 @@ export function Shop({
           </div>
           <ul>
             {buyable.map((item) => (
-              <li key={item.id} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
+              <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
                   <Who offered={item} tag={<>{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
                     <span className="flex min-w-0 items-center gap-2">
@@ -321,11 +327,11 @@ export function Shop({
                     ) : (
                       <>
                         {item.trial ? (
-                          <Button size="sm" variant="ghost" className="h-9" onPress={() => (authed ? tryOut(item) : loginRequested())}>
+                          <Button size="sm" variant="ghost" className="h-9" onPress={() => tryOut(item)}>
                             {w("试用", "Try")} ${data!.policy.trialUsdMicros / 1_000_000}
                           </Button>
                         ) : null}
-                        <Button size="sm" variant="primary" className="h-9 px-4" onPress={() => (authed ? buy(item) : loginRequested())}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
+                        <Button size="sm" variant="primary" className="h-9 px-4" onPress={() => buy(item)}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
                       </>
                     )}
                   </div>
@@ -348,7 +354,7 @@ export function Shop({
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               return (
-                <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
+                <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
                   </Who>
@@ -398,13 +404,18 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
     ],
   ];
   return (
-    <dl id={id} className="mt-4 grid min-w-0 gap-4 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700 md:grid-cols-3">
-      {parts.map(([title, text]) => (
-        <div key={title} className="min-w-0">
-          <dt className="text-xs font-semibold text-slate-900">{title}</dt>
-          <dd className="[overflow-wrap:anywhere]">{text}</dd>
-        </div>
-      ))}
-    </dl>
+    <div id={id} className="mt-4 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+      <dl className="grid min-w-0 gap-4 md:grid-cols-3">
+        {parts.map(([title, text]) => (
+          <div key={title} className="min-w-0">
+            <dt className="text-xs font-semibold text-slate-900">{title}</dt>
+            <dd className="[overflow-wrap:anywhere]">{text}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        <ShareButton {...offerShare(item, wanted, w)} />
+      </div>
+    </div>
   );
 }

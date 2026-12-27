@@ -67,6 +67,8 @@ cd frontend && npm run dev     # /v1/* 代理到 TOKENSWITCH_ROUTER_DEV_API_TARG
 | `/gateway/` 网关(原模型中枢) | ❌ | ✅ 可配置 | ✅ 可配置 | ✅ 可配置 | ✅ 无额外 Share 权限 |
 | `/markets` | ↪ 跳转 `/share-market` | ↪ 跳转 `/share-market` | ↪ 跳转 `/share-market` | ↪ 跳转 `/share-market` | ↪ 跳转 `/share-market` |
 | `/share-market` | ✅ 只读 catalog | ✅ 租用/挂售 | ✅ | ✅ | ✅ 无特权 |
+| `/share-market/?view=pools&pool=<id>` | ✅ 查看拼团 | ✅ | ✅ | ✅ | ✅ 无特权 |
+| `/share-market/?offer=<id>&dailyUsd=<n>`（整租加 `whole=1`） | ✅ 查看详情 | ✅ | ✅ | ✅ | ✅ 无特权 |
 | `/account/share` | ❌ | ✅ 只读监控 | ✅ | ✅ | ✅ 无特权 |
 | `/account/market-readiness` | ❌ | ✅ 聚合摘要 | ✅ 供应商待办 | ✅ 聚合摘要 | ✅ 聚合摘要 |
 | `/account/billing` | ❌ | ✅ 应付/策略 | ✅ 应收/策略 | ✅ 应付 | ✅ 含争议裁决 |
@@ -268,6 +270,15 @@ location.reload();
 | SM-25 | Share 有 closed listing | 点添加 Share，并直接调用 `POST /listings` | blocked Share 行提供「恢复挂售」入口；直接新建返回 `share_market_reopen_required` 和原 listing ID，不生成重复 listing |
 | SM-26 | closed listing 的旧车位已退休、Owner 已变化、Share inactive、Client 版本过低或已有另一 active listing | 查看并尝试恢复 | 卡片显示本地化阻断原因；直接请求返回稳定 409 code，listing/seat/revision 均不发生部分更新 |
 | SM-27 | 同一 closed listing | 两个窗口同时提交恢复 | 仅一个请求成功；另一个收到 listing 状态已变化的本地化冲突，只产生一次 `listing_relisted` 事件 |
+
+### 市场分享
+
+| ID | 前置 | 步骤 | 预期 |
+|---|---|---|---|
+| SM-28 | 发起或参团后仍缺额度 | 点「邀请」，游客打开链接，再试已结束的团 | 显示差额和截止时间。指定团置顶且只出现一次，结束后提示并链接选购 |
+| SM-29 | 浏览器记住其他供应商 | 分享选购详情的 $60 商品，再从挂售分享整租 | 定位商品并展开详情，买不了时定位到对应行，下架时保留选购页 |
+| SM-30 | 游客打开市场或分享链接 | 分别点参团、购买、整租、试用并登录，再刷新 | 只恢复一次确认框，未确认不发起交易 |
+| SM-31 | Token 模型或 Client 详情 | 分享后打开链接，另试取消系统分享和禁用剪贴板 | 名称、价格和详情一致。取消无报错，无法复制时可手动选择文本 |
 
 ### 6.1.0 Share 租用弹窗、仅试用与商家退租规则(SR)
 
@@ -750,6 +761,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | `dashboard/drawer-panels.tsx` | C-13, C-18, D-05, S-47~S-53, S-58 |
 | `app/(dashboard)/markets/page.tsx` | L-01 |
 | `dashboard/share-market/*` | SM-01~SM-23, SM-E2E-01~SM-E2E-10, S-54~S-57 |
+| `market/daily/*`、`market/token/model-drawer.tsx`、`dashboard/client-market/shop-catalog.tsx` | SM-28~SM-31 |
 | `dashboard/share-market/listing-pricing-card.tsx` | S-54~S-57 |
 | `dashboard/share-market/share-rental-history.tsx`、`client-market/rental-records.tsx`、`account-legacy-redirect.tsx` | AS-01~AS-08 |
 | `dashboard/client-market-page.tsx`、`client-market/online-market.tsx`、`client-market/online-shop.tsx` | H-01~H-04、H-20、Q-01~Q-04、R-12、D-10 |

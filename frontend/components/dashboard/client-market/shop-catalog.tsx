@@ -11,6 +11,7 @@ import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatma
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { MarketPagination } from "@/components/dashboard/share-market/market-pagination";
 import { ClientTerminationHostAction } from "@/components/market/client-termination-host-action";
+import { ShareButton } from "@/components/market/daily/share-button";
 import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import type { ClientTerminationHostSummary } from "@/lib/client-termination";
 import { providerRankingHref } from "@/lib/dashboard-nav";
@@ -351,6 +352,7 @@ function ClientDetailDrawer({
   const { t } = useLocaleText();
   const priceOf = useListingPrice();
   const terms = listing ? priceOf(listing) : null;
+  const publicTerms = listing?.owned ? priceOf({ ...listing, owned: false }) : terms;
   const section = "grid gap-2";
   // Same as the Share seat drawer headings (buyer-catalog.tsx).
   const label = "text-xs font-semibold uppercase text-slate-500";
@@ -360,8 +362,14 @@ function ClientDetailDrawer({
         <Drawer.Dialog className={drawerDialogClassName}>
           <Drawer.CloseTrigger />
           <Drawer.Header>
-            <div className="min-w-0 pr-10">
-              <Drawer.Heading className="truncate text-base">{listing ? clientDisplayName(listing) : ""}</Drawer.Heading>
+            <div className="flex min-w-0 flex-wrap items-center gap-2 pr-10">
+              <Drawer.Heading className="min-w-0 truncate text-base">{listing ? clientDisplayName(listing) : ""}</Drawer.Heading>
+              {listing && publicTerms ? (
+                <ShareButton
+                  href={"/client-market/?" + new URLSearchParams({ focus: listing.installationId })}
+                  text={clientDisplayName(listing) + " · " + publicTerms.price + (publicTerms.monthly ? t("online.perMonth") : "")}
+                />
+              ) : null}
             </div>
           </Drawer.Header>
           <Drawer.Body className="min-h-0 overflow-y-auto">
