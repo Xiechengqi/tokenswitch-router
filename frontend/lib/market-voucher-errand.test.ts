@@ -43,15 +43,16 @@ const offer = (id: string, onTimePercent: number | null, releaseMinutes: number 
   ...listing(), id, sellerRecord: { sold, buyers: sold, onTimePercent, releaseMinutes, newSeller: !sold },
 });
 
-test("unit price wins across currencies, then punctuality, speed and stable server order", () => {
+test("what can be bought comes first, then unit price across currencies, the record, speed and server order", () => {
   const items = [
     offer("new", null, null, 0), offer("two", null, null, 2), offer("slow", 95, 10),
     offer("lower", 82, 1), offer("first", 95, 2),
     { ...offer("second", 95, 2), currency: "CNY" as const, priceMinor: 6480 },
     { ...offer("cheap", null, null, 0), priceMinor: 899 }, offer("fast", 95, 0.5),
+    { ...offer("off", 100, 0.1), priceMinor: 100, purchasable: false },
   ];
   assert.deepEqual(sortVoucherListings(items, pricing).map((x) => x.id),
-    ["cheap", "fast", "first", "second", "slow", "lower", "two", "new"]);
+    ["cheap", "fast", "first", "second", "slow", "two", "lower", "new", "off"]);
   assert.equal(items[0].id, "new");
 });
 

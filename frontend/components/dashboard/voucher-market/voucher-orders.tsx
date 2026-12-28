@@ -215,7 +215,7 @@ export function VoucherOrders({
                 {t("Overdue", "已逾期")}
               </span>
             ) : null}
-            {wait ? <span className="block text-xs tabular-nums">{wait}</span> : null}
+            {wait ? <span className="hidden text-xs tabular-nums sm:block">{wait}</span> : null}
           </div>
         );
       },
@@ -529,6 +529,7 @@ function OrderView({
   onInventory?: (orderId: string) => void;
 }) {
   const t = useVText();
+  const { t: translate } = useLocaleText();
   const [showHistory, setShowHistory] = React.useState(false);
   const [note, setNote] = React.useState(""),
     [checkedVersion, setCheckedVersion] = React.useState<number | null>(null),
@@ -634,6 +635,8 @@ function OrderView({
   const lateReport =
     buyer && ["expired", "cancelled"].includes(order.state) && !order.lateState;
   const independent = admin && order.role === "handler";
+  // On a phone the narrow status column leaves no room for this line.
+  const wait = !admin && voucherSellerWait(order, translate);
   const checked = checkedVersion === order.version;
   // A failed refresh leaves the last good order: acting on it is safe, as
   // every write carries its version and a stale one is refused.
@@ -641,6 +644,7 @@ function OrderView({
   return (
     <article className="grid min-w-0 gap-3">
       {readError}
+      {wait ? <p className="text-sm tabular-nums text-slate-700 sm:hidden">{wait}</p> : null}
       <dl className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3">
         <div>
           <dt className="text-xs text-slate-500">

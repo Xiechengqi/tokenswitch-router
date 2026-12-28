@@ -45,9 +45,16 @@ export function voucherErrandCoverage(
   };
 }
 
+/** At one price: a good record, too few orders to tell, often late, no sales. */
+function recordRank(record: Listing["sellerRecord"]) {
+  if (!record || record.newSeller) return 3;
+  if (record.onTimePercent === null) return 1;
+  return record.onTimePercent < 90 ? 2 : 0;
+}
+
 /** Covering offers keep their total-cost order across faces. Within a face
  * they need the same quantity, so this also orders them by unit price. */
-export function sortVoucherListings<T extends Pick<Listing, "id" | "faceMinor" | "priceMinor" | "currency" | "sellerRecord">>(
+export function sortVoucherListings<T extends Pick<Listing, "id" | "faceMinor" | "priceMinor" | "currency" | "purchasable" | "sellerRecord">>(
   items: readonly T[],
   pricing: Rates,
   coverage?: ReadonlyMap<string, VoucherErrandCoverage>,
@@ -62,10 +69,12 @@ export function sortVoucherListings<T extends Pick<Listing, "id" | "faceMinor" |
       if (a.covers !== b.covers) return a.covers ? -1 : 1;
       const face = a.item.faceMinor - b.item.faceMinor;
       if (!a.covers && face) return face;
+      const off = Number(a.item.purchasable === false) - Number(b.item.purchasable === false);
+      if (off) return off;
       if (a.price === null || b.price === null) return Number(a.price === null) - Number(b.price === null);
       if (a.price !== b.price) return a.price < b.price ? -1 : 1;
       const x = a.item.sellerRecord, y = b.item.sellerRecord;
-      return face || Number(x?.newSeller ?? true) - Number(y?.newSeller ?? true)
+      return face || recordRank(x) - recordRank(y)
         || (y?.onTimePercent ?? -1) - (x?.onTimePercent ?? -1)
         || (x?.releaseMinutes ?? Infinity) - (y?.releaseMinutes ?? Infinity)
         || 0;

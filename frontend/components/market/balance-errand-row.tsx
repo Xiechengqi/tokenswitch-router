@@ -95,7 +95,7 @@ export function BalanceErrandRow({
           ? t("balanceErrand.covered")
           : t("balanceErrand.short", { label: errand.label, amount: missing })}
       </p>
-      <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+      <span className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-1">
         {extra}
         {action}
         <button

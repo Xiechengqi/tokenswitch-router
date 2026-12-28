@@ -210,7 +210,7 @@ export function VoucherListingCard({
                   {seller.sales}
                 </span>
               ) : null}
-              {seller?.delivery ? <span className="voucher-muted">· {seller.delivery}</span> : null}
+              {seller?.delivery ? <span className="voucher-muted">{seller.delivery}</span> : null}
               {seller?.warning ? (
                 <span className="rounded bg-amber-100 px-1 font-medium text-amber-900">
                   {seller.warning}
