@@ -2234,6 +2234,32 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         tier: SettingsTier::Essential,
     },
     SettingsField {
+        key: "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+        label: "Responses WebSocket idle timeout (seconds)",
+        group: "Proxy streaming",
+        field_type: FieldType::Int,
+        required: false,
+        restart_required: true,
+        default: Some("300"),
+        description: "Close the connection after 30-3600 seconds between turns. Pings and pongs do not extend it.",
+        placeholder: Some("300"),
+        dynamic_group: None,
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
+        key: "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
+        label: "Responses WebSocket connection limit",
+        group: "Proxy streaming",
+        field_type: FieldType::Int,
+        required: false,
+        restart_required: true,
+        default: Some("64"),
+        description: "Allow 1-4096 connections in total. Each user can open up to a quarter of the limit, rounded up.",
+        placeholder: Some("64"),
+        dynamic_group: None,
+        tier: SettingsTier::Essential,
+    },
+    SettingsField {
         key: "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS",
         label: "Stream business idle timeout (seconds)",
         group: "Proxy streaming",
@@ -2664,6 +2690,8 @@ fn constraints_for_field(key: &str) -> FieldConstraints {
         "TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB" => Some((16.0, 65_536.0)),
         "TOKENSWITCH_ROUTER_PROXY_RESPONSE_HEADER_TIMEOUT_SECS"
         | "TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS" => Some((5.0, 600.0)),
+        "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS" => Some((30.0, 3600.0)),
+        "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS" => Some((1.0, 4096.0)),
         "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS" => Some((30.0, 3_600.0)),
         "TOKENSWITCH_ROUTER_PROXY_MAX_REQUEST_LIFETIME_SECS" => Some((60.0, 86_400.0)),
         "TOKENSWITCH_ROUTER_PROXY_REQUEST_BODY_LIMIT_MB" => Some((1.0, 64.0)),
@@ -4112,6 +4140,8 @@ fn validate_proxy_stream_relations(
         "TOKENSWITCH_ROUTER_PROXY_REQUEST_BODY_FIRST_BYTE_TIMEOUT_SECS",
         "TOKENSWITCH_ROUTER_PROXY_REQUEST_BODY_IDLE_TIMEOUT_SECS",
         "TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB",
+        "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+        "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
     ];
     if !keys.iter().any(|key| updates.contains_key(*key)) {
         return Ok(());
@@ -4157,6 +4187,18 @@ fn validate_proxy_stream_relations(
             updates,
             keys[2],
             crate::config::DEFAULT_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS,
+        )?,
+        responses_ws_idle_timeout_secs: resolved_ssh_u64(
+            next,
+            updates,
+            keys[13],
+            crate::config::DEFAULT_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS,
+        )?,
+        responses_ws_max_connections: resolved_ssh_u64(
+            next,
+            updates,
+            keys[14],
+            crate::config::DEFAULT_PROXY_RESPONSES_WS_MAX_CONNECTIONS,
         )?,
         idle_timeout_secs: resolved_ssh_u64(
             next,
@@ -5593,6 +5635,19 @@ mod tests {
                 "TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS",
                 "601",
             ),
+            (
+                "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+                "29",
+            ),
+            (
+                "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+                "3601",
+            ),
+            ("TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS", "0"),
+            (
+                "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
+                "4097",
+            ),
             ("TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS", "29"),
             ("TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS", "3601"),
         ] {
@@ -6183,8 +6238,8 @@ mod tests {
     #[test]
     fn settings_contract_places_every_field_in_one_section() {
         let schema = schema_response();
-        assert_eq!(SETTINGS_FIELDS.len(), 138);
-        assert_eq!(schema.fields.len(), 138);
+        assert_eq!(SETTINGS_FIELDS.len(), 140);
+        assert_eq!(schema.fields.len(), 140);
         assert_eq!(schema.categories.len(), SettingsCategory::ALL.len());
         assert!(
             SETTINGS_FIELDS

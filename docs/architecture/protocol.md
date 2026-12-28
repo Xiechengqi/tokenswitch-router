@@ -504,9 +504,14 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 统一 API 和直连 Share 允许在 `/v1/responses` 或 `/responses` 通过 GET 升级 WebSocket。握手校验密钥，直连同时检查 Share 权限和绑定。每个 `response.create` 使用新的请求编号，将顶层参数或 `response` 对象送进原有的 `POST /v1/responses` 流式流程。Router 从每个完整 SSE 事件提取 JSON 并发回一个 WebSocket 消息。每轮重新验证身份、路由、权限、并发和计费。统一入口的一次请求只更新时间戳一次，在 Share 权限检查时复核密钥仍有效。
 
-同一连接一次只允许一轮生成。并发提交第二轮会返回 409，已接受的一轮继续执行。`generate:false` 仅预热连接，临时输入只可由紧接的同模型请求引用一次。正常续轮可传 `previous_response_id`，取决于 Client 的缓存和身份绑定。`response.cancel` 或断开连接会释放该次请求。每条入站消息上限为当前请求体上限与 8 MiB 中较小者，空闲等待 120 秒，单次写出超时 30 秒。Router 最多同时维护 64 个此类连接。
+同一连接一次只允许一轮生成。并发提交第二轮会返回 409 `response_in_progress`，已接受的一轮继续执行。`response.cancel` 或断开连接会释放该次请求。每条入站消息上限为当前请求体上限与 8 MiB 中较小者，单次写出超时 30 秒。
 
-Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 仍用签名 HTTP 和 SSE，上游连接复用和输入计费遵循原 HTTP 路径。需同时升级 Client 才能执行该开关。
+- 两轮之间默认等待 300 秒（`TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS`，30–3600 秒），到期发送正常关闭帧。收到文本或二进制消息、生成结束时重新计时。生成期间暂停空闲计时。Router 在空闲和生成期间每 30 秒发送一次 Ping，Ping 和 Pong 都不会延长等待时间。
+- 每个 Router 实例默认最多同时保持 64 条连接（`TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS`，1–4096）。统一入口和直连 Share 共用限额。每位用户最多占四分之一，向上取整，至少 1 条。鉴权通过但没有用户 ID 时按客户端 IP 计数。超限时在升级前返回 HTTP 429。
+- 空闲连接不占用 Share 并发或账号名额。`generate:false` 只做预热，输入和内存租约最多保留 120 秒，紧接的同模型请求可以引用一次。引用有效预热 ID 时，模型不符或 `input` 不是数组会返回 400。
+- 预热 ID 未知、已用或过期，或 Client 找不到 `previous_response_id` 对应的历史时，返回 409 `previous_response_not_found`，`error.param` 为 `previous_response_id`。连接保持可用，调用方可去掉该 ID 并重发完整历史。其他 409 不表示历史丢失。
+
+Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 每轮仍发送一个签名 HTTP POST 并接收 SSE，是否复用到上游的连接由 Client 决定。需同时升级 Client 才能执行该开关。
 
 ### 供应商模型策略与 Share 请求准入
 

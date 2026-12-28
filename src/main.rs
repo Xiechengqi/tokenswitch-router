@@ -215,6 +215,8 @@ async fn main() -> Result<()> {
         proxy_request_memory_budget_mb = config.proxy_stream.request_memory_budget_mb,
         proxy_response_header_timeout_secs = config.proxy_stream.response_header_timeout_secs,
         proxy_stream_first_event_timeout_secs = config.proxy_stream.first_event_timeout_secs,
+        proxy_responses_ws_idle_timeout_secs = config.proxy_stream.responses_ws_idle_timeout_secs,
+        proxy_responses_ws_max_connections = config.proxy_stream.responses_ws_max_connections,
         proxy_stream_idle_timeout_secs = config.proxy_stream.idle_timeout_secs,
         proxy_downstream_stall_timeout_secs = config.proxy_stream.downstream_stall_timeout_secs,
         proxy_max_request_lifetime_secs = config.proxy_stream.max_request_lifetime_secs,
@@ -1761,6 +1763,8 @@ Environment:
   TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB Shared ingress buffer/workspace budget, default 256 MiB
   TOKENSWITCH_ROUTER_PROXY_RESPONSE_HEADER_TIMEOUT_SECS Upstream response header timeout, default 120
   TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS Share stream first business-event timeout, default 120
+  TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS Responses WebSocket idle timeout (seconds), default 300
+  TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS Responses WebSocket connection limit, default 64
   TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS Share stream business-idle timeout, default 900
   TOKENSWITCH_ROUTER_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS Downstream response stall timeout, default 120
   TOKENSWITCH_ROUTER_PROXY_MAX_REQUEST_LIFETIME_SECS Share request hard lifetime, default 7200
