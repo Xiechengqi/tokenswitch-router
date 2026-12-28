@@ -14,10 +14,12 @@ import { useSearchParams } from "next/navigation";
 import { Button, toast } from "@heroui/react";
 import { CatalogRefreshButton, MarketRefreshButton } from "../market-refresh-button";
 import { useAuth } from "@/components/auth/auth-provider";
-import { SegmentedControl } from "@/components/common/segmented-control";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { ClientTerminationDialog as ClientTerminationDialogComponent } from "@/components/market/client-termination-dialog";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
+import { MarketHeader } from "@/components/market/market-header";
+import { useWords } from "@/components/market/token/common";
+import { publicPages } from "@/lib/public-pages";
 import { ApiError } from "@/lib/api";
 import { getCurrentClientSellerItems } from "@/lib/client-seller-summary";
 import { useSellerStart } from "@/components/market/seller-start";
@@ -50,8 +52,42 @@ const LISTING_POLL_MS = 15_000;
 
 type SellerInventory = { listings: OnlineListing[]; items: OnlineSellerItem[] };
 
+function ClientMarketHeader({ authed, checking, canManage, view, show }: {
+  authed: boolean;
+  /** The session is still being read, so nobody is offered to sign in yet. */
+  checking?: boolean;
+  canManage?: boolean;
+  view: ClientMarketWorkspace;
+  show: (view: ClientMarketWorkspace) => void;
+}) {
+  const { t } = useLocaleText();
+  const w = useWords();
+  const page = publicPages["/client-market/"];
+  const about = w(page.zhDescription, page.description);
+  const intro = {
+    catalog: authed ? w("按地区和配置挑一台在线 Client，接入自己的 AI 订阅。", "Pick an online Client by region and hardware, then connect your own AI subscriptions.") : about,
+    selling: w("把闲置的在线 Client 租给别人，价格自己定。", "Rent your idle online Clients to others at your own price."),
+    manage: w("每一笔租用的状态、资金和争议。", "The status, money and disputes of every rental."),
+  };
+  return (
+    <MarketHeader<ClientMarketWorkspace>
+      title={w(page.zhName, page.name)}
+      intro={intro[view]}
+      view={view}
+      items={[
+        { id: "catalog", label: t("market.tab.catalog") },
+        { id: "selling", label: t("market.tab.selling") },
+        ...(canManage ? [{ id: "manage" as const, label: t("market.tab.manage") }] : []),
+      ]}
+      show={(next) => next !== view && show(next)}
+      signIn={authed || checking || view === "selling" ? undefined : w("登录后租用或挂售", "Sign in to rent or sell")}
+    />
+  );
+}
+
 export function OnlineClientMarket() {
   const { session, loading } = useAuth();
+  const opening = useSearchParams();
   const { remembered, remember, hydrated } = useMarketTabPreference("client");
   const actor = session?.authenticated ? session.user?.id : undefined;
   const login = useLoginContextKey();
@@ -63,14 +99,21 @@ export function OnlineClientMarket() {
     }
     setPageActor(actor);
   }, [actor, loading, pageActor]);
-  if (loading || !hydrated || pageActor !== actor) return null;
+  if (loading || !hydrated || pageActor !== actor) return (
+    <ClientMarketHeader
+      checking
+      authed={false}
+      view={clientMarketWorkspaceFromQuery(opening.get("view"), opening.get("tab"))}
+      show={() => {}}
+    />
+  );
   return (
     <OnlineMarketView
       key={JSON.stringify([actor, login])}
       actor={actor}
       canAudit={!!actor && session?.canAuditClientMarket === true}
-      rememberedWorkspace={remembered}
-      rememberWorkspace={remember}
+      rememberedWorkspace={remembered === "audit" ? "manage" : remembered}
+      rememberWorkspace={(next) => remember(next === "manage" ? "audit" : next)}
     />
   );
 }
@@ -123,7 +166,7 @@ function OnlineMarketView({
   const requested = explicitDestination
     ? clientMarketWorkspaceFromQuery(params.get("view"), params.get("tab"))
     : rememberedWorkspace ?? "catalog";
-  const view = requested === "audit" && !canAudit ? "catalog" : requested;
+  const view = requested === "manage" && !canAudit ? "catalog" : requested;
   const providerId = params.get("provider");
   const focusId = params.get("focus");
   const addOpen = params.get("add") === "1";
@@ -193,7 +236,7 @@ function OnlineMarketView({
     };
   }, [reloadVersion, view, showInventory]);
 
-  const terminationWork = useClientTerminationWorkspace(view === "audit" ? undefined : actor);
+  const terminationWork = useClientTerminationWorkspace(view === "manage" ? undefined : actor);
   const terminations = React.useMemo(
     () => new Map(terminationWork.workspace?.hosts.map((host) => [host.hostId, host])),
     [terminationWork.workspace],
@@ -273,30 +316,28 @@ function OnlineMarketView({
     .map(listing => checkout.requestedAccess.has(listing.installationId)
       ? { ...listing, buyerAction: "request_access" as const, buyerBlockReason: "approval_pending" as const }
       : listing);
-  const workspaceItems = [
-    { id: "catalog" as const, label: t("market.tab.catalog") },
-    { id: "selling" as const, label: t("market.tab.selling") },
-    ...(canAudit ? [{ id: "audit" as const, label: t("market.tab.audit") }] : []),
-  ];
+  const header = <ClientMarketHeader authed={authenticated} canManage={canAudit} view={view} show={selectWorkspace} />;
   const viewError = loadError?.view === view ? loadError.message : "";
 
   if (view === "catalog" && !authenticated && params.get("scope") === "mine") return (
-    <div className="mx-auto py-12"><Button onPress={() => window.dispatchEvent(new Event("router-open-login"))}>{t("nav.login")}</Button></div>
+    <>
+      {header}
+      <p role="status" className="rounded-md border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-600">
+        {t("clientMarket.mine.signIn")}
+      </p>
+    </>
   );
   return (
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-        <SegmentedControl value={view} onChange={selectWorkspace} ariaLabel={t("clientMarket.shop.workspaceLabel")} size="sm" items={workspaceItems} />
-        {view === "selling" && authenticated && <MarketRefreshButton busy={loadingView === view} onRefresh={reload} />}
-      </div>
-      {view !== "audit" ? checkout.pendingBanner : null}
+      {header}
+      {view !== "manage" ? checkout.pendingBanner : null}
       {viewError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
           {viewError}
           <Button size="sm" variant="ghost" className="h-9" onPress={reload}>{t("common.retry")}</Button>
         </div>
       ) : null}
-      {view === "audit" ? (
+      {view === "manage" ? (
         <LazyRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
         <div className="grid min-w-0 gap-4">
@@ -308,6 +349,7 @@ function OnlineMarketView({
             loaded={inventory !== null}
             addOpen={addOpen}
             initialInstallation={params.get("installation")}
+            refreshButton={<MarketRefreshButton busy={loadingView === view} onRefresh={reload} />}
             onAddOpen={onAddOpen}
             onAddClose={() => updateSearch((next) => {
               next.delete("add");
@@ -353,7 +395,7 @@ function OnlineMarketView({
           />
         </DashboardDataProvider>
       ) : null}
-      {view !== "audit" && terminationWork.error ? (
+      {view !== "manage" && terminationWork.error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-danger">
           {t("clientTermination.workspaceUnavailable")}
           <Button size="sm" variant="ghost" className="h-9" onPress={() => void terminationWork.refresh(true)}>{t("common.retry")}</Button>
@@ -362,7 +404,7 @@ function OnlineMarketView({
       {terminationId ? <LazyTerminationDialog terminationId={terminationId} onClose={closeTermination} onChanged={() => {
         reload();
         setAuditRevision((version) => version + 1);
-        if (view !== "audit") void terminationWork.refresh(true);
+        if (view !== "manage") void terminationWork.refresh(true);
       }} /> : null}
       {checkout.dialog}
     </section>

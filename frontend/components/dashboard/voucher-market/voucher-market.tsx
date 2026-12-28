@@ -7,21 +7,21 @@
  *     their cards and the code redeem form (`?view=mine`);
  *   - Selling (`?view=selling`): sales orders and every card, one per tile:
  *     issue, list, reprice, withdraw, export or redeem;
- *   - Audit (`?view=audit`): voucher orders and cases for the finance owner
- *     and dispute handlers.
+ *   - Manage (`?view=manage`): the audit of voucher orders and cases, for the
+ *     finance owner and dispute handlers.
  * `?order=` opens one order and `?cardOrder=` narrows the cards to one order.
- * Old links (`orders`, `cards`, `redeem`) map onto these in voucherMarketView. */
-import { PublicIntro } from "@/components/layout/public-intro";
+ * Old links (`orders`, `cards`, `redeem`, `audit`) map onto these in voucherMarketView. */
+import { MarketHeader, marketPage } from "@/components/market/market-header";
+import { SellerSteps } from "@/components/market/seller-steps";
+import type { SegmentedControlItem } from "@/components/common/segmented-control";
+import { publicPages } from "@/lib/public-pages";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
-import { MarketRefreshButton } from "../market-refresh-button";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSearchParams } from "next/navigation";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/host-utils";
-import { InfoHint } from "@/components/common/info-hint";
-import { SegmentedControl } from "@/components/common/segmented-control";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { VoucherOperations as VoucherOperationsComponent } from "@/components/settings/voucher-finance";
 import { voucherMarketView, type VoucherMarketView } from "@/lib/dashboard-nav";
@@ -41,6 +41,7 @@ import {
   VOUCHER_ACTIVE_POLL_MS,
   VOUCHER_POLL_MS,
   errorLine,
+  heading,
   useVText,
   useVoucherActions,
   useVoucherPulse,
@@ -66,7 +67,56 @@ type Choose = (
   view: VoucherMarketView,
   link?: { order?: string; cardOrder?: string },
 ) => void;
-type Tab = "shop" | "selling" | "audit";
+type Tab = "shop" | "selling" | "manage";
+const tabOf = (view: VoucherMarketView): Tab => (view === "mine" ? "shop" : view);
+
+function VoucherHeader({
+  tab,
+  items,
+  show,
+  guest = false,
+  signIn = false,
+}: {
+  tab: Tab;
+  /** Signed in: selling carries the payments to check. */
+  items?: SegmentedControlItem<Tab>[];
+  show: (tab: Tab) => void;
+  guest?: boolean;
+  signIn?: boolean;
+}) {
+  const t = useVText();
+  const { t: translate } = useLocaleText();
+  const page = publicPages["/vouchers/"];
+  const intro = {
+    shop: guest
+      ? t(page.description, page.zhDescription)
+      : t(
+          "Pay the seller directly. Once they confirm, the cards redeem into your balance at once.",
+          "直接付款给卖家，对方确认收款后交卡，兑换后余额立即到账。",
+        ),
+    selling: t(
+      "Turn spare balance or Provider earnings into cards. Buyers pay you directly.",
+      "把闲置余额或供应商收益做成卡密卖出，买家直接付款给你。",
+    ),
+    manage: t(
+      "Review orders and disputes, and check the card inventory.",
+      "复核订单和争议，核对卡密库存。",
+    ),
+  };
+  return (
+    <MarketHeader<Tab>
+      title={t(page.name, page.zhName)}
+      intro={intro[tab]}
+      view={tab}
+      items={items ?? [
+        { id: "shop", label: translate("market.tab.catalog") },
+        { id: "selling", label: translate("market.tab.selling") },
+      ]}
+      show={(next) => next !== tab && show(next)}
+      signIn={signIn ? t("Sign in to buy or sell", "登录后购买或挂售") : undefined}
+    />
+  );
+}
 
 function linkedFrom(
   params: URLSearchParams,
@@ -81,7 +131,7 @@ function linkedFrom(
 
 export function VoucherMarketPage() {
   const t = useVText();
-  const { session } = useAuth();
+  const { session, loading } = useAuth();
   const searchParams = useSearchParams();
   const query = searchParams.toString();
   const { remembered, remember, hydrated: tabHydrated } =
@@ -96,8 +146,9 @@ export function VoucherMarketPage() {
   const actor = session?.authenticated ? session.user?.id || "" : "";
   const [selection, setSelection] = React.useState<{ query: string; linked: Linked } | null>(null);
   const shopView: VoucherMarketView = actor && shopMine === true ? "mine" : "shop";
-  const fallback = actor && !query && (remembered === "selling" || remembered === "audit")
-    ? remembered : shopView;
+  // The browser still knows the audit by its own name; it is under Manage now.
+  const fallback = !actor || query ? shopView
+    : remembered === "audit" ? "manage" : remembered === "selling" ? "selling" : shopView;
   const linked = selection?.query === query ? selection.linked : linkedFrom(searchParams, fallback);
   const choose = React.useCallback<Choose>((view, link = {}) => {
     const next: Linked = {
@@ -121,7 +172,7 @@ export function VoucherMarketPage() {
     setSelection((current) => current?.query === query ? current : null);
   }, [query]);
   const chooseTab = (tab: Tab) => {
-    remember(tab === "shop" ? "catalog" : tab);
+    remember(tab === "shop" ? "catalog" : tab === "manage" ? "audit" : tab);
     choose(tab === "shop" ? shopView : tab);
   };
   // Only the switch itself is remembered; an order link opening Mine is a
@@ -132,22 +183,19 @@ export function VoucherMarketPage() {
     choose(mine ? "mine" : "shop");
   };
 
-  const intro = t(
-    "Prepaid Router balance sold by other users. Pay the seller directly; once they confirm, the cards redeem into your balance at once. Selling turns spare balance or Provider earnings into cash.",
-    "由其他用户出售的平台余额预付卡。直接向卖家付款，卖家确认收款后交卡，兑换后余额立即到账。也可以把闲置余额或供应商收益发行成卡密卖出。",
-  );
-
   return (
-    <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
-      <PublicIntro path="/vouchers/" />
+    <main className={marketPage}>
       {(actor && !hydrated) ? (
-        <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-slate-500">
-          <Loader2
-            className="size-4 animate-spin motion-reduce:animate-none"
-            aria-hidden
-          />
-          {t("Loading…", "加载中…")}
-        </div>
+        <>
+          <VoucherHeader tab={tabOf(linked.view)} show={() => {}} />
+          <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-slate-500">
+            <Loader2
+              className="size-4 animate-spin motion-reduce:animate-none"
+              aria-hidden
+            />
+            {t("Loading…", "加载中…")}
+          </div>
+        </>
       ) : actor ? (
         <SignedInMarket
           key={actor}
@@ -158,10 +206,9 @@ export function VoucherMarketPage() {
           choose={choose}
           chooseTab={chooseTab}
           chooseShopMine={chooseShopMine}
-          intro={intro}
         />
       ) : (
-        <SignedOutMarket wanted={linked.view} intro={intro} />
+        <SignedOutMarket wanted={linked.view} checking={loading} chooseTab={chooseTab} />
       )}
     </main>
   );
@@ -169,10 +216,13 @@ export function VoucherMarketPage() {
 
 function SignedOutMarket({
   wanted,
-  intro,
+  checking,
+  chooseTab,
 }: {
   wanted: VoucherMarketView;
-  intro: string;
+  /** The session is still being read, so nobody is offered to sign in yet. */
+  checking: boolean;
+  chooseTab: (tab: Tab) => void;
 }) {
   const t = useVText();
   const work = useVoucherActions("");
@@ -180,28 +230,48 @@ function SignedOutMarket({
   useVoucherPulse(work);
   const signIn = () =>
     window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT));
+  const selling = wanted === "selling";
+  const header = (
+    <VoucherHeader
+      guest
+      tab={selling ? "selling" : "shop"}
+      show={chooseTab}
+      signIn={!checking && wanted === "shop"}
+    />
+  );
+  if (selling)
+    return (
+      <>
+        {header}
+        <SellerSteps current={0} steps={[
+          {
+            title: t("Buyers pay directly into your account", "买家直接付款到你的收款账户"),
+            content: (
+              <Button size="sm" variant="primary" className="h-9 justify-self-start" onPress={signIn}>
+                {t("Sign in to start", "登录后开始")}
+              </Button>
+            ),
+          },
+          { title: t("Turn your balance into vouchers and set a price", "用平台余额制卡，自己定价") },
+          { title: t("Verify payment before releasing the cards", "买家付款后，核实到账再确认交卡") },
+        ]} />
+      </>
+    );
   return (
     <>
+      {header}
       {/* Order and card links from emails land here before sign-in. */}
       {wanted !== "shop" ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-700">
           <span>
-            {wanted === "selling"
-              ? t(
-                  "Sign in to issue and sell cards.",
-                  "登录后即可发行和挂售卡密。",
-                )
-              : t(
-                  "Sign in to see your orders and cards.",
-                  "登录后即可查看你的订单和卡密。",
-                )}
+            {t("Sign in to see your orders and cards.", "登录后即可查看你的订单和卡密。")}
           </span>
           <Button size="sm" variant="primary" className="h-9" onPress={signIn}>
             {t("Sign in", "登录")}
           </Button>
         </div>
       ) : null}
-      <VoucherShop intro={<InfoHint>{intro}</InfoHint>} authed={false} work={work} onOrdered={() => {}} />
+      <VoucherShop authed={false} work={work} onOrdered={() => {}} />
     </>
   );
 }
@@ -287,7 +357,7 @@ function useWaitingOrders(
 }
 
 /**
- * The audit tab: always for the finance owner; for another administrator only
+ * The management tab: always for the finance owner; for another administrator only
  * once the cases read shows they handle voucher disputes. null while unknown.
  */
 function useCanAudit(owner: boolean, admin: boolean) {
@@ -313,7 +383,6 @@ function SignedInMarket({
   choose,
   chooseTab,
   chooseShopMine,
-  intro,
 }: {
   actor: string;
   canManageFinance: boolean;
@@ -323,7 +392,6 @@ function SignedInMarket({
   chooseTab: (tab: Tab) => void;
   /** Shop's "All" / "Mine" switch, remembered in the browser. */
   chooseShopMine: (mine: boolean) => void;
-  intro: string;
 }) {
   const t = useVText();
   const { t: translate } = useLocaleText();
@@ -334,10 +402,10 @@ function SignedInMarket({
     linked.view === "selling",
   );
   const canAudit = useCanAudit(canManageFinance, isAdmin);
-  // A link to the audit stays put until access is known, then falls back.
+  // A link to management stays put until access is known, then falls back.
   const view: VoucherMarketView =
-    linked.view === "audit" && canAudit === false ? "shop" : linked.view;
-  const tab: Tab = view === "mine" ? "shop" : view;
+    linked.view === "manage" && canAudit === false ? "shop" : linked.view;
+  const tab = tabOf(view);
   const waiting = useWaitingOrders(work, {
     buyer: view === "mine",
     seller: view === "selling",
@@ -388,11 +456,7 @@ function SignedInMarket({
   const sellingWork = hush(view === "selling");
 
   const sellingLabel = translate("market.tab.selling");
-  const items: {
-    id: Tab;
-    label: React.ReactNode;
-    ariaLabel?: string;
-  }[] = [
+  const items: SegmentedControlItem<Tab>[] = [
     { id: "shop", label: translate("market.tab.catalog") },
     {
       id: "selling",
@@ -424,33 +488,23 @@ function SignedInMarket({
         : undefined,
     },
     ...(canAudit
-      ? [{ id: "audit" as const, label: translate("market.tab.audit") }]
+      ? [{ id: "manage" as const, label: translate("market.tab.manage") }]
       : []),
   ];
 
   return (
     <>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex min-w-0 items-center gap-1">
-          <SegmentedControl
-            value={tab}
-            onChange={(next) => {
-              work.setError("");
-              chooseTab(next);
-            }}
-            ariaLabel={t("Voucher market", "卡密市场")}
-            size="sm"
-            items={items}
-          />
-          <InfoHint>{intro}</InfoHint>
-        </div>
-        {tab === "selling" && (
-          <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
-        )}
-      </div>
+      <VoucherHeader
+        tab={tab}
+        items={items}
+        show={(next) => {
+          work.setError("");
+          chooseTab(next);
+        }}
+      />
 
       {/* Open dialogs show their own errors (useClaimedError); the audit has its own feedback. */}
-      {view === "audit" ? null : <Feedback work={work} />}
+      {view === "manage" ? null : <Feedback work={work} />}
 
       <div hidden={tab !== "shop"} className="grid min-w-0">
         <VoucherShop
@@ -521,14 +575,17 @@ function SignedInMarket({
           </LazyVoucherOrders>
         </div>
       ) : null}
-      {view === "audit" && canAudit ? (
-        <LazyVoucherOperations
-          actor={actor}
-          owner={canManageFinance}
-          initialId={linked.order}
-          onSelect={(id) => choose("audit", { order: id })}
-          refreshKey={work.revision}
-        />
+      {view === "manage" && canAudit ? (
+        <section aria-labelledby="voucher-audit" className="grid min-w-0 gap-3">
+          <h2 id="voucher-audit" className={heading}>{translate("market.tab.audit")}</h2>
+          <LazyVoucherOperations
+            actor={actor}
+            owner={canManageFinance}
+            initialId={linked.order}
+            onSelect={(id) => choose("manage", { order: id })}
+            refreshKey={work.revision}
+          />
+        </section>
       ) : null}
     </>
   );

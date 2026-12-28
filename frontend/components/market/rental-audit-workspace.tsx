@@ -194,7 +194,7 @@ export function RentalAuditWorkspace<R extends RentalAuditBaseRecord, D extends 
     },
   ];
   return <section aria-labelledby={titleId} className="grid min-w-0 gap-3" data-testid={`${config.scope}-rental-audit`}>
-    <h3 id={titleId} className="sr-only">{t("rentalAudit.tab")}</h3>
+    <h3 id={titleId} className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("rentalAudit.tab")}</h3>
     <form onSubmit={apply} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.65fr)_auto]">
       <div className="col-span-2 min-w-0 sm:col-span-1"><Field label={t("rentalAudit.search")}><input className={FIELD} maxLength={254} value={draft.search} placeholder={config.searchHint} onChange={e => setDraft(v => ({ ...v, search: e.target.value }))} /></Field></div>
       <Field as="div" label={t("rentalAudit.status")}><CompactSelect ariaLabel={t("rentalAudit.status")} className="w-full" triggerClassName="h-9" value={draft.status} onChange={status => setDraft(v => ({ ...v, status }))}

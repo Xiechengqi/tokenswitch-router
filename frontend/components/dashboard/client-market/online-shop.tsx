@@ -595,11 +595,13 @@ export function OnlineSellingToolbar({
   query,
   onQuery,
   onAdd,
+  refreshButton,
 }: {
   listedCount: number;
   query: string;
   onQuery: (next: string) => void;
   onAdd: () => void;
+  refreshButton?: React.ReactNode;
 }) {
   const { t } = useLocaleText();
   return (
@@ -634,6 +636,7 @@ export function OnlineSellingToolbar({
           {t("clientMarket.shop.listAdd")}
         </Button>
       </div>
+      {refreshButton}
     </div>
   );
 }

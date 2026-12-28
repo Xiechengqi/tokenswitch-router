@@ -156,7 +156,6 @@ function useShopListings(face: number, revision: number, pulse: number) {
 }
 
 export function VoucherShop({
-  intro,
   authed,
   work,
   onOrdered,
@@ -164,7 +163,6 @@ export function VoucherShop({
   mine,
   buyerAllowance,
 }: {
-  intro?: React.ReactNode;
   authed: boolean;
   work: Actions;
   onOrdered: (orderId: string) => void;
@@ -319,7 +317,6 @@ export function VoucherShop({
             </button>
           ))}
         </div>
-        {intro}
         <MyAlerts market="voucher" alerts={alerts} />
         <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
       </div>

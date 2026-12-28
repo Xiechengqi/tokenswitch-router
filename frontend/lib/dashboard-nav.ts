@@ -277,15 +277,16 @@ export function clientMarketHref(options?: { providerId?: string }) {
 
 /**
  * Voucher market tabs, as in the Share and Client markets: the shop (with the
- * buyer's own orders and cards under "Mine"), selling, and the audit.
+ * buyer's own orders and cards under "Mine"), selling, and the audit under "Manage".
  */
-export const VOUCHER_MARKET_VIEWS = ["shop", "mine", "selling", "audit"] as const;
+export const VOUCHER_MARKET_VIEWS = ["shop", "mine", "selling", "manage"] as const;
 export type VoucherMarketView = (typeof VOUCHER_MARKET_VIEWS)[number];
 /** Views from before the tabs were merged, still in sent emails and bookmarks. */
 const LEGACY_VOUCHER_VIEWS: Record<string, VoucherMarketView> = {
   orders: "mine",
   redeem: "mine",
   cards: "selling",
+  audit: "manage",
 };
 
 export function voucherMarketView(value: string | null | undefined): VoucherMarketView {

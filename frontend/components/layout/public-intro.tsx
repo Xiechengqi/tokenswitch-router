@@ -16,7 +16,7 @@ export function PublicIntro({ path }: { path: PublicPath }) {
   const title = zh ? page.zhName : page.name;
   if (session?.authenticated) return <h1 className="sr-only">{title}</h1>;
 
-  const inset = path === "/share-market/" || path === "/vouchers/";
+  const inset = path === "/share-market/";
   return (
     <div className={inset ? "grid min-w-0 gap-3 px-3" : "grid min-w-0 gap-3"}>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">

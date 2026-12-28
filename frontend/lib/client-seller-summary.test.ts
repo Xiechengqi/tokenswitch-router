@@ -23,8 +23,8 @@ test("seller summary accepts only whole counts and an explicit verdict", () => {
   assert.throws(() => parseClientSellerSummary(null));
 });
 
-test("selling accepts a direct link for everyone and only audit falls back to the catalog", () => {
+test("selling accepts a direct link for everyone and only management falls back to the catalog", () => {
   const online = readFileSync(new URL("../components/dashboard/client-market/online-market.tsx", import.meta.url), "utf8");
-  assert.match(online, /const view = requested === "audit" && !canAudit \? "catalog" : requested/);
+  assert.match(online, /const view = requested === "manage" && !canAudit \? "catalog" : requested/);
   assert.match(online, /const showInventory = view === "selling" && authenticated/);
 });

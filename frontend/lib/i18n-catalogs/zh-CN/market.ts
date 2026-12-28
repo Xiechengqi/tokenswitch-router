@@ -111,6 +111,7 @@ export default {
  "market.day": "天",
  "market.month": "月",
  "market.tab.audit": "审计",
+ "market.tab.manage": "管理",
  "market.tab.catalog": "选购",
  "market.tab.selling": "挂售",
  "marketAccess.addTitle": "添加买家规则",

@@ -109,6 +109,7 @@ export function SellerWorkspace({
   loaded,
   addOpen,
   initialInstallation,
+  refreshButton,
   onAddOpen,
   onAddClose,
   onChanged,
@@ -122,6 +123,7 @@ export function SellerWorkspace({
   loaded: boolean;
   addOpen: boolean;
   initialInstallation: string | null;
+  refreshButton?: React.ReactNode;
   onAddOpen: () => void;
   onAddClose: () => void;
   onChanged: () => void;
@@ -433,7 +435,7 @@ export function SellerWorkspace({
         <OnlineSellingToolbar listedCount={scoped.length} query={query} onQuery={(next) => {
           setQuery(next);
           setHistoryPage(1);
-        }} onAdd={onAddOpen} />
+        }} onAdd={onAddOpen} refreshButton={refreshButton} />
       ) : null}
       {error ? <Alert status="danger">{error}</Alert> : null}
       {!installationId && approvalOnly && paidPolicy ? (

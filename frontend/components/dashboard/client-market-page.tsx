@@ -1,5 +1,4 @@
 "use client";
-import { PublicIntro } from "@/components/layout/public-intro";
 import { canEnter } from "@/lib/client-workspace";
 
 import * as React from "react";
@@ -7,6 +6,7 @@ import { Button } from "@heroui/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { marketPage } from "@/components/market/market-header";
 import { OnlineClientMarket } from "@/components/dashboard/client-market/online-market";
 import { clientMarketTenantHref } from "@/lib/dashboard-nav";
 import { ClientConsoleIframe } from "./client-console/client-console-iframe";
@@ -44,8 +44,7 @@ export function ClientMarketPage() {
       />
     );
   return (
-    <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-10">
-      <PublicIntro path="/client-market/" />
+    <main className={marketPage + " grid-cols-[minmax(0,1fr)]"}>
       <OnlineClientMarket />
     </main>
   );

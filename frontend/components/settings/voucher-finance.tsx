@@ -248,6 +248,20 @@ function VoucherSettings({ actor, owner }: { actor: string; owner: boolean }) {
   );
 }
 
+const OPERATIONS = ["cases", "all", "inventory"] as const;
+type OperationsView = (typeof OPERATIONS)[number];
+const OPERATION_KEY = "tokenswitch_router_voucher_manage_tab_v1";
+
+function lastOperation(): OperationsView {
+  let last: string | null = null;
+  try {
+    last = window.localStorage.getItem(OPERATION_KEY);
+  } catch {
+    // Storage can be blocked; the desk then opens on its first tab.
+  }
+  return OPERATIONS.find((view) => view === last) ?? "cases";
+}
+
 export function VoucherOperations({
   actor,
   owner,
@@ -263,7 +277,8 @@ export function VoucherOperations({
 }) {
   const t = useVText(),
     work = useVoucherActions(actor, true);
-  const [view, setView] = React.useState<"cases" | "all" | "inventory">("cases");
+  // An order link opens among the cases; otherwise the tab this browser showed last.
+  const [view, setView] = React.useState<OperationsView>(() => (owner && !initialId ? lastOperation() : "cases"));
   const revision = work.revision + refreshKey;
   // Orders and cases change under the desk (buyers pay, sellers deliver).
   useVoucherPulse(work);
@@ -278,6 +293,11 @@ export function VoucherOperations({
           onChange={(v) => {
             onSelect("");
             setView(v);
+            try {
+              window.localStorage.setItem(OPERATION_KEY, v);
+            } catch {
+              // The choice still holds until the page is left.
+            }
           }}
           items={[
             { id: "cases", label: t("Needs review", "待复核") },

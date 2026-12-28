@@ -125,7 +125,7 @@ test("Client catalog keeps checkout in Mine and refresh in the filter row", () =
   assert.match(shop, /mine\.select[\s\S]+SHOP_CONTINENTS\.map/);
   assert.match(catalog, /mine\?\.selected \? mine\.content/);
   assert.doesNotMatch(market, /clientMarketTenantHref/);
-  assert.match(market, /<SegmentedControl value=\{view\}[^>]+items=\{workspaceItems\}/);
+  assert.match(market, /<MarketHeader<ClientMarketWorkspace>/);
   assert.match(catalog, /<ClientShopFilters\s+refreshButton=/);
   assert.doesNotMatch(market, /workspaceHref|router\.push/);
   assert.match(market, /!rentedIds\.has\(listing\.installationId\)/);

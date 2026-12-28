@@ -6,11 +6,12 @@ export const CLIENT_MARKET_POLL_MS = 20_000;
 
 export const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
 
-export type ClientMarketWorkspace = "catalog" | "selling" | "audit";
+export type ClientMarketWorkspace = "catalog" | "selling" | "manage";
 
-/** Only the audit tab requires a session capability. */
+/** Only "manage" requires a session capability. It holds the audit, which once was a tab of its own. */
 export function clientMarketWorkspaceFromQuery(view: string | null, tab: string | null): ClientMarketWorkspace {
-  if (view === "selling" || view === "audit") return view;
+  if (view === "audit") return "manage";
+  if (view === "selling" || view === "manage") return view;
   if (!view && tab === "mine") return "selling";
   return "catalog";
 }

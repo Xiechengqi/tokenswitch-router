@@ -2,6 +2,7 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Plus, Wallet } from "lucide-react";
+import { MarketRefreshButton } from "../market-refresh-button";
 import { SellerSteps } from "@/components/market/seller-steps";
 import {
   faceLabel,
@@ -145,6 +146,7 @@ export function VoucherInventory({
           <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
             {setupButton}
             {issueButton}
+            <MarketRefreshButton busy={work.busy} onRefresh={work.refresh} label={t("Refresh", "刷新")} />
           </div>
         )}
       </div>
