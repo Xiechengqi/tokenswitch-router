@@ -22,6 +22,7 @@ import { firstUse } from "./connection";
 import { OverflowSettings } from "./overflow";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
+import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
 import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
@@ -114,6 +115,7 @@ export function Subscriptions({
                 <li key={s.id} className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0", s.id === focus && "bg-sky-50")}>
                   <Who offered={s} tag={s.kind === "trial" ? <Tag tone="idle">{w("试用", "Trial")}</Tag> : null}>
                     {s.shareName} · {endReason(s.endReason, w)}
+                    <SpeedLine speed={s.speed} personal />
                   </Who>
                   <span className={cn(sub, "tabular-nums")}>
                     {clock.day(s.createdMs)}
@@ -154,7 +156,10 @@ function CardHeader({ s, changed, tag, children }: {
   return (
     <>
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <Who offered={s} tag={tag} />
+        <Who offered={s} tag={tag}>
+          {s.shareName}
+          <SpeedLine speed={s.speed} personal />
+        </Who>
         <div className="flex flex-wrap gap-2">
           {connect && <Button variant="outline" size="sm" className="h-9" onPress={() => give(true)}>{t("account.apiKeys.colleague")}</Button>}
           {connect && (

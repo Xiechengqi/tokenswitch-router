@@ -5193,7 +5193,7 @@ struct PerformanceAccumulator {
     latest_sample_at: Option<i64>,
 }
 
-fn median(samples: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(samples: &mut [f64]) -> Option<f64> {
     if samples.is_empty() {
         return None;
     }
@@ -5211,6 +5211,46 @@ fn reliable_generation_window_ms(latency_ms: i64, first_token_ms: i64) -> Option
     let one_percent_ms = latency_ms.saturating_add(99) / 100;
     let minimum_ms = MARKET_PERFORMANCE_MIN_GENERATION_MS.max(one_percent_ms);
     (generation_ms >= minimum_ms).then_some(generation_ms)
+}
+
+/// Shared by seats and daily offers. Each list chooses its own sample window.
+#[derive(Deserialize)]
+pub(crate) struct PerformanceSample {
+    pub(crate) status_code: i64,
+    latency_ms: i64,
+    first_token_ms: Option<i64>,
+    output_tokens: i64,
+    usage_state: String,
+    is_streaming: i64,
+    stream_status: String,
+}
+
+impl PerformanceSample {
+    /// No outcome for metadata requests, user errors or unresolved routes.
+    pub(crate) fn outcome(&self) -> Option<bool> {
+        if self.status_code >= 500 || self.status_code == 429 {
+            return Some(false);
+        }
+        let streaming = self.is_streaming != 0;
+        ((200..300).contains(&self.status_code)
+            && (self.output_tokens > 0 || streaming && !self.stream_status.is_empty()))
+        .then(|| !streaming || self.stream_status.eq_ignore_ascii_case("completed"))
+    }
+
+    pub(crate) fn timing(&self) -> Option<(f64, Option<f64>)> {
+        let first = self.first_token_ms?;
+        if self.is_streaming == 0
+            || self.outcome() != Some(true)
+            || first <= 0
+            || self.latency_ms <= first
+        {
+            return None;
+        }
+        let rate = reliable_generation_window_ms(self.latency_ms, first)
+            .filter(|_| self.usage_state.eq_ignore_ascii_case("observed") && self.output_tokens > 0)
+            .map(|ms| self.output_tokens as f64 / (ms as f64 / 1_000.0));
+        Some((first as f64, rate))
+    }
 }
 
 fn share_market_performance(
@@ -5265,13 +5305,15 @@ fn share_market_performance_batch(
                 .query_map(values, |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)? != 0,
-                        row.get::<_, String>(7)?,
+                        PerformanceSample {
+                            status_code: row.get(1)?,
+                            latency_ms: row.get(2)?,
+                            first_token_ms: row.get(3)?,
+                            output_tokens: row.get(4)?,
+                            usage_state: row.get(5)?,
+                            is_streaming: row.get(6)?,
+                            stream_status: row.get(7)?,
+                        },
                         row.get::<_, i64>(8)?,
                     ))
                 })?
@@ -5279,60 +5321,21 @@ fn share_market_performance_batch(
         })
         .map_err(map_db("read Share Market performance samples"))?;
     let mut accumulators = HashMap::<String, PerformanceAccumulator>::new();
-    for (
-        share_id,
-        status_code,
-        latency_ms,
-        first_token_ms,
-        output_tokens,
-        usage_state,
-        is_streaming,
-        stream_status,
-        created_at,
-    ) in rows
-    {
+    for (share_id, sample, created_at) in rows {
         let entry = accumulators.entry(share_id).or_default();
         entry.recent_request_count += 1;
-        // Exclude metadata requests, user errors and unresolved routes.
-        if status_code >= 500
-            || status_code == 429
-            || (200..300).contains(&status_code)
-                && (output_tokens > 0 || is_streaming && !stream_status.is_empty())
-        {
+        if let Some(success) = sample.outcome() {
             entry.outcome_count += 1;
-            if (200..300).contains(&status_code)
-                && (!is_streaming || stream_status.eq_ignore_ascii_case("completed"))
-            {
-                entry.success_count += 1;
-            }
+            entry.success_count += u32::from(success);
         }
         entry.latest_sample_at = Some(
             entry
                 .latest_sample_at
                 .map_or(created_at, |latest| latest.max(created_at)),
         );
-        let Some(first_token_ms) = first_token_ms else {
-            continue;
-        };
-        if !is_streaming
-            || !(200..300).contains(&status_code)
-            || !stream_status.eq_ignore_ascii_case("completed")
-            || first_token_ms <= 0
-            || latency_ms <= first_token_ms
-        {
-            continue;
-        }
-        entry.ttft_samples_ms.push(first_token_ms as f64);
-        if usage_state.eq_ignore_ascii_case("observed") && output_tokens > 0 {
-            let Some(generation_ms) = reliable_generation_window_ms(latency_ms, first_token_ms)
-            else {
-                continue;
-            };
-            let generation_seconds = generation_ms as f64 / 1_000.0;
-            let tps = output_tokens as f64 / generation_seconds;
-            if tps.is_finite() && tps > 0.0 {
-                entry.tps_samples.push(tps);
-            }
+        if let Some((first, rate)) = sample.timing() {
+            entry.ttft_samples_ms.push(first);
+            entry.tps_samples.extend(rate);
         }
     }
     Ok(accumulators

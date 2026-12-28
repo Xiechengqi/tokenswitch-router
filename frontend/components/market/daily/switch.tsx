@@ -12,6 +12,7 @@ import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, Progress, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
 import { SellerHistory } from "./seller-record";
+import { SpeedLine } from "./speed";
 import { daily, Discount, Facts, FixedModel, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
 import { charge, cost, money, percent, nearestReplacement, PERIOD, type Term, planName, replacements, type Item, type Policy, type Subscription } from "./model";
 
@@ -102,6 +103,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
                 <input type="radio" name="daily-switch-to" className="sr-only" checked={item === chosen} onChange={() => pick(item.id)} />
                 <Who offered={item === chosen ? { ...item, ...quote?.service } : item} tag={<>{(item === chosen && quote?.service ? quote.service.fixedModel : item.fixedModel) ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}</>}>
                   {item.shareName} · {item.uptimeMilli === null ? w("刚上架", "New") : w(`近 7 天可用 ${percent(item.uptimeMilli)}`, `${percent(item.uptimeMilli)} uptime`)}
+                  <SpeedLine speed={item === chosen && quote ? quote.speed : item.speed} showModel />
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">
                   {whole ? null : <Discount rate={item.rateMilli} />}

@@ -21,6 +21,7 @@ import { shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
+import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { Estimate, PrivateRecord } from "./whole";
 import {
   choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
@@ -29,7 +30,7 @@ import {
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
 const PRESETS = [15, 30, 60, 120, 180];
 const GRID =
-  "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1.25fr)_8.5rem_9rem_11rem]";
+  "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)_minmax(13.5rem,1.4fr)_8rem_11rem]";
 
 export function whyNot(item: Item, wanted: number, w: Words) {
   const left = item.availableDailyUsd;
@@ -127,7 +128,7 @@ export function Shop({
   const shown = selected ? groups.get(selected) ?? [] : items;
   const fits = (item: Item) => refusal(item, wanted) === null;
   const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
-  const rest = sorted(shown.filter((item) => !fits(item)), "price");
+  const rest = sorted(shown.filter((item) => !fits(item)), sort === "first" ? sort : "price");
   const low = buyable.length ? lowest(buyable) : 0;
   const cheaperUnsteady = buyable.some((item) => !item.steady && item.rateMilli < low);
   const reset = clock.time(nextReset(now));
@@ -232,6 +233,7 @@ export function Shop({
         <select aria-label={w("排序", "Sort")} className={cn(field, "grow pr-8 text-xs sm:grow-0")} value={whole && sort === "left" ? "price" : sort} onChange={(event) => setSort(event.target.value as Sort)}>
           <option value="price">{w("价格从低到高", "Lowest price")}</option>
           <option value="uptime">{w("可用率从高到低", "Best uptime")}</option>
+          <option value="first">{w("首字最快", "Fastest first token")}</option>
           {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
         </select>
         <MyAlerts market="share" alerts={alerts} names={{ providerName: name }} />
@@ -318,7 +320,14 @@ export function Shop({
                       </>
                     )}
                   </div>
-                  <div className="order-4 lg:order-none"><Uptime days={item.uptimeDays} average={item.uptimeMilli} /></div>
+                  <div className="contents min-w-0 lg:block">
+                    <div className="order-4 min-w-0">
+                      <Uptime days={item.uptimeDays} average={item.uptimeMilli}>
+                        {item.speed?.slow && <Slow />}
+                      </Uptime>
+                    </div>
+                    <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
+                  </div>
                   <div className="order-2 grid justify-items-end gap-0.5 lg:order-none">
                     <b className="text-lg font-semibold tabular-nums text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
                     {item.allowSevenDays && <span className={cn(sub, "tabular-nums")}>{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
@@ -367,6 +376,7 @@ export function Shop({
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : undefined}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
+                    <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
                     <SellerHistory compact record={item.sellerRecord} />
                   </Who>
@@ -420,6 +430,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   return (
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
       <UsageTrend value={item.usageComparison} showModel />
+      <SpeedDetails speed={item.speed} />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">

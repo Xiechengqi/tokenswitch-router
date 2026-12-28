@@ -42,7 +42,16 @@ export type SellerRecord = {
     medianResponseMs: number | null;
   };
 };
+export type Speed = {
+  model: string | null;
+  firstMsP50: number | null;
+  tokensPerSecP50: number | null;
+  successMilli: number | null;
+  samples: number;
+  slow: boolean;
+};
 export type Offered = {
+  speed?: Speed | null;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   shareName: string | null;
   appType: string;
@@ -101,6 +110,7 @@ export type Quote = {
   funding: Funding;
   /** Only when switching: what the old subscription gives back. */
   refundUnits?: string;
+  speed?: Speed | null;
 };
 /** One of the provider's own limits. */
 export type Window = { name: string; usedMilli: number; resetsAtMs: number | null };
@@ -265,6 +275,7 @@ export type Offer = Offered &
     buyers: number;
     capacity: Capacity | null;
     uptimeMilli: number | null;
+    failures?: { code: "429" | "5xx"; count: number }[];
     outage: boolean;
     outageReason?: string | null;
     outageSinceMs?: number | null;
@@ -567,10 +578,14 @@ export const usedUp = (windows: Window[], now: number) =>
     .filter((window) => window.usedMilli >= 980 && (window.resetsAtMs ?? Infinity) > now)
     .sort((a, b) => (b.resetsAtMs ?? 0) - (a.resetsAtMs ?? 0))[0];
 
-export type Sort = "price" | "uptime" | "left";
+export type Sort = "price" | "uptime" | "left" | "first";
 /** Cheapest first, but what breaks down often comes last whatever it costs. */
 export function sorted(items: Item[], by: Sort) {
   const up = (item: Item) => item.uptimeMilli ?? 1000;
+  if (by === "first") {
+    const first = (item: Item) => item.speed?.firstMsP50 ?? Infinity;
+    return [...items].sort((a, b) => first(a) - first(b) || a.rateMilli - b.rateMilli);
+  }
   return [...items].sort((a, b) =>
     by === "price"
       ? Number(b.steady) - Number(a.steady) || a.rateMilli - b.rateMilli || up(b) - up(a)

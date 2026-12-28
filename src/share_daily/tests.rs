@@ -9,6 +9,7 @@ mod content_changes;
 mod day_usage;
 mod interruptions;
 mod listings;
+mod performance;
 mod periods;
 mod plan_advice;
 mod quota_fit;

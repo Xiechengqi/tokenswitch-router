@@ -234,7 +234,7 @@ export function Block({ total, sold, mine = 0, big, target, peak = 0 }: { total:
   );
 }
 
-export function Uptime({ days, average }: { days: (number | null)[]; average: number | null }) {
+export function Uptime({ days, average, children }: { days: (number | null)[]; average: number | null; children?: React.ReactNode }) {
   const w = useWords();
   const text = average === null ? w("刚上架", "New") : percent(average);
   return (
@@ -255,7 +255,7 @@ export function Uptime({ days, average }: { days: (number | null)[]; average: nu
           />
         ))}
       </div>
-      <span className={cn(sub, "tabular-nums")}>{text}</span>
+      <span className={cn(sub, "flex flex-wrap items-baseline gap-x-2 tabular-nums")}>{text}{children}</span>
     </div>
   );
 }

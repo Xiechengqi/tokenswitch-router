@@ -199,6 +199,18 @@ test("offers that break down come last and never set the lowest price", () => {
   assert.equal(lowest([cheap]), 20);
 });
 
+test("first token sort puts missing timings last without affecting the default order", () => {
+  const speed = { model: "a", firstMsP50: 1200, tokensPerSecP50: null, samples: 20, successMilli: 950, slow: false };
+  const offers = [
+    item({ id: "new", rateMilli: 10, speed: null }),
+    item({ id: "no timing", rateMilli: 20, speed: { ...speed, firstMsP50: null } }),
+    item({ id: "slow", rateMilli: 30, speed }),
+    item({ id: "fast", rateMilli: 40, speed: { ...speed, model: "b", firstMsP50: 500 } }),
+  ];
+  assert.deepEqual(sorted(offers, "first").map((o) => o.id), ["fast", "slow", "new", "no timing"]);
+  assert.deepEqual(sorted(offers, "price").map((o) => o.id), ["new", "no timing", "slow", "fast"]);
+});
+
 test("plans read the same however a provider spells them", () => {
   const identity = { schemaVersion: 1, category: "openai", displayName: "ChatGPT OAuth", catalogVersion: "1" } as const;
   const name = (subscriptionLevel: string | null, providerIdentity: Item["providerIdentity"] = identity) =>

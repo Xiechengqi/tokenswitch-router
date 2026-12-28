@@ -44,6 +44,7 @@ mod renewal;
 pub(crate) mod renewal_plan;
 mod routes;
 mod settle;
+mod speed;
 mod switch;
 #[cfg(test)]
 mod tests;

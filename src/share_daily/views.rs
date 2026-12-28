@@ -127,6 +127,7 @@ pub(crate) fn catalog(
 ) -> Result<Value> {
     let policy = policy(c)?;
     let mut offers = active(c, &policy)?;
+    let speeds = speed::market(c, &offers, ts)?;
     let mut providers: std::collections::BTreeMap<String, i64> = Default::default();
     offers.retain(|o| {
         *providers.entry(o.provider_type.clone()).or_default() += 1;
@@ -227,6 +228,7 @@ pub(crate) fn catalog(
             "shareParallel": limit,
             "parallelLimit": orders::concurrency(o.whole, wanted, &policy, limit),
             "uptimeMilli": uptime,
+            "speed": speeds[&o.id].speed,
             "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
             "steady": uptime.is_none_or(|uptime| uptime >= STEADY),
             "blockedReason": blocked,
@@ -254,6 +256,7 @@ fn summary(
     ts: i64,
     due: Option<&renewal_plan::Due>,
     week: Option<&load::Week>,
+    speed: Option<&speed::Speed>,
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
@@ -366,6 +369,7 @@ fn summary(
             view["usage"] = week.usage();
         }
     } else {
+        view["speed"] = json!(speed);
         if s.status != "ended" {
             view["maintenance"] = json!(maintenance::view(
                 c,
@@ -433,9 +437,20 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         sub_row,
     )?;
     let plan = renewal_plan::next_month(c, &buyer.id, ts)?;
+    let speeds = speed::mine(c, &subs, ts)?;
     let items = subs
         .iter()
-        .map(|s| summary(c, s, false, ts, plan.get(&s.id), None))
+        .map(|s| {
+            summary(
+                c,
+                s,
+                false,
+                ts,
+                plan.get(&s.id),
+                None,
+                speeds[&s.id].speed.as_ref(),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
 }
@@ -547,6 +562,9 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
     let plan = (!seller && !s.trial)
         .then(|| renewal_plan::plan(c, &s.buyer, ts, renewal::end_ms(s), None))
         .transpose()?;
+    let speeds = (!seller)
+        .then(|| speed::mine(c, std::slice::from_ref(s), ts))
+        .transpose()?;
     let mut view = summary(
         c,
         s,
@@ -554,6 +572,7 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
         ts,
         plan.as_ref().and_then(|p| p.get(&s.id)),
         None,
+        speeds.as_ref().and_then(|book| book[&s.id].speed.as_ref()),
     )?;
     view["lots"] = lots.into();
     view["days"] = days.into();
@@ -770,9 +789,10 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     let mut market = listing_advice::Market::default();
     let policy = policy(c)?;
     let loads = load::Snapshot::read(c, seller, None, ts)?;
+    let speeds = speed::selling(c, &offers, &policy, ts)?;
     let items = offers
         .iter()
-        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy))
+        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy, &speeds))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?}))
 }
@@ -784,6 +804,7 @@ fn offer_view(
     advice: Value,
     loads: &load::Snapshot,
     policy: &Policy,
+    speeds: &speed::Book,
 ) -> Result<Value> {
     let shown = shown(c, &o.share)?;
     let (fees, refunds, commissions, credited, waiting): (
@@ -818,7 +839,7 @@ fn offer_view(
     } else {
         0
     };
-    Ok(json!({
+    let mut view = json!({
         "id": o.id,
         "shareId": o.share,
         "shareName": shown.name,
@@ -860,7 +881,11 @@ fn offer_view(
         "creditedUnits": number(credited),
         "escrowUnits": number(waiting),
         "createdMs": since,
-    }))
+    });
+    let performance = speeds.get(&o.id);
+    view["speed"] = json!(performance.and_then(|row| row.speed.as_ref()));
+    view["failures"] = json!(performance.map_or(&[][..], |row| row.failures.as_slice()));
+    Ok(view)
 }
 
 pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
@@ -877,13 +902,15 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
     } else {
         load::Snapshot::read(c, &o.seller, Some(&o.share), ts)?
     };
+    let policy = policy(c)?;
     let mut view = offer_view(
         c,
         o,
         ts,
         listing_advice::review(c, o, ts)?,
         &loads,
-        &policy(c)?,
+        &policy,
+        &speed::selling(c, std::slice::from_ref(o), &policy, ts)?,
     )?;
     view["commissionBps"] = json!(crate::market_commission::terms_at_tx(c, &time(ts)?)?.rate_bps);
     let empty = load::Week::default();
@@ -897,6 +924,7 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
                 ts,
                 None,
                 Some(loads.subscriptions.get(&s.id).unwrap_or(&empty)),
+                None,
             )
         })
         .collect::<Result<Vec<_>>>()?

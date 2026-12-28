@@ -9,6 +9,7 @@ use orders::{Buyer, Quote};
 pub(super) struct Offered {
     #[serde(flatten)]
     pub quote: Quote,
+    pub speed: Option<speed::Speed>,
     /// What leaving now gives back, already counted in `quote.funding`.
     pub refund_units: String,
 }
@@ -58,10 +59,14 @@ pub(super) fn quote(
         }
     };
     let (refund, preview) = preview(c, buyer, id, offer, daily, days, ts)?;
+    let speed = speed::market(c, &views::active(c, &policy(c)?)?, ts)?
+        .remove(offer)
+        .and_then(|row| row.speed);
     let saved = atomic(c, |c| {
         orders::quote(c, buyer, offer, daily, days, false, ts)
     })?;
     Ok(Offered {
+        speed,
         quote: Quote {
             funding: preview.funding,
             ..saved
