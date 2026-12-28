@@ -3,7 +3,9 @@
 use super::*;
 
 const SLOT: i64 = 300;
-const STABLE: i64 = 2 * SLOT;
+// Three probes in a row. Each runs a few seconds into its slot, so the first
+// and the last can be slightly less than two slots apart.
+const STABLE: i64 = 2 * SLOT - 60;
 const EXIT: i64 = crate::share_daily::EXIT_MS / 1000;
 const WEEK: i64 = crate::share_daily::WEEK_MS / 1000;
 
@@ -274,25 +276,25 @@ mod tests {
     }
 
     #[test]
-    fn recovery_needs_ten_observed_minutes_and_excludes_the_confirmation_delay() {
+    fn recovery_needs_three_probes_and_excludes_the_confirmation_delay() {
         let mut p = vec![
             (0, false),
             (300, true),
             (600, false),
-            (900, true),
-            (1200, true),
+            (915, true),
+            (1212, true),
         ];
-        let s = summarize(&p, 1200);
+        let s = summarize(&p, 1212);
         assert_eq!(
             (s.started_at, s.continuous_seconds, s.week_seconds),
-            (Some(0), 900, 900)
+            (Some(0), 915, 915)
         );
-        p.push((1500, true));
-        let s = summarize(&p, 1500);
-        assert_eq!(s.recovered, Some((0, 900, 900)));
+        p.push((1506, true));
+        let s = summarize(&p, 1506);
+        assert_eq!(s.recovered, Some((0, 915, 915)));
         assert_eq!(
             (s.started_at, s.continuous_seconds, s.week_seconds),
-            (None, 0, 900)
+            (None, 0, 915)
         );
     }
 
