@@ -339,7 +339,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             if let Some(id) = field(&item.payload, "subscriptionId") {
                 url.query_pairs_mut().append_pair("daily", id);
             }
-            if super::renewal::action(item).is_some() {
+            if super::daily_action(item).is_some() {
                 url.query_pairs_mut().append_pair("adjust", "fit");
             } else if item.event_kind == "share_daily_down"
                 && item.payload["overflowLimitUsd"].is_number()
@@ -666,7 +666,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_down"
+        "share_daily_listing_idle"
+        | "share_daily_down"
         | "share_daily_back"
         | "share_daily_renewal"
         | "share_daily_renewal_short"
@@ -1135,7 +1136,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if let Some(action) = client_action.or_else(|| super::renewal::action(item)) {
+    let cta = if let Some(action) = client_action.or_else(|| super::daily_action(item)) {
         action
     } else if item.event_kind == "market_alert_matched" {
         "See what is available"

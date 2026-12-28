@@ -246,6 +246,7 @@ export default {
  "marketNotifications.kind.service_status_summary": "Service status summary",
  "marketNotifications.kind.share_daily_back": "Share subscription restored",
  "marketNotifications.kind.share_daily_down": "Share subscription interrupted",
+ "marketNotifications.kind.share_daily_listing_idle": "Share listings with no buyers after 3 days",
  "marketNotifications.kind.share_daily_paused": "Share renewal paused",
  "marketNotifications.kind.share_daily_quota_low": "Daily quota is running low",
  "marketNotifications.kind.share_daily_quota_used": "Today's daily quota is used up",

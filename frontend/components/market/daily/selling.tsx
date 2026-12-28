@@ -16,10 +16,10 @@ import { Dialog, Empty, field, heading } from "@/components/market/token/common"
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { sellingOutage, shareReason } from "./messages";
+import { listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
-import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, used, type Candidate, type Capacity, type Item, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -44,6 +44,7 @@ export function TermsFields({
   policy,
   peers,
   capacity,
+  children,
 }: {
   prefix: string;
   terms: Parts;
@@ -52,6 +53,7 @@ export function TermsFields({
   policy: Policy;
   peers: number[];
   capacity?: Capacity | null;
+  children?: React.ReactNode;
 }) {
   const w = useWords();
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
@@ -99,6 +101,7 @@ export function TermsFields({
               : w(`$1 额度收 ${money(dayFee(1, rate.rate))}，$30/天 是 ${money(cost(30, rate.rate))}/30 天`, `$1 of quota costs ${money(dayFee(1, rate.rate))}; $30 a day is ${money(cost(30, rate.rate))} for 30 days`)}
           </span>
         </div>
+        {children}
         {rate.rate !== null ? <Peers rate={rate.rate} peers={peers} /> : null}
       </div>
       <label className="flex min-h-9 w-fit cursor-pointer items-center gap-2.5 text-sm text-slate-800">
@@ -110,9 +113,14 @@ export function TermsFields({
 }
 
 /** Where this price stands among the same kind of subscription. */
+function peerRates(shop: Item[], share: Candidate | Offer) {
+  return shop.filter((item) => !item.whole && !item.own && item.steady && family(item) === family(share)
+    && !refusal(item, item.availableDailyUsd)).map((item) => item.rateMilli);
+}
+
 function Peers({ rate, peers }: { rate: number; peers: number[] }) {
   const w = useWords();
-  if (!peers.length) return <p className={sub}>{w("目前没有同类在售。", "Nothing of this kind is on sale yet.")}</p>;
+  if (!peers.length) return <p className={sub}>{w("目前没有可比较的稳定挂售。", "No stable listings to compare right now.")}</p>;
   const all = [...peers, rate];
   const low = Math.max(0, Math.min(...all) - 6);
   const high = Math.max(...all) + 6;
@@ -126,7 +134,7 @@ function Peers({ rate, peers }: { rate: number; peers: number[] }) {
         <circle cx={x(rate)} cy="13" r="8" className="fill-accent" stroke="#fff" strokeWidth="2" />
       </svg>
       <p aria-hidden className={cn(sub, "flex max-w-lg justify-between")}><span>{w("便宜 ", "Lower ")}{discountText(Math.max(1, low), w)}</span><span>{w("贵 ", "Higher ")}{discountText(high, w)}</span></p>
-      <p className={cn(sub, "tabular-nums")}>{w(`同类 ${peers.length} 个在售，你的价格从低到高排第 ${rank}。`, `${peers.length} of this kind on sale; yours is number ${rank} from the lowest.`)}</p>
+      <p className={cn(sub, "tabular-nums")}>{w(`与 ${peers.length} 个能买的稳定同类相比，你的价格从低到高排第 ${rank}。`, `Your price ranks ${rank} of ${all.length} including similar stable listings available now.`)}</p>
     </div>
   );
 }
@@ -231,7 +239,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
   const price = usePrice(null);
   const set = whole ? price.rate : rate.rate;
   const rents = shop.filter((item) => item.whole && !item.own && planName(item) === planName(share)).map((item) => item.rateMilli);
-  const peers = shop.filter((item) => !item.whole && !item.own && family(item) === family(share)).map((item) => item.rateMilli);
+  const peers = peerRates(shop, share);
   const [bps, setBps] = React.useState<number>();
   React.useEffect(() => {
     let active = true;
@@ -392,16 +400,22 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
   const w = useWords();
   const clock = useClock();
   const now = useNow();
+  const { t } = useLocaleText();
   const outage = sellingOutage(offer, now, w, clock.at);
+  const advice = !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
   const amount = listed && choices(listed)[0];
+  const shareAmount = advice && !advice.rows.length
+    ? choices({ ...offer, minDailyUsd: offer.whole ? WHOLE : Math.max(offer.minDailyUsd, policy?.minDailyUsd ?? 0) })[0]
+    : listed && amount && !refusal(listed, amount) ? amount : undefined;
+  const share = shareAmount ? <ShareButton {...offerShare(offer, shareAmount, w)} /> : null;
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
     if (focused) place.current?.scrollIntoView({ block: "start" });
   }, [focused]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data } = useDaily<Offer>("me/offers/" + offer.id, version + offer.revision + offer.soldDailyUsd, 60_000);
-  const [editing, edit] = React.useState(false);
+  const [editing, edit] = React.useState<ListingEdit>();
   const [closing, close] = React.useState(false);
   const [declining, decline] = React.useState<Subscription>();
   const task = useTask();
@@ -443,8 +457,8 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
         </Who>
         {offer.status === "closed" ? null : (
           <div className="flex flex-wrap gap-2">
-            {listed && amount && !refusal(listed, amount) ? <ShareButton {...offerShare(offer, amount, w)} /> : null}
-            <Button size="sm" variant="outline" className="h-9" isDisabled={!policy} onPress={() => edit(true)}>{w("修改", "Edit")}</Button>
+            {advice?.rows.length === 0 ? null : share}
+            <Button size="sm" variant="outline" className="h-9" isDisabled={!policy} onPress={() => edit({})}>{w("修改", "Edit")}</Button>
             <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => void set(offer.status === "paused" ? "resume" : "pause")}>
               {offer.status === "paused" ? w("恢复销售", "Resume") : w("暂停销售", "Pause")}
             </Button>
@@ -464,6 +478,20 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           </p>
         </div>
       )}
+      {advice ? (
+        <Notice compact tone="neutral" title={advice.title} action={advice.rows.length ? null : share}>
+          {advice.rows.length ? (
+            <ul className="mt-1 grid gap-1.5">
+              {advice.rows.map(({ text, action, prefill }) => (
+                <li key={action ?? text} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="min-w-0 flex-1 basis-64 tabular-nums [overflow-wrap:anywhere]">{text}</span>
+                  {prefill ? <Button size="sm" variant="outline" className="h-9" isDisabled={!policy} onPress={() => edit(prefill)}>{action}</Button> : null}
+                </li>
+              ))}
+            </ul>
+          ) : advice.empty}
+        </Notice>
+      ) : null}
       <dl className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-200 pt-3 tabular-nums">
         {(
           [
@@ -519,7 +547,10 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
         </div>
       ) : null}
       {task.error ? <Alert status="danger" className="mt-3">{task.error}</Alert> : null}
-      {editing && policy ? <Edit offer={offer} policy={policy} peers={shop.filter((item) => !item.whole && item.id !== offer.id && family(item) === family(offer)).map((item) => item.rateMilli)} close={() => edit(false)} done={() => { edit(false); refresh(); }} /> : null}
+      {editing && policy ? (
+        <Edit offer={offer} initial={editing} detail={data} policy={policy} peers={peerRates(shop, offer)}
+          close={() => edit(undefined)} done={() => { edit(undefined); refresh(); }} />
+      ) : null}
       <ConfirmAlertDialog
         open={closing}
         busy={task.busy}
@@ -568,13 +599,15 @@ function SelfUse({ s }: { s: Subscription }) {
   );
 }
 
-function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
+function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
-  const [terms, setTerms] = React.useState({ totalDailyUsd: offer.totalDailyUsd, minDailyUsd: offer.minDailyUsd, trialEnabled: offer.trialEnabled });
-  const rate = useRate(offer.rateMilli);
-  const price = usePrice(offer.rateMilli);
+  const [terms, setTerms] = React.useState({ totalDailyUsd: offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
+  const rate = useRate(initial.rateMilli ?? offer.rateMilli);
+  const price = usePrice(initial.rateMilli ?? offer.rateMilli);
   const set = offer.whole ? price.rate : rate.rate;
+  const { t } = useLocaleText();
+  const impact = detail?.revision === offer.revision ? renewalLoss(detail, set) : undefined;
   return (
     <Dialog
       title={w("修改挂售", "Edit the listing")}
@@ -598,7 +631,9 @@ function Edit({ offer, policy, peers, close, done }: { offer: Offer; policy: Pol
       {offer.whole ? (
         <PriceField prefix="daily-edit" price={price} capacity={offer.capacity} />
       ) : (
-        <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={offer.capacity} />
+        <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} capacity={offer.capacity}>
+          {impact ? <p className="text-xs leading-5 text-slate-800 tabular-nums">{renewalLossText(impact.count, impact.loss, t)}</p> : null}
+        </TermsFields>
       )}
       <p className={sub}>
         {offer.whole

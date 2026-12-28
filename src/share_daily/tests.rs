@@ -7,6 +7,7 @@ use orders::Buyer;
 mod connection;
 mod day_usage;
 mod interruptions;
+mod listings;
 mod plan_advice;
 mod quota_fit;
 mod renewals;

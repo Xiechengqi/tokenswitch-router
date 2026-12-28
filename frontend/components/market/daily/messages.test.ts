@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
-import { downFirst, HOUR, type Offer, type Subscription, type Words } from "./model";
+import { interpolate, messages } from "@/lib/i18n-all";
+import { listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
+import { downFirst, HOUR, type ListingReason, type Offer, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -98,4 +99,38 @@ test("seller disconnect notices distinguish quota-only and outage consent", () =
 test("what is down comes first and the rest keeps its order", () => {
   const list = [1, 2, 3, 4].map((id) => ({ id, outage: id > 2 }));
   assert.deepEqual(downFirst(list).map((item) => item.id), [3, 4, 1, 2]);
+});
+
+test("idle listing facts and single-field edits in both languages", () => {
+  const price = { kind: "price", cheapestRateMilli: 40, monthlyGainUnits: "1399680000", renewalLossUnits: "139968000", renewingBuyers: 2, worth: true } as const;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const cn = locale === "zh-CN";
+    const show = (reasons: ListingReason[], everSold = false, whole = false) =>
+      listingAdvice({ idleDays: 5, everSold, rank: 3, peers: 3, reasons }, whole,
+        (key, values) => interpolate(messages[locale][key], values), cn ? zh : en);
+    const down = show([{ kind: "unsteady", uptimeMilli: 766 }]);
+    assert.equal(down.title, cn ? "挂了 5 天，还没有人买" : "Listed for 5 days with no buyers yet");
+    assert.match(down.rows[0].text, cn ? /76.6%.*排在所有稳定.*先解决断线/ : /76.6%.*after all stable.*Fix/);
+    assert.equal(down.rows[0].prefill, undefined);
+    const { title, rows } = show([price, { kind: "minimum", minDailyUsd: 30, medianDailyUsd: 15 }, { kind: "noTrial" }], true);
+    assert.equal(title, cn ? "5 天没有新买家" : "No new buyers for 5 days");
+    assert.match(rows[0].text, cn ? /4 个.*第 3.*0.4 折.*\$162.00.*2 个买家.*\$16.20/ : /3 of 4.*96% off.*\$162.00.*\$16.20.*2 existing/);
+    assert.match(rows[1].text, cn ? /\$30\/天.*\$15\/天/ : /\$30\/day.*\$15\/day/);
+    assert.match(rows[2].text, cn ? /一半.*免费试用/ : /half.*free trial/);
+    assert.deepEqual(rows.map(r => r.prefill), [{ rateMilli: 40 }, { minDailyUsd: 15 }, { trialEnabled: true }]);
+    assert.deepEqual(rows.map(r => r.action), cn ? ["改价", "改最低购买", "开启试用"] : ["Change price", "Change minimum", "Enable trial"]);
+    const bad = show([{ ...price, monthlyGainUnits: "8640000", worth: false }]).rows[0];
+    assert.match(bad.text, cn ? /不划算/ : /wouldn’t pay off/);
+    assert.equal(bad.action, undefined);
+    assert.equal(bad.prefill, undefined);
+    const rent = show([{ ...price, renewingBuyers: 0 }], false, true).rows[0];
+    assert.match(rent.text, cn ? /\$12.00\/30 天/ : /\$12.00 for 30 days/);
+    assert.doesNotMatch(rent.text, /折|% off|\$16.20/);
+    assert.deepEqual(rent.prefill, { rateMilli: 40 });
+    assert.deepEqual(show([]).rows, []);
+    assert.match(show([]).empty, cn ? /没有明显问题/ : /No obvious issues/);
+    const alone = listingAdvice({ idleDays: 5, everSold: false, rank: 1, peers: 0, reasons: [] }, false,
+      (key, values) => interpolate(messages[locale][key], values), cn ? zh : en);
+    assert.match(alone.empty, cn ? /没有能比较的同类/ : /No similar listings/);
+  }
 });

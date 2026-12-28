@@ -290,3 +290,16 @@ test("market alert clicks land on the prefiltered market and never trust payload
   assert.ok(messages.en[notificationKindKey("market_alert_matched")]);
   assert.ok(messages["zh-CN"][notificationKindKey("market_alert_matched")]);
 });
+
+test("an idle listing digest opens the focused Share in the seller workspace", () => {
+  const eventKind = "share_daily_listing_idle";
+  const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two", payload: {
+    items: [{ share: "one" }, { share: "two" }], role: "provider", titleZh: "卖家提醒", title: "Seller notice",
+    summaryZh: "挂了 5 天", summaryEn: "Listed for 5 days",
+  } };
+  assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=one%2Ftwo");
+  assert.equal(notificationKindKey(eventKind), "notificationCenter.kind.share_daily_listing_idle");
+  assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_daily_listing_idle");
+  assert.equal(localizedNotice(entry, "zh-CN")?.summary, entry.payload.summaryZh);
+  assert.equal(localizedNotice(entry, "en")?.summary, entry.payload.summaryEn);
+});

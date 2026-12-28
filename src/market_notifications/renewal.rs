@@ -30,11 +30,6 @@ fn suggestion(fit: &Value) -> Option<(String, String)> {
     ))
 }
 
-pub(super) fn action(item: &Claimed) -> Option<&'static str> {
-    (item.event_kind == "share_daily_renewal" && item.payload["fit"]["dailyUsd"].is_i64())
-        .then_some("改额度 / Change quota")
-}
-
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     if !matches!(
         event,

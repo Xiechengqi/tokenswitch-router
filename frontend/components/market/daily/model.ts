@@ -202,6 +202,13 @@ export type Detail = Subscription & {
   claims: Claim[];
 };
 export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; whole: boolean };
+export type ListingReason =
+  | { kind: "unsteady"; uptimeMilli: number }
+  | { kind: "price"; cheapestRateMilli: number; monthlyGainUnits: string; renewalLossUnits: string; renewingBuyers: number; worth: boolean }
+  | { kind: "minimum"; minDailyUsd: number; medianDailyUsd: number }
+  | { kind: "noTrial" };
+export type ListingAdvice = { idleDays: number; everSold: boolean; rank: number; peers: number; reasons: ListingReason[] };
+export type ListingEdit = Partial<Pick<Terms, "rateMilli" | "minDailyUsd" | "trialEnabled">>;
 export type Offer = Offered &
   Terms & {
     id: string;
@@ -222,6 +229,8 @@ export type Offer = Offered &
     refundedUnits: string;
     creditedUnits: string;
     escrowUnits: string;
+    advice?: ListingAdvice | null;
+    commissionBps?: number;
     subscriptions?: Subscription[];
   };
 export type Candidate = Offered & {
@@ -298,6 +307,25 @@ export const poolMinimum = (target: number, buyers: number) => Math.ceil(target 
 
 export const dayFee = (daily: number, rate: number) => BigInt(daily) * BigInt(rate) * UNITS;
 export const cost = (daily: number, rate: number, days = PERIOD) => dayFee(daily, rate) * BigInt(days);
+
+/** Same per-day commission and next-period eligibility as listing_advice::price. */
+export function renewalLoss(offer: Pick<Offer, "whole" | "rateMilli" | "commissionBps" | "subscriptions"> | undefined, rate: number | null) {
+  if (!offer || offer.whole || rate === null || rate >= offer.rateMilli || offer.commissionBps == null) return;
+  const bps = BigInt(offer.commissionBps);
+  const income = (daily: number, price: number) => {
+    const fee = dayFee(daily, price);
+    return (fee - fee * bps / 10_000n) * BigInt(PERIOD);
+  };
+  let count = 0, loss = 0n;
+  for (const s of offer.subscriptions ?? []) {
+    const r = s.renewal;
+    if (s.kind !== "paid" || s.status !== "active" || !s.nextDailyUsd || !r || r.declined || r.priced ||
+      (!r.confirmed && offer.rateMilli > (s.lockedRateMilli ?? offer.rateMilli))) continue;
+    count++;
+    loss += income(s.nextDailyUsd, offer.rateMilli) - income(s.nextDailyUsd, rate);
+  }
+  if (count) return { count, loss };
+}
 
 /** What a period costs is always whole cents. A day can cost less than one. */
 export function money(units: bigint | string | number) {

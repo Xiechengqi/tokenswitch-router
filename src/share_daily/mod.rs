@@ -23,6 +23,8 @@ mod breakdown;
 mod claims;
 pub(crate) mod control;
 mod fit;
+mod listing_advice;
+pub(crate) mod listing_notices;
 mod money;
 pub(crate) mod offers;
 pub(crate) mod orders;
@@ -201,12 +203,14 @@ struct Offer {
     trial: bool,
     status: String,
     revision: i64,
+    created: i64,
+    updated: i64,
     /// The Share as a whole; `total` and `min` are then nominal.
     whole: bool,
 }
 
 const OFFER: &str = "id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,\
-    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole";
+    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole,created_ms,updated_ms";
 
 fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
     Ok(Offer {
@@ -224,6 +228,8 @@ fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
         status: r.get(11)?,
         revision: r.get(12)?,
         whole: r.get(13)?,
+        created: r.get(14)?,
+        updated: r.get(15)?,
     })
 }
 

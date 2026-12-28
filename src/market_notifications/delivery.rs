@@ -30,6 +30,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
+        "share_daily_listing_idle" => Some("share_daily_listing_idle"),
         "share_daily_refunded" if item.payload["items"].is_array() => {
             Some("share_daily_refund_receipt")
         }
@@ -207,18 +208,21 @@ fn prepare_in_tx(
     limits: &crate::config::ServiceNoticeLimits,
 ) -> Result<Prepared, AppError> {
     let mut semantic = semantic_key(item, purpose);
-    if let Some(ids) = envelope.get("outageIds") {
+    if let Some(ids) = envelope
+        .get("outageIds")
+        .or_else(|| envelope.get("listingIds"))
+    {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
         let digest = hex::encode(Sha256::digest(ids.to_string()));
         semantic.push_str(&format!(":{digest}"));
         conn.execute(
             "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed' THEN 'uncertain' ELSE 'suppressed' END,
-                 claim_token=NULL, claim_expires_at=NULL, last_error='outage list changed'
+                 claim_token=NULL, claim_expires_at=NULL, last_error='notification list changed'
              WHERE event_id=?1 AND channel=?2 AND semantic_key!=?3 AND (status IN ('queued','blocked_config')
                 OR (status='claimed' AND claim_expires_at<=?4))",
             params![item.id,channel,semantic,time],
-        ).map_err(db_error("replace obsolete outage list"))?;
+        ).map_err(db_error("replace obsolete notification list"))?;
         if let Some(status) = conn
             .query_row(
                 "SELECT status FROM market_notification_deliveries
@@ -228,11 +232,11 @@ fn prepare_in_tx(
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(db_error("check previous outage delivery"))?
+            .map_err(db_error("check previous group delivery"))?
         {
             if status == "claimed" {
                 return Err(AppError::ServiceUnavailable(
-                    "previous outage delivery in flight".into(),
+                    "previous group delivery in flight".into(),
                 ));
             }
             return Ok(Prepared::Done(status));
@@ -510,6 +514,25 @@ pub(super) async fn deliver(
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
             let current = live.and_then(|ok| {
+                if purpose == "share_daily_listing_idle" {
+                    let Some(live) = crate::share_daily::listing_notices::current_tx(
+                        &conn,
+                        &item.recipient_user_id,
+                        &item.payload,
+                        Utc::now().timestamp_millis(),
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    envelope["listingIds"] = live["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p["offerId"].clone())
+                        .collect();
+                    content.payload = live;
+                    return Ok(true);
+                }
                 if purpose == "share_daily_outage_notice"
                     && let Some(items) = item.payload["items"].as_array()
                 {
@@ -559,7 +582,7 @@ pub(super) async fn deliver(
                         envelope["text"] = text.into();
                     } else {
                         envelope["text"] = super::render(&content, &dashboard).1.into();
-                        if let Some(action) = super::renewal::action(&content)
+                        if let Some(action) = super::daily_action(&content)
                             && let Some(url) = super::email::destination(&content, &dashboard)
                         {
                             envelope["button"] = action.into();

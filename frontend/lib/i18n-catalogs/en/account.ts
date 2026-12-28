@@ -283,6 +283,7 @@ export default {
  "notificationCenter.kind.share_daily_ended": "Share quota ended",
  "notificationCenter.kind.share_daily_exit_available": "You can leave a Share early",
  "notificationCenter.kind.share_daily_failed": "Share quota did not start; nothing was charged",
+ "notificationCenter.kind.share_daily_listing_idle": "Share listings with no buyers yet",
  "notificationCenter.kind.share_daily_paused": "Share quota is paused",
  "notificationCenter.kind.share_daily_private_use": "Private use of a rented Share recorded",
  "notificationCenter.kind.share_daily_quota_low": "Daily quota is running low",
@@ -317,5 +318,6 @@ export default {
  "notificationCenter.resolvedBadge": "Recovered",
  "notificationCenter.title": "Notification center",
  "notificationCenter.unavailable": "Notifications are temporarily unavailable. Try reloading.",
- "notificationCenter.view": "View details"
+ "notificationCenter.view": "View details",
+ "notificationCenter.viewListings": "View listings"
 } as const;

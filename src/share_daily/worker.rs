@@ -156,6 +156,7 @@ fn sweep(c: &Connection, ts: i64) -> Result<()> {
             }
         }
     }
+    listing_notices::scan(c, ts)?;
     pay(c, ts)
 }
 
@@ -173,7 +174,7 @@ fn pay(c: &Connection, ts: i64) -> Result<()> {
 }
 
 /// The same pass, giving other requests the connection between items.
-async fn tick(state: &ServerState) -> Result<()> {
+async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
     let ts = now();
     let shares = {
         let c = state.store.conn.lock().await;
@@ -203,6 +204,13 @@ async fn tick(state: &ServerState) -> Result<()> {
         }
         tokio::task::yield_now().await;
     }
+    if ts >= *next_listing_scan {
+        *next_listing_scan = ts + HOUR_MS;
+        let c = state.store.conn.lock().await;
+        if let Err(error) = listing_notices::scan(&c, ts) {
+            tracing::error!(%error, "idle listing notifications deferred");
+        }
+    }
     loop {
         let c = state.store.conn.lock().await;
         if settle::unlocked(&c, ts)?.is_empty() {
@@ -216,11 +224,12 @@ async fn tick(state: &ServerState) -> Result<()> {
 
 pub(crate) fn start(state: ServerState) {
     tokio::spawn(async move {
+        let mut next_listing_scan = 0;
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Err(error) = tick(&state).await {
+            if let Err(error) = tick(&state, &mut next_listing_scan).await {
                 tracing::error!(%error, "daily quota maintenance failed");
             }
         }

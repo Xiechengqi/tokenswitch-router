@@ -1,10 +1,11 @@
 /* What went wrong or why something is not possible, in one plain sentence. */
 import { ApiError } from "@/lib/api";
-import { interpolate } from "@/lib/i18n";
+import { interpolate, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
-import { duration, HOUR, money, type Offer, type RenewalSummary, type Subscription, type Words } from "./model";
+import { discountText } from "./share";
+import { cost, duration, HOUR, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type RenewalSummary, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -75,6 +76,39 @@ function sellerCause(reason: unknown, reset: unknown, w: Words, at: (ms: number)
 function buyerCause(reason: unknown, w: Words) {
   const cause = outage.buyer[reason === "offline" || reason === "quota" ? reason : "account"];
   return w(cause.zh, cause.en);
+}
+
+type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+export function listingAdvice(advice: ListingAdvice, whole: boolean, t: Translate, w: Words) {
+  const { idleDays: days, everSold, rank, peers, reasons } = advice;
+  const title = t(everSold ? "shareMarket.idle.since" : "shareMarket.idle.unsold", { days });
+  const rows = reasons.map((r): { text: string; action?: string; prefill?: ListingEdit } => {
+    switch (r.kind) {
+      case "unsteady":
+        return { text: t("shareMarket.idle.unsteady", { uptime: percent(r.uptimeMilli) }) };
+      case "minimum":
+        return { text: t("shareMarket.idle.minimum", { min: r.minDailyUsd, median: r.medianDailyUsd }),
+          action: t("shareMarket.idle.changeMinimum"), prefill: { minDailyUsd: r.medianDailyUsd } };
+      case "noTrial":
+        return { text: t("shareMarket.idle.noTrial"), action: t("shareMarket.idle.enableTrial"), prefill: { trialEnabled: true } };
+      case "price": {
+        const rate = r.cheapestRateMilli;
+        const price = whole ? t("shareMarket.idle.rent", { price: money(cost(WHOLE, rate)) }) : discountText(rate, w);
+        const facts = t("shareMarket.idle.rank", { rank, count: peers + 1, price });
+        const gain = t(whole ? "shareMarket.idle.rented" : "shareMarket.idle.sold", { gain: money(r.monthlyGainUnits) });
+        const loss = r.renewingBuyers ? renewalLossText(r.renewingBuyers, r.renewalLossUnits, t) : "";
+        const text = [facts, gain, loss, r.worth ? "" : t("shareMarket.idle.notWorth")].filter(Boolean).join(w("", " "));
+        return r.worth ? { text, action: t("shareMarket.idle.changePrice"), prefill: { rateMilli: rate } } : { text };
+      }
+    }
+  });
+  // Without peers nothing was compared, so the price cannot be called fine.
+  return { title, rows, empty: t(peers ? "shareMarket.idle.share" : "shareMarket.idle.alone") };
+}
+
+export function renewalLossText(count: number, loss: bigint | string, t: Translate) {
+  return t(count === 1 ? "shareMarket.idle.lossOne" : "shareMarket.idle.loss", { count, loss: money(loss) });
 }
 
 export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) => string) {

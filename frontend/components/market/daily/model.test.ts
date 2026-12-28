@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -360,4 +360,18 @@ test("a shop link keeps the amount, even if the offer moves to the unavailable l
   assert.equal(offerShare(whole, 60, en).text, "ChatGPT Pro 20x, whole Share for 30 days: $30.00");
   assert.equal(offerShare(whole, 60, en).href, "/share-market/?offer=a&dailyUsd=10&whole=1");
   assert.equal(marketTarget(offerParams(whole, 60), [whole]).linked, whole);
+});
+
+test("the edit dialog counts only renewals still affected by a price cut", () => {
+  const active = { kind: "paid", status: "active", currentDailyUsd: 100, nextDailyUsd: 60, lockedRateMilli: 50,
+    renewal: { priced: false, declined: false, confirmed: false } } as Subscription;
+  const subscriptions = [active, { ...active, nextDailyUsd: 0 }, { ...active, lockedRateMilli: 30 },
+    { ...active, renewal: { ...active.renewal!, declined: true } }, { ...active, renewal: { ...active.renewal!, priced: true } },
+    { ...active, kind: "trial" }, { ...active, status: "closing" }, { ...active, status: "renewing" }] as Subscription[];
+  const offer = { whole: false, rateMilli: 50, commissionBps: 1000, subscriptions };
+  assert.deepEqual(renewalLoss(offer, 40), { count: 1, loss: 139_968_000n });
+  assert.deepEqual(renewalLoss({ ...offer, subscriptions: [active, active] }, 40), { count: 2, loss: 279_936_000n });
+  for (const rate of [null, 50, 60]) assert.equal(renewalLoss(offer, rate), undefined);
+  assert.equal(renewalLoss({ ...offer, whole: true }, 40), undefined);
+  assert.equal(renewalLoss({ ...offer, subscriptions: [] }, 40), undefined);
 });

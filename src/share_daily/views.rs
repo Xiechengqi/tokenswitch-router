@@ -3,7 +3,7 @@ use super::*;
 use crate::share_market::daily;
 
 /// Below this the offer is marked as often interrupted and sorted last.
-const STEADY: i64 = 950;
+pub(super) const STEADY: i64 = 950;
 
 fn number(units: Option<i64>) -> String {
     units.unwrap_or(0).to_string()
@@ -101,6 +101,21 @@ fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
 
+pub(super) fn active(c: &Connection, policy: &Policy) -> Result<Vec<Offer>> {
+    if policy.sales_enabled {
+        rows(
+            c,
+            &format!(
+                "SELECT {OFFER} FROM share_daily_offers WHERE status='active' ORDER BY rate_milli,created_ms"
+            ),
+            [],
+            offer_row,
+        )
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 pub(crate) fn catalog(
     c: &Connection,
     buyer: Option<&orders::Buyer>,
@@ -109,18 +124,7 @@ pub(crate) fn catalog(
     ts: i64,
 ) -> Result<Value> {
     let policy = policy(c)?;
-    let offers = if policy.sales_enabled {
-        rows(
-            c,
-            &format!(
-                "SELECT {OFFER} FROM share_daily_offers WHERE status='active' ORDER BY rate_milli,created_ms"
-            ),
-            [],
-            offer_row,
-        )?
-    } else {
-        Vec::new()
-    };
+    let offers = active(c, &policy)?;
     let mut providers: std::collections::BTreeMap<String, i64> = Default::default();
     let mut items = Vec::new();
     for o in offers {
@@ -133,11 +137,7 @@ pub(crate) fn catalog(
         let parts = sold_parts(c, &o.share)?;
         let left = (o.total - parts.iter().sum::<i64>()).max(0);
         let taken = buyers(c, &o.share)?;
-        let since: i64 = c.query_row(
-            "SELECT created_ms FROM share_daily_offers WHERE id=?1",
-            params![o.id],
-            |r| r.get(0),
-        )?;
+        let since = o.created;
         let uptime = outage::uptime(c, &o.share, since, ts)?;
         let blocked = match offers::ready(c, &o, ts) {
             Ok(_) => {
@@ -698,14 +698,15 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
         params![seller],
         offer_row,
     )?;
+    let mut market = listing_advice::Market::default();
     let items = offers
         .iter()
-        .map(|o| offer_view(c, o, ts))
+        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"policy": policy(c)?, "items": items}))
 }
 
-fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
+fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value> {
     let shown = shown(c, &o.share)?;
     let (fees, refunds, commissions, credited, waiting): (
         Option<i64>,
@@ -722,11 +723,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         params![o.id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    let since: i64 = c.query_row(
-        "SELECT created_ms FROM share_daily_offers WHERE id=?1",
-        params![o.id],
-        |r| r.get(0),
-    )?;
+    let since = o.created;
     let parts = sold_parts(c, &o.share)?;
     let sold: i64 = parts.iter().sum();
     let outage = outage::current(c, &o.share)?;
@@ -755,6 +752,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
         "minDailyUsd": o.min,
         "rateMilli": o.rate,
         "trialEnabled": o.trial,
+        "advice": advice,
         "soldDailyUsd": sold,
         "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),
@@ -785,7 +783,8 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
         params![o.id],
         sub_row,
     )?;
-    let mut view = offer_view(c, o, ts)?;
+    let mut view = offer_view(c, o, ts, listing_advice::review(c, o, ts)?)?;
+    view["commissionBps"] = json!(crate::market_commission::terms_at_tx(c, &time(ts)?)?.rate_bps);
     view["subscriptions"] = subs
         .iter()
         .map(|s| summary(c, s, true, ts, None))

@@ -146,6 +146,35 @@ fn quota_alerts_name_the_share_and_open_its_rental() {
 }
 
 #[test]
+fn idle_listings_are_optional_and_name_the_main_issue_in_both_channels() {
+    let event = "share_daily_listing_idle";
+    assert!(!kind(event).unwrap().mandatory);
+    let notice = item(
+        event,
+        json!({"role":"provider","shareId":"one/two","items":[
+            {"share":"night-pro","idleDays":7,"reason":"unsteady"},
+            {"share":"pass","idleDays":4,"reason":"price"},
+            {"share":"only","idleDays":3,"reason":"alone"},
+            {"share":"demo","idleDays":3,"reason":null}
+        ]}),
+    );
+    assert_eq!(purpose(&notice), Some(event));
+    let (_, html, text) = render_email(&notice, "https://router.example");
+    let telegram = render(&notice, "https://router.example").1;
+    for copy in [text, telegram] {
+        assert!(copy.contains("night-pro 挂了 7 天，可用率低"));
+        assert!(copy.contains("pass has been listed for 4 days") && copy.contains("cost less"));
+        assert!(copy.contains("价格和条件都没有明显问题"));
+        assert!(copy.contains("only 挂了 3 天，目前没有能比较的同类。"));
+        assert!(
+            copy.contains("查看挂售")
+                && copy.contains("/share-market/?view=selling&focus=one%2Ftwo")
+        );
+    }
+    assert!(html.contains("view=selling&amp;focus=one%2Ftwo"));
+}
+
+#[test]
 fn renewal_channels_show_the_gap_and_link_to_the_card_and_top_up() {
     let price = "share_daily_renewal";
     let short = "share_daily_renewal_short";
@@ -710,7 +739,8 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         for output in [&subject, &html, &text] {
             let bilingual = matches!(
                 kind.kind,
-                "share_daily_down"
+                "share_daily_listing_idle"
+                    | "share_daily_down"
                     | "share_daily_back"
                     | "share_daily_renewal"
                     | "share_daily_renewal_short"

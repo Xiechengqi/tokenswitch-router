@@ -142,6 +142,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每周收入汇总",
     },
     NotificationKind {
+        kind: "share_daily_listing_idle",
+        mandatory: false,
+        subject_en: "Share listings without a buyer",
+        subject_zh: "还没有人买的 Share 挂售",
+    },
+    NotificationKind {
         kind: "share_daily_sold",
         mandatory: false,
         subject_en: "Daily quota sold",
@@ -557,8 +563,10 @@ pub(crate) fn enqueue_user_notification_tx(
     }
     // The outbox also feeds the bell. Skip opted-out seller notices here and
     // check preferences again at delivery in case they changed while queued.
-    if matches!(event_kind, "market_sold" | "seller_income_week")
-        && opted_out_tx(conn, recipient_user_id, event_kind)?
+    if matches!(
+        event_kind,
+        "market_sold" | "seller_income_week" | "share_daily_listing_idle"
+    ) && opted_out_tx(conn, recipient_user_id, event_kind)?
     {
         return Ok(());
     }
@@ -1060,6 +1068,48 @@ fn daily_list(items: &[Value], zh: bool, label: impl Fn(&Value) -> String) -> St
     list
 }
 
+fn idle_copy(p: &Value) -> LocalizedCopy {
+    let mut zh = Vec::new();
+    let mut en = Vec::new();
+    for part in p["items"].as_array().into_iter().flatten() {
+        let share = daily_share(part);
+        let days = part["idleDays"].as_i64().unwrap_or_default();
+        let (cn, english) = match part["reason"].as_str() {
+            Some("unsteady") => (
+                "可用率低，排在稳定的 Share 后面",
+                "low uptime puts it behind stable Shares",
+            ),
+            Some("price") => ("有更便宜的稳定同类", "similar stable Shares cost less"),
+            Some("minimum") => (
+                "最低购买高于多数同类",
+                "higher minimum than most similar Shares",
+            ),
+            Some("noTrial") => (
+                "没开试用，至少一半同类开了",
+                "no free trial, unlike at least half of similar Shares",
+            ),
+            Some("alone") => (
+                "目前没有能比较的同类",
+                "no similar Shares to compare right now",
+            ),
+            _ => (
+                "价格和条件都没有明显问题",
+                "no clear issue with price or terms",
+            ),
+        };
+        zh.push(format!("{share} 挂了 {days} 天，{cn}。"));
+        en.push(format!(
+            "{share} has been listed for {days} days ({english})."
+        ));
+    }
+    LocalizedCopy {
+        title_zh: "这些 Share 还没有人买".into(),
+        title_en: "No buyers yet for your Share listings".into(),
+        zh: zh.join(" "),
+        en: en.join(" "),
+    }
+}
+
 fn refund_copy(p: &Value) -> Option<LocalizedCopy> {
     let items = p["items"].as_array()?;
     let at = DateTime::from_timestamp(p["day"].as_i64()?.checked_mul(86_400)?, 0)?;
@@ -1324,6 +1374,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
         "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
         "share_daily_refunded" => refund_copy(p),
+        "share_daily_listing_idle" => Some(idle_copy(p)),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
             let used = event == "share_daily_quota_used";
@@ -1391,6 +1442,16 @@ fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
     Some(format!("{}adjust=overflow", link.strip_suffix("adjust=1")?))
 }
 
+fn daily_action(item: &Claimed) -> Option<&'static str> {
+    match item.event_kind.as_str() {
+        "share_daily_listing_idle" => Some("查看挂售 / View listings"),
+        "share_daily_renewal" if item.payload["fit"]["dailyUsd"].is_i64() => {
+            Some("改额度 / Change quota")
+        }
+        _ => None,
+    }
+}
+
 fn bilingual(item: &Claimed) -> Option<(String, String)> {
     let c = localized_copy(&item.event_kind, &item.payload)?;
     Some((
@@ -1418,7 +1479,7 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         let topup = renewal::topup(item, &link)
             .map(|url| format!("\n去充值 / Top up\n{url}"))
             .unwrap_or_default();
-        let action = renewal::action(item)
+        let action = daily_action(item)
             .map(|label| format!("{label}\n"))
             .unwrap_or_default();
         return (

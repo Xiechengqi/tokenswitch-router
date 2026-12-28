@@ -290,8 +290,8 @@ export function NotificationsBell() {
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>
-                ) : hasQuotaFit(item) ? (
-                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t("shareMarket.fit.action")}</a>
+                ) : hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
+                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}</a>
                 ) : item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
                 ) : null}

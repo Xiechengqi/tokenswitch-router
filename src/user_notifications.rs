@@ -29,7 +29,7 @@ const VISIBLE: &str = "WITH visible AS (
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
-            'share_daily_down', 'share_daily_back',
+            'share_daily_down', 'share_daily_back', 'share_daily_listing_idle',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_key_limit_low', 'token_key_limit_used',
             'token_listing_stopped', 'token_listing_resumed'
