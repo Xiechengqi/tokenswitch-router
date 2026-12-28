@@ -330,6 +330,73 @@ impl Drop for QueueFixture {
 }
 
 #[tokio::test]
+async fn missing_rule_points_only_to_shares_the_viewer_can_add_for_this_protocol() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let store = &f.state.store;
+    store
+        .replace_user_model_routing(&f.config, "owner@example.com", 1, vec![], &HashSet::new())
+        .await
+        .unwrap();
+    {
+        let conn = store.conn.lock().await;
+        conn.execute(
+            "UPDATE installations SET client_activated_at=created_at",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE shares SET enabled_codex=0 WHERE share_id='queue-0'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE shares SET owner_email='other@example.com' WHERE share_id='queue-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let r = f.request().await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["code"], "user_model_route_not_configured");
+    assert_eq!(body["details"]["requestedModel"], "fixture-model");
+    assert_eq!(body["details"]["eligibleShares"], 4);
+    let url = format!("{}/gateway/", f.config.web_origin());
+    assert!(body["message"].as_str().unwrap().contains(&url));
+
+    let user = store
+        .ensure_user_by_email("owner@example.com")
+        .await
+        .unwrap();
+    for app in ["codex", "claude"] {
+        let error = model_route_not_configured(
+            &f.state,
+            &user.id,
+            "owner@example.com",
+            app,
+            Some("m"),
+            None,
+            Some(&HeaderValue::from_static("zh-CN")),
+        )
+        .await;
+        let AppError::Coded {
+            message, details, ..
+        } = error
+        else {
+            panic!()
+        };
+        if app == "codex" {
+            assert!(message.contains("4 份") && message.contains(&url));
+        } else {
+            assert_eq!(message, "no Share is configured for this app and model");
+            assert!(details.get("eligibleShares").is_none());
+        }
+    }
+    assert_eq!(f.counts(), vec![0; 6]);
+}
+
+#[tokio::test]
 async fn model_route_queue_reaches_the_tail_after_offline_and_open_targets() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[4] = StatusCode::SERVICE_UNAVAILABLE;
@@ -651,6 +718,7 @@ async fn request_model_filter_403_continues_without_tripping_the_provider_breake
 async fn other_forbidden_responses_still_fail_over_and_open_the_route_breaker() {
     let mut statuses = [StatusCode::OK; 6];
     for (status, code, scope) in [
+        (StatusCode::FORBIDDEN, "value_quota_exhausted", None),
         (
             StatusCode::FORBIDDEN,
             "tokenswitch_forbidden",

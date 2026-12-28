@@ -8287,6 +8287,41 @@ impl AppStore {
         }
     }
 
+    /// The 404 hint needs only access and binding data, not the dashboard's
+    /// provider metadata, health projections or a write to the user profile.
+    pub(crate) async fn eligible_model_route_share_count(
+        &self,
+        user_id: &str,
+        email: &str,
+        app_type: &str,
+    ) -> Result<usize, AppError> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT s.share_id, 1, COALESCE(s.subdomain, ''), s.owner_email,
+                    COALESCE(s.user_grants_json, '{}'), COALESCE(s.free_access, 0),
+                    s.enabled_claude, s.enabled_codex, s.enabled_gemini, 1,
+                    EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=s.share_id
+                            AND b.user_id=?1 AND b.released_ms IS NULL)
+             FROM shares s JOIN installations i ON i.id=s.installation_id
+             JOIN share_bindings a ON a.share_id=s.share_id AND a.app_type=?2
+             WHERE i.lifecycle='active' AND i.client_activated_at IS NOT NULL",
+        )?;
+        let mut count = 0;
+        for row in stmt.query_map(params![user_id, app_type], |row| {
+            Ok((row.get::<_, String>(0)?, read_model_route_target(row, 1)?))
+        })? {
+            let (id, target) = row?;
+            let access = classify_model_route_target(target, email, app_type);
+            if matches!(
+                unless_rented(&conn, access, &id, email)?,
+                ModelRouteTargetAccess::Eligible { .. }
+            ) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub async fn get_user_model_routing(
         &self,
         config: &Config,

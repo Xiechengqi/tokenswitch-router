@@ -3120,9 +3120,11 @@ async fn user_model_proxy_handler_inner(
                     return match model_route_not_configured(
                         &state,
                         &principal.user_id,
+                        &principal.email,
                         app_type,
                         None,
                         routing_agent,
+                        parts.headers.get(header::ACCEPT_LANGUAGE),
                     )
                     .await
                     {
@@ -3350,9 +3352,11 @@ async fn user_model_proxy_handler_inner(
             return match model_route_not_configured(
                 &state,
                 &principal.user_id,
+                &principal.email,
                 &app_type,
                 Some(&requested_model),
                 routing_agent,
+                parts.headers.get(header::ACCEPT_LANGUAGE),
             )
             .await
             {
@@ -4599,9 +4603,11 @@ pub async fn execute_user_model_route_test(
 pub(crate) async fn model_route_not_configured(
     state: &ServerState,
     user_id: &str,
+    email: &str,
     app_type: &str,
     requested_model: Option<&str>,
     agent: Option<crate::agent_detect::AgentKey>,
+    language: Option<&HeaderValue>,
 ) -> AppError {
     let mut details = serde_json::json!({ "appType": app_type });
     let message = match requested_model {
@@ -4624,10 +4630,32 @@ pub(crate) async fn model_route_not_configured(
             Err(error) => return error,
         }
     }
+    let count = state
+        .store
+        .eligible_model_route_share_count(user_id, email, app_type)
+        .await
+        .unwrap_or_default();
+    let message = if count > 0 {
+        details["eligibleShares"] = serde_json::json!(count);
+        let url = format!("{}/gateway/", state.config.web_origin());
+        if language
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.get(..2))
+            .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
+        {
+            format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则 {url}")
+        } else {
+            format!(
+                "No matching rule. Set up a gateway rule for your eligible Shares ({count}) at {url}"
+            )
+        }
+    } else {
+        message.into()
+    };
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: "user_model_route_not_configured",
-        message: message.into(),
+        message,
         details,
     }
 }
@@ -4680,9 +4708,11 @@ async fn execute_user_model_route_test_inner(
                 return Err(model_route_not_configured(
                     &state,
                     user_id,
+                    user_email,
                     &probe.app_type,
                     Some(&probe.requested_model),
                     probe.agent,
+                    None,
                 )
                 .await);
             }
@@ -12268,6 +12298,11 @@ pub(crate) mod tests {
                 .expect("read catalog error");
             let payload: Value = serde_json::from_slice(&body).expect("parse catalog error");
             assert_eq!(payload["code"], "user_model_route_not_configured", "{path}");
+            assert_eq!(
+                payload["message"],
+                "no Share is configured for this app; add a model route in the TokenSwitch dashboard"
+            );
+            assert!(payload["details"].get("eligibleShares").is_none());
             assert_eq!(payload["details"]["appType"], app, "{path}");
             assert!(payload["details"].get("requestedModel").is_none(), "{path}");
         }

@@ -480,7 +480,9 @@ function CopyButton({
 export { ROUTER_OPEN_LOGIN_EVENT };
 
 /** Seat recovery receipts can arrive without an app list. Resolve it only when opened. */
-export function ShareConnectCredentials({ subdomain, apps, ...props }: ConnectionProps & { subdomain: string }) {
+export function ShareConnectCredentials({ subdomain, baseUrl, apps, ...props }: ConnectionProps & (
+  { subdomain: string; baseUrl?: never } | { baseUrl: string; subdomain?: never }
+)) {
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
   const credentials = useShareConnectionToken(!loading && authenticated, session?.user?.id, session?.user?.email);
@@ -498,9 +500,9 @@ export function ShareConnectCredentials({ subdomain, apps, ...props }: Connectio
     }).catch(() => { /* The address and key remain available. */ });
     return () => controller.abort();
   }, [apps?.length, shareId, authenticated, credentials.actor]);
-  const baseUrl = typeof window !== "undefined" && subdomain ? `https://${subdomain}.${window.location.host}` : "";
+  const address = baseUrl ?? (typeof window !== "undefined" && subdomain ? `https://${subdomain}.${window.location.host}` : "");
   return (
-    <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={baseUrl} credentials={credentials}
+    <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={address} credentials={credentials}
       requestLogin={() => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT))} />
   );
 }

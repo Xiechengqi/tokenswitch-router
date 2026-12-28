@@ -1097,7 +1097,11 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 模型列表分两种模式，取决于该用户在该 App 下的路由配置形态。这里的“配置形态”指该请求所属 Agent 的**有效规则集**：该 Agent 层在此 App 下有任意规则时只含本层规则；否则（含未识别 Agent）为默认层该 App 下的全部规则。
 
-**有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 只含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
+**有效规则集为空**时（例如刚获授权、从未配置模型路由的用户），这个入口在该 App 上没有任何可路由目标。模型列表不返回空列表，而是返回与推理相同的 `404 user_model_route_not_configured`，`details` 含 `appType`（按 Agent 层选路时另含 `agentKey` 与 `strict`），不含 `requestedModel`。空的 200 列表会让 Codex 等 CLI 只报“没有可用模型”，无从判断原因。用户拥有 Share 授权不会产生隐式路由，直连该 Share 的模型列表不受影响。
+
+推理或模型列表返回上述 404 时，若用户有权选择该协议的 Share，`details.eligibleShares` 给出数量，`message` 引导用户到站点的 `/gateway/` 配置规则。数量按协议绑定和访问权限统计，不要求此刻在线，也不表示某个模型一定可用。没有可选 Share 时保留原文并省略该字段。
+
+[每日订阅](../share-market/daily-quota.md#接入与首次请求)的「统一地址」取自 `GET /v1/me/model-routing` 返回的 `apiBaseUrl`。买家点加入或确认合用后，页面通过原有 PUT 提交 `expectedRevision` 和完整默认层 `routes`，仅追加对应协议的 `*` 目标，省略 `agentLayers`。发生版本冲突时基于新版本重算并重试一次。该入口不改变精确匹配、会话粘滞或故障转移顺序。
 
 **透传模式**——当该 App 下**有且仅有**一条 `*` 全量路由（没有任何精确路由），且该目标 Share 通过与上一段**完全相同**的实时校验时，这个入口在该 App 上就是目标 Share 的纯转发层。此时模型列表请求按推理请求同样的方式改写 Host 并交给 `proxy_handler`，按第 8.4 节读取目标 Share 的真实目录，并应用 Router 模型限制。客户端因此拿到与直连该 Share 完全一致的响应，包括供应商自有字段。目标 Share 离线或隧道重连时，返回的错误也与直连该 Share 时一致。
 
@@ -1143,7 +1147,7 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 503 | `user_model_route_request_body_memory_budget_exhausted` / `user_model_route_request_body_decode_capacity_exhausted` / `user_model_route_request_body_decode_timeout` | Router 入口资源不足或解压超过预算，附 `Retry-After: 1`；不得归因 Share、切账号或触发其熔断 |
 | 422 | `user_model_route_model_required` | 无法取得非空 requested model |
 | 400 | `user_model_route_model_pattern_unsupported` | 配置的模型名含 `*` 但不等于 `*`；Router 不支持模式匹配 |
-| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true） |
+| 404 | `user_model_route_not_configured` | 按 9.2 的分层顺序都没有映射，或模型列表请求时该 App 的有效规则集为空。`details` 含 `appType`，推理请求另含 `requestedModel`；按 Agent 层选路时另含 `agentKey` 与 `strict`（该 Agent 层在此协议下有规则却未命中时为 true）。有可选 Share 时另含数量 `eligibleShares` 和指向网关页的消息 |
 | 403 | `share_requested_model_blocked` | 队列中所有未失效目标都禁用了该模型，且没有离线或熔断的目标 |
 | 403 | `user_model_route_unauthorized` | 首选的用户权限已失效，且所有备选也都失效；只要有一个目标仍有资格就不返回该错误 |
 | 409 | `user_model_route_app_unavailable` | 首选不再绑定或开启该 App，且所有备选也都失效 |
