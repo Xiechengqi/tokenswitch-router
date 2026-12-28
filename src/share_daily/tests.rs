@@ -2234,6 +2234,7 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
     assert_eq!(wallet_of(&c, "ann").0 - before, fee * 3 / 4);
     assert_eq!(note_count(&c, "ann", "share_daily_refunded"), auto);
     assert_eq!(note_count(&c, "ann", "share_daily_claim"), 1);
+    assert_eq!(note_count(&c, "seller", "share_daily_claim"), 2);
     sound(&c);
 }
 
@@ -2292,6 +2293,24 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
         .is_err()
     );
     let timeout = open(first + 2).unwrap();
+    // A claim filed before the upgrade had alerted the owner. The first check
+    // hands it to the seller and closes that alert once.
+    c.execute(
+        "UPDATE market_claim_feedback SET notified=0 WHERE claim_id=?1",
+        params![timeout],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        atomic(&c, |c| Share.tick(c, &timeout, ts + 1)).unwrap();
+    }
+    let closed: i64 = c
+        .query_row(
+            "SELECT count(*) FROM operator_alert_signal_outbox WHERE entity_id=?1 AND transition='resolved'",
+            params![timeout],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1);
     let before = wallet_of(&c, "ann").0;
     for _ in 0..2 {
         atomic(&c, |c| Share.tick(c, &timeout, ts + 3 * DAY_MS)).unwrap();

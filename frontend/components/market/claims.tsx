@@ -5,13 +5,17 @@ import { Alert, Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { cn } from "@/lib/utils";
 import { daily, useClock, useNow } from "./daily/common";
-import { DAY, remaining } from "./daily/model";
+import { DAY, duration, remaining } from "./daily/model";
 import { api, Dialog, field, money, useAction, useWords } from "./token/common";
+import { modelName } from "./token/model-groups";
 import { names } from "./token/order-text";
 
 const problems = ["unavailable", "slow", "model", "usage", "other"] as const;
 export type Problem = (typeof problems)[number];
 type Counts = { input: number; output: number };
+const seconds = (ms: number) => (ms / 1000).toFixed(ms < 1000 ? 2 : 1);
+const count = (n?: number | null) => n?.toLocaleString("en-US") ?? "—";
+const counts = (c: Counts) => ({ input: count(c.input), output: count(c.output) });
 export type Feedback = {
   problem?: Problem;
   reason: string;
@@ -95,16 +99,17 @@ export function ClaimRecord({ claim: c }: { claim: Feedback }) {
   const f = c.facts;
   const end = f?.reason || f?.status;
   const facts = f && [
-    f.requests != null && t("market.claim.requests", { total: f.requests, failed: f.failed ?? 0 }),
+    f.requests === 0 ? w("当天没有调用", "No requests that day")
+      : f.requests != null && t("market.claim.requests", { total: f.requests, failed: f.failed ?? 0 }),
     f.errors?.map(e => `${e.code} × ${e.count}`).join(", "),
-    f.downSeconds != null && t("market.claim.down", { seconds: f.downSeconds }),
-    f.autoRefundUnits && t("market.claim.automatic", { amount: money(f.autoRefundUnits) }),
-    f.models?.length ? t("market.claim.actual", { models: f.models.join(", ") }) : null,
+    !!f.downSeconds && t("market.claim.down", { time: duration(f.downSeconds * 1000, w) }),
+    !!Number(f.autoRefundUnits) && t("market.claim.automatic", { amount: money(f.autoRefundUnits) }),
+    f.models?.length ? t("market.claim.actual", { models: f.models.map(modelName).join(", ") }) : null,
     end && t("market.claim.end", { reason: names(w)[end] ?? end }),
-    f.reported && t("market.claim.reported", f.reported),
-    f.router && t("market.claim.router", f.router),
-    f.firstMs != null && t(f.requests != null ? "market.claim.median" : "market.claim.first", { ms: f.firstMs }),
-    f.totalMs != null && t("market.claim.total", { ms: f.totalMs }),
+    f.reported && t("market.claim.reported", counts(f.reported)),
+    f.router && t("market.claim.router", counts(f.router)),
+    f.firstMs != null && t(f.requests != null ? "market.claim.median" : "market.claim.first", { seconds: seconds(f.firstMs) }),
+    f.totalMs != null && t("market.claim.total", { seconds: seconds(f.totalMs) }),
     f.status && f.amountUnits && t("market.claim.paid", { amount: money(f.amountUnits) }),
   ].filter(Boolean).join(" · ");
   return <span className="grid min-w-0 gap-0.5 text-sm leading-5 text-slate-800 [overflow-wrap:anywhere]">
@@ -156,7 +161,7 @@ export function SellerClaims({ items, market, refresh }: {
           c.id === target && "ring-2 ring-inset ring-amber-600")}>
         <div className="grid min-w-0 flex-1 basis-80 gap-1 [overflow-wrap:anywhere]">
           <span className="text-sm font-semibold text-slate-900">
-            {market === "share" ? c.share ?? "Share" : [c.model, c.id].join(" · ")} · {clock.day(c.day * DAY)}
+            {market === "share" ? c.share ?? "Share" : [modelName(c.model ?? ""), c.id].join(" · ")} · {clock.day(c.day * DAY)}
           </span>
           <span className="text-xs leading-5 text-amber-900">
             {market === "share" ? c.buyerEmail : t("market.claim.buyer")} · <ClaimStatus claim={c} />

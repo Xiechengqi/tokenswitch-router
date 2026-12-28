@@ -121,10 +121,24 @@ pub(crate) fn escalate(c: &Connection, claim: &str, ts: i64) -> Result<()> {
     signal(c, claim, &sub(c, &id)?, ts, false)
 }
 
+/// Close the owner alert of a claim filed before sellers answered first.
+pub(crate) fn hand_back(c: &Connection, claim: &str, ts: i64) -> Result<()> {
+    let id: String = c.query_row(
+        "SELECT subscription_id FROM share_daily_claims WHERE id=?1",
+        params![claim],
+        |r| r.get(0),
+    )?;
+    send_signal(c, claim, &sub(c, &id)?, ts, true)
+}
+
 fn signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) -> Result<()> {
     if resolved && Share.waiting(c, claim)? {
         return Ok(());
     }
+    send_signal(c, claim, s, ts, resolved)
+}
+
+fn send_signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) -> Result<()> {
     crate::market_notifications::owner_signal_tx(
         c,
         "share_daily_claim",
@@ -234,7 +248,7 @@ pub(crate) fn finish(
         json!({"claimId": claim, "day": day, "resolution": resolution, "refundUnits": units(returned)}),
         ts,
     )?;
-    let detail = json!({"claimId":claim,"stage":resolution,"day": day, "resolution": resolution, "amountUnits": units(returned)});
+    let detail = json!({"claimId":claim,"stage":resolution,"day": day, "resolution": resolution, "timeout": admin == "timeout", "amountUnits": units(returned)});
     let key = format!("{claim}:decided");
     notify(
         c,

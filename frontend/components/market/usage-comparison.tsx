@@ -19,6 +19,8 @@ export function UsageLine({ input, output, estimate }: {
   estimate?: RouterEstimate | null;
 }) {
   const { t, locale } = useLocaleText();
+  // Refused before a model ran: there is nothing to compare.
+  if (!estimate && !input && !output) return null;
   const n = (value: number) => value.toLocaleString(locale);
   const hidden = estimate && !estimate.thinkingOff ? output - estimate.output : 0;
   return (

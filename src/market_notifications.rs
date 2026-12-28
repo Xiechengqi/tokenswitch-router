@@ -1408,37 +1408,111 @@ pub(crate) struct LocalizedCopy {
     pub en: String,
 }
 
+/// Name what the claim is about and the sum at stake, never the free text.
+fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
+    let amount = dollars(p);
+    let day = p["day"]
+        .as_i64()
+        .and_then(|d| DateTime::from_timestamp(d.checked_mul(86_400)?, 0));
+    let what = |zh: bool| match (p["model"].as_str(), day) {
+        (Some(model), _) if zh => format!("{model} 订单"),
+        (Some(model), _) => format!("{model} order"),
+        (_, Some(at)) => format!(
+            "{} {}",
+            daily_share(p),
+            at.format(if zh { "%-m月%-d日" } else { "%b %-d" })
+        ),
+        _ if zh => "订单".into(),
+        _ => "order".into(),
+    };
+    let sum = |zh: &str, en: &str| match &amount {
+        Some(v) => (zh.replace("{}", v), en.replace("{}", v)),
+        None => Default::default(),
+    };
+    let (title, body) = match p["stage"].as_str() {
+        Some("opened") => {
+            let at_stake = sum("涉及 {}。", "{} is at stake. ");
+            (
+                ("买家反馈问题", "Buyer reported a problem"),
+                (
+                    format!("{}请在72小时内退款或说明理由，逾期自动退款。", at_stake.0),
+                    format!(
+                        "{}Refund or explain within 72 hours. No reply means an automatic refund.",
+                        at_stake.1
+                    ),
+                ),
+            )
+        }
+        Some("reminder") => {
+            let due = sum(
+                "逾期自动退回 {}。",
+                "After that, {} is refunded automatically.",
+            );
+            (
+                ("买家反馈快到期", "Buyer report due soon"),
+                (
+                    format!("还剩不到24小时，请退款或说明理由。{}", due.0),
+                    format!("Less than 24 hours left to refund or explain. {}", due.1),
+                ),
+            )
+        }
+        Some("declined") => (
+            ("卖家不同意退款", "Seller disagreed with the refund"),
+            (
+                "卖家的理由在申诉记录里，接下来由站长处理。".into(),
+                "Their reason is in the claim. The site owner will decide.".into(),
+            ),
+        ),
+        Some("refund") => {
+            let paid = sum(
+                "已退回 {} 到买家钱包。",
+                "{} went back to the buyer’s wallet.",
+            );
+            let late = p["timeout"] == true;
+            (
+                ("申诉已退款", "Claim refunded"),
+                (
+                    format!(
+                        "{}{}",
+                        if late {
+                            "卖家72小时没有回应。"
+                        } else {
+                            ""
+                        },
+                        paid.0
+                    ),
+                    format!(
+                        "{}{}",
+                        if late {
+                            "The seller did not reply within 72 hours. "
+                        } else {
+                            ""
+                        },
+                        paid.1
+                    ),
+                ),
+            )
+        }
+        Some("reject") => (
+            ("申诉已驳回", "Claim dismissed"),
+            (
+                "站长已驳回，理由在申诉记录里。款项按原计划放给卖家。".into(),
+                "The site owner’s reason is in the claim. The seller is paid as planned.".into(),
+            ),
+        ),
+        _ => return None,
+    };
+    Some(LocalizedCopy {
+        title_zh: format!("{}：{}", title.0, what(true)),
+        title_en: format!("{}: {}", title.1, what(false)),
+        zh: body.0,
+        en: body.1,
+    })
+}
+
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
-        "share_daily_claim" | "token_claim" => {
-            let entry = kind(event)?;
-            let (zh, en) = match p["stage"].as_str() {
-                Some("opened") => (
-                    "买家提交了反馈。请在72小时内退款或说明理由，逾期自动退款。",
-                    "A buyer reported a problem. Refund or explain within 72 hours. No reply means an automatic refund.",
-                ),
-                Some("reminder") => (
-                    "还剩不到24小时。请退款或说明理由，逾期自动退款。",
-                    "24 hours or less left. Refund or explain before the automatic refund.",
-                ),
-                Some("declined") => (
-                    "卖家不同意退款，等站长判。",
-                    "The seller disagreed. The site owner will review the claim.",
-                ),
-                Some("refund") => (
-                    "款项已退回买家钱包。",
-                    "The refund is in the buyer’s wallet.",
-                ),
-                Some("reject") => ("站长已驳回申诉。", "The site owner dismissed the claim."),
-                _ => ("申诉有更新。", "The claim was updated."),
-            };
-            Some(LocalizedCopy {
-                title_zh: entry.subject_zh.into(),
-                title_en: entry.subject_en.into(),
-                zh: zh.into(),
-                en: en.into(),
-            })
-        }
+        "share_daily_claim" | "token_claim" => claim_copy(p),
         "usage_high" => Some(crate::token_market::usage_check::copy(p)),
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
         "token_price_blocked" | "token_price_up" => {

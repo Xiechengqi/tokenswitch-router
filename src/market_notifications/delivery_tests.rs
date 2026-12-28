@@ -1950,7 +1950,7 @@ fn high_usage_has_one_purpose_and_local_links_for_each_recipient() {
             render(&notice, "https://router.example").1,
         ] {
             assert!(text.contains(destination));
-            assert!(text.contains("demo") && text.contains("30000") && text.contains("10000"));
+            assert!(text.contains("demo") && text.contains("30,000") && text.contains("10,000"));
             assert!(
                 text.contains("估算不用于计费") && text.contains("Estimates do not affect billing")
             );

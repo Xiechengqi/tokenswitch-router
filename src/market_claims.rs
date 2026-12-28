@@ -145,16 +145,29 @@ impl Market {
             "provider"
         };
         let mut data = json!({"claimId":id,"stage":stage,"role":role});
+        data["amountUnits"] = c.query_row(
+            "SELECT json_extract(facts_json,'$.amountUnits') FROM market_claim_feedback WHERE market=?1 AND claim_id=?2",
+            params![self.name(), id],
+            |r| r.get::<_, Option<String>>(0),
+        )?.into();
         let (kind, object, subject) = match self {
             Share => {
-                let (sub,name):(String,Option<String>)=c.query_row("SELECT k.subscription_id,h.subdomain FROM share_daily_claims k
-                    JOIN share_daily_subscriptions s ON s.id=k.subscription_id LEFT JOIN shares h ON h.share_id=s.share_id WHERE k.id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let (sub,name,day):(String,Option<String>,i64)=c.query_row("SELECT k.subscription_id,h.subdomain,k.day FROM share_daily_claims k
+                    JOIN share_daily_subscriptions s ON s.id=k.subscription_id LEFT JOIN shares h ON h.share_id=s.share_id WHERE k.id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 data["share"] = json!(name);
+                data["day"] = json!(day);
                 data["subscriptionId"] = json!(sub);
                 ("share_daily_claim", "share_daily", sub)
             }
             Token => {
                 data["orderId"] = json!(id);
+                data["model"] = c
+                    .query_row(
+                        "SELECT model FROM token_market_orders WHERE id=?1",
+                        params![id],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .into();
                 ("token_claim", "token_order", id.to_owned())
             }
         };
@@ -220,7 +233,11 @@ impl Market {
         }
         match action {
             Action::Decline => {
-                validate("other", reason)?;
+                if !(5..=1000).contains(&reason.trim().chars().count()) {
+                    return Err(AppError::BadRequest(
+                        "Give a reason in 5 to 1000 characters.".into(),
+                    ));
+                }
                 self.escalate(c, id, "declined", reason.trim(), ts)?;
                 self.notice(c, id, &buyer, "declined", ts)
             }
@@ -295,6 +312,11 @@ impl Market {
                 "UPDATE market_claim_feedback SET facts_json=?3 WHERE market=?1 AND claim_id=?2",
                 params![self.name(), id, facts.to_string()],
             )?;
+            // The owner was alerted when it was filed. It is the seller's turn now.
+            match self {
+                Share => share_daily::claims::hand_back(c, id, ts)?,
+                Token => token_market::review::hand_back(c, id, ts)?,
+            }
             let (buyer, _) = self.parties(c, id)?;
             if due > ts + DAY {
                 return self.start(c, id, &buyer, &seller, ts);

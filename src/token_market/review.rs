@@ -555,6 +555,11 @@ pub(crate) fn escalate(c: &Connection, id: &str, ts: i64) -> Result<()> {
 
 /// Use the same initial queue wait as the order receipt. The observation
 /// contains only independent counts, never the prompt or the buyer's key.
+/// Close the owner alert of a claim filed before sellers answered first.
+pub(crate) fn hand_back(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    billing::signal_tx(c, "token_dispute", id, json!({"orderId":id}), ts, true)
+}
+
 pub(crate) fn snapshot(c: &Connection, id: &str) -> Result<Value> {
     let (mut facts,usage)=c.query_row("SELECT o.status,o.reason,o.paid_units,o.usage_json,o.completed_ms-o.started_ms,
         a.output_ms-o.started_ms,coalesce(first.decision_json->>'waitedMs',0),x.input_count,x.output_count

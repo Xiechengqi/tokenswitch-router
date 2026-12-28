@@ -508,7 +508,12 @@ fn notify(
         kind,
         "share_daily",
         &s.id,
-        &format!("share_daily:{}:{kind}:{key}", s.id),
+        // The same event reaches both sides, and the key is unique per notice.
+        &if audience == "provider" {
+            format!("share_daily:{}:{kind}:{key}:provider", s.id)
+        } else {
+            format!("share_daily:{}:{kind}:{key}", s.id)
+        },
         payload,
         &time(ts)?,
     )

@@ -58,7 +58,7 @@ async fn ingress_long_session_timeout_then_same_history_retry_does_not_dispatch_
     assert_eq!(error["details"]["upstreamSent"], false);
     assert_eq!(f.counts(), vec![0; 6]);
     assert!(f.state.proxy.inflight_by_share().await.is_empty());
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
     for index in 0..6 {
         assert!(
             !f.state
@@ -176,7 +176,7 @@ async fn ingress_unified_compressed_body_routes_then_preserves_wire_for_backend(
     );
     assert_eq!(received.as_ref(), wire);
     assert_eq!(f.state.proxy.request_body_metrics().completed_total, 1);
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
     backend.abort();
 }
 
@@ -205,7 +205,7 @@ async fn ingress_direct_compressed_model_block_cannot_be_bypassed() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(f.counts(), vec![0; 6]);
     assert_eq!(f.state.proxy.request_body_metrics().completed_total, 1);
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
 }
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn ingress_local_capacity_errors_never_open_breakers_or_try_other_accounts
     assert_eq!(f.counts(), vec![0; 6]);
     assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
     assert!(f.state.proxy.inflight_by_share().await.is_empty());
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
 }
 
 #[tokio::test]
@@ -312,7 +312,7 @@ async fn ingress_image_and_model_block_prechecks_read_the_body_only_once() {
     // and the bounded rewrite ran, but no provider/Share request was admitted.
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(f.state.proxy.request_body_metrics().completed_total, 1);
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
     assert_eq!(f.counts(), vec![0; 6]);
     assert!(f.state.proxy.inflight_by_share().await.is_empty());
 }
