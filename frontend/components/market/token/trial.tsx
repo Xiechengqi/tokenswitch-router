@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
+import { InfoHint } from "@/components/common/info-hint";
 import { CirclePlay, RotateCcw, Square } from "lucide-react";
 import { authFetch, readAuthState } from "@/lib/auth";
 import {
@@ -28,6 +29,31 @@ export function useThirdPartyNote() {
   return useWords()(
     "请求由其他用户的设备转发，对方技术上可以看到并保留内容。平台不向卖家提供你的账号和 IP，卖家只能看到国家或地区。",
     "Requests pass through devices run by other users, who could read and keep the content. They see your country or region, but not your account or IP address.",
+  );
+}
+
+export function KeyConsent({ consent, agree, busy }: { consent: boolean; agree: (checked: boolean) => void; busy: boolean }) {
+  const w = useWords();
+  const thirdParty = useThirdPartyNote();
+  return (
+    <div className="mr-auto flex min-h-11 min-w-0 items-center gap-1">
+      <label className="flex cursor-pointer items-start gap-2 text-xs leading-5 text-slate-700">
+        <input
+          className="mt-0.5 size-4 shrink-0"
+          type="checkbox"
+          checked={consent}
+          disabled={busy}
+          onChange={(e) => agree(e.target.checked)}
+        />
+        <span>
+          {w("同意由第三方卖家处理，并从钱包扣款。", "I accept third-party processing and wallet charges.")}
+          <span className="block font-medium text-amber-800">
+            {w("请勿发送敏感信息。", "Do not send sensitive data.")}
+          </span>
+        </span>
+      </label>
+      <InfoHint label={w("第三方处理说明", "About third-party processing")}>{thirdParty}</InfoHint>
+    </div>
   );
 }
 

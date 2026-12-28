@@ -405,6 +405,32 @@ fn client_ai_notice_tracks_one_lease_and_one_confirmed_outage() {
 }
 
 #[test]
+fn quota_notice_links_to_opt_in_or_reports_the_authorized_limit() {
+    let mut notice = item(
+        "share_daily_quota_used",
+        json!({"subscriptionId":"sds_1","role":"buyer","overflowLimitUsd":0}),
+    );
+    let host = "https://router.example";
+    assert!(
+        render_email(&notice, host)
+            .2
+            .contains("daily=sds_1&adjust=overflow")
+    );
+    assert!(render(&notice, host).1.contains("adjust=overflow"));
+    notice.payload["overflowLimitUsd"] = json!(5);
+    assert!(render_email(&notice, host).2.is_ascii());
+    assert!(
+        render(&notice, host)
+            .1
+            .contains("已自动按量继续，今天最多 $5")
+    );
+    for text in [render_email(&notice, host).2, render(&notice, host).1] {
+        assert!(text.contains("up to $5 today"));
+        assert!(!text.contains("adjust=") && !text.contains("requests are being refused"));
+    }
+}
+
+#[test]
 fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
     for (kind, title) in [
         ("share_daily_quota_low", "Daily quota is running low"),

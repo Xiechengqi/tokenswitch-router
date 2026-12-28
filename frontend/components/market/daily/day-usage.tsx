@@ -6,12 +6,14 @@ import { cn, compactTokens } from "@/lib/utils";
 import { toolNames } from "../token/setup";
 import { modelName } from "../token/model-groups";
 import { choice, chosen, other, sub, useClock, useDaily, useWords } from "./common";
-import type { Subscription } from "./model";
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { money, type Subscription } from "./model";
 import { askedFor, dollars, largestRequest, modelRows, switchedText, usageNotes, type DayUsage } from "./usage";
 
 /** Mounted only while open. Each subscription refresh also refreshes the selected day. */
 export function Usage({ subscription, day }: { subscription: Subscription; day: number }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const clock = useClock();
   const [sort, setSort] = React.useState<"latest" | "expensive">("latest");
   const [attempt, retry] = React.useReducer((n: number) => n + 1, 0);
@@ -29,6 +31,12 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
         </div>
       )}
       {!data && loading && <p role="status" className="h-80 rounded-lg bg-slate-50 p-3">{w("正在加载用量…", "Loading usage…")}</p>}
+      {data?.overflowUnits && data.overflowUnits !== "0" && (
+        <a href="/token-market/?view=usage" className="flex min-h-9 flex-wrap items-center justify-between gap-2 rounded-md bg-sky-50 px-2 text-sky-900 underline-offset-2 hover:underline focus-visible:outline-offset-[-2px]">
+          <span>{t("shareMarket.overflow.usage")}</span>
+          <strong>{money(data.overflowUnits)}</strong>
+        </a>
+      )}
       {detail && detail.requests.latest.length > 0 && (
         <>
           <ul className="grid min-w-0 gap-1.5">

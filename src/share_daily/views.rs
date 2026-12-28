@@ -322,6 +322,15 @@ fn summary(
         view["buyerEmail"] = json!(s.email);
     } else {
         view["everUsed"] = json!(usage::ever_used(c, s)?);
+        if s.can_continue(ts) {
+            view["overflow"] = crate::token_market::overflow::view(
+                c,
+                &s.buyer,
+                &s.id,
+                s.overflow_key.as_deref(),
+                ts,
+            )?;
+        }
         view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
         if !s.trial {
             view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));

@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Request},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -53,6 +53,13 @@ pub(super) struct Buyer {
     /// upload, and before any new attempt made on behalf of this request.
     key_hash: Option<String>,
     session: Option<AuthSession>,
+    overflow: Option<crate::share_daily::usage::Overflow>,
+}
+
+impl Dispatch {
+    pub(crate) fn from_subscription(&self) -> bool {
+        self.principal.overflow.is_some()
+    }
 }
 
 fn principal(
@@ -95,6 +102,9 @@ fn principal(
     if !current {
         return Ok(Err(KeyError::Invalid));
     }
+    if overflow::subscription(c, &key)?.is_some() {
+        return Ok(Err(KeyError::Invalid));
+    }
     // A pre-0180 digest cannot be displayed until its owner next uses the
     // original Key. Never disrupt an otherwise valid call on a storage error.
     if legacy && vault.save(c, &uid, &key, raw).is_err() {
@@ -106,10 +116,14 @@ fn principal(
         key,
         key_hash: Some(digest.to_owned()),
         session: None,
+        overflow: None,
     }))
 }
 
 pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
+    if let Some(grant) = &b.overflow {
+        return grant.verify(c, ts);
+    }
     if let Some(s) = &b.session {
         return auth::require_live_session_tx(c, s, &time(ts)?);
     }
@@ -262,17 +276,7 @@ async fn api(
             "unsupported Token Market endpoint".into(),
         ));
     }
-    let endpoint = request::Endpoint::from_uri(
-        if parts.uri.path().starts_with("/v1beta/") {
-            parts.uri.path()
-        } else {
-            path
-        },
-        parts.uri.query(),
-    )?;
-    if parts.headers.contains_key(header::CONTENT_ENCODING) {
-        return Err(invalid("compressed inputs are not supported"));
-    }
+    let endpoint = purchase_endpoint(&parts.uri, &parts.headers)?;
     let raw = tokio::time::timeout(
         Duration::from_secs(30),
         axum::body::to_bytes(body, max_input(state)),
@@ -281,6 +285,43 @@ async fn api(
     .map_err(|_| invalid("input timeout"))?
     .map_err(|_| too_large(state))?;
     execute(state, b, peer, origin, &parts.headers, raw, None, endpoint).await
+}
+
+fn purchase_endpoint(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<request::Endpoint> {
+    let path = uri.path();
+    let path = path
+        .strip_prefix("/v1")
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(path);
+    let endpoint = request::Endpoint::from_uri(path, uri.query())?;
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        return Err(invalid("compressed inputs are not supported"));
+    }
+    Ok(endpoint)
+}
+
+/// Only a verified Share subscription can supply a grant. As on the public
+/// market endpoint, execute builds the seller request from parsed input.
+pub(crate) async fn continue_share(
+    state: &ServerState,
+    grant: crate::share_daily::usage::Overflow,
+    peer: SocketAddr,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    raw: Bytes,
+) -> Result<Response> {
+    state.store.check_non_market_email(&grant.email)?;
+    let endpoint = purchase_endpoint(uri, headers)?;
+    let origin = crate::client_meta::extract_client_metadata(headers, peer);
+    let buyer = Buyer {
+        uid: grant.buyer.clone(),
+        email: grant.email.clone(),
+        key: grant.key.clone(),
+        key_hash: None,
+        session: None,
+        overflow: Some(grant),
+    };
+    execute(state, buyer, peer, origin, headers, raw, None, endpoint).await
 }
 
 pub(super) async fn preview(
@@ -298,6 +339,7 @@ pub(super) async fn preview(
         key: "web".into(),
         key_hash: None,
         session: Some(session),
+        overflow: None,
     };
     let origin = crate::client_meta::extract_client_metadata(&h, peer);
     let scope = supplier.map(keys::Scope::supplier);
@@ -1001,7 +1043,7 @@ async fn forward(
             .map_err(|_| inactive())?;
         let r = tokio::select! {
             biased;
-            response=crate::proxy::proxy_handler(State(state.clone()),ConnectInfo(peer),request)=>response,
+            response=crate::proxy::forward_market(state.clone(),peer,request)=>response,
             reason=stop(&state.store,&guard.token,&a.order,deadline)=>{
                 finish(&state.store,&a,Effect::Neutral,Outcome::Interrupted(reason),reason,None).await?;
                 return Err(inactive())

@@ -7,6 +7,88 @@ use serde::Deserialize;
 
 const DAY_WINDOW: &str = "Day:";
 
+/// Authenticated Share access can only authorize this Key, on this UTC day
+/// and at this quota. A Client refusal can precede the next snapshot.
+#[derive(Clone)]
+pub(crate) struct Overflow {
+    pub buyer: String,
+    pub email: String,
+    pub key: String,
+    pub exhausted: bool,
+    pub reset_ms: i64,
+    sub: String,
+    share: String,
+    quota: i64,
+}
+
+impl Overflow {
+    pub(crate) fn verify(&self, c: &Connection, ts: i64) -> Result<()> {
+        let s = sub(c, &self.sub)?;
+        if ts < self.reset_ms - DAY_MS
+            || ts >= self.reset_ms
+            || !s.can_continue(ts)
+            || s.share != self.share
+            || s.current != self.quota
+            || s.buyer != self.buyer
+            || s.email != self.email
+            || s.overflow_key.as_ref() != Some(&self.key)
+            || !crate::token_market::overflow::live(
+                c,
+                &self.buyer,
+                &self.sub,
+                &self.key,
+                &self.email,
+            )?
+        {
+            return Err(AppError::Unauthorized("Share continuation expired".into()));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn overflow_tx(
+    c: &Connection,
+    share: &str,
+    buyer: &str,
+    email: &str,
+    ts: i64,
+) -> Result<Option<Overflow>> {
+    let Some(s) = c
+        .query_row(
+            &format!(
+                "SELECT {SUB} FROM share_daily_subscriptions
+        WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status='active'
+        AND overflow_key_id IS NOT NULL AND buyer_email=?3"
+            ),
+            params![buyer, share, email],
+            sub_row,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if !s.can_continue(ts) {
+        return Ok(None);
+    }
+    let Some(key) = s.overflow_key else {
+        return Ok(None);
+    };
+    if !crate::token_market::overflow::live(c, buyer, &s.id, &key, email)? {
+        return Ok(None);
+    }
+    let day = day_of(ts);
+    Ok(Some(Overflow {
+        exhausted: on(c, &s.id, day)?.is_some_and(|(used, _)| used >= quota_picos(s.current)),
+        reset_ms: (day + 1) * DAY_MS,
+        buyer: s.buyer,
+        email: s.email,
+        key,
+        sub: s.id,
+        share: s.share,
+        quota: s.current,
+    }))
+}
+
 /// The figure for one day, and whether it is final.
 pub(super) fn on(c: &Connection, sub: &str, day: i64) -> Result<Option<(i128, bool)>> {
     let row: Option<(String, bool)> = c
@@ -140,6 +222,19 @@ fn quota_notice_tx(
     } else {
         return Ok(());
     };
+    let mut detail = json!({
+        "day": day,
+        "dailyUsd": s.current,
+        "usedPicos": used.to_string(),
+        "resetsAtMs": (day + 1) * DAY_MS,
+    });
+    if s.can_continue(ts) {
+        let overflow =
+            crate::token_market::overflow::view(c, &s.buyer, &s.id, s.overflow_key.as_deref(), ts)?;
+        if !overflow.is_null() {
+            detail["overflowLimitUsd"] = json!(overflow["limitUsd"].as_i64().unwrap_or(0));
+        }
+    }
     notify(
         c,
         "buyer",
@@ -147,12 +242,7 @@ fn quota_notice_tx(
         kind,
         &s,
         &format!("{day}:{}", s.current),
-        json!({
-            "day": day,
-            "dailyUsd": s.current,
-            "usedPicos": used.to_string(),
-            "resetsAtMs": (day + 1) * DAY_MS,
-        }),
+        detail,
         ts,
     )
 }

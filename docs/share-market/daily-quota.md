@@ -101,9 +101,18 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - 游客可直接看商品和拼团。点购买、整租、试用或参团后，登录成功只恢复一次对应的确认框。打开链接不会付款、冻结余额或开始试用。
 - 价格在浏览器里按同样的整数公式预览，下单以 `quotes` 返回的金额为准。
 - 挂售时中文填 0.01 到 10 折，英文填官方价的 0.1% 到 100%，步长均为官方价的千分之一。中文填 `0.28`，切到英文会显示 `2.8`，保存的 `rateMilli` 仍为 28。买家看到“0.28 折”或“97.2% off”。
-- 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。买家每日额度到 80%/100% 的通知会额外带 `adjust=1`，只预填调整额度弹窗，不会自动付款；详见 [../market/share-daily-quota-notifications.md](../market/share-daily-quota-notifications.md)。
+- 通知和邮件按 `payload.role` 打开卖家的挂售页或买家的对应订阅（`?view=mine&daily=<id>`）。未开通按量继续时，买家每日额度到 80%/100% 的通知会额外带 `adjust=1`，只预填调整额度弹窗，不会自动付款；详见 [../market/share-daily-quota-notifications.md](../market/share-daily-quota-notifications.md)。
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
+
+### 今天的额度用完后
+
+每份生效中的付费按日订阅默认停止。Token 市场开放时，买家可选「按量继续」，每日上限默认 $5，可选 $5、$10、$20 或自填正整数美元。按 Token 市场当时的价格从余额扣，与包月折扣无关。试用和整租不提供此选项。按量支出不进入续订预测。
+
+- `PUT /v1/share-daily/me/subscriptions/:id/overflow` 接收 `limitUsd`、`revision` 和首次开通的 `acceptPaidThirdParty`。使用与创建 Token Key 相同的登录、来源和第三方处理授权检查。在同一事务内创建不限模型和货源的专用日限额 Key，订阅只保存 ID。原地址和原密钥不变。改上限更新原 Key，传 `null` 关闭并撤销。专用 Key 不可查看原文、换新或单独使用。在 Token「API Key」页撤销也会关闭，订阅结束自动撤销。
+- Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。统一网关先尝试其余可用 Share。仅额度用完触发，中断和其他错误不会触发。扩容后有余量或 UTC 0 点重置即恢复使用 Share。
+- 每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原始请求的模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。模型未售、资金或上限不足、图片、WebSocket 和 `count_tokens` 等不支持的请求仍返回 403 `value_quota_exhausted` 并说明原因。
+- 上限按 UTC 结算日累计，准入计入在途预留，结算也限制实扣。当日撤销后重新开通，已花金额和在途订单仍计入。「花在哪了」按日单列钱包实扣，链接到 Token「我的用量」。Token 订单不增加 Share 用量，也不作为 Share 健康、中断或退款证据。
 
 ### 每日用量
 

@@ -110,6 +110,8 @@ export default {
  "lease.usage": "Add a Provider and create a Share. Use the Share address {host} in your CLI.",
  "market.day": "day",
  "market.month": "month",
+ "market.overflowKey.hint": "This key pays for requests after the subscription quota runs out. Revoking it turns off automatic pay-as-you-go.",
+ "market.overflowKey.link": "Pay-as-you-go after the daily quota · Open the subscription",
  "market.tab.audit": "Audit",
  "market.tab.manage": "Manage",
  "market.tab.catalog": "Shop",

@@ -329,14 +329,26 @@ fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Resu
 
 pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64) -> Result<()> {
     let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,
-        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result FROM token_market_orders o
+        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result,o.key_id FROM token_market_orders o
         LEFT JOIN token_market_attempts a ON a.id=o.attempt_id AND a.order_id=o.id WHERE o.id=?1",
         params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<String>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<String>>(5)?,
             r.get::<_,Option<i64>>(6)?,r.get::<_,String>(7)?,r.get::<_,i64>(8)?,
-            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?)))?;
-    let (buyer, hold, raw_terms, seller, dispatched, attempt, seq, phase, deadline, share, result) =
-        row;
+            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,String>(11)?)))?;
+    let (
+        buyer,
+        hold,
+        raw_terms,
+        seller,
+        dispatched,
+        attempt,
+        seq,
+        phase,
+        deadline,
+        share,
+        result,
+        key,
+    ) = row;
     if seq.is_some() {
         return Ok(());
     }
@@ -405,7 +417,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
     let max = wallet::wallet_snapshot_tx(c, &buyer)?
         .available_units
         .saturating_add(MINIMUM);
-    let paid = due.min(max);
+    let paid = due.min(max).min(overflow::ceiling_tx(c, &key, now)?);
     if paid < due {
         after = before
     }

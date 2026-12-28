@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { canExpand, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, overflowHalt, overflowLimit, overflowPrices, parallel, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, replacements, selectedFamily, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -31,6 +31,27 @@ test("prices match the ledger to the unit", () => {
   assert.equal(used(null), 0);
 });
 
+
+test("pay-as-you-go accepts whole dollars up to the Token key ceiling", () => {
+  for (const amount of [1, 5, 10, 20, 37, 10_000_000]) assert.equal(overflowLimit(String(amount)), amount);
+  for (const value of ["", "0", "-1", "5.1", "1e2", "10000001"]) assert.equal(overflowLimit(value), null);
+});
+
+test("the card never says it is paying when the next request would be refused", () => {
+  const offer = (model: string, over = {}) => ({ model, price: {}, available: 1, busy: 0, ...over });
+  const on = { revision: 1, limitUsd: 5 };
+  assert.deepEqual(unsoldModels(["a", "b"], undefined), []);
+  assert.deepEqual(unsoldModels(["a", "b", "c"], [offer("a"), offer("b", { available: 0 }), offer("c", { available: 0, busy: 1 })]), ["b"]);
+  assert.deepEqual(unsoldModels(["a"], [offer("a", { price: null })]), ["a"]);
+  const priced = [{ ...offer("a"), coefficientPpm: 200_000 }, { ...offer("a"), coefficientPpm: 100_000 }, { ...offer("a", { available: 0 }), coefficientPpm: 1 }];
+  assert.deepEqual(overflowPrices(["a", "b"], priced), [{ model: "a", ppm: 100_000 }]);
+  assert.equal(overflowHalt({ revision: 0, outOfBalance: true }, ["a"], ["a"]), null);
+  assert.equal(overflowHalt(on, ["a", "b"], ["b"]), null);
+  assert.equal(overflowHalt(on, [], []), null);
+  assert.equal(overflowHalt(on, ["b"], ["b"]), "unsold");
+  assert.equal(overflowHalt({ ...on, outOfBalance: true }, ["b"], ["b"]), "balance");
+  assert.equal(overflowHalt({ ...on, exhausted: true, outOfBalance: true }, ["b"], []), "limit");
+});
 
 test("daily quota thresholds are exact integers", () => {
   const quota = 30n * 1_000_000_000_000n;

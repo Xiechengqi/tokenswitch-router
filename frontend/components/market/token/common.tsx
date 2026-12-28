@@ -163,6 +163,7 @@ export type KeyRules = {
   expiresMs: number | null;
 };
 export type KeyInfo = Omit<KeyRules, "limitUnits"> & {
+  subscriptionId?: string | null;
   id: string;
   suffix: string;
   createdMs: number;

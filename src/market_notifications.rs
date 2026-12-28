@@ -1131,9 +1131,37 @@ pub(crate) struct LocalizedCopy {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "share_daily_quota_low" | "share_daily_quota_used" => {
+            let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
+            let used = event == "share_daily_quota_used";
+            let entry = kind(event)?;
+            Some(LocalizedCopy {
+                title_zh: entry.subject_zh.into(),
+                title_en: entry.subject_en.into(),
+                zh: if used {
+                    format!("已自动按量继续，今天最多 ${limit}。")
+                } else {
+                    format!("额度用完后将自动按量继续，今天最多 ${limit}。")
+                },
+                en: if used {
+                    format!("Pay-as-you-go started automatically, up to ${limit} today.")
+                } else {
+                    format!(
+                        "When your quota runs out, pay-as-you-go will start automatically, up to ${limit} today."
+                    )
+                },
+            })
+        }
         "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
         _ => renewal::copy(event, p),
     }
+}
+
+fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
+    if item.event_kind != "share_daily_quota_used" || item.payload["overflowLimitUsd"] != 0 {
+        return None;
+    }
+    Some(format!("{}adjust=overflow", link.strip_suffix("adjust=1")?))
 }
 
 fn bilingual(item: &Claimed) -> Option<(String, String)> {
@@ -1339,6 +1367,13 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         let name = item.payload["share"].as_str().unwrap_or("Share");
         let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
         let used = item.event_kind == "share_daily_quota_used";
+        let link = format!(
+            "{}/share-market/?view=mine&daily={id}&adjust=1",
+            dashboard.trim_end_matches('/')
+        );
+        let extra = overflow_link(item, &link)
+            .map(|url| format!("\n\n以后自动按量继续 / Set up automatic pay-as-you-go\n{url}"))
+            .unwrap_or_default();
         let zh = if used {
             "今日额度已用完，新请求会被拒绝直到重置。打开订阅可加额度，付款确认后马上生效。"
         } else {
@@ -1355,8 +1390,7 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
                 "{name} · {zh}
 {name} · {en}
 
-{}/share-market/?view=mine&daily={id}&adjust=1",
-                dashboard.trim_end_matches('/')
+{link}{extra}",
             ),
         );
     }

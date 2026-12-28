@@ -273,12 +273,13 @@ struct Sub {
     revision: i64,
     created: i64,
     whole: bool,
+    overflow_key: Option<String>,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
     entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
-    exit_notice_ms,end_reason,revision,created_ms,whole";
+    exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -308,6 +309,7 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         revision: r.get(23)?,
         created: r.get(24)?,
         whole: r.get(25)?,
+        overflow_key: r.get(26)?,
     })
 }
 
@@ -322,6 +324,16 @@ fn sub(c: &Connection, id: &str) -> Result<Sub> {
 }
 
 impl Sub {
+    fn can_continue(&self, ts: i64) -> bool {
+        !self.trial
+            && !self.whole
+            && self.status == "active"
+            && self.current > 0
+            && self
+                .first_day
+                .is_some_and(|d| (d..d + PERIOD_DAYS).contains(&day_of(ts)))
+    }
+
     /// The first day this period no longer covers.
     fn period_end(&self) -> Option<i64> {
         self.first_day.map(|day| day + PERIOD_DAYS)

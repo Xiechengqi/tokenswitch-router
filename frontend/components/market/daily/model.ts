@@ -103,8 +103,10 @@ export type RenewalSummary = {
   pausedUnits?: string;
   shortfallUnits: string;
 };
+type Overflow = { revision: number; limitUsd?: number; spentUnits?: string; exhausted?: boolean; outOfBalance?: boolean };
 export type Subscription = Offered & {
   id: string;
+  overflow?: Overflow | null;
   everUsed?: boolean;
   sampleModel?: string | null;
   kind: "trial" | "paid";
@@ -317,7 +319,33 @@ export const used = (picos: string | null | undefined) => Number(BigInt(picos ??
 
 const PICOS_PER_USD = 1_000_000_000_000n;
 export type DailyQuotaState = "normal" | "low" | "exhausted";
-/** Today's integer quota position. 80% is a warning; at 100% requests are refused. */
+export function overflowLimit(value: string) {
+  return /^[1-9]\d{0,7}$/.test(value) && Number(value) <= 10_000_000 ? Number(value) : null;
+}
+
+type Sold = { model: string; price: unknown; available: number; busy: number };
+/** Models of a Share that no Token Market supplier serves now. Unknown until the catalog is read. */
+export function unsoldModels(models: string[], sold: Sold[] | undefined) {
+  return sold ? models.filter((name) => !sold.some((m) => m.model === name && m.price && (m.available || m.busy))) : [];
+}
+
+/** The cheapest price of each model that a supplier serves now, for the models of a Share. */
+export function overflowPrices(models: string[], sold: (Sold & { coefficientPpm: number })[] = []) {
+  return models.flatMap((model) => {
+    const open = sold.filter((m) => m.model === model && m.price && (m.available || m.busy)).map((m) => m.coefficientPpm);
+    return open.length ? [{ model, ppm: Math.min(...open) }] : [];
+  });
+}
+
+/** Why pay-as-you-go would refuse the next request, or null when it would pay. */
+export function overflowHalt(overflow: Overflow | null | undefined, models: string[], unsold: string[]) {
+  if (!overflow?.limitUsd) return null;
+  if (overflow.exhausted) return "limit" as const;
+  if (overflow.outOfBalance) return "balance" as const;
+  return models.length && unsold.length === models.length ? ("unsold" as const) : null;
+}
+
+/** Today's integer quota position, independent of optional Token purchases. */
 export function dailyQuotaState(usedPicos: string | null | undefined, quotaUsd: number): DailyQuotaState {
   if (!Number.isSafeInteger(quotaUsd) || quotaUsd <= 0) return "normal";
   let spent = 0n;

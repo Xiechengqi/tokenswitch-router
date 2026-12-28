@@ -10,6 +10,9 @@ test("the guide follows what the buyer already has", () => {
   // Money first is fine: that step is ticked and the key is still next.
   assert.deepEqual(firstCall([], false), { done: ["funds"], current: "key", key: undefined });
   assert.equal(firstCall([key()], true)?.current, "funds");
+  const managed = key({ subscriptionId: "sub", lastUsedMs: 1 });
+  assert.equal(firstCall([managed], false)?.current, "key");
+  assert.equal(firstCall([managed, key({ id: "own" })], false)?.key?.id, "own");
   const ready = firstCall([key()], false);
   assert.deepEqual([ready?.done, ready?.current, ready?.key?.id], [["key", "funds"], "connect", "k"]);
 });

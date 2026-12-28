@@ -37,6 +37,9 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
     if matches!(s.status.as_str(), "closing" | "ended") {
         return Ok(());
     }
+    if let Some(key) = &s.overflow_key {
+        crate::token_market::overflow::revoke_tx(c, &s.buyer, key, ts)?;
+    }
     c.execute(
         "UPDATE share_daily_subscriptions SET status='closing',end_reason=?2,renewal_deadline_ms=NULL,
          revision=revision+1,updated_ms=?3 WHERE id=?1",

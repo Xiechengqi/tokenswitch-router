@@ -179,6 +179,7 @@ fn feed_tx(
     items.truncate(PAGE_SIZE);
     for item in &mut items {
         if (item.payload.get("shortfallUnits").is_some()
+            || item.payload.get("overflowLimitUsd").is_some()
             || matches!(
                 item.event_kind.as_str(),
                 "market_sold" | "seller_income_week"

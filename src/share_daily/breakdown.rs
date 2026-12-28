@@ -245,7 +245,10 @@ impl Day {
         } else {
             0
         };
+        let day = day_of(self.start);
+        let spent = crate::token_market::overflow::spent_tx(c, &self.sub.id, day, Some(day + 1))?;
         Ok(json!({
+            "overflowUnits": spent.to_string(),
             "expired": false, "usedPicos": self.used.to_string(),
             "otherPicos": other.to_string(),
             "models": models, "requests": {"latest": requests(latest), "expensive": requests(expensive)}

@@ -1,4 +1,5 @@
 mod client_connection;
+mod overflow;
 mod responses_ws;
 
 #[derive(Clone)]
@@ -3383,7 +3384,7 @@ async fn user_model_proxy_handler_inner(
             traffic_start(Some(&resolution)),
         )
     });
-    let execution = execute_resolved_model_route(
+    let mut execution = execute_resolved_model_route(
         &state,
         peer,
         parts,
@@ -3393,6 +3394,7 @@ async fn user_model_proxy_handler_inner(
         &requested_model,
     )
     .await;
+    execution.response = Box::pin(overflow::finish(&state, peer, execution.response)).await;
     if let Some(sequence) = observation_sequence {
         state.store.record_user_model_route_observation(
             &resolution,
@@ -3751,6 +3753,7 @@ async fn execute_resolved_model_route(
     let mut deferred = vec![false; candidates.len()];
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
+    let mut pending = None;
     let mut model_blocked = false;
     let mut runtime_unavailable = false;
     let mut continued_search = false;
@@ -3949,6 +3952,13 @@ async fn execute_resolved_model_route(
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = started.elapsed().as_millis() as u64;
+        if response.extensions().get::<overflow::Pending>().is_some() {
+            trace.push(attempt);
+            drop(guard);
+            pending.get_or_insert(response);
+            continued_search |= !queue.is_empty();
+            continue;
+        }
         let request_rejected = did_forward
             && (response
                 .extensions()
@@ -4008,7 +4018,7 @@ async fn execute_resolved_model_route(
                 target_share_id,
             );
         }
-        if failoverable && !queue.is_empty() {
+        if failoverable && (!queue.is_empty() || pending.is_some()) {
             if did_forward {
                 failover_started.get_or_insert_with(Instant::now);
             }
@@ -4024,60 +4034,61 @@ async fn execute_resolved_model_route(
             continued_search,
         };
     }
-    let (response, target_share_id, position) =
-        if let Some((response, target, position)) = last_response {
-            (response, Some(target), Some(position))
-        } else if let Some((target, cooldown)) = trace
-            .iter()
-            .filter(|a| a.outcome == "breaker_open")
-            .filter_map(|a| {
-                state
-                    .store
-                    .route_breakers
-                    .scoped_cooldown(&resolution.route_id, &target_scope, &a.target_share_id)
-                    .map(|c| (&a.target_share_id, c))
-            })
-            .min_by_key(|(_, c)| c.remaining_secs)
-        {
-            let retry = cooldown.remaining_secs.max(1);
-            let mut response = unified_api_error_response(
+    let (response, target_share_id, position) = if let Some(response) = pending {
+        (response, None, None)
+    } else if let Some((response, target, position)) = last_response {
+        (response, Some(target), Some(position))
+    } else if let Some((target, cooldown)) = trace
+        .iter()
+        .filter(|a| a.outcome == "breaker_open")
+        .filter_map(|a| {
+            state
+                .store
+                .route_breakers
+                .scoped_cooldown(&resolution.route_id, &target_scope, &a.target_share_id)
+                .map(|c| (&a.target_share_id, c))
+        })
+        .min_by_key(|(_, c)| c.remaining_secs)
+    {
+        let retry = cooldown.remaining_secs.max(1);
+        let mut response = unified_api_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "user_model_route_target_unavailable",
+            &format!(
+                "Gateway {} cooldown ({}). Retry in {retry}s.",
+                cooldown.scope, cooldown.reason
+            ),
+            serde_json::json!({
+                "targetShareId": target,
+                "reason": "breaker_open",
+                "scope": cooldown.scope,
+                "cause": cooldown.reason,
+                "window": cooldown.window,
+                "retryAfterSeconds": retry,
+            }),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+        (response, None, None)
+    } else if !runtime_unavailable && model_blocked {
+        (
+            requested_model_blocked_response(app_type, requested_model),
+            None,
+            None,
+        )
+    } else {
+        (
+            unified_api_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "user_model_route_target_unavailable",
-                &format!(
-                    "Gateway {} cooldown ({}). Retry in {retry}s.",
-                    cooldown.scope, cooldown.reason
-                ),
-                serde_json::json!({
-                    "targetShareId": target,
-                    "reason": "breaker_open",
-                    "scope": cooldown.scope,
-                    "cause": cooldown.reason,
-                    "window": cooldown.window,
-                    "retryAfterSeconds": retry,
-                }),
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(retry));
-            (response, None, None)
-        } else if !runtime_unavailable && model_blocked {
-            (
-                requested_model_blocked_response(app_type, requested_model),
-                None,
-                None,
-            )
-        } else {
-            (
-                unified_api_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "user_model_route_target_unavailable",
-                    "configured target Share is offline or reconnecting",
-                    serde_json::json!({ "targetShareId": resolution.target_share_id }),
-                ),
-                None,
-                None,
-            )
-        };
+                "configured target Share is offline or reconnecting",
+                serde_json::json!({ "targetShareId": resolution.target_share_id }),
+            ),
+            None,
+            None,
+        )
+    };
     ResolvedModelRouteExecution {
         response,
         attempts: trace,
@@ -4859,6 +4870,12 @@ pub(crate) fn with_unified_api_cors(mut response: Response) -> Response {
             "x-request-id, x-tokenswitch-request-id, x-tokenswitch-ingress-request-id, x-tokenswitch-error-code, x-tokenswitch-error-scope, x-share-router-error, retry-after",
         ),
     );
+    if response.headers().contains_key("x-tokenswitch-billing") {
+        response.headers_mut().append(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("x-tokenswitch-billing, x-tokenswitch-order-id"),
+        );
+    }
     response
 }
 
@@ -4945,6 +4962,18 @@ pub async fn proxy_handler(
     if responses_ws::requested(&req) {
         return context.finish(responses_ws::upgrade(state, peer, req, false).await);
     }
+    let response = proxy_handler_inner(state.clone(), peer, req).await;
+    context.finish(Box::pin(overflow::finish(&state, peer, response)).await)
+}
+
+/// A Token order already has a dispatch. It must never re-enter the WebSocket
+/// upgrade or the outer handler that can start a new order.
+pub(crate) async fn forward_market(
+    state: ServerState,
+    peer: SocketAddr,
+    mut req: Request,
+) -> Response {
+    let context = BodyContext::attach(&mut req, peer);
     context.finish(proxy_handler_inner(state, peer, req).await)
 }
 
@@ -5694,6 +5723,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // Only the in-process order allocator can construct this extension.
     // Never accept an HTTP header as a replacement for buyer authorization.
     let market = parts.extensions.get::<crate::token_market::Dispatch>();
+    let mut allow_overflow = false;
     if let Some(d) = market {
         if skips_share_edge_auth
             || route.is_free_share
@@ -5828,6 +5858,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             }
             match access {
                 Ok((true, _)) => {
+                    allow_overflow = !user_token.starts_with(diagnostic::PREFIX)
+                        && !is_dashboard_test
+                        && !is_internal_share_router_path
+                        && (model_route_dispatch.is_none() || verified.is_some())
+                        && is_llm_inference_request(&method, &path);
                     api_user_email = Some(principal.email.clone());
                     api_user_id = Some(principal.user_id.clone());
                 }
@@ -6067,6 +6102,43 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         }
         body = Body::from(body_bytes);
     }
+    let continuation = if allow_overflow
+        && let (Some(share), Some(buyer), Some(email)) = (
+            route.share_id(),
+            api_user_id.as_deref(),
+            api_user_email.as_deref(),
+        ) {
+        let c = state.store.conn.lock().await;
+        crate::share_daily::usage::overflow_tx(
+            &c,
+            share,
+            buyer,
+            email,
+            Utc::now().timestamp_millis(),
+        )
+        .unwrap_or_else(|e| {
+            warn!(error=%e, "Share continuation unavailable");
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(grant) = continuation.as_ref().filter(|g| g.exhausted) {
+        let raw = match read_proxy_request_body(
+            &state,
+            &body_context,
+            &parts.headers,
+            body,
+            &path,
+            "direct",
+        )
+        .await
+        {
+            Ok(raw) => raw,
+            Err(error) => return body_context.error_response(&error, false),
+        };
+        return overflow::defer(grant.clone(), &parts, raw);
+    }
     if route.is_share()
         && method == axum::http::Method::POST
         && is_image_generation_submit_path(&path)
@@ -6108,7 +6180,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 Err(error) => return body_context.error_response(&error, false),
             };
             drop(decoded);
-            return handle_image_generation_stream_submit(
+            let response = handle_image_generation_stream_submit(
                 &state,
                 &route,
                 route_inflight_guard,
@@ -6122,6 +6194,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 display_agent,
             )
             .await;
+            if let Some(grant) = continuation
+                && overflow::refused(response.status(), response.headers())
+            {
+                return overflow::defer(grant, &parts, Bytes::new());
+            }
+            return response;
         }
         body = Body::from(body_bytes);
     }
@@ -6548,6 +6626,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         .as_ref()
         .map(|id| RecentTrafficGuard::new(state.recent_traffic.clone(), id.clone()));
     let mut share_llm_metrics_guard = if route.is_share()
+        && !market.is_some_and(crate::token_market::Dispatch::from_subscription)
         && !is_share_router_probe
         && !skips_share_edge_auth
         && is_allowed_direct_share_api_path(&path)
@@ -6658,6 +6737,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         d.sent.store(true, Ordering::Relaxed);
     }
     body_context.stage("tunnel_send", live_request_id.as_deref());
+    let continuation = continuation.map(|grant| (grant, body.clone()));
     let upstream = match send_proxy_upstream_request(
         builder.body(compressed.unwrap_or(body)),
         header_timeout,
@@ -6782,6 +6862,17 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         route.observe_tunnel_encoding(&response_headers);
     }
     response_headers.remove(TUNNEL_BODY_HEADER);
+    if let Some((grant, raw)) = continuation
+        && overflow::refused(upstream_status, &response_headers)
+    {
+        if let Some(guard) = &mut share_llm_metrics_guard {
+            guard.response_headers(upstream_status, &response_headers);
+        }
+        if let Some(guard) = &mut recent_traffic_guard {
+            guard.set_status(upstream_status);
+        }
+        return overflow::defer(grant, &parts, raw);
+    }
     let limit = response_headers
         .remove(crate::route_breaker::claude::HEADER)
         .filter(|_| route.is_share() && upstream_status == StatusCode::TOO_MANY_REQUESTS)
@@ -9208,6 +9299,7 @@ fn copy_upstream_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
     let connection_listed_headers = connection_listed_header_names(source);
     for (name, value) in source {
         if name == web_capacity::HEADER
+            || name == "x-tokenswitch-billing"
             || name == header::SET_COOKIE
             || is_hop_by_hop_header(name.as_str())
             || is_internal_upstream_response_header(name.as_str())

@@ -4,13 +4,13 @@ import { modelName } from "../token/model-groups";
 import type { Call } from "./connection";
 import type { Words } from "./model";
 
-/** All amounts, including the model and request rows, are decimal pico-USD. */
+/** Share usage is in pico-USD. Token Market charges use wallet units. */
 type Cost = { model: string; amount: string | null };
 type Tokens = { input: number; cached: number; output: number };
 type Switched = { requests: number; extra: string | null; names: string[] };
 type Model = Cost & { requests: number; switched?: Switched };
 type Request = Cost & Tokens & Pick<Call, "atMs" | "tool" | "status"> & { requested?: string };
-export type DayUsage = { usedPicos: string } & ({ expired: true } | {
+export type DayUsage = { usedPicos: string; overflowUnits?: string } & ({ expired: true } | {
   expired: false;
   otherPicos: string;
   models: (Model & Tokens)[];

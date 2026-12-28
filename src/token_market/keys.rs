@@ -243,6 +243,9 @@ pub(super) fn usable_tx(c: &Connection, id: &str, now: i64) -> Result<Rules> {
 
 /// Charges settled in the current period, without refunds.
 pub(super) fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
+    if let Some(sub) = overflow::subscription(c, id)? {
+        return overflow::spent_tx(c, &sub, since, None);
+    }
     Ok(c.query_row(
         "SELECT coalesce(sum(gross),0) FROM token_market_daily
         WHERE audience='key' AND subject=?1 AND settlement_day>=?2",
@@ -254,6 +257,9 @@ pub(super) fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
 // A replacement reservation takes the place of its own order only. All
 // other in-flight orders still count, including across a UTC reset.
 fn held_tx(c: &Connection, buyer: &str, id: &str, replacing: Option<&str>) -> Result<i64> {
+    if let Some(sub) = overflow::subscription(c, id)? {
+        return overflow::held_tx(c, &sub, buyer, replacing);
+    }
     Ok(c.query_row(
         "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders
         WHERE buyer=?1 AND key_id=?2 AND settlement_seq IS NULL AND id IS NOT ?3",
@@ -334,6 +340,7 @@ pub(super) async fn reveal(
     let key = atomic(&c, |c| {
         let ts = now();
         auth::require_live_session_tx(c, &u, &time(ts)?)?;
+        overflow::require_personal(c, &id)?;
         state
             .store
             .token_market_keys
@@ -367,6 +374,7 @@ pub(super) fn rows(c: &Connection, buyer: &str, now: i64) -> Result<Vec<Value>> 
             let r = &key.rules;
             let (since, until) = r.limit_period.window(now);
             let spent = spent_tx(c, &id, since)?;
+            let subscription = overflow::subscription(c, &id)?;
             let state = if !current {
                 "invalid"
             } else if r.expires_ms.is_some_and(|at| at <= now) {
@@ -383,7 +391,7 @@ pub(super) fn rows(c: &Connection, buyer: &str, now: i64) -> Result<Vec<Value>> 
             };
             Ok(
                 json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
-                "label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
+                "subscriptionId":subscription,"label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
                 "limitPeriod":r.limit_period,"expiresMs":r.expires_ms,"paused":key.paused,"revision":key.revision,
                 "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.to_string(),
                 "monthUnits":spent_tx(c,&id,month(now,0))?.to_string(),
@@ -410,9 +418,7 @@ pub(super) async fn create(
     Json(new): Json<NewKey>,
 ) -> Result<Json<Value>> {
     let u = auth::write_session(&state, &h).await?;
-    if !new.accept_paid_third_party {
-        return Err(invalid("paid third-party processing consent required"));
-    }
+    require_consent(new.accept_paid_third_party)?;
     let c = state.store.conn.lock().await;
     let ts = now();
     let (id, key) = atomic(&c, |c| {
@@ -420,6 +426,13 @@ pub(super) async fn create(
         create_tx(c, &state.store.token_market_keys, &u.user_id, new.rules, ts)
     })?;
     Ok(Json(json!({"id":id,"key":key})))
+}
+
+pub(super) fn require_consent(accepted: bool) -> Result<()> {
+    if !accepted {
+        return Err(invalid("paid third-party processing consent required"));
+    }
+    Ok(())
 }
 
 pub(super) fn create_tx(
@@ -488,6 +501,7 @@ pub(super) async fn update(
     let ts = now();
     atomic(&c, |c| {
         auth::require_live_session_tx(c, &u, &time(ts)?)?;
+        overflow::require_personal(c, &id)?;
         update_tx(c, &u.user_id, &id, edit, ts)
     })?;
     Ok(Json(json!({"ok":true})))
@@ -558,6 +572,7 @@ pub(super) fn rotate_tx(
     id: &str,
     now: i64,
 ) -> Result<String> {
+    overflow::require_personal(c, id)?;
     let key = secret();
     let changed = c.execute(
         "UPDATE token_market_keys SET key_hash=?3,suffix=?4,revision=revision+1,
@@ -583,10 +598,15 @@ pub(super) async fn revoke(
     let ts = now();
     atomic(&c, |c| {
         auth::require_live_session_tx(c, &u, &time(ts)?)?;
-        if c.execute("UPDATE token_market_keys SET revoked_ms=?3 WHERE buyer=?1 AND id=?2 AND revoked_ms IS NULL",params![u.user_id,id,ts])?==1{
-            audit(c,&u.user_id,"revoke_paid_key",&id,json!({}),ts)?;
-        }
-        Ok(())
+        revoke_tx(c, &u.user_id, &id, ts)
     })?;
     Ok(Json(json!({"ok":true})))
+}
+
+pub(crate) fn revoke_tx(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<()> {
+    if c.execute("UPDATE token_market_keys SET revoked_ms=?3 WHERE buyer=?1 AND id=?2 AND revoked_ms IS NULL", params![buyer,id,ts])? == 1 {
+        c.execute("UPDATE share_daily_subscriptions SET overflow_key_id=NULL WHERE overflow_key_id=?1 AND buyer_user_id=?2", params![id,buyer])?;
+        audit(c, buyer, "revoke_paid_key", id, json!({}), ts)?;
+    }
+    Ok(())
 }

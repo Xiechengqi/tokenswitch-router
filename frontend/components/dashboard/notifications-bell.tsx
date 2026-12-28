@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH } from "@/lib/dashboard-nav";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
 import { getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
@@ -282,6 +282,9 @@ export function NotificationsBell() {
                 {item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
                 ) : null}
+                {item.eventKind === "share_daily_quota_used" && item.payload.overflowLimitUsd === 0 && (
+                  <a href={shareDailyHref("mine", item.objectId) + "&adjust=overflow"} className="ml-3 inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("shareMarket.overflow.enable")}</a>
+                )}
                 {topup ? <a href={topup} className="button button--primary ml-3 mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{alertWords("去充值", "Top up")}</a> : null}
               </div>
               {!item.readAt ? <button type="button" aria-label={t("marketNotifications.markRead")} title={t("marketNotifications.markRead")} disabled={!!busyId} onClick={() => void markRead(item.id)}

@@ -1104,6 +1104,66 @@ fn catalog(c: &Connection) {
 }
 
 #[test]
+fn subscription_limit_caps_parallel_settlements_and_survives_revoke_and_reenable() {
+    let c = memory(1000);
+    catalog(&c);
+    let vault = KeyVault::for_test();
+    let issue = || {
+        let mut rules = rules(Some(2 * MINIMUM), "day");
+        rules.scope = None;
+        let (key, _) = keys::create_tx(&c, &vault, "b", rules, T).unwrap();
+        audit(
+            &c,
+            "b",
+            "share_daily_overflow",
+            &key,
+            json!({"subscriptionId":"sub"}),
+            T,
+        )
+        .unwrap();
+        key
+    };
+    let key = issue();
+    assert!(overflow::require_personal(&c, &key).is_err());
+    assert!(keys::rotate_tx(&c, &vault, "b", &key, T).is_err());
+    let start = || {
+        start_as(&c, &key, &terms(&c), &[offer("p", "s")], T)
+            .unwrap()
+            .order
+    };
+    let first = start();
+    let second = start();
+    keys::revoke_tx(&c, "b", &key, T).unwrap();
+    let new_key = issue();
+    let admit = |ts| {
+        keys::admit_tx(
+            &c,
+            "b",
+            &new_key,
+            &keys::usable_tx(&c, &new_key, ts)?,
+            MINIMUM,
+            ts,
+            None,
+        )
+    };
+    assert_eq!(refusal(admit(T)), "busy");
+    for id in [&first, &second, &first] {
+        atomic(&c, |c| settle_tx(c, id, complete(50_000), T + 1)).unwrap();
+    }
+    assert_eq!(billed(&c, &first).1 + billed(&c, &second).1, 2 * MINIMUM);
+    assert_eq!(
+        keys::spent_tx(&c, &new_key, T / 86_400_000).unwrap(),
+        2 * MINIMUM
+    );
+    assert_eq!(refusal(admit(T + 2)), "token_market_key_limit");
+    assert_eq!(
+        keys::rows(&c, "b", T + 2).unwrap()[0]["subscriptionId"],
+        "sub"
+    );
+    admit((T / 86_400_000 + 1) * 86_400_000).unwrap();
+}
+
+#[test]
 fn a_key_spends_only_its_limit_and_only_on_its_models() {
     let c = memory(1000);
     catalog(&c);

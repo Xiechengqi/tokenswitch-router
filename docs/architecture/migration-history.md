@@ -334,3 +334,4 @@ separate and is not versioned here.
 | 0202 | `0202_token_source_requests.sql` | Seller requests for Token Market custom-source review, one open per Share, closed as approved/declined/withdrawn/stale |
 | 0203 | `0203_provider_income_sources.sql` | Views only: provider income gains daily Share subscriptions and the Share or Client that earned each amount |
 | 0204 | `0204_client_runtime_gc_protection.sql` | Keeps Client rental obligations and live Share subscriptions safe during offline unlisting and runtime cleanup |
+| 0205 | `0205_share_daily_overflow.sql` | Optional dedicated Token Market key for daily Share subscriptions and indexed key history for the UTC spending limit |

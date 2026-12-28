@@ -43,6 +43,10 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/share-daily/me/subscriptions/:id/next", put(next))
         .route(
+            "/v1/share-daily/me/subscriptions/:id/overflow",
+            put(overflow),
+        )
+        .route(
             "/v1/share-daily/me/subscriptions/:id/confirm-renewal",
             post(confirm),
         )
@@ -333,6 +337,35 @@ async fn expand(
 struct NextInput {
     daily_usd: i64,
     revision: i64,
+}
+
+async fn overflow(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<crate::token_market::overflow::Setting>,
+) -> Answer {
+    use crate::market_finance_auth as auth;
+    let who = auth::write_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &who, &time(ts)?)?;
+        let s = views::buyer_sub(c, &who.user_id, &id)?;
+        if !s.can_continue(ts) {
+            return Err(missing("active daily subscription"));
+        }
+        crate::token_market::overflow::configure_tx(
+            c,
+            &state.store.token_market_keys,
+            &s.buyer,
+            &id,
+            s.overflow_key.as_deref(),
+            input,
+            ts,
+        )
+    })?;
+    Ok(Json(views::detail(&c, &sub(&c, &id)?, false, now())?))
 }
 
 async fn next(

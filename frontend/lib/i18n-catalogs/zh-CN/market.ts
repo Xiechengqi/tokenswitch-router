@@ -110,6 +110,8 @@ export default {
  "lease.usage": "先添加 Provider，再创建 Share，在 CLI 中使用 Share 地址 {host}。",
  "market.day": "天",
  "market.month": "月",
+ "market.overflowKey.hint": "这把 Key 只用于订阅额度用完后按量继续。撤销后将关闭该选项。",
+ "market.overflowKey.link": "额度用完后按量继续 · 打开订阅",
  "market.tab.audit": "审计",
  "market.tab.manage": "管理",
  "market.tab.catalog": "选购",

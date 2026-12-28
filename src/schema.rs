@@ -643,6 +643,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         204,
         include_str!("../schema/0204_client_runtime_gc_protection.sql"),
     ),
+    (205, include_str!("../schema/0205_share_daily_overflow.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

@@ -14,7 +14,9 @@ import { apiIds } from "./endpoints";
 import { modelGroups, offerStatus } from "./model-groups";
 import { firstApi } from "./setup";
 import { SetupGuide } from "./setup-guide";
-import { useThirdPartyNote } from "./trial";
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { shareDailyHref } from "@/lib/dashboard-nav";
+import { KeyConsent } from "./trial";
 import { allowsOffer, priceBadge, scopeTags, type DiscountDraft, type ScopeTag } from "./pricing";
 import { Discount, discountError } from "./settings-parts";
 import { keyExhaustedText } from "./spend-copy";
@@ -134,7 +136,7 @@ export function ModelConnection({
       </Dialog>
     );
   const authorized = keys.data.items.filter(
-    (k) => k.state === "active" && allowsOffer(offer, k.scope, k.maxCoefficientPpm),
+    (k) => !k.subscriptionId && k.state === "active" && allowsOffer(offer, k.scope, k.maxCoefficientPpm),
   );
   const matches = authorized.filter(
     (k) =>
@@ -573,6 +575,7 @@ function Row({
   usage: () => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const limit = k.limitUnits == null ? undefined : BigInt(k.limitUnits);
   const spent = BigInt(k.spentUnits);
   const share = (units: bigint) => (limit ? Math.min(100, Number((units * 10000n) / limit) / 100) : 0);
@@ -603,7 +606,11 @@ function Row({
           <code>…{k.suffix}</code> ·{" "}
           {k.lastUsedMs ? w("最近使用", "Last used") + " " + date(k.lastUsedMs) : w("尚未使用", "Never used")}
         </p>
-        {k.state === "invalid" ? (
+        {k.subscriptionId ? (
+          <a href={shareDailyHref("mine", k.subscriptionId)} className="block break-all text-xs leading-5 text-primary underline focus-visible:outline-offset-[-2px]">
+            {t("market.overflowKey.link")}
+          </a>
+        ) : k.state === "invalid" ? (
           <p className="text-xs leading-5 text-rose-800">
             {w("登录密码已变更，换新后可继续使用。", "Your password changed. Replace the key to keep using it.")}
           </p>
@@ -676,7 +683,7 @@ function Row({
         )}
       </div>
       <div className="grid grid-cols-3 gap-2">
-        {k.state !== "invalid" ? (
+        {!k.subscriptionId && k.state !== "invalid" ? (
           <Button size="sm" className="h-9 w-full" variant="outline" onPress={show}>
             {w("查看", "View")}
           </Button>
@@ -914,10 +921,46 @@ function Editor({
             maxCoefficientPpm: value.maxCoefficientPpm,
           });
         });
-  const thirdParty = useThirdPartyNote();
+  const { t } = useLocaleText();
+  const revoke = saved && (
+    <DetailRow
+      icon={Trash2}
+      title={w("撤销 Key", "Revoke the key")}
+      hint={w("立即失效，不能恢复，历史订单保留", "Stops now and cannot be undone. Orders are kept.")}
+      action={
+        <Button
+          size="sm"
+          className="h-9 text-rose-700"
+          variant="outline"
+          isDisabled={busy}
+          onPress={() => {
+            if (confirming !== "revoke") return confirm("revoke");
+            void run(async () => {
+              await api("me/keys/" + saved.id, "DELETE");
+              done();
+            });
+          }}
+        >
+          {confirming === "revoke" ? w("确认撤销", "Confirm") : w("撤销", "Revoke")}
+        </Button>
+      }
+    />
+  );
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
   const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent]);
   const [untouched] = React.useState(typed);
+  if (saved?.subscriptionId) {
+    return (
+      <Dialog title={saved.label} close={() => { if (!busy) close(); }}>
+        <p>{t("market.overflowKey.hint")}</p>
+        <a href={shareDailyHref("mine", saved.subscriptionId) + "&adjust=overflow"} className="break-all text-primary underline focus-visible:outline-offset-[-2px]">
+          {t("market.overflowKey.link")}
+        </a>
+        <DetailRows>{revoke}</DetailRows>
+        {error ? <Alert status="danger">{error}</Alert> : null}
+      </Dialog>
+    );
+  }
   return (
     <Dialog
       title={saved ? w("管理 Key", "Manage key") : w("创建 API Key", "Create an API key")}
@@ -929,24 +972,7 @@ function Editor({
       footer={
         <div className="flex w-full items-center justify-end gap-3 max-sm:flex-col max-sm:items-stretch">
           {!saved && (
-            <div className="mr-auto flex min-h-11 min-w-0 items-center gap-1">
-              <label className="flex cursor-pointer items-start gap-2 text-xs leading-5 text-slate-700">
-                <input
-                  className="mt-0.5 size-4 shrink-0"
-                  type="checkbox"
-                  checked={consent}
-                  disabled={busy}
-                  onChange={(e) => agree(e.target.checked)}
-                />
-                <span>
-                  {w("同意由第三方卖家处理，并从钱包扣款。", "I accept third-party processing and wallet charges.")}
-                  <span className="block font-medium text-amber-800">
-                    {w("请勿发送敏感信息。", "Do not send sensitive data.")}
-                  </span>
-                </span>
-              </label>
-              <InfoHint label={w("第三方处理说明", "About third-party processing")}>{thirdParty}</InfoHint>
-            </div>
+            <KeyConsent consent={consent} agree={agree} busy={busy} />
           )}
           <Button
             className="h-11 max-sm:w-full"
@@ -1209,28 +1235,7 @@ function Editor({
               </Button>
             }
           />
-          <DetailRow
-            icon={Trash2}
-            title={w("撤销 Key", "Revoke the key")}
-            hint={w("立即失效，不能恢复，历史订单保留", "Stops now and cannot be undone. Orders are kept.")}
-            action={
-              <Button
-                size="sm"
-                className="h-9 text-rose-700"
-                variant="outline"
-                isDisabled={busy}
-                onPress={() => {
-                  if (confirming !== "revoke") return confirm("revoke");
-                  void run(async () => {
-                    await api("me/keys/" + saved.id, "DELETE");
-                    done();
-                  });
-                }}
-              >
-                {confirming === "revoke" ? w("确认撤销", "Confirm") : w("撤销", "Revoke")}
-              </Button>
-            }
-          />
+          {revoke}
         </DetailRows>
       ) : null}
       {error ? <Alert status="danger">{error}</Alert> : null}

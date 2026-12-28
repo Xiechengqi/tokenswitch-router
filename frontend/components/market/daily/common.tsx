@@ -134,8 +134,9 @@ export const choice =
 export const chosen = "bg-sky-100 font-semibold text-sky-800";
 export const other = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
 
-export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children?: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" }) {
+export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children?: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" | "sky" }) {
   const tones = {
+    sky: "border-sky-300 bg-sky-50 text-sky-950",
     warn: "border-amber-300 bg-amber-50 text-amber-950",
     danger: "border-rose-300 bg-rose-50 text-rose-950",
   };

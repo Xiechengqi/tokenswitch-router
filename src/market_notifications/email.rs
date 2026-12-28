@@ -329,7 +329,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             if matches!(
                 item.event_kind.as_str(),
                 "share_daily_quota_low" | "share_daily_quota_used"
-            ) {
+            ) && !item.payload["overflowLimitUsd"]
+                .as_i64()
+                .is_some_and(|n| n > 0)
+            {
                 url.query_pairs_mut().append_pair("adjust", "1");
             }
         }
@@ -682,6 +685,13 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota claim updated",
             "A claim about one day of daily quota was opened or decided. Open the Share Market for details.",
         ),
+        "share_daily_quota_low" | "share_daily_quota_used"
+            if p["overflowLimitUsd"].as_i64().is_some_and(|n| n > 0) =>
+        {
+            let copy = super::localized_copy(&item.event_kind, p).unwrap();
+            daily = (copy.title_en, copy.en);
+            (daily.0.as_str(), daily.1.as_str())
+        }
         "share_daily_quota_low" => (
             "Daily quota is running low",
             "At least 80% of today's quota has been used. When it is gone, new requests are refused until the daily reset. You can add quota; after you confirm payment, the increase starts right away.",
@@ -802,7 +812,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             && let Some(at) = DateTime::from_timestamp_millis(ms)
         {
             rows.push((
-                "Requests resume",
+                if p["overflowLimitUsd"].as_i64().is_some_and(|n| n > 0) {
+                    "Daily quota resets"
+                } else {
+                    "Requests resume"
+                },
                 at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
             ));
         }
@@ -1145,12 +1159,16 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "View wallet"
     };
     let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
-    let topup = url
-        .as_deref()
-        .and_then(|url| super::renewal::topup(item, url));
-    let topup_html = topup.as_ref().map(|u| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">去充值 / Top up</a>", escape_html(u))).unwrap_or_default();
+    let extra = url.as_deref().and_then(|url| {
+        super::renewal::topup(item, url)
+            .map(|u| ("去充值 / Top up", u))
+            .or_else(|| {
+                super::overflow_link(item, url).map(|u| ("Set up automatic pay-as-you-go", u))
+            })
+    });
+    let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
-        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{topup_html}",
+        "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
         escape_html(intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
@@ -1169,8 +1187,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "TokenSwitch\n\n{title}\n\n{}\n\n{intro}\n\n{facts}\n\n{cta}: {}{}\n\n{footer}",
         amount.unwrap_or_default(),
         url.as_deref().unwrap_or("Sign in to your Router account"),
-        topup
-            .map(|u| format!("\n\n去充值 / Top up\n{u}"))
+        extra
+            .map(|(label, u)| format!("\n\n{label}\n{u}"))
             .unwrap_or_default()
     );
     (format!("TokenSwitch: {title}"), html, text)

@@ -401,6 +401,103 @@ fn used(c: &Connection, id: &str, day: i64, usd: i64, last: bool) {
 }
 
 #[test]
+fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
+    use crate::token_market::{KeyVault, overflow};
+    let (c, offer) = market();
+    let who = buyer("ann");
+    let id = subscribed(&c, &who, &offer, 30, T);
+    let vault = KeyVault::for_test();
+    let set = |limit: Option<i64>, consent: bool, revision: i64| {
+        let input = serde_json::from_value(
+            json!({"limitUsd":limit, "revision":revision, "acceptPaidThirdParty":consent}),
+        )
+        .unwrap();
+        atomic(&c, |c| {
+            overflow::configure_tx(
+                c,
+                &vault,
+                "ann",
+                &id,
+                sub(c, &id)?.overflow_key.as_deref(),
+                input,
+                T,
+            )
+        })
+    };
+    let get = |at| usage::overflow_tx(&c, SHARE, "ann", &who.email, at).unwrap();
+    c.execute("UPDATE token_market_settings SET enabled=0", [])
+        .unwrap();
+    assert!(set(Some(5), true, 0).is_err());
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    assert!(set(Some(5), false, 0).is_err());
+    assert!(set(Some(0), true, 0).is_err());
+    assert!(get(T).is_none());
+    assert_eq!(total(&c, "SELECT count(*) FROM token_market_keys"), 0);
+    set(Some(5), true, 0).unwrap();
+    let grant = get(T).unwrap();
+    assert!(!grant.exhausted);
+    assert!(
+        usage::overflow_tx(&c, SHARE, "bob", &who.email, T)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        usage::overflow_tx(&c, SHARE, "ann", &buyer("bob").email, T)
+            .unwrap()
+            .is_none()
+    );
+    let mut s = sub(&c, &id).unwrap();
+    s.whole = true;
+    assert!(!s.can_continue(T));
+    s.whole = false;
+    s.trial = true;
+    assert!(!s.can_continue(T));
+    assert!(get((day_of(T) + PERIOD_DAYS) * DAY_MS).is_none());
+    snapshot(&c, &id, quota_picos(30), T, 1);
+    assert_eq!(
+        total(
+            &c,
+            "SELECT json_extract(payload_json,'$.overflowLimitUsd') FROM market_notification_outbox WHERE event_kind='share_daily_quota_used'"
+        ),
+        5
+    );
+    let midnight = (day_of(T) + 1) * DAY_MS;
+    assert!(get(midnight - 1).unwrap().exhausted);
+    assert!(!get(midnight).unwrap().exhausted);
+    assert!(grant.verify(&c, midnight).is_err());
+    let quote = orders::expansion_quote(&c, &who, &id, 60, T).unwrap();
+    orders::expand(&c, &who, &id, &quote.id, "key-grow-overflow", T).unwrap();
+    client(&c, true, T);
+    assert!(!get(T).unwrap().exhausted);
+    assert!(grant.verify(&c, T).is_err());
+    set(Some(12), false, 1).unwrap();
+    let key = get(T).unwrap().key;
+    assert_eq!(key, grant.key);
+    assert_eq!(
+        overflow::view(&c, "ann", &id, Some(&key), T).unwrap()["limitUsd"],
+        12
+    );
+    overflow::revoke_tx(&c, "bob", &key, T).unwrap();
+    assert!(get(T).is_some());
+    overflow::revoke_tx(&c, "ann", &key, T).unwrap();
+    assert!(get(T).is_none());
+    set(Some(5), true, 0).unwrap();
+    set(None, false, 1).unwrap();
+    assert!(get(T).is_none());
+    set(Some(5), true, 0).unwrap();
+    renewal::close(&c, &sub(&c, &id).unwrap(), "test", T).unwrap();
+    assert!(get(T).is_none());
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM token_market_keys WHERE revoked_ms IS NULL"
+        ),
+        0
+    );
+}
+
+#[test]
 fn quota_warnings_are_once_per_day_and_quota_amount() {
     let (c, offer) = market();
     let ann = buyer("ann");

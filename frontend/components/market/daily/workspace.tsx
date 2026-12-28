@@ -236,7 +236,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             changed={changed}
             offers={catalog.data?.items ?? []}
             open={(id) => show("mine", id)}
-            autoAdjust={!!focus && query.get("adjust") === "1"}
+            autoAdjust={query.get("adjust")}
             adjustHandled={clearAdjust}
             shop={() => show("catalog")}
             buy={(offerId) => {
