@@ -561,9 +561,11 @@ fn explicitly_no_thinking(row: &Value) -> bool {
         .or_else(|| row.get("reasoningEfforts"))
         .and_then(Value::as_array)
         .is_some_and(|levels| {
-            levels
-                .iter()
-                .all(|v| v.get("effort").unwrap_or(v) == "none")
+            // An empty list only says that no level is known.
+            !levels.is_empty()
+                && levels
+                    .iter()
+                    .all(|v| v.get("effort").unwrap_or(v) == "none")
         })
 }
 
@@ -753,6 +755,9 @@ mod tests {
             &json!({"supported_reasoning_levels":[{"effort":"low"}]})
         ));
         assert!(explicitly_no_thinking(&json!({"supports_reasoning":false})));
+        assert!(!explicitly_no_thinking(
+            &json!({"supported_reasoning_levels":[]})
+        ));
         assert!(explicitly_no_thinking(
             &json!({"reasoningEfforts":["none"]})
         ));
