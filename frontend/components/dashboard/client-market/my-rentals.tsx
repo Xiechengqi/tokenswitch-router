@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { CLIENT_MARKET_POLL_MS } from "./host-utils";
 import { LeaseActions } from "./lease-actions";
+import { LeaseExpiry } from "./lease-expiry";
 import { ClientEgressLine } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
@@ -177,6 +178,10 @@ function RentalCard({
     : clientLeaseTermText(leaseTerm, t, date, (seconds) => trialDuration(seconds, locale));
   const price = lease.cyclePriceMinor > 0 ? formatUsdMoney(lease.cyclePriceMinor, locale) : t("online.free");
   const showAfterTrial = trial && !reclaimAt && !!lease.contractId;
+  const changeTrial = () => onAfterTrial({
+    contractId: lease.contractId!, name, price, to: trialOnly ? "continue" : "end",
+    trialSecondsRemaining: lease.trialSecondsRemaining ?? 0,
+  });
   return (
     <article
       id={`my-client-${lease.leaseId}`}
@@ -217,6 +222,7 @@ function RentalCard({
           {status}
         </p>
       </div>
+      <LeaseExpiry lease={lease} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
 
       {reclaimAt || lease.reclaimed ? (
@@ -248,15 +254,7 @@ function RentalCard({
                 <button
                   type="button"
                   className={cn("max-w-full rounded text-left text-xs font-semibold text-accent hover:underline", focusRing)}
-                  onClick={() =>
-                    onAfterTrial({
-                      contractId: lease.contractId!,
-                      name,
-                      to: trialOnly ? "continue" : "end",
-                      price,
-                      trialSecondsRemaining: lease.trialSecondsRemaining ?? 0,
-                    })
-                  }
+                  onClick={changeTrial}
                 >
                   {t(trialOnly ? "clientMarket.mine.afterTrialEnd" : "clientMarket.mine.afterTrialContinue")}
                   <span className="ml-1 font-normal text-muted-foreground">· {t("clientMarket.mine.change")}</span>

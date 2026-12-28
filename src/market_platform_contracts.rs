@@ -230,6 +230,13 @@ fn set_wallet_renewal_tx(
                 "renewal policy changed; reload before saving".into(),
             ));
         }
+        if current.product_kind == "client_host" && !request.auto_renew {
+            crate::online_client_market::expiry::queue_contract_tx(
+                conn,
+                contract_id,
+                parse_time(at)?.timestamp(),
+            )?;
+        }
     }
     wallet_renewal_view_tx(conn, contract_id, buyer)
 }
@@ -411,6 +418,13 @@ fn set_after_trial_tx(
             return Err(AppError::Conflict(
                 "after-trial choice changed; reload before saving".into(),
             ));
+        }
+        if kind == "client_host" && request.after_trial == "end" {
+            crate::online_client_market::expiry::queue_contract_tx(
+                conn,
+                contract_id,
+                parse_time(at)?.timestamp(),
+            )?;
         }
     }
     wallet_lifecycle_view_tx(conn, contract_id, buyer)?
@@ -1320,23 +1334,7 @@ pub(crate) fn start_paid_trial_tx(
                 .checked_add(units)
                 .ok_or_else(|| AppError::Internal("wallet funding commitments overflow".into()))?
     {
-        if conn
-            .execute(
-                "UPDATE market_platform_contracts SET status = 'suspended', updated_at = ?2
-             WHERE id = ?1 AND status = 'trialing' AND trial_seconds_remaining = 0",
-                params![contract_id, now],
-            )
-            .map_err(db_error("suspend unfunded trial conversion"))?
-            == 1
-        {
-            notify_contract_tx(
-                conn,
-                contract_id,
-                "contract_suspended",
-                "insufficient_funds",
-                now,
-            )?;
-        }
+        suspend_unfunded_tx(conn, contract_id, "trialing", now)?;
         return Ok(false);
     }
     let hold_id = if let Some(hold) = confirmed_hold {
@@ -2821,6 +2819,30 @@ pub(crate) fn settle_client_monthly_evidence_tx(
     Ok(())
 }
 
+// A failed Client debit triggers workspace cleanup. Only resumable services
+// should tell their buyer that access is paused.
+fn suspend_unfunded_tx(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    now: &str,
+) -> Result<(), AppError> {
+    let product = conn
+        .query_row(
+            "UPDATE market_platform_contracts SET status='suspended',updated_at=?2
+         WHERE id=?1 AND status=?3 AND (status!='trialing' OR trial_seconds_remaining=0)
+         RETURNING product_kind",
+            params![id, now, status],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_error("suspend unfunded renewal"))?;
+    if product.is_some_and(|kind| kind != "client_host") {
+        notify_contract_tx(conn, id, "contract_suspended", "insufficient_funds", now)?;
+    }
+    Ok(())
+}
+
 /// Do not reserve the next month in advance. Only a closed, already-ended
 /// period may auto-renew; insufficient wallet funds suspend the contract.
 pub(crate) fn renew_monthly_contract_tx(
@@ -2910,23 +2932,7 @@ pub(crate) fn renew_monthly_contract_tx(
         .checked_add(amount)
         .ok_or_else(|| AppError::Internal("wallet funding commitments overflow".into()))?;
     if crate::market_wallet::wallet_snapshot_tx(conn, &buyer)?.available_units < needed {
-        if conn
-            .execute(
-                "UPDATE market_platform_contracts SET status = 'suspended', updated_at = ?2
-             WHERE id = ?1 AND status = 'active'",
-                params![contract_id, now],
-            )
-            .map_err(db_error("suspend lower-priority wallet renewal"))?
-            == 1
-        {
-            notify_contract_tx(
-                conn,
-                contract_id,
-                "contract_suspended",
-                "insufficient_funds",
-                now,
-            )?;
-        }
+        suspend_unfunded_tx(conn, contract_id, "active", now)?;
         return Ok(false);
     }
     let debit = match debit_available_tx(
@@ -2942,23 +2948,7 @@ pub(crate) fn renew_monthly_contract_tx(
     ) {
         Ok(journal) => journal,
         Err(AppError::Conflict(_)) => {
-            if conn
-                .execute(
-                    "UPDATE market_platform_contracts SET status = 'suspended', updated_at = ?2
-                 WHERE id = ?1 AND status = 'active'",
-                    params![contract_id, now],
-                )
-                .map_err(db_error("suspend unfunded monthly renewal"))?
-                == 1
-            {
-                notify_contract_tx(
-                    conn,
-                    contract_id,
-                    "contract_suspended",
-                    "insufficient_funds",
-                    now,
-                )?;
-            }
+            suspend_unfunded_tx(conn, contract_id, "active", now)?;
             return Ok(false);
         }
         Err(error) => return Err(error),
@@ -3053,7 +3043,7 @@ fn monthly_shortfalls_tx(
     }))
 }
 
-/// Hourly reminders: automatic monthly renewals due within 72 hours that the
+/// Hourly reminders: expiring Client leases, automatic renewals that the
 /// free balance cannot cover, and metered services with less than a day of
 /// funded runway. Dedupe keys allow one reminder per window and period.
 pub(crate) fn queue_funding_reminders_tx(
@@ -3061,7 +3051,7 @@ pub(crate) fn queue_funding_reminders_tx(
     now: DateTime<Utc>,
 ) -> Result<usize, AppError> {
     let now_text = now.to_rfc3339();
-    let mut queued = 0;
+    let mut queued = crate::online_client_market::expiry::queue_tx(conn, now.timestamp(), None)?;
     let buyers = {
         let mut statement = conn.prepare(
             "SELECT DISTINCT c.buyer_user_id
@@ -3094,6 +3084,23 @@ pub(crate) fn queue_funding_reminders_tx(
             )? {
                 continue;
             }
+            let mut payload = serde_json::json!({
+                "contractId": contract_id, "renewsAt": period_end,
+                "amountMinor": 1 + (missing - 1) / crate::market_common::MONEY_UNITS_PER_MINOR,
+            });
+            if let Some((lease, label)) = conn
+                .query_row(
+                    "SELECT r.id,coalesce(r.host_label,r.alias) FROM market_platform_contracts c
+                 JOIN online_client_leases r ON r.id=c.product_ref AND r.buyer_id=c.buyer_user_id
+                 WHERE c.id=?1 AND c.product_kind='client_host' AND c.buyer_user_id=?2",
+                    params![contract_id, buyer],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                payload["leaseId"] = lease.into();
+                payload["clientLabel"] = label.into();
+            }
             crate::market_notifications::enqueue_user_notification_tx(
                 conn,
                 "buyer",
@@ -3102,11 +3109,7 @@ pub(crate) fn queue_funding_reminders_tx(
                 "platform_contract",
                 &contract_id,
                 &key,
-                serde_json::json!({
-                    "contractId": contract_id,
-                    "renewsAt": period_end,
-                    "amountMinor": 1 + (missing - 1) / crate::market_common::MONEY_UNITS_PER_MINOR,
-                }),
+                payload,
                 &now_text,
             )?;
             queued += 1;
@@ -4788,6 +4791,89 @@ mod tests {
         );
         activate_contract_tx(conn, &id, start, start).unwrap();
         id
+    }
+
+    #[test]
+    fn client_expiry_is_per_period_and_auto_renew_switches_to_the_funding_forecast() {
+        use crate::online_client_market::expiry;
+        let c = memory();
+        let start = "2026-01-01T00:00:00+00:00";
+        let id = client_monthly_fixture(&c, start, 0);
+        let end = parse_time("2026-02-01T00:00:00+00:00").unwrap();
+        let early = end - chrono::Duration::hours(72);
+        let late = end - chrono::Duration::hours(24);
+        assert!(cancel_at_period_end_tx(&c, &id, "buyer", start).unwrap());
+        for at in [early, late] {
+            assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 1);
+            assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 0);
+        }
+        let (n,raw):(i64,String)=c.query_row(
+            "SELECT count(*),json_set(payload_json,'$.notificationObjectId',object_id,'$.notificationEventKey',dedupe_key)
+             FROM market_notification_outbox WHERE event_kind='client_lease_expiring' AND mandatory=1
+               AND recipient_user_id='buyer' AND audience='buyer' AND dedupe_key LIKE '%:24h'",
+            [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(n, 1);
+        let p: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(p["endsAt"], end.timestamp());
+        assert!(expiry::current_tx(&c, late.timestamp(), "buyer", &p).unwrap());
+        assert!(!expiry::current_tx(&c, end.timestamp(), "buyer", &p).unwrap());
+        set_wallet_renewal_tx(
+            &c,
+            &id,
+            "buyer",
+            &UpdateWalletRenewalRequest {
+                expected_policy: "manual".into(),
+                auto_renew: true,
+            },
+            &late.to_rfc3339(),
+        )
+        .unwrap();
+        assert!(!expiry::current_tx(&c, late.timestamp(), "buyer", &p).unwrap());
+        assert_eq!(queue_funding_reminders_tx(&c, late).unwrap(), 1);
+        let kind = "renewal_upcoming_shortfall";
+        let lease: String = c
+            .query_row(
+                "SELECT json_extract(payload_json,'$.leaseId') FROM market_notification_outbox
+            WHERE event_kind=?1 AND object_id=?2",
+                params![kind, id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lease, "installation-1");
+        credit_verified_topup_tx(
+            &c,
+            "buyer",
+            "renew-topup",
+            1000,
+            "renew-receipt",
+            &late.to_rfc3339(),
+        )
+        .unwrap();
+        assert!(
+            !funding_notice_current_tx(&c, "buyer", &id, kind, Some(&end.to_rfc3339()), late)
+                .unwrap()
+        );
+        assert_eq!(queue_funding_reminders_tx(&c, late).unwrap(), 0);
+    }
+
+    #[test]
+    fn trial_only_uses_remaining_healthy_seconds_instead_of_the_grant() {
+        let c = memory();
+        let start = "2026-01-01T00:00:00+00:00";
+        let id = client_monthly_fixture(&c, start, 8 * 3600);
+        let at = parse_time(start).unwrap() + chrono::Duration::hours(6);
+        c.execute(
+            "UPDATE market_platform_contracts SET trial_seconds_remaining=7200,last_evaluated_at=?1
+            WHERE id=?2",
+            params![at.to_rfc3339(), id],
+        )
+        .unwrap();
+        assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 0);
+        c.execute("UPDATE market_platform_contracts SET after_trial='end',renewal_policy='manual' WHERE id=?1",params![id]).unwrap();
+        assert_eq!(queue_funding_reminders_tx(&c, at).unwrap(), 1);
+        let end:i64=c.query_row("SELECT json_extract(payload_json,'$.endsAt') FROM market_notification_outbox
+            WHERE event_kind='client_lease_expiring' AND json_extract(payload_json,'$.term')='trial'",[],|r|r.get(0)).unwrap();
+        assert_eq!(end, at.timestamp() + 7200);
     }
 
     fn share_trial_fixture() -> (Connection, String, DateTime<Utc>) {
@@ -6683,7 +6769,7 @@ mod tests {
             suspended.is_none(),
             "ending contracts no longer carry a suspension clock"
         );
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM market_notification_outbox WHERE object_id=?1 AND event_kind='contract_suspended'",params![id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM market_notification_outbox WHERE object_id=?1 AND event_kind='contract_suspended'",params![id],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM market_notification_outbox WHERE object_id=?1 AND event_kind='contract_terminating_soon'",params![id],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert!(
             terminate_after_cleanup_tx(&conn, &id, true, &end.to_rfc3339())

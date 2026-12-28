@@ -4,7 +4,7 @@
 //! theme: existing sign-in branding · hierarchy: outcome / amount / facts / link
 //! pre-emit critique: P5 H5 E4 S5 R5 V4
 use super::{AppError, Connection, OptionalExtension, db_error, params};
-use super::{Claimed, escape_html, kind, listing_copy};
+use super::{Claimed, client, escape_html, kind, listing_copy};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use serde_json::json;
@@ -208,12 +208,23 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("share", share);
         return Some(url.to_string());
     }
-    if item.event_kind == "client_ai_unreachable" {
+    let rental = client::action(item).is_some();
+    if rental || item.event_kind == "client_ai_unreachable" {
+        let record = if rental {
+            format!("lease:{}", field(&item.payload, "leaseId")?)
+        } else {
+            field(&item.payload, "notificationObjectId")?.to_owned()
+        };
         url.set_path("/client-market/");
         url.query_pairs_mut()
             .append_pair("view", "catalog")
             .append_pair("scope", "mine")
-            .append_pair("recordId", field(&item.payload, "notificationObjectId")?);
+            .append_pair("recordId", &record);
+        if item.event_kind == "client_lease_expiring" {
+            let renew = matches!(field(&item.payload, "term"), Some("monthly" | "trial"));
+            url.query_pairs_mut()
+                .append_pair("leaseAction", if renew { "renew" } else { "backup" });
+        }
         return Some(url.to_string());
     }
     if item.event_kind.starts_with("token_balance_") {
@@ -418,9 +429,14 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let p = &item.payload;
     let role = field(p, "role").unwrap_or("");
     let action = field(p, "action").unwrap_or("");
+    let client_action = client::action(item);
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
+        _ if client_action.is_some() => {
+            daily = super::bilingual(item).unwrap_or_default();
+            (daily.0.as_str(), daily.1.as_str())
+        }
         "market_sold" | "seller_income_week" => {
             let copy = super::seller::copy(&item.event_kind, p, true);
             daily = (copy.title_en, copy.en);
@@ -977,10 +993,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             ));
         }
     }
-    if matches!(
-        item.event_kind.as_str(),
-        "client_termination_settled" | "client_termination_claim"
-    ) {
+    if client_action.is_none()
+        && matches!(
+            item.event_kind.as_str(),
+            "client_termination_settled" | "client_termination_claim"
+        )
+    {
         if let Some(reference) = field(p, "clientReference") {
             rows.push(("Client", reference.into()));
         }
@@ -1095,11 +1113,17 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
         rows.push(("Reservation", "None. First come, first served.".into()));
     }
-    let amount = amount(p);
+    let amount = if client_action.is_some() {
+        None
+    } else {
+        amount(p)
+    };
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if item.event_kind == "market_alert_matched" {
+    let cta = if let Some(action) = client_action {
+        action
+    } else if item.event_kind == "market_alert_matched" {
         "See what is available"
     } else if item.event_kind.starts_with("market_access_") {
         "View request"
@@ -1160,6 +1184,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     };
     let link_html=url.as_ref().map(|url|format!("<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:12px 20px;border-radius:8px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap\">{cta}</a>",escape_html(url))).unwrap_or_default();
     let extra = url.as_deref().and_then(|url| {
+        if client_action.is_some() {
+            return client::extra(item, url);
+        }
         super::renewal::topup(item, url)
             .map(|u| ("去充值 / Top up", u))
             .or_else(|| {

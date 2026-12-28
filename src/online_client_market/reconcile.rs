@@ -2,7 +2,7 @@ use super::*;
 use futures_util::{StreamExt, stream};
 use std::time::Duration as Delay;
 
-fn iso(sec: i64) -> Result<String, AppError> {
+pub(super) fn iso(sec: i64) -> Result<String, AppError> {
     chrono::DateTime::from_timestamp(sec, 0)
         .map(|d| d.to_rfc3339())
         .ok_or_else(|| conflict("invalid lease timestamp"))
@@ -42,37 +42,23 @@ pub(super) fn fence(
     }
     Ok(())
 }
-/// Record why the system closes a rental. A due seller reclaim is the seller's
-/// responsibility; a trial-only rental whose trial ran out ended with its
-/// trial; anything else is an ordinary expiry. All three return unused rent
-/// in full. A termination recorded earlier (e.g. by the buyer) wins.
+/// Capture the cause before acceptance clears the renewal policy and suspension.
+/// An earlier termination (such as the buyer leaving) still wins in accept_tx.
 pub(super) fn automatic_exit_tx(c: &Connection, id: &str, cutoff: i64) -> Result<(), AppError> {
-    let (seller, reclaimed, trial_done): (String, bool, bool) = c
-        .query_row(
-            "SELECT r.seller_id,
-                    coalesce(r.reclaim_effective_at<=?2 AND r.reclaim_cancelled_at IS NULL,0),
-                    coalesce((SELECT k.after_trial='end' AND k.paid_started_at IS NULL AND k.trial_seconds_remaining<=0
-                        FROM market_platform_contracts k WHERE k.product_kind='client_host' AND k.product_ref=r.id),0)
-               FROM online_client_leases r WHERE r.id=?1",
-            params![id, cutoff],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .market()?;
-    let at = iso(cutoff)?;
-    if reclaimed {
-        crate::client_market_termination::accept_tx(
-            c,
-            id,
-            Some(&seller),
-            "provider_reclaim",
-            None,
-            &at,
-        )
-    } else if trial_done {
-        crate::client_market_termination::accept_tx(c, id, None, "trial_completed", None, &at)
-    } else {
-        crate::client_market_termination::accept_tx(c, id, None, "workspace_expired", None, &at)
-    }
+    let (seller, reason): (String, String) = c.query_row(
+        "SELECT r.seller_id, CASE
+           WHEN r.reclaim_effective_at<=?2 AND r.reclaim_cancelled_at IS NULL THEN 'provider_reclaim'
+           WHEN k.after_trial='end' AND k.paid_started_at IS NULL AND k.trial_seconds_remaining=0 THEN 'trial_completed'
+           WHEN (k.status='suspended' AND k.suspension_cause IS NULL)
+             OR (k.status='ending' AND k.paid_started_at IS NULL AND k.after_trial='continue'
+                 AND k.trial_seconds_remaining=0 AND k.activated_at IS NOT NULL) THEN 'insufficient_funds'
+           ELSE 'workspace_expired' END
+         FROM online_client_leases r LEFT JOIN market_platform_contracts k
+           ON k.product_kind='client_host' AND k.product_ref=r.id WHERE r.id=?1",
+        params![id,cutoff], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).market()?;
+    let actor = (reason == "provider_reclaim").then_some(seller.as_str());
+    crate::client_market_termination::accept_tx(c, id, actor, &reason, None, &iso(cutoff)?)
 }
 
 fn children_finished(c: &Connection, id: &str, at: &str) -> Result<bool, AppError> {
@@ -338,6 +324,8 @@ fn activate(c: &Connection, id: &str, l: &Rental, now: i64) -> Result<(), AppErr
         }
     }
     c.execute("UPDATE online_client_leases SET state='active',activated_at=?2 WHERE id=?1 AND state='starting'",params![l.id,now]).market()?;
+    // A short trial or the last free hour may end before the next hourly scan.
+    expiry::queue_tx(c, now, Some(&l.id))?;
     c.execute("UPDATE public_hosts SET lifecycle='active',revision=revision+1,updated_at=?2 WHERE subject_id=?1 AND kind='client' AND lifecycle='disabled'",params![l.id,at]).market()?;
     c.execute("INSERT OR IGNORE INTO user_notification_events(id,scope,recipient_email,category,event_kind,object_kind,object_id,payload_json,created_at_ms)
         VALUES(?1,'user',?2,'client','client_workspace_ready','client_lease',?3,?4,?5)",params![format!("lease:{}:ready",l.id),l.email,l.id,json!({"clientLabel":l.label}).to_string(),now*1000]).market()?;
@@ -847,24 +835,20 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
         let reclaims = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT installation_id,id,reclaim_reason FROM online_client_leases
+                    "SELECT installation_id,id FROM online_client_leases
                      WHERE reclaim_effective_at<=?1 AND reclaim_cancelled_at IS NULL AND released_at IS NULL
                        AND state IN ('starting','active') AND cutoff_at IS NULL LIMIT 100",
                 )
                 .market()?;
             stmt.query_map(params![now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .market()?
             .collect::<crate::db::Result<Vec<_>>>()
             .market()?
         };
         let reclaimed = !reclaims.is_empty();
-        for (installation, id, reason) in reclaims {
+        for (installation, id) in reclaims {
             super::seller::deny_buyer_if_requested_tx(&tx, &id)?;
             super::seller::lease_event_tx(
                 &tx,
@@ -872,14 +856,6 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
                 &format!("reclaim:{now}:executed"),
                 "reclaim_executed",
                 now,
-            )?;
-            super::seller::notify_tenant_tx(
-                &tx,
-                &id,
-                &format!("reclaim:{now}:executed"),
-                "client_lease_reclaimed",
-                json!({ "reason": reason }),
-                now * 1000,
             )?;
             fence(&tx, &installation, &id, now)?;
         }

@@ -35,6 +35,7 @@ export type ClientRentalDetail = {
     /** Full egress IP while the rental runs; the tenant judges its quality. */
     egressIp?: string | null; country?: string | null; egressDiffers?: boolean; title?: string | null;
     aiReach?: ClientAiReach;
+    endingAt?: number | null;
     reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;
     afterTrial?: "continue" | "end" | null; contractStatus?: string | null;
     reclaimNote?: string | null;
@@ -62,6 +63,7 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.clientUrl === undefined || (text(v.clientUrl) && /^https?:\/\//.test(v.clientUrl) && URL.canParse(v.clientUrl)))
     && (v.activationDeadline === undefined || integer(v.activationDeadline))
     && (v.grantUntil === undefined || integer(v.grantUntil))
+    && (v.endingAt == null || integer(v.endingAt))
     && (v.holdStatus == null || ["active", "released", "captured"].includes(String(v.holdStatus)))
     && ["egressIp", "country", "title", "contractStatus"].every(k => v[k] === undefined || nullableText(v[k]))
     && (v.egressDiffers === undefined || typeof v.egressDiffers === "boolean")

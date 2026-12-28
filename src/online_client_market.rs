@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) mod ai_reach;
+pub(crate) mod expiry;
 pub(crate) mod lifecycle;
 mod reconcile;
 pub(crate) use reconcile::run;
@@ -2255,14 +2256,15 @@ fn buyer_leases(
         EXISTS(SELECT 1 FROM public_hosts p WHERE p.label=r.alias AND p.subject_id=r.id AND {WORKSPACE_ACCESS}),
         (SELECT json_group_array(b.share_id) FROM online_client_share_bindings b JOIN shares s ON s.share_id=b.share_id
           WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL),
-        CASE WHEN r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN l.check_json END
+        CASE WHEN r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL THEN l.check_json END,
+        {ending_at}
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         {LEASE_TERM_JOINS}
         LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id WHERE r.buyer_id=?1
         AND (NOT ?2 OR r.released_at IS NULL OR r.id=?3)
         AND (?4 IS NULL OR r.id=?4)
-        ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END")).market()?;
+        ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ENDING_AT)).market()?;
     let rows = stmt
         .query_map(params![buyer_id, query.current, query.focus, query.lease_id], |r| {
             let alias: String = r.get(2)?;
@@ -2294,6 +2296,7 @@ fn buyer_leases(
                 "canOpen": r.get::<_,bool>(34)?,
                 "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(35)?).unwrap_or_default(),
                 "aiReach": ai_reach::public(&ai_reach::stored(r.get(36)?), stamp()),
+                "endingAt": r.get::<_,Option<i64>>(37)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,
             });
             // paidThrough, nextChargeAt, termEndsAt, endedAt, trialSecondsRemaining.

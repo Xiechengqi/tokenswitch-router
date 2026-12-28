@@ -9,6 +9,7 @@ export function openRental(key: RentalKey, id: string) {
     params.set("view", "catalog");
     params.set("scope", "mine");
     params.set(key, id);
+    if (key === "recordId") params.delete("leaseAction");
     params.delete("section");
     params.delete("focus");
   });
@@ -21,6 +22,7 @@ export function closeRental(key: RentalKey) {
   } else {
     replaceCurrentSearch(params => {
       params.delete(key);
+      if (key === "recordId") params.delete("leaseAction");
       if (key === "subscriptionId") {
         params.delete("marketShare");
         params.delete("seatId");

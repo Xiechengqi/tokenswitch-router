@@ -3,7 +3,7 @@
 use super::*;
 use crate::config::ServiceNoticeLimits;
 
-pub(super) const SERVICE_PURPOSES: &str = "'service_paused','service_recovery_summary','service_ending_warning','service_ended','funding_summary','service_status_summary'";
+pub(super) const SERVICE_PURPOSES: &str = "'service_paused','service_recovery_summary','service_ending_warning','service_ended','funding_summary','client_renewal_shortfall','service_status_summary'";
 
 pub(super) fn is_service(purpose: &str) -> bool {
     matches!(
@@ -13,6 +13,7 @@ pub(super) fn is_service(purpose: &str) -> bool {
             | "service_ending_warning"
             | "service_ended"
             | "funding_summary"
+            | "client_renewal_shortfall"
             | "service_status_summary"
     )
 }

@@ -131,6 +131,8 @@ export function listingBlocker(check: ListingPreflight): ListingBlocker | null {
 }
 
 export type OnlineLease = {
+  /** Business deadline in seconds. No deadline for a renewing or open-ended lease. */
+  endingAt?: number | null;
   canOpen?: boolean;
   shareIds?: string[];
   activationDeadline?: number;
@@ -320,6 +322,27 @@ export async function onlineRequest<T>(path: string, method = "GET", body?: unkn
         }),
   }, auth);
   return parseJson<T>(response);
+}
+
+export function leaseExpiryTime(end: number | null | undefined, locale: string, now = Date.now()) {
+  const seconds = (end ?? 0) - Math.floor(now / 1000);
+  if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 72 * 3600) return null;
+  const [size, unit] = seconds >= 2 * 86400 ? [86400, "day"] as const
+    : seconds >= 3600 ? [3600, "hour"] as const : seconds >= 60 ? [60, "minute"] as const : [1, "second"] as const;
+  return new Intl.RelativeTimeFormat(locale).format(Math.floor(seconds / size), unit);
+}
+
+export async function downloadWorkspaceBackup(id: string) {
+  const response = await authFetch(`/v1/client-market/online/leases/${encodeURIComponent(id)}/backup`, {
+    method: "POST", cache: "no-store",
+  });
+  if (!response.ok || response.headers.get("content-type") !== "application/zip") throw new Error("Backup unavailable");
+  const url = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `workspace-${id}.zip`;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function getOnlineListings(signal?: AbortSignal) {

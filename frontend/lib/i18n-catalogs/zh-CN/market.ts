@@ -205,6 +205,7 @@ export default {
  "marketCheckout.warningTitle": "请在 {chain} 上精确转入 {amount} {symbol}。",
  "marketNotifications.empty": "暂无通知。",
  "marketNotifications.kind.client_ai_unreachable": "租用的 Client 无法访问模型服务",
+ "marketNotifications.kind.client_lease_expiring": "租用的 Client 即将到期",
  "marketNotifications.kind.client_termination_claim": "Client 退租补偿申诉",
  "marketNotifications.kind.client_termination_settled": "Client 退租已结算",
  "marketNotifications.kind.commission_policy_changed": "Provider 平台服务费已更新",

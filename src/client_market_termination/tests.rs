@@ -792,6 +792,19 @@ fn voluntary_exit_returns_unused_less_compensation_and_replays_exactly_once() {
     assert_eq!(t.compensation_units, units_from_minor(1000).unwrap());
     assert_eq!(t.status, "completed");
     assert_eq!(t.cutoff_at, at);
+    let raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox
+        WHERE recipient_user_id='buyer' AND event_kind='client_termination_settled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let p: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p["leaseId"], INSTALL);
+    assert_eq!(p["reason"], "voluntary");
+    assert_eq!(p["deleted"], true);
+    assert_eq!(p["walletReturnUnits"], t.returned_units.to_string());
     assert_eq!(
         conn.query_row(
             "SELECT COUNT(*) FROM market_notification_outbox

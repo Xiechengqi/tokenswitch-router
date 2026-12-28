@@ -457,7 +457,86 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
 }
 
 #[test]
-fn financial_receipts_stay_english_and_only_share_service_alerts_are_bilingual() {
+fn client_expiry_links_and_warnings_are_bilingual_and_scoped_to_the_rental() {
+    let host = "https://router.example";
+    assert!(kind("client_lease_expiring").unwrap().mandatory);
+    for (term, zh, en, renew) in [
+        ("monthly", "自动续租已关闭", "Auto-renewal is off", true),
+        ("free", "免费期", "free term", false),
+        ("trial", "试用", "trial", true),
+        ("reclaim", "卖家", "seller", false),
+    ] {
+        let i = item(
+            "client_lease_expiring",
+            json!({"leaseId":"a/b","clientLabel":"my-host","endsAt":1792886400,"term":term}),
+        );
+        assert_eq!(purpose(&i), Some("client_lease_expiring"));
+        let (_, html, mail) = render_email(&i, host);
+        for text in [mail, html, render(&i, host).1] {
+            for expected in [
+                zh,
+                en,
+                "my-host",
+                "UTC",
+                "都会删除",
+                "API keys",
+                "recordId=lease%3Aa%2Fb",
+                "leaseAction=backup",
+                "下载备份",
+            ] {
+                assert!(text.contains(expected), "{term}: {expected}");
+            }
+            assert_eq!(text.contains("leaseAction=renew"), renew);
+        }
+    }
+    let i = item(
+        "renewal_upcoming_shortfall",
+        json!({"leaseId":"lease","clientLabel":"box","amountMinor":320,"renewsAt":AT}),
+    );
+    assert_eq!(purpose(&i), Some("client_renewal_shortfall"));
+    for text in [render_email(&i, host).2, render(&i, host).1] {
+        assert!(text.contains("扣款失败会立即收回机器并删除数据") && text.contains("$3.20"));
+        assert!(text.contains("reclaimed immediately") && text.contains("recordId=lease%3Alease"));
+    }
+    let share = item(
+        "renewal_upcoming_shortfall",
+        json!({"amountMinor":320,"renewsAt":AT}),
+    );
+    assert_eq!(purpose(&share), Some("funding_summary"));
+    assert!(!render_email(&share, host).2.contains("reclaimed"));
+}
+
+#[test]
+fn client_termination_reports_actual_returns_only_and_does_not_assume_offline_cleanup() {
+    let host = "https://router.example";
+    for (reason, zh, en) in [
+        ("workspace_expired", "到期未续", "expired"),
+        ("insufficient_funds", "余额不足", "balance"),
+        ("voluntary", "你已退租", "You ended"),
+        ("provider_reclaim", "卖家已收回", "seller reclaimed"),
+        ("trial_completed", "试用期已结束", "trial ended"),
+    ] {
+        let mut i = item(
+            "client_termination_settled",
+            json!({"leaseId":"l","clientReference":"my-host",
+            "role":"buyer","reason":reason,"deleted":true,"walletReturnUnits":"0","amountUnits":"0"}),
+        );
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            assert!(text.contains(zh) && text.contains(en) && text.contains("数据已删除"));
+            assert!(text.contains("再租一台") && text.contains("view=catalog&scope=all"));
+            assert!(!text.contains('$') && !text.contains("suspended"));
+        }
+        i.payload["walletReturnUnits"] = json!("388800");
+        i.payload["compensationUnits"] = json!("17280000");
+        i.payload["deleted"] = json!(false);
+        let text = render_email(&i, host).2;
+        assert!(text.contains("已退回钱包 $0.045") && text.contains("尚未确认"));
+        assert!(text.contains("补偿 $2.00") && text.contains("seller received $2.00"));
+    }
+}
+
+#[test]
+fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
     for kind in KINDS {
         let item = item(
             kind.kind,

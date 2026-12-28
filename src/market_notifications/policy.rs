@@ -100,6 +100,10 @@ pub(super) fn notice_current_tx(
         "market_access_rejected" => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_access_requests WHERE id=?1 AND buyer_user_id=?2 AND status='rejected')",
             params![field("requestId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck market access rejection notice")),
+        "client_lease_expiring" => {
+            let at = DateTime::parse_from_rfc3339(time).map_err(|_| AppError::Internal("invalid reminder time".into()))?;
+            crate::online_client_market::expiry::current_tx(conn, at.timestamp(), &item.recipient_user_id, &item.payload)
+        }
         "client_ai_unreachable" => {
             use crate::online_client_market::ai_reach;
             let (Some(lease), Some(services), Some(since)) = (
@@ -226,7 +230,8 @@ pub(super) fn related_count_tx(
     let rows = {
         let mut statement=conn.prepare("SELECT id,event_kind,payload_json,object_id FROM market_notification_outbox
             WHERE recipient_user_id=?1 AND
-            ((?2='funding_summary' AND event_kind IN ('wallet_low_runway','renewal_upcoming_shortfall') AND substr(created_at,1,10)=substr(?3,1,10))
+            ((?2='funding_summary' AND event_kind IN ('wallet_low_runway','renewal_upcoming_shortfall')
+                AND json_extract(payload_json,'$.leaseId') IS NULL AND substr(created_at,1,10)=substr(?3,1,10))
             OR (?2='service_recovery_summary' AND event_kind='contract_resumed'
                 AND CAST(strftime('%s',created_at) AS INTEGER)/300=CAST(strftime('%s',?3) AS INTEGER)/300))")
             .map_err(db_error("prepare grouped notification"))?;

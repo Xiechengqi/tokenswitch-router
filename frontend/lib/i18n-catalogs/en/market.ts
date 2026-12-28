@@ -205,6 +205,7 @@ export default {
  "marketCheckout.warningTitle": "Send exactly {amount} {symbol} on {chain}.",
  "marketNotifications.empty": "No notifications yet.",
  "marketNotifications.kind.client_ai_unreachable": "AI service unavailable on a rented Client",
+ "marketNotifications.kind.client_lease_expiring": "Client rental ending soon",
  "marketNotifications.kind.client_termination_claim": "Client termination compensation claim",
  "marketNotifications.kind.client_termination_settled": "Client termination settled",
  "marketNotifications.kind.commission_policy_changed": "Provider service fee updated",

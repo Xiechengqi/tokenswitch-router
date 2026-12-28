@@ -958,12 +958,27 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
     if t.status != "completed" {
         return Ok(());
     }
+    // An offline settlement can precede the actual workspace cleanup. The
+    // settlement timestamp alone is not a cleanup receipt.
+    let deleted: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM client_termination_events WHERE termination_id=?1
+            AND action='settled_without_cleanup') OR EXISTS(SELECT 1 FROM client_cleanup_receipts WHERE installation_id=?2)",
+        params![t.id,t.installation_id], |r|r.get(0),
+    ).map_err(db_error("check Client cleanup for receipt"))?;
     for (role, user) in [
         ("buyer", &t.buyer_user_id),
         ("provider", &t.provider_user_id),
     ] {
         if role == "provider" && user == &t.buyer_user_id {
             continue;
+        }
+        let mut payload = json!({"terminationId":t.id,"role":role,"status":t.status,"reason":t.reason,
+            "amountUnits":if role=="buyer" {t.returned_units} else {t.compensation_units}.to_string(),
+            "heldUnits":t.held_units.to_string(),"recordedAt":at,"clientReference":t.client_subdomain.as_deref().unwrap_or(&t.installation_id),
+            "walletReturnUnits":t.returned_units.to_string(),"compensationUnits":t.compensation_units.to_string()});
+        if role == "buyer" {
+            payload["leaseId"] = json!(t.installation_id);
+            payload["deleted"] = json!(deleted);
         }
         crate::market_notifications::enqueue_user_notification_tx(
             conn,
@@ -973,10 +988,7 @@ fn notify_tx(conn: &Connection, t: &Termination, stage: &str, at: &str) -> Resul
             "client_termination",
             &t.id,
             &format!("client_termination:{}:{stage}:{role}", t.id),
-            json!({"terminationId":t.id,"role":role,"status":t.status,"reason":t.reason,
-                "amountUnits":if role=="buyer" {t.returned_units} else {t.compensation_units}.to_string(),
-                "heldUnits":t.held_units.to_string(),"recordedAt":at,"clientReference":t.client_subdomain.as_deref().unwrap_or(&t.installation_id),
-                "walletReturnUnits":t.returned_units.to_string(),"compensationUnits":t.compensation_units.to_string()}),
+            payload,
             at,
         )?;
     }

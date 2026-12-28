@@ -2,7 +2,7 @@
 //! never return the Owner audit envelope or infer history from a live Host.
 use super::*;
 use crate::models::AuthSession;
-use crate::online_client_market::ai_reach;
+use crate::online_client_market::{ai_reach, expiry::ENDING_AT};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -317,7 +317,7 @@ fn detail_tx(
     attach_violations(&mut record, provider.as_deref(), &violations);
     let rental = if record["group"] == "current" {
         conn.query_row(
-            "SELECT r.id,c.id,c.paid_started_at IS NOT NULL,EXISTS(SELECT 1 FROM market_service_disputes d WHERE d.contract_id=c.id AND d.status='open'),
+            &format!("SELECT r.id,c.id,c.paid_started_at IS NOT NULL,EXISTS(SELECT 1 FROM market_service_disputes d WHERE d.contract_id=c.id AND d.status='open'),
                     r.created_at+600,r.grant_until,h.status,
                     r.state='active' AND r.management_version=2 AND coalesce(l.exclusive_management,0) AND coalesce(i.upgrade_capable,1),
                     r.management_version=1,
@@ -328,13 +328,14 @@ fn detail_tx(
                     CASE WHEN r.activated_at IS NOT NULL THEN max(coalesce(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                     c.after_trial,c.status,
                     CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_note END,
-                    l.check_json
-               FROM online_client_leases r LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
+                    l.check_json,{ENDING_AT}
+               FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
+               LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
                JOIN online_client_listings l ON l.installation_id=r.installation_id
                LEFT JOIN installations i ON i.id=r.installation_id
                LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id
-              WHERE r.id=?1 AND r.buyer_id=?2 AND (r.state='starting' OR (r.state='active' AND r.grant_until>unixepoch()))",
+              WHERE r.id=?1 AND r.buyer_id=?2 AND (r.state='starting' OR (r.state='active' AND r.grant_until>unixepoch()))"),
             params![record["installationId"].as_str(),actor.user_id],
             |r| Ok(json!({"leaseId":r.get::<_,String>(0)?,"contractId":r.get::<_,Option<String>>(1)?,
                 "canDispute":r.get::<_,bool>(2)?,"openDispute":r.get::<_,bool>(3)?,"activationDeadline":r.get::<_,i64>(4)?,
@@ -343,6 +344,7 @@ fn detail_tx(
                 // The tenant evaluates the egress IP themselves while the rental runs.
                 "egressIp":r.get::<_,Option<String>>(9)?,"country":r.get::<_,Option<String>>(10)?,
                 "aiReach":ai_reach::public(&ai_reach::stored(r.get(20)?), Utc::now().timestamp()),
+                "endingAt":r.get::<_,Option<i64>>(21)?,
                 "egressDiffers":r.get::<_,bool>(11)?,"title":r.get::<_,Option<String>>(12)?,
                 "reclaimEffectiveAt":r.get::<_,Option<i64>>(13)?,"reclaimMode":r.get::<_,Option<String>>(14)?,
                 "reclaimReason":r.get::<_,Option<String>>(15)?,"billingFrom":r.get::<_,Option<i64>>(16)?,

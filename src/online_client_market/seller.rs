@@ -298,16 +298,8 @@ pub(super) async fn reclaim(
             "reclaim_executed",
             now,
         )?;
-        notify_tenant_tx(
-            &tx,
-            &lease,
-            &format!("reclaim:{now}:executed"),
-            "client_lease_reclaimed",
-            json!({"reason": v.reason}),
-            now * 1000,
-        )?;
         reconcile::fence(&tx, &installation, &lease, now)?;
-    } else {
+    } else if expiry::queue_tx(&tx, now, Some(&lease))? == 0 {
         notify_tenant_tx(
             &tx,
             &lease,

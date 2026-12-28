@@ -22,7 +22,7 @@ const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
 // unread counts and mark-all. The client cannot choose an audience or recipient.
 const VISIBLE: &str = "WITH visible AS (
     SELECT 'market:' || id AS id,
-        CASE WHEN event_kind='client_ai_unreachable' THEN 'client' WHEN event_kind IN (
+        CASE WHEN event_kind IN ('client_ai_unreachable','client_lease_expiring') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
@@ -178,7 +178,8 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
-        if (item.payload.get("shortfallUnits").is_some()
+        if (item.payload.get("leaseId").is_some()
+            || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
             || matches!(
                 item.event_kind.as_str(),

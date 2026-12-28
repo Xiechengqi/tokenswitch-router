@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clientLeaseTerm, clientLeaseTermText, type ClientLeaseTermFields } from "./online-client-market";
+import { clientLeaseTerm, clientLeaseTermText, leaseExpiryTime, type ClientLeaseTermFields } from "./online-client-market";
 import { clientMarketShopMessagesEn, clientMarketShopMessagesZh } from "./client-market-shop-messages";
 
 const paidEnd = 1_769_904_000;
 const ended = 1_767_229_200;
+test("expiry warning uses a future deadline within 72 hours and keeps short terms readable", () => {
+  const when = (seconds: number) => leaseExpiryTime(ended + seconds, "en", ended * 1000);
+  assert.equal(when(72 * 3600 + 1), null);
+  assert.equal(when(72 * 3600), "in 3 days");
+  assert.equal(when(48 * 3600), "in 2 days");
+  assert.equal(when(3600), "in 1 hour");
+  assert.equal(when(60), "in 1 minute");
+  assert.equal(when(0), null);
+  assert.equal(leaseExpiryTime(null, "zh-CN"), null);
+  assert.match(leaseExpiryTime(ended + 7200, "zh-CN", ended * 1000)!, /2\s*小时后/);
+});
+
 type Lease = ClientLeaseTermFields & { state: string; cyclePriceMinor: number };
 const paid = (fields: Partial<Lease> = {}): Lease => ({ state: "active", cyclePriceMinor: 500, ...fields });
 const free = (fields: Partial<Lease> = {}): Lease => ({ state: "active", cyclePriceMinor: 0, ...fields });

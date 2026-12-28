@@ -1,6 +1,7 @@
 "use client";
 
 import { LeaseActions } from "./lease-actions";
+import { LeaseExpiry } from "./lease-expiry";
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { ChevronDown, Loader2, MessageCircle, TriangleAlert } from "lucide-react";
@@ -87,6 +88,10 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
   const trialChoice = !!row && !!rental && !!row.contractId && row.group === "current" && !rental.reclaimEffectiveAt
     && (row.cyclePriceMinor ?? 0) > 0 && (row.trialSecondsRemaining ?? 0) > 0
     && ["pending_activation", "trialing"].includes(rental.contractStatus || row.contractStatus || "") && !!rental.afterTrial;
+  const changeTrial = trialChoice ? () => setAfterTrial({
+    contractId: row.contractId!, name: rental.title || clientRentalLabel(row), to: rental.afterTrial === "end" ? "continue" : "end",
+    price: formatUsdMoney(row.cyclePriceMinor!, locale), trialSecondsRemaining: row.trialSecondsRemaining ?? 0,
+  }) : undefined;
   return (
     <div className="grid min-w-0 gap-3" data-testid="client-rental-detail">
       {busy ? (
@@ -106,6 +111,8 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
         <>
           <p className="break-all text-sm font-semibold">{clientRentalLabel(row)}</p>
           {row.status === "activation_failed" && <p role="status">{t("lease.activationFailed")}</p>}
+          {rental && <LeaseExpiry drawer lease={rental} onChanged={changed}
+            continueTrial={rental.afterTrial === "end" ? changeTrial : undefined} />}
           {rental?.reclaimEffectiveAt ? (
             <div role="status" className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950">
               <TriangleAlert aria-hidden className="mt-1 size-4 shrink-0 text-amber-600" />
@@ -132,14 +139,11 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               items={[
                 { label: t("rentalAudit.status"), value: t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`) },
                 { label: t("rentalAudit.price"), value: price(row) },
-                { label: t("account.market.col.term"), value: date(row.periodEnd || row.expiresAt) },
+                { label: t("account.market.col.term"), value: date(rental.endingAt ? new Date(rental.endingAt * 1000).toISOString() : row.periodEnd || row.expiresAt) },
                 ...(billedTime(rental) ? [{ label: t("clientRentals.billedHours"), value: billedTime(rental) }] : []),
                 ...(trialChoice ? [{
                   label: t("clientMarket.mine.afterTrial"),
-                  value: <button type="button" className="rounded text-left font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-accent" onClick={() => setAfterTrial({
-                    contractId: row.contractId!, name: rental.title || clientRentalLabel(row), to: rental.afterTrial === "end" ? "continue" : "end",
-                    price: row.cyclePriceMinor != null ? formatUsdMoney(row.cyclePriceMinor, locale) : "", trialSecondsRemaining: row.trialSecondsRemaining ?? 0,
-                  })}>
+                  value: <button type="button" className="rounded text-left font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-accent" onClick={changeTrial}>
                     {t(rental.afterTrial === "end" ? "clientMarket.mine.afterTrialEnd" : "clientMarket.mine.afterTrialContinue")}
                     <span className="ml-1 text-xs font-normal text-muted-foreground">· {t("clientMarket.mine.change")}</span>
                   </button>,
@@ -150,7 +154,6 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               <p className="break-all"><span className="text-muted-foreground">{t("clientMarket.shop.address")} · </span>{rental.clientUrl}</p>
               <p className="break-all text-xs text-muted-foreground">{t("workspace.setup")}</p>
             </>}
-            {rental.grantUntil && <p className="text-xs">{t("clientMarket.shop.grant")} · {date(new Date(rental.grantUntil * 1000).toISOString())}</p>}
             {rental.holdStatus && <p className="text-xs text-muted-foreground">{t(`lease.hold.${rental.holdStatus}`)}</p>}
             <LeaseActions id={rental.leaseId} upgradeTarget={rental.canUpgrade ? clientRentalLabel(row) : undefined} active={row.canOpen !== false && !!row.activatedAt && !row.endedAt} canEnd={!row.endedAt} onChanged={changed} />
           </div>}
@@ -205,7 +208,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
           ) : null}
           {rental && row.group === "current" ? (
             <DetailRows>
-              {row.cyclePriceMinor != null && row.contractId ? (
+              {row.cyclePriceMinor != null && row.contractId && !rental.reclaimEffectiveAt && !(trialChoice && rental.afterTrial === "end") ? (
                 <MarketWalletRenewalCard
                   contractId={row.contractId}
                   refreshKey={JSON.stringify([

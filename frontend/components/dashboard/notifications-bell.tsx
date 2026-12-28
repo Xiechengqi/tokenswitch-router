@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
+import { clientLeaseActions, getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -200,7 +200,8 @@ export function NotificationsBell() {
         <ul ref={listRef} className="max-h-[min(24rem,calc(100vh-8rem))] divide-y divide-border overflow-y-auto overscroll-contain">
           {items.map((item) => {
             const order = item.eventKind === "voucher_order_updated";
-            const amount = order ? null : payloadAmount(item.payload);
+            const leaseActions = clientLeaseActions(item);
+            const amount = order || leaseActions ? null : payloadAmount(item.payload);
             const outage = outageMessage(item.eventKind, item.payload, alertWords);
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || item.eventKind === "share_daily_paused";
             const alertCopy = localizedNotice(item, locale);
@@ -222,7 +223,7 @@ export function NotificationsBell() {
                   })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
-                {item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {!leaseActions && item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
                 {item.eventKind === "earnings_converted" && (
                   <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
                 )}
@@ -279,7 +280,13 @@ export function NotificationsBell() {
                 </p>
                 {["wallet_transfer_sent", "wallet_transfer_received", "wallet_transfer_pending", "wallet_transfer_cancelled"].includes(item.eventKind) ? <p className="mt-1 break-all text-xs text-muted-foreground">{String(item.payload[item.eventKind === "wallet_transfer_received" ? "senderEmail" : "recipientEmail"] ?? "")}</p> : null}
                 {item.eventKind === "commission_policy_changed" && typeof item.payload.rateBps === "number" && typeof item.payload.effectiveAt === "string" && Number.isFinite(Date.parse(item.payload.effectiveAt)) ? <p className="mt-1 text-xs leading-5 text-muted-foreground">{t("commission.scheduled", { rate: (item.payload.rateBps / 100).toString(), time: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.payload.effectiveAt)) })}</p> : null}
-                {item.category !== "system" || session?.isAdmin ? (
+                {leaseActions ? (
+                  <div className="flex min-w-0 flex-wrap gap-x-3">
+                    {leaseActions.map(({ label, href }) => (
+                      <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
+                    ))}
+                  </div>
+                ) : item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
                 ) : null}
                 {item.eventKind === "share_daily_quota_used" && item.payload.overflowLimitUsd === 0 && (

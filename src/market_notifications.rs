@@ -34,6 +34,7 @@ pub(crate) fn allow_resend_webhook_ip(ip: std::net::IpAddr) -> bool {
     tracking::allow_webhook_ip(ip)
 }
 
+mod client;
 mod delivery;
 #[cfg(test)]
 mod delivery_tests;
@@ -301,6 +302,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         mandatory: true,
         subject_en: "Share rental termination updated",
         subject_zh: "Share 退租进度更新",
+    },
+    NotificationKind {
+        kind: "client_lease_expiring",
+        mandatory: true,
+        subject_en: "Your Client rental is ending",
+        subject_zh: "租用的 Client 即将到期",
     },
     NotificationKind {
         kind: "client_ai_unreachable",
@@ -1153,6 +1160,9 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             })
         }
         "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
+        "client_lease_expiring" | "client_termination_settled" | "renewal_upcoming_shortfall" => {
+            client::copy(event, p)
+        }
         _ => renewal::copy(event, p),
     }
 }
@@ -1175,6 +1185,15 @@ fn bilingual(item: &Claimed) -> Option<(String, String)> {
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
     if let Some((title, body)) = bilingual(item) {
         let link = email::destination(item, dashboard).unwrap_or_default();
+        if let Some(action) = client::action(item) {
+            let extra = client::extra(item, &link)
+                .map(|(text, url)| format!("\n{text}\n{url}"))
+                .unwrap_or_default();
+            return (
+                title.clone(),
+                format!("{title}\n{body}\n\n{action}\n{link}{extra}"),
+            );
+        }
         let amount = amount_text(&item.payload)
             .map(|n| format!(" · {n}"))
             .unwrap_or_default();

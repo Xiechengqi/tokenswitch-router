@@ -136,7 +136,7 @@ test("Client catalog keeps checkout in Mine and refresh in the filter row", () =
 
 test("the tenant's rental card follows the Share card and opens the console in the dashboard window", () => {
   const rentals = readFileSync(new URL("./my-rentals.tsx", import.meta.url), "utf8");
-  const actions = readFileSync(new URL("./lease-actions.tsx", import.meta.url), "utf8");
+  const detail = readFileSync(new URL("./rental-detail.tsx", import.meta.url), "utf8");
   // Share card grid on the market page; one card wide in the board's "My rental" dialog.
   assert.match(rentals, /className=\{installationId \? "grid min-w-0 grid-cols-1 gap-3" : MARKET_SHARE_CARD_GRID_CLASS\}/);
   assert.match(rentals, /"grid min-w-0 scroll-mt-20 content-start gap-2\.5 rounded-xl border bg-white p-3 shadow-sm outline-none"/);
@@ -144,8 +144,8 @@ test("the tenant's rental card follows the Share card and opens the console in t
   assert.match(rentals, /t\("online\.console"\)/);
   assert.match(rentals, /workspaceEntry\(lease.leaseId\)/);
   assert.match(rentals, /<RentalDetailDrawer/);
-  // Workspace backups are gone from every rental action.
-  assert.doesNotMatch(actions, /backup|lease\.downloaded/);
+  assert.match(rentals, /<LeaseExpiry /);
+  assert.match(detail, /<LeaseExpiry drawer /);
 });
 
 test("Client seller history reads a page on demand and shares the expandable table", () => {

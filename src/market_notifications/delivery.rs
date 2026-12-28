@@ -22,6 +22,10 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         },
         "voucher_seller_changed" => Some("voucher_seller_status"),
         "voucher_card_redeemed" => Some("voucher_card_redeemed"),
+        // A daily summary drops the deadline and may combine Clients with Shares.
+        "renewal_upcoming_shortfall" if item.payload["leaseId"].is_string() => {
+            Some("client_renewal_shortfall")
+        }
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
         "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
@@ -30,6 +34,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             Some("share_daily_renewal_notice")
         }
         "client_ai_unreachable" => Some("client_ai_unreachable"),
+        "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),
         "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),

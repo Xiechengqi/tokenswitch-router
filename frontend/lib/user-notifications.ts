@@ -101,11 +101,12 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   };
 }
 
-/** The Router renders seller and renewal notices from the same snapshot as Telegram. */
+/** The Router renders notices from the same snapshot as Telegram. */
 export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
-  if (category !== "system" && !["market_sold", "seller_income_week", "share_daily_renewal",
+  if (category !== "system" && !["client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+    "market_sold", "seller_income_week", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
@@ -115,8 +116,29 @@ export function localizedNotice(item: UserNotification, locale: string) {
   return { title, summary: typeof summary === "string" ? summary : null };
 }
 
+export function clientLeaseActions({ eventKind, payload }: UserNotification): { label: MessageKey; href: string }[] | null {
+  if (typeof payload.leaseId !== "string" || !payload.leaseId) return null;
+  const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
+  if (eventKind === "client_lease_expiring") {
+    const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
+    if (payload.term !== "monthly" && payload.term !== "trial") return [backup];
+    return [{
+      label: payload.term === "trial" ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew",
+      href: href + "&leaseAction=renew",
+    }, backup];
+  }
+  const manage = { label: "clientRentals.manage", href } as const;
+  if (eventKind === "renewal_upcoming_shortfall") return [manage];
+  if (eventKind === "client_termination_settled" && payload.role === "buyer") {
+    return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];
+  }
+  return null;
+}
+
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
+  const rental = clientLeaseActions(item);
+  if (rental) return rental[0].href;
   if (item.eventKind === "seller_income_week") return PROVIDER_INCOME_HREF;
   if (item.eventKind === "market_sold" && item.objectKind === "client_lease") {
     return clientMarketMineHref(typeof item.payload.installationId === "string" ? item.payload.installationId : undefined);

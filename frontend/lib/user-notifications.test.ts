@@ -1,11 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
-import { localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { clientLeaseActions, localizedNotice, notificationFeed, notificationHref, notificationKindKey, notificationTypeKey, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
+
+test("Client deadlines open the exact rental and only offer valid actions", () => {
+  const eventKind = "client_lease_expiring";
+  const href = "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb";
+  const payload = { leaseId: "a/b", href: "https://invalid.test", summaryZh: "会删除", summaryEn: "will be deleted" };
+  for (const term of ["monthly", "trial", "free", "reclaim"]) {
+    const notice = { ...item, eventKind, objectKind: "client_lease", payload: { ...payload, term } };
+    const renew = term === "monthly" || term === "trial";
+    const actions = clientLeaseActions(notice)!;
+    assert.deepEqual(actions.map(a => a.href), (renew ? ["renew", "backup"] : ["backup"]).map(action => href + "&leaseAction=" + action));
+    assert.equal(notificationHref(notice), actions[0].href);
+    for (const locale of ["en", "zh-CN"] as const) {
+      assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);
+      for (const { label } of actions) assert.ok(messages[locale][label]);
+      assert.ok(messages[locale][notificationTypeKey(eventKind)]);
+    }
+  }
+  const short = { ...item, eventKind: "renewal_upcoming_shortfall", payload };
+  assert.equal(notificationHref(short), href);
+  assert.equal(notificationHref({ ...short, payload: {} }), "/account/wallet/");
+  const receipt = { ...item, objectKind: "client_termination", eventKind: "client_termination_settled" };
+  assert.deepEqual(clientLeaseActions({ ...receipt, payload: { ...payload, role: "buyer" } })?.map(a => a.href),
+    [href, "/client-market/?view=catalog&scope=all"]);
+  assert.equal(clientLeaseActions({ ...receipt, payload: { ...payload, role: "provider" } }), null);
+});
 
 test("seller receipts use the Router's localized snapshot and link to the matching seller view", () => {
   for (const { zh, en, href, payload, ...fields } of sellerNotices) {
