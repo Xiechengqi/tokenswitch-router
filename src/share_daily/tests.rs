@@ -1684,6 +1684,14 @@ fn outages_follow_reports_failed_requests_and_the_routers_own_silence() {
             to: Some(T + 16 * m)
         }
     );
+    // The cause may only be known later. It does not move the start.
+    judge(None, Some(T + 17 * m), 0, T + 18 * m);
+    judge(Some("share_offline"), Some(T + 17 * m), 0, T + 19 * m);
+    judge(Some("quota_blocked"), Some(T + 17 * m), 0, T + 20 * m);
+    assert_eq!(
+        outage::current(&c, SHARE).unwrap(),
+        Some((T + 17 * m, "share_offline".into()))
+    );
 }
 
 #[test]
