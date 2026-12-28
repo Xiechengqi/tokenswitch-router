@@ -722,12 +722,33 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
     assert!(todo("buyer", false, "voucher_late").is_null());
     assert_eq!(todo("owner", true, "owner_vouchers")["count"], 1);
     assert!(todo("issuer", true, "owner_vouchers").is_null());
+    let mut version = 3;
+    for (who, reply, waiting) in [
+        (&seller, "Not received", false),
+        (&buyer, "Receipt attached", true),
+    ] {
+        orders::act(
+            &c,
+            who,
+            &resolvers(OWNER),
+            &oid,
+            version,
+            orders::Operation::Note,
+            Some(reply),
+            later,
+        )
+        .unwrap();
+        version += 1;
+        // The seller has work again only after the buyer answers.
+        assert_eq!(todo("issuer", false, "voucher_late").is_null(), !waiting);
+        assert_eq!(todo("owner", true, "owner_vouchers")["count"], 1);
+    }
     let third = actor(&c, "operator");
     orders::resolve(
         &c,
         &third,
         &oid,
-        3,
+        version,
         orders::Decision::CloseLate,
         "Bank transfer returned",
         later,

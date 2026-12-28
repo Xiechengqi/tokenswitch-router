@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DAY, remaining } from "@/components/market/daily/model";
+import { modelName } from "@/components/market/token/model-groups";
 import { consequence, todoHref, type MarketTodos } from "@/lib/market-todos";
 import { formatUnitsCentsUp, formatWalletUnits } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
@@ -23,7 +24,8 @@ export function MarketTodoList({ page: { total, items } }: { page: MarketTodos }
       </h3>
       <ul className="divide-y divide-slate-200">
         {items.slice(0, expanded ? items.length : PREVIEW).map(item => {
-          const { kind, deadlineMs, amountUnits, label } = item;
+          const { kind, deadlineMs, amountUnits } = item;
+          const label = kind === "token_claim" ? modelName(item.label) : item.label;
           const market = item.market === "client" ? "Client" : item.market === "token" ? "Token" : "Share";
           const effect = t(`notificationCenter.todo.effect.${consequence[kind]}`);
           const left = deadlineMs == null ? null : deadlineMs - now;

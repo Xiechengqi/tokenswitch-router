@@ -115,6 +115,8 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
   const returnedTopupId = params.get("topup");
   const [returnedTopup, setReturnedTopup] = React.useState<MarketWalletTopup | null>(null);
   const [returnPath, setReturnPath] = React.useState<string | null>(null);
+  // A link that names its own errand wins over an older one saved by a checkout.
+  const showErrand = !!errandState.errand && (!returnPath || returnPath === errandState.errand.returnPath);
   const suggestedAmount = params.get("amount");
   const { reload } = data;
   // Redeeming a voucher (here or in the navbar dialog) credits the balance.
@@ -218,7 +220,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
         )}
       />
 
-      {showReturned || returnPath || errandState.errand ? (
+      {showReturned || returnPath || showErrand ? (
         <div role="status" aria-live="polite" className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
           {showReturned ? (
             <span className="flex items-center gap-2">
@@ -226,7 +228,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
               {t(`walletPage.topupState.${returnedState}`)}
             </span>
           ) : <span />}
-          {errandState.errand ? (
+          {showErrand ? (
             <BalanceErrandRow state={errandState} framed={false} />
           ) : returnPath ? (
             <Link href={returnPath} className="inline-flex min-h-11 items-center whitespace-nowrap font-medium text-accent underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
