@@ -485,7 +485,7 @@ export function ModelDrawer({
                       <span className="hidden text-right tabular-nums text-slate-700 sm:block">
                         {first == null ? "—" : seconds(t, first)}
                       </span>
-                      <UsageTrend value={v.usageComparison} />
+                      <UsageTrend value={v.usageComparison} pooled />
                     </button>
                   );
                 })}

@@ -29,15 +29,20 @@ export function UsageLine({ input, output, estimate }: {
   );
 }
 
-export function UsageTrend({ value, showModel }: { value?: UsageComparison | null; showModel?: boolean }) {
+export function UsageTrend({ value, showModel, pooled }: {
+  value?: UsageComparison | null;
+  showModel?: boolean;
+  /** Several sellers stand behind this row; the figures are of one of them. */
+  pooled?: boolean;
+}) {
   const { t, locale } = useLocaleText();
   if (!value) return null;
   const high = value.inputHigh || value.outputHigh;
   if (!high && value.hidden == null) return null;
   const label = t(value.inputHigh && value.outputHigh ? "market.usage.both" : value.inputHigh ? "market.usage.input" : "market.usage.output");
   const text = high
-    ? value.ratio == null ? label : t("market.usage.high", { label, ratio: value.ratio.toLocaleString(locale, { maximumFractionDigits: 1 }) })
-    : t("market.usage.hidden", { percent: Math.round(value.hidden! * 100) });
+    ? value.ratio == null ? label : t(pooled ? "market.usage.pooledHigh" : "market.usage.high", { label, ratio: value.ratio.toLocaleString(locale, { maximumFractionDigits: 1 }) })
+    : t(pooled ? "market.usage.pooledHidden" : "market.usage.hidden", { percent: Math.round(value.hidden! * 100) });
   const detail = showModel ? value.model + " · " + text : text;
   return (
     <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate rounded-md px-2 py-1 text-xs tabular-nums " +

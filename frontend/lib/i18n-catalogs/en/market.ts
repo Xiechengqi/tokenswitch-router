@@ -142,6 +142,8 @@ export default {
  "market.usage.line": "Seller reported {input} in · {output} out. Router estimates about {countedIn} in · {countedOut} out.{rest}",
  "market.usage.missing": "No comparison available",
  "market.usage.output": "High reported output",
+ "market.usage.pooledHidden": "One seller's unseen output over 7 days · {percent}%",
+ "market.usage.pooledHigh": "{label} · one seller reports {ratio}× the Router estimate",
  "market.usage.reasoning": " About {count} more may be hidden reasoning.",
  "marketAccess.addTitle": "Add a buyer rule",
  "marketAccess.approve": "Approve",

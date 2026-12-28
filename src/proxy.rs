@@ -7073,25 +7073,26 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             "direct",
         )
         .await
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&decoded)
     {
-        let model = doc["model"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| extract_user_model_request_model("gemini", &path, &decoded))
-            .unwrap_or_default();
+        let (store, path) = (state.store.clone(), path.clone());
+        let (id_share, id_client) = (share.to_owned(), installation.to_owned());
+        // The request leaves without waiting for its own estimate.
+        let input = tokio::task::spawn_blocking(move || {
+            let doc = serde_json::from_slice::<serde_json::Value>(&decoded).ok()?;
+            let model = doc["model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| extract_user_model_request_model("gemini", &path, &decoded))
+                .unwrap_or_default();
+            Some(usage_check::Input::new(&doc).for_model(&store, &id_share, &id_client, &model))
+        });
         Some(usage_check::ShareCount {
             conn: state.store.conn.clone(),
             id: id.clone(),
             share: share.into(),
             installation: installation.into(),
             buyer: buyer.clone(),
-            input: usage_check::Input::new(&doc).for_model(
-                &state.store,
-                share,
-                installation,
-                &model,
-            ),
+            input,
         })
     } else {
         None

@@ -186,13 +186,15 @@ impl Peers {
 fn peers(groups: &Groups) -> BTreeMap<String, Peers> {
     let mut totals = BTreeMap::new();
     for (k, v) in groups {
-        let pair = totals.entry((&k.model, &k.seller)).or_insert((0., 0.));
+        let pair = totals.entry((&k.model, &k.seller)).or_insert((0., 0., 0));
         pair.0 += v.output.hidden;
         pair.1 += v.output.reported;
+        pair.2 += v.output.n;
     }
     let mut out = BTreeMap::<String, Peers>::new();
-    for ((model, seller), (h, n)) in totals {
-        if n > 0. {
+    for ((model, seller), (h, n, calls)) in totals {
+        // A handful of calls says nothing about how a model behaves.
+        if n > 0. && calls >= 30 {
             out.entry(model.clone())
                 .or_default()
                 .sorted
@@ -304,13 +306,35 @@ pub(crate) async fn refresh(conn: &tokio::sync::Mutex<Connection>, ts: i64) -> R
         let c = conn.lock().await;
         atomic(&c, |c| publish(c, &k, &v, median, ts))?;
     }
+    // No call in seven days leaves nothing to compare, so a flag ends too.
     let c = conn.lock().await;
-    c.execute(
-        "DELETE FROM usage_comparisons WHERE checked_ms<?1 AND episode IS NULL",
-        params![ts],
-    )?;
-    c.execute("UPDATE usage_comparisons SET input_low_ms=NULL,output_low_ms=NULL WHERE checked_ms<?1 AND (input_low_ms IS NOT NULL OR output_low_ms IS NOT NULL)",params![ts])?;
-    Ok(())
+    atomic(&c, |c| {
+        let ended = c
+            .prepare(
+                "SELECT market,seller,source,model,episode FROM usage_comparisons
+                WHERE checked_ms<?1 AND episode IS NOT NULL",
+            )?
+            .query_map(params![ts], |r| {
+                Ok((
+                    Key {
+                        market: r.get(0)?,
+                        seller: r.get(1)?,
+                        source: r.get(2)?,
+                        model: r.get(3)?,
+                    },
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<crate::db::Result<Vec<_>>>()?;
+        for (k, episode) in ended {
+            super::notices::resolve(c, &k, &episode, ts)?;
+        }
+        c.execute(
+            "DELETE FROM usage_comparisons WHERE checked_ms<?1",
+            params![ts],
+        )?;
+        Ok(())
+    })
 }
 
 pub(crate) fn public(
@@ -414,6 +438,14 @@ mod tests {
         let v = sample(30, true, 10_000, 100, false);
         assert_eq!(v.output.fraction(), Some(0.9));
         assert_eq!(v.scores(peers(&groups)["m"].median("a")).1, None);
+        let few = Key {
+            seller: "new".into(),
+            model: "m".into(),
+            source: "n".into(),
+            market: "share".into(),
+        };
+        groups.insert(few, sample(29, true, 10_000, 10_000, false));
+        assert_eq!(peers(&groups)["m"].median("a"), None);
         add(&mut groups, "c", "x", 700);
         let median = peers(&groups)["m"].median("a");
         assert_eq!(median, Some(0.2));

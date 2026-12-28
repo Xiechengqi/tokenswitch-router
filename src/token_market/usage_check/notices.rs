@@ -93,6 +93,11 @@ pub(super) fn resolve(c: &Connection, k: &Key, id: &str, ts: i64) -> Result<()> 
 
 pub(crate) fn copy(p: &Value) -> LocalizedCopy {
     let source = p["source"].as_str().unwrap_or_default();
+    let (source_zh, source_en) = if p["tokenMarket"] == true {
+        crate::secret_protection::supplier_name(source)
+    } else {
+        (source.to_owned(), source.to_owned())
+    };
     let model = p["model"].as_str().unwrap_or_default();
     let (zh, en) = if p["input"] == true {
         ("输入", "input")
@@ -116,10 +121,10 @@ pub(crate) fn copy(p: &Value) -> LocalizedCopy {
         title_zh: format!("近七天上报的{zh}偏高"),
         title_en: format!("Reported {en} was high over the past seven days"),
         zh: format!(
-            "{source} · {model} 上报{zh} {reported}，Router 估算约 {counted}。{action_zh}估算不用于计费。"
+            "{source_zh} · {model} 上报{zh} {reported}，Router 估算约 {counted}。{action_zh}估算不用于计费。"
         ),
         en: format!(
-            "{source} · {model} reported {reported} {en} tokens. Router estimated {counted}. {action_en} Estimates do not affect billing."
+            "{source_en} · {model} reported {reported} {en} tokens. Router estimated {counted}. {action_en} Estimates do not affect billing."
         ),
     }
 }

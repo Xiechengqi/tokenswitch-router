@@ -3253,6 +3253,8 @@ export type MessageKey =
   | "market.usage.line"
   | "market.usage.missing"
   | "market.usage.output"
+  | "market.usage.pooledHidden"
+  | "market.usage.pooledHigh"
   | "market.usage.reasoning"
   | "marketAccess.addTitle"
   | "marketAccess.approve"

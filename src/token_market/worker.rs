@@ -312,7 +312,8 @@ pub(crate) fn start(state: ServerState) {
             if let Err(e) = usage_check::refresh(&comparisons, now()).await {
                 tracing::warn!(error=%e,"usage comparison refresh failed");
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            // It reads seven days of requests, a page at a time.
+            tokio::time::sleep(Duration::from_secs(600)).await;
         }
     });
     speed::start(state.store.clone());

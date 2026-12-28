@@ -79,7 +79,7 @@ pub(crate) struct ShareCount {
     pub share: String,
     pub installation: String,
     pub buyer: String,
-    pub input: Input,
+    pub input: tokio::task::JoinHandle<Option<Input>>,
 }
 
 impl ShareCount {
@@ -88,6 +88,9 @@ impl ShareCount {
     pub(crate) fn finish(self, output: u64) {
         let ts = now();
         tokio::spawn(async move {
+            let Ok(Some(input)) = self.input.await else {
+                return;
+            };
             let c = self.conn.lock().await;
             if let Err(error) = c.execute(
                 "INSERT OR IGNORE INTO usage_observations
@@ -99,9 +102,9 @@ impl ShareCount {
                     self.share,
                     self.installation,
                     self.buyer,
-                    self.input.count,
+                    input.count,
                     output,
-                    self.input.off,
+                    input.off,
                     ts
                 ],
             ) {

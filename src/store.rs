@@ -15689,6 +15689,11 @@ impl AppStore {
                 "DELETE FROM share_key_days WHERE day<?1",
                 params![(log_cutoff_ts / 86400).min(Utc::now().timestamp() / 86400 - 6)],
             )?;
+            // Token orders are kept, and so is what they are compared with.
+            tx.execute(
+                "DELETE FROM usage_observations WHERE observed_ms<?1 AND market='share'",
+                params![log_cutoff_ts * 1000],
+            )?;
             let _deleted_request_logs = tx
                 .execute(
                     "DELETE FROM share_request_logs

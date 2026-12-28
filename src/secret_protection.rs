@@ -366,7 +366,7 @@ fn digest(
 }
 
 // The names buyers see in the Token Market, as (Chinese, English).
-fn supplier_name(id: &str) -> (String, String) {
+pub(crate) fn supplier_name(id: &str) -> (String, String) {
     static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!(
             "../frontend/lib/generated/token-market-suppliers.json"

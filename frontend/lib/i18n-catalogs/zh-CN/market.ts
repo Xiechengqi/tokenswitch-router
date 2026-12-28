@@ -142,6 +142,8 @@ export default {
  "market.usage.line": "卖家报输入 {input} · 输出 {output}。Router 数到输入约 {countedIn} · 输出约 {countedOut}。{rest}",
  "market.usage.missing": "没有对照",
  "market.usage.output": "输出偏高",
+ "market.usage.pooledHidden": "近七天有卖家的输出里 {percent}% 没有显示",
+ "market.usage.pooledHigh": "{label} · 有卖家报的用量是 Router 估算的 {ratio} 倍",
  "market.usage.reasoning": "其余约 {count} 可能是看不见的思考。",
  "marketAccess.addTitle": "添加买家规则",
  "marketAccess.approve": "批准",
