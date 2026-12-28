@@ -63,7 +63,7 @@ pub(super) fn parallel(daily_usd: i64, max: i64, share_limit: Option<i64>) -> i6
         .map_or(wanted, |limit| wanted.min(limit))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Span {
     pub from: i64,
     /// `None` while the outage goes on.
@@ -99,7 +99,7 @@ pub(super) fn down_since(spans: &[Span], now: i64) -> Option<i64> {
 pub(super) struct Exit {
     pub continuous_ms: i64,
     pub week_ms: i64,
-    /// A reason that does not depend on downtime, only for whole Shares.
+    /// A reason that does not depend on downtime.
     pub breach: Option<&'static str>,
 }
 impl Exit {

@@ -5,6 +5,7 @@ use crate::market_wallet as wallet;
 use orders::Buyer;
 
 mod connection;
+mod content_changes;
 mod day_usage;
 mod interruptions;
 mod listings;
@@ -1041,11 +1042,11 @@ fn a_dearer_renewal_needs_the_buyers_word() {
         };
         offers::update(&c, "seller", &offer, &terms, 2, T).unwrap();
         assert_eq!(
-            code(orders::confirm_renewal(&c, &ann, &id, 90, T)),
+            code(orders::confirm_renewal(&c, &ann, &id, 90, &[], T)),
             "DAILY_REVISION_CHANGED"
         );
         if confirmed {
-            orders::confirm_renewal(&c, &ann, &id, 60, T + 28 * DAY_MS).unwrap();
+            orders::confirm_renewal(&c, &ann, &id, 60, &[], T + 28 * DAY_MS).unwrap();
         }
         pass(&c, T + 30 * DAY_MS);
         let s = sub(&c, &id).unwrap();

@@ -450,46 +450,22 @@ pub(super) fn limit_reached(c: &Connection, share: &str, reason: &str, ts: i64) 
     Ok(reason == "quota_blocked" || full)
 }
 
-/// The plan behind the Share when a paid period begins.
-pub(super) fn keep_plan(c: &Connection, s: &Sub) -> Result<()> {
-    if s.whole {
-        let plan = crate::share_market::daily::share_tx(c, &s.share)?
-            .as_ref()
-            .and_then(pools::plan_of);
-        c.execute(
-            "UPDATE share_daily_subscriptions SET plan=?2 WHERE id=?1",
-            params![s.id, plan],
-        )?;
-    }
-    Ok(())
-}
-
-/// What, besides downtime, lets the renter leave with a refund.
-pub(super) fn breach(c: &Connection, s: &Sub) -> Result<Option<&'static str>> {
-    if !s.whole {
-        return Ok(None);
-    }
-    if exists(
-        c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_private_use WHERE subscription_id=?1 AND status='confirmed' AND day>=?2)",
-        params![s.id, s.first_day.unwrap_or(0)],
-    )? {
+/// Private use remains an immediate exit, as does a smaller whole-account plan.
+pub(super) fn breach(
+    c: &Connection,
+    s: &Sub,
+    state: &content::State,
+) -> Result<Option<&'static str>> {
+    if s.whole
+        && exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM share_daily_private_use WHERE subscription_id=?1 AND status='confirmed' AND day>=?2)",
+            params![s.id, s.first_day.unwrap_or(0)],
+        )?
+    {
         return Ok(Some("private_use"));
     }
-    let bought: Option<String> = c.query_row(
-        "SELECT plan FROM share_daily_subscriptions WHERE id=?1",
-        params![s.id],
-        |r| r.get(0),
-    )?;
-    let Some(bought) = bought else {
-        return Ok(None);
-    };
-    let current = crate::share_market::daily::share_tx(c, &s.share)?
-        .as_ref()
-        .and_then(pools::plan_of);
-    Ok(current
-        .is_some_and(|current| pools::smaller(current, &bought))
-        .then_some("downgraded"))
+    Ok(state.breach(s.whole))
 }
 
 /// Days in the last three months on which this seller used what they had

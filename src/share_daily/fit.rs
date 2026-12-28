@@ -67,7 +67,7 @@ pub(super) fn review(
     };
     if limited
         || !s.can_continue(ts)
-        || renewal::refusal(s, o).is_some()
+        || renewal::refusal(c, s, o, ts)?.is_some()
         || crate::token_market::overflow::spent_tx(c, &s.id, start, Some(today))? > 0
     {
         return Ok(review);

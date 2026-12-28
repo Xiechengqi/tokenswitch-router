@@ -39,6 +39,7 @@ pub(super) struct Quote {
     pub parallel_limit: Option<i64>,
     pub expires_ms: i64,
     pub funding: Value,
+    pub service: Value,
 }
 
 fn stale() -> AppError {
@@ -328,8 +329,8 @@ fn save_quote(
 ) -> Result<Quote> {
     let amount = day_fee(added, rate) * days;
     let terms = crate::market_commission::terms_at_tx(c, &time(ts)?)?;
-    let share_limit =
-        crate::share_market::daily::share_tx(c, &o.share)?.and_then(|share| share.parallel_limit);
+    let share = crate::share_market::daily::share_tx(c, &o.share)?.ok_or_else(stale)?;
+    let sold = content_notices::snapshot(c, &share)?;
     let q = Quote {
         id: id("sdq"),
         kind: if s.is_some() { "expand" } else { "base" },
@@ -340,9 +341,11 @@ fn save_quote(
         first_day: first,
         days,
         amount_units: units(amount),
-        parallel_limit: concurrency(o.whole, total, policy, share_limit),
+        parallel_limit: concurrency(o.whole, total, policy, share.parallel_limit),
         expires_ms: ts + QUOTE_MS,
         funding: json!(funding(c, &buyer.id, amount, ts)?),
+        service: json!({"providerIdentity":share.identity,"subscriptionLevel":sold.level,
+            "fixedModel":share.capability.as_ref().and_then(views::fixed_model)}),
     };
     // Unused quotes are worthless after they expire.
     c.execute(
@@ -353,7 +356,7 @@ fn save_quote(
     c.execute(
         "INSERT INTO share_daily_quotes(id,kind,buyer_user_id,offer_id,offer_revision,subscription_id,
          subscription_revision,daily_usd,rate_milli,first_day,days,amount_units,commission_bps,commission_version,
-         expires_ms,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+         expires_ms,created_ms,sold_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             q.id,
             q.kind,
@@ -370,7 +373,8 @@ fn save_quote(
             terms.rate_bps,
             terms.policy_version,
             q.expires_ms,
-            ts
+            ts,
+            json!(sold).to_string()
         ],
     )?;
     Ok(q)
@@ -425,13 +429,14 @@ struct SavedQuote {
     bps: i64,
     version: i64,
     expires: i64,
+    sold: Option<String>,
 }
 
-fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<SavedQuote> {
+fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<(SavedQuote, Offer)> {
     let q = c
         .query_row(
             "SELECT kind,offer_id,offer_revision,subscription_id,subscription_revision,daily_usd,rate_milli,first_day,
-             days,commission_bps,commission_version,expires_ms FROM share_daily_quotes q WHERE id=?1 AND buyer_user_id=?2
+             days,commission_bps,commission_version,expires_ms,sold_json FROM share_daily_quotes q WHERE id=?1 AND buyer_user_id=?2
              AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE quote_id=q.id)",
             params![id, buyer],
             |r| {
@@ -448,15 +453,21 @@ fn saved_quote(c: &Connection, buyer: &str, id: &str, ts: i64) -> Result<SavedQu
                     bps: r.get(9)?,
                     version: r.get(10)?,
                     expires: r.get(11)?,
+                    sold: r.get(12)?,
                 })
             },
         )
         .optional()?
         .ok_or_else(stale)?;
-    if q.expires <= ts {
+    let o = offer(c, &q.offer)?;
+    if q.expires <= ts
+        || q.offer_revision != o.revision
+        || q.sold.is_none()
+        || q.sold != content_notices::snapshot_json(c, &o.share)?
+    {
         return Err(stale());
     }
-    Ok(q)
+    Ok((q, o))
 }
 
 pub(super) fn check_key(key: &str) -> Result<()> {
@@ -590,7 +601,14 @@ pub(super) fn from_pool(
     first: i64,
     ts: i64,
 ) -> Result<String> {
-    let s = insert_sub(c, o, paid.buyer, false, ts)?;
+    let s = insert_sub(
+        c,
+        o,
+        paid.buyer,
+        false,
+        content_notices::snapshot_json(c, &o.share)?,
+        ts,
+    )?;
     let lot = insert_lot(
         c,
         paid.id,
@@ -634,9 +652,8 @@ pub(super) fn purchase(
         return Ok(found);
     }
     let policy = require_sales(c)?;
-    let q = saved_quote(c, &buyer.id, quote_id, ts)?;
-    let o = offer(c, &q.offer)?;
-    if q.kind != "base" || o.revision != q.offer_revision {
+    let (q, o) = saved_quote(c, &buyer.id, quote_id, ts)?;
+    if q.kind != "base" {
         return Err(stale());
     }
     admit(c, &o, buyer, ts)?;
@@ -648,7 +665,7 @@ pub(super) fn purchase(
         ));
     }
     fits(c, &o, &policy, q.daily)?;
-    let s = insert_sub(c, &o, buyer, false, ts)?;
+    let s = insert_sub(c, &o, buyer, false, q.sold, ts)?;
     // A quote taken just before midnight starts on the day it is used.
     let first = q.first_day.max(day_of(ts));
     let scheduled = first > day_of(ts);
@@ -685,12 +702,19 @@ pub(super) fn purchase(
     Ok(s.id)
 }
 
-fn insert_sub(c: &Connection, o: &Offer, buyer: &Buyer, trial: bool, ts: i64) -> Result<Sub> {
+fn insert_sub(
+    c: &Connection,
+    o: &Offer,
+    buyer: &Buyer,
+    trial: bool,
+    sold: Option<String>,
+    ts: i64,
+) -> Result<Sub> {
     let new = id(if trial { "sdt" } else { "sds" });
     c.execute(
         "INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
-         provider_user_id,entitlement_id,status,created_ms,updated_ms,whole)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10,?11)",
+         provider_user_id,entitlement_id,status,created_ms,updated_ms,whole,sold_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?10,?11,?12)",
         params![
             new,
             if trial { "trial" } else { "paid" },
@@ -702,7 +726,8 @@ fn insert_sub(c: &Connection, o: &Offer, buyer: &Buyer, trial: bool, ts: i64) ->
             o.seller,
             Uuid::new_v4().to_string(),
             ts,
-            o.whole
+            o.whole,
+            sold
         ],
     )?;
     sub(c, &new)
@@ -736,13 +761,11 @@ pub(super) fn expand(
         return Ok(found);
     }
     require_sales(c)?;
-    let q = saved_quote(c, &buyer.id, quote_id, ts)?;
+    let (q, o) = saved_quote(c, &buyer.id, quote_id, ts)?;
     let s = owned(c, buyer, subscription)?;
-    let o = offer(c, &q.offer)?;
     if q.kind != "expand"
         || q.sub.as_deref() != Some(s.id.as_str())
         || q.sub_revision != Some(s.revision)
-        || q.offer_revision != o.revision
         || q.first_day != day_of(ts)
     {
         return Err(stale());
@@ -814,6 +837,12 @@ pub(super) fn activate(c: &Connection, s: &Sub, lot: &Lot, ts: i64) -> Result<()
     };
     if !expected || days < 1 {
         return fail(c, s, lot, "period_over", ts);
+    }
+    if s.status == "renewing"
+        && let Some(reason) = renewal::refusal(c, s, &offer(c, &s.offer)?, ts)?
+    {
+        fail(c, s, lot, reason, ts)?;
+        return renewal::close(c, s, reason, ts);
     }
     let amount = lot.fee() * days;
     let hold = lot
@@ -954,7 +983,7 @@ pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> R
             json!({}),
         ));
     }
-    let s = insert_sub(c, &o, buyer, true, ts)?;
+    let s = insert_sub(c, &o, buyer, true, None, ts)?;
     c.execute(
         "INSERT INTO market_share_trial_scopes(id,buyer_user_id,provider_user_id,share_id,ended_reason,ended_at)
          VALUES(?1,?2,?3,?4,'daily_trial',?5)",
@@ -1079,6 +1108,7 @@ pub(super) fn confirm_renewal(
     buyer: &Buyer,
     subscription: &str,
     rate: i64,
+    changes: &[content::Change],
     ts: i64,
 ) -> Result<()> {
     let s = owned(c, buyer, subscription)?;
@@ -1086,19 +1116,23 @@ pub(super) fn confirm_renewal(
     if s.renewal_rate != Some(rate) || !matches!(s.status.as_str(), "active" | "renewing") {
         return Err(changed(&s));
     }
-    if s.confirmed {
+    let state = content_notices::current(c, &s, ts)?;
+    if state.pending() || state.changes(true) != changes {
+        return Err(changed(&s));
+    }
+    if s.confirmed && !state.needs_consent(&s) {
         return Ok(());
     }
     c.execute(
-        "UPDATE share_daily_subscriptions SET renewal_confirmed=1,revision=revision+1,updated_ms=?2 WHERE id=?1",
-        params![s.id, ts],
+        "UPDATE share_daily_subscriptions SET renewal_confirmed=1,confirmed_changes_json=?3,revision=revision+1,updated_ms=?2 WHERE id=?1",
+        params![s.id, ts,json!(changes).to_string()],
     )?;
     event(
         c,
         &s.id,
         &buyer.id,
         "renewal_confirmed",
-        json!({"rateMilli": rate}),
+        json!({"rateMilli": rate,"changes":changes}),
         ts,
     )
 }

@@ -23,13 +23,20 @@ pub(super) fn start_period(
     ts: i64,
 ) -> Result<()> {
     let min = offer(c, &s.offer)?.min.min(daily);
+    let carried = s.status != "pending" && content_notices::current(c, s, ts)?.pending();
+    let sold = if carried || s.status == "pending" {
+        s.sold.clone()
+    } else {
+        content_notices::snapshot_json(c, &s.share)?
+    };
     c.execute(
         "UPDATE share_daily_subscriptions SET status='active',current_daily_usd=?2,next_daily_usd=NULL,
          locked_rate_milli=?3,period_min_usd=?4,period_seq=?5,period_first_day=?6,renewal_rate_milli=NULL,
+         sold_json=?8,content_state_json=CASE WHEN ?9 THEN content_state_json END,confirmed_changes_json=NULL,
          renewal_confirmed=0,renewal_deadline_ms=NULL,exit_notice_ms=NULL,revision=revision+1,updated_ms=?7 WHERE id=?1",
-        params![s.id, daily, rate, min, seq, first, ts],
+        params![s.id, daily, rate, min, seq, first, ts, sold, carried],
     )?;
-    whole::keep_plan(c, s)
+    Ok(())
 }
 
 /// No more periods. Money of days already sold keeps settling on its own.
@@ -101,7 +108,9 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
     if s.next() == 0 || s.declined || o.status == "closed" {
         return Ok(());
     }
-    let confirm = o.rate > s.locked_rate.unwrap_or(o.rate) && !s.confirmed;
+    let state = content_notices::current(c, &s, ts)?;
+    let confirm =
+        state.needs_consent(&s) || (o.rate > s.locked_rate.unwrap_or(o.rate) && !s.confirmed);
     c.execute(
         "UPDATE share_daily_subscriptions SET renewal_rate_milli=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, o.rate, ts],
@@ -114,19 +123,37 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         json!({"rateMilli": o.rate, "dailyUsd": s.next(), "confirm": confirm}),
         ts,
     )?;
-    let at = end_ms(&s);
-    if at <= ts {
+    remind(c, &sub(c, id)?, &o, &state, ts)
+}
+
+pub(super) fn remind(
+    c: &Connection,
+    s: &Sub,
+    o: &Offer,
+    state: &content::State,
+    ts: i64,
+) -> Result<()> {
+    let at = end_ms(s);
+    let id = &s.id;
+    let changes = state.changes(true);
+    // Wait for the seller's grace period before mentioning a change to the buyer.
+    if at <= ts || state.pending() {
         return Ok(());
     }
     let plan = renewal_plan::plan(c, &s.buyer, ts, at, Some(id))?;
     let Some(due) = plan.get(id) else {
         return Ok(());
     };
-    let held = finance_held(c, &s)?;
+    let held = finance_held(c, s)?;
+    let higher = s
+        .renewal_rate
+        .is_some_and(|rate| rate > s.locked_rate.unwrap_or(rate))
+        && !s.confirmed;
+    let confirm = higher || state.needs_consent(s);
     let mut detail = json!({"amountUnits": units(due.amount), "dailyUsd": (!s.whole).then(|| s.next()), "confirm": confirm,
-        "atMs": at, "periodSeq": s.seq, "financeHold": held,
+        "changes":changes, "higher":higher, "atMs": at, "observedMs":ts, "periodSeq": s.seq, "financeHold": held,
         "shortfallUnits": units(if held { 0 } else { due.shortfall() })});
-    let fit = fit::review(c, &s, &o, &policy(c)?, ts)?.fit;
+    let fit = fit::review(c, s, o, &policy(c)?, ts)?.fit;
     if !fit.is_null() {
         detail["fit"] = fit;
     }
@@ -135,7 +162,7 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         "buyer",
         &s.buyer,
         "share_daily_renewal",
-        &s,
+        s,
         &s.seq.to_string(),
         detail,
         ts,
@@ -143,18 +170,20 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
 }
 
 /// Why there will be no next period, if so.
-pub(super) fn refusal(s: &Sub, o: &Offer) -> Option<&'static str> {
-    if s.next() == 0 {
+pub(super) fn refusal(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<Option<&'static str>> {
+    Ok(if s.next() == 0 {
         Some("cancelled")
     } else if s.declined {
         Some("seller_declined")
     } else if o.status == "closed" {
         Some("offer_closed")
+    } else if content_notices::current(c, s, ts)?.needs_consent(s) {
+        Some("content_not_confirmed")
     } else if s.renewal_rate.unwrap_or(o.rate) > s.locked_rate.unwrap_or(o.rate) && !s.confirmed {
         Some("price_not_confirmed")
     } else {
         None
-    }
+    })
 }
 
 /// The period is over: take the next one, wait, or end.
@@ -168,7 +197,7 @@ pub(super) fn turn(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return Ok(());
     }
     let o = offer(c, &s.offer)?;
-    if let Some(reason) = refusal(&s, &o) {
+    if let Some(reason) = refusal(c, &s, &o, ts)? {
         return close(c, &s, reason, ts);
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);
@@ -331,7 +360,7 @@ pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return Ok(());
     }
     let o = offer(c, &s.offer)?;
-    if let Some(reason) = refusal(&s, &o) {
+    if let Some(reason) = refusal(c, &s, &o, ts)? {
         return close(c, &s, reason, ts);
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);

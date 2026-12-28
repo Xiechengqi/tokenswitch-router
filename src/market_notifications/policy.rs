@@ -124,6 +124,11 @@ pub(super) fn notice_current_tx(
             ).optional().map_err(db_error("recheck Client AI notice"))?.flatten();
             Ok(!services.is_empty() && ai_reach::blocked_since(&ai_reach::stored(check), since.timestamp(), now) == services)
         }
+        "share_daily_changed" => {
+            let at = DateTime::parse_from_rfc3339(time)
+                .map_err(|_| AppError::Internal("invalid change notice time".into()))?;
+            crate::share_daily::content_notices::current_tx(conn,&item.recipient_user_id,&item.payload,at.timestamp_millis())
+        }
         "share_daily_listing_idle" => {
             let at = DateTime::parse_from_rfc3339(time)
                 .map_err(|_| AppError::Internal("invalid listing notice time".into()))?;

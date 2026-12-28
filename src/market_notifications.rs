@@ -142,6 +142,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每周收入汇总",
     },
     NotificationKind {
+        kind: "share_daily_changed",
+        mandatory: true,
+        subject_en: "Your Share service changed",
+        subject_zh: "Share 服务内容有变化",
+    },
+    NotificationKind {
         kind: "share_daily_listing_idle",
         mandatory: false,
         subject_en: "Share listings without a buyer",
@@ -1375,6 +1381,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
+        "share_daily_changed" => Some(renewal::changed(p)),
         "share_daily_quota_low" | "share_daily_quota_used" => {
             let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
             let used = event == "share_daily_quota_used";

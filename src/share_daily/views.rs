@@ -28,6 +28,12 @@ pub(crate) fn share_name(c: &Connection, share: &str) -> Result<Option<String>> 
     .optional()?)
 }
 
+pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -> Option<&str> {
+    cap.upstream_model
+        .as_deref()
+        .filter(|_| cap.model_mode == "fixed")
+}
+
 fn shown(c: &Connection, share: &str) -> Result<Shown> {
     let name = share_name(c, share)?;
     let bound = daily::share_tx(c, share)?;
@@ -41,11 +47,7 @@ fn shown(c: &Connection, share: &str) -> Result<Shown> {
         .cloned()
         .collect();
     models.dedup();
-    let fixed_model = capability.as_ref().and_then(|capability| {
-        (capability.model_mode == "fixed")
-            .then(|| capability.upstream_model.clone())
-            .flatten()
-    });
+    let fixed_model = capability.as_ref().and_then(fixed_model).map(str::to_owned);
     Ok(Shown {
         name,
         parallel_limit,
@@ -258,7 +260,17 @@ fn summary(
     };
     let used = used.or_else(|| Some(account["today"]["renterPicos"].as_str()?.to_owned()));
     let open = open_lot(c, &s.id)?;
-    let clock = settle::exit_view(c, s, ts)?;
+    let content = content_notices::current(c, s, ts)?;
+    let exit = settle::exit_clock(c, s, ts, &content)?.map(|clock| {
+        json!({
+            "allowed": clock.allowed(),
+            "reason": clock.breach.unwrap_or("outage"),
+            "changes": content.changes(true),
+            "continuousMs": clock.continuous_ms,
+            "weekMs": clock.week_ms,
+            "requiredMs": EXIT_MS,
+        })
+    });
     let rate = s.renewal_rate.unwrap_or(o.rate);
     let policy = policy(c)?;
     let left = (o.total - sold(c, &s.share)?).max(0);
@@ -301,8 +313,8 @@ fn summary(
             "rateMilli": rate,
             "priced": s.renewal_rate.is_some(),
             "amountUnits": units(day_fee(s.next(), rate) * PERIOD_DAYS),
-            "needsConfirmation": s.renewal_rate.is_some_and(|rate| rate > s.locked_rate.unwrap_or(rate)) && !s.confirmed,
-            "confirmed": s.confirmed,
+            "needsConfirmation": !content.pending() && s.renewal_rate.is_some_and(|rate| (rate > s.locked_rate.unwrap_or(rate) && !s.confirmed) || content.needs_consent(s)),
+            "confirmed": s.confirmed && !content.needs_consent(s),
             "declined": s.declined || o.status == "closed",
             "deadlineMs": s.deadline,
         })),
@@ -324,13 +336,7 @@ fn summary(
         "outage": outage.is_some(),
         "outageSinceMs": outage.as_ref().map(|(start, _)| start),
         "outageReason": outage.as_ref().map(|(_, reason)| if seller {reason.as_str()} else {outage::buyer_reason(reason)}),
-        "exit": clock.map(|clock| json!({
-            "allowed": clock.allowed(),
-            "reason": clock.breach.unwrap_or("outage"),
-            "continuousMs": clock.continuous_ms,
-            "weekMs": clock.week_ms,
-            "requiredMs": EXIT_MS,
-        })),
+        "exit": exit,
         "trialEndsMs": s.trial_ends,
         "endReason": s.end_reason,
         "createdMs": s.created,
@@ -753,6 +759,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value
         "rateMilli": o.rate,
         "trialEnabled": o.trial,
         "advice": advice,
+        "contentImpact": content_notices::impact(c,o,ts)?,
         "soldDailyUsd": sold,
         "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),

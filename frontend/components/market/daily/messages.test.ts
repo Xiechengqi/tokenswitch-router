@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, messages } from "@/lib/i18n-all";
-import { listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
+import { changeText, listingAdvice, outageMessage, outageReason, renewalPause, renewalSummary, sellingOutage, subscriptionOutage } from "./messages";
 import { downFirst, HOUR, type ListingReason, type Offer, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -99,6 +99,23 @@ test("seller disconnect notices distinguish quota-only and outage consent", () =
 test("what is down comes first and the rest keeps its order", () => {
   const list = [1, 2, 3, 4].map((id) => ({ id, outage: id > 2 }));
   assert.deepEqual(downFirst(list).map((item) => item.id), [3, 4, 1, 2]);
+});
+
+test("subscription changes name both sides in each language", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const text = changeText([
+      { kind: "model", before: "claude-opus-5-6", after: "claude-haiku-4-5" },
+      { kind: "plan", before: "Claude Max 20x", after: "Claude Pro" },
+      { kind: "provider", before: "anthropic", after: "openai" },
+      { kind: "removed", before: "gpt-5", after: "" },
+      { kind: "model", before: "", after: "gpt-5-mini" },
+      { kind: "provider", before: "official", after: "relay" },
+    ], (key, values) => interpolate(messages[locale][key], values), locale);
+    assert.match(text, locale === "zh-CN" ? /卖家把 Claude Opus 5.6 换成了 Claude Haiku 4.5。/ : /replaced Claude Opus 5.6 with Claude Haiku 4.5/);
+    assert.match(text, /Claude Max 20x.*Claude Pro.*Anthropic.*OpenAI.*GPT-5.*GPT-5 Mini/);
+    assert.match(text, locale === "zh-CN" ? /第三方中转/ : /third-party relay/);
+    assert.ok(!text.includes("{"));
+  }
 });
 
 test("idle listing facts and single-field edits in both languages", () => {

@@ -666,7 +666,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_listing_idle"
+        "share_daily_changed"
+        | "share_daily_listing_idle"
         | "share_daily_down"
         | "share_daily_back"
         | "share_daily_renewal"
@@ -1159,6 +1160,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         || matches!(
             item.event_kind.as_str(),
             "share_daily_down"
+                | "share_daily_changed"
                 | "share_daily_back"
                 | "share_daily_renewal"
                 | "share_daily_renewal_short"

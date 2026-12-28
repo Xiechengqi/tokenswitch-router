@@ -648,6 +648,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         206,
         include_str!("../schema/0206_share_daily_overflow_outage.sql"),
     ),
+    (
+        207,
+        include_str!("../schema/0207_share_daily_sold_content.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

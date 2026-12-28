@@ -16,7 +16,7 @@ import { Dialog, Empty, field, heading } from "@/components/market/token/common"
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
@@ -400,7 +400,8 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
   const w = useWords();
   const clock = useClock();
   const now = useNow();
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
+  const impact = offer.contentImpact;
   const outage = sellingOutage(offer, now, w, clock.at);
   const advice = !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
@@ -478,6 +479,15 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           </p>
         </div>
       )}
+      {impact ? (
+        <Notice title={changeText(impact.changes, t, locale, true)}>
+          {t("shareMarket.change.impact", { buyers: impact.buyers, amount: money(impact.refundUnits) })}{" "}
+          {impact.exitAtMs === null ? t("shareMarket.change.paused") : impact.exitAtMs <= now
+            ? t("shareMarket.change.now")
+            : t("shareMarket.change.deadline", { time: clock.at(impact.exitAtMs) })}{" "}
+          {t("shareMarket.change.restore")}
+        </Notice>
+      ) : null}
       {advice ? (
         <Notice compact tone="neutral" title={advice.title} action={advice.rows.length ? null : share}>
           {advice.rows.length ? (

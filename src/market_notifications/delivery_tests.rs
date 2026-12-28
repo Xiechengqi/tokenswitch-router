@@ -175,6 +175,39 @@ fn idle_listings_are_optional_and_name_the_main_issue_in_both_channels() {
 }
 
 #[test]
+fn changed_service_names_both_sides_and_opens_the_right_card() {
+    let event = "share_daily_changed";
+    for (role, link) in [
+        ("provider", "view=selling&focus=one"),
+        ("buyer", "view=mine&daily=sub"),
+    ] {
+        let notice = item(
+            event,
+            json!({"role":role,"shareId":"one","subscriptionId":"sub","atMs":1,"exitAtMs":1800001,
+            "changes":[{"kind":"model","before":"opus","after":"haiku"},{"kind":"plan","before":"Max","after":"Pro"}]}),
+        );
+        assert_eq!(purpose(&notice), Some(event));
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(
+                text.contains(link)
+                    && text.contains("opus")
+                    && text.contains("haiku")
+                    && text.contains("Max")
+                    && text.contains("Pro")
+            );
+            if role == "provider" {
+                assert!(text.contains("30 分钟内") && text.contains("30 minutes"));
+            } else {
+                assert!(text.contains("退掉剩余天数") && text.contains("switch"));
+            }
+        }
+    }
+}
+
+#[test]
 fn renewal_channels_show_the_gap_and_link_to_the_card_and_top_up() {
     let price = "share_daily_renewal";
     let short = "share_daily_renewal_short";
@@ -740,6 +773,7 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
             let bilingual = matches!(
                 kind.kind,
                 "share_daily_listing_idle"
+                    | "share_daily_changed"
                     | "share_daily_down"
                     | "share_daily_back"
                     | "share_daily_renewal"

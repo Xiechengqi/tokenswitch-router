@@ -14,7 +14,7 @@
 | 扩容 | 立即生效，只付剩余天数的差额，按锁定价与现价中较低者计费 |
 | 缩容、取消 | 当前 30 天结束后生效 |
 | 续订 | 默认开启，到期自动扣下一期。余额不足保留 24 小时，期间不提供服务也不收费 |
-| 涨价 | 只影响下一期。买家不确认就到期结束 |
+| 涨价或服务变差 | 涨价只影响下一期。到期时服务仍有变化或价格上涨，需要买家确认，否则到期结束、不扣款 |
 | 试用 | 1 美元、24 小时，不自动转正 |
 | 并发 | `min(10, 4 + (每日额度 − 15) / 15)`，不超过 Share 自身上限 |
 | 正式买家 | 每个 Share 最多 10 人 |
@@ -26,6 +26,29 @@
 车位、整机租约和整租仍然独占，不能与其他商品并存。卖家是否超售不做判断，由用不了时的自动退款约束。
 
 整台 Client 出租与 Share 使用也互相独占。没有买家的按日或整租挂售不阻止整台出租；租约成立后这些挂售暂停接新单，租约结束再恢复。一旦已有未结束的按日、整租、试用或拼团订阅（或未释放的旧车位），整台 Client 在 Client Market 进入 `share_in_use`，不能报价或成交，全部订阅结束后自动恢复。反方向也一样：只要整台 Client 还有未释放租约（包括正在开通的 `starting`），新购买、试用和拼团绑定都会被拒绝。
+
+### 付款后服务有变化 / Changes after purchase
+
+报价保存供应商类别、能否确认是第三方中转、账号档位和固定模型。付款前再核对一次，内容变化时返回 `DAILY_QUOTE_STALE`，请买家重看报价。次日开通也以购买时为准。扩容不覆盖本期记录。续订成功后才按新内容开始下一期。迁移 0207 之前的付费订阅在第一次能核实内容时补记，不追溯、不通知。试用除外。
+
+| 变化 | 判断依据 |
+| --- | --- |
+| `provider` | 供应商类别改变，或明确从官方账号变为第三方中转。同类换账号不算。仅有密钥或自定义地址无法判断是否中转 |
+| `plan` | 同系列的已知档位降低。升档和未识别档位不算 |
+| `model` | 从自选变为固定，或换成另一个固定模型。价目表别名、大小写和日期后缀不算变化。恢复自选不算变差 |
+| `removed` | 本期买家成功请求过的模型现在被 Share 的请求模型过滤规则拒绝。失败请求、探测和按量订单不算 |
+
+后台按原有节拍检查在用的付费订阅。离线、暂停或信息不全时暂停相应判断，保留已经取得的退出资格。按订阅、当期和变化类型分别累计最近 7 天的时长。首次发现就用 `share_daily_changed` 提醒卖家。卖家在「挂售」可见变化前后、受影响人数、最早可退出时间和全部退出会少收的金额。金额按每笔订单的日结退款和实际佣金计算。修改和下架照常。
+
+同类变化累计满 30 分钟，才通知买家并开放退出。计时未满就改回，买家不会收到提醒。改回后这项退出资格关闭，7 天内再次发生接着累计。整租降档和已确认的私用仍可立即退出。同期同一买家同一 Share 同时出现的变化合并通知，链接直达订阅。发送前复核本期和当前内容。重启不会重复发送。买家可以继续用、退掉剩余天数或「换一个」，退款沿用停服退出的逐日结算。系统不拦请求、不主动退款，也不改变价格或排序。
+
+到期时已通知买家的变化还在，就不自动扣款。未满 30 分钟的变化不影响续订，累计时间和原来的服务记录带入下一期，满 30 分钟照样通知并可退出。锁价后，买家可在订阅卡片上确认已告知的服务变化和新价格。两项同时发生只确认一次。内容再次变差需重新确认。到期未确认按 `content_not_confirmed` 结束。
+
+Each quote and paid period records the provider category, any clear indication of a relay, the plan and the fixed model or model choice. A change before payment requires a fresh quote. Existing periods start with the first reliable observation after the upgrade. Trials are excluded.
+
+A provider change, a switch to a relay, a lower plan, a new or different fixed model, or a filter blocking a model the buyer used successfully alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
+
+A change the buyer was told about stops automatic charging at expiry. One still within the 30 minutes does not: it carries over to the new period, with the same right to leave. One confirmation covers the new service and any price increase. The next paid period starts with the newly accepted service.
 
 ### 挂满 3 天没有新买家
 
@@ -54,7 +77,7 @@
 
 ## 续订资金计划
 
-到期日 00:00 UTC（北京时间 08:00）自动扣下一期 30 天的费用。按到期时间、订阅 ID 升序计算，同一时刻的扣款和重试也用这个顺序。只统计付费、使用中、下期额度大于零、车主未拒绝、挂售未关闭的订阅，包括整租。未锁价时按当前价格估算，涨价要等买家确认才计入。
+到期日 00:00 UTC（北京时间 08:00）自动扣下一期 30 天的费用。按到期时间、订阅 ID 升序计算，同一时刻的扣款和重试也用这个顺序。只统计付费、使用中、下期额度大于零、车主未拒绝、挂售未关闭的订阅，包括整租。未锁价时按当前价格估算，涨价或服务变差要等买家确认才计入。
 
 每份的缺口为截至该份的累计续订金额，加上截至扣款时旧租约已到期且未冻结的应付款，再减钱包可用余额，最低为零。旧租约沿用 `orders::funding` 的口径，同一笔款只算一次。计划不冻结余额，不产生欠费，也不自动充值。
 
@@ -62,7 +85,7 @@
 
 | 时间 | 买家通知 |
 | --- | --- |
-| 到期前 3 天 | `share_daily_renewal` 锁价时说明余额是否足够。缺钱时列出差额和停服时间。涨价先请买家确认，并单独试算接受后的差额。 |
+| 到期前 3 天 | `share_daily_renewal` 锁价时说明余额是否足够。缺钱时列出差额和停服时间。涨价或内容变差先请买家确认，并单独试算接受后的差额。 |
 | 到期前 24 小时内 | `share_daily_renewal_short` 仅在仍有缺口时发出，属于必达通知。同一买家同一批合并，列出受影响份数和最后一份的累计缺口。通知去重键记录每份订阅和期次，重复扫描不重发。 |
 | 到期未能续上 | `share_daily_paused` 说明暂停原因。余额不足时，充值金额扣除已有余额，并计入更早的未付续订和旧租约应付款。已冻结的重试款不再计算。 |
 
@@ -243,7 +266,7 @@ Client 每 5 分钟读一次，只存在内存里；有 `unavailable` 时每分�
 | 用量 | 没有每日额度，只受官方限额约束。并发是 Share 自身的上限 |
 | 独占 | 按账号（`capacity_pool_id`）判断，不按 Share。租期内同账号的其他 Share、Token 市场和免费访问返回 `share_rented_whole`；账号还有别的买家或在售商品时不能上架整租，原因 `account_in_use` |
 | 退款 | 当日价格 × 中断时长 ÷ 服务时长。官方限额用完不算中断 |
-| 退出 | 48 小时中断规则不变。另外两种情况也能退出：卖家私用已记录，账号档位低于下单时的档位 |
+| 退出 | 适用 48 小时中断及服务变化规则。已确认卖家私用或已知账号降档可立即退出 |
 | 展示 | 买家看到估算的每日容量、用满时约合官方价几折，以及卖家近 90 天的私用次数 |
 
 不支持试用、扩容、拼团，也不能和按额度挂售互相修改（`DAILY_MODE_FIXED`），要先下架再重新上架。
@@ -291,5 +314,7 @@ Token 买家用得多时，包月往往更便宜。`GET /v1/token-market/me/plan
 ## 测试
 
 Client 仓库的 `scripts/smoke/daily_quota_scenario.py` 启动真实的 Router、Client 和 SSH 隧道，用 libfaketime 跨过午夜，验证购买、并发、扩容、用尽、结算、故障退款、退出和放款。只能在验收机运行。页面计算和链接判断用 `npm run test:share-daily`。
+
+服务变化的判断和交易用例见 `src/share_daily/content.rs` 与 `src/share_daily/tests/content_changes.rs`，包括旧订阅、离线、重复切换、退款、换订和续订确认。
 
 挂售诊断的 Rust 用例在 `src/share_daily/tests/listings.rs`，覆盖计时、实际可买性、稳定性、家族和整租档位、最低购买与试用、扣佣后盈亏、合并去重和投递前失效。邮件和 Telegram 内容及链接见 `src/market_notifications/delivery_tests.rs`。前端的 `messages.test.ts`、`model.test.ts` 和 `user-notifications.test.ts` 覆盖中英文、单字段预填、续订差额和通知定位。页面验收在 390 和 1360 像素宽度分别检查换行、弹窗预填、保存后提示消失和当前账期不变。

@@ -336,3 +336,4 @@ separate and is not versioned here.
 | 0204 | `0204_client_runtime_gc_protection.sql` | Keeps Client rental obligations and live Share subscriptions safe during offline unlisting and runtime cleanup |
 | 0205 | `0205_share_daily_overflow.sql` | Optional dedicated Token Market key for daily Share subscriptions and indexed key history for the UTC spending limit |
 | 0206 | `0206_share_daily_overflow_outage.sql` | Separate consent for daily Share continuation during seller outages, off for existing subscriptions |
+| 0207 | `0207_share_daily_sold_content.sql` | Save each daily Share quote and paid period’s service, change history and renewal consent / 保存按天订阅报价和本期内容、变化记录与续订确认 |

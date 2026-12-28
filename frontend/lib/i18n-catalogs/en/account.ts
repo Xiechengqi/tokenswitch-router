@@ -278,6 +278,7 @@ export default {
  "notificationCenter.kind.market_alert_matched": "Now available: what you were waiting for",
  "notificationCenter.kind.share_daily_back": "Share subscription restored",
  "notificationCenter.kind.share_daily_claim": "Share claim updated",
+ "notificationCenter.kind.share_daily_changed": "Share service changed",
  "notificationCenter.kind.share_daily_declined": "The seller changed the renewal",
  "notificationCenter.kind.share_daily_down": "Share subscription interrupted",
  "notificationCenter.kind.share_daily_ended": "Share quota ended",

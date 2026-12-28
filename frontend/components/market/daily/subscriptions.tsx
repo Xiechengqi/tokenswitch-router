@@ -19,8 +19,8 @@ import { firstUse } from "./connection";
 import { OverflowSettings } from "./overflow";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
-import { card, daily, DailyBuyer, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
+import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
 import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
@@ -219,7 +219,9 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const { session } = useAuth();
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data: detail } = useDaily<Detail>("me/subscriptions/" + s.id, version + s.revision, 60_000);
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
+  const changes = s.exit?.changes ?? [];
+  const changedService = changes.length > 0;
   const [settings, setSettings] = React.useState(false);
   const [adjusting, setAdjusting] = React.useState<{ suggested?: number } | null>(null);
   const [leaving, leave] = React.useState(false);
@@ -311,6 +313,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
           ? { tone: "idle" as const, text: w("正在结束", "Ending") }
           : s.outage
             ? { tone: "danger" as const, text: downMs ? w(`已中断 ${duration(downMs, w)}`, `Down for ${duration(downMs, w)}`) : w("中断中", "Down") }
+            : changedService ? { tone: "warn" as const, text: t("shareMarket.change.tag") }
             : paid
               ? continuing
                 ? { tone: "sky" as const, text: t("shareMarket.overflow.running") }
@@ -391,8 +394,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       ) : null}
       {active && s.exit?.allowed ? (
         <Notice
-          title={s.exit.reason === "private_use" ? w("车主私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
-            : s.exit.reason === "downgraded" ? w("账号降了档，你可以提前退出", "The account's plan was downgraded: you can leave early")
+          title={changedService ? changeText(changes, t, locale) : s.exit.reason === "private_use" ? w("车主私用了你租的账号，你可以提前退出", "The seller used the account you rent: you can leave early")
             : w(
             `${s.exit.continuousMs >= s.exit.requiredMs ? `已连续 ${duration(s.exit.continuousMs, w)}` : `最近 7 天有 ${duration(s.exit.weekMs, w)}`}用不了，你可以提前退出`,
             `${duration(Math.max(s.exit.continuousMs, s.exit.weekMs), w)} of downtime: you can leave early`,
@@ -404,7 +406,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
             </div>
           }
         >
-          {!s.exit.reason || s.exit.reason === "outage"
+          {changedService ? t(policy?.salesEnabled ? "shareMarket.change.options" : "shareMarket.change.leave") : !s.exit.reason || s.exit.reason === "outage"
             ? w("用不了的那些天已经按规则退款。也可以继续用，照常不变。", "Those days are refunded already. You can also stay; nothing changes.")
             : w("剩余的整天全额退款。也可以继续用，照常不变。", "All full days left are refunded. You can also stay; nothing changes.")}
           {!offline && !outage && s.outage && alternative}
@@ -412,16 +414,14 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       ) : null}
       {active && next > 0 && renewal?.needsConfirmation && !renewal.declined ? (
         <Notice
-          title={w(
-            `下期涨价：${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))} 变为 ${money(renewal.amountUnits)}`,
+          title={changedService && !dearer ? t("shareMarket.change.renew", { amount: money(renewal.amountUnits) }) : w(
+            `下期涨价，${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))} 变为 ${money(renewal.amountUnits)}`,
             `The next period costs ${money(renewal.amountUnits)} instead of ${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))}`,
           )}
-          action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli })}>{w("同意新价格", "Accept the price")}</Button>}
+          action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli, changes })}>{t("shareMarket.change.accept")}</Button>}
         >
-          {w(
-            `${s.whole ? "车主涨了价。" : `车主把折扣从 ${discountText(s.lockedRateMilli ?? 0, w)} 调到 ${discountText(renewal.rateMilli, w)}。`}不确认的话，${clock.at(end)} 到期后结束，不会扣款。`,
-            `If you do not accept, it ends ${clock.at(end)} and nothing is charged.`,
-          )}
+          {changedService ? t(dearer ? "shareMarket.change.both" : "shareMarket.change.newService") + " " : null}
+          {t("shareMarket.change.expiry", { time: clock.at(end) })}
         </Notice>
       ) : null}
       {pause ? (
@@ -498,7 +498,8 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                       ? w("不续订，到期结束", "Cancelled; it ends")
                       : (lets ??
                         (renewal?.needsConfirmation
-                          ? w("等你确认新价格", "Waiting for you to accept the price")
+                          ? t("shareMarket.change.waiting")
+                          : changedService && !renewal?.confirmed ? t("shareMarket.change.later")
                           : dearer
                             ? s.whole ? w(`车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `Now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`) : w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
                           : <>{s.whole ? w(`自动续订，扣 ${money(renewal?.amountUnits ?? 0)}`, `Renews, ${money(renewal?.amountUnits ?? 0)} charged`) : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`)}

@@ -145,7 +145,7 @@ export function Notice({ title, children, action, compact, tone = "warn" }: { ti
   };
   return (
     <div role={tone === "danger" ? "alert" : "status"} className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border", compact ? "mt-3 px-3 py-2 text-xs leading-5" : "mt-4 px-4 py-3 text-sm leading-6", tones[tone])}>
-      <div className="min-w-0 flex-1 basis-64"><strong className="block font-semibold">{title}</strong>{children}</div>
+      <div className="min-w-0 flex-1 basis-64 wrap-anywhere"><strong className="block font-semibold">{title}</strong>{children}</div>
       {action}
     </div>
   );

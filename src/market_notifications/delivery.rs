@@ -31,6 +31,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
+        "share_daily_changed" => Some("share_daily_changed"),
         "share_daily_refunded" if item.payload["items"].is_array() => {
             Some("share_daily_refund_receipt")
         }

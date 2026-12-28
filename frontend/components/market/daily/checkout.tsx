@@ -4,6 +4,7 @@ import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { Dialog } from "@/components/market/token/common";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
@@ -119,13 +120,16 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
   const requestKey = React.useRef({ quote: "", key: "" });
   const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
   const rate = quote?.rateMilli ?? item.rateMilli;
-  const title = item.whole ? w(`整租 ${planName(item)}`, `Rent the whole ${planName(item)}`) : w(`购买 ${planName(item)}`, `Buy ${planName(item)}`);
+  const { t } = useLocaleText();
+  const offered = { ...item, ...quote?.service };
+  const name = planName(offered);
+  const title = item.whole ? w(`整租 ${name}`, `Rent the whole ${name}`) : w(`购买 ${name}`, `Buy ${name}`);
   const { session } = useAuth();
   const offerPath = `/share-market/?view=catalog&buy=${encodeURIComponent(item.id)}&`;
   const returnPath = `${offerPath}dailyUsd=${amount}&start=${today ? "now" : "next"}`;
   const errandLabel = item.whole
-    ? w(`整租 ${planName(item)}`, `Whole ${planName(item)}`)
-    : w(`${planName(item)} 每天 $${amount}`, `${planName(item)}, $${amount}/day`);
+    ? w(`整租 ${name}`, `Whole ${name}`)
+    : w(`${name} 每天 $${amount}`, `${name}, $${amount}/day`);
 
   if (ordered) return <Progress id={ordered} amount={total} close={() => done(ordered)} />;
   if (pay.topup && quote)
@@ -216,18 +220,18 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
         />
         <Balance quote={quote} amount={total} />
       </div>
-      <FixedModel model={item.fixedModel} />
+      <FixedModel model={offered.fixedModel} />
       <Points>
         {(item.whole ? [
           w("租期内这个账号不会再卖给别人，也不对外免费开放。", "For the whole time nobody else can buy or use the account."),
           w("中断多久退多久的钱，每天自动结算。官方限额用完不算中断。", "Downtime is refunded by its length, day by day. A used-up official limit is not downtime."),
           w("车主每天最多自查 $5，用量对你公开；超出算私用，你可以退掉剩余天数。", "The seller may check the account with up to $5 a day, and you see it. Beyond that you can leave and get the remaining days back."),
           w("累计 48 小时用不了，或账号降了档，也可以退掉剩余天数。", "The same after 48 hours of downtime, or if the plan is downgraded."),
-          w("到期自动续订，涨价要你确认，随时可以取消。", "It renews by itself; a higher price needs your consent. Cancel at any time."),
+          t("shareMarket.change.terms"),
         ] : [
           w("用不了的时间，按没用完的额度自动退款，每天结算。", "Downtime is refunded automatically for the quota you did not use, day by day."),
           w("连续 48 小时，或 7 天内累计 48 小时用不了，可以退掉剩余天数。", "After 48 hours of downtime, in a row or within 7 days, you can leave and get the remaining days back."),
-          w("到期自动续订，涨价要你确认。随时可以扩容、缩容或取消。", "It renews by itself; a higher price needs your consent. Grow, shrink or cancel at any time."),
+          t("shareMarket.change.terms"),
         ])}
       </Points>
       {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}

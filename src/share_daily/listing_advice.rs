@@ -92,7 +92,10 @@ fn price(c: &Connection, listing: &Listing, rate: i64, ts: i64) -> Result<Value>
     )?;
     let mut count = 0;
     let mut loss = 0;
-    for s in subs.iter().filter(|s| renewal::refusal(s, o).is_none()) {
+    for s in &subs {
+        if renewal::refusal(c, s, o, ts)?.is_some() {
+            continue;
+        }
         count += 1;
         loss += income(s.next(), o.rate) - income(s.next(), rate);
     }

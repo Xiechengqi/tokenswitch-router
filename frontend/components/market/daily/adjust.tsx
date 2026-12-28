@@ -8,7 +8,7 @@ import { Dialog } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, TopUp, usePayment, useQuote } from "./checkout";
-import { choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, Tag, useClock, useTask, useWords } from "./common";
+import { choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, useClock, useTask, useWords } from "./common";
 import { charge, cost, money, planName, shortDays, STEP, used, type Subscription } from "./model";
 
 /** One control for three things: up grows now, down shrinks the next period,
@@ -91,7 +91,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   return (
     <Dialog
       title={title}
-      subtitle={`${planName(s)} · ${s.shareName ?? ""}`}
+      subtitle={`${planName({ ...s, ...quote?.service })} · ${s.shareName ?? ""}`}
       close={close}
       footer={
         <>
@@ -137,11 +137,11 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
         {text}
         {grows ? <div className="mt-2"><Balance quote={quote} amount={extra} /></div> : null}
       </div>
-      <FixedModel model={s.fixedModel} />
+      <FixedModel model={quote?.service ? quote.service.fixedModel : s.fixedModel} />
       {s.renewal?.declined && value ? (
         <p className={sub}>{w("车主已选择到期不再续给你，下期不会开始，也不扣款。", "The seller will not renew: the next period does not start and is not charged.")}</p>
       ) : s.renewal?.needsConfirmation && value ? (
-        <p className={sub}><Tag tone="warn">{w("涨价", "Price rise")}</Tag> {w("下期价格要你在订阅卡片上确认，否则到期结束。", "Confirm the new price on the card, or it ends with this period.")}</p>
+        <p className={sub}>{t("shareMarket.change.onCard")}</p>
       ) : null}
       {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}
     </Dialog>

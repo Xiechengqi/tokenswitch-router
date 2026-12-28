@@ -193,7 +193,7 @@ fn only_automatic_renewals_spend_the_forecast() {
     let p = notice(&c, PRICE);
     assert_eq!(p["confirm"], true);
     assert_eq!(p["shortfallUnits"], units(54 * USD));
-    orders::confirm_renewal(&c, &buyer("cat"), id, 60, end() - 2 * DAY_MS).unwrap();
+    orders::confirm_renewal(&c, &buyer("cat"), id, 60, &[], end() - 2 * DAY_MS).unwrap();
     assert_eq!(summary()["totalUnits"], units(54 * USD));
     for change in ["next_daily_usd=0", "next_daily_usd=NULL,seller_declined=1"] {
         c.execute(

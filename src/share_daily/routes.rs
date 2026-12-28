@@ -386,6 +386,8 @@ async fn next(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfirmInput {
     rate_milli: i64,
+    #[serde(default)]
+    changes: Vec<content::Change>,
 }
 
 async fn confirm(
@@ -396,7 +398,7 @@ async fn confirm(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| {
-        orders::confirm_renewal(c, &who, &id, input.rate_milli, now())
+        orders::confirm_renewal(c, &who, &id, input.rate_milli, &input.changes, now())
     })
     .await?;
     subscription(&state, &id).await

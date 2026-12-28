@@ -65,6 +65,7 @@ export type Item = Offered & {
 export type Catalog = { policy: Policy; items: Item[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
+  service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel">;
   id: string;
   dailyUsd: number;
   totalDailyUsd: number;
@@ -107,6 +108,7 @@ type Overflow = { revision: number; outage?: boolean; limitUsd?: number; spentUn
 type RecentUsage = { days: number; peakPicos: string; usedPicos: string[] };
 type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
+export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
   id: string;
   periodSeq: number;
@@ -155,7 +157,7 @@ export type Subscription = Offered & {
   outage: boolean;
   outageReason?: "account" | "quota" | "offline" | null;
   outageSinceMs?: number | null;
-  exit: { allowed: boolean; reason: "outage" | "private_use" | "downgraded" | null; continuousMs: number; weekMs: number; requiredMs: number } | null;
+  exit: { allowed: boolean; reason: "outage" | "private_use" | "downgraded" | ServiceChange["kind"] | null; changes?: ServiceChange[]; continuousMs: number; weekMs: number; requiredMs: number } | null;
   trialEndsMs: number | null;
   endReason: string | null;
   createdMs: number;
@@ -230,6 +232,7 @@ export type Offer = Offered &
     creditedUnits: string;
     escrowUnits: string;
     advice?: ListingAdvice | null;
+    contentImpact?: { changes: ServiceChange[]; buyers: number; exitAtMs: number | null; refundUnits: string } | null;
     commissionBps?: number;
     subscriptions?: Subscription[];
   };
@@ -320,7 +323,7 @@ export function renewalLoss(offer: Pick<Offer, "whole" | "rateMilli" | "commissi
   for (const s of offer.subscriptions ?? []) {
     const r = s.renewal;
     if (s.kind !== "paid" || s.status !== "active" || !s.nextDailyUsd || !r || r.declined || r.priced ||
-      (!r.confirmed && offer.rateMilli > (s.lockedRateMilli ?? offer.rateMilli))) continue;
+      (!r.confirmed && (s.exit?.changes?.length || offer.rateMilli > (s.lockedRateMilli ?? offer.rateMilli)))) continue;
     count++;
     loss += income(s.nextDailyUsd, offer.rateMilli) - income(s.nextDailyUsd, rate);
   }

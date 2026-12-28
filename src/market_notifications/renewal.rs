@@ -30,6 +30,77 @@ fn suggestion(fit: &Value) -> Option<(String, String)> {
     ))
 }
 
+pub(super) fn changed(p: &Value) -> LocalizedCopy {
+    let seller = p["role"] == "provider";
+    let share = daily_share(p);
+    let mut zh = String::new();
+    let mut en = String::new();
+    for d in p["changes"].as_array().into_iter().flatten() {
+        let a = d["before"].as_str().unwrap_or_default();
+        let b = d["after"].as_str().unwrap_or_default();
+        let (cn, english) = match d["kind"].as_str() {
+            Some("provider") if b == "relay" => (
+                "官方账号换成了第三方中转。".into(),
+                "A third-party relay replaced the official account.".into(),
+            ),
+            Some("provider") => (
+                format!("供应商从 {a} 换成了 {b}。"),
+                format!("The provider changed from {a} to {b}."),
+            ),
+            Some("plan") => (
+                format!("账号从 {a} 降到了 {b}。"),
+                format!("The plan dropped from {a} to {b}."),
+            ),
+            Some("model") if a.is_empty() => (
+                format!("原来可以自选模型，现在只能用 {b}。"),
+                format!("Model choice is now limited to {b}."),
+            ),
+            Some("model") => (
+                format!("模型从 {a} 换成了 {b}。"),
+                format!("The model changed from {a} to {b}."),
+            ),
+            Some("removed") => (
+                format!("本期用过的 {a} 已不能选用。"),
+                format!("Previously used models are now blocked ({a})."),
+            ),
+            _ => continue,
+        };
+        zh += &cn;
+        en += &english;
+        en.push(' ');
+    }
+    if seller {
+        let left = p["exitAtMs"].as_i64().unwrap_or(0) - p["atMs"].as_i64().unwrap_or(0);
+        if left > 0 {
+            let minutes = (left + 59_999) / 60_000;
+            zh += &format!("{minutes} 分钟内改回，买家不会收到通知，也不能因此退出。");
+            en += &format!(
+                "Restore the original service within {minutes} minutes and buyers won’t be notified or able to leave over this change."
+            );
+        } else {
+            zh += "买家现在可以退掉剩余天数，改回后将不能因此退出。";
+            en += "Buyers can leave with a refund for the remaining days until you restore the original service.";
+        }
+    } else {
+        zh += "你可以退掉剩余天数，或换一个。";
+        en += "You can get a refund for the remaining days or switch Shares.";
+        if p["confirm"] == true {
+            if p["higher"] == true {
+                zh += "下期还会涨价。";
+                en += " The price will also increase.";
+            }
+            zh += "请确认是否按新内容续订，未确认将到期结束，不扣款。";
+            en += " Confirm the new terms to renew. Otherwise the subscription ends without a charge.";
+        }
+    }
+    LocalizedCopy {
+        title_zh: format!("{share} 的服务有变化"),
+        title_en: format!("Service changed on {share}"),
+        zh,
+        en,
+    }
+}
+
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     if !matches!(
         event,
@@ -80,6 +151,17 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 "Your balance falls short on {n} {noun} in the next 24 hours. Top up {amount} in total before {at} to avoid interruption."
             ),
         )
+    } else if p["confirm"] == true && p["changes"].as_array().is_some_and(|v| !v.is_empty()) {
+        title_zh = "请确认是否续订";
+        title_en = "Confirm your renewal";
+        let copy = changed(p);
+        let mut zh = format!("{}到期时间为 {at}。", copy.zh);
+        let mut en = format!("{} Your period ends at {at}.", copy.en);
+        if gap > 0 {
+            zh += &format!("确认后还差 {amount}。");
+            en += &format!(" If you accept, top up {amount} before then.");
+        }
+        (zh, en)
     } else if p["confirm"] == true {
         title_zh = "请先确认续订新价格";
         title_en = "Confirm the new renewal price";

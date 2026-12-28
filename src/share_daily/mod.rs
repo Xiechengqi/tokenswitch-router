@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 mod breakdown;
 mod claims;
+mod content;
+pub(crate) mod content_notices;
 pub(crate) mod control;
 mod fit;
 mod listing_advice;
@@ -284,12 +286,16 @@ struct Sub {
     whole: bool,
     overflow_key: Option<String>,
     overflow_outage: bool,
+    sold: Option<String>,
+    content_state: Option<String>,
+    confirmed_changes: Option<String>,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
     entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
-    exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage";
+    exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage,\
+    sold_json,content_state_json,confirmed_changes_json";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -321,6 +327,9 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         whole: r.get(25)?,
         overflow_key: r.get(26)?,
         overflow_outage: r.get(27)?,
+        sold: r.get(28)?,
+        content_state: r.get(29)?,
+        confirmed_changes: r.get(30)?,
     })
 }
 

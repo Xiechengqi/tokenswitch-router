@@ -56,27 +56,57 @@ pub(super) fn lot_days(c: &Connection, id: &str, ts: i64) -> Result<()> {
 /// The buyer leaves for good: today up to this moment by the usual formula,
 /// every later day in full. Earlier days settle as they always would.
 pub(super) fn stop(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()> {
-    let lots = rows(
-        c,
-        &format!(
-            "SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND status='active' AND first_day+days>?2"
-        ),
-        params![s.id, day_of(ts)],
-        lot_row,
-    )?;
-    for l in &lots {
+    for l in remaining(c, s, ts)? {
         require_sound(c, &l.id, ts)?;
         let done = settled(c, &l.id)?;
         for day in l.first_day.max(day_of(ts))..l.first_day + l.days {
             if !done.contains(&day) {
-                settle_day(c, s, l, day, ts.max(day * DAY_MS), true, ts)?;
+                settle_day(c, s, &l, day, ts.max(day * DAY_MS), true, ts)?;
             }
         }
     }
     renewal::close(c, s, reason, ts)
 }
 
+fn remaining(c: &Connection, s: &Sub, ts: i64) -> Result<Vec<Lot>> {
+    rows(
+        c,
+        &format!(
+            "SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND status='active' AND first_day+days>?2"
+        ),
+        params![s.id, day_of(ts)],
+        lot_row,
+    )
+}
+
+/// Seller proceeds forgone if the buyer leaves at the first opportunity.
+/// Each lot keeps its own commission rate and daily rounding.
+pub(super) fn exit_cost(c: &Connection, s: &Sub, ts: i64) -> Result<i64> {
+    let mut total = 0;
+    for l in remaining(c, s, ts)? {
+        let done = settled(c, &l.id)?;
+        for day in l.first_day.max(day_of(ts))..l.first_day + l.days {
+            if done.contains(&day) {
+                continue;
+            }
+            let d = amounts(c, s, &l, day, ts.max(day * DAY_MS), true, ts)?
+                .expect("an exit never waits for a statement");
+            total += d.back + d.cut - commission(l.fee(), l.commission_bps);
+        }
+    }
+    Ok(total)
+}
+
 pub(super) fn exit_view(c: &Connection, s: &Sub, ts: i64) -> Result<Option<Exit>> {
+    exit_clock(c, s, ts, &content_notices::current(c, s, ts)?)
+}
+
+pub(super) fn exit_clock(
+    c: &Connection,
+    s: &Sub,
+    ts: i64,
+    state: &content::State,
+) -> Result<Option<Exit>> {
     if s.status != "active" || s.trial {
         return Ok(None);
     }
@@ -92,7 +122,7 @@ pub(super) fn exit_view(c: &Connection, s: &Sub, ts: i64) -> Result<Option<Exit>
         return Ok(None);
     };
     Ok(Some(Exit {
-        breach: whole::breach(c, s)?,
+        breach: whole::breach(c, s, state)?,
         ..Exit::new(
             &outage::spans(c, &s.share, since.max(ts - 60 * DAY_MS))?,
             since,
@@ -110,7 +140,7 @@ pub(super) fn exit(c: &Connection, buyer: &orders::Buyer, id: &str, ts: i64) -> 
     if !clock.is_some_and(|clock| clock.allowed()) {
         return Err(conflict(
             "DAILY_EXIT_NOT_ALLOWED",
-            "You can leave early after 48 hours of downtime",
+            "Early exit is not available for this subscription",
             json!({
                 "continuousMs": clock.map_or(0, |clock| clock.continuous_ms),
                 "weekMs": clock.map_or(0, |clock| clock.week_ms),
@@ -136,9 +166,19 @@ pub(super) fn quota_on(c: &Connection, sub: &str, day: i64) -> Result<i64> {
     )?)
 }
 
+struct Amounts {
+    service: i64,
+    down: i64,
+    quota: i64,
+    used: Option<i128>,
+    source: &'static str,
+    back: i64,
+    cut: i64,
+}
+
 /// `end` is when the service of that day ended. `now` settles without waiting
 /// for a statement.
-fn settle_day(
+fn amounts(
     c: &Connection,
     s: &Sub,
     l: &Lot,
@@ -146,7 +186,7 @@ fn settle_day(
     end: i64,
     now: bool,
     ts: i64,
-) -> Result<()> {
+) -> Result<Option<Amounts>> {
     let start = (day * DAY_MS).max(l.applied.unwrap_or(0));
     let service = (end - start).max(0) / 1000;
     let spans = outage::spans(c, &s.share, start)?;
@@ -160,7 +200,7 @@ fn settle_day(
     } else {
         match usage::on(c, &s.id, day)? {
             Some((used, true)) => (Some(used), "final"),
-            _ if !now && ts < end + STATEMENT_WAIT_MS => return Ok(()),
+            _ if !now && ts < end + STATEMENT_WAIT_MS => return Ok(None),
             Some((used, false)) => (Some(used), "snapshot"),
             None => (Some(0), "none"),
         }
@@ -168,6 +208,39 @@ fn settle_day(
     let fee = l.fee();
     let back = refund(fee, service, down, used.unwrap_or(0), quota_picos(quota));
     let cut = commission(fee - back, l.commission_bps);
+    Ok(Some(Amounts {
+        service,
+        down,
+        quota,
+        used,
+        source,
+        back,
+        cut,
+    }))
+}
+
+fn settle_day(
+    c: &Connection,
+    s: &Sub,
+    l: &Lot,
+    day: i64,
+    end: i64,
+    now: bool,
+    ts: i64,
+) -> Result<()> {
+    let Some(Amounts {
+        service,
+        down,
+        quota,
+        used,
+        source,
+        back,
+        cut,
+    }) = amounts(c, s, l, day, end, now, ts)?
+    else {
+        return Ok(());
+    };
+    let fee = l.fee();
     c.execute(
         "INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,down_seconds,quota_usd,
          used_picos,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)

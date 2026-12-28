@@ -152,8 +152,8 @@ pub(crate) fn plan(
             continue;
         }
         let o = offer(c, &s.offer)?;
-        let confirm = match renewal::refusal(&s, &o) {
-            Some("price_not_confirmed") if preview == Some(&s.id) => true,
+        let confirm = match renewal::refusal(c, &s, &o, ts)? {
+            Some("price_not_confirmed" | "content_not_confirmed") if preview == Some(&s.id) => true,
             Some(_) => continue,
             None => false,
         };
@@ -328,7 +328,16 @@ pub(crate) fn current_tx(
         || p["atMs"] != renewal::end_ms(&s)
         || renewal::end_ms(&s) <= ts
         || held != (p["financeHold"] == true)
-        || (p["confirm"] == true && s.confirmed)
+        || (kind == "share_daily_renewal" && {
+            let current = content_notices::current(c, &s, ts)?;
+            let changes = current.changes(false);
+            changes
+                .iter()
+                .any(|d| !current.visible(d, p["observedMs"].as_i64().unwrap_or(ts)))
+                || (p["confirm"] == true && s.confirmed && !current.needs_consent(&s))
+                || (p["changes"] != json!(changes)
+                    && !(p["changes"].is_null() && changes.is_empty()))
+        })
     {
         return Ok(false);
     }

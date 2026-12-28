@@ -245,6 +245,7 @@ export default {
  "marketNotifications.kind.seller_income_week": "每周收入汇总",
  "marketNotifications.kind.service_status_summary": "服务状态汇总",
  "marketNotifications.kind.share_daily_back": "Share 订阅已恢复",
+ "marketNotifications.kind.share_daily_changed": "Share 服务内容有变化",
  "marketNotifications.kind.share_daily_down": "Share 订阅停服",
  "marketNotifications.kind.share_daily_listing_idle": "Share 挂满 3 天还没有人买",
  "marketNotifications.kind.share_daily_paused": "Share 续订已暂停",

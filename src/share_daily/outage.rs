@@ -415,7 +415,8 @@ pub(super) fn uptime_days(
 /// if it happens another time.
 pub(super) fn notice(c: &Connection, id: &str, ts: i64) -> Result<()> {
     let s = sub(c, id)?;
-    let Some(clock) = settle::exit_view(c, &s, ts)? else {
+    // Service changes have their own merged notice, including whole-plan downgrades.
+    let Some(clock) = settle::exit_clock(c, &s, ts, &content::State::default())? else {
         return Ok(());
     };
     if clock.allowed() == s.exit_notice.is_some() {

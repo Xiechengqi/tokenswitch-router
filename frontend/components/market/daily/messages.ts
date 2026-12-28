@@ -1,11 +1,13 @@
 /* What went wrong or why something is not possible, in one plain sentence. */
 import { ApiError } from "@/lib/api";
-import { interpolate, type MessageKey, type MessageValues } from "@/lib/i18n";
+import { modelName } from "@/components/market/token/model-groups";
+import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
+import { interpolate, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { discountText } from "./share";
-import { cost, duration, HOUR, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type RenewalSummary, type Subscription, type Words } from "./model";
+import { cost, duration, money, percent, WHOLE, type ListingAdvice, type ListingEdit, type Offer, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function renewalTopup(short: unknown) {
   if (typeof short === "string" && /^[1-9]\d*$/.test(short)) return walletTopupHref(short, "/share-market/?view=mine");
@@ -79,6 +81,24 @@ function buyerCause(reason: unknown, w: Words) {
 }
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
+
+export function changeText(changes: ServiceChange[], t: Translate, locale: AppLocale, seller = false) {
+  const category = (key: string) => providerCategoryKeyLabel(key, locale) ?? key;
+  return changes.map(({ kind, before, after }) => {
+    switch (kind) {
+      case "provider":
+        return after === "relay" ? t("shareMarket.change.relay") : t("shareMarket.change.provider", { before: category(before), after: category(after) });
+      case "plan":
+        return t("shareMarket.change.plan", { before, after });
+      case "model":
+        return before
+          ? t(seller ? "shareMarket.change.fixed" : "shareMarket.change.model", { before: modelName(before), after: modelName(after) })
+          : t("shareMarket.change.choice", { after: modelName(after) });
+      case "removed":
+        return t("shareMarket.change.removed", { before: before.split(", ").map(modelName).join(locale === "zh-CN" ? "、" : ", ") });
+    }
+  }).join(locale === "zh-CN" ? "" : " ");
+}
 
 export function listingAdvice(advice: ListingAdvice, whole: boolean, t: Translate, w: Words) {
   const { idleDays: days, everSold, rank, peers, reasons } = advice;
@@ -218,6 +238,8 @@ export function endReason(reason: string | null, w: Words) {
       return w("车主不再续订", "The seller did not renew");
     case "offer_closed":
       return w("车主下架了", "The seller closed the listing");
+    case "content_not_confirmed":
+      return w("未确认新的服务内容，到期结束", "The subscription ended because the new service was not confirmed");
     case "price_not_confirmed":
       return w("没有确认新价格", "The new price was not confirmed");
     case "balance":
@@ -288,10 +310,7 @@ export function explain(reason: unknown, w: Words): string {
     case "DAILY_DECLINE_TOO_LATE":
       return w("离到期不足 72 小时，这一次会照常续订", "Less than 72 hours are left; this renewal goes ahead");
     case "DAILY_EXIT_NOT_ALLOWED":
-      return w(
-        `连续或 7 天内累计 ${duration(Number(details.requiredMs ?? 48 * HOUR), w)}用不了才能提前退出`,
-        "You can leave early after 48 hours of downtime",
-      );
+      return w("当前不符合提前退出条件，请刷新订阅。", "Early exit is unavailable. Refresh your subscription.");
     case "DAILY_POOL_CLOSED":
       return w("这个拼团已经结束", "This group is over");
     case "DAILY_POOL_JOINED":

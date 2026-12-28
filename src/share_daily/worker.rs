@@ -12,6 +12,7 @@ enum Job {
     TimeOut,
     Trial,
     Heal,
+    Content,
     Price,
     Short,
     Turn,
@@ -21,13 +22,14 @@ enum Job {
     Settle,
     Refund,
 }
-const JOBS: [Job; 14] = [
+const JOBS: [Job; 15] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
     Job::TimeOut,
     Job::Trial,
     Job::Heal,
+    Job::Content,
     Job::Price,
     Job::Short,
     Job::Turn,
@@ -62,6 +64,12 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
             ts,
         ),
         Job::Heal => control::unhealed(c, ts),
+        Job::Content => ids(
+            c,
+            "SELECT DISTINCT share_id FROM share_daily_subscriptions
+             WHERE kind='paid' AND status='active' AND period_first_day+30>?1",
+            day_of(ts),
+        ),
         Job::Price => ids(
             c,
             "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND renewal_rate_milli IS NULL
@@ -119,6 +127,7 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
         }
         Job::Trial => renewal::trial(c, id, ts),
         Job::Heal => control::heal(c, id, ts),
+        Job::Content => content_notices::scan(c, id, ts),
         Job::Price => renewal::lock_price(c, id, ts),
         Job::Short => renewal_plan::remind(c, id, ts),
         Job::Turn => renewal::turn(c, id, ts),

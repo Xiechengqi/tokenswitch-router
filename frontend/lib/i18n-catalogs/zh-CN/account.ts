@@ -278,6 +278,7 @@ export default {
  "notificationCenter.kind.market_alert_matched": "你等的商品有货了",
  "notificationCenter.kind.share_daily_back": "Share 订阅已恢复",
  "notificationCenter.kind.share_daily_claim": "Share 申诉有新进展",
+ "notificationCenter.kind.share_daily_changed": "Share 服务内容有变化",
  "notificationCenter.kind.share_daily_declined": "车主调整了续订",
  "notificationCenter.kind.share_daily_down": "Share 订阅停服",
  "notificationCenter.kind.share_daily_ended": "Share 额度已结束",
