@@ -714,6 +714,11 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .map_err(db_error("read notification feed"))?;
     let has_more = items.len() > 50;
     items.truncate(50);
+    for item in &mut items {
+        if item.event_kind == "share_daily_renewal" {
+            crate::share_daily::renewal_plan::filter_fit_tx(conn, user_id, &mut item.payload)?;
+        }
+    }
     let next_cursor = has_more
         .then(|| items.last().map(|item| item.id.clone()))
         .flatten();
@@ -1385,9 +1390,12 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         let topup = renewal::topup(item, &link)
             .map(|url| format!("\n去充值 / Top up\n{url}"))
             .unwrap_or_default();
+        let action = renewal::action(item)
+            .map(|label| format!("{label}\n"))
+            .unwrap_or_default();
         return (
             title.clone(),
-            format!("{title}{amount}\n{body}\n\n{link}{topup}"),
+            format!("{title}{amount}\n{body}\n\n{action}{link}{topup}"),
         );
     }
     if item.event_kind == "voucher_order_updated" {

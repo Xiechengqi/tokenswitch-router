@@ -123,6 +123,13 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return Ok(());
     };
     let held = finance_held(c, &s)?;
+    let mut detail = json!({"amountUnits": units(due.amount), "dailyUsd": (!s.whole).then(|| s.next()), "confirm": confirm,
+        "atMs": at, "periodSeq": s.seq, "financeHold": held,
+        "shortfallUnits": units(if held { 0 } else { due.shortfall() })});
+    let fit = fit::review(c, &s, &o, &policy(c)?, ts)?.fit;
+    if !fit.is_null() {
+        detail["fit"] = fit;
+    }
     notify(
         c,
         "buyer",
@@ -130,9 +137,7 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         "share_daily_renewal",
         &s,
         &s.seq.to_string(),
-        json!({"amountUnits": units(due.amount), "dailyUsd": (!s.whole).then(|| s.next()), "confirm": confirm,
-               "atMs": at, "periodSeq": s.seq, "financeHold": held,
-               "shortfallUnits": units(if held { 0 } else { due.shortfall() })}),
+        detail,
         ts,
     )
 }

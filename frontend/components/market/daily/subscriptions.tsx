@@ -19,7 +19,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { canExpand, cost, coversOutage, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, cost, coversOutage, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -235,7 +235,6 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
       leave(false);
       refresh();
     });
-  /** Of a whole Share only the next period can be changed: it comes or not. */
   const keep = (dailyUsd: number) =>
     task.run(async () => {
       await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd, revision: s.revision });
@@ -269,13 +268,23 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   React.useEffect(() => select(undefined), [quota, today, s.periodStartMs]);
   const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
   const expandable = canExpand(s) && !s.pending;
+  const key = fitKey(s);
+  const [visibleKey, showFit] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    try { showFit(localStorage.getItem(key) ? null : key); } catch { showFit(key); }
+  }, [key]);
+  const dismissFit = () => {
+    showFit(null);
+    try { localStorage.setItem(key, "1"); } catch { /* Keep it hidden on this page. */ }
+  };
+  const fit = visibleKey === key && cardFit(s, quota);
   React.useEffect(() => {
     if (!autoAdjust) return;
-    // A notice opened after the reset, or after growing, asks for nothing.
     if (autoAdjust === "overflow" && overflow) setSettings(true);
-    if (autoAdjust === "1" && quota !== "normal" && expandable) openAdjust(suggestedDailyUsd(s));
+    const prefill = adjustPrefill(s, quota, autoAdjust);
+    if (prefill !== undefined) openAdjust(prefill);
     adjustHandled?.();
-  }, [adjustHandled, autoAdjust, expandable, overflow, quota, s]);
+  }, [adjustHandled, autoAdjust, overflow, quota, s]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   const pause = renewalPause(s, w, clock.at);
@@ -470,6 +479,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                     : []),
                   [w("同时请求", "At once"), s.parallelLimit === null ? w("不限", "No limit") : w(`最多 ${s.parallelLimit} 个`, `Up to ${s.parallelLimit}`)],
                   [w("本期到", "Period ends"), clock.at(end)],
+                  ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                   [
                     w("下期", "Next period"),
                     s.status === "closing"
@@ -485,9 +495,25 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
                               {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n ? <span className="ml-2 font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span> : null}
                             </>)),
                   ],
-                  ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                 ]}
               />
+              {fit && (
+                <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-2 text-sm text-slate-700">
+                  <p className="min-w-0 grow basis-56 wrap-anywhere leading-5 tabular-nums">
+                    {fit.unused ? t("shareMarket.fit.unused", { days: fit.days }) : <>
+                      {t("shareMarket.fit.peak", { days: fit.days, peak: used(fit.peakPicos).toFixed(2) })}{" "}
+                      {t("shareMarket.fit.saving", { daily: fit.dailyUsd, saving: money(fit.savingUnits) })}
+                    </>}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy}
+                      onPress={() => fit.unused ? cancel(true) : openAdjust(fit.dailyUsd)}>
+                      {fit.unused ? t("shareMarket.fit.stop") : t("shareMarket.fit.apply", { daily: fit.dailyUsd })}
+                    </Button>
+                    <Button size="sm" variant="ghost" className="h-9" onPress={dismissFit}>{t("shareMarket.fit.dismiss")}</Button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
           {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}

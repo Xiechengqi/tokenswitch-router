@@ -552,6 +552,12 @@ pub(super) async fn deliver(
                         envelope["text"] = text.into();
                     } else {
                         envelope["text"] = super::render(&content, &dashboard).1.into();
+                        if let Some(action) = super::renewal::action(&content)
+                            && let Some(url) = super::email::destination(&content, &dashboard)
+                        {
+                            envelope["button"] = action.into();
+                            envelope["url"] = url.into();
+                        }
                     }
                     prepare_with_limits_tx(
                         &conn,
@@ -604,13 +610,16 @@ pub(super) async fn deliver(
             )
             .await
         } else {
-            crate::telegram::send_message(
+            crate::telegram::send_message_with_button(
                 http,
                 credential.as_deref().unwrap_or(""),
                 value("target"),
                 None,
                 value("text"),
                 crate::telegram::TelegramParseMode::Plain,
+                a.envelope["button"]
+                    .as_str()
+                    .zip(a.envelope["url"].as_str()),
             )
             .await
             .map(|sent| {

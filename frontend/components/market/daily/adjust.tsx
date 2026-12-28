@@ -3,17 +3,19 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Dialog } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, TopUp, usePayment, useQuote } from "./checkout";
 import { choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, Tag, useClock, useTask, useWords } from "./common";
-import { charge, cost, money, planName, STEP, type Subscription } from "./model";
+import { charge, cost, money, planName, shortDays, STEP, used, type Subscription } from "./model";
 
 /** One control for three things: up grows now, down shrinks the next period,
  * zero ends it. The picture shows both periods before anything is confirmed. */
 export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; close: () => void; done: () => void; suggested?: number }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const clock = useClock();
   const [value, setValue] = React.useState(suggested ?? s.nextDailyUsd);
   const task = useTask();
@@ -22,6 +24,8 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   const options = [0];
   for (let amount = s.nextMinDailyUsd; amount <= current + room; amount += STEP) options.push(amount);
   const grows = value > current;
+  const nextDaily = grows && s.nextDailyUsd < current ? s.nextDailyUsd : value;
+  const short = shortDays(s.recentUsage, nextDaily);
   const unchanged = value === s.nextDailyUsd;
   const { quote, error, again } = useQuote(grows ? `me/subscriptions/${s.id}/expansion-quotes` : null, { toDailyUsd: value });
   const pay = usePayment(quote, again);
@@ -119,7 +123,15 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
             : w("车主暂停了销售，现在只能缩小或取消。", "The seller has paused sales: you can only shrink or cancel.")}
         </p>
       </div>
-      <Plan now={grows ? value : current} was={current} next={value} days={days} end={clock.day(end)} />
+      {s.recentUsage && (
+        <p className="text-sm leading-6 tabular-nums text-slate-700" aria-live="polite">
+          {t("shareMarket.fit.peak", { days: s.recentUsage.days, peak: used(s.recentUsage.peakPicos).toFixed(2) })}{" "}
+          {short > 0 && <strong className="font-medium text-amber-800">
+            {t("shareMarket.fit.short", { count: short })}
+          </strong>}
+        </p>
+      )}
+      <Plan now={grows ? value : current} was={current} next={nextDaily} days={days} end={clock.day(end)} />
       <div aria-live="polite" className="rounded-lg bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
         <strong className="block font-semibold text-slate-900">{headline}</strong>
         {text}

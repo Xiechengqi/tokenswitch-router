@@ -217,6 +217,48 @@ fn renewal_channels_show_the_gap_and_link_to_the_card_and_top_up() {
 }
 
 #[test]
+fn only_a_numeric_renewal_fit_links_to_the_prefilled_editor() {
+    let kind = "share_daily_renewal";
+    let base = json!({"subscriptionId":"s/1","role":"buyer","shortfallUnits":"0","atMs":1_800_000_000_000_i64});
+    let original = localized_copy(kind, &base).unwrap();
+    for fit in [
+        Value::Null,
+        json!({"days":23,"unused":true,"peakPicos":"0"}),
+        json!({"days":23,"unused":false,"peakPicos":"12350000000000","dailyUsd":15,
+            "savingUnits": (27 * 8_640_000).to_string()}),
+    ] {
+        let mut notice = item(kind, base.clone());
+        notice.payload["fit"] = fit.clone();
+        let bell = localized_copy(kind, &notice.payload).unwrap();
+        let (_, html, mail) = render_email(&notice, "https://router.example");
+        let (_, telegram) = render(&notice, "https://router.example");
+        if fit.is_null() {
+            assert_eq!((&bell.zh, &bell.en), (&original.zh, &original.en));
+        } else if fit["unused"] == true {
+            assert!(bell.zh.ends_with("最近 23 天没用过，不想续可以关掉续订。"));
+            assert!(bell.en.contains("turn off renewal"));
+        } else {
+            assert!(
+                bell.zh
+                    .ends_with("最近 23 天每天最多用 $12.35，改成每天 $15 下期省 $27.00。")
+            );
+            assert!(bell.en.contains("$15/day") && bell.en.contains("$27.00"));
+        }
+        for text in [&mail, &telegram] {
+            assert!(text.contains(&bell.zh) && text.contains(&bell.en));
+            assert_eq!(
+                text.contains("?view=mine&daily=s%2F1&adjust=fit"),
+                fit["dailyUsd"].is_number()
+            );
+        }
+        assert_eq!(
+            html.contains("改额度 / Change quota"),
+            fit["dailyUsd"].is_number()
+        );
+    }
+}
+
+#[test]
 fn daily_outages_explain_both_sides_in_both_channels() {
     for (role, link) in [
         ("provider", "/share-market/?view=selling&focus=sh%2F1"),

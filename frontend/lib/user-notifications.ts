@@ -137,6 +137,12 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
   return null;
 }
 
+export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification) {
+  const fit = payload.fit;
+  return objectKind === "share_daily" && eventKind === "share_daily_renewal" && payload.role === "buyer" &&
+    !!fit && typeof fit === "object" && "dailyUsd" in fit && typeof fit.dailyUsd === "number" && fit.dailyUsd > 0;
+}
+
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
   const rental = clientLeaseActions(item);
@@ -155,6 +161,7 @@ export function notificationHref(item: UserNotification): string {
       return shareMarketHref({ workspace: "selling", shareId: item.objectId });
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    if (hasQuotaFit(item)) return `${href}&adjust=fit`;
     if (item.eventKind === "share_daily_down" && typeof item.payload.overflowLimitUsd === "number") return `${href}&adjust=overflow`;
     if (Number(item.payload.overflowLimitUsd) > 0) return href;
     return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;

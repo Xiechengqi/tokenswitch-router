@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { clientLeaseActions, getNotifications, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
+import { clientLeaseActions, getNotifications, hasQuotaFit, localizedNotice, markNotificationRead, notificationKindKey, notificationHref,
   type UserNotification } from "@/lib/user-notifications";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -287,6 +287,8 @@ export function NotificationsBell() {
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>
+                ) : hasQuotaFit(item) ? (
+                  <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t("shareMarket.fit.action")}</a>
                 ) : item.category !== "system" || session?.isAdmin ? (
                   <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
                 ) : null}

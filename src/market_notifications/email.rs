@@ -145,7 +145,7 @@ pub(super) fn voucher_order_copy(p: &Value, lang: &str) -> (String, String) {
     (title, detail)
 }
 
-fn picos_usd(raw: &str) -> Option<String> {
+pub(super) fn picos_usd(raw: &str) -> Option<String> {
     let picos = raw.parse::<i128>().ok().filter(|n| *n >= 0)?;
     let cents = picos / 10_000_000_000;
     Some(format!("USD {}.{:02}", cents / 100, cents % 100))
@@ -339,7 +339,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             if let Some(id) = field(&item.payload, "subscriptionId") {
                 url.query_pairs_mut().append_pair("daily", id);
             }
-            if item.event_kind == "share_daily_down" && item.payload["overflowLimitUsd"].is_number()
+            if super::renewal::action(item).is_some() {
+                url.query_pairs_mut().append_pair("adjust", "fit");
+            } else if item.event_kind == "share_daily_down"
+                && item.payload["overflowLimitUsd"].is_number()
             {
                 url.query_pairs_mut().append_pair("adjust", "overflow");
             } else if matches!(
@@ -1127,7 +1130,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let amount_html=amount.as_ref().map(|n|format!("<p style=\"margin:0 0 24px;font-size:32px;line-height:1.2;font-weight:700;font-variant-numeric:tabular-nums;color:#0f172a;overflow-wrap:anywhere\">{}</p>",escape_html(n))).unwrap_or_default();
     let facts=rows.iter().map(|(k,v)|format!("<tr><th align=\"left\" valign=\"top\" style=\"padding:8px 16px 8px 0;color:#475569;font-size:13px;font-weight:400\">{}</th><td align=\"right\" style=\"padding:8px 0;color:#0f172a;font-size:14px;word-break:break-all\">{}</td></tr>",escape_html(k),escape_html(v))).collect::<String>();
     let url = destination(item, dashboard);
-    let cta = if let Some(action) = client_action {
+    let cta = if let Some(action) = client_action.or_else(|| super::renewal::action(item)) {
         action
     } else if item.event_kind == "market_alert_matched" {
         "See what is available"

@@ -268,7 +268,7 @@ fn summary(
         "refundedUnits": number(refunded),
         "currentDailyUsd": s.current,
         "nextDailyUsd": s.next(),
-        "nextMinDailyUsd": s.period_min.unwrap_or(s.current).min(s.current),
+        "nextMinDailyUsd": s.next_min(),
         "lockedRateMilli": s.locked_rate,
         "parallelLimit": orders::concurrency(s.whole, s.current, &policy, shown.parallel_limit),
         "periodSeq": s.seq,
@@ -327,6 +327,9 @@ fn summary(
             view["overflow"] = setting;
         }
         view["sampleModel"] = json!(daily::sample_model_tx(c, &s.share, &o.app)?);
+        let review = fit::review(c, s, &o, &policy, ts)?;
+        view["fit"] = review.fit;
+        view["recentUsage"] = review.recent;
         if !s.trial {
             view["renewal"]["shortfallUnits"] = json!(units(due.map_or(0, |d| d.shortfall())));
             view["renewal"]["waitingReason"] = json!(renewal::waiting_reason(c, s)?);

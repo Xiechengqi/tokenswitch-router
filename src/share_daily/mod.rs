@@ -22,6 +22,7 @@ use uuid::Uuid;
 mod breakdown;
 mod claims;
 pub(crate) mod control;
+mod fit;
 mod money;
 pub(crate) mod offers;
 pub(crate) mod orders;
@@ -347,6 +348,14 @@ impl Sub {
     /// What the buyer has asked for after this period. 0 cancels.
     fn next(&self) -> i64 {
         self.next.unwrap_or(self.current)
+    }
+
+    fn next_min(&self) -> i64 {
+        self.period_min.unwrap_or(self.current).min(self.current)
+    }
+
+    fn accepts_next(&self, daily: i64) -> bool {
+        daily == 0 || (daily % STEP_USD == 0 && (self.next_min()..=self.current).contains(&daily))
     }
 }
 

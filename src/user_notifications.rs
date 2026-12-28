@@ -179,6 +179,13 @@ fn feed_tx(
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
     for item in &mut items {
+        if item.event_kind == "share_daily_renewal" {
+            crate::share_daily::renewal_plan::filter_fit_tx(
+                conn,
+                viewer.user_id,
+                &mut item.payload,
+            )?;
+        }
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()

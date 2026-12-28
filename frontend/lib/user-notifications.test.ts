@@ -225,6 +225,11 @@ test("notification links use existing local routes and cannot follow payload URL
   for (const eventKind of ["share_daily_renewal", "share_daily_renewal_short", "share_daily_paused"]) {
     assert.equal(notificationHref({ ...item, eventKind, objectKind: "share_daily", objectId: "sds_1", payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1");
   }
+  const renewal = { ...item, eventKind: "share_daily_renewal", objectKind: "share_daily", objectId: "s/1" };
+  assert.equal(notificationHref({ ...renewal, payload: { role: "buyer", fit: { dailyUsd: 15 } } }),
+    "/share-market/?view=mine&daily=s%2F1&adjust=fit");
+  assert.equal(notificationHref({ ...renewal, payload: { role: "buyer", fit: { unused: true } } }),
+    "/share-market/?view=mine&daily=s%2F1");
   for (const eventKind of ["share_daily_quota_low", "share_daily_quota_used"]) {
     const quota = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1" };
     assert.equal(notificationHref({ ...quota, payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1&adjust=1");
