@@ -23,6 +23,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 mod workbench;
+pub(crate) use workbench::todos;
 
 fn time(at: &str) -> Result<DateTime<Utc>, AppError> {
     DateTime::parse_from_rfc3339(at)

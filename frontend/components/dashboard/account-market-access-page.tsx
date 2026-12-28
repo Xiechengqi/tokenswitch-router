@@ -68,6 +68,11 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
     if (data) onPendingChange?.(data.accessRequests.filter((item) => item.status === "requested").length);
   }, [data, onPendingChange]);
   React.useEffect(() => {
+    if (data && location.hash.startsWith("#access-request-")) {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: "center" });
+    }
+  }, [data]);
+  React.useEffect(() => {
     let active = true;
     setData(null);
     setError("");
@@ -190,7 +195,8 @@ function AccountMarketAccessEditor({ onPendingChange }: { onPendingChange?: (cou
                 .map((item) => (
                   <div
                     key={item.id}
-                    className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-md bg-muted/50 p-3"
+                    id={`access-request-${encodeURIComponent(item.id)}`}
+                    className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-md bg-muted/50 p-3 target:bg-amber-50 target:ring-1 target:ring-inset target:ring-amber-300"
                   >
                     <div className="min-w-0">
                       <p className="break-all text-sm font-medium">

@@ -596,7 +596,13 @@ pub(crate) fn due_funding_claims_tx(
                     c.paid_started_at, COALESCE(h.remaining_units, 0),
                     (SELECT p.period_end FROM market_platform_periods p
                      WHERE p.contract_id = c.id AND p.sequence = c.current_period_sequence),
-                    c.product_kind
+                    c.product_kind,
+                    CASE WHEN c.paid_started_at IS NULL AND c.trial_seconds_remaining=0 THEN
+                        EXISTS(SELECT 1 FROM market_share_trial_contracts t JOIN market_wallet_holds h ON h.id=t.conversion_hold_id
+                               WHERE t.contract_id=c.id AND h.status='active') ELSE 0 END,
+                    CASE WHEN c.status='ending' AND c.billing_model='metered' THEN
+                        EXISTS(SELECT 1 FROM market_platform_metered_observations m WHERE m.contract_id=c.id
+                               AND m.captured_seconds+m.unfunded_seconds<m.billable_seconds) ELSE 0 END
              FROM market_platform_contracts c
              LEFT JOIN market_wallet_holds h ON h.id = c.budget_hold_id
              WHERE c.buyer_user_id = ?1
@@ -623,6 +629,8 @@ pub(crate) fn due_funding_claims_tx(
                 row.get::<_, i64>(12)?,
                 row.get::<_, Option<String>>(13)?,
                 row.get::<_, String>(14)?,
+                row.get::<_, bool>(15)?,
+                row.get::<_, bool>(16)?,
             ))
         })
         .map_err(db_error("query buyer wallet funding claims"))?
@@ -645,16 +653,15 @@ pub(crate) fn due_funding_claims_tx(
         held,
         period_end,
         product,
+        reserved,
+        pending_metered,
     ) in rows
     {
         let trial_conversion = paid_started.is_none()
             && trial_remaining == 0
             && matches!(status.as_str(), "trialing" | "suspended");
-        if trial_conversion {
-            let reserved:bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM market_share_trial_contracts t JOIN market_wallet_holds h ON h.id=t.conversion_hold_id WHERE t.contract_id=?1 AND h.status='active')",params![id],|r|r.get(0)).map_err(db_error("read reserved Share conversion obligation"))?;
-            if reserved {
-                continue;
-            }
+        if trial_conversion && reserved {
+            continue;
         }
         let monthly_due = period_end
             .as_deref()
@@ -678,7 +685,7 @@ pub(crate) fn due_funding_claims_tx(
             // 1 cent = 86,400 units and one day = 86,400 seconds, so a
             // cents/day rate is also the units needed for one billable second.
             && daily.is_some_and(|rate| held < rate)
-            && (status != "ending" || pending_metered_count_tx(conn, &id)? > 0)
+            && (status != "ending" || pending_metered)
         {
             (last_evaluated.as_deref().unwrap_or(&updated), daily)
         } else {
@@ -3457,7 +3464,7 @@ fn record_service_evidence_tx(
 
 const SUSPENSION_WARNING_DAYS: i64 = 5;
 
-fn suspension_terminate_days() -> i64 {
+pub(crate) fn suspension_terminate_days() -> i64 {
     std::env::var("TOKENSWITCH_ROUTER_MARKET_SUSPENDED_TERMINATE_DAYS")
         .ok()
         .and_then(|value| value.trim().parse::<i64>().ok())

@@ -962,39 +962,57 @@ async fn get_inbox_summary(
 ) -> Result<Json<MarketAccessInboxSummaryView>, AppError> {
     let actor = require_actor(&state, &headers, "market:access:read").await?;
     let conn = state.store.conn.lock().await;
-    let candidates = conn
-        .prepare(
-            "SELECT buyer_user_id, buyer_email, product_kind, pricing_kind
-             FROM market_access_requests
-             WHERE supplier_user_id = ?1 AND status = 'requested'",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map(params![actor.user_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<crate::db::Result<Vec<_>>>()
-        })
-        .map_err(map_db("list pending market access requests"))?;
-    let mut pending_requests = 0;
-    for (buyer_user_id, buyer_email, product_kind, pricing_kind) in candidates {
-        if !product_access_allowed_tx(
-            &conn,
-            &actor.user_id,
-            &buyer_user_id,
-            &buyer_email,
-            &product_kind,
-            &pricing_kind,
-        )? {
-            pending_requests += 1;
+    let pending_requests = pending_requests_tx(&conn, &actor.user_id)?.len() as i64;
+    Ok(Json(MarketAccessInboxSummaryView { pending_requests }))
+}
+
+// The inbox and bell both exclude requests the current policy already allows.
+// Like relationship_for_buyer_tx, prefer a bound user over an email invitation.
+pub(crate) fn pending_requests_tx(
+    conn: &Connection,
+    supplier: &str,
+) -> Result<Vec<(String, bool, String)>, AppError> {
+    let mut query = conn.prepare(
+        "SELECT r.id,r.product_kind,r.pricing_kind,r.buyer_user_id,p.mode,
+                coalesce(u.status,e.status),d.decision,
+                CASE WHEN r.product_kind='share' THEN h.subdomain ELSE r.target_label END
+         FROM market_access_requests r
+         LEFT JOIN market_supplier_access_policies p ON p.supplier_user_id=r.supplier_user_id
+            AND p.product_kind=r.product_kind AND p.pricing_kind=r.pricing_kind
+         LEFT JOIN market_counterparties u ON u.supplier_user_id=r.supplier_user_id AND u.buyer_user_id=r.buyer_user_id
+         LEFT JOIN market_counterparties e ON u.id IS NULL AND e.supplier_user_id=r.supplier_user_id AND e.buyer_email=r.buyer_email
+         LEFT JOIN market_counterparty_access_rules d ON d.counterparty_id=coalesce(u.id,e.id)
+            AND d.product_kind=r.product_kind AND d.pricing_kind=r.pricing_kind
+         LEFT JOIN shares h ON r.product_kind='share' AND h.share_id=r.target_label
+         WHERE r.supplier_user_id=?1 AND r.status='requested'")?;
+    let mut pending = vec![];
+    for row in query.query_map(params![supplier], |r| {
+        let product: String = r.get(1)?;
+        let pricing: String = r.get(2)?;
+        let mode: Option<String> = r.get(4)?;
+        let status: Option<String> = r.get(5)?;
+        let decision: Option<String> = r.get(6)?;
+        if !own_host(supplier, &r.get::<_, String>(3)?, &product)
+            && !relationship_allows(
+                mode.as_deref()
+                    .unwrap_or_else(|| default_access_mode(&product, &pricing)),
+                status.as_deref(),
+                decision.as_deref(),
+            )
+        {
+            return Ok(Some((
+                r.get(0)?,
+                product == PRODUCT_CLIENT_HOST,
+                r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            )));
+        }
+        Ok(None)
+    })? {
+        if let Some(request) = row? {
+            pending.push(request);
         }
     }
-    Ok(Json(MarketAccessInboxSummaryView { pending_requests }))
+    Ok(pending)
 }
 
 #[derive(Debug)]
@@ -2068,6 +2086,10 @@ pub(crate) fn listed_share_allowed_tx(
     )
 }
 
+fn own_host(supplier: &str, buyer: &str, product: &str) -> bool {
+    supplier == buyer && product == PRODUCT_CLIENT_HOST
+}
+
 pub(crate) fn product_access_allowed_tx(
     conn: &Connection,
     supplier_user_id: &str,
@@ -2078,7 +2100,7 @@ pub(crate) fn product_access_allowed_tx(
 ) -> Result<bool, AppError> {
     let product_kind = normalize_product_kind(product_kind)?;
     let pricing_kind = normalize_pricing_kind(pricing_kind)?;
-    if supplier_user_id == buyer_user_id && product_kind == PRODUCT_CLIENT_HOST {
+    if own_host(supplier_user_id, buyer_user_id, &product_kind) {
         return Ok(true);
     }
     access_allowed_with_default_tx(
@@ -2127,11 +2149,8 @@ fn access_allowed_in_mode_tx(
     let relationship =
         relationship_for_buyer_tx(conn, supplier_user_id, buyer_user_id, buyer_email)?;
     let Some((relationship_id, _, status)) = relationship else {
-        return Ok(mode == MODE_BLACKLIST);
+        return Ok(relationship_allows(mode, None, None));
     };
-    if status != "active" {
-        return Ok(false);
-    }
     let decision = conn
         .query_row(
             "SELECT decision FROM market_counterparty_access_rules
@@ -2140,13 +2159,22 @@ fn access_allowed_in_mode_tx(
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(map_db("read counterparty access decision"))?
-        .unwrap_or_else(|| DECISION_INHERIT.into());
-    Ok(match decision.as_str() {
-        DECISION_ALLOW => true,
-        DECISION_DENY => false,
-        _ => mode == MODE_BLACKLIST,
-    })
+        .map_err(map_db("read counterparty access decision"))?;
+    Ok(relationship_allows(
+        mode,
+        Some(&status),
+        decision.as_deref(),
+    ))
+}
+
+fn relationship_allows(mode: &str, status: Option<&str>, decision: Option<&str>) -> bool {
+    match (status, decision) {
+        (None, _) => mode == MODE_BLACKLIST,
+        (Some("active"), Some(DECISION_ALLOW)) => true,
+        (Some("active"), Some(DECISION_DENY)) => false,
+        (Some("active"), _) => mode == MODE_BLACKLIST,
+        _ => false,
+    }
 }
 
 pub(crate) fn product_access_explicitly_blocked_tx(

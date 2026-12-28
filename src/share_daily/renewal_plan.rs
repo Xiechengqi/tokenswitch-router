@@ -1,5 +1,9 @@
 //! Project upcoming debits without reserving money. Only the buyer sees this plan.
 use super::*;
+use crate::{
+    market_reconcile::FinanceScope,
+    market_todos::{Holds, List, Todo},
+};
 
 pub(super) struct Due {
     pub sub: Sub,
@@ -50,11 +54,22 @@ impl Plan {
         self.daily.iter().find(|d| d.sub.id == id)
     }
 
+    fn first_shortfall(&self) -> Option<i64> {
+        self.charges
+            .iter()
+            .find(|d| d.remaining < 0)
+            .map(|d| d.at.timestamp_millis())
+    }
+
+    fn shortfall(&self) -> i64 {
+        self.remaining.saturating_neg().max(0)
+    }
+
     pub fn totals(&self) -> Value {
         json!({
             "totalUnits": units(self.charges.iter().map(|d| d.amount).sum()),
-            "firstShortfallMs": self.charges.iter().find(|d| d.remaining < 0).map(|d| d.at.timestamp_millis()),
-            "shortfallUnits": units(self.remaining.saturating_neg().max(0)),
+            "firstShortfallMs": self.first_shortfall(),
+            "shortfallUnits": units(self.shortfall()),
         })
     }
 
@@ -107,20 +122,84 @@ pub(crate) fn plan(
     through: i64,
     preview: Option<&str>,
 ) -> Result<Plan> {
+    project(c, buyer, ts, through, preview, None)
+}
+
+/// The notification center needs the same ordered debits, plus the locked
+/// offers excluded from those debits until the buyer accepts them.
+pub(crate) fn todos(
+    c: &Connection,
+    buyer: &str,
+    ts: i64,
+    holds: &Holds,
+    list: &mut List,
+) -> Result<()> {
+    project(c, buyer, ts, ts + WEEK_MS, None, Some((holds, list)))?;
+    Ok(())
+}
+
+fn project(
+    c: &Connection,
+    buyer: &str,
+    ts: i64,
+    through: i64,
+    preview: Option<&str>,
+    mut bell: Option<(&Holds, &mut List)>,
+) -> Result<Plan> {
+    use crate::market_platform_contracts::{due_funding_claims_tx, suspension_terminate_days};
+    use crate::share_market::rentals::RENEWAL_BLOCKED;
+    use FinanceScope::*;
+    let holds = bell.as_ref().map_or(&Holds::Clear, |b| b.0);
+    let safe = holds.safe(User("?1"));
+    let mut recovery: Option<i64> = None;
+    let mut lease_count = 0;
     let now = instant(ts)?;
     let available = crate::market_wallet::wallet_snapshot_tx(c, buyer)?.available_units;
     let mut charges = Vec::new();
     let mut committed = 0;
-    for claim in crate::market_platform_contracts::due_funding_claims_tx(
-        c,
-        buyer,
-        instant(through.max(ts))?,
-    )? {
+    let claims = due_funding_claims_tx(c, buyer, instant(through.max(ts))?)?;
+    let mut contracts = std::collections::HashMap::new();
+    if !claims.is_empty() {
+        let sql = format!("SELECT rental.id,{RENEWAL_BLOCKED},CASE WHEN rental.status='suspended'
+                AND rental.paid_started_at IS NOT NULL AND rental.suspension_cause IS NOT 'finance_hold'
+                THEN rental.suspended_at END,
+                ({safe} AND {} AND {})
+            FROM market_platform_contracts rental WHERE rental.buyer_user_id=?1
+              AND rental.status IN ('active','trialing','suspended','ending')",
+            holds.safe(Provider("rental.provider_user_id")),holds.safe(Contract("rental.id")));
+        for (id, blocked, suspended, allowed) in rows(c, &sql, params![buyer], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })? {
+            contracts.insert(id, (blocked, suspended, allowed));
+        }
+    }
+    for claim in claims {
+        let Some((blocked, suspended, true)) = contracts.remove(&claim.contract_id) else {
+            continue;
+        };
         if claim.due_at <= now {
             committed = add(committed, claim.amount_units)?;
+            if bell.is_some()
+                && committed > available
+                && let Some(at) = suspended
+            {
+                let by = DateTime::parse_from_rfc3339(&at)
+                    .map_err(|_| AppError::Internal("invalid suspension time".into()))?
+                    .timestamp_millis()
+                    + suspension_terminate_days() * DAY_MS;
+                if by > ts {
+                    recovery = Some(recovery.map_or(by, |prior| prior.min(by)));
+                    lease_count += 1;
+                }
+            }
         } else if let Some(product) = claim.monthly_product {
             let client = product == "client_host";
-            if !client && crate::share_market::rentals::blocked(c, &claim.contract_id)? {
+            if !client && blocked {
                 continue;
             }
             charges.push(Charge {
@@ -134,10 +213,16 @@ pub(crate) fn plan(
             });
         }
     }
+    let provider_safe = holds.safe(Provider("d.provider_user_id"));
+    let waiting_reason = renewal::waiting_reason_sql("d.id");
     let subs = rows(
         c,
         &format!(
-            "SELECT d.*,h.subdomain,o.* FROM
+            "SELECT d.*,h.subdomain,o.*, ({safe} AND {provider_safe}),
+              CASE WHEN d.status='renewing' THEN
+                ({waiting_reason})='balance'
+                AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE subscription_id=d.id AND {OPEN_LOT})
+              END FROM
              (SELECT {SUB} FROM share_daily_subscriptions WHERE buyer_user_id=?1 AND kind='paid'
               AND status IN ('active','renewing') AND period_first_day+period_days<=?2) d
              JOIN (SELECT {OFFER} FROM share_daily_offers) o ON o.id=d.offer_id
@@ -145,26 +230,59 @@ pub(crate) fn plan(
              ORDER BY d.period_first_day+d.period_days,d.id"
         ),
         params![buyer, day_of(through)],
-        |r| Ok((sub_row(r)?, r.get(34)?, offer_at(r, 35)?)),
+        |r| {
+            Ok((
+                sub_row(r)?,
+                r.get::<_, Option<String>>(34)?,
+                offer_at(r, 35)?,
+                r.get::<_, bool>(52)?,
+                r.get::<_, Option<bool>>(53)?.unwrap_or(false),
+            ))
+        },
     )?;
     let mut daily = Vec::new();
     let mut waiting = committed;
     let mut unconfirmed = None;
-    for (s, subdomain, o) in subs {
+    for (s, subdomain, o, allowed, paused) in subs {
         let at = renewal::end_ms(&s);
         if s.status == "active" && at <= ts {
             continue;
         }
-        let confirm = match renewal::refusal(c, &s, &o, ts)? {
-            Some("price_not_confirmed" | "content_not_confirmed") if preview == Some(&s.id) => true,
-            Some(_) => continue,
-            None => false,
+        if renewal::stopped(&s, &o).is_some() {
+            continue;
+        }
+        // The worker persists observed changes (including its grace clocks).
+        // Polling must not read live capabilities or request logs per subscription.
+        let content = if bell.is_some() {
+            content_notices::stored(&s)?
+        } else {
+            content_notices::current(c, &s, ts)?
         };
         let amount = s.renewal_amount(&o);
+        if let Some((_, list)) = &mut bell
+            && s.status == "active"
+            && renewal::needs_confirmation(&s, &o, &content)
+        {
+            let mut item = Todo::new(
+                "daily_confirm",
+                "share",
+                s.id,
+                subdomain.unwrap_or_default(),
+            );
+            item.deadline_ms = Some(at);
+            item.amount_units = Some(units(amount));
+            list.push(item);
+            continue;
+        }
+        if !allowed {
+            continue;
+        }
+        let confirm = renewal::consent_refusal(&s, &o, &content).is_some();
+        if confirm && preview != Some(&s.id) {
+            continue;
+        }
         if s.status == "renewing" {
-            if renewal::waiting_reason(c, &s)?.as_deref() != Some("balance")
-                || open_lot(c, &s.id)?.is_some()
-            {
+            if !paused || bell.is_some() && s.deadline.is_none_or(|by| by <= ts) {
                 continue;
             }
             waiting = add(waiting, amount)?;
@@ -210,7 +328,7 @@ pub(crate) fn plan(
             _ => std::cmp::Ordering::Equal,
         })
     });
-    let mut needed = committed;
+    let mut needed = if bell.is_some() { waiting } else { committed };
     for d in &mut charges {
         let total = add(needed, d.amount)?;
         if let Source::Daily(i) = d.source {
@@ -228,12 +346,40 @@ pub(crate) fn plan(
     if let Some(index) = unconfirmed {
         charges.retain(|d| !matches!(d.source, Source::Daily(i) if i == index));
     }
-    Ok(Plan {
+    let plan = Plan {
         daily,
         charges,
         available,
         remaining: available.saturating_sub(needed),
-    })
+    };
+    if let Some((_, list)) = bell {
+        let paused = plan
+            .daily
+            .iter()
+            .filter(|d| d.sub.status == "renewing" && !d.covered());
+        let due = paused
+            .clone()
+            .filter_map(|d| d.sub.deadline)
+            .chain(recovery)
+            .chain(plan.first_shortfall())
+            .min();
+        if let Some(by) = due {
+            let short = plan.charges.iter().filter(|d| d.remaining < 0);
+            let daily = paused.clone().next().is_some()
+                || short.clone().any(|d| matches!(d.source, Source::Daily(_)));
+            let mut item = Todo::new(
+                if daily { "daily_short" } else { "lease_short" },
+                "wallet",
+                "upcoming".into(),
+                String::new(),
+            );
+            item.count = Some(lease_count + (short.count() + paused.count()) as i64);
+            item.deadline_ms = Some(by);
+            item.amount_units = Some(units(plan.shortfall()));
+            list.push(item);
+        }
+    }
+    Ok(plan)
 }
 
 const SHORT: &str = "share_daily_renewal_short";

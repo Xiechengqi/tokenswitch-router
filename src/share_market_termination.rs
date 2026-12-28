@@ -1124,6 +1124,64 @@ fn notify_owner_review(c: &Connection, t: &Termination, at: &str) -> Result<(), 
         ON CONFLICT(id) DO NOTHING",params![format!("share-termination-review:{}",t.id),t.id,json!({"terminationId":t.id,"shareId":t.share_id,"shareName":t.share_name,"stage":"owner_review"}).to_string(),time(at)?.timestamp_millis()]).map_err(db_error("notify Share compensation adjudicator"))?;
     Ok(())
 }
+fn decision_open(t: &Termination) -> bool {
+    t.responsibility == "undetermined"
+        && t.compensation_cap_units > 0
+        && t.status != "finance_pending"
+}
+
+fn decision_required(t: &Termination, user: &str, owner: bool) -> bool {
+    if t.provider_responded_at.is_none() {
+        t.provider_user_id == user
+    } else {
+        owner && t.provider_user_id != user && t.buyer_user_id != user
+    }
+}
+
+pub(crate) fn todos(
+    c: &Connection,
+    user: &str,
+    owner: bool,
+    ts: i64,
+    holds: &crate::market_todos::Holds,
+    list: &mut crate::market_todos::List,
+) -> Result<(), AppError> {
+    use crate::market_reconcile::FinanceScope::*;
+    let scope = if owner {
+        "st.provider_user_id=?1 OR st.buyer_user_id!=?1"
+    } else {
+        "st.provider_user_id=?1"
+    };
+    let mut q = c.prepare(&format!(
+        "SELECT st.payload_json FROM share_market_terminations st
+        WHERE st.status IN ('revoke_pending','disputed') AND ({scope})
+        AND (st.contract_id IS NULL OR ({} AND {} AND {}))",
+        holds.safe(User("st.buyer_user_id")),
+        holds.safe(Provider("st.provider_user_id")),
+        holds.safe(Contract("st.contract_id"))
+    ))?;
+    for raw in q.query_map(params![user], |r| r.get::<_, String>(0))? {
+        let t: Termination = serde_json::from_str(&raw?)
+            .map_err(|_| AppError::Internal("invalid Share termination payload".into()))?;
+        if !decision_open(&t) || !decision_required(&t, user, owner) {
+            continue;
+        }
+        let due = deadline(&t)?.map(|d| d.timestamp_millis());
+        if due.is_some_and(|end| end <= ts) {
+            continue;
+        }
+        let kind = if t.provider_responded_at.is_some() {
+            "owner_share_termination"
+        } else {
+            "share_respond"
+        };
+        let mut item = crate::market_todos::Todo::new(kind, "share", t.id, t.subdomain);
+        item.deadline_ms = due;
+        list.push(item);
+    }
+    Ok(())
+}
+
 fn view(
     c: &Connection,
     t: &Termination,
@@ -1137,22 +1195,17 @@ fn view(
     }
     let buyer = t.buyer_user_id == actor.user_id;
     let provider = t.provider_user_id == actor.user_id;
-    let open = t.responsibility == "undetermined"
-        && t.compensation_cap_units > 0
-        && t.status != "finance_pending";
-    let before = deadline(t)?.is_none_or(|d| time(at).is_ok_and(|n| n < d));
+    let deadline = deadline(t)?;
+    let before = deadline.is_none_or(|d| time(at).is_ok_and(|n| n < d));
+    let open = decision_open(t) && before;
     let mut v = wire(t);
     v["permissions"] = json!({"buyer":buyer,"provider":provider,"owner":owner,
-        "withdraw":buyer&&open&&before,"waive":provider&&open&&before,
-        "respond":provider&&open&&before&&t.provider_responded_at.is_none(),
-        "resolve":owner&&!buyer&&!provider&&open&&before&&t.provider_responded_at.is_some(),
+        "withdraw":buyer&&open,"waive":provider&&open,
+        "respond":provider&&open&&t.provider_responded_at.is_none(),
+        "resolve":owner&&!buyer&&!provider&&open&&t.provider_responded_at.is_some(),
         "retryRevoke":(provider||owner)&&t.revoked_at.is_none()});
-    v["actionRequired"] = json!(
-        open && before
-            && ((provider && t.provider_responded_at.is_none())
-                || (owner && !buyer && !provider && t.provider_responded_at.is_some()))
-    );
-    v["responseDeadlineAt"] = json!(deadline(t)?.map(|d| d.to_rfc3339()));
+    v["actionRequired"] = json!(open && decision_required(t, &actor.user_id, owner));
+    v["responseDeadlineAt"] = json!(deadline.map(|d| d.to_rfc3339()));
     v["serverNow"] = json!(at);
     v["events"] = json!([]);
     v["eventsNextCursor"] = Value::Null;

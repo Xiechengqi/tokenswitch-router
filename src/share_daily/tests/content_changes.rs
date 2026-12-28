@@ -219,6 +219,8 @@ fn renewal_needs_consent_to_the_actual_service_and_price_and_starts_fresh() {
         renewal::lock_price(&c, &id, lock).unwrap();
         let p = payload(&c, "ann", "share_daily_renewal");
         assert_eq!(p["confirm"], true);
+        let todo = || crate::market_todos::find(&c, "ann", false, lock, "daily_confirm");
+        assert_eq!(todo()["objectId"], id);
         assert_eq!(p["higher"], rate > 50);
         assert_eq!(p["changes"][0]["kind"], "model");
         assert_eq!(note_count(&c, "ann", NOTICE), 0);
@@ -240,6 +242,7 @@ fn renewal_needs_consent_to_the_actual_service_and_price_and_starts_fresh() {
             );
             fixed(&c, NEW);
             orders::confirm_renewal(&c, &ann, &id, rate, &changes, None, lock).unwrap();
+            assert!(todo().is_null());
             assert!(
                 renewal_plan::next_month(&c, "ann", lock)
                     .unwrap()

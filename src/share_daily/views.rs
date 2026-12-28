@@ -324,7 +324,7 @@ fn summary(
             "priced": s.renewal_rate.is_some(),
             "amountUnits": units(s.renewal_amount(&o)),
             "termChanged": s.renewal_days(&o) != s.next_days,
-            "needsConfirmation": !content.pending() && s.renewal_rate.is_some() && (s.needs_confirmation(&o) || content.needs_consent(s)),
+            "needsConfirmation": renewal::needs_confirmation(s,&o,&content),
             "confirmed": s.confirmed && !s.needs_confirmation(&o) && !content.needs_consent(s),
             "declined": s.declined || o.status == "closed",
             "deadlineMs": s.deadline,

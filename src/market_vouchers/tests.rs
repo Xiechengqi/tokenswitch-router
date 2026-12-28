@@ -709,6 +709,19 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
         later,
     )
     .unwrap();
+    let todo = |user, owner, kind| {
+        crate::market_todos::find(
+            &c,
+            user,
+            owner,
+            parse_time(later).unwrap().timestamp_millis(),
+            kind,
+        )
+    };
+    assert_eq!(todo("issuer", false, "voucher_late")["objectId"], oid);
+    assert!(todo("buyer", false, "voucher_late").is_null());
+    assert_eq!(todo("owner", true, "owner_vouchers")["count"], 1);
+    assert!(todo("issuer", true, "owner_vouchers").is_null());
     let third = actor(&c, "operator");
     orders::resolve(
         &c,
@@ -720,6 +733,8 @@ fn unpaid_orders_release_stock_without_reviving_old_claims() {
         later,
     )
     .unwrap();
+    assert!(todo("issuer", false, "voucher_late").is_null());
+    assert!(todo("owner", true, "owner_vouchers").is_null());
     order_notices(&c, &oid, "expired", &["buyer", "seller"]);
     order_notices(&c, &oid, "late", &["seller"]);
     order_notices(&c, &oid, "lateClosed", &["buyer", "seller"]);
@@ -2324,4 +2339,37 @@ fn voucher_alert_stock_stops_with_the_public_shop_rules() {
     )
     .unwrap();
     assert_eq!(alert_stock(&c, &buyer.user_id), 0);
+}
+
+#[test]
+fn voucher_todos_follow_the_parties_and_the_escalation_clock() {
+    use orders::Operation::*;
+    let (c, s, b) = fixture(100);
+    let id = buy(&c, &b, &listing(&c, &s, &issue(&c, &s, 100)));
+    let ts = parse_time(AT).unwrap().timestamp_millis();
+    let todo = |user, owner, kind| crate::market_todos::find(&c, user, owner, ts, kind);
+    let r = resolvers(OWNER);
+    assert_eq!(todo("buyer", false, "voucher_pay")["objectId"], id);
+    assert!(todo("issuer", false, "voucher_pay").is_null());
+    orders::act(&c, &b, &r, &id, 1, Paid, None, AT).unwrap();
+    assert!(todo("buyer", false, "voucher_pay").is_null());
+    assert!(todo("buyer", false, "voucher_deliver").is_null());
+    assert_eq!(
+        todo("issuer", false, "voucher_deliver")["deadlineMs"],
+        ts + Duration::minutes(ESCALATION_MINUTES).num_milliseconds()
+    );
+    crate::market_reconcile::case_tx(&c, "wallet_projection_mismatch", "wallet", "buyer", AT)
+        .unwrap();
+    assert!(todo("issuer", false, "voucher_deliver").is_null());
+    c.execute(
+        "UPDATE market_finance_reconciliation_cases SET status='resolved'",
+        [],
+    )
+    .unwrap();
+    orders::act(&c, &b, &r, &id, 2, Dispute, Some("still waiting"), AT).unwrap();
+    assert!(todo("issuer", false, "voucher_deliver").is_null());
+    assert!(todo("owner", false, "owner_vouchers").is_null());
+    assert_eq!(todo("owner", true, "owner_vouchers")["count"], 1);
+    orders::act(&c, &s, &r, &id, 3, Deliver, None, AT).unwrap();
+    assert!(todo("owner", true, "owner_vouchers").is_null());
 }

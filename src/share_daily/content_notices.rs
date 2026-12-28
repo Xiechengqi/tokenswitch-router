@@ -117,7 +117,7 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|e| AppError::Internal(format!("daily content: {e}")))
 }
 
-fn stored(s: &Sub) -> Result<State> {
+pub(super) fn stored(s: &Sub) -> Result<State> {
     Ok(s.content_state
         .as_deref()
         .map(decode)

@@ -1,3 +1,4 @@
+import { sellerClaimHref, shareTerminationHref } from "./market-todos";
 import { workspaceHref } from "./client-workspace";
 import { financeDeskHref } from "@/lib/finance-navigation";
 import { suggestedTokenTopupUnits, walletTopupHref } from "./market-wallet-money";
@@ -154,12 +155,12 @@ export function notificationHref(item: UserNotification): string {
   }
   if (item.eventKind === "earnings_converted") return WALLET_SELL_HREF;
   if (item.objectKind === "share_termination" || item.eventKind === "share_termination_updated") {
-    return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
+    return shareTerminationHref(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId);
   }
   if (["token_claim", "share_daily_claim"].includes(item.eventKind) && item.payload.role === "provider" &&
       ["opened", "reminder"].includes(String(item.payload.stage)) && typeof item.payload.claimId === "string") {
     const market = item.eventKind === "token_claim" ? "token" : "share";
-    return `/${market}-market/?view=selling&claim=${encodeURIComponent(item.payload.claimId)}`;
+    return sellerClaimHref(market, item.payload.claimId);
   }
   if (item.objectKind === "token_order") {
     const view = item.payload.role === "provider" ? "selling" : "usage";

@@ -343,3 +343,4 @@ separate and is not versioned here.
 | 0211 | `0211_market_claim_feedback.sql` | Store claim snapshots and seller responses. Hold open Token payouts and start fresh 72-hour windows. / 保存申诉快照和卖家回应。未结的 Token 申诉暂停放款，旧申诉重新计时72小时。 |
 | 0212 | `0212_share_daily_periods.sql` | Add current and next daily quota terms (7 or 30 days) and the seller’s seven-day option. Existing subscriptions keep 30 days. |
 | 0213 | `0213_share_daily_seller_record.sql` | Index paid subscriptions by seller, effective base lots by expiry and delivered subscription days for the read-only seller record. |
+| 0214 | `0214_market_todos.sql` | Index upcoming daily renewals, open voucher cases and unresolved Client compensation claims for the read-only notification checklist. |

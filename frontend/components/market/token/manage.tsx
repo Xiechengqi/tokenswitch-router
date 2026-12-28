@@ -46,7 +46,7 @@ export function Manage({
   const w = useWords();
   const [section, setSection] = React.useState<Section>(firstSection);
   const [pages, setPages] = React.useState<string[]>([]);
-  const [category, setCategory] = React.useState("all");
+  const [category, setCategory] = React.useState(() => window.location.hash === "#tm-claims" ? "claim" : "all");
   const risk = useData<Ledger>(
     "admin/orders?review=true&reviewKind=" +
       category +

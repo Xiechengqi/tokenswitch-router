@@ -310,11 +310,62 @@ fn a_hold_at_the_balance_deadline_protects_both_unpaid_periods() {
     assert_eq!(top["pausedUnits"], units(90 * USD));
     assert_eq!(top["totalUnits"], "0");
     assert_eq!(top["shortfallUnits"], units(75 * USD));
+    let todo = || crate::market_todos::find(&c, "cat", false, end(), "daily_short");
+    assert_eq!(todo()["deadlineMs"], end() + DAY_MS);
+    assert_eq!(todo()["amountUnits"], top["shortfallUnits"]);
     hold(&c);
+    assert!(todo().is_null());
     pass(&c, end() + DAY_MS);
     release(&c);
     pass(&c, end() + 2 * DAY_MS);
     for id in ids {
         assert_eq!(sub(&c, &id).unwrap().deadline, Some(end() + 3 * DAY_MS));
     }
+}
+
+#[test]
+fn bell_combines_next_week_and_clears_after_funding() {
+    use crate::market_todos::find;
+    let (c, _) = purchases(2, 30);
+    let now = end() - 2 * DAY_MS;
+    monthly(&c, "client_host", end() + DAY_MS);
+    let get = |who, kind| find(&c, who, false, now, kind);
+    assert!(find(&c, "cat", false, end() - WEEK_MS - 1, "daily_short").is_null());
+    let item = get("cat", "daily_short");
+    assert_eq!(item["amountUnits"], units(80 * USD));
+    assert_eq!(item["deadlineMs"], end());
+    assert_eq!(item["count"], 3);
+    assert!(get("cat", "lease_short").is_null());
+    assert!(get("ann", "daily_short").is_null());
+    hold(&c);
+    assert!(get("cat", "daily_short").is_null());
+    release(&c);
+    fund(&c, "cat", 60);
+    let lease = get("cat", "lease_short");
+    assert_eq!(lease["amountUnits"], units(20 * USD));
+    assert_eq!(lease["deadlineMs"], end() + DAY_MS);
+    assert!(get("seller", "lease_short").is_null());
+    fund(&c, "cat", 20);
+    assert!(get("cat", "lease_short").is_null());
+    assert!(get("cat", "daily_short").is_null());
+}
+
+#[test]
+fn bell_shows_locked_terms_until_confirmation_or_cancellation() {
+    let (c, ids) = purchases(2, 200);
+    let ts = end() - DAY_MS;
+    c.execute(
+        "UPDATE share_daily_subscriptions SET renewal_rate_milli=60",
+        [],
+    )
+    .unwrap();
+    let todo = |who| crate::market_todos::find(&c, who, false, ts, "daily_confirm");
+    assert_eq!(todo("cat")["objectId"], ids[0]);
+    assert_eq!(todo("cat")["deadlineMs"], end());
+    assert!(todo("seller").is_null());
+    orders::confirm_renewal(&c, &buyer("cat"), &ids[0], 60, &[], None, ts).unwrap();
+    assert_eq!(todo("cat")["objectId"], ids[1]);
+    let second = sub(&c, &ids[1]).unwrap();
+    orders::set_next(&c, &buyer("cat"), &second.id, 0, None, second.revision, ts).unwrap();
+    assert!(todo("cat").is_null());
 }

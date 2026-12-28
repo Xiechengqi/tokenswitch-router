@@ -273,6 +273,51 @@ fn priority(p: &Projection) -> u8 {
         _ => 2,
     }
 }
+// Restrict the bell to open disputes, then use the workbench permissions
+// (including the right to respond during reconciliation) verbatim.
+pub(crate) fn todos(
+    conn: &Connection,
+    user: &str,
+    owner: bool,
+    ts: i64,
+    list: &mut crate::market_todos::List,
+) -> Result<(), AppError> {
+    let at = DateTime::from_timestamp_millis(ts)
+        .ok_or_else(|| AppError::Internal("invalid timestamp".into()))?
+        .to_rfc3339();
+    let scope = if owner {
+        "t.provider_user_id=?1 OR t.provider_responded_at IS NOT NULL"
+    } else {
+        "t.provider_user_id=?1"
+    };
+    let mut q = conn.prepare(&format!(
+        "{FACTS} WHERE t.dispute_used=1 AND t.responsibility='undetermined'
+        AND t.status!='completed' AND ({scope})"
+    ))?;
+    let mut count = 0;
+    for f in q.query_map(params![user], facts_row)? {
+        let f = f?;
+        let p = project(&f, user, owner, &at)?;
+        match p.attention {
+            "provider_response" => {
+                let mut item =
+                    crate::market_todos::Todo::new("client_respond", "client", f.id, f.host);
+                item.deadline_ms = p
+                    .response_deadline_at
+                    .as_deref()
+                    .map(time)
+                    .transpose()?
+                    .map(|t| t.timestamp_millis());
+                list.push(item);
+            }
+            "owner_decision" => count += 1,
+            _ => {}
+        }
+    }
+    list.queue("owner_terminations", "client", count);
+    Ok(())
+}
+
 fn summary_tx(
     conn: &Connection,
     user: &str,

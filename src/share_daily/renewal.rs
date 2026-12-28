@@ -85,17 +85,21 @@ pub(super) fn end_ms(s: &Sub) -> i64 {
     s.period_end().unwrap_or(0) * DAY_MS
 }
 
+pub(super) fn waiting_reason_sql(subject: &'static str) -> String {
+    format!(
+        "SELECT json_extract(detail_json,'$.reason') FROM share_daily_events
+         WHERE subject={subject} AND kind='renewal_waiting' ORDER BY seq DESC LIMIT 1"
+    )
+}
+
 pub(super) fn waiting_reason(c: &Connection, s: &Sub) -> Result<Option<String>> {
     if s.status != "renewing" {
         return Ok(None);
     }
-    Ok(c.query_row(
-        "SELECT json_extract(detail_json,'$.reason') FROM share_daily_events
-         WHERE subject=?1 AND kind='renewal_waiting' ORDER BY seq DESC LIMIT 1",
-        params![s.id],
-        |r| r.get(0),
+    Ok(
+        c.query_row(&waiting_reason_sql("?1"), params![s.id], |r| r.get(0))
+            .optional()?,
     )
-    .optional()?)
 }
 
 /// Fixes the price of the next period and tells the buyer what it will cost.
@@ -179,19 +183,36 @@ pub(super) fn remind(
 
 /// Why there will be no next period, if so.
 pub(super) fn refusal(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<Option<&'static str>> {
-    Ok(if s.next() == 0 {
+    if let Some(reason) = stopped(s, o) {
+        return Ok(Some(reason));
+    }
+    Ok(consent_refusal(s, o, &content_notices::current(c, s, ts)?))
+}
+
+pub(super) fn needs_confirmation(s: &Sub, o: &Offer, state: &content::State) -> bool {
+    !state.pending() && s.renewal_rate.is_some() && consent_refusal(s, o, state).is_some()
+}
+
+pub(super) fn stopped(s: &Sub, o: &Offer) -> Option<&'static str> {
+    if s.next() == 0 {
         Some("cancelled")
     } else if s.declined {
         Some("seller_declined")
     } else if o.status == "closed" {
         Some("offer_closed")
-    } else if content_notices::current(c, s, ts)?.needs_consent(s) {
+    } else {
+        None
+    }
+}
+
+pub(super) fn consent_refusal(s: &Sub, o: &Offer, state: &content::State) -> Option<&'static str> {
+    if state.needs_consent(s) {
         Some("content_not_confirmed")
     } else if s.needs_confirmation(o) {
         Some("price_not_confirmed")
     } else {
         None
-    })
+    }
 }
 
 /// The period is over: take the next one, wait, or end.

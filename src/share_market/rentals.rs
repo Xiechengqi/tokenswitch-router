@@ -82,8 +82,12 @@ pub(super) fn terms_version(offer: &RentQuoteSnapshot, seconds: i64) -> Result<S
 pub(super) fn non_resetting(period: ShareTokenPeriod, limited: bool) -> bool {
     limited && period == ShareTokenPeriod::Lifetime
 }
+pub(crate) const RENEWAL_BLOCKED: &str = "EXISTS(SELECT 1 FROM share_market_subscriptions s
+    WHERE rental.product_kind='share' AND rental.product_ref=s.id AND (s.renewal_blocked=1 OR
+    (json_extract(s.token_period_json,'$')='lifetime' AND (s.token_limit IS NOT NULL OR s.value_limit_usd_micros IS NOT NULL))))";
+
 pub(crate) fn blocked(c: &Connection, contract: &str) -> Result<bool, AppError> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM share_market_subscriptions s JOIN market_platform_contracts c ON c.product_kind='share' AND c.product_ref=s.id WHERE c.id=?1 AND (s.renewal_blocked=1 OR (json_extract(s.token_period_json,'$')='lifetime' AND (s.token_limit IS NOT NULL OR s.value_limit_usd_micros IS NOT NULL))))",params![contract],|r|r.get(0)).map_err(map_db("check Share renewal terms"))
+    c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM market_platform_contracts rental WHERE rental.id=?1 AND {RENEWAL_BLOCKED})"),params![contract],|r|r.get(0)).map_err(map_db("check Share renewal terms"))
 }
 pub(super) fn router() -> Router<ServerState> {
     Router::new()

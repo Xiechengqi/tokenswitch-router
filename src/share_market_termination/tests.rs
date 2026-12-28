@@ -304,12 +304,22 @@ fn problem_claim_optional_72h_waiver_and_frozen_only_compensation() {
 fn party_cannot_adjudicate_and_buyer_may_close_claim() {
     let (c, _, at) = fixture(true);
     let t = accept(&c, &at, "platform_issue");
+    let ts = time(&at).unwrap().timestamp_millis();
+    let todo = |user, owner, kind| crate::market_todos::find(&c, user, owner, ts, kind);
+    assert_eq!(todo("provider", false, "share_respond")["objectId"], t.id);
+    assert!(todo("buyer", false, "share_respond").is_null());
     let input = Action {
         expected_version: t.version,
         award_units: None,
         note: "Formal evidence for Owner review".into(),
     };
     let t = act_tx(&c, &t.id, "provider", false, "respond", &input, &at).unwrap();
+    assert!(todo("provider", false, "share_respond").is_null());
+    assert!(todo("provider", true, "owner_share_termination").is_null());
+    assert_eq!(
+        todo("owner", true, "owner_share_termination")["deadlineMs"],
+        ts + Duration::days(7).num_milliseconds()
+    );
     assert!(
         act_tx(
             &c,
@@ -357,6 +367,7 @@ fn party_cannot_adjudicate_and_buyer_may_close_claim() {
     )
     .unwrap();
     assert_eq!(t.responsibility, "buyer");
+    assert!(todo("owner", true, "owner_share_termination").is_null());
 }
 #[test]
 fn row_actions_are_party_scoped_escalation_only_and_do_not_load_detail_history() {

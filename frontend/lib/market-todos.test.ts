@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { notificationBadge, todoHref } from "./market-todos";
+
+test("the badge counts work even after marking everything read", () => {
+  assert.equal(notificationBadge(3, 108), "3");
+  assert.equal(notificationBadge(3, 0), "3");
+  assert.equal(notificationBadge(100, 0), "99+");
+  assert.equal(notificationBadge(0, 85), "dot");
+  assert.equal(notificationBadge(0, 0), null);
+});
+
+test("the bell links to the acting party's workspace and encodes object IDs", () => {
+  const item = { market: "voucher", objectId: "a/b", label: "" } as const;
+  assert.equal(todoHref({ ...item, kind: "voucher_pay" }), "/vouchers/?view=mine&order=a%2Fb");
+  assert.equal(todoHref({ ...item, kind: "voucher_deliver" }), "/vouchers/?view=selling&order=a%2Fb");
+  assert.equal(todoHref({ ...item, kind: "owner_claims", market: "token" }), "/token-market/?view=manage&tab=risk#tm-claims");
+  assert.equal(todoHref({ ...item, kind: "owner_terminations", market: "client" }), "/operations/?section=finance&view=client-terminations");
+  assert.equal(todoHref({ ...item, kind: "token_claim", market: "token" }), "/token-market/?view=selling&claim=a%2Fb");
+  assert.equal(todoHref({ ...item, kind: "daily_confirm", market: "share" }), "/share-market/?view=mine&daily=a%2Fb");
+  assert.equal(todoHref({ ...item, kind: "pool_bind", market: "share" }), "/share-market/?view=pools&pool=a%2Fb");
+});

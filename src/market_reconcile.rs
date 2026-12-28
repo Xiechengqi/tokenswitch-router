@@ -148,51 +148,38 @@ pub(crate) fn is_finance_hold(error: &AppError) -> bool {
     error.code() == Some(FINANCE_HOLD_CODE)
 }
 
-fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, AppError> {
-    let (predicate, id) = match scope {
-        // An award can already have reached the Provider's ordinary wallet.
-        // Protect both parties' wallet paths, not just earnings operations.
-        FinanceScope::User(id) => ("(t.buyer_user_id=?1 OR t.provider_user_id=?1)", id),
-        FinanceScope::Provider(id) => ("t.provider_user_id=?1", id),
-        FinanceScope::Contract(id) => ("t.contract_id=?1", id),
+// Expose the same predicates for set-based read models. Only the bound
+// subject varies. Keep single-scope writes on their short-circuit path.
+fn scope_checks(scope: FinanceScope<'_>) -> ([String; 5], Option<&str>) {
+    let predicate = match scope {
+        FinanceScope::User(_) => "(t.buyer_user_id=?1 OR t.provider_user_id=?1)",
+        FinanceScope::Provider(_) => "t.provider_user_id=?1",
+        FinanceScope::Contract(_) => "t.contract_id=?1",
         #[cfg(test)]
-        FinanceScope::Payouts => ("0", ""),
+        FinanceScope::Payouts => "0",
     };
-    let broken_termination: bool = conn
-        .query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
-        JOIN client_market_terminations t ON t.id=c.object_id WHERE c.status='open'
-        AND c.code='client_termination_evidence_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
-            ),
-            params![id],
-            |r| r.get(0),
+    let termination = |market: &str| {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
+         JOIN {market}_market_terminations t ON t.id=c.object_id WHERE c.status='open'
+         AND c.code='{market}_termination_evidence_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
         )
-        .map_err(db_error("check Client termination finance scope"))?;
-    if broken_termination {
-        return Ok(true);
-    }
-    let broken_share:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_market_terminations t ON t.id=c.object_id WHERE c.status='open' AND c.code='share_termination_evidence_mismatch' AND {predicate} AND ?1 IS NOT NULL)"),params![id],|r|r.get(0)).map_err(db_error("check Share termination finance scope"))?;
-    let broken_addon:bool=conn.query_row(&format!(
+    };
+    let addon = format!(
         "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
            JOIN share_addon_orders o ON o.id=c.object_id
            JOIN (SELECT id AS contract_id,buyer_user_id,provider_user_id FROM market_platform_contracts) t ON t.contract_id=o.contract_id
-           WHERE c.status='open' AND c.code='share_addon_mismatch' AND {predicate} AND ?1 IS NOT NULL)"
-        ),params![id],|r|r.get(0)).map_err(db_error("check add-on finance scope"))?;
-    let broken_token = match scope {
-        FinanceScope::User(uid) | FinanceScope::Provider(uid) => conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN token_market_orders o ON o.id=c.object_id
+           WHERE c.status='open' AND c.code='share_addon_mismatch' AND {predicate} AND ?1 IS NOT NULL)");
+    let token = match scope {
+        FinanceScope::User(_) | FinanceScope::Provider(_) => "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN token_market_orders o ON o.id=c.object_id
             WHERE c.status='open' AND c.code='token_order_mismatch' AND (o.buyer=?1 OR o.seller=?1))
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_lots l ON l.id=c.object_id
             WHERE c.status='open' AND c.code='share_daily_mismatch' AND (l.buyer_user_id=?1 OR l.provider_user_id=?1))
              OR EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c JOIN share_daily_pool_members m ON m.id=c.object_id
              JOIN share_daily_pools p ON p.id=m.pool_id
-            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (m.buyer_user_id=?1 OR p.provider_user_id=?1))",params![uid],|r|r.get::<_,bool>(0))?,
-        _=>false,
+            WHERE c.status='open' AND c.code='share_daily_mismatch' AND (m.buyer_user_id=?1 OR p.provider_user_id=?1))",
+        _=>""
     };
-    if broken_share || broken_addon || broken_token {
-        return Ok(true);
-    }
     let (sql, subject): (&str, Option<&str>) = match scope {
         FinanceScope::User(user) => (
             "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases c
@@ -209,15 +196,15 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
                      (SELECT id FROM market_wallet_pending_transfers WHERE sender_user_id = ?1 OR recipient_user_id = ?1))
                  OR (c.code = 'financial_request_proof_invalid' AND c.object_id IN
                      (SELECT id FROM market_financial_request_proofs WHERE user_id=?1))
-                 OR (c.code='voucher_card_mismatch' AND c.object_id IN (SELECT v.id FROM market_voucher_cards v JOIN market_voucher_batches b ON b.id=v.batch_id WHERE v.holder=?1 OR v.redeemed_by=?1 OR v.redeemed_from=?1 OR b.issuer=?1))
+                 OR (c.code='voucher_card_mismatch' AND EXISTS (SELECT 1 FROM market_voucher_cards v JOIN market_voucher_batches b ON b.id=v.batch_id WHERE v.id=c.object_id AND (v.holder=?1 OR v.redeemed_by=?1 OR v.redeemed_from=?1 OR b.issuer=?1)))
                  OR (c.code='voucher_order_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_orders WHERE buyer=?1 OR seller=?1))
                  OR (c.code='voucher_batch_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_batches WHERE issuer=?1))
                  OR (c.code='voucher_export_mismatch' AND c.object_id IN (SELECT id FROM market_voucher_exports WHERE holder=?1))
-                 OR (c.code = 'earning_conversion_missing_evidence' AND c.object_id IN
-                     (SELECT v.id FROM market_earning_wallet_conversions v
+                 OR (c.code = 'earning_conversion_missing_evidence' AND EXISTS
+                     (SELECT 1 FROM market_earning_wallet_conversions v
                       LEFT JOIN market_earning_conversion_allocations a ON a.conversion_id = v.id
                       LEFT JOIN market_provider_earning_lots l ON l.id = a.earning_lot_id
-                      WHERE v.user_id = ?1 OR l.provider_user_id = ?1))
+                      WHERE v.id=c.object_id AND (v.user_id = ?1 OR l.provider_user_id = ?1)))
                  OR (c.code = 'earning_conversion_allocation_mismatch' AND c.object_id IN
                      (SELECT id FROM market_provider_earning_lots WHERE provider_user_id = ?1))))",
             Some(user),
@@ -231,10 +218,10 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
                 WHERE c.status = 'open' AND c.code IN ('commission_evidence_mismatch','earning_conversion_allocation_mismatch') AND l.provider_user_id = ?1)
              OR EXISTS (SELECT 1 FROM market_finance_reconciliation_cases c
                 WHERE c.status = 'open' AND c.code = 'earning_conversion_missing_evidence'
-                 AND c.object_id IN (SELECT v.id FROM market_earning_wallet_conversions v
+                 AND EXISTS (SELECT 1 FROM market_earning_wallet_conversions v
                    LEFT JOIN market_earning_conversion_allocations a ON a.conversion_id = v.id
                    LEFT JOIN market_provider_earning_lots l ON l.id = a.earning_lot_id
-                   WHERE v.user_id = ?1 OR l.provider_user_id = ?1))",
+                   WHERE v.id=c.object_id AND (v.user_id = ?1 OR l.provider_user_id = ?1)))",
             Some(provider),
         ),
         FinanceScope::Contract(contract) => (
@@ -260,8 +247,41 @@ fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, 
             None,
         ),
     };
-    conn.query_row(sql, params![subject], |row| row.get(0))
-        .map_err(db_error("check scoped finance hold"))
+    (
+        [
+            termination("client"),
+            termination("share"),
+            addon,
+            token.into(),
+            sql.into(),
+        ],
+        subject,
+    )
+}
+
+fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, AppError> {
+    let (checks, subject) = scope_checks(scope);
+    for sql in checks {
+        if !sql.is_empty()
+            && conn
+                .query_row(&sql, params![subject], |r| r.get::<_, bool>(0))
+                .map_err(db_error("check scoped finance hold"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Column expressions here must be static SQL, never an account supplied by a caller.
+pub(crate) fn scope_blocked_sql(scope: FinanceScope<'static>) -> String {
+    let (checks, column) = scope_checks(scope);
+    checks
+        .iter()
+        .filter_map(|s| s.strip_prefix("SELECT "))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+        .replace("?1", column.unwrap())
 }
 
 /// Reject a new financial write when a critical case freezes one of its

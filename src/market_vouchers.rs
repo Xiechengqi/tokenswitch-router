@@ -23,6 +23,7 @@ mod tests;
 mod trust;
 pub(crate) use audit::{audit_tx, evidence_broken_tx};
 pub use http::router;
+pub(crate) use orders::ESCALATION_MINUTES;
 
 const FACES: [i64; 5] = [100, 1000, 2000, 5000, 10000];
 const MAX_BATCH: usize = 100;
@@ -347,9 +348,23 @@ fn priced(face_minor: i64, rate_micros: i64, bps: i64) -> Option<i64> {
         .ok()
         .map(|p| p.max(1))
 }
+pub(crate) fn verified_sql(id: &'static str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM users WHERE id={id} AND status='active' AND email_verified_at IS NOT NULL)"
+    )
+}
+
+pub(crate) fn is_verified(c: &Connection, user: &str) -> Result<bool, AppError> {
+    c.query_row(
+        &format!("SELECT {}", verified_sql("?1")),
+        params![user],
+        |r| r.get(0),
+    )
+    .storage()
+}
+
 fn verified(c: &Connection, user: &str) -> Result<(), AppError> {
-    let ok:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND status='active' AND email_verified_at IS NOT NULL)",params![user],|r|r.get(0)).storage()?;
-    if !ok {
+    if !is_verified(c, user)? {
         return Err(AppError::Forbidden(
             "An active verified wallet account is required".into(),
         ));

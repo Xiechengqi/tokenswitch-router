@@ -1995,6 +1995,10 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     );
     join(&c, "bob", &id, 60, T).unwrap();
     assert_eq!(pool_state(&c, &id).0, "reached");
+    let todo = |user| crate::market_todos::find(&c, user, false, T, "pool_bind");
+    assert_eq!(todo("seller")["objectId"], id);
+    assert_eq!(todo("seller")["deadlineMs"], T + DAY_MS);
+    assert!(todo("ann").is_null());
     // The seller may already be paying for the account.
     assert_eq!(
         code(pools::leave(&c, &buyer("ann"), &id, T)),
@@ -2018,6 +2022,7 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     assert_eq!(pool_state(&c, &id).0, "reached");
     alive(&c, later);
     bind("share-b", later).unwrap();
+    assert!(todo("seller").is_null());
     assert_eq!(pool_state(&c, &id).0, "bound");
     assert_eq!((wallet_of(&c, "ann"), wallet_of(&c, "bob")), held);
     // Both orders are of the same moment, so only their sizes are certain.
@@ -2253,6 +2258,13 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
     day_usage::log(&c, "after-submission", T + 22, "other", 1);
     let row = &Share.selling(&c, "seller").unwrap()["items"][0];
     assert_eq!(row["share"], "public");
+    let todo = |user| crate::market_todos::find(&c, user, false, ts + 1, "share_claim");
+    assert_eq!(todo("seller")["label"], "public");
+    assert_eq!(todo("seller")["objectId"], claim);
+    assert!(todo("bob").is_null());
+    assert!(
+        crate::market_todos::find(&c, "seller", false, ts + 3 * DAY_MS, "share_claim").is_null()
+    );
     assert!(!row.to_string().contains("private"));
     let f = &row["facts"];
     assert_eq!(f["requests"], 7);
@@ -2276,6 +2288,7 @@ fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
         Err(AppError::NotFound(_))
     ));
     respond("seller", Refund).unwrap();
+    assert!(todo("seller").is_null());
     assert!(respond("seller", Refund).is_err());
     assert!(respond("ann", Withdraw).is_err());
     assert!(
@@ -2352,6 +2365,10 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
         ))
         .is_err()
     );
+    let queue = |owner| crate::market_todos::find(&c, "admin", owner, ts + 2, "owner_claims");
+    assert!(queue(false).is_null());
+    assert_eq!(queue(true)["market"], "share");
+    assert_eq!(queue(true)["count"], 1);
     let timeout = open(first + 2).unwrap();
     // A claim filed before the upgrade had alerted the owner. The first check
     // hands it to the seller and closes that alert once.
@@ -2395,5 +2412,6 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
         )
     })
     .unwrap();
+    assert!(queue(true).is_null());
     sound(&c);
 }

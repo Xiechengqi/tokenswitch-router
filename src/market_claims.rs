@@ -68,7 +68,7 @@ fn time(ts: i64) -> Result<String> {
         .ok_or_else(|| AppError::Internal("invalid claim timestamp".into()))
 }
 
-fn active(c: &Connection, seller: &str) -> Result<bool> {
+pub(crate) fn active(c: &Connection, seller: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND status='active')",
         params![seller],
@@ -87,7 +87,7 @@ fn manual(c: &Connection, buyer: &str, ts: i64) -> Result<bool> {
 }
 
 impl Market {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Share => "share",
             Token => "token",
@@ -351,21 +351,74 @@ impl Market {
         Ok(())
     }
 
-    pub(crate) fn selling(self, c: &Connection, user: &str) -> Result<Value> {
-        let projection=match self {
-            Share=>"'reason',k.reason,'day',k.day,'share',h.subdomain,'buyerEmail',s.buyer_email,
-                'amountUnits',cast((SELECT sum(fee_units-refund_units) FROM share_daily_settlements d
-                    WHERE d.subscription_id=k.subscription_id AND d.day=k.day AND d.payout='disputed') AS TEXT))
-                FROM market_claim_feedback f JOIN share_daily_claims k ON k.id=f.claim_id
-                JOIN share_daily_subscriptions s ON s.id=k.subscription_id AND s.provider_user_id=f.seller
-                LEFT JOIN shares h ON h.share_id=s.share_id",
-            Token=>"'reason',k.reason,'day',o.started_ms/86400000,'model',o.model,'amountUnits',cast(o.paid_units AS TEXT))
-                FROM market_claim_feedback f JOIN token_market_claims k ON k.order_id=f.claim_id
-                JOIN token_market_orders o ON o.id=k.order_id AND o.seller=f.seller",
+    pub(crate) fn owner_count(self, c: &Connection) -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT count(*) FROM market_claim_feedback
+            WHERE market=?1 AND closed_ms IS NULL AND response IN ('manual','declined')",
+            params![self.name()],
+            |r| r.get(0),
+        )?)
+    }
+
+    // Keep the private seller detail out of the bell projection.
+    fn seller_query(self, summary: bool) -> String {
+        let (label, amount, detail, source) = match self {
+            Share => ("h.subdomain", "(SELECT sum(fee_units-refund_units) FROM share_daily_settlements d
+                WHERE d.subscription_id=k.subscription_id AND d.day=k.day AND d.payout='disputed')",
+                "'day',k.day,'share',h.subdomain,'buyerEmail',s.buyer_email",
+                "JOIN share_daily_claims k ON k.id=f.claim_id
+                 JOIN share_daily_subscriptions s ON s.id=k.subscription_id AND s.provider_user_id=f.seller
+                 LEFT JOIN shares h ON h.share_id=s.share_id"),
+            Token => ("o.model","o.paid_units","'day',o.started_ms/86400000,'model',o.model",
+                "JOIN token_market_claims k ON k.order_id=f.claim_id
+                 JOIN token_market_orders o ON o.id=k.order_id AND o.seller=f.seller"),
         };
-        let sql=format!("SELECT json_object('id',f.claim_id,'deadlineMs',f.deadline_ms,'response',f.response,
-            'problem',f.problem,'facts',json(f.facts_json),{projection}
-            WHERE f.market=?1 AND f.seller=?2 AND f.response='waiting' AND f.closed_ms IS NULL ORDER BY f.deadline_ms");
+        let select = if summary {
+            format!("f.claim_id,{label},{amount},f.deadline_ms")
+        } else {
+            format!("json_object('id',f.claim_id,'deadlineMs',f.deadline_ms,'response',f.response,
+            'problem',f.problem,'facts',json(f.facts_json),'reason',k.reason,{detail},'amountUnits',cast({amount} AS TEXT))")
+        };
+        format!(
+            "SELECT {select} FROM market_claim_feedback f {source}
+            WHERE f.market=?1 AND f.seller=?2 AND f.response='waiting' AND f.closed_ms IS NULL"
+        )
+    }
+
+    pub(crate) fn todos(
+        self,
+        c: &Connection,
+        user: &str,
+        ts: i64,
+        list: &mut crate::market_todos::List,
+    ) -> Result<()> {
+        let mut sql = self.seller_query(true);
+        sql.push_str(" AND f.deadline_ms>?3");
+        let mut query = c.prepare(&sql)?;
+        for row in query.query_map(params![self.name(), user, ts], |r| {
+            let kind = if self == Share {
+                "share_claim"
+            } else {
+                "token_claim"
+            };
+            let mut item = crate::market_todos::Todo::new(
+                kind,
+                self.name(),
+                r.get(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            );
+            item.amount_units = r.get::<_, Option<i64>>(2)?.map(|n| n.to_string());
+            item.deadline_ms = r.get(3)?;
+            Ok(item)
+        })? {
+            list.push(row?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selling(self, c: &Connection, user: &str) -> Result<Value> {
+        let mut sql = self.seller_query(false);
+        sql.push_str(" ORDER BY f.deadline_ms");
         let items = c
             .prepare(&sql)?
             .query_map(params![self.name(), user], |r| {

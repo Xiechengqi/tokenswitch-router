@@ -319,6 +319,24 @@ async fn session(
         .ok_or_else(|| AppError::Unauthorized("login required".into()))
 }
 
+async fn todos(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let actor = session(&state, &headers).await?;
+    let owner = crate::api::is_finance_owner(&state.config, &actor.email);
+    let c = state.store.conn.lock().await;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let page = crate::market_todos::of(
+        &tx,
+        &actor.user_id,
+        owner,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+    tx.commit()?;
+    Ok((NO_STORE, Json(page)))
+}
+
 async fn list_feed(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -418,6 +436,7 @@ async fn mark_read(
 pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/notifications", get(list_feed))
+        .route("/v1/market-todos", get(todos))
         .route("/v1/notifications/:id/read", post(mark_read))
 }
 

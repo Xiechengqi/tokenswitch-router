@@ -16,6 +16,8 @@ import { outageMessage, renewalTopup } from "@/components/market/daily/messages"
 import { noticeAdvice } from "@/components/market/token/plan-advice";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
+import { getMarketTodos, notificationBadge, type MarketTodos } from "@/lib/market-todos";
+import { MarketTodoList } from "./market-todo-list";
 
 const REFRESH_MS = 60_000;
 
@@ -35,19 +37,36 @@ export function NotificationsBell() {
   const [cursor, setCursor] = React.useState<string | null>(null);
   const [readThrough, setReadThrough] = React.useState<string | null>(null);
   const [unread, setUnread] = React.useState(0);
+  const [todos, setTodos] = React.useState<MarketTodos>({ items: [], total: 0 });
+  const [todoError, setTodoError] = React.useState(false);
+  const todoVersion = React.useRef(0);
   const [loading, setLoading] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [error, setError] = React.useState(false);
   const [panelOffset, setPanelOffset] = React.useState(0);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
-  const listRef = React.useRef<HTMLUListElement>(null);
+  const listRef = React.useRef<HTMLDivElement>(null);
   const versionRef = React.useRef(0);
   const busyRef = React.useRef(false);
   const loadingRef = React.useRef(false);
   const openRef = React.useRef(false);
 
+  // Pagination and marking a record read must not cancel the independent checklist.
+  const loadTodos = React.useCallback(async () => {
+    const version = ++todoVersion.current;
+    try {
+      const page = await getMarketTodos();
+      if (version !== todoVersion.current) return;
+      setTodos(page);
+      setTodoError(false);
+    } catch {
+      if (version === todoVersion.current) setTodoError(true);
+    }
+  }, []);
+
   const load = React.useCallback(async () => {
+    void loadTodos();
     if (busyRef.current) return;
     const version = ++versionRef.current;
     loadingRef.current = true;
@@ -65,16 +84,25 @@ export function NotificationsBell() {
     } finally {
       if (version === versionRef.current) { loadingRef.current = false; setLoading(false); }
     }
-  }, []);
+  }, [loadTodos]);
 
   React.useEffect(() => {
     void load();
-    const timer = window.setInterval(() => {
-      // Do not collapse paginated history while the user is reading it.
-      if (document.visibilityState === "visible" && !openRef.current) void load();
-    }, REFRESH_MS);
-    return () => { window.clearInterval(timer); versionRef.current += 1; };
-  }, [load]);
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      // Preserve the reader's pagination and position in an open panel.
+      if (openRef.current) void loadTodos();
+      else void load();
+    };
+    const timer = window.setInterval(refresh, REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      versionRef.current += 1;
+      todoVersion.current += 1;
+    };
+  }, [load, loadTodos]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -103,7 +131,10 @@ export function NotificationsBell() {
   const toggle = () => {
     openRef.current = !openRef.current;
     setOpen(openRef.current);
-    if (openRef.current) void load();
+    if (openRef.current) {
+      listRef.current?.scrollTo(0, 0);
+      void load();
+    }
   };
 
   const markRead = async (id: string | "all") => {
@@ -173,32 +204,37 @@ export function NotificationsBell() {
   }), [locale, regionNames]);
   const alertWords = React.useCallback((zhText: string, enText: string) => locale === "zh-CN" ? zhText : enText, [locale]);
 
-  const label = unread > 0 ? t("notificationCenter.bellUnread", { count: unread }) : t("notificationCenter.bell");
+  const badge = notificationBadge(todos.total, unread);
+  const label = t("notificationCenter.bellCounts", { total: todos.total, unread });
 
   return (
     <div ref={rootRef} className="relative">
       <button ref={triggerRef} type="button" aria-label={label} title={label} aria-expanded={open} aria-controls={panelId} onClick={toggle}
-        className="relative inline-flex size-11 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:bg-slate-200">
+        className="relative inline-flex size-11 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring active:bg-slate-200">
         <Bell className="size-4" aria-hidden="true" />
-        {unread > 0 ? <span className="absolute right-1 top-1 inline-flex min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[0.65rem] font-semibold leading-4 text-white" aria-hidden="true">{unread > 99 ? "99+" : unread}</span> : null}
+        {badge === "dot" ? <span className="absolute right-2 top-2 size-2 rounded-full bg-sky-600" aria-hidden="true" />
+          : badge ? <span className="absolute right-1 top-1 inline-flex min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[0.65rem] font-semibold leading-4 text-white" aria-hidden="true">{badge}</span> : null}
       </button>
       <div id={panelId} role="region" aria-label={t("notificationCenter.title")} hidden={!open} style={{ right: -panelOffset }}
-        className="absolute right-0 top-full z-40 mt-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-border bg-card shadow-[0_16px_24px_rgba(0,0,0,0.1)] animate-fade-in-up">
-        <div className="flex items-center gap-1 border-b border-border px-3 py-1.5">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{t("notificationCenter.title")}</h2>
+        className="absolute right-0 top-full z-40 mt-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-slate-300 bg-card shadow-[0_16px_24px_rgba(0,0,0,0.1)] animate-fade-in-up">
+        <div ref={listRef} className="max-h-[min(34rem,calc(100dvh-9rem))] overflow-y-auto overscroll-contain">
+        {todoError && <p role="alert" className="px-3 py-2 text-xs text-rose-800">{t("notificationCenter.todo.unavailable")}</p>}
+        {open && todos.total > 0 && <MarketTodoList page={todos} />}
+        <div className="flex flex-wrap items-center gap-1 border-b border-border px-3 py-1.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("notificationCenter.recent")}</h3>
           <button type="button" disabled={loading || !!busyId} onClick={() => void load()} aria-label={t("common.reload")} title={t("common.reload")}
-            className="ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40">
+            className="ml-auto inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:opacity-40">
             <RefreshCw className="size-3.5" aria-hidden="true" />
           </button>
           <button type="button" disabled={!unread || !readThrough || loading || !!busyId} onClick={() => void markRead("all")}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-40">
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:opacity-40">
             {busyId === "all" ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <CheckCheck className="size-3.5" aria-hidden="true" />}
             {t("marketNotifications.markAllRead")}
           </button>
         </div>
         <p className="sr-only" aria-live="polite">{loading ? t("common.loading") : ""}</p>
         {error ? <p role="alert" className="px-4 py-2 text-xs text-destructive">{t("notificationCenter.unavailable")}</p> : null}
-        <ul ref={listRef} className="max-h-[min(24rem,calc(100vh-8rem))] divide-y divide-border overflow-y-auto overscroll-contain">
+        <ul className="divide-y divide-border">
           {items.map((item) => {
             const order = item.eventKind === "voucher_order_updated";
             const leaseActions = clientLeaseActions(item);
@@ -293,10 +329,10 @@ export function NotificationsBell() {
                 ) : hasQuotaFit(item) || item.eventKind === "share_daily_listing_idle" ? (
                   <a href={notificationHref(item)} className="button button--outline mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{t(item.eventKind === "share_daily_listing_idle" ? "notificationCenter.viewListings" : "shareMarket.fit.action")}</a>
                 ) : item.category !== "system" || session?.isAdmin ? (
-                  <a href={notificationHref(item)} className="mt-1 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2">{t("notificationCenter.view")}</a>
+                  <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("notificationCenter.view")}</a>
                 ) : null}
                 {advice ? (
-                  <a href={advice.href} className="ml-3 inline-flex min-h-8 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{alertWords("看这份包月", "View subscription")}</a>
+                  <a href={advice.href} className="ml-3 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{alertWords("看这份包月", "View subscription")}</a>
                 ) : null}
                 {item.eventKind === "share_daily_quota_used" && item.payload.overflowLimitUsd === 0 && (
                   <a href={shareDailyHref("mine", item.objectId) + "&adjust=overflow"} className="ml-3 inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("shareMarket.overflow.enable")}</a>
@@ -304,7 +340,7 @@ export function NotificationsBell() {
                 {topup ? <a href={topup} className="button button--primary ml-3 mt-1 h-9 text-xs focus-visible:outline-offset-[-2px]">{alertWords("去充值", "Top up")}</a> : null}
               </div>
               {!item.readAt ? <button type="button" aria-label={t("marketNotifications.markRead")} title={t("marketNotifications.markRead")} disabled={!!busyId} onClick={() => void markRead(item.id)}
-                className="inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-40">
+                className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring disabled:opacity-40">
                 {busyId === item.id ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
               </button> : null}
             </li>;
@@ -312,9 +348,10 @@ export function NotificationsBell() {
           {!loading && !items.length ? <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("marketNotifications.empty")}</li> : null}
           {cursor && loading ? <li className="flex min-h-8 items-center justify-center" aria-hidden="true"><Loader2 className="size-3.5 animate-spin motion-reduce:animate-none text-muted-foreground" /></li> : null}
         </ul>
+        </div>
         <div className="border-t border-border px-3 py-1">
           <Link href={DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH} onClick={() => { openRef.current = false; setOpen(false); }}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
             <Settings2 className="size-3.5" aria-hidden="true" />
             {t("account.nav.notifications")}
           </Link>

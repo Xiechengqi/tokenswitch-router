@@ -152,6 +152,8 @@ fn seller_can_stop_weekly_even_after_lock_but_cannot_authorize_a_larger_debit() 
         assert_eq!(card["periodDays"], 7);
         assert_eq!(card["renewal"]["termChanged"], true);
         assert_eq!(card["renewal"]["needsConfirmation"], true);
+        let todo = || crate::market_todos::find(&c, "ann", false, lock + 3, "daily_confirm");
+        assert_eq!(todo()["amountUnits"], units(MONTH));
         assert_eq!(card["renewal"]["amountUnits"], units(MONTH));
         assert!(
             renewal_plan::next_month(&c, "ann", lock + 2)
@@ -177,6 +179,7 @@ fn seller_can_stop_weekly_even_after_lock_but_cannot_authorize_a_larger_debit() 
         if accept {
             orders::confirm_renewal(&c, &ann, &id, 50, &[], Some((30, s.revision)), lock + 3)
                 .unwrap();
+            assert!(todo().is_null());
         }
         pass(&c, END);
         let s = sub(&c, &id).unwrap();

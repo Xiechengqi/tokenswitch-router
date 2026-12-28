@@ -68,6 +68,13 @@ fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+pub(crate) fn pool_name(id: &str) -> &str {
+    pools::PLANS
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(id, |p| p.name)
+}
+
 pub(crate) fn public_pools(c: &Connection, ts: i64) -> Result<Value> {
     pools::list(c, None, ts)
 }
@@ -475,10 +482,12 @@ fn lot(c: &Connection, id: &str) -> Result<Lot> {
     .ok_or_else(|| missing("daily quota lot"))
 }
 
+const OPEN_LOT: &str = "status IN ('scheduled','pending')";
+
 /// The one purchase, renewal or expansion a subscription may have in flight.
 fn open_lot(c: &Connection, sub: &str) -> Result<Option<Lot>> {
     Ok(c.query_row(
-        &format!("SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND status IN ('scheduled','pending')"),
+        &format!("SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND {OPEN_LOT}"),
         params![sub],
         lot_row,
     )

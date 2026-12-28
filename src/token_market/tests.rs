@@ -4215,6 +4215,10 @@ fn token_claim_snapshot_is_scoped_and_only_disagreements_enter_review() {
     let c = memory(500);
     catalog(&c);
     let id = claimed_order(&c, T);
+    let todo = |user, owner, kind| crate::market_todos::find(&c, user, owner, T + 200, kind);
+    assert_eq!(todo("s", false, "token_claim")["objectId"], id);
+    assert!(todo("b", false, "token_claim").is_null());
+    assert!(todo("owner", true, "owner_claims").is_null());
     let inspect = |category: &str| {
         control::inspect_ledger(
             &c,
@@ -4256,6 +4260,9 @@ fn token_claim_snapshot_is_scoped_and_only_disagreements_enter_review() {
     assert!(respond("s", Decline, "短理由").is_err());
     let stale = review::revision(&c, &id).unwrap();
     respond("s", Decline, "usage is correct").unwrap();
+    assert!(todo("s", false, "token_claim").is_null());
+    assert_eq!(todo("owner", true, "owner_claims")["market"], "token");
+    assert!(todo("s", false, "owner_claims").is_null());
     assert!(respond("b", Withdraw, "").is_err());
     assert!(respond("s", Refund, "").is_err());
     assert!(
@@ -4305,6 +4312,7 @@ fn token_claim_snapshot_is_scoped_and_only_disagreements_enter_review() {
     })
     .unwrap();
     assert_eq!(review::admin_state(&c, &id).unwrap()["payout"], "refunded");
+    assert!(todo("owner", true, "owner_claims").is_null());
     assert!(verified_tx(&c, &id).unwrap());
 }
 

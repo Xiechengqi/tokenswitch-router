@@ -1,7 +1,7 @@
 use super::*;
 use crate::market_notifications::enqueue_user_notification_tx;
 
-const ESCALATION_MINUTES: i64 = 24 * 60;
+pub(crate) const ESCALATION_MINUTES: i64 = 24 * 60;
 const REMINDER_KEY: &str = "voucher:reminder:";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]

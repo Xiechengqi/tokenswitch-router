@@ -1237,11 +1237,7 @@ fn ledger_tx(
                'units',cast(coalesce(sum(units),0) as text)) FROM queue"),params![now.timestamp_millis()],|r|r.get(0))?;
             data["review"] = decode(&stats)?;
         }
-        data["openClaims"] = c.query_row(
-            "SELECT count(*) FROM market_claim_feedback WHERE market='token' AND closed_ms IS NULL AND response IN ('manual','declined')",
-            [],
-            |r| Ok(json!(r.get::<_, i64>(0)?)),
-        )?;
+        data["openClaims"] = json!(crate::market_claims::Market::Token.owner_count(c)?);
     }
     data["names"] = labels_tx(c, role, &data)?;
     Ok(data)
