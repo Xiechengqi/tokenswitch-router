@@ -16,6 +16,17 @@ fn peer() -> ConnectInfo<SocketAddr> {
     ConnectInfo("127.0.0.1:12345".parse().unwrap())
 }
 
+/// The usage estimate reads the body in the background and lets go of it last.
+async fn body_memory_released(f: &QueueFixture) {
+    for _ in 0..200 {
+        if f.state.proxy.request_body_metrics().memory_used_bytes == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("request body memory is still held");
+}
+
 #[tokio::test]
 async fn ingress_long_session_timeout_then_same_history_retry_does_not_dispatch_twice() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
@@ -73,7 +84,7 @@ async fn ingress_long_session_timeout_then_same_history_retry_does_not_dispatch_
         .await
         .unwrap();
     assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
-    assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+    body_memory_released(&f).await;
     assert_eq!(f.state.proxy.request_body_metrics().completed_total, 1);
 }
 
@@ -125,7 +136,7 @@ async fn ingress_unified_and_direct_uploads_share_the_same_timeout_policy() {
         assert_eq!(f.counts(), vec![1, 0, 0, 0, 0, 0]);
         assert_eq!(f.state.proxy.request_body_metrics().completed_total, 1);
         drop(context);
-        assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
+        body_memory_released(&f).await;
     }
 }
 

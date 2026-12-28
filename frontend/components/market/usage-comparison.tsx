@@ -49,8 +49,8 @@ export function UsageTrend({ value, showModel, pooled, highOnly }: {
     : t(pooled ? "market.usage.pooledHidden" : "market.usage.hidden", { percent: Math.round(value.hidden! * 100) });
   const detail = showModel ? modelName(value.model) + " · " + text : text;
   return (
-    <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate rounded-md px-2 py-1 text-xs tabular-nums " +
-      (high ? "bg-slate-100 font-medium text-amber-800" : "text-slate-600")}>
+    <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate text-xs tabular-nums " +
+      (high ? "rounded-md bg-slate-100 px-2 py-1 font-medium text-amber-800" : "text-slate-600")}>
       {text}{showModel && <span> · {modelName(value.model)}</span>}
     </span>
   );

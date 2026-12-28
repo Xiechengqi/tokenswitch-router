@@ -208,7 +208,7 @@ impl Document {
                     self.string = true;
                     self.len = 0;
                 }
-                _ if self.next == Tool && !b.is_ascii_whitespace() => self.weight += 1,
+                _ if self.next == Tool && b != b':' && !b.is_ascii_whitespace() => self.weight += 1,
                 _ => {}
             }
         }
