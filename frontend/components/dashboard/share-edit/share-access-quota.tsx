@@ -9,6 +9,7 @@ import type { TFn } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   accountCycleEnded,
+  accountLedgerStatus,
   accountResetBasisKey,
   accountResetBucketKey,
   accountResetReasonKey,
@@ -115,7 +116,7 @@ export function AccountResetStatus({
   t,
   capability,
   cycle,
-  capacityWarning,
+  ledgerHealth,
   diagnostics,
   readFailed,
   legacy,
@@ -126,7 +127,7 @@ export function AccountResetStatus({
   t: TFn;
   capability?: AccountResetCapability;
   cycle?: AccountQuotaCycle;
-  capacityWarning?: { count: number; limit: number };
+  ledgerHealth?: AccountResetPreview["ledgerHealth"];
   diagnostics?: AccountResetPreview["diagnostics"];
   readFailed?: boolean;
   legacy?: boolean;
@@ -167,6 +168,10 @@ export function AccountResetStatus({
   const ready = status === "ready";
   const basisKey = accountResetBasisKey(cycle?.basis);
   const observed = diagnostics ? diagnostics.lastObservedAtMs : cycle?.observedAtMs;
+  const health = readFailed ? undefined : ledgerHealth;
+  const ledger = accountLedgerStatus(health, diagnostics?.capacityLimited);
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  const mib = (bytes: number) => number.format(bytes / 1048576);
   const details = [
     cycle ? t("dashboard.userLimit.accountReset.basis", { basis: basisKey ? t(basisKey) : cycle.basis }) : null,
     observed != null ? `${t("dashboard.userLimit.accountReset.observed")} ${formatDateTime(observed, locale)}` : null,
@@ -186,9 +191,30 @@ export function AccountResetStatus({
         <span role="status" className={ready ? "text-success" : "text-warning"}>
           {cycleLabel()}
         </span>
-        <InfoHint label={t("dashboard.userLimit.accountReset.details")}>{details}</InfoHint>
+        <InfoHint label={t("dashboard.userLimit.accountReset.details")} fitViewport>
+          {details}
+          {health && ledger && <span className="mt-2 grid gap-1 border-t border-input pt-2 tabular-nums">
+            <span>{t("dashboard.userLimit.accountReset.ledgerOnline", {
+              count: number.format(health.revisionCount), limit: number.format(health.admissionLimit),
+            })}</span>
+            {health.requestCount != null && health.archivedRevisions != null &&
+              <span>{t("dashboard.userLimit.accountReset.ledgerRequests", {
+                requests: number.format(health.requestCount), archived: number.format(health.archivedRevisions),
+              })}</span>}
+            {health.hotBytes != null && health.hotByteLimit != null && health.archivedBytes != null &&
+              <span>{t("dashboard.userLimit.accountReset.ledgerStorage", {
+                used: mib(health.hotBytes), limit: mib(health.hotByteLimit), archived: mib(health.archivedBytes),
+              })}</span>}
+            {health.revisionsLast24h != null && <span>{t("dashboard.userLimit.accountReset.ledgerGrowth", {
+              count: number.format(health.revisionsLast24h),
+            })}</span>}
+            {ledger.level === "normal" && ledger.days != null &&
+              <span>{t("dashboard.userLimit.accountReset.ledgerEta", { days: ledger.days })}</span>}
+            <span>{t("dashboard.userLimit.accountReset.ledgerScope")}</span>
+          </span>}
+        </InfoHint>
       </div>
-      {!ready && reason && !legacyLedger ? <p className="text-muted-foreground">{t(accountResetReasonKey(reason))}</p> : null}
+      {!ready && reason && !legacyLedger && !(ledger?.level === "limited" && reason === "QUOTA_LEDGER_CAPACITY_LIMIT") ? <p className="text-muted-foreground">{t(accountResetReasonKey(reason))}</p> : null}
       {legacy && <p>{t("dashboard.userLimit.accountReset.legacyDetails")}</p>}
       {readFailed && <div className="flex flex-wrap items-baseline gap-x-2">
         <p>{t("dashboard.userLimit.accountReset.readFailed")}
@@ -229,11 +255,19 @@ export function AccountResetStatus({
           {t("dashboard.userLimit.accountReset.resync")}
         </Button>
       )}
-      {capacityWarning ? (
-        <p className="text-warning">
-          {t("dashboard.userLimit.accountReset.capacityWarning", capacityWarning)}
-        </p>
-      ) : null}
+      {ledger && ledger.level !== "normal" && <p role="status" className={
+        ledger.level === "notice" ? "text-sky-900" : ledger.level === "warning" ? "text-amber-900" : "text-red-800"
+      }>
+        {ledger.level !== "limited" && <strong>{t(ledger.level === "notice" ? "dashboard.userLimit.accountReset.ledgerNotice"
+          : ledger.level === "warning" ? "dashboard.userLimit.accountReset.ledgerWarning"
+          : "dashboard.userLimit.accountReset.ledgerCritical")} · </strong>}
+        {ledger.level === "limited"
+          ? t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_CAPACITY_LIMIT")
+          : t("dashboard.userLimit.accountReset.capacityWarning", { percent: number.format(ledger.percent) })}
+        {ledger.level !== "limited" && ledger.days != null &&
+          <> · {t("dashboard.userLimit.accountReset.ledgerEta", { days: ledger.days })}</>}
+        {health?.lowDiskSpace && <> · {t("dashboard.userLimit.accountReset.ledgerDisk")}</>}
+      </p>}
     </div>
   );
 }

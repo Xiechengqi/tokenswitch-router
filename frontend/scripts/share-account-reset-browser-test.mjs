@@ -30,11 +30,12 @@ const bundle = await build({
     import React from "react";
     import {createRoot} from "react-dom/client";
     import {LocaleProvider} from "@/components/i18n/locale-provider";
+    import {AuthProvider} from "@/components/auth/auth-provider";
     import {ShareEditDialog} from "@/components/dashboard/share-edit-dialog";
     import {SharePage} from "@/components/share/share-page";
     const share = ${JSON.stringify(share)};
-    createRoot(document.getElementById("root")).render(<LocaleProvider>{location.pathname === "/standalone"
-      ? <SharePage/> : <ShareEditDialog share={share} onClose={()=>{}} onSaved={()=>{}}/>}</LocaleProvider>);
+    createRoot(document.getElementById("root")).render(<LocaleProvider><AuthProvider>{location.pathname === "/standalone"
+      ? <SharePage/> : <ShareEditDialog share={share} onClose={()=>{}} onSaved={()=>{}}/>}</AuthProvider></LocaleProvider>);
   `},
 });
 const server = createServer((req,res) => {
@@ -65,7 +66,10 @@ try {
         reads.push([url.pathname,req.method(),req.headers().authorization,url.searchParams.get("expectedConfigRevision")]);
         if (!online) return route.fulfill({status:503, json:{message:"Server offline"}});
         return route.fulfill({json:{shareId:share.shareId,configRevision:5,accountQuotaCycle:cycle,
-          accountResetCapability:capability,diagnostics:{coverageFromMs:Date.parse(coverage)},rows:[]}});
+          accountResetCapability:capability,diagnostics:{coverageFromMs:Date.parse(coverage)},rows:[],
+          ledgerHealth:{revisionCount:465490,admissionLimit:1000000,capacityWarning:true,
+            ...(entry==="dashboard"?{level:"warning",estimatedDaysRemaining:3.96,requestCount:83000,archivedRevisions:2000,
+              hotBytes:2097152,archivedBytes:1048576,hotByteLimit:4294967296,revisionsLast24h:134000}:{})}}});
       }
       if (url.pathname.includes("account-reset-preview") || req.method() === "PATCH") quotaWrites.push(url.pathname);
       if (url.pathname.endsWith("/requested-model-blocks")) return route.fulfill({json:{shareId:share.shareId,revision:1,blockedModelsByApp:{}}});
@@ -83,6 +87,19 @@ try {
     await dialog.getByRole("button",{name:"Retry", exact:true}).click();
     await dialog.getByText(new RegExp(coverage.replace(".","\\."))).waitFor();
     assert.equal(reads.length, beforeRetry + 1);
+    if (entry === "dashboard") {
+      await dialog.getByText(/Warning · Client ledger at 46\.5%.*About 4 d/).waitFor({ timeout: 5000 });
+    } else {
+      assert.equal(await dialog.getByText(/Client ledger at/).count(), 0);
+    }
+    const hint = dialog.getByRole("button",{name:"Cycle details",exact:true});
+    const tip = dialog.getByRole("tooltip").filter({hasText:"Online revisions 465,490 / 1,000,000"});
+    assert.equal(await tip.isVisible(), false);
+    await hint.hover();
+    await tip.waitFor({ timeout: 5000 });
+    if (entry === "dashboard") assert.match(await tip.innerText(), /134,000 revisions/);
+    await page.mouse.move(1,1);
+    await tip.waitFor({ state:"hidden", timeout:5000 });
     await dialog.locator('button[aria-haspopup="listbox"]').filter({hasText:"Lifetime"}).click();
     const option=page.getByRole("option",{name:/Account reset cycle/i});
     await option.waitFor();

@@ -18,13 +18,15 @@ function supportsPopover(element: HTMLElement) {
  * is the trigger's accessible description even while closed, and it renders
  * in the top layer so modal `<dialog>`s and scrolling lists do not clip it.
  */
-export function InfoHint({ label, children, className, trigger: customTrigger }: {
+export function InfoHint({ label, children, className, trigger: customTrigger, fitViewport }: {
   /** Accessible name of the trigger, e.g. "About vouchers". */
   label?: string;
   /** Use an existing inline label in place of the info icon. */
   trigger?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  /** Long diagnostic panels may need to scroll in a short dialog. */
+  fitViewport?: boolean;
 }) {
   const { t } = useLocaleText();
   const id = React.useId();
@@ -58,8 +60,9 @@ export function InfoHint({ label, children, className, trigger: customTrigger }:
     const top = below + box.height > window.innerHeight - EDGE && anchor.top - GAP - box.height >= EDGE
       ? anchor.top - GAP - box.height
       : below;
-    setPosition({ top, left: Math.max(left, EDGE) });
-  }, []);
+    const bounded = Math.max(EDGE, Math.min(top, window.innerHeight - EDGE - box.height));
+    setPosition({ top: fitViewport ? bounded : top, left: Math.max(left, EDGE) });
+  }, [fitViewport]);
 
   React.useLayoutEffect(() => {
     const element = bubble.current;
@@ -155,6 +158,7 @@ export function InfoHint({ label, children, className, trigger: customTrigger }:
         style={position ? { top: position.top, left: position.left } : { top: 0, left: 0, visibility: "hidden" }}
         className={cn(
           "fixed z-[1000] m-0 block w-max max-w-[min(20rem,calc(100vw-1rem))] overflow-visible rounded-xl border border-border bg-card p-3 text-left text-xs font-normal leading-5 text-foreground shadow-lg",
+          fitViewport && "max-h-[calc(100dvh-1rem)] max-w-[min(25rem,calc(100vw-1rem))] overflow-y-auto overscroll-contain",
           !open && "hidden",
           !pinnedOpen && customTrigger == null && "pointer-events-none",
         )}

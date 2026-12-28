@@ -86,3 +86,22 @@ export function accountResetInUse(grants: Iterable<ShareUserGrant>): boolean {
   }
   return false;
 }
+
+/** Legacy previews have only a count and an early advisory bit. Use the
+ * ratio until the Client provides its forecast and size-aware level. */
+export function accountLedgerStatus(
+  health: import("./types").AccountResetPreview["ledgerHealth"],
+  limited: boolean | undefined,
+) {
+  if (!health || health.admissionLimit <= 0) return null;
+  const used = Math.max(
+    health.revisionCount / health.admissionLimit,
+    health.hotByteLimit ? (health.hotBytes ?? 0) / health.hotByteLimit : 0,
+  );
+  const level = limited || health.capacityLimited || used >= 1
+    ? "limited"
+    : health.level ?? (used >= .95 ? "critical" : used >= .85 ? "warning" : used >= .7 ? "notice" : "normal");
+  const remaining = health.estimatedDaysRemaining;
+  return { level, percent: Math.floor(1000 * used) / 10,
+    days: remaining != null && Number.isFinite(remaining) && remaining > 0 ? Math.ceil(remaining) : null };
+}

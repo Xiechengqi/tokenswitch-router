@@ -746,11 +746,8 @@ export function ShareUserGrantsEditor({
     && accountPreview?.accountResetCapability.syncStatus === "ready";
   const showAccountStatus = knownAccountPeriod || (!accountCapability && (detailsState === "legacy" || detailsFailed));
   const accountInUse = showAccountStatus || accountResetInUse(grants);
-  const capacityWarning = accountPreview?.ledgerHealth?.capacityWarning
-    ? { count: accountPreview.ledgerHealth.revisionCount, limit: accountPreview.ledgerHealth.admissionLimit }
-    : undefined;
   const accountStatus = <AccountResetStatus t={t} capability={accountCapability} cycle={accountCycle}
-    capacityWarning={capacityWarning} diagnostics={accountPreview?.diagnostics} readFailed={detailsFailed}
+    ledgerHealth={accountPreview?.ledgerHealth} diagnostics={accountPreview?.diagnostics} readFailed={detailsFailed}
     checking={checkingLedger || previewBusy} onRecheck={recheckLedger}
     legacy={detailsState === "legacy"} onRetry={() => {
       setPreviewIntent("");

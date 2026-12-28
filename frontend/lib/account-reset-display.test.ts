@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   accountCycleEnded,
+  accountLedgerStatus,
   accountPeriodOptions,
   accountResetBasisKey,
   accountResetBucketKey,
@@ -72,4 +73,14 @@ test("six advertised periods keep a supported account cycle visible without enab
   assert.equal(accountPeriodOptions(true, { ...ready, minimumContractVersion: 8 }, false, cycle, false, 1000).selectable, true);
   assert.equal(accountPeriodOptions(true, { ...ready, minimumContractVersion: 8 }, false, cycle, false, 2000).selectable, false);
   assert.equal(accountPeriodOptions(false, undefined, false, undefined, false, 1000).visible, false);
+});
+
+test("ledger distinguishes early legacy notices, growth, byte limits and capacity refusal", () => {
+  const legacy = { capacityWarning: true, revisionCount: 465490, admissionLimit: 1000000, retentionPolicy: "retainAllExactRevisions" };
+  assert.deepEqual(accountLedgerStatus(legacy, false), { level: "normal", percent: 46.5, days: null });
+  assert.deepEqual(accountLedgerStatus({ ...legacy, level: "warning", estimatedDaysRemaining: 3.96 }, false),
+    { level: "warning", percent: 46.5, days: 4 });
+  assert.equal(accountLedgerStatus({ ...legacy, hotBytes: 100, hotByteLimit: 100 }, false)?.level, "limited");
+  assert.equal(accountLedgerStatus(legacy, true)?.level, "limited");
+  assert.equal(accountLedgerStatus(undefined, false), null);
 });
