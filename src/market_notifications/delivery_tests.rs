@@ -1952,7 +1952,7 @@ fn high_usage_has_one_purpose_and_local_links_for_each_recipient() {
             assert!(text.contains(destination));
             assert!(text.contains("demo") && text.contains("30,000") && text.contains("10,000"));
             assert!(
-                text.contains("估算不用于计费") && text.contains("Estimates do not affect billing")
+                text.contains("估算不影响扣费") && text.contains("Estimates do not affect billing")
             );
             if role == "provider" {
                 assert!(text.contains("缓存") && text.contains("cache"));

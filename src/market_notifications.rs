@@ -1422,6 +1422,7 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
             daily_share(p),
             at.format(if zh { "%-m月%-d日" } else { "%b %-d" })
         ),
+        _ if p["share"].is_string() => daily_share(p).into(),
         _ if zh => "订单".into(),
         _ => "order".into(),
     };
@@ -1464,10 +1465,14 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
             ),
         ),
         Some("refund") => {
-            let paid = sum(
-                "已退回 {} 到买家钱包。",
-                "{} went back to the buyer’s wallet.",
-            );
+            let paid = if p["role"] == "buyer" {
+                sum("已退回 {} 到你的钱包。", "{} went back to your wallet.")
+            } else {
+                sum(
+                    "已退回 {} 到买家钱包。",
+                    "{} went back to the buyer’s wallet.",
+                )
+            };
             let late = p["timeout"] == true;
             (
                 ("申诉已退款", "Claim refunded"),
@@ -1500,7 +1505,13 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
                 "The site owner’s reason is in the claim. The seller is paid as planned.".into(),
             ),
         ),
-        _ => return None,
+        _ => (
+            ("申诉有更新", "Claim updated"),
+            (
+                "打开申诉记录查看。".into(),
+                "Open the claim to see it.".into(),
+            ),
+        ),
     };
     Some(LocalizedCopy {
         title_zh: format!("{}：{}", title.0, what(true)),
