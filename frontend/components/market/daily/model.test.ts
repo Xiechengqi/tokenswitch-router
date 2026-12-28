@@ -72,6 +72,7 @@ test("a missing average differs from zero and only paid buyers get an idle remin
   }
   assert.equal(usageText("1"), "<$0.01");
   assert.equal(usageText(null), "$0");
+  assert.equal(usageText("1234600000000000"), "$1,234.60");
 });
 
 test("pay-as-you-go accepts whole dollars up to the Token key ceiling", () => {

@@ -84,6 +84,30 @@ fn trials_add_usage_and_expansions_do_not_add_days() {
 }
 
 #[test]
+fn a_day_under_two_overlapping_terms_counts_once() {
+    let (c, id) = market();
+    let paid = subscribed(&c, &buyer("ann"), &id, 30, T);
+    // Everything but the row's own identity, as a second term for the same days.
+    let same: String = c
+        .query_row(
+            "SELECT group_concat(name) FROM pragma_table_info('share_daily_lots')
+             WHERE name NOT IN ('id','period_seq','request_key','quote_id','hold_id')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute_batch(&format!(
+        "INSERT INTO share_daily_lots(id,period_seq,request_key,{same})
+           SELECT 'again',period_seq+1,'again-key',{same} FROM share_daily_lots"
+    ))
+    .unwrap();
+    used(&c, &paid, day_of(T), 12, true);
+    let load = detail(&c, &id, T + DAY_MS)["load"].take();
+    assert_eq!(load["avgPicos"], quota_picos(12).to_string());
+    assert_eq!(load["peakPicos"], quota_picos(12).to_string());
+}
+
+#[test]
 fn same_seller_pools_by_utc_day_and_never_sums_individual_peaks() {
     let (c, id) = market();
     let other = another(&c, T);

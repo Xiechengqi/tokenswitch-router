@@ -67,13 +67,13 @@ pub(super) struct Snapshot {
     pub(super) subscriptions: HashMap<String, Week>,
 }
 
-// A base lot covers a day once, even after expansions or a renewal. The left
+// A paid day counts once even where base lots overlap, hence DISTINCT. The left
 // join keeps days with no statement. Trials contribute readings, not paid days.
 pub(super) const HISTORY: &str = "
 WITH RECURSIVE days(day) AS (
   SELECT ?2 UNION ALL SELECT day+1 FROM days WHERE day<?3
 )
-SELECT s.share_id,s.offer_id,s.id,d.day,s.kind='paid',u.used_picos
+SELECT DISTINCT s.share_id,s.offer_id,s.id,d.day,s.kind='paid',u.used_picos
 FROM share_daily_subscriptions s
 LEFT JOIN share_daily_lots l ON l.subscription_id=s.id AND l.kind='base'
   AND l.status IN ('active','closed') AND l.first_day+l.days>?2 AND l.first_day<=?3

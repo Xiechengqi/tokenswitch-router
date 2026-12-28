@@ -400,7 +400,8 @@ export const used = (picos: string | null | undefined) => Number(BigInt(picos ??
 
 export function usageText(picos: string | null) {
   const amount = used(picos);
-  return !amount && BigInt(picos ?? 0) > 0n ? "<$0.01" : `$${amount.toLocaleString("en-US")}`;
+  if (!amount && BigInt(picos ?? 0) > 0n) return "<$0.01";
+  return `$${amount.toLocaleString("en-US", { minimumFractionDigits: amount % 1 ? 2 : 0 })}`;
 }
 
 export function sellerLoad({ load, whole, totalDailyUsd, status }: Pick<Offer, "load" | "whole" | "totalDailyUsd" | "status">) {
