@@ -50,13 +50,12 @@ use crate::models::{
     ClientChatDeliveriesResponse, ClientChatMessageListResponse, ClientChatReadRequest,
     ClientChatReadResponse, ClientChatRoomListResponse, ClientChatRoomLookupRequest,
     ClientChatRoomResponse, ClientChatVisitImportRequest, ClientChatVisitImportResponse,
-    ClientOnlineCalendarResponse, ClientTunnelClaimRequest, ClientTunnelQuery,
-    ClientTunnelResponse, ClientTunnelUpdateRequest, ClientWebRequestEmailCodeRequest,
-    ClientWebVerifyEmailCodeRequest, DashboardPresenceRequest, DashboardPresenceResponse,
-    DashboardResponse, DashboardTickerShare, GatewayRegistryRecord, GatewayRequestObservationBatch,
-    GatewayShareView, GetInstallationOwnerEmailQuery, GetInstallationOwnerEmailResponse,
-    HealthResponse, ImageGenerationRequestLogEntry, InstallationHeartbeatRequest,
-    InstallationHeartbeatResponse, InstallationSetupCompletedRequest,
+    ClientOnlineCalendarResponse, ClientTunnelClaimRequest, ClientTunnelResponse,
+    ClientTunnelUpdateRequest, ClientWebRequestEmailCodeRequest, ClientWebVerifyEmailCodeRequest,
+    DashboardPresenceRequest, DashboardPresenceResponse, DashboardResponse, DashboardTickerShare,
+    GatewayRegistryRecord, GatewayRequestObservationBatch, GatewayShareView,
+    GetInstallationOwnerEmailResponse, HealthResponse, ImageGenerationRequestLogEntry,
+    InstallationHeartbeatRequest, InstallationHeartbeatResponse, InstallationSetupCompletedRequest,
     InstallationSetupCompletedResponse, InstallationUpgradeTaskReportPayload,
     InstallationUpgradeTaskReportRequest, InstallationUpgradeTaskReportResponse, IssueLeaseRequest,
     IssueLeaseResponse, MapDisplaySettings, MapDisplaySettingsUpdate, NotificationSettingsResponse,
@@ -72,13 +71,14 @@ use crate::models::{
     ShareEditEventSignaturePayload, ShareHeartbeatRequest, ShareModelHealthCalendarResponse,
     SharePendingEditsRequest, SharePruneRequest, ShareRequestLogBatchSyncRequest,
     ShareRequestLogBatchSyncResponse, ShareRequestLogEntry, ShareRuntimeRefreshRequest,
-    ShareSettingsUpdateRequest, ShareSyncRequest, SubdomainAvailabilityResponse,
-    TelegramBindLinkResponse, TunnelActivateRequest, TunnelStateRequest, TunnelStateResponse,
-    UpdateNotificationSettingsRequest, UpdateUsageCardSettingsRequest, UpgradeInstallationRequest,
-    UpgradeInstallationResponse, UpgradeInstallationStatusResponse, UsageCardSettingsResponse,
-    UserApiTokenResetResponse, UserApiTokenResponse, UserModelRoutingTestHttp,
-    UserModelRoutingTestRequest, UserModelRoutingTestResponse, UserSharesResponse,
-    VerifyEmailCodeRequest, VerifyEmailCodeResponse,
+    ShareSettingsUpdateRequest, ShareSyncRequest, SignedInstallationQuery,
+    SubdomainAvailabilityResponse, TelegramBindLinkResponse, TunnelActivateRequest,
+    TunnelStateRequest, TunnelStateResponse, UpdateNotificationSettingsRequest,
+    UpdateUsageCardSettingsRequest, UpgradeInstallationRequest, UpgradeInstallationResponse,
+    UpgradeInstallationStatusResponse, UsageCardSettingsResponse, UserApiTokenResetResponse,
+    UserApiTokenResponse, UserModelRoutingTestHttp, UserModelRoutingTestRequest,
+    UserModelRoutingTestResponse, UserSharesResponse, VerifyEmailCodeRequest,
+    VerifyEmailCodeResponse,
 };
 use crate::notifications::{
     ClientNotificationDeliveriesResponse, ClientNotificationPolicy, NotificationTemplateContext,
@@ -2019,7 +2019,7 @@ async fn change_installation_owner_email(
 
 async fn get_installation_owner_email(
     State(state): State<ServerState>,
-    Query(query): Query<GetInstallationOwnerEmailQuery>,
+    Query(query): Query<SignedInstallationQuery>,
 ) -> Result<Json<GetInstallationOwnerEmailResponse>, AppError> {
     Ok(Json(
         state
@@ -2031,7 +2031,7 @@ async fn get_installation_owner_email(
 
 async fn get_client_tunnel(
     State(state): State<ServerState>,
-    Query(query): Query<ClientTunnelQuery>,
+    Query(query): Query<SignedInstallationQuery>,
 ) -> Result<Json<ClientTunnelResponse>, AppError> {
     Ok(Json(
         state.store.get_client_tunnel(&state.config, query).await?,

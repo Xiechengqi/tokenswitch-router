@@ -934,7 +934,7 @@ pub struct ChangeInstallationOwnerEmailResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GetInstallationOwnerEmailQuery {
+pub struct SignedInstallationQuery {
     pub installation_id: String,
     pub timestamp_ms: i64,
     pub nonce: String,
@@ -961,15 +961,6 @@ pub struct ClientTunnelConfig {
 
 fn default_client_tunnel_enabled() -> bool {
     true
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTunnelQuery {
-    pub installation_id: String,
-    pub timestamp_ms: i64,
-    pub nonce: String,
-    pub signature: String,
 }
 
 #[derive(Debug, Deserialize)]

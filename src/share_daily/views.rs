@@ -547,15 +547,17 @@ pub(crate) fn client_share_use(c: &Connection, installation: &str) -> Result<Opt
 
 pub(super) fn candidates(
     c: &Connection,
-    seller: &offers::Seller,
+    owner: &str,
+    installation: Option<&str>,
     ts: i64,
 ) -> Result<Vec<Candidate>> {
     let shares: Vec<(String, bool)> = rows(
         c,
         "SELECT s.share_id,coalesce(l.state='listed',0) FROM shares s
          LEFT JOIN online_client_listings l ON l.installation_id=s.installation_id
-         WHERE lower(s.owner_email)=lower(?1) ORDER BY s.subdomain LIMIT 200",
-        params![seller.email],
+         WHERE lower(s.owner_email)=lower(?1) AND (?2 IS NULL OR s.installation_id=?2)
+         ORDER BY s.subdomain LIMIT CASE WHEN ?2 IS NULL THEN 200 ELSE -1 END",
+        params![owner, installation],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
@@ -597,6 +599,54 @@ pub(super) fn candidates(
         });
     }
     Ok(out)
+}
+
+fn affected_buyers(
+    c: &Connection,
+    share: &str,
+    installation: &str,
+    offer: Option<&str>,
+) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM share_daily_subscriptions WHERE share_id=?1 AND installation_id=?2
+         AND (?3 IS NULL OR offer_id=?3) AND kind='paid' AND status IN ('active','renewing')",
+        params![share, installation, offer],
+        |r| r.get(0),
+    )?)
+}
+
+/// A closed offer can still have paying buyers. Never forward the seller view
+/// or its subscription details to the installation.
+pub(super) fn client_sale(c: &Connection, candidate: &Candidate, policy: &Policy) -> Result<Value> {
+    let mut daily = match candidate.view["offerId"].as_str() {
+        Some(id) => {
+            let o = offer(c, id)?;
+            if o.installation != candidate.installation || o.share != candidate.share {
+                return Err(missing("offer"));
+            }
+            let sold = sold(c, &o.share)?;
+            let min = orders::choices(o.least(policy), o.total - sold)
+                .last()
+                .copied()
+                .unwrap_or(o.min);
+            json!({"status": o.status, "whole": o.whole, "totalDailyUsd": o.total,
+                   "soldDailyUsd": sold, "minDailyUsd": min, "rateMilli": o.rate,
+                   "startingPriceCents": monthly_price_cents(min, o.rate)})
+        }
+        None => json!({"status": "unlisted"}),
+    };
+    let reason = if !policy.sales_enabled {
+        json!("DAILY_SALES_DISABLED")
+    } else if daily["status"] != "unlisted" {
+        json!("DAILY_OFFER_EXISTS")
+    } else {
+        candidate.view["blockedReason"].clone()
+    };
+    daily["canList"] = json!(reason.is_null());
+    daily["blockedReason"] = reason;
+    Ok(
+        json!({"daily": daily, "affectedBuyers": affected_buyers(c, &candidate.share, &candidate.installation, None)?}),
+    )
 }
 
 pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
@@ -641,13 +691,8 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
     let sold: i64 = parts.iter().sum();
     let outage = outage::current(c, &o.share)?;
     let reason = outage.as_ref().map(|(_, reason)| reason.as_str());
-    let affected: i64 = if outage.is_some() {
-        c.query_row(
-            "SELECT COUNT(*) FROM share_daily_subscriptions WHERE offer_id=?1
-             AND kind='paid' AND status IN ('active','renewing')",
-            params![o.id],
-            |r| r.get(0),
-        )?
+    let affected = if outage.is_some() {
+        affected_buyers(c, &o.share, &o.installation, Some(&o.id))?
     } else {
         0
     };

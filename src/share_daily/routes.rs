@@ -1,7 +1,9 @@
 //! `/v1/share-daily`. Buyers and sellers reach only their own objects; an
 //! object of someone else answers like one that does not exist.
 use super::*;
-use crate::{ServerState, models::AuthSession};
+use crate::{
+    ServerState, models::AuthSession, store::share_value_quotas::owner_prices::EffectivePrices,
+};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -13,6 +15,10 @@ use serde::Deserialize;
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
+        .route(
+            "/v1/installations/market-sales",
+            get(market_sales).layer(axum::middleware::map_response(private)),
+        )
         .route("/v1/share-daily/catalog", get(catalog))
         .route("/v1/share-daily/quotes", post(quote))
         .route("/v1/share-daily/subscriptions", post(purchase))
@@ -463,39 +469,68 @@ async fn decline(
 
 /// Models with a platform price. A Share whose models are unknown, because it
 /// passes everything through, is judged request by request instead.
-async fn priced(state: &ServerState, found: &views::Candidate) -> Result<Vec<String>> {
-    let prices = state
-        .store
-        .installation_effective_prices(&found.installation)
-        .await?;
-    Ok(found
+fn priced(prices: &EffectivePrices, candidate: &mut views::Candidate) -> Vec<String> {
+    let models: Vec<_> = candidate
         .models
         .iter()
         .filter(|model| matches!(prices.resolve(model), Some((_, false))))
         .cloned()
-        .collect())
+        .collect();
+    if models.is_empty()
+        && !candidate.models.is_empty()
+        && candidate.view["blockedReason"].is_null()
+    {
+        candidate.view["blockedReason"] = json!("no_priced_model");
+    }
+    models
 }
 
 async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
-    let who = seller(&session(&state, &headers).await?);
+    let who = session(&state, &headers).await?;
     let (policy, found) = {
         let c = state.store.conn.lock().await;
-        (policy(&c)?, views::candidates(&c, &who, now())?)
+        (policy(&c)?, views::candidates(&c, &who.email, None, now())?)
     };
     let mut items = Vec::new();
     for mut candidate in found {
-        let priced = priced(&state, &candidate).await?;
-        if priced.is_empty()
-            && !candidate.models.is_empty()
-            && candidate.view["blockedReason"].is_null()
-        {
-            candidate.view["blockedReason"] = json!("no_priced_model");
-        }
+        let prices = state
+            .store
+            .installation_effective_prices(&candidate.installation)
+            .await?;
+        candidate.view["pricedModels"] = json!(priced(&prices, &mut candidate));
         candidate.view["models"] = json!(candidate.models);
-        candidate.view["pricedModels"] = json!(priced);
         items.push(candidate.view);
     }
     Ok(Json(json!({"policy": policy, "items": items})))
+}
+
+async fn market_sales(
+    State(state): State<ServerState>,
+    Query(query): Query<crate::models::SignedInstallationQuery>,
+) -> Answer {
+    let owner = {
+        let c = state.store.conn.lock().await;
+        let installation =
+            crate::store::signed_installation(&c, &query, "get_installation_market_sales")?;
+        crate::store::verified_installation_owner_email(&installation)?
+    };
+    let id = &query.installation_id;
+    let mut tokens = crate::token_market::control::installation_sales(&state, id, &owner).await?;
+    let mut items = serde_json::Map::new();
+    if !tokens.is_empty() {
+        let prices = state.store.installation_effective_prices(id).await?;
+        let c = state.store.conn.lock().await;
+        let policy = policy(&c)?;
+        for mut candidate in views::candidates(&c, &owner, Some(id), now())? {
+            if let Some(token) = tokens.remove(&candidate.share) {
+                priced(&prices, &mut candidate);
+                let mut sale = views::client_sale(&c, &candidate, &policy)?;
+                sale["token"] = token;
+                items.insert(candidate.share, sale);
+            }
+        }
+    }
+    Ok(Json(json!({"items": items})))
 }
 
 async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
@@ -528,14 +563,21 @@ struct CreateInput {
 
 /// Prices are looked up outside the database lock.
 async fn require_priced(state: &ServerState, who: &AuthSession, share: &str) -> Result<()> {
-    let found = {
+    let mut found = {
         let c = state.store.conn.lock().await;
-        views::candidates(&c, &seller(who), now())?
+        views::candidates(&c, &who.email, None, now())?
             .into_iter()
             .find(|candidate| candidate.share == share)
             .ok_or_else(|| missing("Share"))?
     };
-    if !found.models.is_empty() && priced(state, &found).await?.is_empty() {
+    if found.models.is_empty() {
+        return Ok(());
+    }
+    let prices = state
+        .store
+        .installation_effective_prices(&found.installation)
+        .await?;
+    if priced(&prices, &mut found).is_empty() {
         return Err(conflict(
             "DAILY_NO_PRICED_MODEL",
             "None of this Share's models has a platform price",

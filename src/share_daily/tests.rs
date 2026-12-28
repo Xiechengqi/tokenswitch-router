@@ -560,6 +560,34 @@ fn a_repeated_request_buys_once_and_a_reused_key_is_refused() {
 }
 
 #[test]
+fn installation_sales_are_private_and_count_paid_buyers_before_an_outage() {
+    let (c, offer) = market();
+    let owner = seller().email;
+    let candidates = |id| views::candidates(&c, &owner, Some(id), T).unwrap();
+    assert!(candidates("client-b").is_empty());
+    let sale = || views::client_sale(&c, &candidates("client-a")[0], &policy(&c).unwrap()).unwrap();
+    let id = subscribed(&c, &buyer("ann"), &offer, 45, T);
+    let active = sale();
+    assert_eq!(active["daily"]["status"], "active");
+    assert_eq!(active["daily"]["soldDailyUsd"], 45);
+    assert_eq!(active["daily"]["totalDailyUsd"], 300);
+    assert_eq!(active["daily"]["startingPriceCents"], 4500);
+    assert_eq!(active["affectedBuyers"], 1);
+    assert!(!active.to_string().contains("ann"));
+    assert!(!active.to_string().contains(&id));
+    offers::set_status(&c, "seller", &offer, "paused", T).unwrap();
+    assert_eq!(sale()["daily"]["status"], "paused");
+    offers::set_status(&c, "seller", &offer, "closed", T).unwrap();
+    assert_eq!(sale()["daily"]["status"], "unlisted");
+    assert_eq!(sale()["affectedBuyers"], 1);
+    assert_eq!(sale()["daily"]["canList"], true);
+    c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
+        .unwrap();
+    assert_eq!(sale()["daily"]["canList"], false);
+    assert_eq!(sale()["daily"]["blockedReason"], "DAILY_SALES_DISABLED");
+}
+
+#[test]
 fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
     let (c, offer) = market();
     let (ann, bob) = (buyer("ann"), buyer("bob"));

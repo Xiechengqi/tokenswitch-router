@@ -326,21 +326,22 @@ pub(super) fn busy_today(c: &Connection, rows: &[Value], ts: i64) -> Result<BTre
     Ok(totals)
 }
 
-async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
-    let user = reader(&state, &h, false).await?;
-    let network = Snapshot::new(&state).await;
-    let c = state.store.conn.lock().await;
-    let ts = now();
-    auth::require_live_session_tx(&c, &user, &time(ts)?)?;
-    let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
+fn seller_rows(
+    c: &Connection,
+    state: &ServerState,
+    network: &Snapshot,
+    items: &[(String, crate::models::ShareDescriptor)],
+    owner: &str,
+    ts: i64,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
-    let products = supply::products(&c)?;
+    let products = supply::products(c)?;
     for p in products.iter().flat_map(|p| p.variants()) {
         let view = supply::evaluate(
-            &c,
+            c,
             &state.store,
-            &network,
-            &items,
+            network,
+            items,
             &p,
             ts,
             supply::View::Manage,
@@ -351,6 +352,135 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 || (p.enabled && r["policyMatch"] == true)
         }));
     }
+    for (installation, s) in items {
+        if rows.iter().any(|r| r["shareId"] == s.share_id) {
+            continue;
+        }
+        // Removing the last product or changing the binding must not remove
+        // the seller's means to monitor or retry an outstanding withdrawal.
+        let email = state.store.market_email.as_str();
+        let grant = s.user_grants.get(email);
+        let active = admission::grant(s, email);
+        let stop = authority::state(c, installation, &s.share_id, owner, email)?;
+        let stopped = stop
+            .as_ref()
+            .is_some_and(|(_, step)| step != "removed" || active.is_some());
+        let source = network.source(c, installation, s, email)?;
+        if active.is_some() || stopped || !s.free_access {
+            rows.push(json!({"shareId":s.share_id,"name":s.share_name,"subdomain":s.subdomain,"authorized":active.is_some(),
+                "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),
+                "syncState":stop.as_ref().map(|s|if s.1=="removed" && active.is_some(){"changed"}else{s.1.as_str()}),
+                "defaultExpiresAt":supply::date(&s.expires_at).unwrap_or(i64::MAX).min(ts+86_400_000),
+                "verification":source.badge(ts),
+                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.mismatch(s,&products,ts))},"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
+                "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision)}));
+        }
+    }
+    // Prefer real matches. When every product is unrelated, show just
+    // the Share and its highest-priority status (including stop/sync).
+    let matching = rows
+        .iter()
+        .filter(|r| r["policyMatch"] == true)
+        .filter_map(|r| r["shareId"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    let mut unmatched = std::collections::HashSet::new();
+    rows.retain_mut(|r| {
+        if r["policyMatch"] != false {
+            return true;
+        }
+        let id = r["shareId"].as_str().unwrap_or_default().to_owned();
+        r["model"] = Value::Null;
+        !matching.contains(&id) && unmatched.insert(id)
+    });
+    for row in &mut rows {
+        if row["reason"] == "model_mismatch"
+            && let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id)
+        {
+            let source = network.source(c, install, s, &state.store.market_email)?;
+            row["reason"] = json!(
+                admission::issue(s, &state.store.market_email, ts)
+                    .unwrap_or_else(|| source.mismatch(s, &products, ts))
+            );
+            row["verification"] = json!(source.badge(ts));
+        }
+    }
+    Ok(rows)
+}
+
+// Only selected models contribute a price. A busy pool is still on sale, and an
+// account that is offline or out of quota is `unavailable`: nobody paused it.
+fn sale_summary(rows: &[&Value], open: bool) -> Value {
+    let live = rows
+        .iter()
+        .filter(|r| r["matched"] == true && matches!(r["reason"].as_str(), Some("ready" | "busy")))
+        .filter_map(|r| r["coefficientPpm"].as_i64())
+        .min();
+    let listed = rows
+        .iter()
+        .any(|r| r["authorized"] == true || r["stopped"] == true || r["reason"] == "syncing");
+    let paused = !open
+        || rows
+            .iter()
+            .any(|r| r["stopped"] == true || r["needsConsent"] == true);
+    let can_list = open && !listed && rows.iter().any(|r| r["eligible"] == true);
+    let reason = if !open {
+        Some("paused")
+    } else if can_list || live.is_some() {
+        None
+    } else {
+        rows.iter()
+            .find(|r| r["selected"] == true)
+            .or(rows.first())
+            .and_then(|r| r["reason"].as_str())
+            .or(Some("free_share"))
+    };
+    let status = match (listed, live) {
+        (false, _) => "unlisted",
+        (true, Some(_)) if open => "active",
+        _ if paused => "paused",
+        _ => "unavailable",
+    };
+    json!({
+        "status": status,
+        "coefficientPpm": live.or_else(|| rows.iter().filter(|r| r["selected"] == true).filter_map(|r| r["coefficientPpm"].as_i64()).min()),
+        "canList": can_list, "blockedReason": reason,
+    })
+}
+
+pub(crate) async fn installation_sales(
+    state: &ServerState,
+    installation: &str,
+    owner: &str,
+) -> Result<BTreeMap<String, Value>> {
+    let network = Snapshot::new(state).await;
+    let c = state.store.conn.lock().await;
+    let mut items = crate::store::matching_shares(&c, Some(owner), None)?;
+    items.retain(|(id, _)| id == installation);
+    let rows = seller_rows(&c, state, &network, &items, owner, now())?;
+    let open = network.open(&c, &state.store)?;
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for row in &rows {
+        if let Some(id) = row["shareId"].as_str() {
+            groups.entry(id).or_default().push(row);
+        }
+    }
+    Ok(items
+        .into_iter()
+        .map(|(_, s)| {
+            let group = groups.remove(s.share_id.as_str()).unwrap_or_default();
+            (s.share_id, sale_summary(&group, open))
+        })
+        .collect())
+}
+
+async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
+    let user = reader(&state, &h, false).await?;
+    let network = Snapshot::new(&state).await;
+    let c = state.store.conn.lock().await;
+    let ts = now();
+    auth::require_live_session_tx(&c, &user, &time(ts)?)?;
+    let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
+    let mut rows = seller_rows(&c, &state, &network, &items, &user.email, ts)?;
     let mut schedules = serde_json::Map::new();
     let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
     for (_, s) in &items {
@@ -408,45 +538,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                     .is_some_and(|g| g.policy.expires_at.is_none_or(|end| end > ts))
         );
         schedules.insert(s.share_id.clone(), summary);
-        if rows.iter().any(|r| r["shareId"] == s.share_id) {
-            continue;
-        }
-        // Removing the last product or changing the binding must not remove
-        // the seller's means to monitor or retry an outstanding withdrawal.
-        let email = state.store.market_email.as_str();
-        let grant = s.user_grants.get(email);
-        let active = admission::grant(s, email);
-        let stop = authority::state(&c, installation, &s.share_id, &user.email, email)?;
-        let stopped = stop
-            .as_ref()
-            .is_some_and(|(_, step)| step != "removed" || active.is_some());
-        let source = network.source(&c, installation, s, email)?;
-        if active.is_some() || stopped || !s.free_access {
-            rows.push(json!({"shareId":s.share_id,"name":s.share_name,"subdomain":s.subdomain,"authorized":active.is_some(),
-                "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),
-                "syncState":stop.as_ref().map(|s|if s.1=="removed" && active.is_some(){"changed"}else{s.1.as_str()}),
-                "defaultExpiresAt":supply::date(&s.expires_at).unwrap_or(i64::MAX).min(ts+86_400_000),
-                "verification":source.badge(ts),
-                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.mismatch(s,&products,ts))},"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
-                "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision)}));
-        }
     }
-    // Prefer real matches. When every product is unrelated, show just
-    // the Share and its highest-priority status (including stop/sync).
-    let matching = rows
-        .iter()
-        .filter(|r| r["policyMatch"] == true)
-        .filter_map(|r| r["shareId"].as_str().map(str::to_owned))
-        .collect::<std::collections::HashSet<_>>();
-    let mut unmatched = std::collections::HashSet::new();
-    rows.retain_mut(|r| {
-        if r["policyMatch"] != false {
-            return true;
-        }
-        let id = r["shareId"].as_str().unwrap_or_default().to_owned();
-        r["model"] = Value::Null;
-        !matching.contains(&id) && unmatched.insert(id)
-    });
     let busy = busy_today(&c, &rows, ts)?;
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
@@ -460,16 +552,6 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             {
                 row["review"] = review;
             }
-        }
-        if row["reason"] == "model_mismatch"
-            && let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id)
-        {
-            let source = network.source(&c, install, s, &state.store.market_email)?;
-            row["reason"] = json!(
-                admission::issue(s, &state.store.market_email, ts)
-                    .unwrap_or_else(|| source.mismatch(s, &products, ts))
-            );
-            row["verification"] = json!(source.badge(ts));
         }
     }
     Ok(Json(
@@ -1745,6 +1827,28 @@ async fn action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_sale_uses_only_live_selected_prices_and_respects_pauses() {
+        let ready = json!({"authorized":true,"selected":true,"matched":true,"reason":"busy","coefficientPpm":100000});
+        let other =
+            json!({"authorized":true,"selected":false,"reason":"eligible","coefficientPpm":10000});
+        let rows = [&ready, &other];
+        let sale = sale_summary(&rows, true);
+        assert_eq!(sale["status"], "active");
+        assert_eq!(sale["coefficientPpm"], 100000);
+        assert_eq!(sale_summary(&rows, false)["status"], "paused");
+        let offline = json!({"authorized":true,"selected":true,"matched":false,"reason":"offline","coefficientPpm":100000});
+        let sale = sale_summary(&[&offline, &other], true);
+        assert_eq!(sale["status"], "unavailable");
+        assert_eq!(sale["blockedReason"], "offline");
+        assert_eq!(sale_summary(&[&offline], false)["status"], "paused");
+        let stopped = json!({"authorized":false,"stopped":true,"reason":"stopped"});
+        assert_eq!(sale_summary(&[&stopped], true)["status"], "paused");
+        let free = json!({"eligible":true,"reason":"eligible"});
+        assert_eq!(sale_summary(&[&free], true)["canList"], true);
+        assert_eq!(sale_summary(&[&free], false)["canList"], false);
+    }
 
     #[test]
     fn client_picker_covers_every_family_and_respects_metering() {

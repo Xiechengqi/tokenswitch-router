@@ -58,16 +58,16 @@ use crate::models::{
     BindInstallationOwnerEmailRequest, BindInstallationOwnerEmailResponse, CapacityAppAvailability,
     CapacityAppAvailabilityEntry, ChangeInstallationOwnerEmailRequest,
     ChangeInstallationOwnerEmailResponse, ClientMetadata, ClientOnlineCalendarDay,
-    ClientOnlineCalendarResponse, ClientTunnelClaimRequest, ClientTunnelConfig, ClientTunnelQuery,
+    ClientOnlineCalendarResponse, ClientTunnelClaimRequest, ClientTunnelConfig,
     ClientTunnelResponse, ClientTunnelUpdateRequest, ClientTunnelView,
     ClientWebRequestEmailCodeRequest, ClientWebVerifyEmailCodeRequest, CountryBoard,
     CountryClientBoard, CountryMapPoint, CountryShareBoard, DashboardClientTunnelView,
     DashboardClientView, DashboardMap, DashboardMapPoint, DashboardPresenceRequest,
     DashboardResponse, DashboardStats, DashboardTickerShare, GatewayRegistryRecord,
     GatewayRequestObservation, GatewayRequestObservationBatch, GatewayShareAppView,
-    GatewayShareView, GetInstallationOwnerEmailQuery, GetInstallationOwnerEmailResponse,
-    HealthCheckEntry, HealthTimelineBucket, ImageGenerationRequestLogEntry, Installation,
-    InstallationHeartbeatRequest, InstallationHeartbeatResponse, InstallationSetupCompletedPayload,
+    GatewayShareView, GetInstallationOwnerEmailResponse, HealthCheckEntry, HealthTimelineBucket,
+    ImageGenerationRequestLogEntry, Installation, InstallationHeartbeatRequest,
+    InstallationHeartbeatResponse, InstallationSetupCompletedPayload,
     InstallationSetupCompletedRequest, InstallationSetupCompletedResponse,
     InstallationSetupCompletedStatus, InstallationUpgradeTaskReportPayload,
     InstallationUpgradeTaskReportRequest, InstallationUpgradeTaskReportResponse,
@@ -91,11 +91,12 @@ use crate::models::{
     ShareSupport, ShareSyncRequest, ShareTokenPeriod, ShareUpstreamProvider, ShareUpstreamQuota,
     ShareUsageByEmailResponse, ShareUsageDailyBucket, ShareUsageEmailRow, ShareUserGrant,
     ShareUserLimitStatusResponse, ShareUserLimitStatusRow, ShareUserPolicy, ShareView,
-    SubdomainAvailabilityResponse, TunnelActivateRequest, TunnelLease, TunnelStateRequest,
-    TunnelStateResponse, UpgradeInstallationStatusResponse, UserApiTokenResetResponse,
-    UserApiTokenResponse, UserApiTokenStatus, UserModelRouteInput, UserModelRouteView,
-    UserModelRoutingResponse, UserModelRoutingShareCapability, UserModelRoutingShareView,
-    UserShareView, UserSharesResponse, VerifyEmailCodeRequest, VerifyEmailCodeResponse,
+    SignedInstallationQuery, SubdomainAvailabilityResponse, TunnelActivateRequest, TunnelLease,
+    TunnelStateRequest, TunnelStateResponse, UpgradeInstallationStatusResponse,
+    UserApiTokenResetResponse, UserApiTokenResponse, UserApiTokenStatus, UserModelRouteInput,
+    UserModelRouteView, UserModelRoutingResponse, UserModelRoutingShareCapability,
+    UserModelRoutingShareView, UserShareView, UserSharesResponse, VerifyEmailCodeRequest,
+    VerifyEmailCodeResponse,
 };
 #[cfg(test)]
 use crate::models::{RenewLeasePayload, ShareAppProvider, ShareUpstreamModel};
@@ -7828,21 +7829,10 @@ impl AppStore {
 
     pub async fn get_installation_owner_email_status(
         &self,
-        query: GetInstallationOwnerEmailQuery,
+        query: SignedInstallationQuery,
     ) -> Result<GetInstallationOwnerEmailResponse, AppError> {
         let conn = self.conn.lock().await;
-        let installation = get_installation(&conn, &query.installation_id)?
-            .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
-        verify_signed_share_request(
-            &conn,
-            &installation.public_key,
-            &query.installation_id,
-            "get_installation_owner_email",
-            &serde_json::json!({}),
-            query.timestamp_ms,
-            &query.nonce,
-            &query.signature,
-        )?;
+        let installation = signed_installation(&conn, &query, "get_installation_owner_email")?;
         Ok(GetInstallationOwnerEmailResponse {
             ok: true,
             owner_email: installation
@@ -7857,21 +7847,10 @@ impl AppStore {
     pub async fn get_client_tunnel(
         &self,
         config: &Config,
-        query: ClientTunnelQuery,
+        query: SignedInstallationQuery,
     ) -> Result<ClientTunnelResponse, AppError> {
         let conn = self.conn.lock().await;
-        let installation = get_installation(&conn, &query.installation_id)?
-            .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
-        verify_signed_share_request(
-            &conn,
-            &installation.public_key,
-            &query.installation_id,
-            "client_tunnel_get",
-            &serde_json::json!({}),
-            query.timestamp_ms,
-            &query.nonce,
-            &query.signature,
-        )?;
+        signed_installation(&conn, &query, "client_tunnel_get")?;
         let tunnel = get_client_tunnel_by_installation(&conn, &query.installation_id)?
             .map(|record| record.into_view(config));
         Ok(ClientTunnelResponse { ok: true, tunnel })
@@ -23363,6 +23342,26 @@ fn normalize_reported_public_ipv4(value: &str) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+pub(crate) fn signed_installation(
+    conn: &Connection,
+    query: &SignedInstallationQuery,
+    action: &str,
+) -> Result<Installation, AppError> {
+    let installation = get_installation(conn, &query.installation_id)?
+        .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
+    verify_signed_share_request(
+        conn,
+        &installation.public_key,
+        &query.installation_id,
+        action,
+        &serde_json::json!({}),
+        query.timestamp_ms,
+        &query.nonce,
+        &query.signature,
+    )?;
+    Ok(installation)
+}
+
 fn get_installation(
     conn: &Connection,
     installation_id: &str,
@@ -33546,7 +33545,9 @@ fn get_installation_owner_email(
     .map_err(|e| AppError::Internal(format!("query installation owner email failed: {e}")))
 }
 
-fn verified_installation_owner_email(installation: &Installation) -> Result<String, AppError> {
+pub(crate) fn verified_installation_owner_email(
+    installation: &Installation,
+) -> Result<String, AppError> {
     let owner_email = installation
         .owner_email
         .as_deref()
@@ -44580,6 +44581,37 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
+    async fn market_sales_signature_is_bound_to_the_installation_and_action() {
+        let (store, _) = setup_store("market-sales").await;
+        let key = insert_signed_installation(&store, "client-a").await;
+        let other = insert_signed_installation(&store, "client-b").await;
+        let c = store.conn.lock().await;
+        let request = |key: &SigningKey, action: &str| {
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            SignedInstallationQuery {
+                installation_id: "client-a".into(),
+                timestamp_ms,
+                signature: sign_test_payload(
+                    key,
+                    "client-a",
+                    action,
+                    &serde_json::json!({}),
+                    timestamp_ms,
+                    &nonce,
+                ),
+                nonce,
+            }
+        };
+        let action = "get_installation_market_sales";
+        assert!(signed_installation(&c, &request(&other, action), action).is_err());
+        assert!(signed_installation(&c, &request(&key, "client_tunnel_get"), action).is_err());
+        let valid = request(&key, action);
+        signed_installation(&c, &valid, action).unwrap();
+        assert!(signed_installation(&c, &valid, action).is_err());
     }
 
     pub(crate) async fn insert_signed_installation(
@@ -56083,7 +56115,7 @@ pub(crate) mod tests {
             &status_nonce,
         );
         let status = store
-            .get_installation_owner_email_status(GetInstallationOwnerEmailQuery {
+            .get_installation_owner_email_status(SignedInstallationQuery {
                 installation_id: installation_id.into(),
                 timestamp_ms: status_timestamp_ms,
                 nonce: status_nonce,

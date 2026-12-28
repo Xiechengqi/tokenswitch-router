@@ -132,6 +132,17 @@ Router 在心跳中声明 `dailyQuotaV1`。Client 声明支持后才能挂售：
 
 用量由 Client 计量并签名，Router 没有独立来源可以复核。涉及争议时，管理员要结合请求日志判断。
 
+### 卖家在 Client 里看到在售状态
+
+`GET /v1/installations/market-sales`，安装签名动作 `get_installation_market_sales`，只返回这台 Client 自己、归已验证所有者的 Share。`items` 以 Share ID 为键：
+
+- `daily`：`status`（`unlisted`、`active`、`paused`），在挂时还有总额度、已卖额度、最低额度、起价和是否整租。
+- `token`：`status` 多一个 `unavailable`，表示已挂售但此刻没接单（离线、额度用完、不在可用时段），不是卖家暂停。`coefficientPpm` 取正在卖的模型里最低的实付比例。
+- 两边的 `canList` 和 `blockedReason` 表示现在能不能新挂。
+- `affectedBuyers`：仍在生效的付费订阅数，下架后也计入。不返回买家身份。
+
+Client 每 5 分钟读一次，只存在内存里；有 `unavailable` 时每分钟读一次。旧 Router 返回 404 时 Client 保持原样，因此先升级 Router。卡片链接：按天 `/share-market/?view=selling&focus=<Share ID>`，按量 `/token-market/?view=selling&share=<Share ID>`。
+
 ## 容量参考
 
 卖家在挂售和修改时能看到“这个账号每天大约有 $N 额度”。它只供参考，不限制挂售，也不影响退款，买家看不到。
