@@ -545,6 +545,13 @@ pub(super) async fn deliver(
                             .unwrap_or_else(|| Prepared::Done("superseded".into()))
                     }),
                 Ok(true) => {
+                    crate::share_daily::plan_advice::recheck(
+                        &conn,
+                        &item.recipient_user_id,
+                        &mut content.payload,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|e| failure(&e.to_string(), true, None))?;
                     if channel == "email" {
                         let (subject, html, text) = super::render_email(&content, &dashboard);
                         envelope["subject"] = subject.into();

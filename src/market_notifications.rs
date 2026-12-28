@@ -1356,6 +1356,34 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     }
 }
 
+/// "A daily subscription would be cheaper", in both languages, and its link.
+/// Extra to a balance notice: topping up stays the main action.
+fn plan_advice(p: &Value, dashboard: &str) -> Option<(String, String, String)> {
+    let p = &p["planAdvice"];
+    let units = |key: &str| p[key].as_str()?.parse::<i64>().ok();
+    let dollar = 100 * crate::market_common::MONEY_UNITS_PER_MINOR;
+    let (offer, daily, days) = (
+        p["offerId"].as_str()?,
+        p["dailyUsd"].as_i64()?,
+        p["days"].as_i64()?,
+    );
+    let family = crate::market_alerts::provider_family_name(p["family"].as_str()?);
+    let spent = crate::token_market::spend::units_usd(units("tokenUnits")?);
+    let saving = units("savingUnits")? / dollar;
+    Some((
+        format!(
+            "最近 {days} 天 {family} 按量花了 {spent}；换成每天 ${daily} 的包月，30 天约省 ${saving}。"
+        ),
+        format!(
+            "You spent {spent} on {family} tokens in the last {days} days. A ${daily}-a-day subscription would save about ${saving} every 30 days."
+        ),
+        format!(
+            "{}/share-market/?offer={offer}&dailyUsd={daily}",
+            dashboard.trim_end_matches('/')
+        ),
+    ))
+}
+
 fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
     if item.event_kind != "share_daily_quota_used" || item.payload["overflowLimitUsd"] != 0 {
         return None;
@@ -1509,11 +1537,14 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
             )
             .to_owned()
         };
+        let advice = plan_advice(&item.payload, dashboard)
+            .map(|(zh, en, link)| format!("\n\n{zh}\n{en}\n{link}"))
+            .unwrap_or_default();
         return (
             format!("{subject_zh} / {subject_en}"),
             format!(
                 "{zh}
-{en}
+{en}{advice}
 
 {link}"
             ),
@@ -2021,6 +2052,32 @@ mod tests {
         assert!(out.contains("余额不足 $0.10，新请求正在被拒绝。充值后自动恢复，Key 不用换。"));
         assert!(out.contains("new requests are being refused"));
         assert_ne!(low, out);
+    }
+
+    #[test]
+    fn a_balance_notice_names_the_cheaper_subscription_only_when_there_is_one() {
+        let mut item = Claimed {
+            id: "notice".into(),
+            recipient_user_id: "buyer".into(),
+            event_kind: "token_balance_low".into(),
+            payload: json!({"availableUnits": "17280000", "perDayUnits": "8640000"}),
+            attempts: 0,
+        };
+        let plain = render(&item, "https://router.example");
+        item.payload["planAdvice"] = Value::Null;
+        assert_eq!(plain, render(&item, "https://router.example"));
+        item.payload["planAdvice"] = json!({"family": "openai", "days": 14, "dailyUsd": 30,
+            "offerId": "sdo_1", "tokenUnits": "277344000", "savingUnits": "360000000"});
+        let (_, text) = render(&item, "https://router.example/");
+        let zh = "最近 14 天 ChatGPT 按量花了 $32.10；换成每天 $30 的包月，30 天约省 $41。";
+        let link = "https://router.example/share-market/?offer=sdo_1&dailyUsd=30";
+        assert!(text.contains(zh) && text.contains(link), "{text}");
+        assert!(text.ends_with(plain.1.rsplit("\n\n").next().unwrap()));
+        let (_, html, text) = email::render(&item, "https://router.example");
+        assert!(
+            text.contains(zh) && html.contains(zh) && html.contains("offer=sdo_1&amp;dailyUsd=30")
+        );
+        assert!(text.find("/account/wallet/").unwrap() < text.find(link).unwrap());
     }
 
     #[test]

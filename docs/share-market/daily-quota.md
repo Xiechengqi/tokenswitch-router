@@ -240,6 +240,24 @@ Client 每 5 分钟以 `share_self_use` 签名上报到 `POST /v1/shares/self-us
 3. 需要停止时关闭 `salesEnabled`。不要删除迁移或直接改表，结算记录由触发器保护。
 4. Client 有未结束的订阅时，不能通过 Router 卸载或被接管。
 
+## 给按量买家的包月建议
+
+Token 买家用得多时，包月往往更便宜。`GET /v1/token-market/me/plan-advice` 用买家自己的订单算出最省的一份，返回 `{"advice": null | {...}}`，只给买家本人。实现在 `src/share_daily/plan_advice.rs`。
+
+| 规则 | 口径 |
+| --- | --- |
+| 用量 | 最近 14 个已结束的 UTC 日，按请求开始时间归日；历史不足 14 天时从首单那天算起，至少 7 天。只算成功且未退款的订单。订阅超额后按量付费的订单不算 |
+| 官方价用量 | 实付金额除以订单冻结的折扣，与每日额度的计量口径一致 |
+| 产品 | 按 ChatGPT、Claude、Gemini、Grok 分开算，每个产品至少 5 天有用量。只返回省得最多的一个 |
+| 候选 | 买家此刻能买到的份额：排除整租、自己的 Share、已订阅的 Share 和近期不稳定的 Share |
+| 重放 | 逐日计算每个可买额度。当天超出的部分、Share 不支持的模型，都按原来的实付价继续计费 |
+| 门槛 | 30 天至少省 $5，并且至少省 20% |
+
+金额字段是钱包单位字符串：`tokenUnits` 是这些天的实付，`monthlyTokenUnits`、`monthlyPlanUnits`、`monthlyExtraUnits`、`savingUnits` 都折算成 30 天。`overDays` 是会超出额度的天数，`uncoveredModels` 是包月里没有的模型。
+
+- 「用量与账单」在统计上方显示一条建议，按钮打开 `/share-market/?offer=<offerId>&dailyUsd=<dailyUsd>`。「不用」按产品隐藏 30 天，只存在浏览器里。
+- `token_balance_low`、`token_balance_out` 通知带上同一份建议 `planAdvice`，多一句话和一个链接，主按钮仍是充值。投递和站内读取前重新核对：这份额度买不到了，或买家已经订阅，就去掉这句话，通知照常发送。
+
 ## 测试
 
 Client 仓库的 `scripts/smoke/daily_quota_scenario.py` 启动真实的 Router、Client 和 SSH 隧道，用 libfaketime 跨过午夜，验证购买、并发、扩容、用尽、结算、故障退款、退出和放款。只能在验收机运行。页面计算和链接判断用 `npm run test:share-daily`。

@@ -791,6 +791,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Review the latest wallet activity after signing in.",
         ),
     };
+    let plan = super::plan_advice(p, dashboard);
+    let intro = match &plan {
+        Some((zh, en, _)) => format!("{intro}\n\n{zh}\n\n{en}"),
+        None => intro.to_owned(),
+    };
     let mut rows: Vec<(&str, String)> = Vec::new();
     if item.event_kind.starts_with("token_listing_")
         && let Some(share) = field(p, "share").filter(|s| !s.contains('@'))
@@ -1205,11 +1210,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             .or_else(|| {
                 super::overflow_link(item, url).map(|u| ("Set up automatic pay-as-you-go", u))
             })
+            .or_else(|| plan.map(|(_, _, link)| ("看这份包月 / View plan", link)))
     });
     let extra_html = extra.as_ref().map(|(label,u)| format!("<a href=\"{}\" style=\"display:inline-block;margin:24px 8px 0;padding:11px 18px;border:1px solid #cbd5e1;border-radius:8px;color:#0f172a;font-weight:600\">{label}</a>", escape_html(u))).unwrap_or_default();
     let body = format!(
         "{amount_html}<p style=\"margin:0 0 24px;color:#475569;font-size:15px;line-height:1.6;overflow-wrap:anywhere\">{}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{facts}</table>{link_html}{extra_html}",
-        escape_html(intro).replace("\n\n", "<br><br>")
+        escape_html(&intro).replace("\n\n", "<br><br>")
     );
     let outgoing = item.event_kind == "wallet_transfer_sent";
     let footer = if outgoing {
@@ -1217,7 +1223,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     } else {
         "TokenSwitch account notification. Sign in to review the latest details. Never share your sign-in codes or payment credentials."
     };
-    let html = crate::store::render_email_layout_with_footer(title, intro, &body, footer);
+    let html = crate::store::render_email_layout_with_footer(title, &intro, &body, footer);
     let facts = rows
         .iter()
         .map(|(k, v)| format!("{k}: {v}"))

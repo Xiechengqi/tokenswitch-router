@@ -57,6 +57,7 @@ import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
 import { ModelTotals, OrderTable } from "./order-table";
 import { claimText, codesLike, estimated, keyText, names, net, TONES } from "./order-text";
+import { PlanAdviceStrip } from "./plan-advice-strip";
 import { timingText } from "./speed";
 import { seriesOf, trend } from "./trend";
 import { UsageChart } from "./usage-chart";
@@ -274,6 +275,7 @@ export function Orders({
       ) : !spend && data?.wallet && BigInt(data.wallet.availableUnits) < 864000n ? (
         <LowBalance view="usage" shortfall={(864000n - BigInt(data.wallet.availableUnits)).toString()} />
       ) : null)}
+      {!admin && !seller ? <PlanAdviceStrip version={version} /> : null}
       {data ? (
         <>
           <dl className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">

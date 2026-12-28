@@ -77,6 +77,24 @@ fn refusal(o: &Offer, policy: &Policy, left: i64, full: bool, wanted: i64) -> Op
     }
 }
 
+/// Whether this buyer can start a subscription of this size right now.
+pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
+    let subscribed = exists(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o USING(share_id)
+         WHERE o.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.status!='ended')",
+        params![id, buyer],
+    )?;
+    let (o, policy) = (offer(c, id)?, policy(c)?);
+    let left = o.total - sold(c, &o.share)?;
+    let full = buyers(c, &o.share)? >= policy.max_buyers;
+    Ok(!subscribed
+        && policy.sales_enabled
+        && o.status == "active"
+        && refusal(&o, &policy, left, full, daily).is_none()
+        && offers::ready(c, &o, ts).is_ok())
+}
+
 fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
     orders::choices(o.least(policy), left)
         .into_iter()

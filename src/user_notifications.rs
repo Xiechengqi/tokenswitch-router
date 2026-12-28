@@ -186,6 +186,12 @@ fn feed_tx(
                 &mut item.payload,
             )?;
         }
+        crate::share_daily::plan_advice::recheck(
+            conn,
+            viewer.user_id,
+            &mut item.payload,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
         if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()

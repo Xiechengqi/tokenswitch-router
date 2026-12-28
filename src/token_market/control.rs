@@ -55,6 +55,7 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/keys/:key/rotate", post(keys::rotate))
         .route("/v1/token-market/me/keys/:key/reveal", get(keys::reveal))
         .route("/v1/token-market/me/spend", get(spend::me))
+        .route("/v1/token-market/me/plan-advice", get(spend::plan_advice))
         .route("/v1/token-market/me/try", post(experience))
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))

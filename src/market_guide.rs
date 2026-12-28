@@ -127,7 +127,7 @@ async fn client_part(state: &ServerState) -> Result<ClientGuide, AppError> {
 
 /// The product family of a model, by the part after its last slash. Custom
 /// suppliers can resell the same model names, so the supplier never decides.
-fn model_family(model: &str) -> Option<&'static str> {
+pub(crate) fn model_family(model: &str) -> Option<&'static str> {
     let leaf = model.rsplit_once('/').map_or(model, |(_, leaf)| leaf);
     if leaf.starts_with("claude-") {
         Some("anthropic")
