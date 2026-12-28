@@ -59,29 +59,36 @@ export function MaintenancePanel({ clientId }: { clientId?: string }) {
   }, [login, version, now]);
   const clients = items.filter(c => !clientId || c.clientId === clientId);
   if (!clients.length && !failed) return null;
+  const planned = clients.filter(c => c.plan);
+  const idle = clients.filter(c => !c.plan);
+  const row = (client: Machine) => {
+    const plan = client.plan;
+    const action = (name: Action) => (
+      <Button size="sm" variant="outline" className={`h-9 ${focus}`} onPress={() => select({ client, action: name })}>
+        {t(`maintenance.${name}`)}
+      </Button>
+    );
+    return (
+      <div key={client.clientId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2">
+        <span className="min-w-0 break-all text-sm font-medium text-slate-900">{client.label}</span>
+        <MaintenanceLine plan={plan} />
+        <div className="ml-auto flex flex-wrap gap-2">
+          {!plan || plan.overdue || plan.endMs <= now ? action("schedule") : plan.startMs > now
+            ? <>{action("change")}{action("cancel")}</>
+            : <>{action("finish")}{!plan.extended && plan.endMs - plan.startMs < 480 * minute && action("extend")}</>}
+        </div>
+      </div>
+    );
+  };
   return (
     <section className="grid min-w-0 gap-2" aria-label={t("maintenance.title")}>
-      <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("maintenance.title")}</h3>
       {failed && <Alert status="warning">{t("maintenance.error")} <Button variant="outline" className="h-9" onPress={refresh}>{t("common.retry")}</Button></Alert>}
-      {clients.map(client => {
-        const plan = client.plan;
-        const action = (name: Action) => (
-          <Button size="sm" variant="outline" className={`h-9 ${focus}`} onPress={() => select({ client, action: name })}>
-            {t(`maintenance.${name}`)}
-          </Button>
-        );
-        return (
-          <div key={client.clientId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2">
-            <span className="min-w-0 break-all text-sm font-medium text-slate-900">{client.label}</span>
-            <MaintenanceLine plan={plan} />
-            <div className="ml-auto flex flex-wrap gap-2">
-              {!plan || plan.overdue || plan.endMs <= now ? action("schedule") : plan.startMs > now
-                ? <>{action("change")}{action("cancel")}</>
-                : <>{action("finish")}{!plan.extended && plan.endMs - plan.startMs < 480 * minute && action("extend")}</>}
-            </div>
-          </div>
-        );
-      })}
+      {!!planned.length && <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("maintenance.title")}</h3>}
+      {planned.map(row)}
+      {!!idle.length && <details className="min-w-0">
+        <summary className={`h-9 cursor-pointer rounded-lg py-2 text-xs font-medium leading-5 text-slate-700 ${focus}`}>{t("maintenance.schedule")}</summary>
+        <div className="mt-1 grid gap-2">{idle.map(row)}</div>
+      </details>}
       {selection && <Editor {...selection} close={() => { select(undefined); refresh(); }} />}
     </section>
   );
@@ -178,7 +185,7 @@ function Editor({ client, action, close }: Selection & { close: () => void }) {
             </Button>}
             {impact ? (
               <div className="grid gap-1 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm">
-                <p>{impact.buyers || impact.tenants ? t("maintenance.impact", impact) : t("maintenance.none")}</p>
+                <p>{[impact.buyers && t("maintenance.impact", impact), impact.tenants && t("maintenance.tenants", { count: impact.tenants })].filter(Boolean).join(" · ") || t("maintenance.none")}</p>
                 {!!impact.tokens && <p>{t("maintenance.tokens", { count: impact.tokens })}</p>}
               </div>
             ) : !error && <span role="status">{t("common.loading")}</span>}

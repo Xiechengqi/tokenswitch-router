@@ -198,10 +198,10 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
-      {authed && <MaintenancePanel />}
       {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
       <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
+      {authed && <MaintenancePanel />}
       {guide}
       <BuyersWaiting market="share" version={version} names={alertNames} />
       {error ? <Alert status="danger">{error}</Alert> : null}

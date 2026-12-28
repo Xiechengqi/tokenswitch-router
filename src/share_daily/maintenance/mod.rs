@@ -133,7 +133,8 @@ fn edit(c: &Connection, who: &Seller, id: &str, revision: i64, edit: Edit, ts: i
         _ => return Err(changed()),
     };
     let rescheduled = action == Some("changed");
-    let notify = !rescheduled || rev <= 2 || last != Some(day_of(ts));
+    // A start within the hour leaves no room for the reminder below.
+    let notify = !rescheduled || rev <= 2 || last != Some(day_of(ts)) || start - ts <= HOUR_MS;
     // Buyers who were not told about the last change always hear the new time.
     let next = match (rescheduled, notify) {
         (true, false) => Some(start - HOUR_MS),

@@ -3213,6 +3213,7 @@ export type MessageKey =
   | "maintenance.schedule"
   | "maintenance.start"
   | "maintenance.switched"
+  | "maintenance.tenants"
   | "maintenance.title"
   | "maintenance.tokens"
   | "maintenance.window"

@@ -342,9 +342,9 @@ function OnlineMarketView({
         <LazyRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
         <div className="grid min-w-0 gap-4">
-          {authenticated && <MaintenancePanel />}
           {!showInventory && guide}
           <BuyersWaiting market="client" version={reloadVersion} names={clientAlertNames} />
+          {authenticated && <MaintenancePanel />}
           {showInventory && (inventory || !viewError) && <LazySellerWorkspace
             listings={inventory?.listings ?? []}
             items={inventory?.items ?? []}

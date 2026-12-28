@@ -33,6 +33,9 @@ fn count(c: &Connection, who: &str, action: &str) -> i64 {
 fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
     let (c, ts) = super::super::tests::maintenance_market();
     let at = time(ts).unwrap();
+    // New sales are refused on a leased Client; this seat stands for an older one.
+    c.execute("DROP TRIGGER online_client_share_listing_lock", [])
+        .unwrap();
     c.execute("INSERT INTO share_market_listings(id,share_id,installation_id,owner_user_id,owner_email,status,created_at,updated_at)
         VALUES('old','old-seat','client-a','seller','seller@example.org','active',?1,?1)",params![at]).unwrap();
     c.execute("INSERT INTO share_market_seats(id,listing_id,position,status,token_period_json,created_at,updated_at)
@@ -86,12 +89,24 @@ fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
         .query_row("SELECT remind_ms FROM market_maintenance", [], |r| r.get(0))
         .unwrap();
     assert_eq!(due, Some(scheduled + 4 * HOUR_MS));
+    // A new start within the hour is announced whatever the limit.
+    let soon = ts + DAY_MS;
+    edit(
+        &c,
+        &seller(),
+        &id,
+        6,
+        Edit::Reschedule(soon + 30 * MINUTE_MS, 30),
+        soon,
+    )
+    .unwrap();
+    assert_eq!(count(&c, "cat", "changed"), 4);
     c.execute(
         "INSERT INTO market_notification_preferences VALUES('cat','share_daily_down',0,?1)",
         params![at],
     )
     .unwrap();
-    edit(&c, &seller(), &id, 6, Edit::Cancel, ts + DAY_MS).unwrap();
+    edit(&c, &seller(), &id, 7, Edit::Cancel, ts + DAY_MS).unwrap();
     assert_eq!(count(&c, "cat", "cancelled"), 0);
     assert_eq!(count(&c, "renter", "cancelled"), 1);
     assert!(api::plan(&c, "client-a", ts).unwrap().is_null());
@@ -172,6 +187,8 @@ fn owner_only_revision_guards_duration_limits_and_invalidation() {
         api::plan(&c, "client-a", at).unwrap()["endMs"],
         at + 5 * HOUR_MS
     );
+    c.execute("DROP TRIGGER online_client_owner_lock", [])
+        .unwrap();
     c.execute("UPDATE installations SET owner_email='new@example.org'", [])
         .unwrap();
     assert!(api::plan(&c, "client-a", at).unwrap().is_null());
