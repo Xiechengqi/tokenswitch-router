@@ -18,6 +18,7 @@ import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuo
 import { TermsFields, useRate } from "./selling";
 import { poolShare } from "./share";
 import { ShareButton } from "./share-button";
+import { SellerHistory } from "./seller-record";
 
 /** A plan nobody has yet still shows the product's name and logo. */
 function promised(plan: Pick<Plan, "subscriptionLevel" | "category" | "appType">, locale: AppLocale): Offered {
@@ -178,6 +179,7 @@ function Group({ pool, wanted, deadline, fresh, join, bind, changed }: { pool: P
         </Who>
         {reached ? <Tag tone="ok">{w("已成团", "Going ahead")}</Tag> : null}
       </header>
+      <SellerHistory record={pool.sellerRecord} />
       <div className="grid gap-2">
         <Block total={pool.totalDailyUsd} sold={rest(pool)} mine={mine?.dailyUsd} target={pool.targetDailyUsd} />
         <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
@@ -327,6 +329,7 @@ function Join({ pool, wanted, hours, close, done }: { pool: Pool; wanted: number
         </>
       }
     >
+      <SellerHistory record={quote?.sellerRecord ?? pool.sellerRecord} />
       {!pool.own && <SellerRequestNotice />}
       <div className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">

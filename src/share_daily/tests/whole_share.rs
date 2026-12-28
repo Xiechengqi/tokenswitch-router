@@ -112,6 +112,7 @@ fn one_buyer_gets_everything_for_a_fixed_price() {
     }
     assert_eq!(sub(&c, &id).unwrap().seq, 2);
     assert_eq!(wallet_of(&c, "ann").0, 1000 * USD - 2 * COST);
+    assert_eq!(records::history(&c, T + 30 * DAY_MS)["deliveredDays"], 30);
     sound(&c);
 }
 

@@ -10,6 +10,7 @@ import { Dialog, Empty } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, Progress, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
+import { SellerHistory } from "./seller-record";
 import { daily, Discount, Facts, FixedModel, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
 import { charge, cost, money, percent, nearestReplacement, PERIOD, type Term, planName, replacements, type Item, type Policy, type Subscription } from "./model";
 
@@ -123,6 +124,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       )}
       {chosen ? (
         <>
+          <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} />
           {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
             <Facts

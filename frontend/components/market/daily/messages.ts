@@ -241,7 +241,7 @@ export function endReason(reason: string | null, w: Words) {
     case "content_not_confirmed":
       return w("未确认新的服务内容，到期结束", "The subscription ended because the new service was not confirmed");
     case "price_not_confirmed":
-      return w("没有确认新价格", "The new price was not confirmed");
+      return w("没有确认新的价格或天数", "The new price or length was not confirmed");
     case "balance":
       return w("余额不足，没有续上", "The balance was too low to renew");
     case "unavailable":

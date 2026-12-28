@@ -12,6 +12,7 @@ mod listings;
 mod periods;
 mod plan_advice;
 mod quota_fit;
+mod records;
 mod renewals;
 mod whole_share;
 
@@ -1183,6 +1184,9 @@ fn two_bad_days_let_the_buyer_go_with_the_rest_of_the_money() {
         "SELECT SUM(commission_units) FROM share_daily_settlements",
     );
     assert_eq!(wallet_of(&c, "seller").0, MONTH / 30 * 5 - cut);
+    let record = records::history(&c, start + 31 * DAY_MS);
+    assert_eq!(record["deliveredDays"], 5);
+    assert_eq!(record["renewals"]["completed"], 0);
     sound(&c);
 }
 
@@ -1255,6 +1259,10 @@ fn switching_pays_for_the_new_share_with_the_refund_of_the_broken_one() {
     assert_eq!(status(&c, &old), "ended");
     assert_eq!(status(&c, &new), "active");
     assert_eq!(wallet_of(&c, "cat"), (5 * USD + back - 36 * USD, 0));
+    assert_eq!(
+        records::history(&c, start + 30 * DAY_MS)["renewals"]["completed"],
+        0
+    );
     sound(&c);
 }
 
@@ -2056,6 +2064,10 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     // From here on it settles like any other: the first day is paid out a week
     // after it was settled.
     pass(&c, midnight + DAY_MS + HOUR_MS);
+    assert_eq!(
+        records::history(&c, midnight + DAY_MS + HOUR_MS)["deliveredDays"],
+        2
+    );
     assert_eq!(wallet_of(&c, "seller"), (0, 0));
     pass(&c, midnight + 8 * DAY_MS + HOUR_MS);
     assert!(wallet_of(&c, "seller").0 > 0);

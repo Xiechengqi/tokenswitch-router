@@ -20,7 +20,8 @@ import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub
 import { changeText, listingAdvice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
-import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type Subscription, type Terms, WHOLE } from "./model";
+import { SellerPreview } from "./seller-record";
+import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -170,7 +171,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const feedback = useDaily<ClaimFeed>(authed ? "me/claims" : null, version, 30_000);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
-  const offers = useDaily<{ items: Offer[] }>(authed ? "me/offers" : null, version, 20_000);
+  const offers = useDaily<{ items: Offer[]; sellerRecord: SellerRecord }>(authed ? "me/offers" : null, version, 20_000);
   const refresh = () => {
     bump();
     changed();
@@ -196,6 +197,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
+      {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
       <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
       {guide}

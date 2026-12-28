@@ -41,6 +41,7 @@ pub(super) struct Quote {
     pub expires_ms: i64,
     pub funding: Value,
     pub service: Value,
+    pub seller_record: record::Record,
 }
 
 fn stale() -> AppError {
@@ -359,6 +360,7 @@ fn save_quote(
         min_parallel,
         expires_ms: ts + QUOTE_MS,
         funding: json!(funding(c, &buyer.id, amount, ts)?),
+        seller_record: record::one(c, &o.seller, ts)?,
         service: json!({"providerIdentity":share.identity,"subscriptionLevel":sold.level,
             "fixedModel":share.capability.as_ref().and_then(views::fixed_model)}),
     };

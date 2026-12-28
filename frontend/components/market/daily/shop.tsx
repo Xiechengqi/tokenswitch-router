@@ -19,6 +19,7 @@ import { Block, choice, chosen, Discount, discountText, FixedModel, label, other
 import { shareReason } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
+import { SellerHistory } from "./seller-record";
 import { Estimate, PrivateRecord } from "./whole";
 import {
   choices, cost, duration, family, familyKeyName, familyName, filterFamilies, HOUR, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
@@ -283,21 +284,24 @@ export function Shop({
             {buyable.map((item) => (
               <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="min-w-0 border-b border-slate-200 px-4 py-4 last:border-b-0 sm:px-5">
                 <div className={GRID}>
-                  <Who offered={item} tag={<>{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span className="truncate">{item.shareName}</span>
-                      <button
-                        type="button"
-                        aria-expanded={open === item.id}
-                        aria-controls={"daily-" + item.id}
-                        className="inline-flex shrink-0 items-center rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                        onClick={() => setOpen(open === item.id ? "" : item.id)}
-                      >
-                        {w("详情", "Details")}
-                        <ChevronRight aria-hidden className={cn("size-3 transition-transform motion-reduce:transition-none", open === item.id && "rotate-90")} />
-                      </button>
-                    </span>
-                  </Who>
+                  <div className="contents min-w-0 lg:block">
+                    <Who offered={item} tag={<>{item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}<PrivateRecord days={item.privateDays} /></>}>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate">{item.shareName}</span>
+                        <button
+                          type="button"
+                          aria-expanded={open === item.id}
+                          aria-controls={"daily-" + item.id}
+                          className="inline-flex shrink-0 items-center rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          onClick={() => setOpen(open === item.id ? "" : item.id)}
+                        >
+                          {w("详情", "Details")}
+                          <ChevronRight aria-hidden className={cn("size-3 transition-transform motion-reduce:transition-none", open === item.id && "rotate-90")} />
+                        </button>
+                      </span>
+                    </Who>
+                    <SellerHistory compact record={item.sellerRecord} className="order-3 col-span-2 -mt-2 pl-12 lg:mt-0" />
+                  </div>
                   <div className="order-3 col-span-2 grid min-w-0 gap-1 lg:order-none lg:col-span-1">
                     {whole ? (
                       <Estimate rate={item.rateMilli} capacity={item.capacity} />
@@ -361,6 +365,7 @@ export function Shop({
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : undefined}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
+                    <SellerHistory compact record={item.sellerRecord} />
                   </Who>
                   {item.own ? (
                     <span className={sub}>{w("你的商品", "Yours")}</span>
@@ -412,6 +417,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   return (
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
       <UsageTrend value={item.usageComparison} showModel />
+      <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">
         {parts.map(([title, text]) => (

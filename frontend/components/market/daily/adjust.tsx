@@ -115,6 +115,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
         <p className={sub}>
           {s.expansion
             ? w(`车主还剩 $${room}/天 可以加。`, `The seller has $${room} a day left.`)
+            : s.status !== "active" ? w("续订完成后才能加额度。", "You can add quota once the renewal is done.")
             : w("车主暂停了销售，现在只能缩小或取消。", "The seller has paused sales: you can only shrink or cancel.")}
         </p>
       </div>

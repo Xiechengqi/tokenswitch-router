@@ -126,14 +126,15 @@ pub(crate) fn catalog(
     ts: i64,
 ) -> Result<Value> {
     let policy = policy(c)?;
-    let offers = active(c, &policy)?;
+    let mut offers = active(c, &policy)?;
     let mut providers: std::collections::BTreeMap<String, i64> = Default::default();
+    offers.retain(|o| {
+        *providers.entry(o.provider_type.clone()).or_default() += 1;
+        provider.is_none_or(|provider| provider == o.provider_type)
+    });
+    let records = record::of(c, offers.iter().map(|o| o.seller.as_str()), ts)?;
     let mut items = Vec::new();
     for o in offers {
-        *providers.entry(o.provider_type.clone()).or_default() += 1;
-        if provider.is_some_and(|provider| provider != o.provider_type) {
-            continue;
-        }
         // Only one amount can be chosen of a whole Share.
         let wanted = if o.whole { o.total } else { wanted };
         let parts = sold_parts(c, &o.share)?;
@@ -198,6 +199,7 @@ pub(crate) fn catalog(
             "id": o.id,
             "revision": o.revision,
             "shareName": shown.name,
+            "sellerRecord": records[&o.seller],
             "usageComparison": crate::token_market::usage_check::public(c,"share",&o.share,None,Some(&o.seller))?,
             "appType": o.app,
             "providerType": o.provider_type,
@@ -744,7 +746,7 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
         .iter()
         .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"policy": policy(c)?, "items": items}))
+    Ok(json!({"policy": policy(c)?, "items": items, "sellerRecord": record::one(c, seller, ts)?}))
 }
 
 fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value> {

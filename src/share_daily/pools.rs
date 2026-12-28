@@ -397,6 +397,7 @@ pub(super) fn quote(c: &Connection, buyer: &Buyer, id: &str, daily: i64, ts: i64
     let amount = price(&p, daily);
     Ok(json!({
         "id": p.id,
+        "sellerRecord": record::one(c, &p.seller, ts)?,
         "dailyUsd": daily,
         "totalDailyUsd": daily,
         "rateMilli": p.terms.rate_milli,
@@ -730,7 +731,13 @@ fn tell(
     send("provider", &p.seller, None)
 }
 
-fn view(c: &Connection, p: &Pool, viewer: Option<&Buyer>, policy: &Policy) -> Result<Value> {
+fn view(
+    c: &Connection,
+    p: &Pool,
+    viewer: Option<&Buyer>,
+    policy: &Policy,
+    record: &record::Record,
+) -> Result<Value> {
     let plan = plan(&p.plan)?;
     // Whoever is in or was carried over; those who left are nobody's business.
     let all = rows(
@@ -788,6 +795,7 @@ fn view(c: &Connection, p: &Pool, viewer: Option<&Buyer>, policy: &Policy) -> Re
         "createdMs": p.created,
         "deliveredBefore": delivered.unwrap_or(0),
         "missedBefore": missed.unwrap_or(0),
+        "sellerRecord": record,
         "blockedReason": (!allowed).then_some("not_for_you"),
         "own": own,
         "member": mine.map(|member| json!({
@@ -801,7 +809,14 @@ fn view(c: &Connection, p: &Pool, viewer: Option<&Buyer>, policy: &Policy) -> Re
 }
 
 pub(super) fn one(c: &Connection, viewer: &Buyer, id: &str) -> Result<Value> {
-    view(c, &pool(c, id)?, Some(viewer), &policy(c)?)
+    let p = pool(c, id)?;
+    view(
+        c,
+        &p,
+        Some(viewer),
+        &policy(c)?,
+        &record::one(c, &p.seller, now())?,
+    )
 }
 
 /// What can be joined, then whatever the viewer has to do with.
@@ -820,9 +835,10 @@ pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Va
         params![policy.sales_enabled, me, ts - SHOWN_MS],
         pool_row,
     )?;
+    let records = record::of(c, found.iter().map(|p| p.seller.as_str()), ts)?;
     let mut items = found
         .iter()
-        .map(|p| view(c, p, viewer, &policy))
+        .map(|p| view(c, p, viewer, &policy, &records[&p.seller]))
         .collect::<Result<Vec<_>>>()?;
     // Closest to its target first.
     items.sort_by_key(|item| {

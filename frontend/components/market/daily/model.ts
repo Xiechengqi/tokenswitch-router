@@ -29,6 +29,19 @@ export type Policy = {
 };
 /** What the account behind a Share can roughly serve. A hint for the seller. */
 export type Capacity = { dailyUsd: number; windowDays: number; usedMilli: number; observedMs: number };
+export type SellerRecord = {
+  sellingDays: number | null;
+  deliveredDays: number;
+  renewals: { completed: number; renewed: number; percent: number | null; sellerStopped: number } | null;
+  claims: { pending: boolean } | {
+    total: number;
+    sellerRefunds: number;
+    adminRefunds: number;
+    timeouts: number;
+    rejected: number;
+    medianResponseMs: number | null;
+  };
+};
 export type Offered = {
   shareName: string | null;
   appType: string;
@@ -41,6 +54,7 @@ export type Offered = {
 };
 /** One row of the shop. */
 export type Item = Offered & {
+  sellerRecord?: SellerRecord;
   allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   id: string;
@@ -70,6 +84,7 @@ export type Item = Offered & {
 export type Catalog = { policy: Policy; items: Item[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
+  sellerRecord?: SellerRecord;
   service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel">;
   id: string;
   dailyUsd: number;
@@ -268,6 +283,7 @@ export type Plan = { id: string; subscriptionLevel: string; appType: string; cat
 /** Buyers who reserved money for a subscription the seller buys once enough of
  * them have come. */
 export type Pool = {
+  sellerRecord?: SellerRecord;
   id: string;
   plan: string;
   subscriptionLevel: string;

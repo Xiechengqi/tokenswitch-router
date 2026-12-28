@@ -18,6 +18,7 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { offerParams } from "./route";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
+import { SellerHistory } from "./seller-record";
 import { Block, choice, chosen, other, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
 import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Term, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
@@ -212,6 +213,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
       }
     >
       <UsageTrend value={item.usageComparison} showModel />
+      <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       {item.whole ? (
         <div className="grid gap-1">
@@ -377,6 +379,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       }
     >
       <UsageTrend value={item.usageComparison} showModel />
+      <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>
       <FixedModel model={item.fixedModel} />

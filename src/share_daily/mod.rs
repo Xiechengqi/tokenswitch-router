@@ -36,6 +36,7 @@ pub(crate) mod outage;
 pub(crate) mod outage_notices;
 pub(crate) mod plan_advice;
 mod pools;
+mod record;
 mod refund_notices;
 mod renewal;
 pub(crate) mod renewal_plan;

@@ -660,6 +660,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0211_market_claim_feedback.sql"),
     ),
     (212, include_str!("../schema/0212_share_daily_periods.sql")),
+    (
+        213,
+        include_str!("../schema/0213_share_daily_seller_record.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

@@ -5,7 +5,7 @@ const END: i64 = START + WEEK_MS;
 const FEE: i64 = MONTH / 30;
 const WEEK: i64 = FEE * 7;
 
-fn weekly(c: &Connection, name: &str, offer: &str, daily: i64) -> String {
+pub(super) fn weekly(c: &Connection, name: &str, offer: &str, daily: i64) -> String {
     alive(c, START);
     let who = buyer(name);
     let q = orders::quote(c, &who, offer, daily, 7, false, START).unwrap();
