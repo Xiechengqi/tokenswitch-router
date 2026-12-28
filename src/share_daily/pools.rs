@@ -151,6 +151,7 @@ fn pool_row(r: &Row<'_>) -> crate::db::Result<Pool> {
             total_daily_usd: r.get(4)?,
             min_daily_usd: r.get(5)?,
             rate_milli: r.get(6)?,
+            allow_seven_days: None,
             trial_enabled: r.get(7)?,
             whole: false,
         },

@@ -31,7 +31,7 @@ pub(super) fn start_period(
     };
     c.execute(
         "UPDATE share_daily_subscriptions SET status='active',current_daily_usd=?2,next_daily_usd=NULL,
-         locked_rate_milli=?3,period_min_usd=?4,period_seq=?5,period_first_day=?6,renewal_rate_milli=NULL,
+         locked_rate_milli=?3,period_min_usd=?4,period_seq=?5,period_first_day=?6,period_days=next_period_days,renewal_rate_milli=NULL,
          sold_json=?8,content_state_json=CASE WHEN ?9 THEN content_state_json END,confirmed_changes_json=NULL,
          renewal_confirmed=0,renewal_deadline_ms=NULL,exit_notice_ms=NULL,revision=revision+1,updated_ms=?7 WHERE id=?1",
         params![s.id, daily, rate, min, seq, first, ts, sold, carried],
@@ -101,7 +101,7 @@ pub(super) fn waiting_reason(c: &Connection, s: &Sub) -> Result<Option<String>> 
 /// Fixes the price of the next period and tells the buyer what it will cost.
 pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
     let s = sub(c, id)?;
-    if s.status != "active" || s.trial || s.renewal_rate.is_some() || ts < end_ms(&s) - LOCK_MS {
+    if s.status != "active" || s.trial || ts < end_ms(&s) - LOCK_MS {
         return Ok(());
     }
     let o = offer(c, &s.offer)?;
@@ -109,8 +109,14 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return Ok(());
     }
     let state = content_notices::current(c, &s, ts)?;
-    let confirm =
-        state.needs_consent(&s) || (o.rate > s.locked_rate.unwrap_or(o.rate) && !s.confirmed);
+    if s.renewal_rate.is_some() {
+        // Weekly sales can stop after the price was locked. Keep that rate.
+        if s.next_days != s.renewal_days(&o) {
+            remind(c, &s, &o, &state, ts)?;
+        }
+        return Ok(());
+    }
+    let confirm = state.needs_consent(&s) || s.needs_confirmation(&o);
     c.execute(
         "UPDATE share_daily_subscriptions SET renewal_rate_milli=?2,revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, o.rate, ts],
@@ -120,7 +126,7 @@ pub(super) fn lock_price(c: &Connection, id: &str, ts: i64) -> Result<()> {
         &s.id,
         ROUTER,
         "renewal_priced",
-        json!({"rateMilli": o.rate, "dailyUsd": s.next(), "confirm": confirm}),
+        json!({"rateMilli": o.rate, "dailyUsd": s.next(), "days":s.renewal_days(&o), "confirm": confirm}),
         ts,
     )?;
     remind(c, &sub(c, id)?, &o, &state, ts)
@@ -149,9 +155,11 @@ pub(super) fn remind(
         .renewal_rate
         .is_some_and(|rate| rate > s.locked_rate.unwrap_or(rate))
         && !s.confirmed;
-    let confirm = higher || state.needs_consent(s);
+    let days = s.renewal_days(o);
+    let changed = days != s.next_days;
+    let confirm = changed || higher || state.needs_consent(s);
     let mut detail = json!({"amountUnits": units(due.amount), "dailyUsd": (!s.whole).then(|| s.next()), "confirm": confirm,
-        "changes":changes, "higher":higher, "atMs": at, "observedMs":ts, "periodSeq": s.seq, "financeHold": held,
+        "days":days, "termChanged":changed, "changes":changes, "higher":higher, "atMs": at, "observedMs":ts, "periodSeq": s.seq, "financeHold": held,
         "shortfallUnits": units(if held { 0 } else { due.shortfall() })});
     let fit = fit::review(c, s, o, &policy(c)?, ts)?.fit;
     if !fit.is_null() {
@@ -163,7 +171,7 @@ pub(super) fn remind(
         &s.buyer,
         "share_daily_renewal",
         s,
-        &s.seq.to_string(),
+        &format!("{}:{days}:{changed}", s.seq),
         detail,
         ts,
     )
@@ -179,7 +187,7 @@ pub(super) fn refusal(c: &Connection, s: &Sub, o: &Offer, ts: i64) -> Result<Opt
         Some("offer_closed")
     } else if content_notices::current(c, s, ts)?.needs_consent(s) {
         Some("content_not_confirmed")
-    } else if s.renewal_rate.unwrap_or(o.rate) > s.locked_rate.unwrap_or(o.rate) && !s.confirmed {
+    } else if s.needs_confirmation(o) {
         Some("price_not_confirmed")
     } else {
         None
@@ -201,7 +209,7 @@ pub(super) fn turn(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return close(c, &s, reason, ts);
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);
-    let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
+    let amount = s.renewal_amount(&o);
     if let Some(reason) = waiting_for(c, &s, amount, ts)? {
         return pause(c, &s, reason, amount, ts);
     }
@@ -264,7 +272,7 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
             daily,
             rate,
             first,
-            PERIOD_DAYS,
+            s.next_days,
             amount,
             terms.rate_bps,
             terms.policy_version,
@@ -283,10 +291,10 @@ fn renew(c: &Connection, s: &Sub, rate: i64, amount: i64, ts: i64) -> Result<()>
         &s.id,
         ROUTER,
         "renewed",
-        json!({"lotId": lot_id, "dailyUsd": daily, "rateMilli": rate, "amountUnits": units(amount)}),
+        json!({"lotId": lot_id, "days":s.next_days, "dailyUsd": daily, "rateMilli": rate, "amountUnits": units(amount)}),
         ts,
     )?;
-    let detail = json!({"renewed": true, "dailyUsd": (!s.whole).then_some(daily), "amountUnits": units(amount)});
+    let detail = json!({"renewed": true, "days":s.next_days, "dailyUsd": (!s.whole).then_some(daily), "amountUnits": units(amount)});
     notify(
         c,
         "buyer",
@@ -347,7 +355,7 @@ fn pause(c: &Connection, s: &Sub, reason: &str, amount: i64, ts: i64) -> Result<
         "share_daily_paused",
         s,
         &format!("{}:{reason}", s.seq),
-        json!({"reason": reason, "deadlineMs": deadline, "amountUnits": units(amount),
+        json!({"reason": reason, "deadlineMs": deadline, "days":s.next_days, "amountUnits": units(amount),
                "periodSeq": s.seq, "shortfallUnits": units(short)}),
         ts,
     )
@@ -364,7 +372,7 @@ pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
         return close(c, &s, reason, ts);
     }
     let rate = s.renewal_rate.unwrap_or(o.rate);
-    let amount = day_fee(s.next(), rate) * PERIOD_DAYS;
+    let amount = s.renewal_amount(&o);
     if let Some(reason) = waiting_for(c, &s, amount, ts)? {
         // A reconciliation hold has no expiry. On release start a full
         // grace period for any remaining obstacle, even after a long hold.
@@ -397,7 +405,7 @@ pub(super) fn resume(c: &Connection, id: &str, ts: i64) -> Result<()> {
             daily: s.next(),
             rate,
             first_day: day_of(ts),
-            days: PERIOD_DAYS,
+            days: s.next_days,
             bps: terms.rate_bps,
             version: terms.policy_version,
             key: &format!("router:resume:{}:{tries}", s.id),

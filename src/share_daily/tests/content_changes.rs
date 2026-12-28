@@ -43,7 +43,7 @@ fn quotes_compare_aliases_and_keep_the_order_even_if_activation_is_later() {
     let (c, offer) = market();
     fixed(&c, OLD);
     let ann = buyer("ann");
-    let q = orders::quote(&c, &ann, &offer, 30, false, T).unwrap();
+    let q = orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T).unwrap();
     assert_eq!(q.service["fixedModel"], OLD);
     fixed(&c, NEW);
     assert_eq!(
@@ -172,7 +172,7 @@ fn switching_after_a_change_refunds_exactly_as_downtime_does() {
                 units(25 * (l.fee() - commission(l.fee(), l.commission_bps)))
             );
         }
-        let q = switch::quote(&c, &ann, &id, &better, 30, at).unwrap();
+        let q = switch::quote(&c, &ann, &id, &better, 30, None, at).unwrap();
         refunds.push(q.refund_units);
         let new = atomic(&c, |c| {
             switch::order(c, &ann, &id, &q.quote.id, "switch-change", at)
@@ -233,11 +233,13 @@ fn renewal_needs_consent_to_the_actual_service_and_price_and_starts_fresh() {
                 serde_json::from_value(p["changes"].clone()).unwrap();
             fixed(&c, "another-model");
             assert_eq!(
-                code(orders::confirm_renewal(&c, &ann, &id, rate, &changes, lock)),
+                code(orders::confirm_renewal(
+                    &c, &ann, &id, rate, &changes, None, lock
+                )),
                 "DAILY_REVISION_CHANGED"
             );
             fixed(&c, NEW);
-            orders::confirm_renewal(&c, &ann, &id, rate, &changes, lock).unwrap();
+            orders::confirm_renewal(&c, &ann, &id, rate, &changes, None, lock).unwrap();
             assert!(
                 renewal_plan::next_month(&c, "ann", lock)
                     .unwrap()

@@ -253,10 +253,7 @@ fn product_market(product: &str) -> Option<Market> {
 
 /// Resolve names only for the buyer's detail view, using the same destinations as bills.
 pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Value, AppError> {
-    use crate::share_daily::{
-        renewal_plan::{self, Source},
-        views::share_name,
-    };
+    use crate::share_daily::renewal_plan::{self, Source};
 
     let plan = renewal_plan::next_month(conn, user, now)?;
     if plan.charges.is_empty() {
@@ -266,10 +263,10 @@ pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Val
     for d in &plan.charges {
         let (kind, title, target) = match &d.source {
             Source::Daily(i) => {
-                let (id, share) = plan.daily_target(*i);
+                let (id, subdomain) = plan.daily_target(*i);
                 (
                     Kind::ShareRenewal,
-                    share_name(conn, share)?,
+                    subdomain.map(str::to_owned),
                     Some(id.to_owned()),
                 )
             }

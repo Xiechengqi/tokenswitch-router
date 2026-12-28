@@ -1,4 +1,4 @@
-//! A Share sold as a block of daily USD-equivalent quota, prepaid for 30 days.
+//! A Share sold as a block of daily USD-equivalent quota, prepaid for 7 or 30 days.
 //!
 //! The quota is measured by the Share's own Client; the money never leaves the
 //! Router's ledger. A purchase, a renewal and an expansion are each one *lot*,
@@ -72,7 +72,11 @@ pub(crate) fn public_pools(c: &Connection, ts: i64) -> Result<Value> {
 }
 
 pub(crate) fn monthly_price_cents(daily: i64, rate: i64) -> i64 {
-    monthly_units_to_cents(day_fee(daily, rate) * PERIOD_DAYS)
+    period_price_cents(daily, rate, PERIOD_DAYS)
+}
+
+pub(crate) fn period_price_cents(daily: i64, rate: i64, days: i64) -> i64 {
+    monthly_units_to_cents(day_fee(daily, rate) * days)
 }
 
 fn time(ms: i64) -> Result<String> {
@@ -211,29 +215,35 @@ struct Offer {
     updated: i64,
     /// The Share as a whole; `total` and `min` are then nominal.
     whole: bool,
+    allow_seven_days: bool,
 }
 
 const OFFER: &str = "id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,\
-    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole,created_ms,updated_ms";
+    total_daily_usd,min_daily_usd,rate_milli,trial_enabled,status,revision,whole,created_ms,updated_ms,allow_seven_days AND NOT whole";
 
 fn offer_row(r: &Row<'_>) -> crate::db::Result<Offer> {
+    offer_at(r, 0)
+}
+
+fn offer_at(r: &Row<'_>, offset: usize) -> crate::db::Result<Offer> {
     Ok(Offer {
-        id: r.get(0)?,
-        share: r.get(1)?,
-        installation: r.get(2)?,
-        seller: r.get(3)?,
-        seller_email: r.get(4)?,
-        app: r.get(5)?,
-        provider_type: r.get(6)?,
-        total: r.get(7)?,
-        min: r.get(8)?,
-        rate: r.get(9)?,
-        trial: r.get(10)?,
-        status: r.get(11)?,
-        revision: r.get(12)?,
-        whole: r.get(13)?,
-        created: r.get(14)?,
-        updated: r.get(15)?,
+        id: r.get(offset)?,
+        share: r.get(offset + 1)?,
+        installation: r.get(offset + 2)?,
+        seller: r.get(offset + 3)?,
+        seller_email: r.get(offset + 4)?,
+        app: r.get(offset + 5)?,
+        provider_type: r.get(offset + 6)?,
+        total: r.get(offset + 7)?,
+        min: r.get(offset + 8)?,
+        rate: r.get(offset + 9)?,
+        trial: r.get(offset + 10)?,
+        status: r.get(offset + 11)?,
+        revision: r.get(offset + 12)?,
+        whole: r.get(offset + 13)?,
+        created: r.get(offset + 14)?,
+        updated: r.get(offset + 15)?,
+        allow_seven_days: r.get(offset + 16)?,
     })
 }
 
@@ -248,6 +258,10 @@ fn offer(c: &Connection, id: &str) -> Result<Offer> {
 }
 
 impl Offer {
+    fn accepts_days(&self, days: i64) -> bool {
+        days == PERIOD_DAYS || (days == WEEK_DAYS && self.allow_seven_days)
+    }
+
     /// The least one buyer can take.
     fn least(&self, policy: &Policy) -> i64 {
         if self.whole {
@@ -291,13 +305,17 @@ struct Sub {
     sold: Option<String>,
     content_state: Option<String>,
     confirmed_changes: Option<String>,
+    days: i64,
+    next_days: i64,
+    pooled: bool,
 }
 
 const SUB: &str = "id,kind='trial',offer_id,share_id,installation_id,buyer_user_id,buyer_email,provider_user_id,\
     entitlement_id,status,current_daily_usd,next_daily_usd,locked_rate_milli,period_min_usd,period_seq,\
     period_first_day,renewal_rate_milli,renewal_confirmed,renewal_deadline_ms,seller_declined,trial_ends_ms,\
     exit_notice_ms,end_reason,revision,created_ms,whole,overflow_key_id,overflow_outage,\
-    sold_json,content_state_json,confirmed_changes_json";
+    sold_json,content_state_json,confirmed_changes_json,period_days,next_period_days,\
+    EXISTS(SELECT 1 FROM share_daily_pool_members m WHERE m.subscription_id=share_daily_subscriptions.id)";
 
 fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
     Ok(Sub {
@@ -332,6 +350,9 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
         sold: r.get(28)?,
         content_state: r.get(29)?,
         confirmed_changes: r.get(30)?,
+        days: r.get(31)?,
+        next_days: r.get(32)?,
+        pooled: r.get(33)?,
     })
 }
 
@@ -348,7 +369,7 @@ fn sub(c: &Connection, id: &str) -> Result<Sub> {
 impl Sub {
     fn in_period(&self, ts: i64) -> bool {
         self.first_day
-            .is_some_and(|d| (d..d + PERIOD_DAYS).contains(&day_of(ts)))
+            .is_some_and(|d| (d..d + self.days).contains(&day_of(ts)))
     }
 
     fn can_continue(&self, ts: i64) -> bool {
@@ -361,11 +382,35 @@ impl Sub {
 
     /// The first day this period no longer covers.
     fn period_end(&self) -> Option<i64> {
-        self.first_day.map(|day| day + PERIOD_DAYS)
+        self.first_day.map(|day| day + self.days)
     }
     /// What the buyer has asked for after this period. 0 cancels.
     fn next(&self) -> i64 {
         self.next.unwrap_or(self.current)
+    }
+
+    fn allows_week(&self, o: &Offer) -> bool {
+        o.allow_seven_days && !self.trial && !self.pooled
+    }
+
+    // Keep the requested term until the buyer accepts the new total. If the
+    // seller restores weekly sales first, the original instruction still holds.
+    fn renewal_days(&self, o: &Offer) -> i64 {
+        if self.allows_week(o) {
+            self.next_days
+        } else {
+            PERIOD_DAYS
+        }
+    }
+
+    fn renewal_amount(&self, o: &Offer) -> i64 {
+        day_fee(self.next(), self.renewal_rate.unwrap_or(o.rate)) * self.renewal_days(o)
+    }
+
+    fn needs_confirmation(&self, o: &Offer) -> bool {
+        self.renewal_days(o) != self.next_days
+            || (!self.confirmed
+                && self.renewal_rate.unwrap_or(o.rate) > self.locked_rate.unwrap_or(o.rate))
     }
 
     fn next_min(&self) -> i64 {

@@ -76,7 +76,7 @@ export function WalletUpcomingCharges({ onTopup }: { onTopup: () => void }) {
           const short = BigInt(item.remainingUnits) < 0n;
           const kind = t(`walletPage.entry.${item.kind}`);
           return (
-            <li key={`${item.kind}:${item.targetId ?? index}`}>
+            <li key={`${item.kind}:${item.targetId ?? index}:${item.atMs}`}>
               <a href={ledgerHref(item) ?? undefined} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-lg py-2.5 text-sm hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <time className="whitespace-nowrap text-xs tabular-nums text-slate-600" dateTime={new Date(item.atMs).toISOString()}>{day(locale, item.atMs)}</time>
                 <span className="grid min-w-0">

@@ -13,7 +13,7 @@ import { lazyModule } from "@/components/common/lazy-module";
 import { DailyBuyer, loginRequested, useDaily, useWords } from "./common";
 import type { Buy as BuyComponent, Trial as TrialComponent } from "./checkout";
 import type { Manage as ManageComponent } from "./manage";
-import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Subscription } from "./model";
+import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Term, type Subscription } from "./model";
 import type { Groups as GroupsComponent } from "./pools";
 import { marketTarget, offerParams, poolParams, takeIntent, viewOf, type View } from "./route";
 import type { Selling as SellingComponent } from "./selling";
@@ -63,11 +63,21 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [trying, tryOut] = React.useState<Item>();
   const [buyLinkFailed, setBuyLinkFailed] = React.useState(false);
   const [buyStart, setBuyStart] = React.useState<"now" | "next">();
-  const openBuy = React.useCallback((item: Item, start?: "now" | "next") => {
+  const [buyDays, setBuyDays] = React.useState<Term>();
+  const openBuy = React.useCallback((item: Item, start?: "now" | "next", days?: Term) => {
+    setBuyDays(days);
     setBuyLinkFailed(false);
     setBuyStart(start);
     buy(item);
   }, []);
+  const closeBuy = () => {
+    const next = new URLSearchParams(window.location.search);
+    takeIntent(next);
+    replaceQuery(next);
+    setQuery(next);
+    want(marketTarget(next).dailyUsd ?? wanted);
+    buy(undefined);
+  };
   const focus = query.get("daily") ?? "";
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
   const items: { id: View; label: React.ReactNode; ariaLabel: string }[] = [{ id: "catalog", label: w("选购", "Shop"), ariaLabel: w("选购", "Shop") }];
@@ -124,7 +134,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     want(intent.dailyUsd);
     rentWhole(item.whole);
     if (intent.action === "trial") tryOut(item);
-    else openBuy(item, intent.start);
+    else openBuy(item, intent.start, intent.days);
   }, [address, authed, authLoading, buying, trying, groupDialog, catalog.data, pools.data, openBuy]);
 
   const signIn = (intent: "buy" | "trial" | "join", next: URLSearchParams) => {
@@ -202,7 +212,11 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             linkedFamily={query.get("family") ?? ""}
             want={(daily) => { rentWhole(false); want(daily); }}
             rentWhole={() => rentWhole(true)}
-            buy={(item) => authed ? openBuy(item) : signIn("buy", offerParams(item, wanted))}
+            buy={(item) => {
+              const days = item.id === linked?.id && item.allowSevenDays ? target.days : undefined;
+              if (authed) openBuy(item, undefined, days);
+              else signIn("buy", offerParams(item, wanted, days));
+            }}
             tryOut={(item) => authed ? tryOut(item) : signIn("trial", offerParams(item, wanted))}
             openMine={(id) => show("mine", id)}
           />
@@ -261,7 +275,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           {legacy("/share-market/?view=audit", w("旧车位的审计记录在原来的页面。", "The audit trail of seats is on the old page."))}
         </>
       )}
-      {buying ? <LazyBuy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} close={() => buy(undefined)} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
+      {buying ? <LazyBuy key={buying.id} item={buying} wanted={wanted} initialStart={buyStart} initialDays={buyDays} close={closeBuy} done={(id) => { buy(undefined); changed(); show("mine", id); }} /> : null}
       {trying && catalog.data ? <LazyTrial item={trying} policy={catalog.data.policy} close={() => tryOut(undefined)} done={() => { tryOut(undefined); changed(); show("mine"); }} /> : null}
     </main>
     </DailyBuyer.Provider>

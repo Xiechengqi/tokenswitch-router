@@ -174,7 +174,7 @@ fn active(c: &Connection, share: &str, ts: i64) -> Result<Vec<Sub>> {
         c,
         &format!(
             "SELECT {SUB} FROM share_daily_subscriptions WHERE share_id=?1 AND kind='paid'
-        AND status='active' AND period_first_day+30>?2 ORDER BY id"
+        AND status='active' AND period_first_day+period_days>?2 ORDER BY id"
         ),
         params![share, day_of(ts)],
         sub_row,

@@ -80,7 +80,7 @@ export function Shop({
   linkedFamily?: string;
 }) {
   const w = useWords();
-  const { locale } = useLocaleText();
+  const { locale, t } = useLocaleText();
   const clock = useClock();
   const now = useNow(60_000);
   const alerts = useMarketAlerts("share", { onAvailable: refresh });
@@ -199,7 +199,7 @@ export function Shop({
             <>
               <span className={sub}>{stockSummary}</span>
               <b className="text-2xl font-semibold leading-8 text-slate-900">{money(cost(wanted, low))}</b>
-              <span className={sub}>{w("一次付 30 天", "for 30 days")}</span>
+              <span className={sub}>{buyable.some((item) => item.allowSevenDays) ? t("shareMarket.term.compare") : w("30 天价格", "30 days")}</span>
             </>
           ) : data ? (
             <span className={sub}>{whole ? w("暂时没有可租的", "Nothing to rent right now") : w("这个额度暂时没有", "Nothing at this amount")}</span>
@@ -316,6 +316,7 @@ export function Shop({
                   <div className="order-4 lg:order-none"><Uptime days={item.uptimeDays} average={item.uptimeMilli} /></div>
                   <div className="order-2 grid justify-items-end gap-0.5 lg:order-none">
                     <b className="text-lg font-semibold tabular-nums text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
+                    {item.allowSevenDays && <span className={cn(sub, "tabular-nums")}>{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
                     <span className="flex flex-wrap justify-end gap-1">
                       {item.steady && item.rateMilli === low && buyable.length > 1 ? <Tag tone="ok">{w("最低价", "Lowest")}</Tag> : null}
                       {whole ? null : <Discount rate={item.rateMilli} />}

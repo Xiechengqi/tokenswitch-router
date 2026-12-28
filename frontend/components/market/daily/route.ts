@@ -1,6 +1,6 @@
 /* The Share Market holds two products for a while: daily quota, and seats that
  * were rented before it. Links to a seat keep working. */
-import { STEP, WHOLE, type Item } from "./model";
+import { PERIOD, STEP, WHOLE, type Item, type Term } from "./model";
 
 const SEAT = ["legacy", "subscriptionId", "terminationId", "marketShare", "seatId", "provider"];
 
@@ -22,9 +22,10 @@ export function viewOf(params: URLSearchParams): View {
 const validId = (id: string | null) => id && /^[A-Za-z0-9_-]{1,256}$/.test(id) ? id : undefined;
 
 export const poolParams = (pool: string) => new URLSearchParams({ view: "pools", pool });
-export function offerParams(item: Pick<Item, "id" | "whole">, amount: number) {
+export function offerParams(item: Pick<Item, "id" | "whole">, amount: number, days: Term = PERIOD) {
   const params = new URLSearchParams({ offer: item.id, dailyUsd: String(item.whole ? WHOLE : amount) });
   if (item.whole) params.set("whole", "1");
+  else if (days === 7) params.set("days", "7");
   return params;
 }
 
@@ -33,35 +34,36 @@ export function marketTarget(params: URLSearchParams, items?: Item[]) {
   const amount = Number(raw);
   const dailyUsd = /^\d+$/.test(raw) && amount >= STEP && amount <= 100000 && amount % STEP === 0 ? amount : undefined;
   const whole = params.get("whole") === "1";
+  const days: Term = !whole && params.get("days") === "7" ? 7 : PERIOD;
   const view = viewOf(params);
   const offer = view === "catalog" && (dailyUsd || whole) ? validId(params.get("offer")) : undefined;
   const linked = offer ? items?.find((item) => item.id === offer && item.whole === whole) : undefined;
   return {
-    dailyUsd, whole, offer, linked,
+    dailyUsd, whole, offer, linked, days,
     gone: !!offer && !!items && !linked,
     pool: view === "pools" ? validId(params.get("pool")) : undefined,
   };
 }
 
-export type BuyDeepLink = { offerId: string; dailyUsd: number; start: "now" | "next" };
+export type BuyDeepLink = { offerId: string; dailyUsd: number; start: "now" | "next"; days?: Term };
 /** The checkout deep link is strict: a malformed one is a shop link, never a guess. */
 export function buyDeepLinkOf(params: URLSearchParams): BuyDeepLink | null {
   const offerId = validId(params.get("buy"));
   const start = params.get("start");
-  const { dailyUsd } = marketTarget(params);
+  const { dailyUsd, days } = marketTarget(params);
   if (!offerId || !dailyUsd || (start !== "now" && start !== "next")) return null;
-  return { offerId, dailyUsd, start };
+  return { offerId, dailyUsd, start, ...(days === 7 && { days }) };
 }
 
 /** Consume only the dialog request. The public address remains useful after login. */
 export function takeIntent(params: URLSearchParams) {
-  const { pool, offer, whole, dailyUsd } = marketTarget(params);
+  const { pool, offer, whole, dailyUsd, days } = marketTarget(params);
   const action = params.get("intent");
   const buy = buyDeepLinkOf(params);
   for (const key of ["intent", "buy", "start"]) params.delete(key);
   if (action === "join" && pool) return { action, pool } as const;
   if ((action === "buy" || action === "trial") && offer)
-    return { action, offerId: offer, dailyUsd: whole ? WHOLE : dailyUsd!, whole, start: undefined } as const;
+    return { action, offerId: offer, dailyUsd: whole ? WHOLE : dailyUsd!, whole, days, start: undefined } as const;
   if (!buy || viewOf(params) !== "catalog") return null;
   return { action: "buy", ...buy, whole: undefined } as const;
 }

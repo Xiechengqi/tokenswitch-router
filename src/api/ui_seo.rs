@@ -834,6 +834,7 @@ fn shell_asset_path(route_path: &str) -> String {
 
 struct ShareLink {
     id: String,
+    weekly: bool,
     group: bool,
     daily: i64,
 }
@@ -861,6 +862,7 @@ impl ShareLink {
         }
         Some(Self {
             id: id.into_owned(),
+            weekly: !group && get("days").as_deref() == Some("7"),
             group,
             daily,
         })
@@ -885,7 +887,13 @@ impl ShareLink {
             .find(|row| row["id"] == self.id)?;
         let name = plan_name(item);
         let rate = item["rateMilli"].as_i64()?;
-        let price = |amount| money_minor_to_usd(share_daily::monthly_price_cents(amount, rate));
+        let days = if self.weekly && item["allowSevenDays"] == true && item["whole"] != true {
+            7
+        } else {
+            30
+        };
+        let price =
+            |amount| money_minor_to_usd(share_daily::period_price_cents(amount, rate, days));
         // Never quote a price that the page would not let the reader pay.
         let blocked = !item["blockedReason"].is_null();
         let nearest = item["nearestDailyUsd"].as_i64();
@@ -941,7 +949,7 @@ impl ShareLink {
         }
         Some((
             title,
-            format!("${daily} a day for 30 days: ${}.{status}", price(daily)),
+            format!("${daily} a day for {days} days: ${}.{status}", price(daily)),
         ))
     }
 }
@@ -1377,6 +1385,12 @@ mod tests {
         );
         assert!(!html.contains("<script>bad"));
         assert!(html.contains("&quot;20x&quot; &amp; &#39;&lt;/title&gt;"));
+        item["allowSevenDays"] = json!(true);
+        check_share_tags(
+            &share_document(path, "offer=o&dailyUsd=60&days=7", &item),
+            &format!("{name}, 97.8% off | TokenSwitch"),
+            "$60 a day for 7 days: $9.24.",
+        );
         item["whole"] = json!(true);
         item["totalDailyUsd"] = json!(10);
         item["subscriptionLevel"] = json!("ChatGPT Pro 20x");

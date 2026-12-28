@@ -5,10 +5,18 @@ import { offerShare, poolShare } from "./share";
 import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
-  id: "a", shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
+  id: "a", allowSevenDays: true, shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
   subscriptionLevel: null, models: [], fixedModel: null, totalDailyUsd: 300, availableDailyUsd: 120, soldParts: [60, 120],
   minDailyUsd: 30, rateMilli: 40, whole: false, capacity: null, privateDays: 0, maxParallel: 10, maxBuyers: 10, uptimeMilli: 1000, uptimeDays: [],
   steady: true, blockedReason: null, trial: true, own: false, subscriptionId: null, ...over,
+});
+
+test("weekly and monthly purchases have the same daily price", () => {
+  assert.equal(money(cost(30, 50, 7)), "$10.50");
+  assert.equal(money(cost(30, 50)), "$45.00");
+  const shared = offerShare(item({ rateMilli: 50 }), 30, (zh) => zh, 7);
+  assert.match(shared.text, /7 天 \$10\.50/);
+  assert.equal(shared.href, "/share-market/?offer=a&dailyUsd=30&days=7");
 });
 
 test("a price less a refund adds up on screen", () => {

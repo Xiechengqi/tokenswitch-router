@@ -42,6 +42,18 @@ test("buy deep links parse amount and start exactly", () => {
   ]) assert.equal(buyDeepLinkOf(at(href)), null, href);
 });
 
+test("weekly links keep their term through login, reload and top-up", () => {
+  const shared = offerParams({ id: "sdo_1", whole: false }, 30, 7);
+  assert.equal(marketTarget(new URLSearchParams(shared)).days, 7);
+  shared.set("intent", "buy");
+  const intent = takeIntent(shared);
+  assert.ok(intent?.action === "buy" && intent.days === 7);
+  assert.equal(marketTarget(shared).days, 7);
+  assert.equal(buyDeepLinkOf(at("/share-market/?view=catalog&buy=sdo_1&dailyUsd=30&days=7&start=now"))?.days, 7);
+  assert.equal(marketTarget(offerParams({ id: "sdo_2", whole: true }, 30, 7)).days, 30);
+  assert.equal(marketTarget(at("/share-market/?offer=a&dailyUsd=30&days=14")).days, 30);
+});
+
 test("shared addresses locate one item without opening a dialog", () => {
   const group = poolParams("sdg_123");
   assert.equal(group.toString(), "view=pools&pool=sdg_123");

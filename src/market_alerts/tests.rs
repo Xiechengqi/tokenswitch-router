@@ -520,6 +520,7 @@ fn share_market() -> (Connection, String) {
         total_daily_usd: 300,
         min_daily_usd: 30,
         rate_milli: 50,
+        allow_seven_days: None,
         trial_enabled: true,
         whole: false,
     };

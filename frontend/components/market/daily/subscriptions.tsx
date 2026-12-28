@@ -23,7 +23,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { adjustPrefill, canExpand, cardFit, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -424,11 +424,11 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       ) : null}
       {active && next > 0 && renewal?.needsConfirmation && !renewal.declined ? (
         <Notice
-          title={changedService && !dearer ? t("shareMarket.change.renew", { amount: money(renewal.amountUnits) }) : w(
-            `下期涨价，${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))} 变为 ${money(renewal.amountUnits)}`,
-            `The next period costs ${money(renewal.amountUnits)} instead of ${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli))}`,
+          title={renewal.termChanged ? t("shareMarket.term.forced", { days: s.nextPeriodDays, amount: money(renewal.amountUnits) }) : changedService && !dearer ? t("shareMarket.change.renew", { amount: money(renewal.amountUnits) }) : w(
+            `下期涨价，${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli, s.nextPeriodDays))} 变为 ${money(renewal.amountUnits)}`,
+            `The next period costs ${money(renewal.amountUnits)} instead of ${money(cost(next, s.lockedRateMilli ?? renewal.rateMilli, s.nextPeriodDays))}`,
           )}
-          action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli, changes })}>{t("shareMarket.change.accept")}</Button>}
+          action={<Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void act("confirm-renewal", { rateMilli: renewal.rateMilli, days: s.nextPeriodDays, revision: s.revision, changes })}>{t("shareMarket.change.accept")}</Button>}
         >
           {changedService ? t(dearer ? "shareMarket.change.both" : "shareMarket.change.newService") + (locale === "zh-CN" ? "" : " ") : null}
           {t("shareMarket.change.expiry", { time: clock.at(end) })}
@@ -448,7 +448,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
       ) : null}
       {s.pending?.scheduled ? (
         <p className={cn(sub, "mt-4 rounded-lg bg-slate-50 px-4 py-3")}>
-          {s.whole ? w(`整租 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `The whole Share for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`) : w(`每天 $${s.pending.dailyUsd}，共 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `$${s.pending.dailyUsd} a day for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`)}
+          {s.whole ? w(`整租 30 天。${money(s.pending.amountUnits)} 已冻结，开始时才扣款。`, `The whole Share for 30 days. ${money(s.pending.amountUnits)} is reserved and charged when it starts.`) : t("shareMarket.term.scheduled", { daily: s.pending.dailyUsd, days: s.periodDays, amount: money(s.pending.amountUnits) })}
         </p>
       ) : null}
 
@@ -508,15 +508,20 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                       ? w("不再续订", "None")
                       : next === 0
                       ? w("不续订，到期结束", "Cancelled; it ends")
-                      : (lets ??
-                        (renewal?.needsConfirmation
-                          ? t("shareMarket.change.waiting")
-                          : changedService && !renewal?.confirmed ? t("shareMarket.change.later")
-                          : dearer
-                            ? s.whole ? w(`车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `Now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`) : w(`$${next}/天，车主已调到 ${money(renewal?.amountUnits ?? 0)}，到期前 3 天请你确认`, `$${next} a day, now ${money(renewal?.amountUnits ?? 0)}; you will be asked 3 days before`)
-                          : <>{s.whole ? w(`自动续订，扣 ${money(renewal?.amountUnits ?? 0)}`, `Renews, ${money(renewal?.amountUnits ?? 0)} charged`) : w(`$${next}/天，自动扣 ${money(renewal?.amountUnits ?? 0)}`, `$${next} a day, ${money(renewal?.amountUnits ?? 0)} charged`)}
-                              {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n ? <span className="ml-2 font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span> : null}
-                            </>)),
+                      : lets ?? (
+                        <span className="block min-w-0 wrap-anywhere tabular-nums">
+                          {s.whole
+                            ? t("shareMarket.term.price", { days: s.nextPeriodDays, amount: money(renewal?.amountUnits ?? 0) })
+                            : t("shareMarket.term.next", { daily: next, days: s.nextPeriodDays, amount: money(renewal?.amountUnits ?? 0) })}
+                          <span className={cn("block", sub)}>
+                            {renewal?.needsConfirmation ? t("shareMarket.change.waiting")
+                              : renewal?.termChanged || dearer ? t("shareMarket.term.ask")
+                              : changedService && !renewal?.confirmed ? t("shareMarket.change.later")
+                              : t("shareMarket.term.renews")}
+                          </span>
+                          {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n && <span className="font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span>}
+                        </span>
+                      ),
                   ],
                 ]}
               />
@@ -586,12 +591,13 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   );
 }
 
-/** Thirty days: how full each was, when it was down, and what came back. */
+/** This period: how full each was, when it was down, and what came back. */
 function Calendar({ s, subscription, selected, select, now, changed }: {
   s: Detail; subscription: Subscription; selected: DaySelection; select: (selection: DaySelection) => void; now: number; changed: () => void;
 }) {
   const w = useWords();
   const clock = useClock();
+  const { t } = useLocaleText();
   const section = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     if (selected.scroll) section.current?.scrollIntoView({ block: "start" });
@@ -600,11 +606,11 @@ function Calendar({ s, subscription, selected, select, now, changed }: {
   const today = Math.floor(now / DAY);
   const settled = new Map(s.days.map((day) => [day.day, day]));
   const usage = new Map(s.usage.map((day) => [day.day, day]));
-  // The summary refreshes more often than the 30-day calendar.
+  // The summary refreshes more often than the calendar.
   const live = subscription.resetsAtMs === (today + 1) * DAY ? subscription.usedTodayPicos : null;
   // Without a quota the fullest day sets the scale.
   const peak = Math.max(s.capacity?.dailyUsd ?? 0, 1, used(live), ...s.usage.map((day) => used(day.usedPicos)));
-  const days = Array.from({ length: PERIOD }, (_, index) => {
+  const days = Array.from({ length: s.periodDays }, (_, index) => {
     const day = first + index;
     const bill = settled.get(day);
     const record = usage.get(day);
@@ -630,10 +636,10 @@ function Calendar({ s, subscription, selected, select, now, changed }: {
   return (
     <div className="grid min-w-0 content-start gap-2">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4">
-        <h3 className="text-sm font-semibold text-slate-900">{w(`本期 30 天，今天是第 ${Math.min(PERIOD, today - first + 1)} 天`, `Day ${Math.min(PERIOD, today - first + 1)} of 30`)}</h3>
+        <h3 className="text-sm font-semibold text-slate-900">{t("shareMarket.term.current", { days: s.periodDays, day: Math.min(s.periodDays, today - first + 1) })}</h3>
         <span className={cn(sub, "tabular-nums")}>{w(`本期已退 ${money(s.refundedUnits)}`, `${money(s.refundedUnits)} refunded`)}</span>
       </div>
-      <div role="group" aria-label={w("每日用量", "Usage by day")} className="grid grid-cols-10 gap-1 sm:grid-cols-[repeat(15,minmax(0,1fr))]">
+      <div role="group" aria-label={w("每日用量", "Usage by day")} className={cn("grid gap-1", s.periodDays === 7 ? "grid-cols-7" : "grid-cols-10 sm:grid-cols-[repeat(15,minmax(0,1fr))]")}>
         {days.map((day) =>
           day.future ? (
             <span key={day.day} aria-hidden className="h-9 rounded-md border border-slate-200 bg-white" />

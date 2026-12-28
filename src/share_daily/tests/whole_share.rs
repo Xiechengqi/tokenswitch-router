@@ -6,6 +6,7 @@ const PRICE: offers::Terms = offers::Terms {
     min_daily_usd: whole::NOMINAL_USD,
     // $1.50 a day.
     rate_milli: 150,
+    allow_seven_days: None,
     trial_enabled: false,
     whole: true,
 };
@@ -117,6 +118,18 @@ fn one_buyer_gets_everything_for_a_fixed_price() {
 #[test]
 fn only_a_whole_price_is_accepted_and_the_mode_stays() {
     let (c, offer) = account();
+    assert_eq!(
+        code(orders::quote(
+            &c,
+            &buyer("ann"),
+            &offer,
+            whole::NOMINAL_USD,
+            7,
+            false,
+            T
+        )),
+        "DAILY_PERIOD_INVALID"
+    );
     for wrong in [
         offers::Terms {
             total_daily_usd: 15,

@@ -21,6 +21,7 @@ fn preview(
     id: &str,
     offer: &str,
     daily: i64,
+    days: i64,
     ts: i64,
 ) -> Result<(i64, Quote)> {
     let undone = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -32,7 +33,7 @@ fn preview(
     let refund = available(&undone)? - before;
     Ok((
         refund,
-        orders::quote(&undone, buyer, offer, daily, false, ts)?,
+        orders::quote(&undone, buyer, offer, daily, days, false, ts)?,
     ))
 }
 
@@ -42,10 +43,24 @@ pub(super) fn quote(
     id: &str,
     offer: &str,
     daily: i64,
+    days: Option<i64>,
     ts: i64,
 ) -> Result<Offered> {
-    let (refund, preview) = preview(c, buyer, id, offer, daily, ts)?;
-    let saved = atomic(c, |c| orders::quote(c, buyer, offer, daily, false, ts))?;
+    let days = match days {
+        Some(days) => days,
+        None => {
+            let old = orders::owned_by(c, buyer, id)?.days;
+            if super::offer(c, offer)?.accepts_days(old) {
+                old
+            } else {
+                PERIOD_DAYS
+            }
+        }
+    };
+    let (refund, preview) = preview(c, buyer, id, offer, daily, days, ts)?;
+    let saved = atomic(c, |c| {
+        orders::quote(c, buyer, offer, daily, days, false, ts)
+    })?;
     Ok(Offered {
         quote: Quote {
             funding: preview.funding,

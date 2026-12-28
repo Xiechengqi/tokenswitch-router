@@ -9,7 +9,7 @@ fn cents(p: &Value) -> i64 {
     crate::market_common::ceil_minor_units(units)
 }
 
-fn suggestion(fit: &Value) -> Option<(String, String)> {
+fn suggestion(fit: &Value, weekly: bool) -> Option<(String, String)> {
     let days = fit["days"].as_i64()?;
     if fit["unused"] == true {
         return Some((
@@ -22,6 +22,14 @@ fn suggestion(fit: &Value) -> Option<(String, String)> {
     let peak = email::picos_usd(fit["peakPicos"].as_str()?)?.replacen("USD ", "$", 1);
     let daily = fit["dailyUsd"].as_i64()?;
     let saving = dollars(&json!({"amountUnits":fit["savingUnits"]}))?;
+    if weekly {
+        return Some((
+            format!("最近 {days} 天每天最多用 {peak}，改成每天 ${daily}，每 30 天省 {saving}。"),
+            format!(
+                "Your daily peak over {days} days was {peak}. At ${daily}/day, you’d save {saving} per 30 days."
+            ),
+        ));
+    }
     Some((
         format!("最近 {days} 天每天最多用 {peak}，改成每天 ${daily} 下期省 {saving}。"),
         format!(
@@ -165,8 +173,19 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     } else if p["confirm"] == true {
         title_zh = "请先确认续订新价格";
         title_en = "Confirm the new renewal price";
-        let mut zh = format!("请在 {at} 前确认涨价，未确认将到期结束。");
-        let mut en = format!("Accept the higher price before {at} or your subscription will end.");
+        let (mut zh, mut en) = if p["termChanged"] == true {
+            title_zh = "请确认续订天数";
+            title_en = "Confirm your renewal term";
+            (
+                format!("请在 {at} 前确认，未确认将到期结束。"),
+                format!("Confirm before {at} or your subscription will end."),
+            )
+        } else {
+            (
+                format!("请在 {at} 前确认涨价，未确认将到期结束。"),
+                format!("Accept the higher price before {at} or your subscription will end."),
+            )
+        };
         if gap > 0 {
             zh += &format!("确认后还差 {amount}，到期前未补足将停服。");
             en += &format!(" If you accept, top up {amount} before then to avoid interruption.");
@@ -194,8 +213,19 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             format!("Your balance covers the renewal. It will be charged automatically at {at}."),
         )
     };
+    if let (Some(days), Some(total)) = (p["days"].as_i64(), dollars(p)) {
+        if p["termChanged"] == true {
+            zh = format!("卖家已关闭 7 天选项。下期 {days} 天，共 {total}。{zh}");
+            en = format!(
+                "The seller no longer offers 7 days. The next {days} days cost {total}. {en}"
+            );
+        } else {
+            zh = format!("下期 {days} 天，共 {total}。{zh}");
+            en = format!("The next {days} days cost {total}. {en}");
+        }
+    }
     if event == "share_daily_renewal"
-        && let Some((extra_zh, extra_en)) = suggestion(&p["fit"])
+        && let Some((extra_zh, extra_en)) = suggestion(&p["fit"], p["days"] == 7)
     {
         zh.push_str(&extra_zh);
         en.push(' ');

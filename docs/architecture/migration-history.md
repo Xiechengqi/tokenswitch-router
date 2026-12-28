@@ -341,3 +341,4 @@ separate and is not versioned here.
 | 0209 | `0209_secret_protection.sql` | Add buyer key protection preferences and masked per-recipient exposure records / 增加买家密钥保护设置和分接收方的掩码记录 |
 | 0210 | `0210_usage_comparison.sql` | Add independent per-request estimates and indexed seven-day comparisons. No billing changes. / 新增逐笔估算、七天对照和索引。估算不用于计费。 |
 | 0211 | `0211_market_claim_feedback.sql` | Store claim snapshots and seller responses. Hold open Token payouts and start fresh 72-hour windows. / 保存申诉快照和卖家回应。未结的 Token 申诉暂停放款，旧申诉重新计时72小时。 |
+| 0212 | `0212_share_daily_periods.sql` | Add current and next daily quota terms (7 or 30 days) and the seller’s seven-day option. Existing subscriptions keep 30 days. |

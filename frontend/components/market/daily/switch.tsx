@@ -4,24 +4,28 @@ import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Loader2 } from "lucide-react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { Dialog, Empty } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
-import { Balance, FOOTER, Progress, TopUp, usePayment, useQuote } from "./checkout";
+import { Balance, FOOTER, Progress, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
 import { daily, Discount, Facts, FixedModel, label, Points, Stepper, sub, Tag, useTask, useWords, Who } from "./common";
-import { charge, cost, money, percent, nearestReplacement, planName, replacements, type Item, type Policy, type Subscription } from "./model";
+import { charge, cost, money, percent, nearestReplacement, PERIOD, type Term, planName, replacements, type Item, type Policy, type Subscription } from "./model";
 
 /** From a Share that keeps failing to another one. The server leaves and buys
  * in one step, so nobody is charged twice or left without either. */
 export function Switch({ from, shop, policy, close, done }: { from: Subscription; shop: Item[]; policy?: Policy; close: () => void; done: (id: string) => void }) {
   const w = useWords();
+  const { t } = useLocaleText();
+  const [term, setTerm] = React.useState<Term>(from.periodDays);
   const [amount, setAmount] = React.useState(from.currentDailyUsd);
   const options = replacements(shop, from, amount);
   const near = options.length ? undefined : nearestReplacement(shop, from, amount);
   const [picked, pick] = React.useState("");
   const chosen = options.find((item) => item.id === picked) ?? options[0];
-  const { quote, error, again } = useQuote(chosen ? `me/subscriptions/${from.id}/switch-quotes` : null, { offerId: chosen?.id, dailyUsd: amount });
+  const days = chosen?.allowSevenDays ? term : PERIOD;
+  const { quote, error, again } = useQuote(chosen ? `me/subscriptions/${from.id}/switch-quotes` : null, { offerId: chosen?.id, dailyUsd: amount, days });
   const pay = usePayment(quote, again);
   const task = useTask();
   const [ordered, setOrdered] = React.useState("");
@@ -30,7 +34,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
   const title = w("换一个 Share", "Switch to another Share");
   const { session } = useAuth();
   const returnPath = `/share-market/?view=mine&daily=${encodeURIComponent(from.id)}`;
-  const total = quote ? BigInt(quote.amountUnits) : chosen ? cost(amount, chosen.rateMilli) : 0n;
+  const total = quote ? BigInt(quote.amountUnits) : chosen ? cost(amount, chosen.rateMilli, days) : 0n;
   const refund = BigInt(quote?.refundUnits ?? 0);
   const due = total - refund;
 
@@ -99,7 +103,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">
                   {whole ? null : <Discount rate={item.rateMilli} />}
-                  <b className="text-sm font-semibold text-slate-900">{money(cost(amount, item.rateMilli))}</b>
+                  <b className="text-sm font-semibold text-slate-900">{t("shareMarket.term.price", { days: item.allowSevenDays ? term : PERIOD, amount: money(cost(amount, item.rateMilli, item.allowSevenDays ? term : PERIOD)) })}</b>
                 </span>
               </label>
             ))}
@@ -119,10 +123,11 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       )}
       {chosen ? (
         <>
+          {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
             <Facts
               rows={[
-                [whole ? w("新的 30 天，整租", "30 new days, the whole Share") : w(`新的 30 天，$${amount}/天`, `30 new days at $${amount} a day`), money(total)],
+                [whole ? w("新的 30 天，整租", "30 new days, the whole Share") : t("shareMarket.term.switch", { daily: amount, days }), money(total)],
                 [w("现在这个退给你", "Refund for the current one"), quote ? money(-refund) : "…"],
                 [
                   <span key="t" className="font-semibold text-slate-900">{due >= 0n ? w("实际付", "To pay") : w("多出的回到钱包", "Back to your wallet")}</span>,
@@ -135,7 +140,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
           <FixedModel model={quote?.service ? quote.service.fixedModel : chosen.fixedModel} />
           <Points>
             {[
-              w("现在这个立即停用，新的从今天开始算 30 天。", "The current one stops at once; the new one starts today and runs for 30 days."),
+              t("shareMarket.term.switchNow", { days }),
               w("API Key 不变，在“连接”里换成新地址就能用。", "Your API key stays the same. Take the new address from Connect."),
               w("新的没开通就不扣款，退款照样留在钱包。", "If the new one does not start, it costs nothing and the refund stays in your wallet."),
             ]}

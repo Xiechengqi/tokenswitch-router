@@ -14,9 +14,13 @@ import { clearBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { suggestedTopupAmount } from "@/lib/market-wallet-money";
 import { cn } from "@/lib/utils";
-import { Block, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { replaceCurrentSearch } from "@/lib/url-search";
+import { offerParams } from "./route";
+import { offerShare } from "./share";
+import { ShareButton } from "./share-button";
+import { Block, choice, chosen, other, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
 import { endReason, explain } from "./messages";
-import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
+import { charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Term, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
 import { ConnectDialog } from "./connect-dialog";
 import { Estimate } from "./whole";
 
@@ -106,29 +110,59 @@ export function Balance({ quote, amount, refund = 0n }: { quote?: Quote; amount:
   );
 }
 
-export function Buy({ item, wanted, initialStart, close, done }: { item: Item; wanted: number; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
+export function TermPicker({ value, onChange, dailyUsd, rate, next }: {
+  value: Term; onChange: (days: Term) => void; dailyUsd: number; rate: number; next?: boolean;
+}) {
+  const { t } = useLocaleText();
+  return (
+    <fieldset className="min-w-0">
+      <legend className={cn(label, "mb-2")}>{t(next ? "shareMarket.term.pickNext" : "shareMarket.term.pick")}</legend>
+      <div className="flex flex-wrap gap-2">
+        {([7, PERIOD] as const).map((days) => (
+          <button type="button" key={days} className={cn(choice, value === days ? chosen : other)}
+            aria-pressed={value === days} onClick={() => onChange(days)}>
+            {t("shareMarket.term.price", { days, amount: money(cost(dailyUsd, rate, days)) })}
+          </button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+export function Buy({ item, wanted, initialStart, initialDays, close, done }: { item: Item; wanted: number; initialDays?: Term; initialStart?: "now" | "next"; close: () => void; done: (id: string) => void }) {
   const { t } = useLocaleText();
   const w = useWords();
   const clock = useClock();
   const now = useNow();
   const options = choices(item);
   const [amount, setAmount] = React.useState(() => nearest(options, wanted) ?? wanted);
+  const [days, setDays] = React.useState<Term>(item.allowSevenDays && initialDays === 7 ? 7 : PERIOD);
   const left = nextReset(now) - now;
   const [today, setToday] = React.useState(initialStart ? initialStart === "now" : left > 6 * HOUR);
-  const { quote, error, again } = useQuote(options.length ? "quotes" : null, { offerId: item.id, dailyUsd: amount, start: today ? "now" : "next" });
+  const start = today ? "now" : "next";
+  const { quote, error, again } = useQuote(options.length ? "quotes" : null, { offerId: item.id, dailyUsd: amount, days, start });
+  React.useEffect(() => {
+    replaceCurrentSearch((query) => {
+      query.delete("days");
+      query.delete("whole");
+      offerParams(item, amount, days).forEach((value, key) => query.set(key, value));
+      query.set("buy", item.id);
+      query.set("start", start);
+    });
+  }, [item, amount, days, start]);
   const pay = usePayment(quote, again);
   const task = useTask();
   const [ordered, setOrdered] = React.useState("");
   // The same order retried after a lost answer must not become a second one.
   const requestKey = React.useRef({ quote: "", key: "" });
-  const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli);
+  const total = quote ? BigInt(quote.amountUnits) : cost(amount, item.rateMilli, days);
   const rate = quote?.rateMilli ?? item.rateMilli;
   const offered = { ...item, ...quote?.service };
   const name = planName(offered);
   const title = item.whole ? w(`整租 ${name}`, `Rent the whole ${name}`) : w(`购买 ${name}`, `Buy ${name}`);
   const { session } = useAuth();
   const offerPath = `/share-market/?view=catalog&buy=${encodeURIComponent(item.id)}&`;
-  const returnPath = `${offerPath}dailyUsd=${amount}&start=${today ? "now" : "next"}`;
+  const returnPath = `${offerPath}dailyUsd=${amount}&start=${start}${days === 7 ? "&days=7" : ""}`;
   const errandLabel = item.whole
     ? w(`整租 ${name}`, `Whole ${name}`)
     : w(`${name} 每天 $${amount}`, `${name}, $${amount}/day`);
@@ -156,7 +190,7 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
     });
   const starts: [boolean, string, string][] = [
     [true, w("现在开始", "Start now"), w(`今天算第 1 天，还能用 ${duration(left, w)}`, `Today is day 1, ${duration(left, w)} left`)],
-    [false, w("下次重置时开始", "Start at the next reset"), w(`${clock.at(nextReset(now))} 起，满 30 个整天`, `From ${clock.at(nextReset(now))}, 30 full days`)],
+    [false, w("下次重置时开始", "Start at the next reset"), t("shareMarket.term.start", { time: clock.at(nextReset(now)), days })],
   ];
   return (
     <Dialog
@@ -202,6 +236,12 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
           <Block total={item.totalDailyUsd} sold={item.soldParts} mine={amount} />
         </div>
       )}
+      {item.allowSevenDays && (
+        <div className="flex min-w-0 flex-wrap items-end justify-between gap-2">
+          <TermPicker value={days} onChange={setDays} dailyUsd={amount} rate={rate} />
+          <ShareButton quiet {...offerShare({ ...offered, rateMilli: rate }, amount, w, days)} />
+        </div>
+      )}
       <fieldset className="grid gap-2">
         <legend className={cn(label, "mb-2")}>{w("什么时候开始", "When to start")}</legend>
         <div className="grid gap-2 sm:grid-cols-2">
@@ -218,8 +258,8 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
         <Facts
           rows={[
             [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} · ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
-            [w("天数", "Days"), "× " + PERIOD],
-            [<span key="t" className="font-semibold text-slate-900">{w("一次付清", "Pay once")}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
+            [w("天数", "Days"), "× " + days],
+            [<span key="t" className="font-semibold text-slate-900">{t("shareMarket.term.pay", { days })}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
           ]}
         />
         <Balance quote={quote} amount={total} />
@@ -235,7 +275,8 @@ export function Buy({ item, wanted, initialStart, close, done }: { item: Item; w
         ] : [
           w("用不了的时间，按没用完的额度自动退款，每天结算。", "Downtime is refunded automatically for the quota you did not use, day by day."),
           w("连续 48 小时，或 7 天内累计 48 小时用不了，可以退掉剩余天数。", "After 48 hours of downtime, in a row or within 7 days, you can leave and get the remaining days back."),
-          t("shareMarket.change.terms"),
+          item.allowSevenDays ? t("shareMarket.term.auto", { days, other: days === 7 ? PERIOD : 7 }) : t("shareMarket.term.fixed", { days }),
+          t("shareMarket.term.rate"),
         ])}
       </Points>
       {task.error || error ? <Alert status="danger">{task.error || error}</Alert> : null}

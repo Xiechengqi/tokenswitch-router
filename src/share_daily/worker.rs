@@ -69,25 +69,31 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
         Job::Content => ids(
             c,
             "SELECT DISTINCT share_id FROM share_daily_subscriptions
-             WHERE kind='paid' AND status='active' AND period_first_day+30>?1",
+             WHERE kind='paid' AND status='active' AND period_first_day+period_days>?1",
             day_of(ts),
         ),
         Job::Price => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND renewal_rate_milli IS NULL
-             AND period_first_day+30<=?1 LIMIT 500",
+            "SELECT s.id FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
+             WHERE s.kind='paid' AND s.status='active' AND s.period_first_day+s.period_days<=?1
+             AND s.seller_declined=0 AND o.status!='closed' AND coalesce(s.next_daily_usd,s.current_daily_usd)>0
+             AND (s.renewal_rate_milli IS NULL OR (s.next_period_days=7 AND o.allow_seven_days=0
+               AND NOT EXISTS (SELECT 1 FROM market_notification_outbox m WHERE m.recipient_user_id=s.buyer_user_id
+                 AND m.event_kind='share_daily_renewal' AND m.object_id=s.id
+                 AND m.payload_json->>'periodSeq'=s.period_seq AND m.payload_json->>'termChanged'=1)))
+             LIMIT 500",
             day_of(ts + renewal::LOCK_MS),
         ),
         Job::Short => renewal_plan::short_buyers(c, ts),
         Job::Turn => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND period_first_day+30<=?1
-             ORDER BY period_first_day,id LIMIT 500",
+            "SELECT id FROM share_daily_subscriptions WHERE kind='paid' AND status='active' AND period_first_day+period_days<=?1
+             ORDER BY period_first_day+period_days,id LIMIT 500",
             day_of(ts),
         ),
         Job::Resume => ids(
             c,
-            "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 ORDER BY period_first_day,id LIMIT 500",
+            "SELECT id FROM share_daily_subscriptions WHERE status='renewing' AND ?1>0 ORDER BY period_first_day+period_days,id LIMIT 500",
             ts,
         ),
         Job::Outage => outage_notices::due(c, ts, None),

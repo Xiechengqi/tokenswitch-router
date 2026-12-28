@@ -172,6 +172,7 @@ struct QuoteInput {
     offer_id: String,
     daily_usd: i64,
     start: Option<Start>,
+    days: Option<i64>,
 }
 
 async fn quote(
@@ -187,6 +188,7 @@ async fn quote(
             &who,
             &input.offer_id,
             input.daily_usd,
+            input.days.unwrap_or(PERIOD_DAYS),
             matches!(input.start, Some(Start::Next)),
             now(),
         )
@@ -319,15 +321,31 @@ async fn expansion_quote(
     Ok(Json(json!(quote)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpansionOrder {
+    quote_id: String,
+    request_key: String,
+    next_period_days: Option<i64>,
+}
+
 async fn expand(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(input): Json<Order>,
+    Json(input): Json<ExpansionOrder>,
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| {
-        orders::expand(c, &who, &id, &input.quote_id, &input.request_key, now())
+        orders::expand(
+            c,
+            &who,
+            &id,
+            &input.quote_id,
+            &input.request_key,
+            input.next_period_days,
+            now(),
+        )
     })
     .await?;
     subscription(&state, &id).await
@@ -337,6 +355,7 @@ async fn expand(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NextInput {
     daily_usd: i64,
+    days: Option<i64>,
     revision: i64,
 }
 
@@ -377,7 +396,15 @@ async fn next(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| {
-        orders::set_next(c, &who, &id, input.daily_usd, input.revision, now())
+        orders::set_next(
+            c,
+            &who,
+            &id,
+            input.daily_usd,
+            input.days,
+            input.revision,
+            now(),
+        )
     })
     .await?;
     subscription(&state, &id).await
@@ -386,6 +413,8 @@ async fn next(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfirmInput {
+    days: Option<i64>,
+    revision: Option<i64>,
     rate_milli: i64,
     #[serde(default)]
     changes: Vec<content::Change>,
@@ -399,7 +428,15 @@ async fn confirm(
 ) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
     write(&state, |c| {
-        orders::confirm_renewal(c, &who, &id, input.rate_milli, &input.changes, now())
+        orders::confirm_renewal(
+            c,
+            &who,
+            &id,
+            input.rate_milli,
+            &input.changes,
+            input.days.zip(input.revision),
+            now(),
+        )
     })
     .await?;
     subscription(&state, &id).await
@@ -418,6 +455,7 @@ async fn exit(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SwitchInput {
+    days: Option<i64>,
     offer_id: String,
     daily_usd: i64,
 }
@@ -436,6 +474,7 @@ async fn switch_quote(
         &id,
         &input.offer_id,
         input.daily_usd,
+        input.days,
         now(),
     )?)))
 }

@@ -273,6 +273,7 @@ export function explain(reason: unknown, w: Words): string {
   switch (code) {
     case "DAILY_SALES_DISABLED":
       return w("销售还没有开启", "Sales are not open yet");
+    case "DAILY_PERIOD_INVALID":
     case "DAILY_QUOTE_STALE":
     case "DAILY_REVISION_CHANGED":
       return w("内容刚刚变了，请再看一眼后重试", "Something just changed. Check it and try again.");

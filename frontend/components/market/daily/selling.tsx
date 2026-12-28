@@ -57,6 +57,7 @@ export function TermsFields({
   children?: React.ReactNode;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
   return (
     <>
@@ -105,6 +106,12 @@ export function TermsFields({
         {children}
         {rate.rate !== null ? <Peers rate={rate.rate} peers={peers} /> : null}
       </div>
+      {terms.allowSevenDays !== undefined && (
+        <label className="flex h-9 w-fit cursor-pointer items-center gap-2.5 text-sm text-slate-800">
+          <input type="checkbox" className="size-4 accent-sky-700" checked={terms.allowSevenDays} onChange={(event) => change({ ...terms, allowSevenDays: event.target.checked })} />
+          {t("shareMarket.term.allow")}
+        </label>
+      )}
       <label className="flex min-h-9 w-fit cursor-pointer items-center gap-2.5 text-sm text-slate-800">
         <input type="checkbox" className="size-4 accent-sky-700" checked={terms.trialEnabled} onChange={(event) => change({ ...terms, trialEnabled: event.target.checked })} />
         {w(`允许每人免费试用一次（$${policy.trialUsdMicros / 1_000_000}，${policy.trialHours} 小时）`, `One free trial per buyer ($${policy.trialUsdMicros / 1_000_000}, ${policy.trialHours} hours)`)}
@@ -238,7 +245,7 @@ function Create({ shares, policy, shop, focus, cancel, done }: { shares: Candida
   const sellable = shares.filter((share) => !blocked(share));
   const [chosenShare, choose] = React.useState(() => shares.find((share) => share.shareId === focus)?.shareId ?? sellable[0]?.shareId ?? shares[0].shareId);
   const share = shares.find((candidate) => candidate.shareId === chosenShare) ?? shares[0];
-  const [terms, setTerms] = React.useState({ totalDailyUsd: 300, minDailyUsd: Math.max(15, policy.minDailyUsd), trialEnabled: true });
+  const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: true, totalDailyUsd: 300, minDailyUsd: Math.max(15, policy.minDailyUsd), trialEnabled: true });
   const rate = useRate(50);
   const price = usePrice(null);
   const set = whole ? price.rate : rate.rate;
@@ -457,6 +464,7 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
                   : offer.whole && offer.buyers ? <Tag tone="ok">{w("已整租出去", "Rented")}</Tag> : <Tag tone="ok">{offer.whole ? w("整租待租", "For rent") : w("在售", "On sale")}</Tag>
           }
         >
+          {!offer.whole && !offer.allowSevenDays && <Tag tone="idle">{t("shareMarket.term.onlyMonth")}</Tag>}
           {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${amount ?? offer.minDailyUsd}/天`, `from $${amount ?? offer.minDailyUsd} a day`)}</>}
           {offer.uptimeMilli === null ? null : ` · ${w("近 7 天可用", "7-day uptime")} ${percent(offer.uptimeMilli)}`}
         </Who>
@@ -621,7 +629,7 @@ function SelfUse({ s }: { s: Subscription }) {
 function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
-  const [terms, setTerms] = React.useState({ totalDailyUsd: offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
+  const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: offer.allowSevenDays, totalDailyUsd: offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
   const rate = useRate(initial.rateMilli ?? offer.rateMilli);
   const price = usePrice(initial.rateMilli ?? offer.rateMilli);
   const set = offer.whole ? price.rate : rate.rate;
@@ -657,8 +665,8 @@ function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: O
       <p className={sub}>
         {offer.whole
           ? w("新价格只影响新订单。现在的租客本期不变，下期按到期前 72 小时的价格续订；涨价要对方确认，不确认就到期结束。", "The new price applies to new orders. The present renter keeps this period and renews at the price that stands 72 hours before it ends; a rise needs their consent.")
-          : w("新条件只影响新订单。已有买家本期不变，下期按到期前 72 小时的价格续订；涨价要买家确认，不确认就到期结束。", "New terms apply to new orders. Existing buyers keep this period and renew at the price that stands 72 hours before it ends; a rise needs their consent.")}
-        {!offer.whole && terms.totalDailyUsd < offer.soldDailyUsd ? w(` 已售 $${offer.soldDailyUsd}/天，高于新的总额，已有买家不受影响，只是不再接新订单。`, ` $${offer.soldDailyUsd} a day is already sold; those buyers keep it.`) : ""}
+          : t("shareMarket.term.seller")}
+        {!offer.whole && terms.totalDailyUsd < offer.soldDailyUsd ? w(`已售 $${offer.soldDailyUsd}/天，高于新的总额，已有买家不受影响，只是不再接新订单。`, ` $${offer.soldDailyUsd} a day is already sold; those buyers keep it.`) : ""}
       </p>
       {task.error ? <Alert status="danger">{task.error}</Alert> : null}
     </Dialog>

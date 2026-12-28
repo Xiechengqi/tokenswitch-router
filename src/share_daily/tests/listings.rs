@@ -200,7 +200,16 @@ fn compares_take_home_on_the_unsold_block_and_only_unlocked_renewals() {
     for (who, daily, next) in [("ann", 100, 60), ("bob", 50, 0)] {
         let buyer = buyer(who);
         let sid = subscribed(&c, &buyer, &id, daily, T);
-        orders::set_next(&c, &buyer, &sid, next, sub(&c, &sid).unwrap().revision, T).unwrap();
+        orders::set_next(
+            &c,
+            &buyer,
+            &sid,
+            next,
+            None,
+            sub(&c, &sid).unwrap().revision,
+            T,
+        )
+        .unwrap();
     }
     let got = advice(&c, &id, AT);
     // $150 left at 4% for 30 days, and $60 renewing at 1% less. Both net of 10%.
@@ -230,6 +239,7 @@ fn whole_shares_compare_only_the_same_plan_and_only_while_vacant() {
         whole: true,
         total_daily_usd: 10,
         min_daily_usd: 10,
+        allow_seven_days: None,
         trial_enabled: false,
         rate_milli: 150,
     };

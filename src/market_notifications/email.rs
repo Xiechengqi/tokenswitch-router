@@ -885,6 +885,13 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             }
         }
     }
+    if matches!(
+        item.event_kind.as_str(),
+        "share_daily_started" | "share_daily_sold"
+    ) && let Some(days) = p["days"].as_i64()
+    {
+        rows.push(("Days paid", days.to_string()));
+    }
     if (item.event_kind.starts_with("share_quota_")
         || matches!(
             item.event_kind.as_str(),

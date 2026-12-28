@@ -7,9 +7,9 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Dialog } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
-import { Balance, TopUp, usePayment, useQuote } from "./checkout";
+import { Balance, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
 import { choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, useClock, useTask, useWords } from "./common";
-import { charge, cost, money, planName, shortDays, STEP, used, type Subscription } from "./model";
+import { charge, cost, money, planName, shortDays, STEP, used, type Subscription, type Term } from "./model";
 
 /** One control for three things: up grows now, down shrinks the next period,
  * zero ends it. The picture shows both periods before anything is confirmed. */
@@ -26,7 +26,10 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   const grows = value > current;
   const nextDaily = grows && s.nextDailyUsd < current ? s.nextDailyUsd : value;
   const short = shortDays(s.recentUsage, nextDaily);
-  const unchanged = value === s.nextDailyUsd;
+  const [term, setTerm] = React.useState<Term>();
+  const nextDays = s.allowSevenDays && nextDaily ? term ?? s.nextPeriodDays : s.nextPeriodDays;
+  const changeDays = nextDays !== s.nextPeriodDays ? nextDays : undefined;
+  const unchanged = value === s.nextDailyUsd && !changeDays;
   const { quote, error, again } = useQuote(grows ? `me/subscriptions/${s.id}/expansion-quotes` : null, { toDailyUsd: value });
   const pay = usePayment(quote, again);
   const requestKey = React.useRef({ quote: "", key: "" });
@@ -35,7 +38,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   const rate = s.renewal?.rateMilli ?? s.lockedRateMilli ?? 0;
   const growRate = s.expansion?.rateMilli ?? rate;
   const extra = quote ? BigInt(quote.amountUnits) : cost(value - current, growRate, days);
-  const next = money(cost(value, rate));
+  const next = t("shareMarket.term.next", { daily: nextDaily, days: nextDays, amount: money(cost(nextDaily, rate, nextDays)) });
   const title = w("调整额度", "Change the quota");
   const { session } = useAuth();
   const returnPath = `/share-market/?view=mine&daily=${encodeURIComponent(s.id)}&adjust=1`;
@@ -53,10 +56,10 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
         if (grows) {
           if (!quote) return;
           if (requestKey.current.quote !== quote.id) requestKey.current = { quote: quote.id, key: crypto.randomUUID() };
-          await daily(`me/subscriptions/${s.id}/expansions`, "POST", { quoteId: quote.id, requestKey: requestKey.current.key });
+          await daily(`me/subscriptions/${s.id}/expansions`, "POST", { quoteId: quote.id, requestKey: requestKey.current.key, nextPeriodDays: changeDays });
           pay.changed();
           if (session?.user?.id) clearBalanceErrand(session.user.id, returnPath);
-        } else await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd: value, revision: s.revision });
+        } else await daily(`me/subscriptions/${s.id}/next`, "PUT", { dailyUsd: value, days: changeDays, revision: s.revision });
       } catch (reason) {
         again();
         throw reason;
@@ -69,24 +72,16 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
       ? w(`支付 ${money(extra)} 并扩容`, `Pay ${money(extra)} and grow`)
       : value === 0
         ? w("到期后取消", "Cancel at the end")
-        : value === current
-          ? w("撤销下期改动", "Undo the change")
-          : w(`确认，下期改为 $${value}`, `Make the next period $${value}`);
+        : t("shareMarket.term.save");
   const [headline, text] = unchanged
-    ? [w("往上加，马上生效；往下减，下期生效", "More starts now; less starts with the next period"), w("减到 0 就是到期取消。", "Zero cancels at the end of the period.")]
+    ? [w("往上加，马上生效；往下减，下期生效", "More starts now. Less starts next period."), w("减到 0 就是到期取消。", "Zero cancels at the end of the period.")]
     : grows
-      ? [
-          w("马上生效", "It starts right away"),
-          w(
-            `今天的额度立刻变成 $${value}，已用的不清零。新增 $${value - current}/天 × ${days} 天，按 ${discountText(growRate, w)} 补 ${money(extra)}。${s.nextDailyUsd < current ? "下期仍按你之前改的来。" : `下期起 30 天 ${next}。`}`,
-            `Today's quota becomes $${value}. Usage so far still counts. The extra $${value - current}/day × ${days} days costs ${money(extra)} (${discountText(growRate, w)}). ${s.nextDailyUsd < current ? "The next period stays as you planned it." : `The next 30 days cost ${next}.`}`,
-          ),
-        ]
+      ? [w("马上生效", "It starts right away"), t("shareMarket.term.grow", {
+          daily: value, extra: value - current, days, rate: discountText(growRate, w), amount: money(extra),
+        })]
       : value === 0
         ? [w(`${clock.at(end)} 到期后结束`, `It ends ${clock.at(end)}`), w("在那之前照常使用，不再扣款。到期前随时可以改回来。", "It works as usual until then and nothing more is charged. You can change your mind until it ends.")]
-        : value === current
-          ? [w("恢复成现在的额度", "Back to today's quota"), w(`下期继续 $${value}/天，30 天 ${next}。`, `The next period stays at $${value} a day, ${next} for 30 days.`)]
-          : [w(`${clock.at(end)} 起生效`, `It starts ${clock.at(end)}`), w(`本期已经付过，仍然每天 $${current}。下期 $${value}/天，30 天 ${next}。`, `This period is paid and stays at $${current} a day. The next one is $${value} a day, ${next} for 30 days.`)];
+        : [w(`${clock.at(end)} 起生效`, `It starts ${clock.at(end)}`), null];
   const quick = [current, ...(room >= current && current ? [current * 2] : [])];
   return (
     <Dialog
@@ -123,6 +118,9 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
             : w("车主暂停了销售，现在只能缩小或取消。", "The seller has paused sales: you can only shrink or cancel.")}
         </p>
       </div>
+      {s.allowSevenDays && nextDaily > 0 && !s.renewal?.declined && (
+        <TermPicker next value={nextDays} onChange={setTerm} dailyUsd={nextDaily} rate={rate} />
+      )}
       {s.recentUsage && (
         <p className="text-sm leading-6 tabular-nums text-slate-700" aria-live="polite">
           {t("shareMarket.fit.peak", { days: s.recentUsage.days, peak: used(s.recentUsage.peakPicos).toFixed(2) })}{" "}
@@ -135,6 +133,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
       <div aria-live="polite" className="rounded-lg bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
         <strong className="block font-semibold text-slate-900">{headline}</strong>
         {text}
+        {nextDaily > 0 && !s.renewal?.declined && <p className="tabular-nums">{w("下期", "Next period")} · {next}</p>}
         {grows ? <div className="mt-2"><Balance quote={quote} amount={extra} /></div> : null}
       </div>
       <FixedModel model={quote?.service ? quote.service.fixedModel : s.fixedModel} />

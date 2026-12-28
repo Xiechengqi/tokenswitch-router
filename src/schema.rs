@@ -659,6 +659,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         211,
         include_str!("../schema/0211_market_claim_feedback.sql"),
     ),
+    (212, include_str!("../schema/0212_share_daily_periods.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1211,6 +1212,51 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_212_keeps_existing_daily_periods_and_payments() {
+        let c = memory_connection();
+        install_schema_through(&c, 211);
+        c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+            app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            VALUES('o','sh','i','p','p@example.org','codex','codex',300,30,50,'active',1,1);
+            INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+            provider_user_id,entitlement_id,status,current_daily_usd,period_first_day,period_seq,created_ms,updated_ms)
+            VALUES('s','paid','o','sh','i','b','b@example.org','p','e','active',30,100,1,1,1);
+            INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
+            rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,debit_journal_id,status,
+            applied_ms,created_ms,updated_ms)
+            VALUES('l','s','b','p',1,'base',30,50,100,30,388800000,1000,1,'k','j','active',1,1,1);").unwrap();
+        upgrade_schema_through(&c, 212);
+        let count = |sql| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM share_daily_offers WHERE allow_seven_days=1"),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM share_daily_subscriptions WHERE period_first_day+period_days=130 AND next_period_days=30"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM share_daily_lots WHERE days=30 AND amount_units=388800000 AND debit_journal_id='j'"
+            ),
+            1
+        );
+        assert!(
+            c.execute("UPDATE share_daily_subscriptions SET period_days=14", [])
+                .is_err()
+        );
+        assert!(
+            c.execute(
+                "UPDATE share_daily_subscriptions SET next_period_days=1",
+                []
+            )
+            .is_err()
+        );
     }
 
     #[test]

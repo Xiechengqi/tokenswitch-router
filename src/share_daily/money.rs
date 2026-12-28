@@ -2,7 +2,9 @@
 //! every comparison is exact, so nothing here can drift or round twice.
 
 pub(super) const DAY_MS: i64 = 86_400_000;
+/// Default purchase and the basis for monthly comparisons.
 pub(super) const PERIOD_DAYS: i64 = 30;
+pub(super) const WEEK_DAYS: i64 = 7;
 /// The seller may fill the block in steps of this many dollars.
 pub(super) const STEP_USD: i64 = 5;
 /// $1 is 8,640,000 units; a rate is thousandths, so one dollar of daily quota
@@ -22,7 +24,7 @@ pub(super) fn day_fee(daily_usd: i64, rate_milli: i64) -> i64 {
     daily_usd * rate_milli * UNITS_PER_USD_MILLI
 }
 
-/// Thirty days of quota units as whole cents, rounded to the nearest cent.
+/// Convert a quota total to whole cents for display, rounded to the nearest cent.
 pub(crate) fn monthly_units_to_cents(units: i64) -> i64 {
     (units * 100 + 4_320_000) / 8_640_000
 }

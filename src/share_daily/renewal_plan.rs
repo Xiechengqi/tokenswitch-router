@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Due {
     pub sub: Sub,
+    subdomain: Option<String>,
     pub at: i64,
     pub amount: i64,
     pub cumulative: i64,
@@ -40,9 +41,9 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub fn daily_target(&self, index: usize) -> (&str, &str) {
-        let s = &self.daily[index].sub;
-        (&s.id, &s.share)
+    pub fn daily_target(&self, index: usize) -> (&str, Option<&str>) {
+        let d = &self.daily[index];
+        (&d.sub.id, d.subdomain.as_deref())
     }
 
     pub(super) fn get(&self, id: &str) -> Option<&Due> {
@@ -136,28 +137,30 @@ pub(crate) fn plan(
     let subs = rows(
         c,
         &format!(
-            "SELECT {SUB} FROM share_daily_subscriptions WHERE buyer_user_id=?1 AND kind='paid'
-         AND status IN ('active','renewing') AND period_first_day<=?2
-         ORDER BY period_first_day,id"
+            "SELECT d.*,h.subdomain,o.* FROM
+             (SELECT {SUB} FROM share_daily_subscriptions WHERE buyer_user_id=?1 AND kind='paid'
+              AND status IN ('active','renewing') AND period_first_day+period_days<=?2) d
+             JOIN (SELECT {OFFER} FROM share_daily_offers) o ON o.id=d.offer_id
+             LEFT JOIN shares h ON h.share_id=d.share_id
+             ORDER BY d.period_first_day+d.period_days,d.id"
         ),
-        params![buyer, day_of(through) - PERIOD_DAYS],
-        sub_row,
+        params![buyer, day_of(through)],
+        |r| Ok((sub_row(r)?, r.get(34)?, offer_at(r, 35)?)),
     )?;
     let mut daily = Vec::new();
     let mut waiting = committed;
     let mut unconfirmed = None;
-    for s in subs {
+    for (s, subdomain, o) in subs {
         let at = renewal::end_ms(&s);
         if s.status == "active" && at <= ts {
             continue;
         }
-        let o = offer(c, &s.offer)?;
         let confirm = match renewal::refusal(c, &s, &o, ts)? {
             Some("price_not_confirmed" | "content_not_confirmed") if preview == Some(&s.id) => true,
             Some(_) => continue,
             None => false,
         };
-        let amount = day_fee(s.next(), s.renewal_rate.unwrap_or(o.rate)) * PERIOD_DAYS;
+        let amount = s.renewal_amount(&o);
         if s.status == "renewing" {
             if renewal::waiting_reason(c, &s)?.as_deref() != Some("balance")
                 || open_lot(c, &s.id)?.is_some()
@@ -169,28 +172,51 @@ pub(crate) fn plan(
             if confirm {
                 unconfirmed = Some(daily.len());
             }
-            charges.push(Charge {
-                source: Source::Daily(daily.len()),
-                at: instant(at)?,
-                amount,
-                remaining: 0,
-            });
+            // Reuse the subscription and its locked quote for the projection.
+            // Only the first debit is actionable on the subscription card.
+            let mut when = at;
+            loop {
+                charges.push(Charge {
+                    source: Source::Daily(daily.len()),
+                    at: instant(when)?,
+                    amount,
+                    remaining: 0,
+                });
+                if confirm || s.next_days != WEEK_DAYS {
+                    break;
+                }
+                when += s.next_days * DAY_MS;
+                if when > through {
+                    break;
+                }
+            }
         }
         daily.push(Due {
             sub: s,
+            subdomain,
             at,
             amount,
             cumulative: waiting,
             available,
         });
     }
-    // Stable sort preserves both tie breaks, including daily subscription ID.
-    charges.sort_by_key(|d| d.at);
+    // A repeated charge can coincide with another subscription's first one.
+    // Preserve monthly funding priority and order daily ties by subscription.
+    charges.sort_by(|a, b| {
+        a.at.cmp(&b.at).then_with(|| match (&a.source, &b.source) {
+            (Source::Daily(i), Source::Daily(j)) => daily[*i].sub.id.cmp(&daily[*j].sub.id),
+            (Source::Daily(_), _) => std::cmp::Ordering::Greater,
+            (_, Source::Daily(_)) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Equal,
+        })
+    });
     let mut needed = committed;
     for d in &mut charges {
         let total = add(needed, d.amount)?;
         if let Source::Daily(i) = d.source {
-            daily[i].cumulative = total;
+            if daily[i].at == d.at.timestamp_millis() {
+                daily[i].cumulative = total;
+            }
             // A price preview must not consume another subscription's funds.
             if Some(i) == unconfirmed {
                 continue;
@@ -212,8 +238,7 @@ pub(crate) fn plan(
 
 const SHORT: &str = "share_daily_renewal_short";
 
-/// Every period ends at UTC midnight. Exactly one indexed start day falls
-/// in (now, now + 24h]. A batch key contains each |subscription:period|.
+/// Every period ends at UTC midnight. A batch key contains each |subscription:period|.
 pub(super) fn short_buyers(c: &Connection, ts: i64) -> Result<Vec<String>> {
     use crate::market_reconcile::{ensure_finance_scopes_safe_tx, is_finance_hold};
     if let Err(error) = ensure_finance_scopes_safe_tx(c, &[]) {
@@ -227,14 +252,15 @@ pub(super) fn short_buyers(c: &Connection, ts: i64) -> Result<Vec<String>> {
         c,
         "SELECT DISTINCT s.buyer_user_id FROM share_daily_subscriptions s
          JOIN share_daily_offers o ON o.id=s.offer_id
-         WHERE s.status='active' AND s.period_first_day=?1 AND s.kind='paid'
+         WHERE s.status='active' AND s.period_first_day+s.period_days=?1 AND s.kind='paid'
            AND COALESCE(s.next_daily_usd,s.current_daily_usd)>0 AND s.seller_declined=0
            AND o.status!='closed' AND s.renewal_rate_milli IS NOT NULL
+           AND (o.allow_seven_days=1 OR s.next_period_days!=7)
            AND (s.renewal_confirmed=1 OR s.renewal_rate_milli<=s.locked_rate_milli)
            AND NOT EXISTS (SELECT 1 FROM market_notification_outbox m
                WHERE m.recipient_user_id=s.buyer_user_id AND m.event_kind=?2
                  AND instr(m.dedupe_key,'|'||s.id||':'||s.period_seq||'|')>0)",
-        params![day_of(ts) + 1 - PERIOD_DAYS, SHORT],
+        params![day_of(ts) + 1, SHORT],
         |r| r.get(0),
     )
 }
@@ -334,7 +360,12 @@ pub(crate) fn current_tx(
             changes
                 .iter()
                 .any(|d| !current.visible(d, p["observedMs"].as_i64().unwrap_or(ts)))
-                || (p["confirm"] == true && s.confirmed && !current.needs_consent(&s))
+                || (p["confirm"] == true
+                    && s.confirmed
+                    && p["termChanged"] != true
+                    && !current.needs_consent(&s))
+                || (p["termChanged"] == true)
+                    != (s.next_days != s.renewal_days(&offer(c, &s.offer)?))
                 || (p["changes"] != json!(changes)
                     && !(p["changes"].is_null() && changes.is_empty()))
         })

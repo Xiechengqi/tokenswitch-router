@@ -1,19 +1,19 @@
 import { priceBadge } from "../token/pricing";
-import { cost, missingQuota, money, planName, WHOLE, type Item, type Pool, type Words } from "./model";
+import { cost, missingQuota, money, PERIOD, planName, WHOLE, type Term, type Item, type Pool, type Words } from "./model";
 import { offerParams, poolParams } from "./route";
 
 export const discountText = (rate: number, w: Words) => priceBadge(rate * 1000, w);
 
 type Listing = Pick<Item, "id" | "whole" | "rateMilli" | "subscriptionLevel" | "providerIdentity" | "providerType">;
 
-export function offerShare(item: Listing, amount: number, w: Words) {
+export function offerShare(item: Listing, amount: number, w: Words, days: Term = PERIOD) {
   const name = planName(item).replace(/\s+/g, " ");
-  const price = money(cost(item.whole ? WHOLE : amount, item.rateMilli));
+  const price = money(cost(item.whole ? WHOLE : amount, item.rateMilli, item.whole ? PERIOD : days));
   const discount = discountText(item.rateMilli, w);
   const text = item.whole
     ? w(`${name} 整租，30 天 ${price}`, `${name}, whole Share for 30 days: ${price}`)
-    : w(`${name}，每天 $${amount} 额度，30 天 ${price}（${discount}）`, `${name}, $${amount} a day for 30 days: ${price} (${discount})`);
-  return { text, href: "/share-market/?" + offerParams(item, amount) };
+    : w(`${name}，每天 $${amount} 额度，${days} 天 ${price}（${discount}）`, `${name}, $${amount} a day for ${days} days: ${price} (${discount})`);
+  return { text, href: "/share-market/?" + offerParams(item, amount, days) };
 }
 
 export function poolShare(pool: Pool, amount: number, deadline: string, w: Words) {

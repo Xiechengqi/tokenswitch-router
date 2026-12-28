@@ -7,6 +7,7 @@ export const DAY = 86_400_000;
 export const HOUR = 3_600_000;
 export const STEP = 5;
 export const PERIOD = 30;
+export type Term = 7 | typeof PERIOD;
 /** A whole Share is stored as one part of this size, so every rule about money
  * holds for it as well. Nobody ever sees the figure. */
 export const WHOLE = 10;
@@ -40,6 +41,7 @@ export type Offered = {
 };
 /** One row of the shop. */
 export type Item = Offered & {
+  allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   id: string;
   totalDailyUsd: number;
@@ -117,6 +119,9 @@ export type Subscription = Offered & {
   latestClaim?: Claim | null;
   id: string;
   periodSeq: number;
+  periodDays: Term;
+  nextPeriodDays: Term;
+  allowSevenDays: boolean;
   recentUsage?: RecentUsage | null;
   fit?: QuotaFit | null;
   overflow?: Overflow | null;
@@ -147,6 +152,7 @@ export type Subscription = Offered & {
     priced: boolean;
     amountUnits: string;
     needsConfirmation: boolean;
+    termChanged: boolean;
     confirmed: boolean;
     declined: boolean;
     deadlineMs: number | null;
@@ -210,7 +216,7 @@ export type Detail = Subscription & {
   outages: { startedMs: number; endedMs: number | null; reason: string }[];
   claims: Claim[];
 };
-export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; whole: boolean };
+export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; allowSevenDays?: boolean; whole: boolean };
 export type ListingReason =
   | { kind: "unsteady"; uptimeMilli: number }
   | { kind: "price"; cheapestRateMilli: number; monthlyGainUnits: string; renewalLossUnits: string; renewingBuyers: number; worth: boolean }

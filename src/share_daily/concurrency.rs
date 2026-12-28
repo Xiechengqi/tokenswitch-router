@@ -61,15 +61,14 @@ pub(crate) static REVOKED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch:
 
 pub(crate) fn remaining(c: &Connection, entitlement: &str, ts: i64) -> Result<Option<u64>> {
     let end = c.query_row(
-        "SELECT period_first_day FROM share_daily_subscriptions
-         WHERE entitlement_id=?1 AND status='active' AND kind='paid' AND whole=0 AND current_daily_usd>0",
-        params![entitlement], |r| r.get::<_, Option<i64>>(0),
+        "SELECT period_first_day+period_days FROM share_daily_subscriptions
+         WHERE entitlement_id=?1 AND period_first_day<=?2 AND status='active' AND kind='paid' AND whole=0 AND current_daily_usd>0",
+        params![entitlement, day_of(ts)], |r| r.get::<_, Option<i64>>(0),
     ).optional()?.flatten();
     Ok(end
-        .filter(|first| *first <= day_of(ts))
         // Active past its end: the worker renews or closes it within seconds.
         // Ask again until it has, as a running grant still serves requests.
-        .map(|first| ((first + PERIOD_DAYS) * DAY_MS - ts).max(1000) as u64))
+        .map(|end| (end * DAY_MS - ts).max(1000) as u64))
 }
 
 pub(super) fn minimum(share: Option<i64>, cap: Option<i64>, daily: i64, sold: i64) -> Option<i64> {

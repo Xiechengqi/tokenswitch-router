@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Button } from "@heroui/react";
 import { ArrowRight, ChevronDown, Minus, Plus } from "lucide-react";
 import { choice, chosen, other, Tag } from "@/components/market/daily/common";
@@ -164,6 +165,7 @@ function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: n
 }
 
 export function MarketGuide() {
+  const { t } = useLocaleText();
   const w = useWords();
   const { data: guide, settled } = useMarketGuide();
   const [collapsed, setCollapsed] = React.useState(false);
@@ -231,7 +233,7 @@ export function MarketGuide() {
       href: "/share-market/",
       sell: w("按天卖额度", "Sell daily quota"),
       usage: w("每天都用 AI 写代码", "You code with AI every day"),
-      description: w("每天固定额度，按 30 天付。", "A fixed daily quota, prepaid for 30 days."),
+      description: t("shareMarket.term.guide"),
       market: w("Share 市场", "Share Market"),
       stat: shareStat(guide, w),
     },

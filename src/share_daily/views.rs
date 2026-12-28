@@ -210,6 +210,7 @@ pub(crate) fn catalog(
             "availableDailyUsd": left,
             "soldParts": parts,
             "whole": o.whole,
+            "allowSevenDays": o.allow_seven_days,
             // The provider's limits are all there is, so the buyer sees them.
             "capacity": if o.whole { usage::capacity(c, &o.share, ts)? } else { Value::Null },
             "privateDays": if o.whole { whole::record(c, &o.seller, ts)? } else { 0 },
@@ -306,6 +307,9 @@ fn summary(
         "lockedRateMilli": s.locked_rate,
         "parallelLimit": parallel,
         "periodSeq": s.seq,
+        "periodDays": s.days,
+        "nextPeriodDays": s.renewal_days(&o),
+        "allowSevenDays": s.allows_week(&o),
         "periodStartMs": s.first_day.map(|day| day * DAY_MS),
         "periodEndMs": s.period_end().map(|day| day * DAY_MS),
         "resetsAtMs": (today + 1) * DAY_MS,
@@ -316,9 +320,10 @@ fn summary(
         "renewal": (!s.trial).then(|| json!({
             "rateMilli": rate,
             "priced": s.renewal_rate.is_some(),
-            "amountUnits": units(day_fee(s.next(), rate) * PERIOD_DAYS),
-            "needsConfirmation": !content.pending() && s.renewal_rate.is_some_and(|rate| (rate > s.locked_rate.unwrap_or(rate) && !s.confirmed) || content.needs_consent(s)),
-            "confirmed": s.confirmed && !content.needs_consent(s),
+            "amountUnits": units(s.renewal_amount(&o)),
+            "termChanged": s.renewal_days(&o) != s.next_days,
+            "needsConfirmation": !content.pending() && s.renewal_rate.is_some() && (s.needs_confirmation(&o) || content.needs_consent(s)),
+            "confirmed": s.confirmed && !s.needs_confirmation(&o) && !content.needs_consent(s),
             "declined": s.declined || o.status == "closed",
             "deadlineMs": s.deadline,
         })),
@@ -589,17 +594,17 @@ pub(crate) fn client_share_use(c: &Connection, installation: &str) -> Result<Opt
         c,
         "WITH live AS (SELECT * FROM online_client_share_buyers WHERE installation_id=?1)
          SELECT b.share_id,coalesce(s.subdomain,b.share_id),count(DISTINCT b.buyer_id),
-                max(coalesce(d.period_first_day+?2,(
+                max(coalesce(d.period_first_day+d.period_days,(
                     SELECT max(first_day+days) FROM share_daily_lots
                     WHERE subscription_id=d.id AND kind='base' AND status IN ('scheduled','pending')
-                )))*?3, max(d.trial_ends_ms), coalesce(max(o.status!='closed' AND (d.kind='trial'
+                )))*?2, max(d.trial_ends_ms), coalesce(max(o.status!='closed' AND (d.kind='trial'
                     OR (coalesce(d.next_daily_usd,1)>0 AND d.seller_declined=0))),0),
                 (SELECT count(DISTINCT buyer_id) FROM live)
          FROM live b LEFT JOIN shares s ON s.share_id=b.share_id
          LEFT JOIN share_daily_subscriptions d ON d.id=b.daily_id
          LEFT JOIN share_daily_offers o ON o.id=d.offer_id
          GROUP BY b.share_id ORDER BY 2,1",
-        params![installation, PERIOD_DAYS, DAY_MS],
+        params![installation, DAY_MS],
         |r| {
             let paid: Option<i64> = r.get(3)?;
             let trial: Option<i64> = r.get(4)?;
@@ -783,6 +788,7 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value
         "status": o.status,
         "revision": o.revision,
         "whole": o.whole,
+        "allowSevenDays": o.allow_seven_days,
         "privateDays": whole::record(c, &o.seller, ts)?,
         "totalDailyUsd": o.total,
         "minDailyUsd": o.min,

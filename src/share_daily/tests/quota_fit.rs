@@ -62,6 +62,7 @@ fn exact_peak_and_both_minimums_constrain_a_submittable_next_period() {
         &buyer("ann"),
         &id,
         20,
+        None,
         s["revision"].as_i64().unwrap(),
         T + 7 * DAY_MS,
     )
@@ -87,7 +88,7 @@ fn historical_quota_and_overflow_veto_even_after_growing_or_revoking_the_key() {
     alive(&c, at);
     let who = buyer("ann");
     let quote = orders::expansion_quote(&c, &who, &id, 60, at).unwrap();
-    orders::expand(&c, &who, &id, &quote.id, "expand-for-fit", at).unwrap();
+    orders::expand(&c, &who, &id, &quote.id, "expand-for-fit", None, at).unwrap();
     client(&c, true, at);
     assert_eq!(card(&c, 7)["currentDailyUsd"], 60);
     assert!(card(&c, 7)["fit"].is_null());
@@ -165,7 +166,7 @@ fn the_one_price_notice_freezes_the_card_fit_and_retires_it_after_a_change() {
     assert!(renewal_plan::current_tx(&c, "ann", kind, &p, at).unwrap());
     for daily in [15, 0] {
         let revision = sub(&c, &id).unwrap().revision;
-        orders::set_next(&c, &buyer("ann"), &id, daily, revision, at + 2).unwrap();
+        orders::set_next(&c, &buyer("ann"), &id, daily, None, revision, at + 2).unwrap();
         assert!(!renewal_plan::current_tx(&c, "ann", kind, &p, at + 3).unwrap());
         let mut feed = p.clone();
         renewal_plan::filter_fit_tx(&c, "ann", &mut feed).unwrap();

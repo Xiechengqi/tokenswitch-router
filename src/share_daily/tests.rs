@@ -9,6 +9,7 @@ mod content_changes;
 mod day_usage;
 mod interruptions;
 mod listings;
+mod periods;
 mod plan_advice;
 mod quota_fit;
 mod renewals;
@@ -22,6 +23,7 @@ const TERMS: offers::Terms = offers::Terms {
     total_daily_usd: 300,
     min_daily_usd: 30,
     rate_milli: 50,
+    allow_seven_days: None,
     trial_enabled: true,
     whole: false,
 };
@@ -263,7 +265,9 @@ fn client(c: &Connection, applied: bool, ts: i64) -> Vec<String> {
 
 fn buy(c: &Connection, who: &Buyer, offer: &str, daily: i64, ts: i64) -> Result<String> {
     alive(c, ts);
-    let quote = atomic(c, |c| orders::quote(c, who, offer, daily, false, ts))?;
+    let quote = atomic(c, |c| {
+        orders::quote(c, who, offer, daily, PERIOD_DAYS, false, ts)
+    })?;
     let key = Uuid::new_v4().to_string();
     atomic(c, |c| orders::purchase(c, who, &quote.id, &key, ts))
 }
@@ -493,7 +497,7 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     assert!(!get(midnight).unwrap().exhausted);
     assert!(grant.verify(&c, midnight).is_err());
     let quote = orders::expansion_quote(&c, &who, &id, 60, T).unwrap();
-    orders::expand(&c, &who, &id, &quote.id, "key-grow-overflow", T).unwrap();
+    orders::expand(&c, &who, &id, &quote.id, "key-grow-overflow", None, T).unwrap();
     client(&c, true, T);
     assert!(!get(T).unwrap().exhausted);
     assert!(grant.verify(&c, T).is_err());
@@ -573,7 +577,7 @@ fn quota_warnings_are_once_per_day_and_quota_amount() {
 
     // After an expansion the same day has a new quota in its dedupe key.
     let quote = orders::expansion_quote(&c, &ann, &id, 60, T).unwrap();
-    orders::expand(&c, &ann, &id, &quote.id, "key-grow-notice", T).unwrap();
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-notice", None, T).unwrap();
     assert_eq!(client(&c, true, T), ["upsert 60000000"]);
     snapshot(&c, &id, quota, T, 7);
     assert_eq!(note_count(&c, "ann", "share_daily_quota_low"), 1);
@@ -641,7 +645,7 @@ fn a_month_is_held_taken_on_confirmation_and_paid_out_day_by_day() {
     sound(&c);
     // Cancelled at once: the paid period still runs to its end.
     let s = sub(&c, &id).unwrap();
-    orders::set_next(&c, &ann, &id, 0, s.revision, T + 2000).unwrap();
+    orders::set_next(&c, &ann, &id, 0, None, s.revision, T + 2000).unwrap();
     for day in 1..=29 {
         pass(&c, T + day * DAY_MS);
         assert_eq!(status(&c, &id), "active");
@@ -672,7 +676,7 @@ fn a_month_is_held_taken_on_confirmation_and_paid_out_day_by_day() {
 fn a_repeated_request_buys_once_and_a_reused_key_is_refused() {
     let (c, offer) = market();
     let ann = buyer("ann");
-    let first = orders::quote(&c, &ann, &offer, 30, false, T).unwrap();
+    let first = orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T).unwrap();
     let id = orders::purchase(&c, &ann, &first.id, "key-00000001", T).unwrap();
     // Also after the quote has expired.
     let again = orders::purchase(&c, &ann, &first.id, "key-00000001", T + HOUR_MS).unwrap();
@@ -687,7 +691,7 @@ fn a_repeated_request_buys_once_and_a_reused_key_is_refused() {
         "DAILY_QUOTE_STALE"
     );
     assert_eq!(
-        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        code(orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T)),
         "DAILY_ALREADY_SUBSCRIBED"
     );
     sound(&c);
@@ -726,15 +730,15 @@ fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
     let (c, offer) = market();
     let (ann, bob) = (buyer("ann"), buyer("bob"));
     assert_eq!(
-        code(orders::quote(&c, &ann, &offer, 280, false, T)),
+        code(orders::quote(&c, &ann, &offer, 280, PERIOD_DAYS, false, T)),
         "DAILY_REMAINDER_TOO_SMALL"
     );
     assert_eq!(
-        code(orders::quote(&c, &ann, &offer, 25, false, T)),
+        code(orders::quote(&c, &ann, &offer, 25, PERIOD_DAYS, false, T)),
         "DAILY_QUOTA_INVALID"
     );
-    let mine = orders::quote(&c, &ann, &offer, 270, false, T).unwrap();
-    let theirs = orders::quote(&c, &bob, &offer, 200, false, T).unwrap();
+    let mine = orders::quote(&c, &ann, &offer, 270, PERIOD_DAYS, false, T).unwrap();
+    let theirs = orders::quote(&c, &bob, &offer, 200, PERIOD_DAYS, false, T).unwrap();
     orders::purchase(&c, &ann, &mine.id, "key-ann-0001", T).unwrap();
     assert_eq!(
         code(orders::purchase(&c, &bob, &theirs.id, "key-bob-0001", T)),
@@ -750,7 +754,7 @@ fn the_last_quota_is_sold_once_and_no_unsellable_remainder_is_left() {
 fn a_price_change_makes_open_quotes_stale() {
     let (c, offer) = market();
     let ann = buyer("ann");
-    let quote = orders::quote(&c, &ann, &offer, 30, false, T).unwrap();
+    let quote = orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T).unwrap();
     let dearer = offers::Terms {
         rate_milli: 60,
         ..TERMS
@@ -765,7 +769,15 @@ fn a_price_change_makes_open_quotes_stale() {
         "DAILY_REVISION_CHANGED"
     );
     assert_eq!(
-        code(orders::quote(&c, &buyer("seller"), &offer, 30, false, T)),
+        code(orders::quote(
+            &c,
+            &buyer("seller"),
+            &offer,
+            30,
+            PERIOD_DAYS,
+            false,
+            T
+        )),
         "DAILY_OWN_SHARE"
     );
 }
@@ -808,7 +820,7 @@ fn crossing_midnight_moves_a_purchase_and_shortens_an_expansion() {
     pass(&c, late);
     let quote = orders::expansion_quote(&c, &ann, &id, 60, late).unwrap();
     assert_eq!((quote.days, quote.daily_usd), (20, 30));
-    orders::expand(&c, &ann, &id, &quote.id, "key-grow-001", late).unwrap();
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-001", None, late).unwrap();
     assert_eq!(wallet_of(&c, "ann").1, MONTH / 30 * 20);
     assert_eq!(client(&c, true, late + 10_000), ["upsert 60000000"]);
     assert_eq!(
@@ -848,12 +860,20 @@ fn an_expansion_uses_the_lower_price_and_a_failed_one_restores_the_quota() {
     assert_eq!((quote.rate_milli, quote.days), (50, 30));
     set(40, 2);
     assert_eq!(
-        code(orders::expand(&c, &ann, &id, &quote.id, "key-grow-001", T)),
+        code(orders::expand(
+            &c,
+            &ann,
+            &id,
+            &quote.id,
+            "key-grow-001",
+            None,
+            T
+        )),
         "DAILY_QUOTE_STALE"
     );
     let quote = orders::expansion_quote(&c, &ann, &id, 45, T).unwrap();
     assert_eq!(quote.rate_milli, 40);
-    orders::expand(&c, &ann, &id, &quote.id, "key-grow-002", T).unwrap();
+    orders::expand(&c, &ann, &id, &quote.id, "key-grow-002", None, T).unwrap();
     assert_eq!(
         code(orders::expansion_quote(&c, &ann, &id, 60, T)),
         "DAILY_CHANGE_PENDING"
@@ -1005,14 +1025,14 @@ fn a_planned_cut_applies_at_the_renewal_and_not_before() {
     let id = subscribed(&c, &ann, &offer, 60, T);
     let revision = sub(&c, &id).unwrap().revision;
     assert_eq!(
-        code(orders::set_next(&c, &ann, &id, 65, revision, T)),
+        code(orders::set_next(&c, &ann, &id, 65, None, revision, T)),
         "DAILY_QUOTA_INVALID"
     );
     assert_eq!(
-        code(orders::set_next(&c, &ann, &id, 25, revision, T)),
+        code(orders::set_next(&c, &ann, &id, 25, None, revision, T)),
         "DAILY_QUOTA_INVALID"
     );
-    orders::set_next(&c, &ann, &id, 30, revision, T).unwrap();
+    orders::set_next(&c, &ann, &id, 30, None, revision, T).unwrap();
     assert_eq!(sub(&c, &id).unwrap().current, 60);
     pass(&c, T + 29 * DAY_MS);
     pass(&c, (day_of(T) + 30) * DAY_MS + 1000);
@@ -1042,11 +1062,11 @@ fn a_dearer_renewal_needs_the_buyers_word() {
         };
         offers::update(&c, "seller", &offer, &terms, 2, T).unwrap();
         assert_eq!(
-            code(orders::confirm_renewal(&c, &ann, &id, 90, &[], T)),
+            code(orders::confirm_renewal(&c, &ann, &id, 90, &[], None, T)),
             "DAILY_REVISION_CHANGED"
         );
         if confirmed {
-            orders::confirm_renewal(&c, &ann, &id, 60, &[], T + 28 * DAY_MS).unwrap();
+            orders::confirm_renewal(&c, &ann, &id, 60, &[], None, T + 28 * DAY_MS).unwrap();
         }
         pass(&c, T + 30 * DAY_MS);
         let s = sub(&c, &id).unwrap();
@@ -1076,7 +1096,15 @@ fn a_short_balance_pauses_for_a_day_and_the_quota_stays_reserved() {
         assert_eq!(status(&c, &id), "renewing");
         assert_eq!(client(&c, true, end), ["revoke"]);
         assert_eq!(
-            code(orders::quote(&c, &ann, &offer, 300, false, end)),
+            code(orders::quote(
+                &c,
+                &ann,
+                &offer,
+                300,
+                PERIOD_DAYS,
+                false,
+                end
+            )),
             "DAILY_CAPACITY_CHANGED"
         );
         if topped_up {
@@ -1192,6 +1220,7 @@ fn switching_pays_for_the_new_share_with_the_refund_of_the_broken_one() {
             &old,
             &better,
             30,
+            None,
             broken + 47 * HOUR_MS
         )),
         "DAILY_EXIT_NOT_ALLOWED"
@@ -1199,7 +1228,7 @@ fn switching_pays_for_the_new_share_with_the_refund_of_the_broken_one() {
     let at = broken + 48 * HOUR_MS;
     alive(&c, at);
     // 23 days at $1.50 come back; with the $5 left that covers $36.
-    let asked = switch::quote(&c, &cat, &old, &better, 30, at).unwrap();
+    let asked = switch::quote(&c, &cat, &old, &better, 30, None, at).unwrap();
     let back = MONTH / 30 * 23;
     assert_eq!(asked.refund_units, units(back));
     assert_eq!(asked.quote.amount_units, units(36 * USD));
@@ -1243,10 +1272,10 @@ fn a_switch_that_cannot_be_ordered_leaves_the_old_subscription_alone() {
     alive(&c, at);
     let before = wallet_of(&c, "ann");
     assert_eq!(
-        code(switch::quote(&c, &ann, &old, &offer, 30, at)),
+        code(switch::quote(&c, &ann, &old, &offer, 30, None, at)),
         "DAILY_SHARE_UNAVAILABLE"
     );
-    let asked = switch::quote(&c, &ann, &old, &better, 30, at).unwrap();
+    let asked = switch::quote(&c, &ann, &old, &better, 30, None, at).unwrap();
     c.execute(
         "UPDATE share_daily_offers SET revision=revision+1 WHERE id=?1",
         params![better],
@@ -1266,7 +1295,7 @@ fn a_switch_that_cannot_be_ordered_leaves_the_old_subscription_alone() {
     assert_eq!(status(&c, &old), "active");
     assert_eq!(wallet_of(&c, "ann"), before);
     // A Client that never answers costs nothing either: all of it is back.
-    let asked = switch::quote(&c, &ann, &old, &better, 30, at).unwrap();
+    let asked = switch::quote(&c, &ann, &old, &better, 30, None, at).unwrap();
     let new = atomic(&c, |c| {
         switch::order(c, &ann, &old, &asked.quote.id, "key-switch-3", at)
     })
@@ -1484,7 +1513,7 @@ fn nothing_can_be_sold_until_sales_are_switched_on() {
         .unwrap();
     let ann = buyer("ann");
     assert_eq!(
-        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        code(orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T)),
         "DAILY_SALES_DISABLED"
     );
     assert_eq!(
@@ -1498,7 +1527,7 @@ fn a_refused_revocation_is_repeated_and_does_not_block_other_buyers() {
     let (c, offer) = market();
     let (ann, bob) = (buyer("ann"), buyer("bob"));
     let id = subscribed(&c, &ann, &offer, 30, T);
-    orders::set_next(&c, &ann, &id, 0, sub(&c, &id).unwrap().revision, T).unwrap();
+    orders::set_next(&c, &ann, &id, 0, None, sub(&c, &id).unwrap().revision, T).unwrap();
     let end = T + 30 * DAY_MS;
     pass(&c, T + 29 * DAY_MS);
     pass(&c, end);
@@ -1743,7 +1772,7 @@ fn an_offer_is_open_to_everybody_the_seller_has_not_turned_away() {
     .unwrap();
     assert_eq!(blocked(&ann), "not_for_you");
     assert_eq!(
-        code(orders::quote(&c, &ann, &offer, 30, false, T)),
+        code(orders::quote(&c, &ann, &offer, 30, PERIOD_DAYS, false, T)),
         "DAILY_NOT_FOR_THIS_BUYER"
     );
     assert!(blocked(&bob).is_null());
@@ -1763,7 +1792,10 @@ fn the_shop_shows_the_sold_parts_and_seven_days_of_uptime() {
     let (c, offer) = market();
     let bought = |who: &str, daily: i64, ts: i64| {
         let who = buyer(who);
-        let quote = atomic(&c, |c| orders::quote(c, &who, &offer, daily, false, ts)).unwrap();
+        let quote = atomic(&c, |c| {
+            orders::quote(c, &who, &offer, daily, PERIOD_DAYS, false, ts)
+        })
+        .unwrap();
         atomic(&c, |c| orders::purchase(c, &who, &quote.id, &quote.id, ts)).unwrap()
     };
     bought("ann", 60, T);
@@ -1823,7 +1855,10 @@ fn a_starting_client_lease_refuses_daily_purchase_trial_and_group_binding() {
     let (c, offer) = market();
     user(&c, "renter", T);
     let ann = buyer("ann");
-    let quote = atomic(&c, |c| orders::quote(c, &ann, &offer, 30, false, T)).unwrap();
+    let quote = atomic(&c, |c| {
+        orders::quote(c, &ann, &offer, 30, PERIOD_DAYS, false, T)
+    })
+    .unwrap();
     let pool = pools::create(&c, &seller(), &group(), T).unwrap();
     join(&c, "ann", &pool, 30, T).unwrap();
     join(&c, "bob", &pool, 60, T).unwrap();
@@ -2000,6 +2035,19 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
         )
         .unwrap();
     let s = sub(&c, &sub_id).unwrap();
+    assert_eq!((s.days, s.next_days), (30, 30));
+    assert_eq!(
+        code(orders::set_next(
+            &c,
+            &buyer("ann"),
+            &sub_id,
+            30,
+            Some(7),
+            s.revision,
+            midnight + 3000
+        )),
+        "DAILY_PERIOD_INVALID"
+    );
     assert_eq!(
         (s.status.as_str(), s.first_day, s.current),
         ("active", Some(day_of(T) + 1), 30)
@@ -2091,7 +2139,7 @@ fn quote_expansion_and_buyer_and_seller_views_count_each_paid_quota_once() {
     let ann = buyer("ann");
     let bob = buyer("bob");
     let a = subscribed(&c, &ann, &offer, 90, T);
-    let q = orders::quote(&c, &bob, &offer, 30, false, T).unwrap();
+    let q = orders::quote(&c, &bob, &offer, 30, PERIOD_DAYS, false, T).unwrap();
     assert_eq!((q.parallel_limit, q.min_parallel), (Some(5), Some(2)));
     let b = subscribed(&c, &bob, &offer, 30, T);
     let expansion = orders::expansion_quote(&c, &bob, &b, 90, T).unwrap();

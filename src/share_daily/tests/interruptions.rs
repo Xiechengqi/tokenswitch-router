@@ -412,7 +412,7 @@ fn daily_receipt_adds_expansions_and_matches_the_wallet() {
     let (c, ids) = renewals::purchases(2, 100);
     let cat = buyer("cat");
     let q = orders::expansion_quote(&c, &cat, &ids[0], 60, T).unwrap();
-    orders::expand(&c, &cat, &ids[0], &q.id, "key-grow-003", T).unwrap();
+    orders::expand(&c, &cat, &ids[0], &q.id, "key-grow-003", None, T).unwrap();
     client(&c, true, T);
     let before = wallet_of(&c, "cat").0;
     let ts = half_day(&c);
