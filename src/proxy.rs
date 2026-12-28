@@ -12868,7 +12868,8 @@ pub(crate) mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(offline.status(), StatusCode::NOT_FOUND);
+        // Offline or not, a Share asks for a key first.
+        assert_eq!(offline.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             offline
                 .headers()
