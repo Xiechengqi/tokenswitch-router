@@ -689,7 +689,7 @@ export async function getShareKeys(signal?: AbortSignal) {
       && typeof k.prefix === "string" && !("apiToken" in k))) throw new Error("Invalid API Key response");
   return rows;
 }
-export const keyShares = () => keyRequest<{ shares: {shareId: string; shareName: string; canInvoke: boolean}[] }>("shares");
+export const keyShares = () => keyRequest<{ shares: {shareId: string; subdomain: string; canInvoke: boolean}[] }>("shares");
 export const createShareKey = (rules: ShareKeyRules) => keyRequest<{ apiToken: string }>("share-keys", "POST", rules);
 export const editShareKey = (id: string, rules: ShareKeyRules) => keyRequest<void>(`share-keys/${encodeURIComponent(id)}`, "PUT", rules);
 export const disableShareKey = (id: string) => keyRequest<void>(`share-keys/${encodeURIComponent(id)}`, "DELETE");

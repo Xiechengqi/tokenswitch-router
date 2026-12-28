@@ -108,7 +108,7 @@ function KeyList() {
     void Promise.all([getShareKeys(), keyShares()]).then(([list, choices]) => {
       if (!current) return;
       setKeys(list);
-      setShares(new Map(choices.shares.filter(s => s.canInvoke).map(s => [s.shareId, s.shareName])));
+      setShares(new Map(choices.shares.filter(s => s.canInvoke).map(s => [s.shareId, s.subdomain || s.shareId])));
     }).catch(e => { if (current) setError(e.message); });
     return () => { current = false; };
   }, [revision]);
@@ -138,11 +138,11 @@ function KeyList() {
             <Button key={kind} size="sm" variant="outline" className="h-9" onPress={() => show({kind,item:k})}>{label(kind)}</Button>)}
         </div>}
       </div>
-      {k.management && <Alert status="warning">{t("account.apiKeys.warning")}</Alert>}
-      <dl className="grid min-w-0 gap-2 text-xs leading-5 tabular-nums text-slate-900 [overflow-wrap:anywhere] sm:grid-cols-2 xl:grid-cols-4">
+      {k.management && <Alert status="warning" className="text-xs">{t("account.apiKeys.warning")}</Alert>}
+      <dl className="grid min-w-0 grid-cols-2 gap-2 text-xs leading-5 tabular-nums text-slate-900 [overflow-wrap:anywhere] xl:grid-cols-4">
         <div><dt className={muted}>{t("account.apiKeys.shares")}</dt><dd>{k.shareIds.map(id => shares.get(id) || id).join(", ") || t("account.apiKeys.all")}</dd></div>
-        <div><dt className={muted}>{t("account.apiKeys.today")}</dt><dd>{usd(k.todayPicos)} / {k.dailyLimitPicos ? usd(k.dailyLimitPicos) : t("account.apiKeys.unlimited")} · {t("account.apiKeys.calls",{count:k.todayRequests})}</dd></div>
-        <div><dt className={muted}>{t("account.apiKeys.week")}</dt><dd>{usd(k.weekPicos)} · {t("account.apiKeys.calls",{count:k.weekRequests})}</dd></div>
+        <div><dt className={muted}>{t("account.apiKeys.today")}</dt><dd>{usd(k.todayPicos)} / {k.dailyLimitPicos ? usd(k.dailyLimitPicos) : t("account.apiKeys.unlimited")} · {t(k.todayRequests === 1 ? "account.apiKeys.call" : "account.apiKeys.calls", { count: k.todayRequests })}</dd></div>
+        <div><dt className={muted}>{t("account.apiKeys.week")}</dt><dd>{usd(k.weekPicos)} · {t(k.weekRequests === 1 ? "account.apiKeys.call" : "account.apiKeys.calls", { count: k.weekRequests })}</dd></div>
         <div><dt className={muted}>{t("account.apiKeys.lastUsed")}</dt><dd>{k.lastUsedAt ? date(Date.parse(k.lastUsedAt)) : "—"}</dd>
           {k.expiresMs && <dd>{t("account.apiKeys.until",{date:date(k.expiresMs)})}</dd>}</div>
       </dl>
@@ -158,7 +158,7 @@ function KeyList() {
         <Plus className="size-4" />{label("create")}
       </Button>
     </div>
-    <p className={muted}>{t("account.apiKeys.hint")} {t("account.apiKeys.meter")}</p>
+    <p className={muted}>{t("account.apiKeys.hint")}</p>
     {error ? <Alert status="danger">{error}</Alert> : !keys ? <p className={muted}>{t("common.loading")}</p> : null}
     {keys && !activeKeys.length && <Empty>{t("account.apiKeys.empty")}</Empty>}
     {activeKeys.map(renderKey)}

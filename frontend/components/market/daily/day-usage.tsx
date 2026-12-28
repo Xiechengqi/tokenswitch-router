@@ -59,7 +59,7 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
             {detail.keys.map(k => <div key={k.id ?? "unattributed"} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
               <span className="min-w-0 [overflow-wrap:anywhere]">{!k.id ? t("shareMarket.usage.unattributed") : k.name === "default" ? t("account.apiKeys.admin") : k.name}</span>
               <strong>{dollars(k.amount)}</strong>
-              <span className="min-w-12 text-right">{t("account.apiKeys.calls", {count:k.requests})}</span>
+              <span className="min-w-12 text-right">{t(k.requests === 1 ? "account.apiKeys.call" : "account.apiKeys.calls", { count: k.requests })}</span>
             </div>)}
           </section>}
           {largest && <p className="rounded-md bg-slate-50 px-2.5 py-2 text-slate-800 [overflow-wrap:anywhere]">{largest}</p>}

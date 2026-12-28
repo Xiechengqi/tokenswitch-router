@@ -6,6 +6,7 @@ export type MessageKey =
   | "account.apiKeys.all"
   | "account.apiKeys.badDate"
   | "account.apiKeys.badLimit"
+  | "account.apiKeys.call"
   | "account.apiKeys.calls"
   | "account.apiKeys.capped"
   | "account.apiKeys.colleague"

@@ -10,7 +10,8 @@ import type { useShareConnectionToken } from "@/lib/use-share-connection-token";
 export type Credentials = ReturnType<typeof useShareConnectionToken>;
 
 export function ToolKey({ credentials: c, name }: { credentials: Credentials; name: string }) {
-  const { t } = useLocaleText();
+  const { locale, t } = useLocaleText();
+  const sentences = (...parts: string[]) => parts.join(locale === "zh-CN" ? "" : " ");
   const task = useAction();
   const [paste, setPaste] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
@@ -30,7 +31,7 @@ export function ToolKey({ credentials: c, name }: { credentials: Credentials; na
   });
   if (secret?.created) return <div className="grid min-w-0 gap-1">
     <CopyValue label={name + " · API Key"} value={secret.value} secret="visible" />
-    <p role="status" className={muted}>{!task.busy && t(copied ? "account.apiKeys.copied" : "account.apiKeys.manual")} {t("account.apiKeys.once")}</p>
+    <p role="status" className={muted}>{!task.busy && sentences(t(copied ? "account.apiKeys.copied" : "account.apiKeys.manual"), t("account.apiKeys.once"))}</p>
   </div>;
   const existing = paste || !!secret;
   const hint = t(c.shareId ? "account.apiKeys.toolShare" : "account.apiKeys.toolGateway", { name });
@@ -39,7 +40,7 @@ export function ToolKey({ credentials: c, name }: { credentials: Credentials; na
       <Button size="sm" variant="primary" className="h-9" isDisabled={task.busy} onPress={() => void generate()}>{t("account.apiKeys.generate")}</Button>
       {!!c.keys.length && !existing && <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => setPaste(true)}>{t("account.apiKeys.existing")}</Button>}
     </div>
-    <p className={muted}>{hint} {t("account.apiKeys.once")}</p>
+    <p className={muted}>{sentences(hint, t("account.apiKeys.once"))}</p>
     {task.error && <Alert status="danger">{task.error}</Alert>}
     {existing && <label className="grid min-w-0 gap-1 text-xs text-slate-700">
       {t("account.apiKeys.paste")}

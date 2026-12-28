@@ -96,7 +96,7 @@ impl KeyError {
             Self::Expired => ("api_key_expired", "This API key has expired. 这把 Key 已到期。".into()),
             Self::ShareRestricted => ("api_key_share_restricted", "This API key cannot use this Share. 这把 Key 的可用范围不包括这份 Share。".into()),
             Self::DailyLimit(ms) => {
-                let reset=chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+                let reset=chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y-%m-%d %H:%M UTC");
                 ("api_key_daily_limit", format!("This API key has reached its daily limit. Resets at {reset}. 这把 Key 已达到每天上限，将于 {reset} 重置。"))
             }
             Self::Revoked => ("api_key_revoked", format!(
