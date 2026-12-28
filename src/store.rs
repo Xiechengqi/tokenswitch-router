@@ -14150,9 +14150,10 @@ impl AppStore {
         server_geo: &ServerGeo,
         proxy: &ProxyRegistry,
         viewer_email: Option<&str>,
-        viewer_id: Option<&str>,
+        viewer_session: Option<&AuthSession>,
         viewer_is_admin: bool,
     ) -> Result<DashboardResponse, AppError> {
+        let viewer_id = viewer_session.map(|s| s.user_id.as_str());
         let viewer_sees_full_client_ip = viewer_email.is_some_and(|email| {
             config
                 .official_provider_email()
@@ -14176,6 +14177,7 @@ impl AppStore {
         let (health_timeline_start, _) = health_timeline_window(now);
         let (
             installations,
+            pending_clients,
             shares,
             denied,
             verification_badges,
@@ -14237,6 +14239,11 @@ impl AppStore {
             let availability = share_availability::load(&conn, &ids, now.timestamp())?;
             (
                 list_installations(&conn)?,
+                client_activation::pending_for_dashboard(
+                    &conn,
+                    viewer_session,
+                    &active_subdomains,
+                )?,
                 shares,
                 share_protection::denied_shares(&conn, viewer_email)?,
                 crate::token_market::admission::badges(
@@ -14906,6 +14913,7 @@ impl AppStore {
                 countries: country_map_points,
             },
             clients: client_views,
+            pending_clients,
             // Share 全量列表；前端按 installation 分组为独立横向卡片。
             // clients 只持有 share_ids/share_count，不重复嵌入 share 实体。
             shares: share_views.clone(),
@@ -46017,6 +46025,113 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_pending_clients_are_private_complete_and_separate_from_inventory() {
+        let (store, config) = setup_store("dashboard-pending-clients").await;
+        let owner = chat_test_session("account", "Owner@example.com");
+        let other = chat_test_session("other", "other@example.com");
+        let email = "owner@example.com";
+        for id in [
+            "newest",
+            "offline",
+            "third",
+            "oldest",
+            "declined",
+            "mismatch",
+            "retired",
+            "other-host",
+        ] {
+            insert_installation(&store, id).await;
+            let address = if id == "other-host" {
+                &other.email
+            } else {
+                email
+            };
+            insert_client_tunnel(&store, id, address, id).await;
+        }
+        {
+            let c = store.conn.lock().await;
+            c.execute_batch(
+                "UPDATE installations SET owner_verified_at=NULL,owner_email=NULL,client_activated_at=NULL;
+                 INSERT INTO client_owner_claims(installation_id,email,state,created_at)
+                 SELECT installation_id,owner_email,'pending',datetime('now',CASE installation_id
+                   WHEN 'newest' THEN '-1 hour' WHEN 'offline' THEN '-2 hours'
+                   WHEN 'third' THEN '-3 hours' ELSE '-30 days' END) FROM installation_client_tunnels;
+                 UPDATE public_hosts SET lifecycle='disabled' WHERE label='retired';
+                 UPDATE installation_client_tunnels SET owner_email='other@example.com' WHERE installation_id='mismatch';",
+            ).unwrap();
+            client_activation::decide(&c, "declined", "declined", email, true).unwrap();
+            let active = HashSet::from(["newest".to_string(), "other-host".to_string()]);
+            let pending =
+                client_activation::pending_for_dashboard(&c, Some(&owner), &active).unwrap();
+            assert_eq!(
+                pending
+                    .iter()
+                    .map(|p| (p.subdomain.as_str(), p.online))
+                    .collect::<Vec<_>>(),
+                [
+                    ("newest", true),
+                    ("offline", false),
+                    ("third", false),
+                    ("oldest", false)
+                ]
+            );
+            let unrelated = chat_test_session("unrelated", "unrelated@example.com");
+            let mut client = owner.clone();
+            client.auth_source_kind = AUTH_SOURCE_CLIENT_INSTALLATION.into();
+            for actor in [None, Some(&unrelated), Some(&client)] {
+                assert!(
+                    client_activation::pending_for_dashboard(&c, actor, &active)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        let geo = ServerGeo {
+            lat: None,
+            lon: None,
+        };
+        let proxy = ProxyRegistry::default();
+        let snapshot = store
+            .dashboard_snapshot_for_viewer(
+                &config,
+                &geo,
+                &proxy,
+                Some(&owner.email),
+                Some(&owner),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.pending_clients.len(), 4);
+        assert!(snapshot.clients.is_empty() && snapshot.stats.clients == 0);
+        // Router administrators also see only the claims addressed to their account.
+        let admin = store
+            .dashboard_snapshot_for_viewer(
+                &config,
+                &geo,
+                &proxy,
+                Some(&other.email),
+                Some(&other),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.pending_clients.len(), 1);
+        assert_eq!(admin.pending_clients[0].subdomain, "other-host");
+        let guest = store
+            .dashboard_snapshot(&config, &geo, &proxy, None)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(guest)
+                .unwrap()
+                .get("pendingClients")
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    #[tokio::test]
     async fn client_becomes_visible_only_after_owner_activation() {
         let config = enabled_notification_config("client-activation-boundary");
         let store = AppStore::new(&config).unwrap();
@@ -46146,6 +46261,12 @@ pub(crate) mod tests {
         );
         {
             let conn = store.conn.lock().await;
+            let device = chat_test_session("account", email);
+            let invitations = || {
+                client_activation::pending_for_dashboard(&conn, Some(&device), &HashSet::new())
+                    .unwrap()
+            };
+            assert_eq!(invitations()[0].installation_id, installation_id);
             assert!(
                 client_activation::decide(
                     &conn,
@@ -46158,6 +46279,7 @@ pub(crate) mod tests {
             );
             client_activation::decide(&conn, &installation_id, "activationclient", email, false)
                 .unwrap();
+            assert!(invitations().is_empty());
         }
         assert_eq!(
             store.list_all_installation_ids().await.unwrap(),

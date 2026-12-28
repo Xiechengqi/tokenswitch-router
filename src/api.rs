@@ -2300,10 +2300,7 @@ async fn dashboard(
     {
         require_dashboard_session_email(viewer_email.clone())?;
     }
-    let viewer_key = session
-        .as_ref()
-        .map(|a| format!("account:{}:{}", a.user_id, a.email))
-        .unwrap_or_else(|| dashboard_viewer_cache_key(viewer_email.as_deref()));
+    let viewer_key = dashboard_viewer_cache_key(session.as_ref());
     if let Some((body, etag)) = state.dashboard_cache.get(&viewer_key, DASHBOARD_CACHE_TTL) {
         return Ok(dashboard_cached_response(&headers, body, etag));
     }
@@ -2323,7 +2320,7 @@ async fn dashboard(
             &state.server_geo,
             &state.proxy,
             viewer_email.as_deref(),
-            session.as_ref().map(|a| a.user_id.as_str()),
+            session.as_ref(),
             viewer_is_admin,
         )
         .await?;
@@ -2397,9 +2394,10 @@ fn own_request_events(
     confirmed_ticker_events(&snapshot, ticker_shares, logs).0
 }
 
-fn dashboard_viewer_cache_key(email: Option<&str>) -> String {
-    match email.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(email) => email.to_ascii_lowercase(),
+fn dashboard_viewer_cache_key(session: Option<&AuthSession>) -> String {
+    // Only Router device sessions can see pending claims, even for the same account.
+    match session {
+        Some(a) => format!("account:{}:{}:{}", a.auth_source_kind, a.user_id, a.email),
         None => "anonymous".to_string(),
     }
 }
@@ -5262,10 +5260,14 @@ mod tests {
             "/v1/shares/share-1/client-bans/ban-1/unban"
         ));
         assert_eq!(dashboard_viewer_cache_key(None), "anonymous");
-        assert_eq!(
-            dashboard_viewer_cache_key(Some(" Owner@Example.com ")),
-            "owner@example.com"
-        );
+        assert!(dashboard_cache_invalidating_write(
+            &post,
+            "/v1/auth/client-activation"
+        ));
+        let mut actor = dev_auth_session();
+        let device_key = dashboard_viewer_cache_key(Some(&actor));
+        actor.auth_source_kind = "client_installation".into();
+        assert_ne!(device_key, dashboard_viewer_cache_key(Some(&actor)));
     }
 
     #[test]
@@ -6420,6 +6422,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
                 provider_identity: None,
@@ -6544,6 +6547,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
                 provider_identity: None,
@@ -6599,6 +6603,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
                 provider_identity: None,
@@ -6657,6 +6662,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
                 provider_identity: None,
@@ -6710,6 +6716,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares: vec![crate::models::DashboardTickerShare {
                 provider_identity: None,
@@ -6866,6 +6873,7 @@ mod tests {
             },
             map_display: MapDisplaySettings::default(),
             clients: Vec::new(),
+            pending_clients: Vec::new(),
             shares: Vec::new(),
             ticker_shares,
             country_counts: HashMap::new(),

@@ -23,6 +23,7 @@ export function ClientsPage() {
   const { target } = useDashboardFocus();
   const mine = useSearchParams().get("tab") === "mine";
   const initialLoading = loading && !data && !error;
+  const pendingClients = session?.authenticated ? data?.pendingClients : undefined;
 
   return (
     <ClientShareMarketProvider onChanged={refresh}>
@@ -37,10 +38,11 @@ export function ClientsPage() {
         ) : (
           <>
             {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}
-            {session?.authenticated && data && !mine && target?.kind !== "share" && !data.clients.length && !data.shares?.length ? <section className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-4 text-sm"><h2 className="font-medium">{t("home.empty")}</h2><Link href={shareMarketHref({ workspace: "catalog" })} className="text-primary hover:underline">{t("home.buyShare")}</Link><Link href="/client-market/?view=catalog" className="text-primary hover:underline">{t("home.rentClient")}</Link></section> : null}
+            {session?.authenticated && data && !mine && target?.kind !== "share" && !pendingClients?.length && !data.clients.length && !data.shares?.length ? <section className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-4 text-sm"><h2 className="font-medium">{t("home.empty")}</h2><Link href={shareMarketHref({ workspace: "catalog" })} className="text-primary hover:underline">{t("home.buyShare")}</Link><Link href="/client-market/?view=catalog" className="text-primary hover:underline">{t("home.rentClient")}</Link></section> : null}
             <HomeMap data={data} />
             <ClientBoard
               clients={data?.clients || []}
+              pendingClients={pendingClients}
               shares={data?.shares || []}
               onChanged={refresh}
             />

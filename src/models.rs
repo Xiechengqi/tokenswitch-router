@@ -4454,12 +4454,24 @@ pub struct AnnouncementResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DashboardPendingClient {
+    pub installation_id: String,
+    pub subdomain: String,
+    pub created_at: i64,
+    pub online: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardResponse {
     pub generated_at: DateTime<Utc>,
     pub stats: DashboardStats,
     pub map: DashboardMap,
     pub map_display: MapDisplaySettings,
     pub clients: Vec<DashboardClientView>,
+    /// Private invitations only. Never treat these as owned or public Clients.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_clients: Vec<DashboardPendingClient>,
     /// 所有 share 的平铺数据；前端按 installation 归入对应 client 的横向卡片列表。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<ShareView>,

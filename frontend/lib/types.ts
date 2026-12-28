@@ -78,6 +78,14 @@ export type AnnouncementResponse = {
   contentZhCn: string;
 };
 
+/** A private invitation, never an owned Client or a Share host. */
+export type DashboardPendingClient = {
+  installationId: string;
+  subdomain: string;
+  createdAt: number;
+  online: boolean;
+};
+
 export type DashboardResponse = {
   generatedAt: string;
   stats: {
@@ -91,6 +99,7 @@ export type DashboardResponse = {
   };
   mapDisplay: MapDisplaySettings;
   clients: DashboardClient[];
+  pendingClients?: DashboardPendingClient[];
   /** 全量 share 列表；ClientBoard 按 installation 分组为横向卡片。 */
   shares?: ShareView[];
   tickerShares?: DashboardTickerShare[];

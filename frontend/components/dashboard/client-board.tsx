@@ -30,6 +30,7 @@ import {
   type BoardView,
 } from "@/components/dashboard/board-share-view";
 import { ReservedClientAddresses } from "./client-lifecycle";
+import { PendingClients } from "./pending-clients";
 import { ClientConsoleButton, ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
@@ -61,7 +62,7 @@ import {
   shareApiParts,
   sortClients,
 } from "@/components/dashboard/data-tables";
-import type { DashboardClient, ShareView } from "@/lib/types";
+import type { DashboardClient, DashboardPendingClient, ShareView } from "@/lib/types";
 import { cn, formatDateTime, formatRelativeTime, preferredScrollBehavior } from "@/lib/utils";
 import { usePersistentState } from "@/lib/use-persistent-state";
 import { CompactSelect } from "@/components/common/compact-select";
@@ -595,10 +596,12 @@ function Metric({ label, value, title, tone = "default", preserveValue = false, 
 
 export function ClientBoard({
   clients,
+  pendingClients,
   shares,
   onChanged,
 }: {
   clients: DashboardClient[];
+  pendingClients?: DashboardPendingClient[];
   shares: ShareView[];
   onChanged?: () => Promise<void> | void;
 }) {
@@ -1170,6 +1173,7 @@ export function ClientBoard({
   return (
     <section className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
       {rental.notice}
+      {hasViewerIdentity && <PendingClients clients={pendingClients} />}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-4">
         <div className="flex w-full min-w-0 flex-wrap items-center gap-3 sm:w-auto">
           <div role="group" aria-label={t("dashboard.boardView")} className={switchGroupClass}>

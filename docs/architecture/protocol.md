@@ -154,6 +154,8 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 安装签名只证明安装身份。以邮箱和 Router 地址初始化时，Router 返回 `ownerVerified: false` 和 `activationPending: true`。待认领节点可以建立受限隧道、接受签名探测和提交安装回执。注册通知可使用待验证邮箱。此时账号没有获得该节点，节点也无权以邮箱所有者身份管理或创建 Share。
 
+`GET /v1/dashboard` 仅对邮箱匹配的 Router 设备会话返回可选字段 `pendingClients`。每项含 `installationId`、`subdomain`、`createdAt`（登记时间，Unix 毫秒）及 `online`（Client 路由当前可用）。按登记时间倒序列出全部仍可认领的申请，包括未连接的设备。仅返回归属邮箱一致、地址有效、隧道已启用且无未释放租约的未激活节点。没有符合条件的记录时省略该字段。待认领设备不进入 `clients`、地图和正式设备统计，也不授予管理权限。认领和拒绝沿用主站登录校验。
+
 Client 的所有网页登录都在 Router 主站 `/client-login/` 完成，Router 凭证（密码、验证码、会话）不进入 Client 页面。旧路径 `/client-activation/` 保留参数跳转到新页面。代理把以下根地址请求跳转到该页：
 
 - 待认领节点的根地址，附 `claim=1`；

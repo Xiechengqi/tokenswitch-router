@@ -32,6 +32,42 @@ pub(super) fn requested(c: &Connection, id: &str) -> Result<Option<String>, AppE
         _ => Ok(None),
     }
 }
+/// Use the same live address and ownership checks as `decide`. Unlike the
+/// seller guide, the board includes offline and older, still actionable claims.
+pub(super) fn pending_for_dashboard(
+    c: &Connection,
+    session: Option<&AuthSession>,
+    active_subdomains: &HashSet<String>,
+) -> Result<Vec<crate::models::DashboardPendingClient>, AppError> {
+    let Some(actor) = session.filter(|s| s.auth_source_kind == AUTH_SOURCE_AUTH_DEVICE) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = c.prepare(
+        "SELECT i.id,t.subdomain,unixepoch(c.created_at)*1000
+           FROM client_owner_claims c
+           JOIN installations i ON i.id=c.installation_id
+           JOIN installation_client_tunnels t ON t.installation_id=i.id
+           JOIN public_hosts p ON p.kind='client' AND p.subject_id=i.id
+              AND p.lifecycle='active' AND p.label=t.subdomain
+          WHERE c.state='pending' AND c.email=?1 COLLATE NOCASE
+            AND i.lifecycle='active' AND i.owner_verified_at IS NULL AND i.client_activated_at IS NULL
+            AND t.enabled=1 AND c.email=t.owner_email
+            AND NOT EXISTS (SELECT 1 FROM online_client_leases l
+                             WHERE l.installation_id=i.id AND l.released_at IS NULL)
+          ORDER BY c.created_at DESC,t.subdomain",
+    )?;
+    let rows = stmt.query_map(params![actor.email.trim()], |row| {
+        let subdomain: String = row.get(1)?;
+        Ok(crate::models::DashboardPendingClient {
+            installation_id: row.get(0)?,
+            online: active_subdomains.contains(&subdomain),
+            subdomain,
+            created_at: row.get(2)?,
+        })
+    })?;
+    collect_rows(rows)
+}
+
 pub(super) fn activate(
     tx: &Connection,
     installation: &Installation,
