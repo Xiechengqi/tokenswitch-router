@@ -315,8 +315,8 @@ fn subscription_lots_merge_whole_and_pool_stay_separate_and_claim_arrives_next_m
     }
     c.execute_batch("UPDATE share_daily_subscriptions SET whole=1 WHERE id='sub-whole';
         INSERT INTO share_daily_pools(id,provider_user_id,provider_email,plan,total_daily_usd,min_daily_usd,
-          rate_milli,trial_enabled,target_daily_usd,status,closes_ms,reached_ms,bind_by_ms,offer_id,created_ms)
-          VALUES('pool','seller','seller@example.org','basic',100,5,1,0,5,'bound',3,2,4,'pool',1);
+          rate_milli,trial_enabled,target_daily_usd,status,closes_ms,reached_ms,bind_by_ms,offer_id,ended_ms,created_ms)
+          VALUES('pool','seller','seller@example.org','basic',100,5,1,0,5,'bound',3,2,4,'pool',4,1);
         INSERT INTO share_daily_pool_members(id,pool_id,buyer_user_id,buyer_email,daily_usd,amount_units,
           commission_bps,commission_version,hold_id,request_key,status,subscription_id,created_ms,updated_ms)
           VALUES('pool-buy','pool','buyer','buyer@example.org',5,43200,0,1,'pool-hold','pool-request','bound','sub-pool',1,1);").unwrap();
@@ -409,12 +409,15 @@ fn seat_dispute_and_client_early_returns_follow_the_original_rental() {
     let c = crate::test_support::database().unwrap();
     topup(&c, "buyer", "original-topup", OCT);
     daily_share(&c, "legacy", "seat-domain");
+    // The bill only reads the seat's Share. Its listing is irrelevant here.
+    c.pragma_update(None, "foreign_keys", "OFF").unwrap();
     c.execute_batch("INSERT INTO share_market_subscriptions(id,seat_id,listing_id,share_id,installation_id,entitlement_id,
         owner_user_id,owner_email,renter_user_id,renter_email,status,token_period_json,offer_revision,created_at,updated_at)
         VALUES('old-seat','seat','listing','legacy','host','ent','seller','seller@example.org',
         'buyer','buyer@example.org','active','{}',1,'2026-11-01','2026-11-01');
         INSERT INTO client_market_rental_identities(id,installation_id,buyer_user_id,provider_user_id,client_subdomain,provenance,created_at)
         VALUES('lease:host','host','buyer','seller','east','order_snapshot','2026-11-01');").unwrap();
+    c.pragma_update(None, "foreign_keys", "ON").unwrap();
     for (id, kind, product) in [
         ("client-period", "client_host", "host"),
         ("share-period", "share", "old-seat"),
@@ -635,12 +638,13 @@ async fn endpoints_use_only_the_login_and_reject_invalid_months() {
             (true, "2026-13", StatusCode::BAD_REQUEST),
             (true, "2026-12", StatusCode::OK),
         ] {
-            let mut request = Request::builder().uri(format!(
-                "/v1/market-wallet/statement{ext}?month={month}&userId=ben&locale=en"
-            ));
-            if login {
-                request = request.header("authorization", format!("Bearer {token}"));
-            }
+            // Without any credentials a debug build signs in the developer.
+            let bearer = if login { token } else { "expired-login" };
+            let request = Request::builder()
+                .uri(format!(
+                    "/v1/market-wallet/statement{ext}?month={month}&userId=ben&locale=en"
+                ))
+                .header("authorization", format!("Bearer {bearer}"));
             let response = app
                 .clone()
                 .oneshot(request.body(Body::empty()).unwrap())
