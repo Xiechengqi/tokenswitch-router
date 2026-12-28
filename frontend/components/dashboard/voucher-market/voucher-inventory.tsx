@@ -4,16 +4,19 @@ import { Button } from "@heroui/react";
 import { Plus, Wallet } from "lucide-react";
 import { MarketRefreshButton } from "../market-refresh-button";
 import { SellerSteps } from "@/components/market/seller-steps";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   faceLabel,
   issueCapacity,
   money,
   voucherPrice,
   voucherSellerStep,
+  voucherSellerText,
   type Listing,
   type ListingHiddenReason,
   type VoucherAccess,
   type VoucherPaymentProfile,
+  type VoucherSellerRecord,
 } from "@/lib/market-vouchers";
 import { cn } from "@/lib/utils";
 import {
@@ -67,7 +70,8 @@ export function VoucherInventory({
   onClearFilter: () => void;
 }) {
   const t = useVText();
-  const payment = useVoucherView<{ payment: VoucherPaymentProfile | null; hasCards?: boolean }>(
+  const { t: translate } = useLocaleText();
+  const payment = useVoucherView<{ payment: VoucherPaymentProfile | null; hasCards?: boolean; sellerRecord?: VoucherSellerRecord }>(
     "paymentProfile",
     work,
   );
@@ -151,6 +155,11 @@ export function VoucherInventory({
         )}
       </div>
 
+      {payment.data?.sellerRecord ? (
+        <p className="text-xs leading-5 tabular-nums text-slate-600">
+          {voucherSellerText(payment.data.sellerRecord, translate).inventory}
+        </p>
+      ) : null}
       {!access.outflowsOpen ? (
         <p role="status" className={amberNote}>
           {t(

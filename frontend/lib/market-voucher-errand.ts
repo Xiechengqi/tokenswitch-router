@@ -16,11 +16,18 @@ export type VoucherErrandCoverage = {
 };
 
 const MICROS = 1_000_000n;
+type Rates = Pick<VoucherPricing, "usdCnyRateMicros">;
+
+function usdMicros(minor: number | null, currency: Listing["currency"], { usdCnyRateMicros: rate }: Rates) {
+  if (minor === null) return null;
+  if (currency === "USD") return BigInt(minor) * MICROS;
+  return rate && rate > 0 ? BigInt(minor) * MICROS * MICROS / BigInt(rate) : null;
+}
 
 export function voucherErrandCoverage(
   listing: Pick<Listing, "faceMinor" | "stock" | "priceMinor" | "currency">,
   shortfallMinor: number,
-  pricing: Pick<VoucherPricing, "usdCnyRateMicros">,
+  pricing: Rates,
   allowanceMinor?: number,
 ): VoucherErrandCoverage {
   const face = Math.max(1, Math.floor(listing.faceMinor));
@@ -28,39 +35,40 @@ export function voucherErrandCoverage(
   const orderCap = allowanceMinor == null ? Number.POSITIVE_INFINITY : Math.floor(Math.max(0, allowanceMinor) / face);
   const maxQuantity = Math.max(0, Math.min(Math.floor(listing.stock), voucherMaxBatch, orderCap));
   const totalMinor = listing.priceMinor === null ? null : neededQuantity * listing.priceMinor;
-  let compareMicros: bigint | null = null;
-  if (totalMinor !== null) {
-    if (listing.currency === "USD") compareMicros = BigInt(totalMinor) * MICROS;
-    else if (listing.currency === "CNY" && pricing.usdCnyRateMicros !== null && pricing.usdCnyRateMicros > 0) {
-      compareMicros = (BigInt(totalMinor) * MICROS * MICROS) / BigInt(pricing.usdCnyRateMicros);
-    }
-  }
   return {
     neededQuantity,
     maxQuantity,
     covers: maxQuantity >= neededQuantity && totalMinor !== null,
     totalMinor,
     upToMinor: face * maxQuantity,
-    compareMicros,
+    compareMicros: usdMicros(totalMinor, listing.currency, pricing),
   };
 }
 
-/** Covering listings first, cheapest total payment first. Anything that cannot
- * be compared keeps its server order, including exact ties. */
-export function sortVoucherErrandListings<T>(
+/** Covering offers keep their total-cost order across faces. Within a face
+ * they need the same quantity, so this also orders them by unit price. */
+export function sortVoucherListings<T extends Pick<Listing, "id" | "faceMinor" | "priceMinor" | "currency" | "sellerRecord">>(
   items: readonly T[],
-  coverage: (item: T) => VoucherErrandCoverage | undefined,
+  pricing: Rates,
+  coverage?: ReadonlyMap<string, VoucherErrandCoverage>,
 ): T[] {
   return items
-    .map((item, index) => ({ item, index, cover: coverage(item) }))
+    .map((item) => {
+      const cover = coverage?.get(item.id);
+      const price = cover?.covers ? cover.compareMicros : usdMicros(item.priceMinor, item.currency, pricing);
+      return { item, covers: !!cover?.covers, price };
+    })
     .sort((a, b) => {
-      const ac = a.cover?.covers === true;
-      const bc = b.cover?.covers === true;
-      if (ac !== bc) return ac ? -1 : 1;
-      if (ac && bc && a.cover?.compareMicros != null && b.cover?.compareMicros != null) {
-        if (a.cover.compareMicros !== b.cover.compareMicros) return a.cover.compareMicros < b.cover.compareMicros ? -1 : 1;
-      }
-      return a.index - b.index;
+      if (a.covers !== b.covers) return a.covers ? -1 : 1;
+      const face = a.item.faceMinor - b.item.faceMinor;
+      if (!a.covers && face) return face;
+      if (a.price === null || b.price === null) return Number(a.price === null) - Number(b.price === null);
+      if (a.price !== b.price) return a.price < b.price ? -1 : 1;
+      const x = a.item.sellerRecord, y = b.item.sellerRecord;
+      return face || Number(x?.newSeller ?? true) - Number(y?.newSeller ?? true)
+        || (y?.onTimePercent ?? -1) - (x?.onTimePercent ?? -1)
+        || (x?.releaseMinutes ?? Infinity) - (y?.releaseMinutes ?? Infinity)
+        || 0;
     })
     .map(({ item }) => item);
 }

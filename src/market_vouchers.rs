@@ -12,15 +12,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// SQL: the order aliased `o` was escalated by housekeeping after a day of
-/// seller silence. It counts against the seller's overdue limit while an
-/// independent handler reviews it.
-macro_rules! escalated_sql {
-    () => {
-        "EXISTS(SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=o.id AND e.action='escalated')"
-    };
-}
-
 mod audit;
 mod cards;
 mod http;
@@ -424,16 +415,23 @@ fn outflow_remaining(
 fn outflow_fits(policy: &WalletPolicy, minor: i64, remaining: i64) -> Result<bool, AppError> {
     Ok(minor <= policy.transfer_max_minor && units_from_minor(minor)? <= remaining)
 }
-/// SQL for "the seller left a paid order unanswered for over an hour", with
-/// the seller and the current time as SQL expressions. A dispute either party
-/// opened waits on a dispute handler, not on the seller, so it doesn't count.
-/// An order the housekeeper escalated after a day of silence still does:
-/// waiting it out must not lift the block.
+/// The same one-hour cutoff for an open order and a completed delivery.
+fn check_expired_sql(time: &str) -> String {
+    format!("julianday(o.paid_at,'+1 hour')<=julianday({time})")
+}
+/// A party's dispute waits on a handler. An automatic escalation after a
+/// day of silence still counts against the seller until adjudicated.
+fn overdue_order_sql(time: &str) -> String {
+    format!(
+        "o.state IN('paid','disputed') AND {} AND (o.state='paid' OR EXISTS(
+            SELECT 1 FROM market_voucher_events e WHERE e.object_kind='order' AND e.object_id=o.id AND e.action='escalated'))",
+        check_expired_sql(time)
+    )
+}
 fn overdue_sql(seller: &str, time: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.seller={seller} AND o.state IN('paid','disputed') AND julianday(o.paid_at)<=julianday({time})-1.0/24
-            AND (o.state='paid' OR {}))",
-        escalated_sql!()
+        "EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.seller={seller} AND {})",
+        overdue_order_sql(time)
     )
 }
 fn record(

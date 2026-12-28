@@ -812,6 +812,9 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
     assert!(!read::handler_can_read(&c, &handler.user_id, &oid).unwrap());
     assert_eq!(balance(&c, &buyer), 0);
     assert_ne!(buy(&c, &buyer, &item), oid);
+    // Clearing the buyer restriction doesn't retroactively penalize the seller.
+    sales(&c, &seller, &buyer, &item, AT, &[60; 5]);
+    assert_eq!(seller_record(&c, &seller, AT)["onTimePercent"], 100.0);
 }
 #[test]
 fn owner_delegates_disputes_and_a_suspended_seller_cannot_sell() {
@@ -885,6 +888,96 @@ fn owner_delegates_disputes_and_a_suspended_seller_cannot_sell() {
     buy(&c, &buyer, &item);
 }
 
+/// Seed completed history independently of inventory and live purchase limits.
+fn sales(
+    c: &Connection,
+    seller: &AuthSession,
+    buyer: &AuthSession,
+    listing: &str,
+    at: &str,
+    seconds: &[i64],
+) {
+    for &delay in seconds {
+        let order = id();
+        let paid = (parse_time(at).unwrap() - Duration::seconds(delay)).to_rfc3339();
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,created_ip,paid_at,delivered_at)
+            SELECT ?1,id,version,seller,?2,face_minor,1,price_minor,currency,method,instructions,'delivered',?3,?3,'',?3,?4 FROM market_voucher_listings WHERE id=?5",
+            params![order,buyer.user_id,paid,at,listing]).unwrap();
+        record(c, "order", &order, "delivered", Some(seller), "", at).unwrap();
+    }
+}
+
+fn seller_record(c: &Connection, seller: &AuthSession, at: &str) -> Value {
+    view(c, seller, "paymentProfile", "", at).unwrap()["sellerRecord"].take()
+}
+
+#[test]
+fn seller_sales_use_delivery_time_and_publish_only_the_summary() {
+    let (c, seller, buyer) = fixture(100);
+    let item = listing(&c, &seller, &issue(&c, &seller, 100));
+    let cancelled = buy(&c, &buyer, &item);
+    orders::act(
+        &c,
+        &buyer,
+        &resolvers(OWNER),
+        &cancelled,
+        1,
+        orders::Operation::Cancel,
+        None,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(seller_record(&c, &seller, AT)["newSeller"], true);
+
+    let cutoff = after(AT, -90 * 1440).unwrap();
+    sales(
+        &c,
+        &seller,
+        &buyer,
+        &item,
+        &after(&cutoff, -1).unwrap(),
+        &[10],
+    );
+    assert_eq!(
+        seller_record(&c, &seller, AT),
+        json!({
+            "sold":0, "buyers":0, "releaseMinutes":null, "onTimePercent":null, "newSeller":false
+        })
+    );
+    sales(&c, &seller, &buyer, &item, &cutoff, &[60, 600]);
+    let two = seller_record(&c, &seller, AT);
+    assert_eq!(two["sold"], 2);
+    assert_eq!(two["releaseMinutes"], Value::Null);
+    let other = actor(&c, "another-customer");
+    sales(&c, &seller, &other, &item, AT, &[180]);
+    let expected =
+        json!({"sold":3,"buyers":2,"releaseMinutes":3.0,"onTimePercent":null,"newSeller":false});
+    assert_eq!(seller_record(&c, &seller, AT), expected);
+    let page = read::public_listings(&c, None, &resolvers(OWNER), &Default::default(), AT).unwrap();
+    assert_eq!(page["items"][0]["sellerTag"], "");
+    assert_eq!(page["items"][0]["sellerRecord"], expected);
+    for private in [&seller.user_id, &buyer.user_id, &other.user_id, &cancelled] {
+        assert!(!page.to_string().contains(&json!(private).to_string()));
+    }
+    // The two boundary sales were paid before the window.
+    sales(&c, &seller, &buyer, &item, AT, &[120, 120, 120]);
+    assert_eq!(seller_record(&c, &seller, AT)["onTimePercent"], Value::Null);
+    sales(&c, &seller, &buyer, &item, AT, &[3600]);
+    assert_eq!(seller_record(&c, &seller, AT)["onTimePercent"], 80.0);
+}
+
+#[test]
+fn release_time_uses_the_middle_pair_of_the_latest_thirty() {
+    let (c, seller, buyer) = fixture(100);
+    let item = listing(&c, &seller, &issue(&c, &seller, 100));
+    sales(&c, &seller, &buyer, &item, &after(AT, -1).unwrap(), &[5]);
+    sales(&c, &seller, &buyer, &item, AT, &[30; 15]);
+    sales(&c, &seller, &buyer, &item, AT, &[60; 15]);
+    let record = seller_record(&c, &seller, AT);
+    assert_eq!(record["sold"], 31);
+    assert_eq!(record["releaseMinutes"], 0.75);
+}
+
 #[test]
 fn public_listings_show_terms_but_never_payment_details() {
     let (c, seller, buyer) = fixture(10_100);
@@ -901,6 +994,13 @@ fn public_listings_show_terms_but_never_payment_details() {
     let text = anonymous.to_string();
     assert!(!text.contains("Reference account A") && !text.contains(&seller.user_id));
     assert_eq!(anonymous["items"][0]["sellerTag"], json!(""));
+    assert!(
+        anonymous["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["sellerRecord"]["newSeller"] == true)
+    );
 
     let one_face = read::public_listings(
         &c,
@@ -1420,8 +1520,25 @@ fn an_order_escalated_by_silence_still_hides_the_seller() {
         AT,
     )
     .unwrap();
+    sales(&c, &seller, &buyer, &item, AT, &[180; 4]);
+    assert_eq!(seller_record(&c, &seller, AT)["onTimePercent"], Value::Null);
+    assert_eq!(
+        view(&c, &buyer, "order", &oid, AT).unwrap()["releaseMinutes"],
+        3.0
+    );
+    assert_eq!(
+        view(&c, &seller, "order", &oid, AT).unwrap()["releaseMinutes"],
+        Value::Null
+    );
+    let overdue = after(AT, 60).unwrap();
+    assert_eq!(
+        view(&c, &buyer, "order", &oid, &overdue).unwrap()["releaseMinutes"],
+        Value::Null
+    );
+    assert_eq!(seller_record(&c, &seller, &overdue)["onTimePercent"], 80.0);
     let later = "2026-12-01T01:00:00Z";
     orders::expire_orders(&c, later).unwrap();
+    assert_eq!(seller_record(&c, &seller, later)["onTimePercent"], 80.0);
     assert_eq!(
         view(&c, &seller, "myListings", "", later).unwrap()["items"][0]["hiddenReason"],
         json!("overdue")
@@ -1477,6 +1594,11 @@ fn a_handler_delivers_even_when_the_buyer_can_no_longer_trade() {
         "delivered"
     );
     assert_eq!(state(&c, &card), "held");
+    // An immediate award to the buyer is still a missed seller delivery.
+    sales(&c, &seller, &buyer, &item, AT, &[60; 4]);
+    let record = seller_record(&c, &seller, AT);
+    assert_eq!(record["sold"], 5);
+    assert_eq!(record["onTimePercent"], 80.0);
 }
 
 /// Shows the codes of unused cards and marks them handed to a third party.

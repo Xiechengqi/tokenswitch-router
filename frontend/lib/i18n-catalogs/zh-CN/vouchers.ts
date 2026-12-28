@@ -23,5 +23,19 @@ export default {
  "walletVoucher.redeemHeld": "兑入 {amount}",
  "walletVoucher.redeemLeft": "另有 {count} 个卡密未兑换，已留在输入框中。",
  "walletVoucher.redeemed": "已兑入 {amount}（{count} 张卡密）。",
- "walletVoucher.redeeming": "正在兑换 {done}/{count}…"
+ "walletVoucher.redeeming": "正在兑换 {done}/{count}…",
+ "walletVoucher.seller.advice": "还没有成交记录，建议先买小面额。",
+ "walletVoucher.seller.buyer": "1 位买家",
+ "walletVoucher.seller.buyers": "{count} 位买家",
+ "walletVoucher.seller.delivery": "{time}交卡",
+ "walletVoucher.seller.firstSales": "交满 3 单后，买家会看到你的交卡速度。",
+ "walletVoucher.seller.minutes": "约 {minutes} 分钟",
+ "walletVoucher.seller.new": "新卖家",
+ "walletVoucher.seller.onTime": "按时交卡 {percent}%",
+ "walletVoucher.seller.order": "成交 1 单",
+ "walletVoucher.seller.orders": "成交 {count} 单",
+ "walletVoucher.seller.period": "近 90 天",
+ "walletVoucher.seller.underMinute": "不到 1 分钟",
+ "walletVoucher.seller.wait": "这位卖家通常{time}交卡。",
+ "walletVoucher.sortLoaded": "只对已加载的挂售排序，加载更多后会重新排序。"
 } as const;

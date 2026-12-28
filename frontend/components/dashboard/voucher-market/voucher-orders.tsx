@@ -5,6 +5,7 @@ import {
   ExpandableRecordTable,
   type RecordTableColumn,
 } from "@/components/common/expandable-record-table";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import {
@@ -14,6 +15,7 @@ import {
   voucherNow,
   voucherOrderLane,
   voucherRead,
+  voucherSellerWait,
   voucherWaiting,
   type Order,
   type OrderDetail,
@@ -78,6 +80,7 @@ export function VoucherOrders({
 }) {
   const t = useVText(),
     status = useStatus();
+  const { t: translate } = useLocaleText();
   // Two tables can be mounted at once (Mine and Selling); ids stay unique.
   const ids = React.useId();
   const allId = `${ids}-all`,
@@ -199,24 +202,23 @@ export function VoucherOrders({
     {
       id: "state",
       header: t("Status", "状态"),
-      className: "w-24 sm:w-32",
-      cell: (o) => (
-        // Two lines at most on a phone; the full status is in the title.
-        <span
-          title={status(o.state)}
-          className={cn(
-            "line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5",
+      className: role === "buyer" ? "w-24 sm:w-52 lg:w-72" : "w-24 sm:w-32",
+      cell: (o) => {
+        const wait = !admin && voucherSellerWait(o, translate);
+        return (
+          <div className={cn("text-xs leading-4 sm:text-sm sm:leading-5",
             needsMe(o) ? "font-medium text-amber-700" : "text-slate-600",
-          )}
-        >
-          {status(o.state)}
-          {!admin && (o.sellerOverdue ?? o.stage === "seller_overdue") ? (
-            <span className="block text-xs font-semibold text-rose-700">
-              {t("Overdue", "已逾期")}
-            </span>
-          ) : null}
-        </span>
-      ),
+          )}>
+            <span className="line-clamp-2" title={status(o.state)}>{status(o.state)}</span>
+            {!admin && (o.sellerOverdue ?? o.stage === "seller_overdue") ? (
+              <span className="block text-xs font-semibold text-rose-700">
+                {t("Overdue", "已逾期")}
+              </span>
+            ) : null}
+            {wait ? <span className="block text-xs tabular-nums">{wait}</span> : null}
+          </div>
+        );
+      },
     },
     {
       id: "price",

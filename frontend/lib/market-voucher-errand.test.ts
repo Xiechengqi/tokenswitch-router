@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sortVoucherErrandListings, voucherErrandAlertCriteria, voucherErrandCoverage } from "./market-voucher-errand";
+import { sortVoucherListings, voucherErrandAlertCriteria, voucherErrandCoverage } from "./market-voucher-errand";
 
 const pricing = { usdCnyRateMicros: 7_200_000 };
 const listing = (over: { stock?: number; priceMinor?: number; currency?: "USD" | "CNY" } = {}) => ({
@@ -39,25 +39,32 @@ test("CNY totals compare through the live rate and are incomparable without it",
   assert.equal(stale.compareMicros, null);
 });
 
-test("covering listings sort cheapest first and ties keep server order", () => {
-  const first = { id: "server-first" };
-  const second = { id: "server-second" };
-  const expensive = { id: "expensive" };
-  const uncovered = { id: "uncovered" };
-  const cover = (total: number) => ({
-    neededQuantity: 1,
-    maxQuantity: 1,
-    covers: true,
-    totalMinor: total,
-    upToMinor: 1000,
-    compareMicros: BigInt(total) * 1000000n,
-  });
-  const sorted = sortVoucherErrandListings([uncovered, first, expensive, second], (item) => {
-    if (item === first || item === second) return cover(900);
-    if (item === expensive) return cover(1000);
-    return { ...cover(100), covers: false, compareMicros: null };
-  });
-  assert.deepEqual(sorted, [first, second, expensive, uncovered]);
+const offer = (id: string, onTimePercent: number | null, releaseMinutes: number | null, sold = 10) => ({
+  ...listing(), id, sellerRecord: { sold, buyers: sold, onTimePercent, releaseMinutes, newSeller: !sold },
+});
+
+test("unit price wins across currencies, then punctuality, speed and stable server order", () => {
+  const items = [
+    offer("new", null, null, 0), offer("two", null, null, 2), offer("slow", 95, 10),
+    offer("lower", 82, 1), offer("first", 95, 2),
+    { ...offer("second", 95, 2), currency: "CNY" as const, priceMinor: 6480 },
+    { ...offer("cheap", null, null, 0), priceMinor: 899 }, offer("fast", 95, 0.5),
+  ];
+  assert.deepEqual(sortVoucherListings(items, pricing).map((x) => x.id),
+    ["cheap", "fast", "first", "second", "slow", "lower", "two", "new"]);
+  assert.equal(items[0].id, "new");
+});
+
+test("an errand prioritizes coverage, then total cost and the same seller tie breaks", () => {
+  const items = [
+    { ...offer("short", 100, 1), priceMinor: 100, stock: 1 },
+    offer("slow", 95, 10), offer("fast", 95, 2),
+    { ...offer("one-card", 80, 12), faceMinor: 2000, priceMinor: 1700 },
+    { ...offer("shorter", 90, 1), priceMinor: 100, stock: 1 },
+  ];
+  const coverage = new Map(items.map((item) => [item.id, voucherErrandCoverage(item, 2000, pricing)]));
+  assert.deepEqual(sortVoucherListings(items, pricing, coverage).map((x) => x.id),
+    ["one-card", "fast", "slow", "short", "shorter"]);
 });
 
 test("an errand rounds its missing balance up to whole-dollar alert criteria", () => {

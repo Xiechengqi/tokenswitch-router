@@ -23,5 +23,19 @@ export default {
  "walletVoucher.redeemHeld": "Redeem {amount}",
  "walletVoucher.redeemLeft": "{count} codes were not redeemed and stay in the box.",
  "walletVoucher.redeemed": "{amount} added to your balance ({count} cards).",
- "walletVoucher.redeeming": "Redeeming {done}/{count}…"
+ "walletVoucher.redeeming": "Redeeming {done}/{count}…",
+ "walletVoucher.seller.advice": "No sales yet. Consider starting with a small voucher.",
+ "walletVoucher.seller.buyer": "1 buyer",
+ "walletVoucher.seller.buyers": "{count} buyers",
+ "walletVoucher.seller.delivery": "Delivery in {time}",
+ "walletVoucher.seller.firstSales": "Buyers will see your delivery time after 3 orders.",
+ "walletVoucher.seller.minutes": "about {minutes} min",
+ "walletVoucher.seller.new": "New seller",
+ "walletVoucher.seller.onTime": "{percent}% on time",
+ "walletVoucher.seller.order": "1 order",
+ "walletVoucher.seller.orders": "{count} orders",
+ "walletVoucher.seller.period": "Last 90 days",
+ "walletVoucher.seller.underMinute": "under 1 min",
+ "walletVoucher.seller.wait": "This seller usually delivers in {time}.",
+ "walletVoucher.sortLoaded": "Only loaded listings are sorted. Loading more may change the order."
 } as const;
