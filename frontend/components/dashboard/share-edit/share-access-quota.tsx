@@ -10,6 +10,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   accountCycleEnded,
   accountLedgerStatus,
+  accountRecoveryDisplay,
   accountResetBasisKey,
   accountResetBucketKey,
   accountResetReasonKey,
@@ -148,7 +149,8 @@ export function AccountResetStatus({
   const ended = accountCycleEnded(cycle, nowMs);
   // An ended cycle is no longer ready, whatever an older Server still says;
   // a worse reported state (error, needs reconcile) is kept as reported.
-  const recovery = diagnostics?.recovery;
+  const recovery = readFailed ? undefined : diagnostics?.recovery;
+  const review = accountRecoveryDisplay(recovery);
   const cycleStatus = diagnostics?.cycleSyncStatus ?? capability?.syncStatus;
   const status = ended && cycleStatus === "ready" ? "stale" : cycleStatus;
   const reason = (diagnostics?.cycleSyncStatus ? diagnostics.cycleReason : capability?.reason) ?? (ended ? "cycle_expired" : null);
@@ -160,7 +162,7 @@ export function AccountResetStatus({
     return t(accountResetStatusKey(status));
   };
   const causes = ["store", "write", "conflict", "provenance", "counters", "projection", "conversion", "integrity"] as const;
-  const cause = causes.find(key => key === recovery?.cause);
+  const cause = recovery?.count === 1 ? causes.find(key => key === recovery.cause) : undefined;
   const causeLabel = cause && t(`dashboard.userLimit.accountReset.cause.${cause}`);
   const manualOnly = recovery?.count === 1 && (cause === "store" || cause === "integrity" || cause === "provenance");
   const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
@@ -176,11 +178,6 @@ export function AccountResetStatus({
     cycle ? t("dashboard.userLimit.accountReset.basis", { basis: basisKey ? t(basisKey) : cycle.basis }) : null,
     observed != null ? `${t("dashboard.userLimit.accountReset.observed")} ${formatDateTime(observed, locale)}` : null,
     reason && !legacyLedger ? `(${reason})` : null,
-    !manualOnly && causeLabel,
-    recovery?.firstAtMs != null ? t("dashboard.userLimit.accountReset.checkDetails", {
-      time: formatDateTime(recovery.firstAtMs, locale), attempts: recovery.attempts ?? 0,
-    }) : null,
-    recovery?.nextRetryAtMs != null ? t("dashboard.userLimit.accountReset.nextCheck", { time: formatDateTime(recovery.nextRetryAtMs, locale) }) : null,
     t("dashboard.userLimit.accountReset.caveat"),
   ].filter(Boolean).join(" · ");
 
@@ -240,14 +237,45 @@ export function AccountResetStatus({
           })}
         </p>
       ) : null}
-      {(diagnostics?.ledgerError || legacyLedger) && (
-        <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg bg-amber-50 px-2 py-1 text-amber-900">
-          <span>{manualOnly ? causeLabel : recovery?.status === "recovering" ? t("dashboard.userLimit.accountReset.recovering")
-            : recovery?.status === "needsReview" ? t("dashboard.userLimit.accountReset.needsReview", { issues: recovery.count })
-              : t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_UNAVAILABLE")}</span>
-          {recovery && !manualOnly && onRecheck && !readFailed && <Button type="button" size="sm" variant="outline" className="h-9" isPending={checking} onPress={onRecheck}>
-            {t("dashboard.userLimit.accountReset.recheck")}
-          </Button>}
+      {!readFailed && (diagnostics?.ledgerError || legacyLedger) && (
+        <div className="grid min-w-0 gap-1 rounded-lg bg-amber-50 px-3 py-2 text-amber-900">
+          <div className="flex flex-wrap items-center gap-2">
+            <div role="status" className="min-w-0 flex-1 basis-48">
+              <p className="font-medium">{manualOnly ? causeLabel : recovery?.status === "recovering" ? t("dashboard.userLimit.accountReset.recovering")
+                : recovery?.status === "needsReview" ? t("dashboard.userLimit.accountReset.needsReview", { issues: recovery.count })
+                  : t("dashboard.userLimit.accountReset.reason.QUOTA_LEDGER_UNAVAILABLE")}</p>
+              {review?.impact && <p>{t(`dashboard.userLimit.accountReset.impact.${review.impact}`, { count: recovery?.blockedUserCount ?? 0 })}</p>}
+              {review?.reason && <p>{t(`dashboard.userLimit.accountReset.check.${review.reason}`)}</p>}
+            </div>
+            {review && !manualOnly && onRecheck && <Button type="button" size="sm" variant="outline" className="h-9" isPending={checking} onPress={onRecheck}>
+              {t("dashboard.userLimit.accountReset.recheck")}
+            </Button>}
+          </div>
+          {review && recovery && (recovery.firstAtMs != null || review.ref || (!manualOnly && causeLabel)) && (
+            <details className="min-w-0">
+              <summary className="w-fit cursor-pointer rounded py-1 font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px]">
+                {t("dashboard.userLimit.accountReset.recoveryDetails")}
+              </summary>
+              <div className="grid min-w-0 gap-1 border-t border-input pt-2 tabular-nums">
+                {!manualOnly && causeLabel && <p>{causeLabel}</p>}
+                {recovery.firstAtMs != null && <p>{t("dashboard.userLimit.accountReset.checkDetails", {
+                  time: formatDateTime(recovery.firstAtMs, locale), attempts: recovery.attempts ?? 0,
+                })}</p>}
+                {(recovery.attempts ?? 0) > 0 && recovery.lastAtMs != null && <p>{t("dashboard.userLimit.accountReset.lastCheck", {
+                  time: formatDateTime(recovery.lastAtMs, locale),
+                })}</p>}
+                {recovery.nextRetryAtMs != null && <p>{t("dashboard.userLimit.accountReset.nextCheck", {
+                  time: formatDateTime(recovery.nextRetryAtMs, locale),
+                })}</p>}
+                {review.ref && <p className="break-all">{t("dashboard.userLimit.accountReset.requestRef", { ref: review.ref })}</p>}
+                {!manualOnly && <p>{t("dashboard.userLimit.accountReset.reviewHint")}</p>}
+                {review.preview && <>
+                  <p>{t("dashboard.userLimit.accountReset.offlinePreview")}</p>
+                  <code className="select-all break-all rounded border border-input bg-white p-2 text-foreground">{review.preview}</code>
+                </>}
+              </div>
+            </details>
+          )}
         </div>
       )}
       {!diagnostics?.ledgerError && !readFailed && status === "stale" && onRecheck && (

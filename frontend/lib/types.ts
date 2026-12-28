@@ -447,6 +447,8 @@ export type AccountResetPreview = {
     recovery?: {
       status: "healthy" | "recovering" | "needsReview"; count: number; cause?: string | null;
       firstAtMs?: number | null; lastAtMs?: number | null; nextRetryAtMs?: number | null; attempts?: number;
+      blockedUserCount?: number; ownerBlocked?: boolean;
+      checkReason?: string | null; requestRef?: string | null; offlinePreview?: boolean;
     };
   };
   ledgerHealth?: {
