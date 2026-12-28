@@ -14,6 +14,7 @@ export function ToolKey({ credentials: c, name }: { credentials: Credentials; na
   const sentences = (...parts: string[]) => parts.join(locale === "zh-CN" ? "" : " ");
   const task = useAction();
   const [paste, setPaste] = React.useState(false);
+  const [unknown, setUnknown] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const secret = c.secret?.tool === name ? c.secret : undefined;
   if (!c.matchesActor) return null;
@@ -44,13 +45,15 @@ export function ToolKey({ credentials: c, name }: { credentials: Credentials; na
     {task.error && <Alert status="danger">{task.error}</Alert>}
     {existing && <label className="grid min-w-0 gap-1 text-xs text-slate-700">
       {t("account.apiKeys.paste")}
-      <input type="password" defaultValue={secret?.value} className={field} autoComplete="off" placeholder="ccrt_…" onChange={e => {
+      <input type="password" defaultValue={secret?.value} className={field} aria-invalid={unknown || undefined} autoComplete="off" placeholder="ccrt_…" onChange={e => {
         const value = e.target.value.trim();
         const valid = /^ccrt_[a-zA-Z0-9]{48}$/.test(value) && c.keys.some(k => value.startsWith(k.prefix));
         c.setSecret(valid ? {value,tool:name,created:false} : undefined);
         setPaste(true);
+        setUnknown(!!value && !valid);
       }} />
-      {!secret && <span className="break-words">{c.keys.map(k => k.name + " · " + k.prefix + "…").join(", ")}</span>}
+      {unknown && <span role="status" className="text-rose-700">{t("account.apiKeys.unknown")}</span>}
+      {!secret && <span className="break-words">{t("account.apiKeys.usable", { keys: c.keys.map(k => k.name + " · " + k.prefix + "…").join(locale === "zh-CN" ? "、" : ", ") })}</span>}
     </label>}
   </div>;
 }
