@@ -12,7 +12,7 @@ fn age_starts_with_settlement_and_an_expansion_does_not_double_delivery() {
     let ann = buyer("ann");
     let id = subscribed(&c, &ann, &offer, 30, T);
     let q = orders::expansion_quote(&c, &ann, &id, 60, T).unwrap();
-    orders::expand(&c, &ann, &id, &q.id, "extra", None, T).unwrap();
+    orders::expand(&c, &ann, &id, &q.id, "extra-key", None, T).unwrap();
     client(&c, true, T);
     let at = |day| history(&c, T + day * DAY_MS);
     assert!(at(10)["sellingDays"].is_null(), "nothing settled yet");
