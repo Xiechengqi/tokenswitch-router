@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import * as React from "react";
 import Link from "next/link";
@@ -228,6 +229,7 @@ export function ShareRentalDetail({
 
   return (
     <div className="grid min-w-0 gap-3">
+      <MaintenanceLine plan={subscription.maintenance} />
       <RentalNotice subscription={subscription} />
       {ended ? facts : <>
         <RentalQuotaHero lease={subscription} quota={quota} change={change} />

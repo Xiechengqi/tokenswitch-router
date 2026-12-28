@@ -175,7 +175,11 @@ pub(super) fn notify_tx(
         (None, Some((start, end, seconds))) if seconds >= STABLE => (start, Some(end), seconds),
         _ => return Ok(()),
     };
-    let key = |kind: &str| format!("{kind}:{lease}:{start}");
+    let window = crate::share_daily::maintenance::lease_overlap(c, lease, start, now)?;
+    let key = |kind: &str| match (kind, window) {
+        (DOWN, Some(until)) => format!("{kind}:{lease}:{start}:{until}"),
+        _ => format!("{kind}:{lease}:{start}"),
+    };
     let sent = |kind: &str| {
         c.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
@@ -192,7 +196,19 @@ pub(super) fn notify_tx(
     } else if down && (!s.exit_free || sent(FREE)?) {
         return Ok(());
     }
-    let queue = |kind: &str, payload: Value| -> Result<(), AppError> {
+    let queue = |kind: &str, mut payload: Value| -> Result<(), AppError> {
+        if let Some(until) = window {
+            if kind == DOWN {
+                if now * 1000 < until + 600_000 {
+                    return Ok(());
+                }
+                payload["overdue"] = json!(true);
+                payload["maintenanceEndMs"] = json!(until);
+            }
+            if kind == BACK && end.is_some_and(|t| t * 1000 < until) {
+                return Ok(());
+            }
+        }
         if !opted_out_tx(c, buyer, kind)? {
             enqueue_user_notification_tx(
                 c,
@@ -250,6 +266,12 @@ pub(crate) fn current_tx(
             |r| r.get::<_, bool>(0),
         )
         .market()?
+    {
+        return Ok(false);
+    }
+    if kind != FREE
+        && let Some(until) = crate::share_daily::maintenance::lease_overlap(c, lease, start, now)?
+        && (until > now * 1000 || (kind == DOWN && p["maintenanceEndMs"].as_i64() != Some(until)))
     {
         return Ok(false);
     }

@@ -3514,6 +3514,7 @@ export type ShareTerminationBlockedReason =
   | "billing_under_review";
 
 export type ShareMarketSubscription = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   addonOrders?: RentalAddonOrder[];
   renewalBlocked?: boolean;
   plan?: SharePlan;
@@ -3710,6 +3711,7 @@ export type ShareMarketReliability = {
 };
 
 export type ShareMarketListing = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   sellerStats?: {
     months: number;
     packs: number;
@@ -3798,6 +3800,7 @@ export type ShareMarketRentService = {
 };
 
 export type ShareMarketRentQuote = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   termsVersion?: string;
   effectiveParallelLimit?: number | null;
   id: string;

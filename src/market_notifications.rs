@@ -148,6 +148,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "每周收入汇总",
     },
     NotificationKind {
+        kind: "market_maintenance",
+        mandatory: false,
+        subject_en: "Planned maintenance",
+        subject_zh: "计划维护",
+    },
+    NotificationKind {
         kind: "share_daily_changed",
         mandatory: true,
         subject_en: "Your Share service changed",
@@ -1528,6 +1534,23 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy(event, p)
+        }
+        "market_maintenance" => crate::share_daily::maintenance::copy(p),
+        "share_daily_down" | "client_lease_down"
+            if p["overdue"] == true
+                || p["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|v| v["overdue"] == true)) =>
+        {
+            let mut copy = if event == "client_lease_down" {
+                client::copy(event, p)?
+            } else {
+                outage_copy(event, p)
+            };
+            copy.zh.insert_str(0, "超过了计划的维护时间。");
+            copy.en
+                .insert_str(0, "Maintenance has run past its scheduled end. ");
+            Some(copy)
         }
         "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
         "share_daily_refunded" => refund_copy(p),

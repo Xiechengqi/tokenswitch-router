@@ -186,6 +186,29 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "market_maintenance" {
+        let product = &item.payload["items"][0];
+        let id = field(product, "id")?;
+        match field(product, "kind")? {
+            "lease" => {
+                url.set_path("/client-market/");
+                url.set_query(Some("view=catalog&scope=mine"));
+                url.query_pairs_mut()
+                    .append_pair("recordId", &format!("lease:{id}"));
+            }
+            "seat" => {
+                url.set_path("/share-market/");
+                url.set_query(Some("scope=mine"));
+                url.query_pairs_mut().append_pair("subscriptionId", id);
+            }
+            _ => {
+                url.set_path("/share-market/");
+                url.set_query(Some("view=mine"));
+                url.query_pairs_mut().append_pair("daily", id);
+            }
+        }
+        return Some(url.to_string());
+    }
     if item.event_kind == "usage_high" {
         if item.payload["tokenMarket"] == true {
             url.set_path("/token-market/");
@@ -504,7 +527,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     let daily;
     let voucher;
     let (title, intro) = match item.event_kind.as_str() {
-        _ if client_action.is_some() || refund => {
+        _ if client_action.is_some() || refund || item.event_kind == "market_maintenance" => {
             daily = super::bilingual(item).unwrap_or_default();
             (daily.0.as_str(), daily.1.as_str())
         }
@@ -1242,6 +1265,8 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "Review key"
     } else if item.event_kind.starts_with("token_balance_") {
         "Top up"
+    } else if item.event_kind == "market_maintenance" && url.is_some() {
+        "查看详情 / View details"
     } else if item.event_kind == "client_ai_unreachable" {
         "Manage rental"
     } else if item.event_kind.starts_with("share_quota_") {

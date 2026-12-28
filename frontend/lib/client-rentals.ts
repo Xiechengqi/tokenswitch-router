@@ -36,6 +36,7 @@ export type ClientRentalDetail = {
     egressIp?: string | null; country?: string | null; egressDiffers?: boolean; title?: string | null;
     aiReach?: ClientAiReach;
     endingAt?: number | null;
+    maintenance?: import("./market-maintenance").Maintenance | null;
     outage?: import("./online-client-market").ClientLeaseOutage | null;
     outageUnchargedSeconds?: number;
     reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;

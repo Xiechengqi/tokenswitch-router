@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 import { UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
@@ -343,6 +344,7 @@ export function Shop({
                     )}
                   </div>
                 </div>
+                <MaintenanceLine plan={item.maintenance} shop />
                 {open !== item.id && <UsageTrend value={item.usageComparison} showModel highOnly />}
                 {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
               </li>
@@ -365,6 +367,7 @@ export function Shop({
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={item.fixedModel ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : undefined}>
                     {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)} · {whyNot(item, wanted, w)}
+                    <MaintenanceLine plan={item.maintenance} shop />
                     <SellerHistory compact record={item.sellerRecord} />
                   </Who>
                   {item.own ? (

@@ -1,4 +1,5 @@
 "use client";
+import { MaintenancePanel } from "@/components/market/maintenance";
 /*
  * The seller's side of the Client market: Clients listed for rent, Clients
  * rented out now, and past rentals. From here a seller changes terms, pauses
@@ -433,6 +434,7 @@ export function SellerWorkspace({
   if (!loaded) return <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</p>;
   return (
     <div className="grid min-w-0 gap-4">
+      {installationId && <MaintenancePanel clientId={installationId} />}
       {addOpen && !installationId ? <ClientListingAddDialog initialId={initialInstallation} onClose={onAddClose} onListed={onChanged} sharedPaidAccess={listings.some((listing) => listing.cyclePriceMinor > 0 && listing.state === "listed")} /> : null}
       {!installationId ? (
         <OnlineSellingToolbar listedCount={scoped.length} query={query} onQuery={(next) => {

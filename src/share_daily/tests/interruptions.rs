@@ -503,3 +503,95 @@ fn tiny_and_previously_announced_refunds_stay_in_the_wallet_without_another_noti
         assert_eq!(note_count(&c, "ann", REFUND), i64::from(legacy));
     }
 }
+
+fn planned(c: &Connection, from: i64, to: i64) {
+    c.execute("INSERT INTO market_maintenance(id,installation_id,seller,request_key,start_ms,end_ms,reason,status,created_ms,updated_ms)
+        VALUES('plan','client-a','seller','planned-work',?1,?2,'upgrade','open',?1,?1)",params![from,to]).unwrap();
+}
+
+#[test]
+fn maintenance_silences_both_roles_until_ten_minutes_past_the_end() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    let end = T + HOUR_MS;
+    planned(&c, T, end);
+    stop(&c, T, "requests_failing");
+    for at in [T + WAIT, end - 1, end, end + WAIT - 1] {
+        sweep(&c, at);
+        for who in ["ann", "seller"] {
+            assert_eq!(note_count(&c, who, DOWN), 0);
+        }
+    }
+    let detail = views::detail(&c, &sub(&c, &id).unwrap(), false, end + WAIT).unwrap();
+    assert_eq!(detail["outageSinceMs"], T);
+    assert_eq!(detail["maintenance"]["overdue"], true);
+    for _ in 0..2 {
+        sweep(&c, end + WAIT);
+    }
+    for who in ["ann", "seller"] {
+        assert_eq!(note_count(&c, who, DOWN), 1);
+        let notice = payload(&c, who, DOWN);
+        assert_eq!(notice["outageSinceMs"], T);
+        let copy = crate::market_notifications::localized_copy(DOWN, &notice).unwrap();
+        assert!(copy.zh.contains("超过了计划的维护时间") && copy.en.contains("scheduled end"));
+    }
+    recover(&c, end + 2 * WAIT);
+    sweep(&c, end + 3 * WAIT);
+    for who in ["ann", "seller"] {
+        assert_eq!(note_count(&c, who, BACK), 1);
+    }
+}
+
+#[test]
+fn recovery_inside_maintenance_does_not_replay_and_refunds_match_each_lot() {
+    let run = |maintenance: bool| {
+        let (c, ids) = renewals::purchases(2, 0);
+        if maintenance {
+            planned(&c, T, T + 8 * HOUR_MS);
+        }
+        let at = half_day(&c);
+        for id in &ids {
+            used(&c, id, day_of(T), 0, true);
+        }
+        pass(&c, at);
+        let rows=rows(&c,"SELECT s.share_id,d.down_seconds,d.refund_units,d.fee_units,d.commission_units
+            FROM share_daily_settlements d JOIN share_daily_subscriptions s ON s.id=d.subscription_id ORDER BY s.share_id",
+            [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.1 == 7 * 3600 && r.2 > 0));
+        (rows, wallet_of(&c, "cat"), records::history(&c, at))
+    };
+    assert_eq!(run(false), run(true));
+
+    let (c, offer) = market();
+    subscribed(&c, &buyer("bob"), &offer, 30, T);
+    planned(&c, T + 2 * WAIT, T + 8 * WAIT);
+    stop(&c, T, "requests_failing");
+    sweep(&c, T + WAIT);
+    recover(&c, T + 3 * WAIT);
+    sweep(&c, T + 4 * WAIT);
+    sweep(&c, T + 10 * WAIT);
+    for who in ["bob", "seller"] {
+        assert_eq!(note_count(&c, who, DOWN), 1);
+        assert_eq!(note_count(&c, who, BACK), 0);
+    }
+}
+
+#[test]
+fn an_already_announced_interruption_gets_a_single_overrun_notice() {
+    let (c, offer) = market();
+    subscribed(&c, &buyer("ann"), &offer, 30, T);
+    stop(&c, T, "requests_failing");
+    sweep(&c, T + WAIT);
+    planned(&c, T + 2 * WAIT, T + 5 * WAIT);
+    sweep(&c, T + 6 * WAIT - 1);
+    assert_eq!(note_count(&c, "ann", DOWN), 1);
+    for _ in 0..2 {
+        sweep(&c, T + 6 * WAIT);
+    }
+    assert_eq!(note_count(&c, "ann", DOWN), 2);
+    assert_eq!(payload(&c, "ann", DOWN)["overdue"], true);
+    recover(&c, T + 7 * WAIT);
+    sweep(&c, T + 8 * WAIT);
+    assert_eq!(note_count(&c, "ann", BACK), 1);
+}

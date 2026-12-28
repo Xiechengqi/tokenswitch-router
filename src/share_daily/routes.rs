@@ -88,7 +88,7 @@ pub(crate) fn router() -> Router<ServerState> {
 
 type Answer = Result<Json<Value>>;
 
-async fn private(mut response: Response) -> Response {
+pub(super) async fn private(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, no-store"),
@@ -96,7 +96,7 @@ async fn private(mut response: Response) -> Response {
     response
 }
 
-async fn session(state: &ServerState, headers: &HeaderMap) -> Result<AuthSession> {
+pub(super) async fn session(state: &ServerState, headers: &HeaderMap) -> Result<AuthSession> {
     crate::api::resolve_router_session(state, headers)
         .await?
         .ok_or_else(|| AppError::Unauthorized("login required".into()))
@@ -529,7 +529,7 @@ async fn claim(
     Ok(Json(views::detail(&c, &sub(&c, &id)?, false, now())?))
 }
 
-fn seller(session: &AuthSession) -> offers::Seller {
+pub(super) fn seller(session: &AuthSession) -> offers::Seller {
     offers::Seller {
         id: session.user_id.clone(),
         email: session.email.trim().to_ascii_lowercase(),

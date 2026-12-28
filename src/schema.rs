@@ -666,6 +666,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (214, include_str!("../schema/0214_market_todos.sql")),
     (215, include_str!("../schema/0215_wallet_statement.sql")),
+    (216, include_str!("../schema/0216_market_maintenance.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1667,7 +1668,7 @@ mod tests {
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
     // Migration 208 adds call-only key requests, daily use and older key aliases.
     // Migration 211 adds the shared seller response window.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 433;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 434;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

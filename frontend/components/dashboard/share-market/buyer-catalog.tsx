@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { PublicItemList } from "@/components/market/public-item-list";
@@ -139,6 +140,7 @@ function ListingCard({ listing, offers, focused, busy, onOpen, onAction, onManag
       onOpen={onOpen}
       footer={(
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-1">
+          <MaintenanceLine plan={listing.maintenance} shop />
           <span className={cn("text-xs font-medium", rentCount ? "text-emerald-700" : choices.length ? "text-amber-800" : "text-slate-600")}>{status}</span>
           {listing.viewerSubscriptionId ? (
             <Link href={shareMarketTenantHref(listing.viewerSubscriptionId)} className="button button--outline h-9 shrink-0 whitespace-nowrap">{t("shareRent.receipt.open")}</Link>
@@ -691,6 +693,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
           onOpen={item => setViewId(item.shareId)} onEdit={item => setViewId(item.shareId)}
           onConnect={item => setConnectId(item.shareId)}
           rentalFooter={lease && <div data-no-row-drawer className="grid min-w-0 gap-2.5 border-t border-slate-200 pt-2.5">
+            <MaintenanceLine plan={lease.maintenance} />
             <RentalQuotaPanel shareId={share.shareId} lease={lease} onManage={() => rentals.open({ shareId: share.shareId, subscriptionId: lease.id })} />
             <div className="flex min-w-0 items-center justify-between gap-2">
               <div className="grid min-w-0 gap-0.5 text-[11px] leading-4 text-slate-600">
@@ -710,6 +713,7 @@ function RentedShares({ families, query, ids: fallbackIds, model, recent, onChan
       {[...model.active.values()].filter(lease => !rented.some(s => s.shareId === lease.shareId)
         && !rentals.entries.some(item => item.shareId === lease.shareId)).map(lease =>
         <div key={lease.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-input p-3 text-sm">
+          <MaintenanceLine plan={lease.maintenance} />
           <span className="min-w-0 flex-1 break-all">{lease.subdomain || lease.shareId} · {t(subscriptionStatusKey(lease.status) ?? "shareMarket.unavailable")}</span>
           <Button size="sm" variant="outline" onPress={() => rentals.open({ shareId: lease.shareId, subscriptionId: lease.id })}>{t("onboard.manage")}</Button>
         </div>)}

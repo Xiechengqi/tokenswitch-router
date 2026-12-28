@@ -383,6 +383,10 @@ async fn main() -> Result<()> {
         registration_admission: Arc::new(RegistrationAdmissionLimiter::from_env()),
         dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
     };
+    crate::share_daily::maintenance::refresh(
+        &*state.store.conn.lock().await,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
     crate::token_market::worker::start(state.clone());
     crate::share_daily::worker::start(state.clone());
     crate::market_alerts::worker::start(state.clone());

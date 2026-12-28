@@ -197,6 +197,12 @@ async fn tick(state: &ServerState, next_listing_scan: &mut i64) -> Result<()> {
     let ts = now();
     let shares = {
         let c = state.store.conn.lock().await;
+        if let Err(error) = maintenance::advance(&c, ts) {
+            tracing::error!(%error, "Client maintenance refresh deferred");
+        }
+        if let Err(error) = maintenance::refresh(&c, ts) {
+            tracing::error!(%error, "Client maintenance routing deferred");
+        }
         concurrency::flush(&c, ts);
         // An unused product costs one query.
         if !exists(

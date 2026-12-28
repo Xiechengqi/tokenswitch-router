@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 import { UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
@@ -213,6 +214,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
       }
     >
       <UsageTrend value={item.usageComparison} showModel />
+      <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
       <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       {item.whole ? (
@@ -379,6 +381,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
       }
     >
       <UsageTrend value={item.usageComparison} showModel />
+      <MaintenanceLine plan={item.maintenance} shop />
       <SellerHistory record={item.sellerRecord} />
       {!item.own && <SellerRequestNotice />}
       <p className="leading-6 text-slate-700">{w(`给你 ${amount} 额度，${policy.trialHours} 小时内有效，不收费。`, `${amount} of quota for ${policy.trialHours} hours, free of charge.`)}</p>

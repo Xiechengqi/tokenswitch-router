@@ -328,7 +328,7 @@ fn detail_tx(
                     CASE WHEN r.activated_at IS NOT NULL THEN max(coalesce(unixepoch(p.period_start),r.activated_at),r.activated_at) END,
                     c.after_trial,c.status,
                     CASE WHEN r.reclaim_cancelled_at IS NULL AND r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_note END,
-                    l.check_json,{ENDING_AT}
+                    l.check_json,{ENDING_AT},r.installation_id
                FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
                LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
                LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
@@ -337,7 +337,7 @@ fn detail_tx(
                LEFT JOIN market_wallet_holds h ON h.id=c.activation_hold_id
               WHERE r.id=?1 AND r.buyer_id=?2 AND (r.state='starting' OR (r.state='active' AND r.grant_until>unixepoch()))"),
             params![record["installationId"].as_str(),actor.user_id],
-            |r| Ok(json!({"leaseId":r.get::<_,String>(0)?,"contractId":r.get::<_,Option<String>>(1)?,
+            |r| Ok((r.get::<_,String>(22)?,json!({"leaseId":r.get::<_,String>(0)?,"contractId":r.get::<_,Option<String>>(1)?,
                 "canDispute":r.get::<_,bool>(2)?,"openDispute":r.get::<_,bool>(3)?,"activationDeadline":r.get::<_,i64>(4)?,
                 "grantUntil":r.get::<_,i64>(5)?,"holdStatus":r.get::<_,Option<String>>(6)?,"canUpgrade":r.get::<_,bool>(7)?,
                 "migrationRequired":r.get::<_,bool>(8)?,
@@ -349,13 +349,13 @@ fn detail_tx(
                 "reclaimEffectiveAt":r.get::<_,Option<i64>>(13)?,"reclaimMode":r.get::<_,Option<String>>(14)?,
                 "reclaimReason":r.get::<_,Option<String>>(15)?,"billingFrom":r.get::<_,Option<i64>>(16)?,
                 "afterTrial":r.get::<_,Option<String>>(17)?,"contractStatus":r.get::<_,Option<String>>(18)?,
-                "reclaimNote":r.get::<_,Option<String>>(19)?.filter(|note| !note.is_empty())})),
+                "reclaimNote":r.get::<_,Option<String>>(19)?.filter(|note| !note.is_empty())}))),
         ).optional().map_err(db_error("read buyer lease actions"))?
     } else {
         None
     };
     let rental = rental
-        .map(|mut rental| -> Result<Value, AppError> {
+        .map(|(client, mut rental)| -> Result<Value, AppError> {
             if let (Some(lease), Some(from)) =
                 (rental["leaseId"].as_str(), rental["billingFrom"].as_i64())
             {
@@ -373,6 +373,13 @@ fn detail_tx(
                     rental["settledThrough"] = json!(billed.settled_through);
                 }
             }
+            rental["maintenance"] = json!(crate::share_daily::maintenance::view(
+                conn,
+                &client,
+                Utc::now().timestamp_millis(),
+                Some(&actor.user_id),
+                rental["outage"]["startedAt"].as_i64().map(|at| at * 1000)
+            )?);
             Ok(rental)
         })
         .transpose()?;

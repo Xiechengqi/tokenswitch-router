@@ -43,6 +43,7 @@ export type SellerRecord = {
   };
 };
 export type Offered = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   shareName: string | null;
   appType: string;
   providerType: string;
@@ -84,6 +85,7 @@ export type Item = Offered & {
 export type Catalog = { policy: Policy; items: Item[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   sellerRecord?: SellerRecord;
   service?: Pick<Offered, "providerIdentity" | "subscriptionLevel" | "fixedModel">;
   id: string;

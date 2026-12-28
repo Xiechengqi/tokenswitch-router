@@ -25,6 +25,8 @@ pub(crate) struct Buyer {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Quote {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<Value>,
     pub id: String,
     pub kind: &'static str,
     pub offer_id: String,
@@ -347,6 +349,7 @@ fn save_quote(
     };
     let sold = content_notices::snapshot(c, &share)?;
     let q = Quote {
+        maintenance: maintenance::view(c, &o.installation, ts, None, None)?,
         id: id("sdq"),
         kind: if s.is_some() { "expand" } else { "base" },
         offer_id: o.id.clone(),

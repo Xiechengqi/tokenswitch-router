@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { LeaseActions } from "./lease-actions";
 import { LeaseExpiry } from "./lease-expiry";
@@ -112,6 +113,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
       {detail && row ? (
         <>
           <p className="break-all text-sm font-semibold">{clientRentalLabel(row)}</p>
+          <MaintenanceLine plan={rental?.maintenance} />
           {outage?.startedAt != null && (
             <div role="status" className="grid min-w-0 gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-950">
               <p>{t("clientMarket.outage.since", {

@@ -4430,3 +4430,28 @@ fn three_owner_dismissals_and_an_unavailable_seller_skip_automatic_refunds() {
     assert_eq!(review::admin_state(&c, &id).unwrap()["payout"], "disputed");
     assert_eq!(Token.selling(&c, "s").unwrap()["items"], json!([]));
 }
+
+#[test]
+fn maintenance_prefers_other_clients_but_keeps_the_only_source() {
+    let c = memory(300);
+    let t = terms(&c);
+    let mut a = offer("first", "a");
+    a.binding.installation = "maintenance-source".into();
+    let b = offer("second", "b");
+    let offers = [a, b];
+    c.execute("INSERT INTO market_maintenance(id,installation_id,seller,request_key,start_ms,end_ms,reason,status,created_ms,updated_ms)
+        VALUES('work','maintenance-source','s','request-0001',?1,?1+900000,'move','open',?1,?1)",params![T]).unwrap();
+    crate::share_daily::maintenance::refresh(&c, T).unwrap();
+    let selected = start(&c, &t, &offers, T).unwrap();
+    assert_eq!(selected.offer.share, "b");
+    let only = start(&c, &t, &offers[..1], T).unwrap();
+    assert_eq!(only.offer.share, "a");
+    c.execute(
+        "UPDATE market_maintenance SET status='finished',end_ms=?1",
+        params![T + 1],
+    )
+    .unwrap();
+    crate::share_daily::maintenance::refresh(&c, T + 1).unwrap();
+    assert!(!crate::share_daily::maintenance::snapshot().active("maintenance-source", T + 1));
+    assert_eq!(selected.offer.share, "b");
+}

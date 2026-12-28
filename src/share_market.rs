@@ -316,6 +316,8 @@ pub struct ShareMarketReliability {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seller_stats: Option<serde_json::Value>,
     pub provider_identity: crate::provider_presentation::PublicProviderIdentity,
@@ -447,6 +449,8 @@ pub struct SeatView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub addon_orders: Vec<rentals::OrderView>,
     pub renewal_blocked: bool,
@@ -901,6 +905,8 @@ impl RentOfferTerms {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentQuoteView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<serde_json::Value>,
     pub terms_version: String,
     pub effective_parallel_limit: Option<u32>,
     pub id: String,
@@ -5558,6 +5564,25 @@ fn subscription_view(
         None
     };
     Ok(SubscriptionView {
+        maintenance: if is_renter && can_release {
+            crate::share_daily::maintenance::view(
+                conn,
+                &record.installation_id,
+                Utc::now().timestamp_millis(),
+                Some(&record.renter_user_id),
+                if share_online {
+                    None
+                } else {
+                    crate::share_daily::maintenance::offline_since(
+                        conn,
+                        &record.installation_id,
+                        Utc::now().timestamp_millis(),
+                    )?
+                },
+            )?
+        } else {
+            None
+        },
         addon_orders: if is_renter
             && matches!(record.status.as_str(), SUB_RELEASED | SUB_GRANT_FAILED)
         {
@@ -6508,6 +6533,13 @@ impl AppStore {
             let rank_position = rank.and_then(|projection| projection.rank_position);
             let provider_score_bps = rank.and_then(|projection| projection.score_bps);
             listings.push(ListingView {
+                maintenance: crate::share_daily::maintenance::view(
+                    &conn,
+                    &installation_id,
+                    Utc::now().timestamp_millis(),
+                    None,
+                    None,
+                )?,
                 seller_stats: if scope == ShareMarketCatalogScope::Owner && is_owner {
                     Some(rentals::seller_stats(&conn, &id)?)
                 } else {
@@ -9576,7 +9608,19 @@ impl AppStore {
         for app in &mut public_snapshot.service.apps {
             app.provider_binding_fingerprint = None;
         }
+        let installation: String = conn.query_row(
+            "SELECT installation_id FROM share_market_listings WHERE id=?1",
+            params![listing_id],
+            |r| r.get(0),
+        )?;
         Ok(RentQuoteView {
+            maintenance: crate::share_daily::maintenance::view(
+                &conn,
+                &installation,
+                now_dt.timestamp_millis(),
+                None,
+                None,
+            )?,
             terms_version,
             effective_parallel_limit: rentals::parallel(
                 public_snapshot.parallel_limit,

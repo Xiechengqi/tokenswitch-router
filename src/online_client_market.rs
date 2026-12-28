@@ -6,7 +6,7 @@ use crate::{
     db::{Connection, OptionalExtension, Transaction, params},
     error::AppError,
     models::AuthSession,
-    share_daily::views::client_share_use,
+    share_daily::{maintenance, views::client_share_use},
 };
 use axum::{
     Json, Router,
@@ -1169,7 +1169,7 @@ fn create_quote(
     )
     .market()?;
     Ok(
-        json!({"id": quote_id, "expiresAt": expires_at, "expiresInSeconds": expires_at - now.timestamp(), "terms": projection, "walletFunding": funding}),
+        json!({"id": quote_id,"maintenance":maintenance::view(tx,installation,now.timestamp_millis(),None,None)?, "expiresAt": expires_at, "expiresInSeconds": expires_at - now.timestamp(), "terms": projection, "walletFunding": funding}),
     )
 }
 #[derive(Deserialize)]
@@ -1788,6 +1788,13 @@ async fn listings_value(
     );
     let mut listings = Vec::with_capacity(rows.len());
     for (mut item, offer) in rows {
+        item["maintenance"] = json!(maintenance::view(
+            &c,
+            &offer.id,
+            Utc::now().timestamp_millis(),
+            None,
+            None
+        )?);
         if let Some(count) = violations.get(&offer.seller) {
             item["violations30d"] = json!(count);
         }
@@ -2323,7 +2330,15 @@ fn buyer_leases(
         if row["state"] == "active"
             && let Some(id) = row["leaseId"].as_str()
         {
-            row["outage"] = json!(outage::status_tx(c, id, now)?);
+            let status = outage::status_tx(c, id, now)?;
+            row["maintenance"] = json!(maintenance::view(
+                c,
+                row["installationId"].as_str().unwrap(),
+                now * 1000,
+                Some(buyer_id),
+                status.as_ref().and_then(|s| s.started_at).map(|t| t * 1000)
+            )?);
+            row["outage"] = json!(status);
         }
     }
     Ok(rows)

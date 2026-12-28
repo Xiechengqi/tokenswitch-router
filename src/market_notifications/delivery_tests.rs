@@ -1989,3 +1989,22 @@ fn claim_notices_link_to_the_seller_row_without_free_text() {
         assert!(!notice_current_tx(&c, &notice, AT).unwrap());
     }
 }
+
+#[test]
+fn maintenance_delivery_has_both_languages_and_product_links() {
+    for (kind, link) in [
+        ("daily", "daily=product"),
+        ("seat", "subscriptionId=product"),
+        ("lease", "recordId=lease%3Aproduct"),
+    ] {
+        let notice = item(
+            "market_maintenance",
+            json!({"action":"scheduled","reason":"network",
+            "startMs":1800000000000_i64,"endMs":1800001800000_i64,
+            "items":[{"kind":kind,"id":"product","share":if kind=="lease" {None}else{Some("public-name")}}]}),
+        );
+        assert_eq!(purpose(&notice), Some("market_maintenance"));
+        let (_, _, text) = render_email(&notice, "https://router.example");
+        assert!(text.contains("换网络") && text.contains("Network change") && text.contains(link));
+    }
+}

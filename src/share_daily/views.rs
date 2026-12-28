@@ -199,6 +199,7 @@ pub(crate) fn catalog(
             "id": o.id,
             "revision": o.revision,
             "shareName": shown.name,
+            "maintenance": maintenance::view(c,&o.installation,ts,None,None)?,
             "sellerRecord": records[&o.seller],
             "usageComparison": crate::token_market::usage_check::public(c,"share",&o.share,None,Some(&o.seller))?,
             "appType": o.app,
@@ -356,6 +357,15 @@ fn summary(
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
     } else {
+        if s.status != "ended" {
+            view["maintenance"] = json!(maintenance::view(
+                c,
+                &s.installation,
+                ts,
+                Some(&s.buyer),
+                outage.as_ref().map(|o| o.0)
+            )?);
+        }
         let mut latest=c.query_row(
             "SELECT id,day,reason,opened_ms,resolution,note,resolved_ms FROM share_daily_claims WHERE subscription_id=?1 ORDER BY resolved_ms IS NULL DESC,opened_ms DESC LIMIT 1",
             params![s.id],claim_row).optional()?;

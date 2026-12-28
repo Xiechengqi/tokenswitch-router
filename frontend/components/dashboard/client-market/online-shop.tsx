@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import * as React from "react";
 import { Button } from "@heroui/react";
@@ -474,6 +475,7 @@ export function ClientOfferCard({
           {price}{monthly ? <span className="text-xs font-normal text-muted-foreground">{t("online.perMonth")}</span> : null}
         </span>
       </header>
+      <MaintenanceLine plan={listing.maintenance} shop />
       <div className="grid min-w-0 gap-1.5">
         <ClientEgressLine listing={listing} emphasize />
         {listing.physicalHost ? (

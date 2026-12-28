@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
@@ -164,6 +165,7 @@ function CardHeader({ s, changed, tag, children }: {
           {children}
         </div>
       </header>
+      <MaintenanceLine plan={s.maintenance} />
       {connect && !called && firstUse(s) && (
         <Notice compact
           title={s.kind === "trial"

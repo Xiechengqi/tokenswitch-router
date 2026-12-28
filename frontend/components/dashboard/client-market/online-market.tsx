@@ -1,4 +1,5 @@
 "use client";
+import { MaintenancePanel } from "@/components/market/maintenance";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { useRentedWorkspaces } from "./use-rented-workspaces";
 import type { ClientRentalSummary } from "@/lib/client-rentals";
@@ -341,6 +342,7 @@ function OnlineMarketView({
         <LazyRentalAuditPanel onTerminationOpen={openTermination} revision={auditRevision} />
       ) : view === "selling" ? (
         <div className="grid min-w-0 gap-4">
+          {authenticated && <MaintenancePanel />}
           {!showInventory && guide}
           <BuyersWaiting market="client" version={reloadVersion} names={clientAlertNames} />
           {showInventory && (inventory || !viewError) && <LazySellerWorkspace

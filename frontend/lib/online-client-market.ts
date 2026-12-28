@@ -11,6 +11,7 @@ export type ListingAvailability =
 export type ClientBuyerAction = "rent" | "self_rent" | "request_access" | "login" | "unavailable";
 
 export type OnlineListing = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   installationId: string;
   providerId: string | null;
   label: string;
@@ -139,6 +140,7 @@ export type ClientLeaseOutage = {
 };
 
 export type OnlineLease = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   outage?: ClientLeaseOutage | null;
   /** Business deadline in seconds. No deadline for a renewing or open-ended lease. */
   endingAt?: number | null;
@@ -273,6 +275,7 @@ export function clientLeaseTermText(
 }
 
 export type OnlineQuote = {
+  maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   id: string;
   walletFunding: MarketWalletQuoteFunding | null;
   terms: {

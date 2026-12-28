@@ -29,7 +29,7 @@ const VISIBLE: &str = "WITH visible AS (
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
-            'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
+            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed'
@@ -197,10 +197,12 @@ fn feed_tx(
             || item.payload.get("leaseId").is_some()
             || item.payload.get("shortfallUnits").is_some()
             || item.payload.get("overflowLimitUsd").is_some()
+            || item.payload["overdue"] == true
             || matches!(
                 item.event_kind.as_str(),
                 "market_sold"
                     | "seller_income_week"
+                    | "market_maintenance"
                     | "share_daily_changed"
                     | "token_claim"
                     | "share_daily_claim"

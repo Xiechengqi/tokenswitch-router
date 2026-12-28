@@ -307,7 +307,7 @@ pub(super) fn survey(
             load,
         })
         .collect::<Vec<_>>();
-    rows.sort_by(|a, b| a.rank(pressure, false, 0).cmp(&b.rank(pressure, false, 0)));
+    sort_choices(&mut rows, now, pressure, false, 0);
     Ok(rows
         .iter()
         .map(|x| {
@@ -348,6 +348,17 @@ struct Choice<'a> {
     tier: usize,
     load: Load,
     rate: i64,
+}
+
+fn sort_choices(choices: &mut [Choice<'_>], now: i64, pressure: bool, quality: bool, oldest: i64) {
+    let maintenance = crate::share_daily::maintenance::snapshot();
+    let deferred = |x: &Choice<'_>| maintenance.active(&x.offer.binding.installation, now);
+    choices.sort_by(|a, b| {
+        deferred(a).cmp(&deferred(b)).then_with(|| {
+            a.rank(pressure, quality, oldest)
+                .cmp(&b.rank(pressure, quality, oldest))
+        })
+    });
 }
 
 impl Choice<'_> {
@@ -541,10 +552,9 @@ pub(super) fn select_tx(
     let original = best(false, false);
     let balanced = best(true, false);
     let adjusted = best(true, true);
-    choices.sort_by(|a, b| {
-        a.rank(pressure, quality, oldest)
-            .cmp(&b.rank(pressure, quality, oldest))
-    });
+    // Confirm normal suppliers first. A maintained Client remains the fallback
+    // when all other offers were ineligible or fail seller confirmation.
+    sort_choices(&mut choices, now, pressure, quality, oldest);
     let mut chosen = None;
     for choice in choices {
         if confirm(choice.offer)? {

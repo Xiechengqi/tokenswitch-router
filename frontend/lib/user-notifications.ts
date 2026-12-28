@@ -7,7 +7,7 @@ import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
 import { faceLabel, money } from "./market-vouchers";
 import voucherNotices from "./voucher-order-notices.json";
-import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
+import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
 
 export type UserNotification = {
@@ -109,7 +109,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
-    "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
+    "market_maintenance", "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
   const title = zh && typeof payload.titleZh === "string" && payload.titleZh
@@ -147,6 +147,14 @@ export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification
 
 /** Links are constructed locally; never follow a URL from notification payloads. */
 export function notificationHref(item: UserNotification): string {
+  if (item.eventKind === "market_maintenance" && Array.isArray(item.payload.items)) {
+    const product = item.payload.items[0];
+    if (typeof product?.id === "string") {
+      if (product.kind === "lease") return clientMarketTenantHref("lease:" + product.id);
+      if (product.kind === "seat") return shareMarketTenantHref(product.id);
+      return shareDailyHref("mine", product.id);
+    }
+  }
   const rental = clientLeaseActions(item);
   if (rental) return rental[0].href;
   if (item.eventKind === "seller_income_week") return PROVIDER_INCOME_HREF;

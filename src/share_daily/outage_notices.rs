@@ -26,10 +26,15 @@ pub(super) fn due(c: &Connection, ts: i64, client: Option<&str>) -> Result<Vec<S
     rows(c,
         "SELECT DISTINCT CASE WHEN ?4 IS NULL THEN s.installation_id ELSE s.share_id END FROM share_daily_subscriptions s
          LEFT JOIN share_daily_outages o ON o.share_id=s.share_id AND o.ended_ms IS NULL
+         LEFT JOIN market_maintenance m ON m.id=(SELECT id FROM market_maintenance
+            WHERE installation_id=s.installation_id AND status IN ('open','finished')
+              AND end_ms>o.started_ms AND start_ms<=?2+?3 AND end_ms>start_ms
+            ORDER BY end_ms DESC LIMIT 1)
          LEFT JOIN share_daily_events e ON e.seq=(SELECT max(seq) FROM share_daily_events
             WHERE subject='outage:'||s.share_id)
          WHERE (?4 IS NULL OR s.installation_id=?4) AND s.kind='paid' AND s.status IN ('active','renewing') AND (
-           (o.started_ms BETWEEN ?1 AND ?2 AND o.reason!='router_gap' AND o.started_ms+?3>COALESCE(e.created_ms,-1))
+           (coalesce(m.end_ms,o.started_ms) BETWEEN ?1 AND ?2 AND o.reason!='router_gap'
+            AND coalesce(m.end_ms,o.started_ms)+?3>COALESCE(e.created_ms,-1))
            OR (o.started_ms IS NULL AND e.kind='share_daily_down' AND
              (SELECT ended_ms FROM share_daily_outages WHERE share_id=s.share_id
               ORDER BY started_ms DESC LIMIT 1)<=?2)) ORDER BY 1",
@@ -101,7 +106,7 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
     let mut groups = Groups::new();
     let mut decisions = Vec::new();
     for share in due(c, ts, Some(client))? {
-        collect(c, &share, ts, &mut groups, &mut decisions)?;
+        collect(c, client, &share, ts, &mut groups, &mut decisions)?;
     }
     for ((role, user, kind, reason), parts) in groups {
         // The seller already gets one alert for the whole Client.
@@ -116,7 +121,10 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
         let first = &parts[0];
         let since = decisions[first.decision].since;
         let id = &first.id;
-        let key = format!("daily-outage:{role}:{id}:{since}:{kind}");
+        let mut key = format!("daily-outage:{role}:{id}:{since}:{kind}");
+        if let Some(end) = first.payload["maintenanceEndMs"].as_i64() {
+            key.push_str(&format!(":{end}"));
+        }
         let payload = if parts.len() == 1 {
             first.payload.clone()
         } else {
@@ -149,6 +157,7 @@ pub(super) fn sweep(c: &Connection, client: &str, ts: i64) -> Result<()> {
 
 fn collect(
     c: &Connection,
+    client: &str,
     share: &str,
     ts: i64,
     groups: &mut Groups,
@@ -166,7 +175,12 @@ fn collect(
         .as_ref()
         .is_some_and(|(_, since, _)| *since == run.since);
     let mark = |kind| event(c, &subject, ROUTER, kind, json!({"sinceMs": run.since}), ts);
+    let window = maintenance::overlap(c, client, run.latest.from, ts)?;
     let kind = if let Some(end) = run.latest.to {
+        // A recovery inside the window must not be replayed at the next sweep.
+        if window.is_some_and(|until| until > end) {
+            return mark(SKIP);
+        }
         if ts - end < WAIT || !last.as_ref().is_some_and(|(kind, _, _)| kind == DOWN) {
             return Ok(());
         }
@@ -176,7 +190,9 @@ fn collect(
         }
         BACK
     } else {
-        if same || ts - run.latest.from < WAIT {
+        let announced =
+            same && window.is_none_or(|until| last.as_ref().is_some_and(|(_, _, at)| *at >= until));
+        if announced || ts - window.unwrap_or(run.latest.from) < WAIT {
             return Ok(());
         }
         let capped = exists(
@@ -227,6 +243,12 @@ fn collect(
         // The outbox is the in-app feed. A new subscriber, a different
         // seller or someone who opted out never inherits a recovery.
         let mut p = json!({"share": label, "role": role, "outageSinceMs": run.latest.from});
+        if kind == DOWN
+            && let Some(until) = window
+        {
+            p["overdue"] = json!(true);
+            p["maintenanceEndMs"] = json!(until);
+        }
         if role == "buyer" {
             p["subscriptionId"] = json!(id);
         } else {
@@ -240,7 +262,8 @@ fn collect(
                     "SELECT id FROM market_notification_outbox
                      WHERE recipient_user_id=?1 AND created_at=?2 AND audience=?3
                        AND event_kind='share_daily_down' AND (status!='suppressed' OR read_at IS NOT NULL)
-                       AND (dedupe_key=?4 OR EXISTS(SELECT 1 FROM json_each(payload_json,'$.items') i
+                       AND (dedupe_key=?4 OR COALESCE(payload_json->>'subscriptionId',payload_json->>'shareId')=?5
+                            OR EXISTS(SELECT 1 FROM json_each(payload_json,'$.items') i
                             WHERE COALESCE(i.value->>'subscriptionId', i.value->>'shareId')=?5))",
                     params![user, time(last.as_ref().unwrap().2)?, role,
                         format!("daily-outage:{role}:{id}:{}:{DOWN}", run.since), id],
@@ -337,6 +360,9 @@ pub(crate) fn current_tx(c: &Connection, user: &str, kind: &str, p: &Value) -> R
          AND ((?1='buyer' AND s.id=?2 AND s.buyer_user_id=?3)
            OR (?1='provider' AND s.share_id=?4 AND s.provider_user_id=?3))
          AND o.started_ms=?5 AND o.ended_ms IS ?6 AND o.reason!='router_gap'
+         AND NOT EXISTS(SELECT 1 FROM market_maintenance m WHERE m.installation_id=s.installation_id
+             AND m.status IN ('open','finished') AND m.start_ms<=?7 AND m.end_ms>m.start_ms
+             AND (m.end_ms>?7 OR (?6 IS NULL AND m.end_ms>coalesce(?8,?5))))
          AND NOT EXISTS(SELECT 1 FROM share_daily_outages n WHERE n.share_id=o.share_id
             AND n.started_ms>o.started_ms AND n.reason!='router_gap'))",
         params![
@@ -345,7 +371,9 @@ pub(crate) fn current_tx(c: &Connection, user: &str, kind: &str, p: &Value) -> R
             user,
             field("shareId"),
             p["outageSinceMs"].as_i64(),
-            end
+            end,
+            now(),
+            p["maintenanceEndMs"].as_i64()
         ],
     )
 }

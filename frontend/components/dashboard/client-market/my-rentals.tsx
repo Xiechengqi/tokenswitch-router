@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 // Shared rental card for Client → Mine and the installation-specific dialog.
 import { canEnter, workspaceEntry, workspaceWindow } from "@/lib/client-workspace";
 import { RentalDetailDrawer, useRentalDrawer } from "./rental-detail-drawer";
@@ -215,6 +216,7 @@ function RentalCard({
           {lease.cyclePriceMinor > 0 ? <span className="text-[11px] font-normal text-muted-foreground">{t("online.perMonth")}</span> : null}
         </strong>
       </header>
+      <MaintenanceLine plan={lease.maintenance} />
 
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <EgressIp lease={lease} />

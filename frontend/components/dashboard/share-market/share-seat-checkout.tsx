@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { requestFilterSummary } from "@/lib/provider-request-filter";
 import * as React from "react";
@@ -451,10 +452,11 @@ export function useShareSeatCheckout({
               {receipt?.state === "ready" ? <CheckCircle2 className="size-5 shrink-0 text-success" aria-hidden /> : step === "topup" ? <Wallet className="size-5 shrink-0 text-muted-foreground" aria-hidden /> : null}
               {title}
             </Modal.Heading>
-            {rentTarget ? <p className="mt-1 truncate text-xs text-muted-foreground" title={rentTarget.quote.offer.shareName}>{rentTarget.quote.offer.shareName}</p> : null}
+            {rentTarget ? <p className="mt-1 truncate text-xs text-muted-foreground" title={rentTarget.listing.subdomain || rentTarget.quote.offer.shareName}>{rentTarget.listing.subdomain || rentTarget.quote.offer.shareName}</p> : null}
           </div>
         </Modal.Header>
         <Modal.Body className="grid min-h-0 min-w-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain sm:max-h-[76dvh]">
+          {rentTarget && !receipt && <MaintenanceLine plan={rentTarget.quote.maintenance} shop />}
           {rentTarget && !rentTarget.listing.isOwner && !receipt && <SellerRequestNotice />}
           {quoting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}</p> : null}
           {unknown ? <p role="alert" className="rounded-lg bg-warning/10 px-3 py-2 text-sm text-amber-900">{t("shareCheckout.unknown")}</p> : null}

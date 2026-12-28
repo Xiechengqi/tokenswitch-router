@@ -1,4 +1,5 @@
 "use client";
+import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
@@ -124,6 +125,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
       )}
       {chosen ? (
         <>
+          <MaintenanceLine plan={quote ? quote.maintenance : chosen.maintenance} shop />
           <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} />
           {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">

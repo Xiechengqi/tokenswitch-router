@@ -1,4 +1,5 @@
 "use client";
+import { MaintenancePanel } from "@/components/market/maintenance";
 
 import { PublicIntro } from "@/components/layout/public-intro";
 import * as React from "react";
@@ -279,6 +280,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
           />
         </ClientShareMarketProvider>
       ) : null}
+      {workspace === "selling" && <MaintenancePanel />}
       {workspace === "selling" ? (
         <ShareMarketOwnerWorkspace
           listings={ownedListings ?? []}

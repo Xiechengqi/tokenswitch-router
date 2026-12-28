@@ -13,7 +13,7 @@ type Region = "core" | "market" | "share-market" | "client-market" | "vouchers" 
 
 const prefixRegion: Record<string, Region> = {
   common:"core",nav:"core",home:"core",auth:"core",accounts:"core",announcement:"core",feedback:"core",stats:"core",progress:"core",
-  market:"market",catalog:"market",availability:"market",marketAccess:"market",marketApproval:"market",marketCheckout:"market",marketTrial:"market",marketWallet:"market",marketNotifications:"market",walletQuick:"market",lease:"market",
+  maintenance:"market",market:"market",catalog:"market",availability:"market",marketAccess:"market",marketApproval:"market",marketCheckout:"market",marketTrial:"market",marketWallet:"market",marketNotifications:"market",walletQuick:"market",lease:"market",
   shareMarket:"share-market",shareCheckout:"share-market",shareRent:"share-market",shareSeatTerms:"share-market",shareRentalAudit:"share-market",shareTermination:"share-market",rental:"share-market",rentalAudit:"share-market",
   clientMarket:"client-market",clientCheckout:"client-market",clientTermination:"client-market",clientRentals:"client-market",clientTrial:"client-market",online:"client-market",workspace:"client-market",
   walletVoucher:"vouchers",billing:"vouchers",

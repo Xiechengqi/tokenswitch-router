@@ -1861,6 +1861,66 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_changes_lease_alerts_only_and_never_replays_recovery() {
+        let run = |minutes: i64| {
+            let c = crate::test_support::database().unwrap();
+            let tx = c.transaction().unwrap();
+            paid_listing(&tx, 0);
+            let buyer = actor("alpha");
+            commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+            let l = current(&tx, "physical").unwrap().unwrap();
+            let start = (stamp() / 3600 + 1) * 3600;
+            assert!(apply_status(&tx, "physical", 2, &status(2, Some(&l)), start).unwrap());
+            if minutes > 0 {
+                tx.execute("INSERT INTO market_maintenance(id,installation_id,seller,request_key,start_ms,end_ms,reason,status,created_ms,updated_ms)
+                    VALUES('work','physical','owner','planned-restart',?1,?2,'upgrade','open',?1,?1)",
+                    params![start*1000,(start+60*minutes)*1000]).unwrap();
+            }
+            let count = |kind: &str| {
+                tx.query_row(
+                    "SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1",
+                    params![kind],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+            };
+            for slot in 0..12 {
+                sample(&tx, "physical", false, start + slot * 300).unwrap();
+                assert_eq!(
+                    count("client_lease_down"),
+                    i64::from(slot * 5 >= minutes + 10)
+                );
+            }
+            let contract = wallet::contract_for_product_tx(&tx, "client_host", &l.id)
+                .unwrap()
+                .unwrap();
+            wallet::settle_client_termination_tail_tx(&tx, &contract, &iso(start + 3600).unwrap())
+                .unwrap();
+            for slot in 12..=26 {
+                sample(&tx, "physical", true, start + slot * 300).unwrap();
+            }
+            assert_eq!(count("client_lease_back"), i64::from(minutes < 60));
+            if minutes == 30 {
+                let p:String=tx.query_row("SELECT payload_json FROM market_notification_outbox WHERE event_kind='client_lease_down'",[],|r|r.get(0)).unwrap();
+                let notice: Value = serde_json::from_str(&p).unwrap();
+                assert_eq!(notice["startedAt"], start);
+                assert!(
+                    crate::market_notifications::localized_copy("client_lease_down", &notice)
+                        .unwrap()
+                        .zh
+                        .contains("超过了计划的维护时间")
+                );
+            }
+            let refund = outage::refunded_tx(&tx, &l.id, start, start + 3600).unwrap();
+            assert!(refund.0 > 0);
+            refund
+        };
+        let baseline = run(0);
+        assert_eq!(baseline, run(30));
+        assert_eq!(baseline, run(120));
+    }
+
+    #[test]
     fn outage_notices_follow_active_lease_samples_and_actual_refunds_once() {
         let c = crate::test_support::database().unwrap();
         let tx = c.transaction().unwrap();

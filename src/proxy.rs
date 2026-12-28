@@ -3772,8 +3772,16 @@ async fn execute_resolved_model_route(
         &parts.headers,
         &body_bytes,
     );
-    let (mut queue, sticky) =
+    let (mut queue, mut sticky) =
         model_route_queue_order(state, resolution, &target_scope, session, &candidates);
+    let maintenance = crate::share_daily::maintenance::snapshot();
+    let dispatch_ms = Utc::now().timestamp_millis();
+    let deferred_for_maintenance = maintenance.defer(
+        &mut queue,
+        &mut sticky,
+        |i| candidates[i].0.as_str(),
+        dispatch_ms,
+    );
     let streaming = model_route_request_streams(parts.uri.path(), &body_bytes);
     let default_header_timeout =
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs);
@@ -4067,6 +4075,17 @@ async fn execute_resolved_model_route(
                 route_outcome,
             )
             .await;
+        if let Some(original) = deferred_for_maintenance
+            && did_forward
+            && (status.is_success() || status.is_redirection())
+        {
+            maintenance.redirected(
+                &candidates[original].0,
+                target_share_id,
+                &resolution.user_id,
+                dispatch_ms,
+            );
+        }
         if let Some(session) = session
             && did_forward
             && (status.is_success() || status.is_redirection())

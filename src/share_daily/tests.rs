@@ -2415,3 +2415,20 @@ fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
     assert!(queue(true).is_null());
     sound(&c);
 }
+
+pub(super) fn maintenance_market() -> (Connection, i64) {
+    let (c, _) = renewals::purchases(2, 0);
+    c.execute(
+        "UPDATE installations SET owner_email='seller@example.org',owner_verified_at=created_at",
+        [],
+    )
+    .unwrap();
+    share(&c, "old-seat");
+    client_lease(&c, "active");
+    c.execute(
+        "UPDATE online_client_leases SET grant_until=?1,activated_at=?2",
+        params![(T + 30 * DAY_MS) / 1000, T / 1000],
+    )
+    .unwrap();
+    (c, T)
+}
