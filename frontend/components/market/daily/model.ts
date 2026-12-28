@@ -323,11 +323,15 @@ export function outageDefault(saved: Overflow) {
   return !saved.limitUsd || saved.outage === true;
 }
 
+/** Agreed to for outages, or already spending because today's quota is gone. */
+export function coversOutage(s: Subscription) {
+  return !!s.overflow?.limitUsd && (!!s.overflow.outage || dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) === "exhausted");
+}
+
 export function outageContinuation(s: Subscription, halt: ReturnType<typeof overflowHalt>) {
   if (s.kind !== "paid" || s.status !== "active" || s.whole || !s.overflow) return;
-  const enabled = s.overflow.limitUsd && s.overflow.outage;
-  if (s.outage && s.outageReason === "offline") return enabled ? halt ?? "running" : "off";
-  if (s.overflow.limitUsd && !enabled) return "prompt";
+  if (s.outage && s.outageReason === "offline") return coversOutage(s) ? halt ?? "running" : "off";
+  if (s.overflow.limitUsd && !s.overflow.outage) return "prompt";
 }
 
 export function overflowLimit(value: string) {

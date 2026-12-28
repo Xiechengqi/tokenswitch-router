@@ -46,6 +46,8 @@ test("outage consent defaults only on creation and the card reflects the one sha
   s.outage = true;
   assert.equal(outageContinuation(s, null), "off");
   assert.equal(outageContinuation({ ...s, overflow: { revision: 0 } }, null), "off");
+  // Today's quota is gone, so the buyer is paying as they go anyway.
+  assert.equal(outageContinuation({ ...s, currentDailyUsd: 20, usedTodayPicos: "20000000000000" }, null), "running");
   s.overflow = { ...old, outage: true };
   assert.equal(outageContinuation(s, null), "running");
   for (const halt of ["balance", "limit", "unsold"] as const) assert.equal(outageContinuation(s, halt), halt);

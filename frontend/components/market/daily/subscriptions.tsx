@@ -19,7 +19,7 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { card, daily, discountText, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { endReason, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
-import { canExpand, cost, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { canExpand, cost, coversOutage, dailyQuotaState, DAY, dayFee, downFirst, downOn, duration, HOUR, money, outageContinuation, overflowHalt, PERIOD, planName, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -249,7 +249,7 @@ function Card({ s, focused, changed, offers, policy, open, autoAdjust, adjustHan
   const overflow = active && !s.whole ? s.overflow : null;
   const quota = active && !s.whole && !s.outage && s.resetsAtMs > now ? dailyQuotaState(s.usedTodayPicos, s.currentDailyUsd) : "normal";
   const paid = quota === "exhausted" && !!overflow?.limitUsd;
-  const market = useData<Catalog>(overflow?.limitUsd && (quota !== "normal" || (s.outage && s.outageReason === "offline" && overflow.outage)) ? "models" : null, 0, 60_000);
+  const market = useData<Catalog>(overflow?.limitUsd && (quota !== "normal" || (s.outage && s.outageReason === "offline" && coversOutage(s))) ? "models" : null, 0, 60_000);
   const unsold = unsoldModels(s.models, market.data?.models);
   const halt = overflowHalt(overflow, s.models, unsold);
   const fallback = outageContinuation(s, halt);
