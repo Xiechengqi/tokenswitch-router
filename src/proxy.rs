@@ -1474,6 +1474,7 @@ pub struct ProxyRegistry {
     pending_routes: RwLock<HashMap<String, PendingRouteEntry>>,
     health_probe_failures: Mutex<HashMap<String, Instant>>,
     share_requests: Arc<ShareRequestRegistry>,
+    responses_ws_limiter: Arc<KeyedConcurrencyLimiter>,
     free_share_ip_limiter: Arc<KeyedConcurrencyLimiter>,
     image_limiter: Arc<KeyedConcurrencyLimiter>,
 }
@@ -3047,7 +3048,7 @@ async fn user_model_proxy_handler_inner(
 
     body_context.stage("unified_auth", None);
     if parts.extensions.get::<responses_ws::Probe>().is_some() {
-        return StatusCode::NO_CONTENT.into_response();
+        return responses_ws::probe_response(Some(verified.actor.user_id));
     }
     let principal = verified.actor.clone();
     parts.extensions.insert(verified);
@@ -6298,7 +6299,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         if api_user_email.is_some()
             && let Some(binding) = responses_ws::DirectBinding::from_route(&route)
         {
-            let mut response = StatusCode::NO_CONTENT.into_response();
+            let mut response = responses_ws::probe_response(api_user_id);
             response.extensions_mut().insert(binding);
             return response;
         }

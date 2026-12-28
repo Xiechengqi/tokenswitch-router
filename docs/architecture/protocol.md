@@ -350,7 +350,9 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - `schema/0088_account_quota_projection.sql`追加nullable历史`started_at_ms/quota_source_ref/quota_source_epoch/quota_bucket_id`和active/retired stream表。旧created_at秒级日志保持unknown provenance，不乘1000伪造精确。请求日志wire新增可选`startedAtMs/quotaAttribution`；账号用量仍以Server投影为权威。
 - `POST /v1/shares/:share_id/account-reset-preview`要求Share owner并经已签名`/_ctl/preview_account_reset`读取Server当前config/cycle/逐用户用量；不消费券、不改policy。设置/preview的`QUOTA_CYCLE_CONFLICT`保持409及白名单只读details/previewRequired，前端应重新预览；市场managed grant仍只读。真实账号接受性与部署另行验收。
 - 只读详情为 `GET /v1/shares/:share_id/account-reset-details?expectedConfigRevision=N`，要求 Share owner。独立 Share 域名使用 `GET /share-api/share/account-reset-details` 与 `POST /share-api/share/account-reset-preview`，凭 owner API token 和当前 host 确定 Share。Router 签名调用 Server 的 `/_ctl/account_reset_details`。响应含当前来源与周期、覆盖起点、最后有效观测、待恢复数和账本健康，普通打开或重试详情不触发额度刷新。原配置修订过期时返回 409。
-- 详情与预览可携带 `diagnostics.cycleSyncStatus`、`cycleReason` 和 `recovery`。前两项描述账号周期观测。`recovery.status` 可为 `healthy`、`recovering`、`needsReview`，并提供异常数量、检查次数和检查时间。按 `nextRetryAtMs` 刷新时只读详情。管理员点击“重新检查”时以 `policies: {}` 调用已有预览端点，Client 核对该 Share 的本地计量证据并刷新投影。保留 `accountResetCapability` 和逐用户拒绝原因作为策略准入依据。旧 Client 只返回 `QUOTA_LEDGER_UNAVAILABLE` 时合并显示一次，已有窗口仍可查看。
+- 详情与预览可携带 `diagnostics.cycleSyncStatus`、`cycleReason` 和 `recovery`。前两项描述账号周期观测。`recovery.status` 可为 `healthy`、`recovering`、`needsReview`，并提供异常数量、检查次数和检查时间。按 `nextRetryAtMs` 刷新时只读详情。管理员点击“重新检查账本”时以 `policies: {}` 调用已有预览端点，Client 核对该 Share 的本地计量证据并刷新投影。保留 `accountResetCapability` 和逐用户拒绝原因作为策略准入依据。旧 Client 只返回 `QUOTA_LEDGER_UNAVAILABLE` 时合并显示一次，已有窗口仍可查看。
+- `diagnostics.recovery` 可附带 `blockedUserCount` 和 `ownerBlocked`，表示此项账本保护对当前生效授权的 API 准入影响。按用户去重，应用同一限额及窗口判断。缺失时保留通用状态，不能由异常数推断受阻人数。单笔异常可附带 `cause`、`requestRef` 和 `checkReason`。复核结果 `terminalPending`、`valueEvidence`、`usageConflict`、`verification` 分别表示缺少可证实终态、美元等值用量待核、计量冲突及其他核验失败。
+- `offlinePreview=true` 仅提示主机管理员可离线预览旧版开流故障。界面需同时确认单笔所有者写入故障、金额待核及 `request_[0-9a-f]{16}` 格式。普通详情和复核都不能发起离线结算更正。不要把原始请求 ID、邮箱、协议回执或底层错误传给界面。
 - 详情和预览中的 `ledgerHealth` 为同一 Client 所有 Share 共用的容量信息。`revisionCount/admissionLimit` 表示在线修订数及上限，`totalRevisions` 对应累计 `usageWatermark`，`archivedRevisions` 表示已归档的修订数。`requestCount` 为累计请求身份数。`hotBytes/hotByteLimit` 统计未压缩原文，`archivedBytes` 统计压缩块。`revisionsLast24h` 统计近 24 小时开始的请求对应的在线修订，`estimatedDaysRemaining` 取两项上限中较早到达者，无样本时可为空。`lowDiskSpace` 单独提示磁盘风险。新增字段均可选，保留 `capacityWarning` 和 `retentionPolicy`，新策略为 `losslessExactArchive`。
 - `level` 取 `normal/notice/warning/critical/limited`。占用达到 70%、85%、95% 或预计剩余 14、7、3 天时依次提醒。缺少级别的旧 Client 只按已有占用比回退。`capacityLimited` 仅在实际触限时为真，影响设有账号周期 Token 上限的用户发起新请求及新增、重新启用或改动此上限。Client 通过逐用户 `reason` 返回 `QUOTA_LEDGER_CAPACITY_LIMIT`，周期观测状态独立。普通周期、不限额、美元等值策略及在途结算不受这项容量限制。
 - `supportedUserTokenPeriods` 控制能否新选策略。已宣告来源支持、但只有六个普通周期时，“账号重置周期”在单人和批量编辑中可见、禁选，并解释原因。Server 未提供详情端点时返回 `ACCOUNT_RESET_DETAILS_UNAVAILABLE`，可依据已协商能力及原有预览继续编辑。离线时展示已有周期快照，重新取得有效预览后才可新启用。市场托管授权遵循原合同。
@@ -512,9 +514,14 @@ Router **从不改写** Server 返回的 descriptor,只做校验(同步路径 `s
 
 统一 API 和直连 Share 允许在 `/v1/responses` 或 `/responses` 通过 GET 升级 WebSocket。握手校验密钥，直连同时检查 Share 权限和绑定。每个 `response.create` 使用新的请求编号，将顶层参数或 `response` 对象送进原有的 `POST /v1/responses` 流式流程。Router 从每个完整 SSE 事件提取 JSON 并发回一个 WebSocket 消息。每轮重新验证身份、路由、权限、并发和计费。统一入口的一次请求只更新时间戳一次，在 Share 权限检查时复核密钥仍有效。
 
-同一连接一次只允许一轮生成。并发提交第二轮会返回 409，已接受的一轮继续执行。`generate:false` 仅预热连接，临时输入只可由紧接的同模型请求引用一次。正常续轮可传 `previous_response_id`，取决于 Client 的缓存和身份绑定。`response.cancel` 或断开连接会释放该次请求。每条入站消息上限为当前请求体上限与 8 MiB 中较小者，空闲等待 120 秒，单次写出超时 30 秒。Router 最多同时维护 64 个此类连接。
+同一连接一次只允许一轮生成。并发提交第二轮会返回 409 `response_in_progress`，已接受的一轮继续执行。`response.cancel` 或断开连接会释放该次请求。每条入站消息上限为当前请求体上限与 8 MiB 中较小者，单次写出超时 30 秒。
 
-Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 仍用签名 HTTP 和 SSE，上游连接复用和输入计费遵循原 HTTP 路径。需同时升级 Client 才能执行该开关。
+- 两轮之间默认等待 300 秒（`TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS`，30–3600 秒），到期发送正常关闭帧。收到文本或二进制消息、生成结束时重新计时。生成期间暂停空闲计时。Router 在空闲和生成期间每 30 秒发送一次 Ping，Ping 和 Pong 都不会延长等待时间。
+- 每个 Router 实例默认最多同时保持 64 条连接（`TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS`，1–4096）。统一入口和直连 Share 共用限额。每位用户最多占四分之一，向上取整，至少 1 条。鉴权通过但没有用户 ID 时按客户端 IP 计数。超限时在升级前返回 HTTP 429。
+- 空闲连接不占用 Share 并发或账号名额。`generate:false` 只做预热，输入和内存租约最多保留 120 秒，紧接的同模型请求可以引用一次。引用有效预热 ID 时，模型不符或 `input` 不是数组会返回 400。
+- 预热 ID 未知、已用或过期，或 Client 找不到 `previous_response_id` 对应的历史时，返回 409 `previous_response_not_found`，`error.param` 为 `previous_response_id`。连接保持可用，调用方可去掉该 ID 并重发完整历史。其他 409 不表示历史丢失。
+
+Router 剥离外部的 `x-tokenswitch-responses-websocket`，在内部转为 POST 的请求上写入值 `1`，让新版 Client 对每一轮执行供应商的 WebSocket 开关。该标记只用于限制功能，无授权作用。Router 到 Client 每轮仍发送一个签名 HTTP POST 并接收 SSE，是否复用到上游的连接由 Client 决定。需同时升级 Client 才能执行该开关。
 
 ### 供应商模型策略与 Share 请求准入
 

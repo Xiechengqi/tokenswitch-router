@@ -33,6 +33,8 @@ pub const DEFAULT_PROXY_REQUEST_BODY_IDLE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_PROXY_REQUEST_MEMORY_BUDGET_MB: u64 = 256;
 pub const DEFAULT_PROXY_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_PROXY_RESPONSES_WS_MAX_CONNECTIONS: u64 = 64;
 pub const DEFAULT_PROXY_STREAM_IDLE_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_PROXY_MAX_REQUEST_LIFETIME_SECS: u64 = 7_200;
@@ -300,6 +302,8 @@ pub struct ProxyStreamConfig {
     pub request_memory_budget_mb: u64,
     pub response_header_timeout_secs: u64,
     pub first_event_timeout_secs: u64,
+    pub responses_ws_idle_timeout_secs: u64,
+    pub responses_ws_max_connections: u64,
     pub idle_timeout_secs: u64,
     pub downstream_stall_timeout_secs: u64,
     pub max_request_lifetime_secs: u64,
@@ -318,6 +322,8 @@ impl Default for ProxyStreamConfig {
             request_memory_budget_mb: DEFAULT_PROXY_REQUEST_MEMORY_BUDGET_MB,
             response_header_timeout_secs: DEFAULT_PROXY_RESPONSE_HEADER_TIMEOUT_SECS,
             first_event_timeout_secs: DEFAULT_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS,
+            responses_ws_idle_timeout_secs: DEFAULT_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS,
+            responses_ws_max_connections: DEFAULT_PROXY_RESPONSES_WS_MAX_CONNECTIONS,
             idle_timeout_secs: DEFAULT_PROXY_STREAM_IDLE_TIMEOUT_SECS,
             downstream_stall_timeout_secs: DEFAULT_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS,
             max_request_lifetime_secs: DEFAULT_PROXY_MAX_REQUEST_LIFETIME_SECS,
@@ -387,6 +393,18 @@ impl ProxyStreamConfig {
             self.first_event_timeout_secs,
             5,
             600,
+        )?;
+        validate_u64_range(
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+            self.responses_ws_idle_timeout_secs,
+            30,
+            3600,
+        )?;
+        validate_u64_range(
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
+            self.responses_ws_max_connections,
+            1,
+            4096,
         )?;
         validate_u64_range(
             "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS",
@@ -997,6 +1015,14 @@ impl Config {
                     "TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS",
                     DEFAULT_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS,
                 ),
+                responses_ws_idle_timeout_secs: env_u64(
+                    "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+                    DEFAULT_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS,
+                ),
+                responses_ws_max_connections: env_u64(
+                    "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
+                    DEFAULT_PROXY_RESPONSES_WS_MAX_CONNECTIONS,
+                ),
                 idle_timeout_secs: env_u64(
                     "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS",
                     DEFAULT_PROXY_STREAM_IDLE_TIMEOUT_SECS,
@@ -1363,6 +1389,8 @@ impl Config {
             "TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB",
             "TOKENSWITCH_ROUTER_PROXY_RESPONSE_HEADER_TIMEOUT_SECS",
             "TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS",
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS",
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS",
             "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS",
             "TOKENSWITCH_ROUTER_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS",
             "TOKENSWITCH_ROUTER_PROXY_MAX_REQUEST_LIFETIME_SECS",
@@ -1607,6 +1635,8 @@ TOKENSWITCH_ROUTER_PROXY_REQUEST_BODY_IDLE_TIMEOUT_SECS=30
 TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB=256
 TOKENSWITCH_ROUTER_PROXY_RESPONSE_HEADER_TIMEOUT_SECS=120
 TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS=120
+TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS=300
+TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS=64
 TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS=900
 TOKENSWITCH_ROUTER_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS=120
 TOKENSWITCH_ROUTER_PROXY_MAX_REQUEST_LIFETIME_SECS=7200
@@ -2211,6 +2241,8 @@ mod tests {
         assert_eq!(defaults.request_memory_budget_mb, 256);
         assert_eq!(defaults.response_header_timeout_secs, 120);
         assert_eq!(defaults.first_event_timeout_secs, 120);
+        assert_eq!(defaults.responses_ws_idle_timeout_secs, 300);
+        assert_eq!(defaults.responses_ws_max_connections, 64);
         assert_eq!(defaults.idle_timeout_secs, 900);
         assert_eq!(defaults.downstream_stall_timeout_secs, 120);
         assert_eq!(defaults.max_request_lifetime_secs, 7_200);
@@ -2231,6 +2263,8 @@ mod tests {
             "TOKENSWITCH_ROUTER_PROXY_REQUEST_MEMORY_BUDGET_MB=256",
             "TOKENSWITCH_ROUTER_PROXY_RESPONSE_HEADER_TIMEOUT_SECS=120",
             "TOKENSWITCH_ROUTER_PROXY_STREAM_FIRST_EVENT_TIMEOUT_SECS=120",
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_IDLE_TIMEOUT_SECS=300",
+            "TOKENSWITCH_ROUTER_PROXY_RESPONSES_WS_MAX_CONNECTIONS=64",
             "TOKENSWITCH_ROUTER_PROXY_STREAM_IDLE_TIMEOUT_SECS=900",
             "TOKENSWITCH_ROUTER_PROXY_DOWNSTREAM_STALL_TIMEOUT_SECS=120",
             "TOKENSWITCH_ROUTER_PROXY_MAX_REQUEST_LIFETIME_SECS=7200",
@@ -2359,6 +2393,26 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn responses_ws_limits_are_independent_of_request_lifetime() {
+        for (idle, connections, valid) in [
+            (30, 1, true),
+            (3_600, 4_096, true),
+            (29, 64, false),
+            (3_601, 64, false),
+            (300, 0, false),
+            (300, 4_097, false),
+        ] {
+            let config = ProxyStreamConfig {
+                responses_ws_idle_timeout_secs: idle,
+                responses_ws_max_connections: connections,
+                max_request_lifetime_secs: 1_000,
+                ..Default::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid);
+        }
     }
 
     #[test]

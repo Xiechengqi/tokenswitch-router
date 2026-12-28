@@ -5,6 +5,7 @@ mod agent_layers;
 mod codex_catalog;
 mod daily_queue;
 mod request_body;
+mod responses;
 mod share_refusals;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
@@ -152,6 +153,11 @@ impl QueueFixture {
                         assert_eq!(body["stream"],true);
                         assert!(body.get("type").is_none());
                         assert!(body.get("generate").is_none());
+                        if body["previous_response_id"] == "resp_missing" {
+                            return (StatusCode::CONFLICT, axum::Json(serde_json::json!({
+                                "error":{"code":"previous_response_not_found","param":"previous_response_id","message":"No response with ID resp_missing"}
+                            }))).into_response();
+                        }
                         if body["input"].is_array() {
                             assert_eq!(body["input"], serde_json::json!(["prepare", "continue"]));
                             assert!(body.get("previous_response_id").is_none());
@@ -1997,7 +2003,7 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
         for (payload, status) in [
             (
                 serde_json::json!({"type":"response.create","model":"test","previous_response_id":warm_id,"input":[]}),
-                Some(400),
+                Some(409),
             ),
             (
                 serde_json::json!({"type":"response.create","model":"test","input":"hold"}),
@@ -2019,6 +2025,10 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
                 .unwrap()
                 .unwrap();
             let event: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if payload["previous_response_id"] == warm_id {
+                assert_eq!(event["error"]["code"], "previous_response_not_found");
+                assert_eq!(event["error"]["param"], "previous_response_id");
+            }
             if let Some(status) = status {
                 assert_eq!(event["status"], status, "{event}");
             } else {

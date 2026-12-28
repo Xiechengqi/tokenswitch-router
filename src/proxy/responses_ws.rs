@@ -8,16 +8,27 @@ use axum::extract::{
 };
 use futures_util::{SinkExt, stream::SplitSink};
 use serde_json::json;
-use tokio::time::timeout;
+use tokio::time::{Instant as WsInstant, sleep_until, timeout};
 
 pub(super) const HEADER: &str = "x-tokenswitch-responses-websocket";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_EVENT: usize = crate::proxy_stream::MAX_PROXY_RESPONSES_STREAM_EVENT_BYTES;
-static SOCKETS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+const PING_PERIOD: Duration = Duration::from_secs(30);
+const WARM_TTL: Duration = Duration::from_secs(120);
 type Writer = SplitSink<WebSocket, Message>;
 
 #[derive(Clone)]
 pub(super) struct Probe;
+
+#[derive(Clone)]
+struct Identity(Option<String>);
+
+pub(super) fn probe_response(user_id: Option<String>) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.extensions_mut().insert(Identity(user_id));
+    response
+}
+
 #[derive(Clone)]
 pub(super) struct Turn(pub(super) Option<DirectBinding>);
 
@@ -134,13 +145,48 @@ impl Session {
     async fn run(self, socket: WebSocket) -> Result<(), ()> {
         let (mut writer, mut reader) = socket.split();
         let mut warm: Option<(String, Value, Lease)> = None;
-        while let Ok(Some(Ok(message))) = timeout(Duration::from_secs(120), reader.next()).await {
+        let idle = Duration::from_secs(
+            self.state
+                .config
+                .proxy_stream
+                .responses_ws_idle_timeout_secs,
+        );
+        let mut deadline = WsInstant::now() + idle;
+        let mut warm_deadline = deadline;
+        let mut ping = tokio::time::interval_at(WsInstant::now() + PING_PERIOD, PING_PERIOD);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            // Prioritize deadlines even when control frames are always ready.
+            let message = tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    drop(warm);
+                    write(&mut writer, Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::NORMAL,
+                        reason: "idle timeout".into(),
+                    }))).await?;
+                    break;
+                }
+                _ = sleep_until(warm_deadline), if warm.is_some() => {
+                    warm = None;
+                    continue;
+                }
+                _ = ping.tick() => {
+                    write(&mut writer, Message::Ping(Vec::new())).await?;
+                    continue;
+                }
+                incoming = reader.next() => match incoming {
+                    Some(Ok(message)) => message,
+                    _ => break,
+                }
+            };
             let raw = match message {
                 Message::Close(_) => break,
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Text(text) => text.into_bytes(),
                 Message::Binary(bytes) => bytes,
             };
+            deadline = WsInstant::now() + idle;
             // Per-message dispatch enters below the HTTP middleware. A
             // dynamic IP block must also apply to already open connections.
             if self
@@ -202,10 +248,12 @@ impl Session {
                     });
                     send(&mut writer, event.to_string()).await?;
                 }
+                warm_deadline = WsInstant::now() + WARM_TTL;
                 warm = Some((id, body, lease));
                 continue;
             }
             if let Some((id, mut pre, _lease)) = warm.take()
+                && WsInstant::now() < warm_deadline
                 && body["previous_response_id"].as_str() == Some(id.as_str())
             {
                 if !body["input"].is_array()
@@ -237,11 +285,9 @@ impl Session {
                 .as_str()
                 .is_some_and(|id| id.starts_with("resp_warm_"))
             {
-                send(
-                    &mut writer,
-                    error(400, "invalid_prewarm_continuation").to_string(),
-                )
-                .await?;
+                let mut event = error(409, "previous_response_not_found");
+                event["error"]["param"] = "previous_response_id".into();
+                send(&mut writer, event.to_string()).await?;
                 continue;
             }
             body.as_object_mut().unwrap().remove("generate");
@@ -260,6 +306,7 @@ impl Session {
                 tokio::pin!(turn);
                 loop {
                     tokio::select! {
+                        _ = ping.tick() => write(&mut writer, Message::Ping(Vec::new())).await?,
                         event = turn.next() => {
                             let Some((text, terminal)) = event else { break false };
                             send(&mut writer, text).await?;
@@ -283,6 +330,7 @@ impl Session {
                     }
                 }
             };
+            deadline = WsInstant::now() + idle;
             if cancelled {
                 send(&mut writer, error(499, "response_cancelled").to_string()).await?;
             }
@@ -357,7 +405,11 @@ fn error(status: u16, code: &str) -> Value {
     json!({"type":"error","status":status,"error":{"code":code,"message":code,"type":if status<500 {"invalid_request_error"}else{"server_error"}}})
 }
 async fn send(writer: &mut Writer, text: String) -> Result<(), ()> {
-    timeout(Duration::from_secs(30), writer.send(Message::Text(text)))
+    write(writer, Message::Text(text)).await
+}
+
+async fn write(writer: &mut Writer, message: Message) -> Result<(), ()> {
+    timeout(Duration::from_secs(30), writer.send(message))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
@@ -460,14 +512,36 @@ pub(super) async fn upgrade(
         };
         session.direct = Some(binding.clone());
     }
-    let Ok(slot) = SOCKETS.try_acquire() else {
+    let Some(Identity(user_id)) = auth.extensions().get::<Identity>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let key = match user_id {
+        Some(id) => format!("user:{id}"),
+        None => format!("ip:{client_ip}"),
+    };
+    let limit_connections = session
+        .state
+        .config
+        .proxy_stream
+        .responses_ws_max_connections;
+    let limiter = &session.state.proxy.responses_ws_limiter;
+    let Ok(user_slot) = limiter
+        .try_acquire(&key, limit_connections.div_ceil(4) as i64)
+        .await
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let Ok(slot) = limiter
+        .try_acquire("global", limit_connections as i64)
+        .await
+    else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     upgrade
         .max_frame_size(limit)
         .max_message_size(limit)
         .on_upgrade(move |socket| async move {
-            let _slot = slot;
+            let _slots = (slot, user_slot);
             let _ = session.run(socket).await;
         })
 }
