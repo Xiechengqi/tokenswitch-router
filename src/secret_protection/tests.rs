@@ -256,3 +256,25 @@ async fn cap_only_reclaims_resolved_records() {
         |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap();
     assert_eq!(result, (200, 1, 5));
 }
+
+#[test]
+fn notices_name_the_supplier_as_the_token_market_does() {
+    let notice = |target: &str| {
+        let item = json!({"kind":"GitHub","masked":"ghp_…abcd","seller":"S","target":target,"share":false});
+        let copy = copy(&json!({"items":[item]}));
+        (copy.zh, copy.en)
+    };
+    let (zh, en) = notice("router_verified");
+    assert!(zh.contains("供应商 自定义来源。") && en.contains("supplier Custom source."));
+    let (zh, en) = notice("codex_oauth");
+    assert!(zh.contains("供应商 OpenAI OAuth。") && en.contains("supplier OpenAI OAuth."));
+    let item = json!({"kind":"PEM","masked":"PEM…abcd","seller":"S","target":"a--b","share":true});
+    let copy = copy(&json!({"items": vec![item; 7]}));
+    assert_eq!(copy.zh.lines().count(), 7);
+    assert!(copy.zh.contains("\nPEM 私钥（PEM…abcd）：S · Share a--b\n"));
+    assert!(copy.zh.ends_with("另有 2 条记录，请查看账户中的密钥保护。"));
+    assert!(
+        copy.en
+            .contains("\nPEM private key (PEM…abcd): S · Share a--b\n")
+    );
+}

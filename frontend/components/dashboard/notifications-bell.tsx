@@ -271,7 +271,7 @@ export function NotificationsBell() {
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
-                {alertCopy?.summary ? <p className="mt-0.5 wrap-anywhere text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
+                {alertCopy?.summary ? <p className="mt-0.5 whitespace-pre-line wrap-anywhere text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>

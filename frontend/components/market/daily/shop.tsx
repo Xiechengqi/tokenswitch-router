@@ -406,7 +406,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
     ],
   ];
   return (
-    <div id={id} className="mt-4 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+    <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
       {!item.own && <SellerRequestNotice />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-3">
         {parts.map(([title, text]) => (
@@ -416,7 +416,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
           </div>
         ))}
       </dl>
-      <div className="mt-3 flex flex-wrap justify-end gap-2">
+      <div className="flex flex-wrap justify-end gap-2">
         <ShareButton {...offerShare(item, wanted, w)} />
       </div>
     </div>

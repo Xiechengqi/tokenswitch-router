@@ -7,7 +7,8 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { AccountSectionHeader } from "@/components/dashboard/account-section";
 import { ApiTokenCard } from "@/components/dashboard/api-token-card";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { date, muted, tab, useAction } from "@/components/market/token/common";
+import { date, muted, tab, useAction, useWords } from "@/components/market/token/common";
+import { providerName } from "@/components/market/token/suppliers";
 import { getSecretProtection, markSecretReplaced, setSecretProtection, type SecretProtection } from "@/lib/api";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { getWalletSecurity, type WalletSecurity } from "@/lib/wallet-security-api";
@@ -73,6 +74,7 @@ export function AccountSecurityPage() {
 
 function KeyProtection() {
   const { t } = useLocaleText();
+  const w = useWords();
   const [data, setData] = React.useState<SecretProtection>();
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const [failed, setFailed] = React.useState(false);
@@ -117,7 +119,7 @@ function KeyProtection() {
               <li key={item.id} className="flex min-w-0 flex-wrap items-center gap-3 pt-3 not-last:pb-3">
                 <div className="grid min-w-0 flex-1 basis-60 gap-1 text-sm [overflow-wrap:anywhere]">
                   <p className="font-medium">{item.kind} <code>{item.masked}</code></p>
-                  <p>{t(item.share ? "account.secretProtection.share" : "account.secretProtection.supplier", { seller: item.seller, target: item.target })}</p>
+                  <p>{t(item.share ? "account.secretProtection.share" : "account.secretProtection.supplier", { seller: item.seller, target: item.share ? item.target : providerName(item.target, w) })}</p>
                   <div className="flex flex-wrap gap-x-3 text-xs leading-5 tabular-nums text-slate-600">
                     <span>{t("account.secretProtection.first")} {date(item.firstMs)}</span>
                     <span>{t("account.secretProtection.last")} {date(item.lastMs)}</span>

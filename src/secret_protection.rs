@@ -365,11 +365,30 @@ fn digest(
     Ok(())
 }
 
+// The names buyers see in the Token Market, as (Chinese, English).
+fn supplier_name(id: &str) -> (String, String) {
+    static NAMES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../frontend/lib/generated/token-market-suppliers.json"
+        ))
+        .expect("generated supplier names")
+    });
+    if id == "router_verified" {
+        return ("自定义来源".into(), "Custom source".into());
+    }
+    let en = NAMES[id]["en"].as_str().unwrap_or(id);
+    (NAMES[id]["zh"].as_str().unwrap_or(en).into(), en.into())
+}
+
 pub(crate) fn copy(payload: &Value) -> market_notifications::LocalizedCopy {
     let entry = market_notifications::kind("secret_exposed").unwrap();
-    let mut zh = Vec::new();
-    let mut en = Vec::new();
-    for item in payload["items"].as_array().into_iter().flatten().take(5) {
+    let items = payload["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let (mut zh, mut en) = (Vec::new(), Vec::new());
+    if items.len() > 1 {
+        zh.push("你的请求把这些密钥发给了卖家，请尽快更换：".to_string());
+        en.push("Your requests sent these keys to sellers. Replace them soon:".to_string());
+    }
+    for item in items.iter().take(5) {
         let field = |k: &str| item[k].as_str().unwrap_or_default();
         let (kind, masked, seller, target) = (
             field("kind"),
@@ -377,48 +396,49 @@ pub(crate) fn copy(payload: &Value) -> market_notifications::LocalizedCopy {
             field("seller"),
             field("target"),
         );
-        let (where_zh, where_en) = if item["share"] == true {
-            ("Share", "Share")
+        let (target_zh, target_en) = if item["share"] == true {
+            (format!("Share {target}"), format!("Share {target}"))
         } else {
-            ("供应商", "supplier")
+            let (zh, en) = supplier_name(target);
+            (format!("供应商 {zh}"), format!("supplier {en}"))
         };
-        let (name, action, english) = match kind {
+        let (name_zh, name_en, action_zh, action_en) = match kind {
             "GitHub" => (
+                "GitHub Token".into(),
                 "GitHub Token".into(),
                 "请到 GitHub 更换。".into(),
                 "Rotate it on GitHub.".into(),
             ),
             "TokenSwitch" => (
                 "TokenSwitch Key".into(),
+                "TokenSwitch Key".into(),
                 "请立即停用并更换。".into(),
                 "Disable and replace it immediately.".into(),
             ),
             "PEM" => (
                 "PEM 私钥".into(),
+                "PEM private key".into(),
                 "请立即更换该私钥。".into(),
                 "Replace the private key immediately.".into(),
             ),
             _ => (
                 format!("{kind} Key"),
+                format!("{kind} Key"),
                 format!("请到 {kind} 更换。"),
                 format!("Rotate it on {kind}."),
             ),
         };
-        zh.push(format!(
-            "你的 {name}（{masked}）随请求发给了卖家 {seller} 的 {where_zh} {target}。{action}"
-        ));
-        let name = if kind == "PEM" {
-            "PEM private key"
+        if items.len() > 1 {
+            zh.push(format!("{name_zh}（{masked}）：{seller} · {target_zh}"));
+            en.push(format!("{name_en} ({masked}): {seller} · {target_en}"));
         } else {
-            &name
-        };
-        en.push(format!("Your {name} ({masked}) was sent with a request to seller {seller}'s {where_en} {target}. {english}"));
+            zh.push(format!(
+                "你的 {name_zh}（{masked}）随请求发给了卖家 {seller} 的 {target_zh}。{action_zh}"
+            ));
+            en.push(format!("Your {name_en} ({masked}) was sent with a request to seller {seller}'s {target_en}. {action_en}"));
+        }
     }
-    if let Some(more) = payload["items"]
-        .as_array()
-        .map(|v| v.len().saturating_sub(zh.len()))
-        .filter(|n| *n > 0)
-    {
+    if let Some(more) = items.len().checked_sub(5).filter(|n| *n > 0) {
         zh.push(format!("另有 {more} 条记录，请查看账户中的密钥保护。"));
         en.push(format!(
             "See Key protection in your account for {more} more."
