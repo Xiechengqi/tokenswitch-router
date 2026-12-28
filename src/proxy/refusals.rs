@@ -291,6 +291,15 @@ pub(super) fn tag(
     r
 }
 
+/// The Client refused the request's built-in tools: a fact about the request and
+/// the buyer's grant, never a fault of the Share.
+pub(super) fn tools(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::FORBIDDEN
+        && headers
+            .get("x-tokenswitch-error-code")
+            .is_some_and(|v| v == TOOLS)
+}
+
 pub(super) fn client(
     r: Response,
     parts: &Parts,
@@ -300,11 +309,7 @@ pub(super) fn client(
 ) -> Response {
     let cause = if overflow::refused(r.status(), r.headers()) {
         Cause::Quota
-    } else if r.status() == StatusCode::FORBIDDEN
-        && r.headers()
-            .get("x-tokenswitch-error-code")
-            .is_some_and(|v| v == TOOLS)
-    {
+    } else if tools(r.status(), r.headers()) {
         Cause::Tools
     } else {
         return r;

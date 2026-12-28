@@ -422,6 +422,33 @@ async fn client_quota_is_deferred_before_copy_and_the_gateway_summarizes_only_th
 }
 
 #[tokio::test]
+async fn refused_tools_are_explained_and_never_count_against_a_healthy_share() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(TOOLS));
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::FORBIDDEN;
+    let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+    setup(&f).await;
+    let r = call_with_key(&f, ID, "/v1/responses", Some(&f.token)).await;
+    assert_eq!(r.status(), 403);
+    let v = payload(r).await;
+    assert_eq!(v["code"], TOOLS);
+    assert_eq!(v["details"]["shareName"], ID);
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("web_search = \"disabled\"")
+    );
+    // Another Share may allow the tools, so the gateway still looks further.
+    for _ in 0..4 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert_eq!(f.counts(), vec![5, 4, 0, 0, 0, 0]);
+    assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[tokio::test]
 async fn unknown_browser_addresses_and_head_or_options_keep_the_old_response() {
     for (method, path) in [
         ("GET", "/"),

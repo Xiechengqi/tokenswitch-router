@@ -4062,7 +4062,8 @@ async fn execute_resolved_model_route(
         let cut_short = header_timeout < default_header_timeout
             && response.extensions().get::<RouterHeaderTimeout>().is_some();
         let transport = response.extensions().get::<TunnelFailure>().is_some();
-        let (target_outcome, route_outcome) = if transport || cut_short {
+        let tools = refusals::tools(status, response.headers());
+        let (target_outcome, route_outcome) = if transport || cut_short || tools {
             (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
             model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -7641,7 +7642,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .insert(crate::token_market::FromClient);
     }
     let response = debug_capture.response(response);
-    if request_source == "user" && overflow::refused(upstream_status, &response_headers) {
+    if request_source == "user" {
         return refusals::client(
             response,
             &parts,
