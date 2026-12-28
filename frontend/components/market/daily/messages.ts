@@ -14,11 +14,11 @@ export function renewalSummary(plan: RenewalSummary | null | undefined, w: Words
   if (!plan) return;
   const total = money(plan.totalUnits);
   const balance = formatUnitsCentsDown(plan.availableUnits);
-  const amounts = w(`未来 30 天自动扣款 ${total} · 可用余额 ${balance}`, `Auto-renewals in the next 30 days ${total} · Available ${balance}`);
+  const amounts = w(`未来一个月自动扣款 ${total} · 可用余额 ${balance}`, `Automatic charges over the next month ${total} · Available ${balance}`);
   if (plan.pausedCount) {
     const href = renewalTopup(plan.shortfallUnits);
     const gap = formatUnitsCentsUp(plan.shortfallUnits);
-    const later = plan.totalUnits === "0" ? "" : w(` · 未来 30 天自动扣款 ${total}`, ` · Auto-renewals in the next 30 days ${total}`);
+    const later = plan.totalUnits === "0" ? "" : w(` · 未来一个月自动扣款 ${total}`, ` · Automatic charges over the next month ${total}`);
     const head = w(`${plan.pausedCount} 份已暂停，等待扣款 ${money(plan.pausedUnits ?? "0")}${later} · 可用余额 ${balance}`,
       `${plan.pausedCount} paused, waiting for ${money(plan.pausedUnits ?? "0")}${later} · Available ${balance}`);
     return href

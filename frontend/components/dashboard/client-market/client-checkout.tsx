@@ -4,6 +4,7 @@ import { Alert, Button, Modal, toast } from "@heroui/react";
 import { ChevronDown, Info, Loader2, RefreshCw, ShieldAlert, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { SpendWarning } from "@/components/wallet/upcoming-charges";
 import type { InPlaceTopup as InPlaceTopupComponent } from "@/components/market/in-place-topup";
 import { ApiError, createMarketAccessRequest } from "@/lib/api";
 import { clearBalanceErrand } from "@/lib/balance-errand";
@@ -486,6 +487,7 @@ export function useClientCheckout({
                       : t("clientMarket.checkout.fundingOk", { balance: formatUnitsCentsDown(funding.availableUnits, "$", locale) })}
                   </p>
                 ) : null}
+                {paid && !trialChoice && funded && funding && <SpendWarning amount={BigInt(funding.requiredUnits)} />}
                 {paid && !trialOnly && !fundingValid ? <p role="alert" className="text-destructive">{t("marketWallet.shortcutUnavailable")}</p> : null}
 
                 {blockedServices.length > 0 && (

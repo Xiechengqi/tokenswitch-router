@@ -6,6 +6,7 @@ import { Check, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { InPlaceTopup } from "@/components/market/in-place-topup";
 import { Dialog } from "@/components/market/token/common";
+import { SpendWarning } from "@/components/wallet/upcoming-charges";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { suggestedTopupAmount } from "@/lib/market-wallet-money";
@@ -88,14 +89,17 @@ export function Balance({ quote, amount, refund = 0n }: { quote?: Quote; amount:
   const available = BigInt(quote.funding.availableUnits);
   const short = BigInt(quote.funding.shortfallUnits);
   return (
-    <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
-      <span>{w("钱包余额", "Balance")} {money(available - refund)}</span>
-      {short > 0n ? (
-        <strong className="font-semibold text-rose-700">{w(`还差 ${charge(short)}`, `${charge(short)} short`)}</strong>
-      ) : (
-        <span>{w(`付款后剩 ${money(available - amount)}`, `${money(available - amount)} after paying`)}</span>
-      )}
-    </p>
+    <>
+      <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
+        <span>{w("钱包余额", "Balance")} {money(available - refund)}</span>
+        {short > 0n ? (
+          <strong className="font-semibold text-rose-700">{w(`还差 ${charge(short)}`, `${charge(short)} short`)}</strong>
+        ) : (
+          <span>{w(`付款后剩 ${money(available - amount)}`, `${money(available - amount)} after paying`)}</span>
+        )}
+      </p>
+      {short === 0n && quote.refundUnits == null && <SpendWarning amount={amount} />}
+    </>
   );
 }
 

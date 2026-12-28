@@ -289,6 +289,7 @@ pub(crate) fn require_current_offer_rail(
 pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/market-wallet", get(get_wallet))
+        .route("/v1/market-wallet/upcoming", get(get_upcoming))
         .route(
             "/v1/market-wallet/transactions",
             get(list_wallet_transactions),
@@ -763,6 +764,17 @@ async fn set_finance_pause(
             "newTopupsPaused": flags.1,
         })),
     ))
+}
+
+async fn get_upcoming(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let session = require_session(&state, &headers).await?;
+    let conn = state.store.conn.lock().await;
+    let forecast =
+        wallet_ledger::upcoming_tx(&conn, &session.user_id, Utc::now().timestamp_millis())?;
+    Ok((no_store(), Json(forecast)))
 }
 
 async fn get_wallet(

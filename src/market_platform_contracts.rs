@@ -551,11 +551,13 @@ pub(crate) struct PrepareContract<'a> {
 }
 
 #[derive(Debug)]
-struct DueFundingClaim {
-    contract_id: String,
-    due_at: DateTime<Utc>,
+pub(crate) struct DueFundingClaim {
+    pub contract_id: String,
+    pub due_at: DateTime<Utc>,
     renewal_priority: i64,
-    amount_units: i64,
+    pub amount_units: i64,
+    /// Conversions and metered replenishments are commitments, not renewals.
+    pub monthly_product: Option<String>,
 }
 
 /// Holds are already excluded from wallet available balance. These are the
@@ -563,7 +565,7 @@ struct DueFundingClaim {
 /// order or a later-due service when one buyer shares a wallet. Enumerating
 /// all of one buyer's claims inside the same IMMEDIATE transaction avoids a
 /// worker LIMIT or HashMap iteration from deciding who gets the last funds.
-fn due_funding_claims_tx(
+pub(crate) fn due_funding_claims_tx(
     conn: &Connection,
     buyer: &str,
     at: DateTime<Utc>,
@@ -579,7 +581,8 @@ fn due_funding_claims_tx(
                     c.last_evaluated_at, c.updated_at, c.renewal_priority,
                     c.paid_started_at, COALESCE(h.remaining_units, 0),
                     (SELECT p.period_end FROM market_platform_periods p
-                     WHERE p.contract_id = c.id AND p.sequence = c.current_period_sequence)
+                     WHERE p.contract_id = c.id AND p.sequence = c.current_period_sequence),
+                    c.product_kind
              FROM market_platform_contracts c
              LEFT JOIN market_wallet_holds h ON h.id = c.budget_hold_id
              WHERE c.buyer_user_id = ?1
@@ -605,6 +608,7 @@ fn due_funding_claims_tx(
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, i64>(12)?,
                 row.get::<_, Option<String>>(13)?,
+                row.get::<_, String>(14)?,
             ))
         })
         .map_err(db_error("query buyer wallet funding claims"))?
@@ -626,6 +630,7 @@ fn due_funding_claims_tx(
         paid_started,
         held,
         period_end,
+        product,
     ) in rows
     {
         let trial_conversion = paid_started.is_none()
@@ -674,6 +679,7 @@ fn due_funding_claims_tx(
             due_at: parse_time(due)?,
             renewal_priority: priority,
             amount_units: amount,
+            monthly_product: (model == "calendar_month" && status == "active").then_some(product),
         });
     }
     claims.sort_by(|a, b| {
@@ -3022,9 +3028,31 @@ pub(crate) fn renew_monthly_contract_tx(
     Ok(true)
 }
 
-/// A credited wallet top-up can restart an already suspended service, but
-/// never pays for the unfunded gap. The external entitlement remains paused
-/// until the caller successfully reapplies its control-plane grant.
+/// Scan and delivery use the same buyer forecast, including earlier daily Shares.
+fn monthly_shortfalls_tx(
+    conn: &Connection,
+    buyer: &str,
+    now: DateTime<Utc>,
+) -> Result<impl Iterator<Item = (String, DateTime<Utc>, i64)>, AppError> {
+    use crate::share_daily::renewal_plan::{Source, plan};
+    let end = now + chrono::Duration::hours(72);
+    // Contract timestamps can have finer precision than daily quota timestamps.
+    let forecast = plan(
+        conn,
+        buyer,
+        now.timestamp_millis(),
+        end.timestamp_millis() + 1,
+        None,
+    )?;
+    Ok(forecast.charges.into_iter().filter_map(move |d| {
+        let Source::Monthly { contract, .. } = d.source else {
+            return None;
+        };
+        (d.at > now && d.at <= end && d.remaining < 0)
+            .then(|| (contract, d.at, d.remaining.saturating_neg()))
+    }))
+}
+
 /// Hourly reminders: automatic monthly renewals due within 72 hours that the
 /// free balance cannot cover, and metered services with less than a day of
 /// funded runway. Dedupe keys allow one reminder per window and period.
@@ -3034,65 +3062,55 @@ pub(crate) fn queue_funding_reminders_tx(
 ) -> Result<usize, AppError> {
     let now_text = now.to_rfc3339();
     let mut queued = 0;
-    let renewals = {
-        let mut statement = conn
-            .prepare(
-                "SELECT c.id, c.buyer_user_id, COALESCE((SELECT seat.cycle_price_minor FROM share_plan_changes change
-                        JOIN share_market_seats seat ON seat.id=change.seat_id
-                        WHERE c.product_kind='share' AND change.subscription_id=c.product_ref
-                          AND change.offer_revision=seat.offer_revision), c.cycle_price_minor), p.period_end
-                 FROM market_platform_contracts c
-                 JOIN market_platform_periods p
-                   ON p.contract_id = c.id AND p.sequence = c.current_period_sequence
-                 WHERE c.status = 'active' AND c.billing_model = 'calendar_month'
-                   AND c.renewal_policy = 'automatic' AND c.cycle_price_minor IS NOT NULL
-                   AND p.period_end > ?1 AND p.period_end <= ?2",
-            )
-            .map_err(db_error("prepare renewal reminders"))?;
+    let buyers = {
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT c.buyer_user_id
+             FROM market_platform_contracts c
+             JOIN market_platform_periods p
+               ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
+             WHERE c.status='active' AND c.billing_model='calendar_month'
+               AND c.renewal_policy='automatic' AND p.period_end>?1 AND p.period_end<=?2",
+        )?;
         statement
             .query_map(
                 params![now_text, (now + chrono::Duration::hours(72)).to_rfc3339()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .map_err(db_error("query renewal reminders"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error("read renewal reminders"))?
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
     };
-    for (contract_id, buyer, price_minor, period_end) in renewals {
-        let needed = units_from_minor(price_minor)?
-            + prior_due_funding_units_tx(conn, &buyer, Some(&contract_id), &period_end)?;
-        let available = crate::market_wallet::wallet_snapshot_tx(conn, &buyer)?.available_units;
-        if available >= needed {
-            continue;
+    for buyer in buyers {
+        for (contract_id, at, missing) in monthly_shortfalls_tx(conn, &buyer, now)? {
+            let window = if at - now <= chrono::Duration::hours(24) {
+                "24h"
+            } else {
+                "72h"
+            };
+            let period_end = at.to_rfc3339();
+            let key = format!("renewal_upcoming_shortfall:{contract_id}:{period_end}:{window}");
+            if conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE dedupe_key=?1)",
+                params![key],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            crate::market_notifications::enqueue_user_notification_tx(
+                conn,
+                "buyer",
+                &buyer,
+                "renewal_upcoming_shortfall",
+                "platform_contract",
+                &contract_id,
+                &key,
+                serde_json::json!({
+                    "contractId": contract_id,
+                    "renewsAt": period_end,
+                    "amountMinor": 1 + (missing - 1) / crate::market_common::MONEY_UNITS_PER_MINOR,
+                }),
+                &now_text,
+            )?;
+            queued += 1;
         }
-        let window = if parse_time(&period_end)? - now <= chrono::Duration::hours(24) {
-            "24h"
-        } else {
-            "72h"
-        };
-        crate::market_notifications::enqueue_user_notification_tx(
-            conn,
-            "buyer",
-            &buyer,
-            "renewal_upcoming_shortfall",
-            "platform_contract",
-            &contract_id,
-            &format!("renewal_upcoming_shortfall:{contract_id}:{period_end}:{window}"),
-            serde_json::json!({
-                "contractId": contract_id,
-                "renewsAt": period_end,
-                "amountMinor": (needed - available.max(0)) / crate::market_common::MONEY_UNITS_PER_MINOR,
-            }),
-            &now_text,
-        )?;
-        queued += 1;
     }
     let metered = {
         let mut statement = conn
@@ -3155,49 +3173,35 @@ pub(crate) fn funding_notice_current_tx(
     expected_end: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<bool, AppError> {
-    let row = conn.query_row(
-        "SELECT c.status,c.billing_model,c.renewal_policy,c.cycle_price_minor,c.daily_rate_minor,
-            p.period_end,COALESCE(h.remaining_units,0)
-         FROM market_platform_contracts c
-         LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
-         LEFT JOIN market_wallet_holds h ON h.id=c.budget_hold_id AND h.status='active'
-         WHERE c.id=?1 AND c.buyer_user_id=?2",
-        params![id,buyer], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
-            r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,
-            r.get::<_,Option<String>>(5)?,r.get::<_,i64>(6)?)))
-        .optional().map_err(db_error("recheck funding reminder"))?;
-    let Some((status, model, renewal, price, rate, end, budget)) = row else {
-        return Ok(false);
-    };
-    if status != "active" {
+    if kind == "renewal_upcoming_shortfall" {
+        return Ok(
+            monthly_shortfalls_tx(conn, buyer, now)?.any(|(contract, at, _)| {
+                contract == id && expected_end == Some(at.to_rfc3339().as_str())
+            }),
+        );
+    }
+    if kind != "wallet_low_runway" {
         return Ok(false);
     }
+    let row = conn
+        .query_row(
+            "SELECT c.daily_rate_minor,COALESCE(h.remaining_units,0)
+         FROM market_platform_contracts c
+         LEFT JOIN market_wallet_holds h ON h.id=c.budget_hold_id AND h.status='active'
+         WHERE c.id=?1 AND c.buyer_user_id=?2 AND c.status='active'
+           AND c.billing_model='metered' AND c.daily_rate_minor>0",
+            params![id, buyer],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(db_error("recheck funding reminder"))?;
+    let Some((rate, budget)) = row else {
+        return Ok(false);
+    };
     let available = crate::market_wallet::wallet_snapshot_tx(conn, buyer)?
         .available_units
         .max(0);
-    if kind == "wallet_low_runway" && model == "metered" {
-        let Some(rate) = rate.filter(|n| *n > 0) else {
-            return Ok(false);
-        };
-        return Ok(i128::from(budget) + i128::from(available) < i128::from(units_from_minor(rate)?));
-    }
-    if kind != "renewal_upcoming_shortfall" || model != "calendar_month" || renewal != "automatic" {
-        return Ok(false);
-    }
-    let (Some(price), Some(end)) = (price, end) else {
-        return Ok(false);
-    };
-    if expected_end != Some(end.as_str()) {
-        return Ok(false);
-    }
-    let at = parse_time(&end)?;
-    if at <= now || at > now + chrono::Duration::hours(72) {
-        return Ok(false);
-    }
-    let needed = units_from_minor(price)?
-        .checked_add(prior_due_funding_units_tx(conn, buyer, Some(id), &end)?)
-        .ok_or_else(|| AppError::Internal("funding reminder amount overflow".into()))?;
-    Ok(available < needed)
+    Ok(i128::from(budget) + i128::from(available) < i128::from(units_from_minor(rate)?))
 }
 
 /// Queue a buyer notice for a contract state change. `reason` is a short

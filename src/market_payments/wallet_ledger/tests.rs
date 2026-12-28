@@ -292,6 +292,37 @@ fn client_period_and_refund_link_to_the_buyers_record() {
         assert_eq!(item.title.as_deref(), Some("east"));
         assert_eq!(item.target_id.as_deref(), Some("lease:example"));
     }
+    let now = chrono::DateTime::parse_from_rfc3339(Z)
+        .unwrap()
+        .timestamp_millis();
+    assert!(upcoming_tx(&c, "buyer", now).unwrap().is_null());
+    c.execute(
+        "UPDATE market_platform_contracts SET renewal_policy='automatic',
+        current_period_sequence=1, paid_started_at=?1 WHERE id='contract'",
+        params![Z],
+    )
+    .unwrap();
+    assert!(upcoming_tx(&c, "seller", now).unwrap().is_null());
+    let plan = upcoming_tx(&c, "buyer", now).unwrap();
+    let entry = &plan["items"][0];
+    assert_eq!(entry["title"], "east");
+    assert_eq!(entry["targetId"], "lease:example");
+    assert_eq!(entry["kind"], "client_renewal");
+    assert_eq!(entry["remainingUnits"], "-377");
+    assert_eq!(plan["recentTokenSpend"], false);
+    c.execute("INSERT INTO token_market_daily(audience,subject,share_id,model,start_day,settlement_day,requests,
+        successes,shortfalls,cancelled,dropped,cache_reads,inputs,shortfall_units,gross,fee,pending,disputed,credited)
+        VALUES('buyer','buyer','','m',?1,?1,1,1,0,0,0,0,0,0,1,0,0,0,0)",
+        params![now / 86_400_000 - 6]).unwrap();
+    assert_eq!(
+        upcoming_tx(&c, "buyer", now).unwrap()["recentTokenSpend"],
+        true
+    );
+    assert!(
+        upcoming_tx(&c, "buyer", now + 86_400_000)
+            .unwrap()
+            .is_null()
+    );
     // A rental of a whole Client goes by the machine's own address everywhere
     // else, not by the internal alias frozen in the audit record.
     c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();

@@ -6,7 +6,6 @@ pub(super) struct Due {
     pub at: i64,
     pub amount: i64,
     pub cumulative: i64,
-    committed: i64,
     pub available: i64,
 }
 
@@ -20,42 +19,120 @@ impl Due {
     }
 }
 
-pub(super) struct Plan(Vec<Due>);
+pub(crate) enum Source {
+    Daily(usize),
+    Monthly { contract: String, client: bool },
+}
+
+pub(crate) struct Charge {
+    pub source: Source,
+    pub at: DateTime<Utc>,
+    pub amount: i64,
+    /// Signed and cumulative so a shortfall is never counted twice.
+    pub remaining: i64,
+}
+
+pub(crate) struct Plan {
+    daily: Vec<Due>,
+    pub charges: Vec<Charge>,
+    available: i64,
+    remaining: i64,
+}
 
 impl Plan {
-    pub fn get(&self, id: &str) -> Option<&Due> {
-        self.0.iter().find(|d| d.sub.id == id)
+    pub fn daily_target(&self, index: usize) -> (&str, &str) {
+        let s = &self.daily[index].sub;
+        (&s.id, &s.share)
     }
 
-    /// The page's one total. Paused subscriptions take a top-up first, so the
-    /// gap covers them together with everything due in the next 30 days.
-    pub fn summary(&self) -> Value {
-        let Some(last) = self.0.last() else {
-            return Value::Null;
-        };
-        let active = self.0.iter().filter(|d| d.sub.status == "active");
-        let paused = self.0.iter().filter(|d| d.sub.status == "renewing");
-        let needed = self.0.iter().map(|d| d.amount).sum::<i64>() + last.committed;
+    pub(super) fn get(&self, id: &str) -> Option<&Due> {
+        self.daily.iter().find(|d| d.sub.id == id)
+    }
+
+    pub fn totals(&self) -> Value {
         json!({
-            "totalUnits": units(active.clone().map(|d| d.amount).sum()),
-            "availableUnits": units(last.available),
-            "firstShortfallMs": active.clone().find(|d| !d.covered()).map(|d| d.at),
-            "pausedCount": paused.clone().count(),
-            "pausedUnits": units(paused.map(|d| d.amount).sum()),
-            "shortfallUnits": units((needed - last.available).max(0)),
+            "totalUnits": units(self.charges.iter().map(|d| d.amount).sum()),
+            "firstShortfallMs": self.charges.iter().find(|d| d.remaining < 0).map(|d| d.at.timestamp_millis()),
+            "shortfallUnits": units(self.remaining.saturating_neg().max(0)),
         })
+    }
+
+    /// Only the Share page also offers to recover already paused subscriptions.
+    pub(super) fn summary(&self) -> Value {
+        let paused = self.daily.iter().filter(|d| d.sub.status == "renewing");
+        let paused_units = paused.clone().map(|d| d.amount).sum::<i64>();
+        if self.charges.is_empty() && paused_units == 0 {
+            return Value::Null;
+        }
+        let client = self
+            .charges
+            .iter()
+            .filter(|d| matches!(d.source, Source::Monthly { client: true, .. }));
+        let mut summary = self.totals();
+        summary["clientUnits"] = units(client.map(|d| d.amount).sum()).into();
+        summary["availableUnits"] = units(self.available).into();
+        summary["pausedCount"] = paused.count().into();
+        summary["pausedUnits"] = units(paused_units).into();
+        if paused_units > 0 {
+            summary["shortfallUnits"] =
+                units(paused_units.saturating_sub(self.remaining).max(0)).into();
+        }
+        summary
     }
 }
 
-/// Same order as Turn and Resume. A price increase can be previewed for its
-/// own confirmation notice, but never consumes another subscription's funds.
-pub(super) fn plan(
+fn add(total: i64, amount: i64) -> Result<i64> {
+    total
+        .checked_add(amount)
+        .ok_or_else(|| AppError::Internal("renewal total overflow".into()))
+}
+
+fn instant(ms: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(ms)
+        .ok_or_else(|| AppError::Internal("invalid renewal date".into()))
+}
+
+/// 31 days, so a Client rented a minute ago already shows its next charge.
+pub(crate) fn next_month(c: &Connection, buyer: &str, ts: i64) -> Result<Plan> {
+    plan(c, buyer, ts, ts + 31 * DAY_MS, None)
+}
+
+/// Monthly claims already have funding priority and contract ID order. At
+/// the same instant they precede daily renewals, just as in orders::funding.
+pub(crate) fn plan(
     c: &Connection,
     buyer: &str,
     ts: i64,
     through: i64,
     preview: Option<&str>,
 ) -> Result<Plan> {
+    let now = instant(ts)?;
+    let available = crate::market_wallet::wallet_snapshot_tx(c, buyer)?.available_units;
+    let mut charges = Vec::new();
+    let mut committed = 0;
+    for claim in crate::market_platform_contracts::due_funding_claims_tx(
+        c,
+        buyer,
+        instant(through.max(ts))?,
+    )? {
+        if claim.due_at <= now {
+            committed = add(committed, claim.amount_units)?;
+        } else if let Some(product) = claim.monthly_product {
+            let client = product == "client_host";
+            if !client && crate::share_market::rentals::blocked(c, &claim.contract_id)? {
+                continue;
+            }
+            charges.push(Charge {
+                source: Source::Monthly {
+                    contract: claim.contract_id,
+                    client,
+                },
+                at: claim.due_at,
+                amount: claim.amount_units,
+                remaining: 0,
+            });
+        }
+    }
     let subs = rows(
         c,
         &format!(
@@ -66,9 +143,9 @@ pub(super) fn plan(
         params![buyer, day_of(through) - PERIOD_DAYS],
         sub_row,
     )?;
-    let mut items = Vec::new();
-    let (mut upcoming, mut waiting) = (0_i64, 0_i64);
-    let mut funds = None;
+    let mut daily = Vec::new();
+    let mut waiting = committed;
+    let mut unconfirmed = None;
     for s in subs {
         let at = renewal::end_ms(&s);
         if s.status == "active" && at <= ts {
@@ -80,43 +157,57 @@ pub(super) fn plan(
             Some(_) => continue,
             None => false,
         };
-        // Paused orders are outside the 30-day forecast. Count earlier unpaid
-        // retries for their top-up links, never a lot already held in escrow.
-        let subtotal = if s.status == "renewing" {
+        let amount = day_fee(s.next(), s.renewal_rate.unwrap_or(o.rate)) * PERIOD_DAYS;
+        if s.status == "renewing" {
             if renewal::waiting_reason(c, &s)?.as_deref() != Some("balance")
                 || open_lot(c, &s.id)?.is_some()
             {
                 continue;
             }
-            &mut waiting
+            waiting = add(waiting, amount)?;
         } else {
-            &mut upcoming
-        };
-        let amount = day_fee(s.next(), s.renewal_rate.unwrap_or(o.rate)) * PERIOD_DAYS;
-        let due = at.max(ts);
-        if funds.as_ref().is_none_or(|(time, _)| *time != due) {
-            funds = Some((due, orders::funding(c, buyer, 0, due)?));
+            if confirm {
+                unconfirmed = Some(daily.len());
+            }
+            charges.push(Charge {
+                source: Source::Daily(daily.len()),
+                at: instant(at)?,
+                amount,
+                remaining: 0,
+            });
         }
-        let (_, wallet) = funds.as_ref().unwrap();
-        let total = subtotal
-            .checked_add(amount)
-            .ok_or_else(|| AppError::Internal("renewal total overflow".into()))?;
-        if !confirm {
-            *subtotal = total;
-        }
-        let cumulative = total
-            .checked_add(wallet.committed_units)
-            .ok_or_else(|| AppError::Internal("renewal commitments overflow".into()))?;
-        items.push(Due {
+        daily.push(Due {
             sub: s,
             at,
             amount,
-            cumulative,
-            committed: wallet.committed_units,
-            available: wallet.available_units,
+            cumulative: waiting,
+            available,
         });
     }
-    Ok(Plan(items))
+    // Stable sort preserves both tie breaks, including daily subscription ID.
+    charges.sort_by_key(|d| d.at);
+    let mut needed = committed;
+    for d in &mut charges {
+        let total = add(needed, d.amount)?;
+        if let Source::Daily(i) = d.source {
+            daily[i].cumulative = total;
+            // A price preview must not consume another subscription's funds.
+            if Some(i) == unconfirmed {
+                continue;
+            }
+        }
+        needed = total;
+        d.remaining = available.saturating_sub(needed);
+    }
+    if let Some(index) = unconfirmed {
+        charges.retain(|d| !matches!(d.source, Source::Daily(i) if i == index));
+    }
+    Ok(Plan {
+        daily,
+        charges,
+        available,
+        remaining: available.saturating_sub(needed),
+    })
 }
 
 const SHORT: &str = "share_daily_renewal_short";
@@ -152,7 +243,7 @@ pub(super) fn remind(c: &Connection, buyer: &str, ts: i64) -> Result<()> {
     let plan = plan(c, buyer, ts, ts + DAY_MS, None)?;
     let mut key = String::from("|");
     let mut batch = Vec::new();
-    for d in &plan.0 {
+    for d in &plan.daily {
         let s = &d.sub;
         if s.status != "active" || s.renewal_rate.is_none() || d.covered() {
             continue;
@@ -240,7 +331,7 @@ pub(crate) fn current_tx(
     // moves between the scan and the delivery. Only the advice must still hold.
     if kind == SHORT {
         let key = p["notificationEventKey"].as_str().unwrap_or_default();
-        for d in plan.0.iter().filter(|d| d.at == due.at && !d.covered()) {
+        for d in plan.daily.iter().filter(|d| d.at == due.at && !d.covered()) {
             if key.contains(&format!("|{}:{}|", d.sub.id, d.sub.seq))
                 && !renewal::finance_held(c, &d.sub)?
             {

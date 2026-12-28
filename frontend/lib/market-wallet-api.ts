@@ -32,6 +32,23 @@ export type MarketWallet = {
 
 export type MarketWalletPage<T> = { items: T[]; nextCursor: string | null };
 
+export type UpcomingCharge = {
+  atMs: number;
+  kind: "share_renewal" | "client_renewal" | "share_seat_renewal";
+  title: string | null;
+  targetId: string | null;
+  amountUnits: string;
+  remainingUnits: string;
+};
+
+export type UpcomingCharges = {
+  totalUnits: string;
+  firstShortfallMs: number | null;
+  shortfallUnits: string;
+  recentTokenSpend: boolean;
+  items: UpcomingCharge[];
+};
+
 export type MarketWalletTransaction = {
   id: string;
   /** Display and navigation use the bill kind. New kinds fall back to a neutral label. */
@@ -380,6 +397,12 @@ export type MarketPaymentChannelInput = {
 export async function getMarketWallet(signal?: AbortSignal) {
   return parseJson<MarketWallet>(
     await authFetch("/v1/market-wallet", { cache: "no-store", signal }),
+  );
+}
+
+export async function getUpcomingCharges() {
+  return parseJson<UpcomingCharges | null>(
+    await authFetch("/v1/market-wallet/upcoming", { cache: "no-store" }),
   );
 }
 

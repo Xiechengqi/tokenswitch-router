@@ -1,4 +1,5 @@
 use super::*;
+use crate::market_platform_contracts as contracts;
 
 const SHORT: &str = "share_daily_renewal_short";
 const PRICE: &str = "share_daily_renewal";
@@ -55,7 +56,7 @@ fn same_day_funding_matches_debit_order_and_includes_legacy_claims_once() {
     let me = views::mine(&c, &buyer("cat"), T).unwrap();
     assert_eq!(
         me["renewalSummary"],
-        json!({"availableUnits": units(95 * USD),
+        json!({"availableUnits": units(95 * USD), "clientUnits": "0",
         "totalUnits": units(3 * MONTH), "firstShortfallMs": end(), "pausedCount": 0, "pausedUnits": "0",
         "shortfallUnits": units(MONTH)})
     );
@@ -70,6 +71,107 @@ fn same_day_funding_matches_debit_order_and_includes_legacy_claims_once() {
     assert_eq!(sub(&c, &ids[0]).unwrap().seq, 2);
     assert_eq!(sub(&c, &ids[1]).unwrap().seq, 2);
     assert_eq!(status(&c, &ids[2]), "renewing");
+}
+
+fn monthly(c: &Connection, product: &str, at: i64) -> String {
+    fund(c, "cat", 20);
+    let start =
+        (DateTime::from_timestamp_millis(at).unwrap() - chrono::Months::new(1)).to_rfc3339();
+    let id = contracts::prepare_contract_tx(
+        c,
+        &contracts::PrepareContract {
+            product_kind: product,
+            product_ref: product,
+            trial_scope_ref: product,
+            quote_id: product,
+            buyer_user_id: "cat",
+            provider_user_id: "seller",
+            offer_revision: 1,
+            billing_model: contracts::BillingModel::CalendarMonth,
+            price_minor: 2000,
+            auto_renew: true,
+            trial_only: false,
+            trial_seconds: 0,
+            trial_allowance_seconds: 0,
+        },
+        &start,
+    )
+    .unwrap();
+    contracts::activate_contract_tx(c, &id, &start, &start).unwrap();
+    id
+}
+
+#[test]
+fn earlier_daily_renewal_leaves_a_client_short_until_topup() {
+    let (c, _) = purchases(1, 50);
+    // Rented on day one, a calendar month ends up to 31 days later.
+    let at = end() + DAY_MS;
+    let id = monthly(&c, "client_host", at);
+    let summary = &views::mine(&c, &buyer("cat"), T).unwrap()["renewalSummary"];
+    assert_eq!(summary["totalUnits"], units(65 * USD));
+    assert_eq!(summary["clientUnits"], units(20 * USD));
+    assert_eq!(summary["shortfallUnits"], units(15 * USD));
+    assert_eq!(summary["firstShortfallMs"], at);
+    assert_eq!(
+        renewal_plan::plan(&c, "cat", T, end(), None)
+            .unwrap()
+            .charges
+            .len(),
+        1
+    );
+    let now = DateTime::from_timestamp_millis(at - 2 * DAY_MS).unwrap();
+    let kind = "renewal_upcoming_shortfall";
+    assert_eq!(contracts::queue_funding_reminders_tx(&c, now).unwrap(), 1);
+    assert_eq!(contracts::queue_funding_reminders_tx(&c, now).unwrap(), 0);
+    assert_eq!(note_count(&c, "cat", kind), 1);
+    let payload = notice(&c, kind);
+    assert_eq!(payload["amountMinor"], 1500);
+    let current = |user| {
+        contracts::funding_notice_current_tx(&c, user, &id, kind, payload["renewsAt"].as_str(), now)
+            .unwrap()
+    };
+    assert!(current("cat"));
+    assert!(!current("ann"));
+    fund(&c, "cat", 15);
+    assert!(!current("cat"));
+    assert_eq!(
+        contracts::queue_funding_reminders_tx(&c, now + chrono::Duration::hours(25)).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn simultaneous_months_follow_priority_before_daily_shares() {
+    use renewal_plan::Source;
+    let (c, ids) = purchases(1, 20);
+    let client = monthly(&c, "client_host", end());
+    let seat = monthly(&c, "share", end());
+    c.execute(
+        "UPDATE market_platform_contracts SET renewal_priority=1 WHERE id=?1",
+        params![seat],
+    )
+    .unwrap();
+    let plan = renewal_plan::next_month(&c, "cat", T).unwrap();
+    assert!(matches!(&plan.charges[0].source, Source::Monthly {contract, ..} if contract == &seat));
+    assert!(
+        matches!(&plan.charges[1].source, Source::Monthly {contract, ..} if contract == &client)
+    );
+    assert_eq!(plan.charges[0].remaining, 0);
+    assert_eq!(plan.charges[1].remaining, -20 * USD);
+    assert_eq!(plan.get(&ids[0]).unwrap().shortfall(), 65 * USD);
+    assert_eq!(plan.summary()["totalUnits"], units(85 * USD));
+    c.execute(
+        "UPDATE market_platform_contracts SET renewal_policy='manual'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        renewal_plan::next_month(&c, "cat", T)
+            .unwrap()
+            .charges
+            .len(),
+        1
+    );
 }
 
 #[test]

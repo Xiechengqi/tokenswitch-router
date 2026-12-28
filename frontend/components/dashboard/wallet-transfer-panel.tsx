@@ -9,6 +9,7 @@ import { Button } from "@heroui/react";
 import { ArrowRightLeft, Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { SpendWarning } from "@/components/wallet/upcoming-charges";
 import { ApiError } from "@/lib/api";
 import {
   formatWalletUnits,
@@ -203,7 +204,7 @@ export function WalletTransferPanel({
         </p>
       </div>
       {error ? <p role="alert" className="break-words text-sm text-destructive">{error}</p> : null}
-      {expired ? <p role="status" className="text-sm text-destructive">{t("walletTransfer.expired")}</p> : null}
+      {expired ? <p role="status" className="text-sm text-destructive">{t("walletTransfer.expired")}</p> : <SpendWarning amount={BigInt(quote.amountUnits)} />}
       <form onSubmit={confirm} className="grid min-w-0 gap-3">
         <Button type="submit" variant="primary" className="min-h-11 whitespace-nowrap" isDisabled={!!busy || expired}>
           {busy === "confirm" ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}

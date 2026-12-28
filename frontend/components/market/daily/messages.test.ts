@@ -11,7 +11,7 @@ test("the renewal row shows the server total, first short date and full funding 
   const units = (cents: number) => String(cents * 86_400);
   const plan = { totalUnits: units(29280), availableUnits: units(31892), firstShortfallMs: null, shortfallUnits: "0" };
   assert.equal(renewalSummary(null, zh, String), undefined);
-  assert.equal(renewalSummary(plan, zh, String)?.text, "未来 30 天自动扣款 $292.80 · 可用余额 $318.92，够用");
+  assert.equal(renewalSummary(plan, zh, String)?.text, "未来一个月自动扣款 $292.80 · 可用余额 $318.92，够用");
   assert.equal(renewalSummary(plan, en, String)?.href, undefined);
   const short = { ...plan, availableUnits: units(25160), firstShortfallMs: 15, shortfallUnits: units(4120) };
   const row = renewalSummary(short, zh, (day) => `1月${day}日`)!;
@@ -21,9 +21,9 @@ test("the renewal row shows the server total, first short date and full funding 
   assert.match(renewalSummary(short, en, String)!.text, /First shortfall on 15/);
   const paused = { ...short, totalUnits: units(1320), availableUnits: units(880), pausedCount: 2, pausedUnits: units(16560), shortfallUnits: units(17000) };
   const both = renewalSummary(paused, zh, String)!;
-  assert.equal(both.text, "2 份已暂停，等待扣款 $165.60 · 未来 30 天自动扣款 $13.20 · 可用余额 $8.80，全部续上还差 $170.00");
+  assert.equal(both.text, "2 份已暂停，等待扣款 $165.60 · 未来一个月自动扣款 $13.20 · 可用余额 $8.80，全部续上还差 $170.00");
   assert.match(both.href!, /amount=170\.00&/);
-  assert.doesNotMatch(renewalSummary({ ...paused, totalUnits: "0" }, zh, String)!.text, /未来 30 天/);
+  assert.doesNotMatch(renewalSummary({ ...paused, totalUnits: "0" }, zh, String)!.text, /未来一个月/);
   assert.equal(renewalSummary({ ...paused, shortfallUnits: "0" }, zh, String)!.href, undefined);
 });
 

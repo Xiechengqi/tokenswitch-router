@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { isOpenTopup, unitsToDollarInput } from "./wallet-view";
-import type { MarketWalletTopup, MarketWalletTransaction } from "./market-wallet-api";
+import type { MarketWalletTopup, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import {
-  ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger,
+  ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger, shortfallAfter,
   type LedgerFilter,
 } from "./wallet-ledger";
 import { walletMessagesEn, walletMessagesZh } from "./wallet-messages";
@@ -29,6 +29,28 @@ const daily = "/share-market/?view=mine&daily=sub%2F1";
 const seat = "/share-market/?view=catalog&scope=mine&subscriptionId=sub%2F1";
 const client = "/client-market/?view=catalog&scope=mine&recordId=sub%2F1";
 const income = "/account/provider-settings/?tab=income";
+
+test("spending shows only the first worsened renewal and its exact gap", () => {
+  const share: UpcomingCharge = {
+    atMs: 1, kind: "share_renewal", title: "studio-pro", targetId: "sub/1",
+    amountUnits: "388800000", remainingUnits: "216000000",
+  };
+  const lease: UpcomingCharge = {
+    ...share, atMs: 2, kind: "client_renewal", title: "east", amountUnits: "172800000", remainingUnits: "43200000",
+  };
+  const items = [share, lease];
+  assert.equal(ledgerHref(share), daily);
+  assert.equal(ledgerHref(lease), client);
+  assert.equal(ledgerHref({ ...share, kind: "share_seat_renewal" }), seat);
+  assert.equal(shortfallAfter([], 1n), undefined);
+  assert.equal(shortfallAfter(items, 43_200_000n), undefined);
+  assert.deepEqual(shortfallAfter(items, 43_200_001n), { item: lease, missing: "1" });
+  assert.deepEqual(shortfallAfter(items, 216_000_020n), { item: share, missing: "20" });
+  const short = { ...lease, remainingUnits: "-4" };
+  assert.equal(shortfallAfter([short], 0n), undefined);
+  assert.equal(shortfallAfter([short], -2n), undefined);
+  assert.deepEqual(shortfallAfter([short], 1n), { item: short, missing: "5" });
+});
 
 test("each bill has buyer-facing English and Chinese names, a filter and a destination", () => {
   assert.deepEqual(ledgerFilters, ["all", "token", "share", "client", "topup", "transfer", "voucher"]);

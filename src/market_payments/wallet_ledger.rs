@@ -3,6 +3,7 @@
 
 use chrono::NaiveDate;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use super::{AppError, Connection, Page, db_error, params};
 use crate::db::{self, OptionalExtension, Row};
@@ -248,6 +249,50 @@ fn product_market(product: &str) -> Option<Market> {
         "client_host" => Some(Market::Client),
         _ => None,
     }
+}
+
+/// Resolve names only for the buyer's detail view, using the same destinations as bills.
+pub(super) fn upcoming_tx(conn: &Connection, user: &str, now: i64) -> Result<Value, AppError> {
+    use crate::share_daily::{
+        renewal_plan::{self, Source},
+        views::share_name,
+    };
+
+    let plan = renewal_plan::next_month(conn, user, now)?;
+    if plan.charges.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut items = Vec::with_capacity(plan.charges.len());
+    for d in &plan.charges {
+        let (kind, title, target) = match &d.source {
+            Source::Daily(i) => {
+                let (id, share) = plan.daily_target(*i);
+                (
+                    Kind::ShareRenewal,
+                    share_name(conn, share)?,
+                    Some(id.to_owned()),
+                )
+            }
+            Source::Monthly { contract, client } => {
+                let subject = service_subject(conn, user, "platform_contract", contract)?;
+                let kind = if *client {
+                    Kind::ClientRenewal
+                } else {
+                    Kind::ShareSeatRenewal
+                };
+                (kind, subject.title, subject.target_id)
+            }
+        };
+        items.push(json!({
+            "atMs": d.at.timestamp_millis(), "kind": kind, "title": title, "targetId": target,
+            "amountUnits": d.amount.to_string(), "remainingUnits": d.remaining.to_string(),
+        }));
+    }
+    let mut view = plan.totals();
+    view["items"] = items.into();
+    view["recentTokenSpend"] =
+        (crate::token_market::spend::balance_tx(conn, user, now)?.per_day > 0).into();
+    Ok(view)
 }
 
 // Older Share seats and Client leases share the contract ledger. Follow

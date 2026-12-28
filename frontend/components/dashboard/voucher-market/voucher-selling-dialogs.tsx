@@ -2,6 +2,7 @@
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
 import { CircleDot } from "lucide-react";
+import { SpendWarning } from "@/components/wallet/upcoming-charges";
 import {
   faceLabel,
   issueCapacity,
@@ -373,6 +374,7 @@ export function IssueDialog({
           ],
         ]}
       />
+      {max >= 1 && <SpendWarning amount={BigInt(cost) * 86_400n} />}
       {access.remainingIssueMinor < capacity.available ? (
         <p className="text-xs text-slate-500">
           {t(

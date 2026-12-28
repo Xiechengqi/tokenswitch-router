@@ -5,7 +5,7 @@ import {
   shareDailyHref,
   shareMarketTenantHref,
 } from "./dashboard-nav";
-import type { MarketWalletPage, MarketWalletTransaction } from "./market-wallet-api";
+import type { MarketWalletPage, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import { formatWalletUnits, roundWalletUnits } from "./market-wallet-money";
 import { walletMessagesEn } from "./wallet-messages";
 
@@ -40,7 +40,14 @@ export function ledgerCategory(entry: Pick<MarketWalletTransaction, "kind" | "ma
   }
 }
 
-export function ledgerHref(entry: Pick<MarketWalletTransaction, "kind" | "market" | "targetId">) {
+/** The server already ordered and debited every renewal in ledger units. */
+export function shortfallAfter(items: UpcomingCharge[], spend: bigint) {
+  if (spend <= 0n) return;
+  const item = items.find((row) => BigInt(row.remainingUnits) < spend);
+  if (item) return { item, missing: (spend - BigInt(item.remainingUnits)).toString() };
+}
+
+export function ledgerHref(entry: Pick<MarketWalletTransaction, "kind" | "targetId"> & { market?: MarketWalletTransaction["market"] }) {
   const target = entry.targetId ?? undefined;
   switch (entry.kind) {
     case "token_usage":

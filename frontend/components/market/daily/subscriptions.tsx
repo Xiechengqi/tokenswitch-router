@@ -2,10 +2,12 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { ChevronDown, KeyRound } from "lucide-react";
+import { ArrowUpRight, ChevronDown, KeyRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
+import { DASHBOARD_ACCOUNT_WALLET_PATH, WALLET_UPCOMING_ID } from "@/lib/dashboard-nav";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { cn } from "@/lib/utils";
 import { ConnectDialog } from "./connect-dialog";
@@ -49,6 +51,7 @@ export function Subscriptions({
   adjustHandled?: () => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const clock = useClock();
   // Money under review is neither short nor enough. The paused cards explain it.
   const reviewing = items?.some((s) => s.renewal?.waitingReason === "finance_hold");
@@ -75,7 +78,13 @@ export function Subscriptions({
       {forecast ? (
         <div role="status" className={cn("flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm tabular-nums",
           forecast.href ? "rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-amber-950" : "text-slate-700")}>
-          <span className="min-w-0 leading-6">{forecast.text}</span>
+          {summary && summary.totalUnits !== "0" ? (
+            <a href={`${DASHBOARD_ACCOUNT_WALLET_PATH}#${WALLET_UPCOMING_ID}`} className="min-w-0 rounded leading-6 underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              {forecast.text}
+              {summary.clientUnits && summary.clientUnits !== "0" && <> · {t("marketWallet.upcoming.client", { amount: money(summary.clientUnits) })}</>}
+              <ArrowUpRight className="ml-1 inline size-3.5" aria-hidden />
+            </a>
+          ) : <span className="min-w-0 leading-6">{forecast.text}</span>}
           {forecast.href ? <a className="button button--primary h-9 shrink-0 text-sm" href={forecast.href}>{forecast.action}</a> : null}
         </div>
       ) : null}

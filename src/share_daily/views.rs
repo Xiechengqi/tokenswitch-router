@@ -19,14 +19,17 @@ struct Shown {
     subscription_level: Option<String>,
 }
 
+pub(crate) fn share_name(c: &Connection, share: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT subdomain FROM shares WHERE share_id=?1",
+        params![share],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
 fn shown(c: &Connection, share: &str) -> Result<Shown> {
-    let name = c
-        .query_row(
-            "SELECT subdomain FROM shares WHERE share_id=?1",
-            params![share],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let name = share_name(c, share)?;
     let bound = daily::share_tx(c, share)?;
     let parallel_limit = bound.as_ref().and_then(|s| s.parallel_limit);
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
@@ -338,7 +341,7 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         params![buyer.id],
         sub_row,
     )?;
-    let plan = renewal_plan::plan(c, &buyer.id, ts, ts + PERIOD_DAYS * DAY_MS, None)?;
+    let plan = renewal_plan::next_month(c, &buyer.id, ts)?;
     let items = subs
         .iter()
         .map(|s| summary(c, s, false, ts, plan.get(&s.id)))

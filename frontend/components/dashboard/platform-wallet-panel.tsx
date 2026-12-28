@@ -25,6 +25,7 @@ import { WalletTopupForm, WalletUsageNote } from "@/components/market/wallet-top
 import { WalletVoucherRedeem } from "@/components/market/wallet-voucher-redeem";
 import { WalletTransferPanel } from "@/components/dashboard/wallet-transfer-panel";
 import { WalletBalanceHero } from "@/components/wallet/wallet-balance-hero";
+import { WalletUpcomingCharges } from "@/components/wallet/upcoming-charges";
 import { WalletLedger, unitsToDollarInput } from "@/components/wallet/wallet-ledger";
 import { WalletOwnerAudit, WALLET_AUDIT_ID } from "@/components/wallet/wallet-owner-audit";
 import { WalletPendingActions } from "@/components/wallet/wallet-pending-actions";
@@ -239,6 +240,7 @@ export function PlatformWalletPanel({ initialWallet, rememberKey }: { initialWal
       <div className="grid min-w-0 gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
         <div className="grid min-w-0 gap-6">
           <WalletBalanceHero wallet={wallet} />
+          <WalletUpcomingCharges onTopup={() => { setTab("topup"); focusActions(); }} />
           <WalletPendingActions
             topups={data.topups}
             awaitingReturns={data.awaitingReturns}

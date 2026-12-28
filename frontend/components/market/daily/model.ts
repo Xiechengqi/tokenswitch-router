@@ -95,6 +95,7 @@ export type Rental = {
 };
 export type RenewalSummary = {
   totalUnits: string;
+  clientUnits?: string;
   availableUnits: string;
   firstShortfallMs: number | null;
   /** Renewals that already stopped for lack of money; a top-up pays them first. */
