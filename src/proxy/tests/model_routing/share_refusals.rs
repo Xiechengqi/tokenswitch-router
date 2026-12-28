@@ -74,7 +74,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
         ),
         ("share_trial_ended", 403, "trial", "试用已结束", focus),
         ("share_app_mismatch", 403, "only supports", "只支持", mine),
-        ("share_rented_out", 403, "rented out", "被整租", ""),
+        ("share_rented_whole", 403, "rented out", "被整租", ""),
         ("share_not_purchased", 403, "access to", "没有", focus),
         ("value_quota_exhausted", 403, "Increase", "立即扩容", daily),
         ("share_offline", 503, "refunded", "按分钟退款", daily),
@@ -98,7 +98,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
                 app
             };
             let ended = matches!(code, "share_subscription_ended" | "share_trial_ended");
-            let other = matches!(code, "share_not_purchased" | "share_rented_out");
+            let other = matches!(code, "share_not_purchased" | "share_rented_whole");
             {
                 let c = f.state.store.conn.lock().await;
                 c.execute("UPDATE shares SET enabled_codex=?1='codex',enabled_claude=?1='claude',enabled_gemini=?1='gemini'
@@ -110,7 +110,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
                 .unwrap();
                 c.execute("UPDATE share_daily_subscriptions SET status=?1,kind=?2,ended_ms=?3,whole=?4,buyer_user_id=?5,buyer_email=?6
                     WHERE id='sub'",params![if ended {"ended"} else {"active"},if code=="share_trial_ended" {"trial"} else {"paid"},
-                    ended.then(||Utc::now().timestamp_millis()-86_400_000),code=="share_rented_out",
+                    ended.then(||Utc::now().timestamp_millis()-86_400_000),code=="share_rented_whole",
                     if other {"other"} else {buyer.as_str()},if other {"other@example.org"} else {"owner@example.com"}]).unwrap();
             }
             for lang in ["zh-CN,en", "en-US,zh", "fr"] {

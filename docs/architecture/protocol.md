@@ -1182,7 +1182,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_subscription_ended` | 订阅已结束，显示 UTC 日期。仍在售时打开该 Share，否则打开 Share 市场。 |
 | 403 | `share_trial_ended` | 试用已结束，前往购买。 |
 | 403 | `share_app_mismatch` | 请求接口与 Share 支持的接口不同。在「我的 Share」查看接入方法。 |
-| 403 | `share_rented_out` | Share 被整租，去市场选其他 Share。 |
+| 403 | `share_rented_whole` | Share 被整租，去市场选其他 Share。 |
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
 | 503 或 403 | `share_offline` | 卖家设备断线。每天额度订阅显示按分钟退款说明和订阅链接。带每日上限的 Key 仍返回 403。 |

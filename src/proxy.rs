@@ -5327,10 +5327,13 @@ async fn authenticate_share(
     match access {
         Ok((true, scope, grant)) => Ok((principal, scope, grant)),
         Ok((false, _, _)) => {
+            // A rented-out account goes on to the refusal below, which names
+            // the rental only to people who may know about this Share.
             if let Err(error) = state
                 .store
                 .ensure_not_blocked(share_id, &principal.email)
                 .await
+                && error.code() != Some(crate::share_daily::whole::RENTED)
             {
                 if let AppError::Coded {
                     status,

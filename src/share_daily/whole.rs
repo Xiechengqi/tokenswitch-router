@@ -97,9 +97,12 @@ pub(crate) fn refused_tx(c: &Connection, share: &str, email: &str) -> Result<boo
     )
 }
 
+/// Published in the error table: every surface uses the same code.
+pub(crate) const RENTED: &str = "share_rented_whole";
+
 pub(crate) fn refused_error() -> AppError {
     AppError::coded_forbidden(
-        "share_rented_whole",
+        RENTED,
         "This Share's account is rented out as a whole; your access returns when the rental ends",
         json!({}),
     )

@@ -75,7 +75,7 @@ impl Refusal {
             Self::Ended(_) => "share_subscription_ended",
             Self::TrialEnded => "share_trial_ended",
             Self::Mismatch(_) => "share_app_mismatch",
-            Self::Rented => "share_rented_out",
+            Self::Rented => crate::share_daily::whole::RENTED,
             Self::NotPurchased => "share_not_purchased",
             Self::Quota(_) => overflow::CODE,
             Self::Offline(_) => overflow::OFFLINE,
