@@ -67,6 +67,7 @@ pub(super) async fn password_owner(
     let path = "/web-api/context";
     let signed = ingress::sign(
         ingress::IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: ingress::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.into(),

@@ -54,6 +54,7 @@ use crate::store::{
     image_result_path, truncate_error_snapshot_body,
 };
 
+const TUNNEL_BODY_HEADER: &str = "x-tokenswitch-internal-tunnel-body";
 const HEALTH_PROBE_FAILURE_CACHE_TTL: Duration = Duration::from_secs(2);
 const CLIENT_WEB_USER_EMAIL_HEADER: &str = "x-tokenswitch-web-user-email";
 const CLIENT_WEB_ROLE_HEADER: &str = "x-tokenswitch-web-role";
@@ -130,6 +131,8 @@ pub(crate) struct RouteEntry {
 
 #[derive(Debug, Default)]
 struct RouteTransportState {
+    // Learned only on this physical tunnel, never copied on lease rotation.
+    tunnel_zstd: AtomicBool,
     inflight: AtomicUsize,
     idle: Notify,
     successful_probes: AtomicUsize,
@@ -373,6 +376,19 @@ impl RouteEntry {
             rotation_id,
             transport: Arc::new(RouteTransportState::default()),
         }
+    }
+
+    /// Only called for authenticated health GETs on this exact SSH lease.
+    pub(crate) fn observe_tunnel_encoding(&self, headers: &HeaderMap) {
+        if !self.is_share() {
+            return;
+        }
+        let mut values = headers.get_all(TUNNEL_BODY_HEADER).iter();
+        let supported =
+            values.next().is_some_and(|value| value == "zstd-v1") && values.next().is_none();
+        self.transport
+            .tunnel_zstd
+            .store(supported, Ordering::Relaxed);
     }
 
     pub(crate) fn observe_web_capacity(&self, headers: &HeaderMap) {
@@ -3476,10 +3492,47 @@ struct RouterHeaderTimeout;
 /// a healthy target would only be cut off and blamed for it.
 const MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT: Duration = Duration::from_secs(10);
 
-/// A half-open probe of a streaming request waits this long for response
-/// headers. Streams answer with headers at once, so a target that takes longer
-/// is treated as still down instead of holding the request for the full wait.
-const MODEL_ROUTE_PROBE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Includes the tunnel upload. Large streaming prompts need the normal
+/// header budget. A shortened deadline must never extend a failover budget.
+fn probe_header_timeout(remaining: Duration, body_bytes: usize) -> Duration {
+    if body_bytes >= 32 * 1024 {
+        remaining
+    } else {
+        remaining.min(Duration::from_secs(30))
+    }
+}
+
+/// Internal evidence from the transport or the authenticated Client ingress.
+/// An actual provider 408/503 without this marker keeps its usual semantics.
+#[derive(Clone, Copy)]
+struct TunnelFailure;
+const TUNNEL_RECOVERY_GRACE: Duration = Duration::from_secs(30);
+
+fn tunnel_failure(mut response: Response, budget: &BodyBudget) -> Response {
+    budget.transport_failure();
+    response.extensions_mut().insert(TunnelFailure);
+    response
+}
+
+fn upload_failure(status: StatusCode, headers: &HeaderMap) -> bool {
+    let reason = headers
+        .get(crate::ingress_context::INTERNAL_INGRESS_ERROR_HEADER)
+        .and_then(|value| value.to_str().ok());
+    matches!(
+        (status, reason),
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            Some(
+                "request_body_timeout"
+                    | "request_body_idle_timeout"
+                    | "request_body_first_byte_timeout"
+            )
+        ) | (
+            StatusCode::BAD_REQUEST,
+            Some("request_body_read_error" | "invalid_tunnel_encoding")
+        )
+    )
+}
 
 /// Statuses that move a request on to the next target.
 fn model_route_status_is_failoverable(status: StatusCode) -> bool {
@@ -3802,6 +3855,17 @@ async fn execute_resolved_model_route(
             runtime_unavailable = true;
             attempt.outcome = "offline";
             trace.push(attempt);
+            // Replacing an SSH lease is a short transport transition. A
+            // sustained absence still participates in the offline breaker.
+            if state
+                .proxy
+                .route_availability(subdomain, TUNNEL_RECOVERY_GRACE)
+                .await
+                .is_some_and(|snapshot| snapshot.state == RouteAvailability::Reconnecting)
+            {
+                drop(guard);
+                continue;
+            }
             state
                 .store
                 .record_user_model_route_outcomes(
@@ -3824,7 +3888,7 @@ async fn execute_resolved_model_route(
         };
         let mut header_timeout = remaining.unwrap_or(default_header_timeout);
         if probing && streaming {
-            header_timeout = header_timeout.min(MODEL_ROUTE_PROBE_HEADER_TIMEOUT);
+            header_timeout = probe_header_timeout(header_timeout, body_bytes.len());
         }
         let mut attempt_parts = parts.clone();
         let dispatched = Arc::new(AtomicBool::new(false));
@@ -3899,7 +3963,8 @@ async fn execute_resolved_model_route(
         // usual time, so the timeout is not held against it.
         let cut_short = header_timeout < default_header_timeout
             && response.extensions().get::<RouterHeaderTimeout>().is_some();
-        let (target_outcome, route_outcome) = if cut_short {
+        let transport = response.extensions().get::<TunnelFailure>().is_some();
+        let (target_outcome, route_outcome) = if transport || cut_short {
             (BreakerOutcome::Neutral, BreakerOutcome::Neutral)
         } else {
             model_route_breaker_outcomes(status, did_forward, request_rejected, retry_after)
@@ -6085,10 +6150,19 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         builder = builder.header(header::CONNECTION, "close");
     }
+    let negotiate_zstd = route.is_share()
+        && market.is_none()
+        && !is_health_check_request
+        && !skips_share_edge_auth
+        && method == axum::http::Method::POST
+        && matches!(path.as_str(), "/v1/messages" | "/claude/v1/messages")
+        && !parts.headers.contains_key(header::CONTENT_ENCODING)
+        && route.transport.tunnel_zstd.load(Ordering::Relaxed);
     let connection_listed_headers = connection_listed_header_names(&parts.headers);
     for (name, value) in &parts.headers {
         let n = name.as_str();
         if n.eq_ignore_ascii_case("host")
+            || (negotiate_zstd && name == header::CONTENT_LENGTH)
             || n.eq_ignore_ascii_case(responses_ws::HEADER)
             || n.eq_ignore_ascii_case(web_capacity::HEADER)
             || is_hop_by_hop_header(n)
@@ -6324,6 +6398,21 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     if let Some(ref request_id) = live_request_id {
         builder = builder.header("X-TokenSwitch-Request-Id", request_id.as_str());
     }
+    let compressed = if negotiate_zstd {
+        state
+            .proxy
+            .request_body_budget
+            .tunnel_zstd(&body, &state.config.proxy_stream)
+            .await
+    } else {
+        None
+    };
+    if negotiate_zstd {
+        builder = builder.header(
+            header::CONTENT_LENGTH,
+            compressed.as_ref().unwrap_or(&body).len(),
+        );
+    }
     if route.is_share() || route.is_client_web() {
         let installation_id = route.installation_id().unwrap_or_default();
         let Some(control_secret_result) = await_share_request_or_cancel(
@@ -6375,6 +6464,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             proxy_request_body_limit(&signed_path_and_query, &state.config.proxy_stream);
         let signed = match crate::ingress_context::sign(
             crate::ingress_context::IngressContext {
+                tunnel_zstd_bytes: compressed.as_ref().map(|_| body.len()),
                 token_market: market.map(|d| d.context.clone()),
                 protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
                 router_id: state.config.router_id(),
@@ -6569,7 +6659,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     }
     body_context.stage("tunnel_send", live_request_id.as_deref());
     let upstream = match send_proxy_upstream_request(
-        builder.body(body),
+        builder.body(compressed.unwrap_or(body)),
         header_timeout,
         share_permit
             .as_ref()
@@ -6602,7 +6692,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 "upstream-response-header-timeout",
             );
             response.extensions_mut().insert(RouterHeaderTimeout);
-            return response;
+            return tunnel_failure(response, &state.proxy.request_body_budget);
         }
         Err(ProxyUpstreamRequestError::Cancelled) => {
             if let Some(guard) = &mut share_llm_metrics_guard {
@@ -6611,7 +6701,10 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             if let Some(guard) = recent_traffic_guard.as_mut() {
                 guard.set_status(StatusCode::SERVICE_UNAVAILABLE);
             }
-            return simple_response(StatusCode::SERVICE_UNAVAILABLE, "share-request-cancelled");
+            return tunnel_failure(
+                simple_response(StatusCode::SERVICE_UNAVAILABLE, "share-request-cancelled"),
+                &state.proxy.request_body_budget,
+            );
         }
         Err(ProxyUpstreamRequestError::Request(err)) => {
             if let Some(d) = market
@@ -6668,9 +6761,12 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 guard.error_kind = Some("upstream_error".into());
                 guard.terminal = Some("transport_error");
             }
-            return simple_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("connection-lost: {err}"),
+            return tunnel_failure(
+                simple_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "share-tunnel-connection-lost",
+                ),
+                &state.proxy.request_body_budget,
             );
         }
     };
@@ -6681,6 +6777,11 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     body_context.stage("tunnel_headers", live_request_id.as_deref());
     let upstream_status = upstream.status();
     let mut response_headers = upstream.headers().clone();
+    if is_health_check_request && method == axum::http::Method::GET && upstream_status.is_success()
+    {
+        route.observe_tunnel_encoding(&response_headers);
+    }
+    response_headers.remove(TUNNEL_BODY_HEADER);
     let limit = response_headers
         .remove(crate::route_breaker::claude::HEADER)
         .filter(|_| route.is_share() && upstream_status == StatusCode::TOO_MANY_REQUESTS)
@@ -6701,19 +6802,27 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         response_timeouts.first_event = response_timeouts.first_event.max(PERSISTENT_START);
         response_timeouts.idle = response_timeouts.idle.max(PERSISTENT_IDLE);
     }
-    let ingress_rejection = ingress_rejection_response(
-        &state,
-        upstream_status,
-        &response_headers,
-        &route,
-        &path_and_query,
-        Some(&{
-            error_capture
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }),
-    );
+    let upload_failed = route.is_share() && upload_failure(upstream_status, &response_headers);
+    let ingress_rejection = if upload_failed && upstream_status == StatusCode::BAD_REQUEST {
+        Some(simple_response(
+            StatusCode::BAD_GATEWAY,
+            "share-tunnel-upload-failed",
+        ))
+    } else {
+        ingress_rejection_response(
+            &state,
+            upstream_status,
+            &response_headers,
+            &route,
+            &path_and_query,
+            Some(&{
+                error_capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }),
+        )
+    };
     let status = ingress_rejection
         .as_ref()
         .map(Response::status)
@@ -6801,7 +6910,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .extensions_mut()
                 .insert(crate::token_market::IngressRejected);
         }
-        return response;
+        return tunnel_failure(response, &state.proxy.request_body_budget);
     }
     let is_event_stream = is_event_stream_response(&response_headers);
     let response_length = upstream.content_length();
@@ -6909,6 +7018,9 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     copy_upstream_response_headers(&response_headers, response.headers_mut());
     if let Some(signal) = signal {
         response.extensions_mut().insert(signal);
+    }
+    if upload_failed {
+        response = tunnel_failure(response, &state.proxy.request_body_budget);
     }
     if let Some(limit) = limit {
         response.extensions_mut().insert(limit);
@@ -9216,6 +9328,7 @@ async fn with_signed_ingress_context(
     let ingress_body_limit = proxy_request_body_limit(&path_and_query, &state.config.proxy_stream);
     let signed = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),
@@ -9314,6 +9427,8 @@ fn is_internal_share_context_header(name: &str) -> bool {
                 | crate::ingress_context::INGRESS_CONTEXT_HEADER
                 | crate::ingress_context::INGRESS_SIGNATURE_HEADER
                 | crate::ingress_context::INGRESS_BODY_LIMIT_HEADER
+                | TUNNEL_BODY_HEADER
+                | crate::ingress_context::INTERNAL_INGRESS_ERROR_HEADER
                 | "x-client-binding"
                 | "x-client-operation"
                 | "x-router-account-proof"

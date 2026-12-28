@@ -51,6 +51,9 @@ pub struct IngressContext {
     pub method: String,
     pub path_and_query: String,
     pub body_sha256: String,
+    /// Original byte length of a per-request zstd frame on a negotiated Share tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_zstd_bytes: Option<usize>,
     pub issued_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market: Option<TokenMarketContext>,
@@ -200,6 +203,7 @@ mod tests {
 
     fn context() -> IngressContext {
         IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: SIGNATURE_VERSION,
             protocol_epoch: PROTOCOL_EPOCH.into(),

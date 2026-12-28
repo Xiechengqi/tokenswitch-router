@@ -133,37 +133,7 @@ async fn ingress_unified_and_direct_uploads_share_the_same_timeout_policy() {
 async fn ingress_unified_compressed_body_routes_then_preserves_wire_for_backend() {
     use std::io::Write;
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = axum::Router::new().fallback(any(move |req: Request| {
-        let tx = tx.clone();
-        async move {
-            let (parts, body) = req.into_parts();
-            let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-            tx.send((parts.headers, body)).await.unwrap();
-            StatusCode::OK
-        }
-    }));
-    let backend = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let original = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
-    f.state
-        .proxy
-        .set_route_with_kind(
-            "queue-0".into(),
-            address.to_string(),
-            RouteKind::Share,
-            original.installation_id.clone(),
-            None,
-            Some("queue-0".into()),
-            None,
-            false,
-            -1,
-            None,
-        )
-        .await;
+    let (backend, mut rx) = capture_tunnel(&f).await;
     let json = br#"{"model":"fixture-model","input":[{"role":"assistant","content":"full history preserved"}]}"#;
     let mut compressor = flate2::write::GzEncoder::new(Vec::new(), Default::default());
     compressor.write_all(json).unwrap();
@@ -334,4 +304,222 @@ async fn ingress_image_and_model_block_prechecks_read_the_body_only_once() {
     assert_eq!(f.state.proxy.request_body_metrics().memory_used_bytes, 0);
     assert_eq!(f.counts(), vec![0; 6]);
     assert!(f.state.proxy.inflight_by_share().await.is_empty());
+}
+
+#[test]
+fn half_open_large_upload_respects_the_remaining_header_budget() {
+    let full = Duration::from_secs(120);
+    let remaining = Duration::from_secs(11);
+    assert_eq!(probe_header_timeout(full, 32767), Duration::from_secs(30));
+    assert_eq!(probe_header_timeout(full, 32768), full);
+    assert_eq!(probe_header_timeout(remaining, 512 * 1024), remaining);
+    assert_eq!(probe_header_timeout(remaining, 20), remaining);
+}
+
+#[tokio::test]
+async fn tunnel_failures_fail_over_without_account_or_model_cooldown() {
+    for (status, reason) in [
+        (StatusCode::REQUEST_TIMEOUT, "request_body_idle_timeout"),
+        (StatusCode::BAD_REQUEST, "request_body_read_error"),
+        (StatusCode::SERVICE_UNAVAILABLE, "disconnect"),
+    ] {
+        let mut statuses = [StatusCode::OK; 6];
+        statuses[0] = status;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::ingress_context::INTERNAL_INGRESS_ERROR_HEADER,
+            HeaderValue::from_static(reason),
+        );
+        let f = QueueFixture::with_primary_headers([true; 6], statuses, headers).await;
+        if reason == "disconnect" {
+            f.servers[0].abort();
+            while !f.servers[0].is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        for _ in 0..4 {
+            assert_eq!(f.request().await.status(), StatusCode::OK);
+        }
+        assert_eq!(f.counts()[1], 4);
+        assert_eq!(
+            f.state
+                .proxy
+                .request_body_metrics()
+                .tunnel_transport_errors_total,
+            4
+        );
+        assert!(!f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+        assert!(
+            !f.state
+                .store
+                .route_breakers
+                .is_open(&f.target_scope().await, "queue-0")
+        );
+    }
+    // A bare upstream timeout still contributes to the normal model breaker.
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[0] = StatusCode::REQUEST_TIMEOUT;
+    let f = QueueFixture::new([true; 6], statuses).await;
+    for _ in 0..4 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert_eq!(f.counts()[0], 3);
+    assert!(f.state.store.route_breakers.is_open(&f.route_id, "queue-0"));
+}
+
+#[tokio::test]
+async fn reconnecting_share_only_counts_as_offline_after_grace() {
+    let f = QueueFixture::new([false, true, true, true, true, true], [StatusCode::OK; 6]).await;
+    let scope = f.target_scope().await;
+    f.state.proxy.declare_known_route("queue-0".into()).await;
+    for _ in 0..4 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert!(!f.state.store.route_breakers.is_open(&scope, "queue-0"));
+    f.state
+        .proxy
+        .routes
+        .write()
+        .await
+        .get_mut("queue-0")
+        .unwrap()
+        .reconnecting_since -= TUNNEL_RECOVERY_GRACE;
+    for _ in 0..4 {
+        assert_eq!(f.request().await.status(), StatusCode::OK);
+    }
+    assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));
+}
+
+async fn capture_tunnel(
+    f: &QueueFixture,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::Receiver<(HeaderMap, Bytes)>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(any(move |req: Request| {
+        let tx = tx.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+            tx.send((parts.headers, body)).await.unwrap();
+            (StatusCode::OK, [(TUNNEL_BODY_HEADER, "zstd-v1")])
+        }
+    }));
+    let backend = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let original = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+    f.state
+        .proxy
+        .set_route_with_kind(
+            "queue-0".into(),
+            address.to_string(),
+            RouteKind::Share,
+            original.installation_id.clone(),
+            None,
+            Some("queue-0".into()),
+            None,
+            false,
+            -1,
+            None,
+        )
+        .await;
+    (backend, rx)
+}
+
+#[tokio::test]
+async fn claude_tunnel_zstd_is_bound_to_verified_probe_and_original_body() {
+    use crate::ingress_context::{self, INGRESS_CONTEXT_HEADER, INGRESS_SIGNATURE_HEADER};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    {
+        let conn = f.state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE shares SET enabled_claude=1 WHERE share_id='queue-0'",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO share_bindings (share_id, app_type, provider_id) VALUES ('queue-0','claude','fixture-provider')", []).unwrap();
+    }
+    let (backend, mut rx) = capture_tunnel(&f).await;
+    let route = f.state.proxy.route_by_share_id("queue-0").await.unwrap();
+    let id = route.installation_id().unwrap();
+    let secret = f
+        .state
+        .store
+        .ingress_control_secret(id, route.share_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "model":"claude-opus-5-6", "stream":true, "max_tokens":1,
+        "messages":[{"role":"user","content":"history ".repeat(24_000)}]
+    }))
+    .unwrap();
+    for step in 0..4 {
+        if step == 2 {
+            // Use the production control GET path, including its nonce.
+            let health = "/_share-router/health";
+            let signed = crate::ctl_client::authorize_control_request(
+                reqwest::Client::new().get("http://127.0.0.1/"),
+                "GET",
+                health,
+                id,
+                &secret,
+                &[],
+            )
+            .build()
+            .unwrap();
+            let mut probe = Request::builder()
+                .uri(health)
+                .header("host", format!("queue-0.{}", f.config.tunnel_domain))
+                .header("x-share-router-probe", "1")
+                .body(Body::empty())
+                .unwrap();
+            probe.headers_mut().extend(signed.headers().clone());
+            let response = proxy_handler(State(f.state.clone()), peer(), probe).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key(TUNNEL_BODY_HEADER));
+            rx.recv().await.unwrap();
+        }
+        if step == 3 {
+            // A legacy Client doesn't advertise a codec.
+            route.observe_tunnel_encoding(&HeaderMap::new());
+        }
+        let mut req = request(&f, "queue-0", Body::from(raw.clone()));
+        *req.uri_mut() = "/v1/messages?beta=true".parse().unwrap();
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, raw.len().into());
+        req.headers_mut()
+            .insert(TUNNEL_BODY_HEADER, HeaderValue::from_static("zstd-v1"));
+        let response = proxy_handler(State(f.state.clone()), peer(), req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(TUNNEL_BODY_HEADER));
+        let (headers, wire) = rx.recv().await.unwrap();
+        assert!(!headers.contains_key(TUNNEL_BODY_HEADER));
+        assert!(!headers.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(headers[header::CONTENT_LENGTH], wire.len().to_string());
+        let context: ingress_context::IngressContext = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(headers[INGRESS_CONTEXT_HEADER].as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(context.body_sha256, ingress_context::body_sha256_hex(&raw));
+        assert_eq!(context.tunnel_zstd_bytes, (step == 2).then_some(raw.len()));
+        let signed = ingress_context::sign(context, &secret).unwrap();
+        assert_eq!(headers[INGRESS_SIGNATURE_HEADER], signed.signature);
+        if step == 2 {
+            assert!(wire.len() < raw.len() / 2);
+            assert_eq!(zstd::bulk::decompress(&wire, raw.len()).unwrap(), raw);
+        } else {
+            // Neither the forged request nor the mock provider response enabled it.
+            assert_eq!(wire.as_ref(), raw);
+        }
+    }
+    assert_eq!(f.state.proxy.request_body_metrics().tunnel_zstd_total, 1);
+    backend.abort();
 }

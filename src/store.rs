@@ -11820,6 +11820,7 @@ impl AppStore {
             )));
         }
 
+        candidate.observe_tunnel_encoding(probe_response.headers());
         candidate.observe_web_capacity(probe_response.headers());
         drop(probe_response);
         drop(probe_slot);

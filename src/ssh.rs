@@ -322,7 +322,7 @@ struct ForwardListenerContext {
     transport: SshTransportConfig,
     global_forward_capacity: Arc<Semaphore>,
     session_abort: IoAbortHandle,
-    received: Arc<AtomicU64>,
+    progress: Arc<AtomicU64>,
     route_shutdown: RouteShutdown,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -538,6 +538,16 @@ impl server::Handler for ClientHandler {
         Ok(())
     }
 
+    async fn window_adjusted(
+        &mut self,
+        _channel: ChannelId,
+        _new_size: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.response_window.upload_progress();
+        Ok(())
+    }
+
     fn adjust_window(&mut self, _channel: ChannelId, _current: u32) -> u32 {
         self.response_window.target()
     }
@@ -677,7 +687,7 @@ impl server::Handler for ClientHandler {
             .clone()
             .context("SSH session abort handle is unavailable")?;
         let listener_shutdown = route_shutdown.clone();
-        let received = self.response_window.received.clone();
+        let progress = self.response_window.progress.clone();
         let listener_metrics_guard = self.metrics.forward_listener_started();
         self.forward_tasks.spawn(async move {
             let _listener_metrics_guard = listener_metrics_guard;
@@ -694,7 +704,7 @@ impl server::Handler for ClientHandler {
                 transport,
                 global_forward_capacity,
                 session_abort,
-                received,
+                progress,
                 route_shutdown: listener_shutdown,
                 shutdown_rx,
             })
@@ -779,7 +789,7 @@ struct ForwardChannelOpenContext {
     connected_port: u16,
     timeout: Duration,
     bridges_active: watch::Receiver<bool>,
-    received: Arc<AtomicU64>,
+    progress: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
 }
@@ -794,7 +804,7 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
         connected_port,
         timeout: open_timeout,
         mut bridges_active,
-        received,
+        progress,
         mut shutdown_rx,
         metrics,
     } = context;
@@ -848,11 +858,14 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
             if !*bridges_active.borrow() {
                 return timed_out();
             }
-            // A large response can delay another channel's OPEN_CONFIRMATION.
+            // An active transfer can delay another channel's OPEN_CONFIRMATION.
             // russh has no cancellation message for an unconfirmed open. Keep
             // the original future and capacity permits until we can close a
             // late channel, without ever forwarding the timed-out request.
-            let grace = open_timeout.min(Duration::from_secs(30));
+            // A control request must fail promptly on its own. Give an
+            // existing bridge time for an upload window or a model's first
+            // response. An unanswered OPEN still owns bounded permits.
+            let grace = (open_timeout * 4).min(Duration::from_secs(60));
             warn!(%peer, ?grace, "forward channel timed out while other bridges are active");
             let close_late = async {
                 match opening.await {
@@ -869,7 +882,7 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
                     Err(error) => ForwardChannelOpenResult::SessionError { peer, reason: error.to_string() },
                 },
                 _ = bridges_active.wait_for(|active| !active) => timed_out(),
-                () = wait_for_response_stall(&received, grace) => timed_out(),
+                () = wait_for_transfer_stall(&progress, grace) => timed_out(),
             }
         }
     }
@@ -877,12 +890,12 @@ async fn open_forward_channel(context: ForwardChannelOpenContext) -> ForwardChan
 
 // Observe the same session while the original open is pending. Even a busy
 // tunnel cannot keep an unanswered open and its two permits indefinitely.
-async fn wait_for_response_stall(received: &AtomicU64, grace: Duration) {
+async fn wait_for_transfer_stall(progress: &AtomicU64, grace: Duration) {
     let deadline = Instant::now() + MAX_LATE_OPEN_WAIT;
-    let mut previous = received.load(Ordering::Relaxed);
+    let mut previous = progress.load(Ordering::Relaxed);
     loop {
         tokio::time::sleep_until((Instant::now() + grace).min(deadline)).await;
-        let current = received.load(Ordering::Relaxed);
+        let current = progress.load(Ordering::Relaxed);
         if current == previous || Instant::now() >= deadline {
             return;
         }
@@ -1017,7 +1030,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
         transport,
         global_forward_capacity,
         session_abort,
-        received,
+        progress,
         route_shutdown,
         mut shutdown_rx,
     } = context;
@@ -1070,7 +1083,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                             reason = %reason,
                             "client rejected forwarded TCP channel"
                         );
-                        if consecutive_channel_failures >= FORWARD_CHANNEL_FAILURE_LIMIT {
+                        if consecutive_channel_failures >= FORWARD_CHANNEL_FAILURE_LIMIT && bridges.is_empty() {
                             terminal_error = Some(anyhow::anyhow!(
                                 "client rejected {consecutive_channel_failures} consecutive forwarded TCP channels: {reason}"
                             ));
@@ -1079,6 +1092,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                     }
                     Some(Ok(ForwardChannelOpenResult::LateReplyClosed)) => {}
                     Some(Ok(ForwardChannelOpenResult::TimedOut { peer, elapsed })) => {
+                        warn!(%subdomain, generation, ?elapsed, active = bridges.len(), "ssh tunnel retiring after unconfirmed forward open");
                         terminal_error = Some(anyhow::anyhow!(
                             "forwarded TCP channel open for {peer} timed out after {elapsed:?}"
                         ));
@@ -1154,7 +1168,7 @@ async fn serve_forward_listener(context: ForwardListenerContext) -> Result<()> {
                     connected_port,
                     timeout: channel_open_timeout,
                     bridges_active: bridges_active.clone(),
-                    received: received.clone(),
+                    progress: progress.clone(),
                     shutdown_rx: shutdown_rx.clone(),
                     metrics: metrics.clone(),
                 }));
@@ -1313,7 +1327,7 @@ mod tests {
         ForwardListenerContext, ForwardTaskTracker, IoAbortHandle, MAX_LATE_OPEN_WAIT,
         ResponseWindow, disconnect_and_abort_session, drain_forward_work, host_key_fingerprint,
         is_valid_lease_username, load_or_generate_host_key, open_forward_channel,
-        serve_forward_listener, try_acquire_forward_capacity, wait_for_response_stall,
+        serve_forward_listener, try_acquire_forward_capacity, wait_for_transfer_stall,
     };
 
     #[test]
@@ -1561,7 +1575,7 @@ mod tests {
             },
             global_forward_capacity: global.clone(),
             session_abort: session.server_abort.clone(),
-            received: session.received.clone(),
+            progress: session.progress.clone(),
             route_shutdown: route_shutdown.clone(),
             shutdown_rx,
         }));
@@ -1636,7 +1650,7 @@ mod tests {
             },
             global_forward_capacity: global.clone(),
             session_abort: session.server_abort.clone(),
-            received: session.received.clone(),
+            progress: session.progress.clone(),
             route_shutdown: route_shutdown.clone(),
             shutdown_rx,
         }));
@@ -1702,6 +1716,74 @@ mod tests {
         assert_eq!(global.available_permits(), 2);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_window_adjustments_keep_an_active_tunnel_alive_during_a_late_open() {
+        let mut session = ControlledSshSession::start().await;
+        let handle = session.server_handle.clone();
+        let channel = tokio::spawn(async move {
+            handle
+                .channel_open_forwarded_tcpip("127.0.0.1", 1, "127.0.0.1", 2)
+                .await
+                .unwrap()
+        });
+        let mut client = session.next_request().await.accept().await.into_stream();
+        let mut router = channel.await.unwrap().into_stream();
+        let global = Arc::new(tokio::sync::Semaphore::new(1));
+        let tunnel = Arc::new(tokio::sync::Semaphore::new(1));
+        let (mut waiting, stream, peer) = tcp_pair().await;
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (_active, bridges_active) = watch::channel(true);
+        let opening = tokio::spawn(open_forward_channel(ForwardChannelOpenContext {
+            stream,
+            peer,
+            permits: try_acquire_forward_capacity(&global, &tunnel).unwrap(),
+            handle: session.server_handle.clone(),
+            connected_address: "127.0.0.1".into(),
+            connected_port: 1,
+            timeout: Duration::from_millis(200),
+            bridges_active,
+            progress: session.progress.clone(),
+            shutdown_rx,
+            metrics: test_metrics(),
+        }));
+        let late = session.next_request().await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), waiting.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // No response DATA at all. Cross multiple receive windows and
+        // outlive the 800ms grace, with the late channel still unconfirmed.
+        for part in 1..=5_u8 {
+            let data = vec![part; 160 * 1024];
+            let mut output = vec![0; data.len()];
+            timeout(Duration::from_secs(2), async {
+                tokio::try_join!(router.write_all(&data), client.read_exact(&mut output))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(output, data);
+            sleep(Duration::from_millis(200)).await;
+        }
+        assert!(session.progress.load(Ordering::Relaxed) >= 5);
+        assert_eq!(global.available_permits(), 0);
+        let _late = late.accept().await;
+        assert!(matches!(
+            timeout(Duration::from_secs(2), opening)
+                .await
+                .unwrap()
+                .unwrap(),
+            ForwardChannelOpenResult::LateReplyClosed
+        ));
+        assert_eq!(global.available_permits(), 1);
+        drop((client, router));
+        session.shutdown().await;
+    }
+
     #[tokio::test]
     async fn missing_forward_reply_cannot_hold_capacity_indefinitely_with_active_bridges() {
         let mut session = ControlledSshSession::start().await;
@@ -1719,7 +1801,7 @@ mod tests {
             connected_port: 1,
             timeout: Duration::from_millis(100),
             bridges_active,
-            received: session.received.clone(),
+            progress: session.progress.clone(),
             shutdown_rx,
             metrics: test_metrics(),
         }));
@@ -1738,27 +1820,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn late_open_wait_ends_when_progress_stops_or_reaches_the_hard_limit() {
-        let received = AtomicU64::new(0);
+        let progress = AtomicU64::new(0);
         let grace = Duration::from_secs(13);
         let started = tokio::time::Instant::now();
-        let stalled = wait_for_response_stall(&received, grace);
+        let stalled = wait_for_transfer_stall(&progress, grace);
         tokio::pin!(stalled);
         assert!(
             timeout(Duration::from_secs(10), &mut stalled)
                 .await
                 .is_err()
         );
-        received.fetch_add(1024, Ordering::Relaxed);
+        progress.fetch_add(1024, Ordering::Relaxed);
         stalled.await;
         assert_eq!(started.elapsed(), grace * 2);
 
         let started = tokio::time::Instant::now();
         tokio::select! {
-            () = wait_for_response_stall(&received, grace) => {}
+            () = wait_for_transfer_stall(&progress, grace) => {}
             () = async {
                 for _ in 0..20 {
                     sleep(Duration::from_secs(10)).await;
-                    received.fetch_add(1024, Ordering::Relaxed);
+                    progress.fetch_add(1024, Ordering::Relaxed);
                 }
             } => panic!("continuous traffic held a pending open past its deadline"),
         }
@@ -1905,7 +1987,7 @@ mod tests {
             connected_port: 1,
             timeout: Duration::from_secs(5),
             bridges_active: watch::channel(false).1,
-            received: session.received.clone(),
+            progress: session.progress.clone(),
             shutdown_rx,
             metrics: metrics.clone(),
         }));
@@ -2095,7 +2177,7 @@ mod tests {
             connected_port: 1,
             timeout: open_timeout,
             bridges_active: watch::channel(false).1,
-            received: Arc::default(),
+            progress: Arc::default(),
             shutdown_rx,
             metrics,
         }))
@@ -2184,6 +2266,16 @@ mod tests {
             Ok(())
         }
 
+        async fn window_adjusted(
+            &mut self,
+            _channel: russh::ChannelId,
+            _new_size: u32,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.upload_progress();
+            Ok(())
+        }
+
         fn adjust_window(&mut self, _channel: russh::ChannelId, _current: u32) -> u32 {
             self.0.target()
         }
@@ -2196,7 +2288,7 @@ mod tests {
     struct ControlledSshSession {
         server_handle: russh::server::Handle,
         server_abort: IoAbortHandle,
-        received: Arc<AtomicU64>,
+        progress: Arc<AtomicU64>,
         server_task: Option<JoinHandle<Result<(), anyhow::Error>>>,
         client: Option<client::Handle<ControlledClient>>,
         requests: mpsc::UnboundedReceiver<ControlledForwardOpen>,
@@ -2217,6 +2309,7 @@ mod tests {
                 ..Default::default()
             });
             let client_config = Arc::new(client::Config {
+                window_size: 128 * 1024,
                 inactivity_timeout: None,
                 ..Default::default()
             });
@@ -2231,7 +2324,7 @@ mod tests {
                 },
             ));
             let window = ResponseWindow::default();
-            let received = window.received.clone();
+            let progress = window.progress.clone();
             let running =
                 russh::server::run_stream(server_config, server_io, ControlledServer(window))
                     .await
@@ -2252,7 +2345,7 @@ mod tests {
             Self {
                 server_handle,
                 server_abort,
-                received,
+                progress,
                 server_task: Some(server_task),
                 client: Some(client),
                 requests,

@@ -145,6 +145,9 @@ pub struct BodyMetrics {
     pub capacity_rejected_total: u64,
     pub decode_rejected_total: u64,
     pub cancelled_total: u64,
+    pub tunnel_zstd_total: u64,
+    pub tunnel_saved_bytes_total: u64,
+    pub tunnel_transport_errors_total: u64,
 }
 
 #[derive(Debug)]
@@ -155,6 +158,10 @@ pub struct BodyBudget {
     completed: AtomicU64,
     failures: [AtomicU64; 8],
     decode_slots: Arc<Semaphore>,
+    encode_slots: Arc<Semaphore>,
+    tunnel_zstd: AtomicU64,
+    tunnel_saved: AtomicU64,
+    tunnel_errors: AtomicU64,
 }
 
 impl Default for BodyBudget {
@@ -168,6 +175,10 @@ impl Default for BodyBudget {
             completed: AtomicU64::new(0),
             failures: Default::default(),
             decode_slots: Arc::new(Semaphore::new(4)),
+            encode_slots: Arc::new(Semaphore::new(2)),
+            tunnel_zstd: AtomicU64::new(0),
+            tunnel_saved: AtomicU64::new(0),
+            tunnel_errors: AtomicU64::new(0),
         }
     }
 }
@@ -192,7 +203,47 @@ impl BodyBudget {
             capacity_rejected_total: n(5),
             decode_rejected_total: n(6),
             cancelled_total: n(7),
+            tunnel_zstd_total: self.tunnel_zstd.load(Ordering::Relaxed),
+            tunnel_saved_bytes_total: self.tunnel_saved.load(Ordering::Relaxed),
+            tunnel_transport_errors_total: self.tunnel_errors.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn transport_failure(&self) {
+        self.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One independent frame per request. Both output and scratch remain
+    /// charged even if the caller cancels during compression.
+    pub(crate) async fn tunnel_zstd(
+        self: &Arc<Self>,
+        body: &Bytes,
+        config: &ProxyStreamConfig,
+    ) -> Option<Bytes> {
+        if !(32 * 1024..=10 * MIB).contains(&body.len()) {
+            return None;
+        }
+        let slot = self.encode_slots.clone().try_acquire_owned().ok()?;
+        let limit = config.request_memory_budget_bytes();
+        let scratch = self.reserve(2 * MIB, limit).ok()?;
+        let maximum = body.len() * 7 / 8;
+        let mut out = Buffer::new(self, maximum, limit).ok()?;
+        let wire = body.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _guards = (scratch, slot);
+            out.data.resize(maximum, 0);
+            let len = zstd::bulk::compress_to_buffer(&wire, &mut out.data, 1).ok()?;
+            out.data.truncate(len);
+            Some(out.bytes())
+        });
+        let compressed = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .ok()?
+            .ok()??;
+        self.tunnel_zstd.fetch_add(1, Ordering::Relaxed);
+        self.tunnel_saved
+            .fetch_add((body.len() - compressed.len()) as u64, Ordering::Relaxed);
+        Some(compressed)
     }
 
     fn record(&self, kind: FailureKind) {

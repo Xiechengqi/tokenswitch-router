@@ -764,3 +764,55 @@ async fn http2_early_rejection_does_not_close_the_connection() {
     connection.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn tunnel_zstd_is_bounded_optional_and_owns_its_memory_until_the_last_send() {
+    let config = ProxyStreamConfig::default();
+    let budget = Arc::new(BodyBudget::default());
+    let body = Bytes::from(vec![42; 96 * 1024]);
+    assert!(
+        budget
+            .tunnel_zstd(&body.slice(..32767), &config)
+            .await
+            .is_none()
+    );
+    let no_space = ProxyStreamConfig {
+        request_memory_budget_mb: 2,
+        ..Default::default()
+    };
+    assert!(budget.tunnel_zstd(&body, &no_space).await.is_none());
+    assert_eq!(budget.snapshot().memory_used_bytes, 0);
+    let mut seed = 31_u32;
+    let noise = Bytes::from(
+        (0..body.len())
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert!(budget.tunnel_zstd(&noise, &config).await.is_none());
+    assert_eq!(budget.snapshot().memory_used_bytes, 0);
+    let compressed = budget.tunnel_zstd(&body, &config).await.unwrap();
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+        Some(body.len() as u64)
+    );
+    assert_eq!(
+        zstd::bulk::decompress(&compressed, body.len()).unwrap(),
+        body
+    );
+    let sent = compressed.clone();
+    drop(compressed);
+    let metrics = budget.snapshot();
+    assert_eq!(metrics.tunnel_zstd_total, 1);
+    assert_eq!(
+        metrics.tunnel_saved_bytes_total,
+        (body.len() - sent.len()) as u64
+    );
+    assert!(metrics.memory_used_bytes >= sent.len());
+    drop(sent);
+    assert_eq!(budget.snapshot().memory_used_bytes, 0);
+}

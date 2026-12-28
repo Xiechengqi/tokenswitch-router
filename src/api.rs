@@ -1950,6 +1950,7 @@ async fn client_upgrade_target(
     let owner_email = session_email.trim().to_ascii_lowercase();
     let ingress = crate::ingress_context::sign(
         crate::ingress_context::IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
             protocol_epoch: crate::namespace::PROTOCOL_EPOCH.to_string(),

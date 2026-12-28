@@ -14,9 +14,10 @@ const FAST: Duration = Duration::from_millis(750);
 const SLOW: Duration = Duration::from_millis(1500);
 
 // russh uses a session-wide target for subsequent window adjustments.
-// Count only forwarded DATA, never SSH keepalives or channel management.
+// Only forwarded DATA sizes affect the response window. Session liveness
+// also counts remote credit replenishment, never SSH keepalives.
 pub(super) struct ResponseWindow {
-    pub(super) received: Arc<AtomicU64>,
+    pub(super) progress: Arc<AtomicU64>,
     target: u32,
     since: Instant,
     sample: u64,
@@ -25,7 +26,7 @@ pub(super) struct ResponseWindow {
 impl Default for ResponseWindow {
     fn default() -> Self {
         Self {
-            received: Arc::default(),
+            progress: Arc::default(),
             target: INITIAL,
             since: Instant::now(),
             sample: 0,
@@ -34,6 +35,12 @@ impl Default for ResponseWindow {
 }
 
 impl ResponseWindow {
+    /// WINDOW_ADJUST is evidence the remote end consumed our upload,
+    /// unlike enqueueing bytes into a local SSH or TCP buffer.
+    pub(super) fn upload_progress(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn record(&mut self, bytes: usize) {
         self.record_at(bytes, Instant::now());
     }
@@ -42,7 +49,7 @@ impl ResponseWindow {
         if bytes == 0 {
             return;
         }
-        self.received.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.progress.fetch_add(bytes as u64, Ordering::Relaxed);
         let elapsed = now.duration_since(self.since);
         self.sample += bytes as u64;
         if elapsed >= SLOW {
@@ -80,7 +87,7 @@ mod tests {
             window.record_at(8192, now);
             assert_eq!(window.target, INITIAL);
         }
-        assert_eq!(window.received.load(Ordering::Relaxed), 144 * 8192);
+        assert_eq!(window.progress.load(Ordering::Relaxed), 144 * 8192);
         for _ in 0..1024 {
             now += Duration::from_millis(1);
             window.record_at(8192, now);
@@ -97,12 +104,12 @@ mod tests {
         let other = ResponseWindow::default();
         let now = window.since;
         window.record_at(0, now);
-        assert_eq!(window.received.load(Ordering::Relaxed), 0);
+        assert_eq!(window.progress.load(Ordering::Relaxed), 0);
         for i in 0..3 {
             window.record_at(8192, now + Duration::from_millis(i * 280));
         }
         assert_eq!(window.target, 2 * INITIAL);
-        assert_eq!(other.received.load(Ordering::Relaxed), 0);
+        assert_eq!(other.progress.load(Ordering::Relaxed), 0);
         assert_eq!(other.target(), INITIAL);
     }
 }
