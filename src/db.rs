@@ -345,6 +345,8 @@ pub struct Connection {
     // has closed. This field and its cleanup never exist in production builds.
     #[cfg(test)]
     test_directory: Option<Arc<crate::test_support::TestDirectory>>,
+    #[cfg(test)]
+    pub(crate) query_log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl fmt::Debug for Connection {
@@ -410,6 +412,8 @@ impl Connection {
             health: Arc::new(DatabaseHealthTracker::available()),
             #[cfg(test)]
             test_directory: None,
+            #[cfg(test)]
+            query_log: None,
         };
         connection.health.record_sync_success(frames_synced);
         Ok(connection)
@@ -502,6 +506,10 @@ impl Connection {
     where
         P: Params,
     {
+        #[cfg(test)]
+        if let Some(log) = &self.query_log {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let params = into_libsql_params(params)?;
         let sql = sql.to_string();
         let connection = self.inner.clone();
@@ -528,6 +536,10 @@ impl Connection {
     where
         P: Params,
     {
+        #[cfg(test)]
+        if let Some(log) = &self.query_log {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let params = into_libsql_params(params)?;
         let sql = sql.to_string();
         let connection = self.inner.clone();
@@ -575,6 +587,8 @@ impl Connection {
             health: self.health.clone(),
             #[cfg(test)]
             test_directory: self.test_directory.clone(),
+            #[cfg(test)]
+            query_log: self.query_log.clone(),
         };
         Ok(Transaction {
             inner: Some(transaction),

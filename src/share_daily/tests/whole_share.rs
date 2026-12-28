@@ -73,6 +73,8 @@ fn seen(c: &Connection, id: &str, ts: i64) -> Value {
 #[test]
 fn one_buyer_gets_everything_for_a_fixed_price() {
     let (c, offer) = account();
+    let detail = views::selling_detail(&c, &super::offer(&c, &offer).unwrap(), T).unwrap();
+    assert_eq!(detail.get("load"), Some(&Value::Null));
     let shop = views::catalog(&c, None, 200, None, T).unwrap();
     let item = shop["items"]
         .as_array()

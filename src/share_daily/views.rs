@@ -253,12 +253,16 @@ fn summary(
     seller: bool,
     ts: i64,
     due: Option<&renewal_plan::Due>,
+    week: Option<&load::Week>,
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
     let shown = shown(c, &s.share)?;
     let today = day_of(ts);
-    let used = usage::on(c, &s.id, today)?.map(|(used, _)| used.to_string());
+    let used = match week {
+        Some(week) => (!s.whole).then(|| week.today()),
+        None => usage::on(c, &s.id, today)?.map(|(used, _)| used.to_string()),
+    };
     let account = if s.whole {
         whole::view(c, s, ts)?
     } else {
@@ -356,6 +360,11 @@ fn summary(
     if seller {
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
+        if let Some(week) = week
+            && !s.whole
+        {
+            view["usage"] = week.usage();
+        }
     } else {
         if s.status != "ended" {
             view["maintenance"] = json!(maintenance::view(
@@ -426,7 +435,7 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
     let plan = renewal_plan::next_month(c, &buyer.id, ts)?;
     let items = subs
         .iter()
-        .map(|s| summary(c, s, false, ts, plan.get(&s.id)))
+        .map(|s| summary(c, s, false, ts, plan.get(&s.id), None))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items": items, "renewalSummary": plan.summary()}))
 }
@@ -538,7 +547,14 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
     let plan = (!seller && !s.trial)
         .then(|| renewal_plan::plan(c, &s.buyer, ts, renewal::end_ms(s), None))
         .transpose()?;
-    let mut view = summary(c, s, seller, ts, plan.as_ref().and_then(|p| p.get(&s.id)))?;
+    let mut view = summary(
+        c,
+        s,
+        seller,
+        ts,
+        plan.as_ref().and_then(|p| p.get(&s.id)),
+        None,
+    )?;
     view["lots"] = lots.into();
     view["days"] = days.into();
     view["usage"] = usage.into();
@@ -752,14 +768,23 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
         offer_row,
     )?;
     let mut market = listing_advice::Market::default();
+    let policy = policy(c)?;
+    let loads = load::Snapshot::read(c, seller, None, ts)?;
     let items = offers
         .iter()
-        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?))
+        .map(|o| offer_view(c, o, ts, market.review(c, o, ts)?, &loads, &policy))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"policy": policy(c)?, "items": items, "sellerRecord": record::one(c, seller, ts)?}))
+    Ok(json!({"policy": policy, "items": items, "sellerRecord": record::one(c, seller, ts)?}))
 }
 
-fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value> {
+fn offer_view(
+    c: &Connection,
+    o: &Offer,
+    ts: i64,
+    advice: Value,
+    loads: &load::Snapshot,
+    policy: &Policy,
+) -> Result<Value> {
     let shown = shown(c, &o.share)?;
     let (fees, refunds, commissions, credited, waiting): (
         Option<i64>,
@@ -777,7 +802,14 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let since = o.created;
-    let parts = sold_parts(c, &o.share)?;
+    let (parts, capacity, load) = match loads.view(o, policy, !advice.is_null()) {
+        Some((parts, capacity, load)) => (parts.to_vec(), capacity.clone(), load),
+        None => (
+            sold_parts(c, &o.share)?,
+            usage::capacity(c, &o.share, ts)?,
+            Value::Null,
+        ),
+    };
     let sold: i64 = parts.iter().sum();
     let outage = outage::current(c, &o.share)?;
     let reason = outage.as_ref().map(|(_, reason)| reason.as_str());
@@ -813,7 +845,8 @@ fn offer_view(c: &Connection, o: &Offer, ts: i64, advice: Value) -> Result<Value
         "soldParts": parts,
         "availableDailyUsd": (o.total - sold).max(0),
         "buyers": buyers(c, &o.share)?,
-        "capacity": usage::capacity(c, &o.share, ts)?,
+        "capacity": capacity,
+        "load": load,
         "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
         "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
         "outage": outage.is_some(),
@@ -834,16 +867,38 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
     let subs = rows(
         c,
         &format!(
-            "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 ORDER BY status='ended',created_ms DESC LIMIT 200"
+            "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 AND share_id=?2 ORDER BY status='ended',created_ms DESC LIMIT 200"
         ),
-        params![o.id],
+        params![o.id, o.share],
         sub_row,
     )?;
-    let mut view = offer_view(c, o, ts, listing_advice::review(c, o, ts)?)?;
+    let loads = if o.whole {
+        load::Snapshot::default()
+    } else {
+        load::Snapshot::read(c, &o.seller, Some(&o.share), ts)?
+    };
+    let mut view = offer_view(
+        c,
+        o,
+        ts,
+        listing_advice::review(c, o, ts)?,
+        &loads,
+        &policy(c)?,
+    )?;
     view["commissionBps"] = json!(crate::market_commission::terms_at_tx(c, &time(ts)?)?.rate_bps);
+    let empty = load::Week::default();
     view["subscriptions"] = subs
         .iter()
-        .map(|s| summary(c, s, true, ts, None))
+        .map(|s| {
+            summary(
+                c,
+                s,
+                true,
+                ts,
+                None,
+                Some(loads.subscriptions.get(&s.id).unwrap_or(&empty)),
+            )
+        })
         .collect::<Result<Vec<_>>>()?
         .into();
     Ok(view)

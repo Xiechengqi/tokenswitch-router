@@ -199,7 +199,7 @@ export function Who({ offered, tag, children }: { offered: Offered; tag?: React.
 }
 
 /** The whole block: grey is sold, blue is what you would take, light is left. */
-export function Block({ total, sold, mine = 0, big, target }: { total: number; sold: number[]; mine?: number; big?: boolean; target?: number }) {
+export function Block({ total, sold, mine = 0, big, target, peak = 0 }: { total: number; sold: number[]; mine?: number; big?: boolean; target?: number; peak?: number }) {
   const w = useWords();
   const taken = sold.reduce((sum, part) => sum + part, 0);
   const left = Math.max(0, total - taken - mine);
@@ -214,11 +214,14 @@ export function Block({ total, sold, mine = 0, big, target }: { total: number; s
         w(`，剩 $${left}`, `, $${left} left`) +
         (target ? w(`，满 $${target} 成团`, `, goes ahead at $${target}`) : "")
       }
-      className={cn("flex w-full gap-0.5 overflow-hidden bg-white", big ? "h-8 rounded-lg" : "h-3.5 rounded")}
+      className={cn("relative flex w-full gap-0.5 overflow-hidden bg-white", big ? "h-8 rounded-lg" : "h-3.5 rounded")}
     >
       {sold.map((size, index) => part(size, "bg-slate-400", index))}
       {part(mine, "bg-accent", "mine")}
       {part(left, "border border-slate-300 bg-slate-100", "left")}
+      {peak > 0 && total > 0 && (
+        <i aria-hidden className="absolute inset-y-1.5 left-0 min-w-0.5 rounded-r bg-slate-800" style={{ width: `${Math.min(100, peak / total * 100)}%` }} />
+      )}
     </div>
   );
   // Where a group has enough buyers.

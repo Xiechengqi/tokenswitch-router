@@ -22,7 +22,7 @@ import { changeText, listingAdvice, renewalLossText, sellingOutage, shareReason 
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
-import { choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type Subscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, cost, DAY, dayFee, downFirst, family, familyKeyName, HOUR, money, parallel, percent, planName, refusal, renewalLoss, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Subscription, type Terms, WHOLE } from "./model";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
 /** "0.3 折" is 30 thousandths of the official price. */
@@ -418,7 +418,8 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
   const { t, locale } = useLocaleText();
   const impact = offer.contentImpact;
   const outage = sellingOutage(offer, now, w, clock.at);
-  const advice = !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
+  const load = sellerLoad(offer);
+  const advice = !load?.advice && !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
   const amount = listed && choices(listed)[0];
   const shareAmount = advice && !advice.rows.length
@@ -450,12 +451,47 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
   // The nominal size of a whole Share is nobody's business.
   const size = (dailyUsd: number) => (offer.whole ? w("整租", "Whole") : `$${dailyUsd}${w("/天", "/day")}`);
   const trials = (data?.subscriptions ?? []).filter((s) => s.kind === "trial" && s.status === "active").length;
+  const pause = <Button size="sm" variant="outline" className="h-9 bg-white" isDisabled={task.busy} onPress={() => void set("pause")}>{t("shareMarket.load.pause")}</Button>;
   const decide = (s: Subscription, declined: boolean) =>
     task.run(async () => {
       await daily(`me/subscriptions/${s.id}/decline-renewal`, "PUT", { declined });
       decline(undefined);
       refresh();
     });
+  const columns: [string, (s: SellerSubscription) => React.ReactNode][] = [
+    [w("买家", "Buyer"), (s) => <span title={s.buyerEmail} className="block lg:max-w-56 lg:truncate">{s.buyerEmail}</span>],
+    [w("本期", "Now"), (s) => s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 `, `From ${clock.day(s.pending.firstDay * DAY)}: `) + size(s.pending.dailyUsd) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : size(s.currentDailyUsd)],
+    [w("下期", "Next"), (s) => {
+      if (s.status === "pending") return "—";
+      if (!s.nextDailyUsd || s.renewal?.declined || s.status === "closing") return w("不续订", "Ends");
+      return (
+        <>
+          {size(s.nextDailyUsd)}
+          {s.renewal?.needsConfirmation && !s.renewal.confirmed && <p className={sub}>{t("shareMarket.load.pending")}</p>}
+        </>
+      );
+    }],
+    [w("到期", "Ends"), (s) => s.periodEndMs ? clock.day(s.periodEndMs) : "—"],
+    [w("本期已退款", "Refunded"), (s) => money(s.refundedUnits)],
+    [t("shareMarket.col.actions"), (s) => {
+      const late = !s.periodEndMs || s.periodEndMs - now < 72 * HOUR;
+      return s.status === "active" && s.nextDailyUsd > 0 && offer.status !== "closed" && !late ? (
+        <Button size="sm" variant="ghost" className="h-9" isDisabled={task.busy} onPress={() => (s.renewal?.declined ? void decide(s, false) : decline(s))}>
+          {s.renewal?.declined ? w("恢复续订", "Renew again") : w("到期不续", "Do not renew")}
+        </Button>
+      ) : null;
+    }],
+  ];
+  if (!offer.whole) columns.splice(2, 0, [t("shareMarket.load.average"), (s) => {
+    const { average, today, idleDays } = buyerUsage(s);
+    return (
+      <>
+        {average}
+        <p className={sub}>{t("shareMarket.load.today", { today })}</p>
+        {idleDays > 0 && <p className="text-xs leading-5 text-amber-800">{t("shareMarket.load.idle", { days: idleDays })}</p>}
+      </>
+    );
+  }]);
   return (
     <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-inset ring-sky-200")}>
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -476,9 +512,9 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
           <div className="flex flex-wrap gap-2">
             {advice?.rows.length === 0 ? null : share}
             <Button size="sm" variant="outline" className="h-9" isDisabled={!policy} onPress={() => edit({})}>{w("修改", "Edit")}</Button>
-            <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => void set(offer.status === "paused" ? "resume" : "pause")}>
-              {offer.status === "paused" ? w("恢复销售", "Resume") : w("暂停销售", "Pause")}
-            </Button>
+            {offer.status === "paused" ? (
+              <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => void set("resume")}>{w("恢复销售", "Resume")}</Button>
+            ) : load?.pause ? null : pause}
             <Button size="sm" variant="ghost" className="h-9" onPress={() => close(true)}>{w("下架", "Close")}</Button>
           </div>
         )}
@@ -487,18 +523,47 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
       {offer.whole ? (
         renter?.account ? <SelfUse s={renter} /> : offer.buyers ? null : <div className="mt-4"><Estimate rate={offer.rateMilli} capacity={offer.capacity} /></div>
       ) : (
-        <div className="mt-4 grid gap-1.5">
-          <Block big total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} />
+        <div className="mt-4 grid min-w-0 gap-1.5 wrap-anywhere tabular-nums">
+          <Block big total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} peak={load?.peakUsd} />
           <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
             <span>{w("已售 ", "Sold ")}<b className="font-semibold text-slate-900">${offer.soldDailyUsd}</b>{w(`/天，${offer.buyers} 个买家`, ` a day to ${offer.buyers} buyers`)}{trials ? w(`，${trials} 人试用中`, `, ${trials} trying`) : ""}</span>
             <span>{w(`还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
           </p>
+          {load && (load.days > 0 || renter) && (
+            <p className={sub}>
+              {t(load.days ? "shareMarket.load.usage" : "shareMarket.load.first", {
+                today: usageText(load.todayPicos), avg: usageText(load.avgPicos), peak: usageText(load.peakPicos),
+              })}
+            </p>
+          )}
+          {load && (load.account.shares > 1 || (offer.capacity && !load.advice)) && (
+            <p className={cn(sub, "flex flex-wrap gap-x-3")}>
+              {load.account.shares > 1 && (
+                <span>{t("shareMarket.load.account", { shares: load.account.shares, sold: load.account.soldDailyUsd })}</span>
+              )}
+              {load.account.shares > 1 && load.account.peakPicos !== "0" && !load.advice && (
+                <span>{t("shareMarket.load.accountPeak", { peak: usageText(load.account.peakPicos) })}</span>
+              )}
+              {offer.capacity && !load.advice && <span>{t("shareMarket.load.capacity", { capacity: offer.capacity.dailyUsd })}</span>}
+            </p>
+          )}
           {offer.pressure && (
             <p className={cn(sub, "min-w-0 wrap-anywhere tabular-nums")}>
               {t("shareMarket.queue.seller", { ...offer.pressure, total: offer.pressure.total ?? "∞" })}
             </p>
           )}
         </div>
+      )}
+      {load?.advice && offer.capacity && (
+        <Notice compact tone={load.advice.kind === "full" ? "warn" : "neutral"}
+          title={t(`shareMarket.load.${load.advice.kind}`, {
+            peak: usageText(load.account.peakPicos), sold: load.account.soldDailyUsd, listed: load.account.listedDailyUsd,
+            capacity: offer.capacity.dailyUsd, add: load.advice.kind === "room" ? load.advice.addDailyUsd : 0,
+          })}
+          action={load.pause ? pause : load.prefill ? (
+            <Button size="sm" variant="outline" className="h-9 bg-white" isDisabled={!policy} onPress={() => edit(load.prefill)}>{t("shareMarket.load.raise")}</Button>
+          ) : null}
+        />
       )}
       {impact ? (
         <Notice title={changeText(impact.changes, t, locale, true)}>
@@ -540,42 +605,27 @@ function Listing({ offer, focused, showSellLink, policy, shop, changed }: { offe
         ))}
       </dl>
       {buyers.length ? (
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full min-w-[40rem] text-left text-sm tabular-nums">
-            <thead className="border-b border-slate-200 text-xs text-slate-600">
-              <tr>
-                {[w("买家", "Buyer"), w("本期", "Now"), w("下期", "Next"), w("到期", "Ends"), w("本期已退款", "Refunded"), ""].map((name, index) => (
-                  <th key={index} className={cn("py-2 pr-4 font-normal", [1, 2, 3, 4].includes(index) && "text-right")}>{name}</th>
+        <table className="mt-4 w-full text-left text-sm wrap-anywhere tabular-nums max-lg:block">
+          <thead className="border-b border-slate-200 text-xs text-slate-600 max-lg:sr-only">
+            <tr>
+              {columns.map(([name]) => (
+                <th key={name} scope="col" className="py-2 pr-3 text-right font-normal first:text-left last:pr-0">{name}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="max-lg:block">
+            {buyers.map((s) => (
+              <tr key={s.id} className="border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3">
+                {columns.map(([name, cell]) => (
+                  <td key={name} className="min-w-0 first:col-span-2 first:text-left lg:py-2.5 lg:pr-3 lg:text-right lg:last:pr-0">
+                    <span aria-hidden className={cn(sub, "block lg:hidden")}>{name}</span>
+                    {cell(s)}
+                  </td>
                 ))}
               </tr>
-            </thead>
-            <tbody>
-              {buyers.map((s) => {
-                const late = !s.periodEndMs || s.periodEndMs - now < 72 * HOUR;
-                return (
-                  <tr key={s.id} className="border-b border-slate-200 last:border-b-0">
-                    <td className="max-w-56 truncate py-2.5 pr-4" title={s.buyerEmail}>{s.buyerEmail}</td>
-                    <td className="py-2.5 pr-4 text-right">
-                      {s.status === "pending" ? (s.pending?.scheduled ? w(`${clock.day(s.pending.firstDay * DAY)}起 `, `From ${clock.day(s.pending.firstDay * DAY)}: `) + size(s.pending.dailyUsd) : w("开通中", "Starting")) : s.status === "renewing" ? w("等待续订", "Waiting") : s.status === "closing" ? w("正在结束", "Ending") : size(s.currentDailyUsd)}
-                    </td>
-                    <td className="py-2.5 pr-4 text-right">
-                      {s.status === "pending" ? "—" : s.nextDailyUsd === 0 || s.renewal?.declined || s.status === "closing" ? w("不续订", "Ends") : size(s.nextDailyUsd)}
-                    </td>
-                    <td className="whitespace-nowrap py-2.5 pr-4 text-right">{s.periodEndMs ? clock.day(s.periodEndMs) : "—"}</td>
-                    <td className="py-2.5 pr-4 text-right">{money(s.refundedUnits)}</td>
-                    <td className="py-1 text-right">
-                      {s.status === "active" && s.nextDailyUsd > 0 && offer.status !== "closed" && !late ? (
-                        <Button size="sm" variant="ghost" className="h-9" isDisabled={task.busy} onPress={() => (s.renewal?.declined ? void decide(s, false) : decline(s))}>
-                          {s.renewal?.declined ? w("恢复续订", "Renew again") : w("到期不续", "Do not renew")}
-                        </Button>
-                      ) : null}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+            ))}
+          </tbody>
+        </table>
       ) : null}
       {task.error ? <Alert status="danger" className="mt-3">{task.error}</Alert> : null}
       {editing && policy ? (
@@ -633,7 +683,7 @@ function SelfUse({ s }: { s: Subscription }) {
 function Edit({ offer, initial, detail, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
-  const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: offer.allowSevenDays, totalDailyUsd: offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
+  const [terms, setTerms] = React.useState<Parts>({ allowSevenDays: offer.allowSevenDays, totalDailyUsd: initial.totalDailyUsd ?? offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
   const rate = useRate(initial.rateMilli ?? offer.rateMilli);
   const price = usePrice(initial.rateMilli ?? offer.rateMilli);
   const set = offer.whole ? price.rate : rate.rate;

@@ -240,7 +240,18 @@ export type ListingReason =
   | { kind: "minimum"; minDailyUsd: number; medianDailyUsd: number }
   | { kind: "noTrial" };
 export type ListingAdvice = { idleDays: number; everSold: boolean; rank: number; peers: number; reasons: ListingReason[] };
-export type ListingEdit = Partial<Pick<Terms, "rateMilli" | "minDailyUsd" | "trialEnabled">>;
+export type ListingEdit = Partial<Pick<Terms, "totalDailyUsd" | "rateMilli" | "minDailyUsd" | "trialEnabled">>;
+export type SellerSubscription = Subscription & {
+  usage?: { avgPicos: string; days: number; idleDays: number };
+};
+type OfferLoad = {
+  todayPicos: string;
+  avgPicos: string;
+  peakPicos: string;
+  days: number;
+  account: { shares: number; soldDailyUsd: number; listedDailyUsd: number; peakPicos: string };
+  advice: { kind: "full" | "over" } | { kind: "room"; addDailyUsd: number } | null;
+};
 export type Offer = Offered &
   Terms & {
     id: string;
@@ -263,9 +274,10 @@ export type Offer = Offered &
     creditedUnits: string;
     escrowUnits: string;
     advice?: ListingAdvice | null;
+    load?: OfferLoad | null;
     contentImpact?: { changes: ServiceChange[]; buyers: number; exitAtMs: number | null; refundUnits: string } | null;
     commissionBps?: number;
-    subscriptions?: Subscription[];
+    subscriptions?: SellerSubscription[];
   };
 export type Candidate = Offered & {
   shareId: string;
@@ -385,6 +397,30 @@ export const charge = (units: bigint) => money(units <= 0n ? 0n : ((units * 100n
 
 /** Quota used, in dollars with two decimals. */
 export const used = (picos: string | null | undefined) => Number(BigInt(picos ?? 0) / 10_000_000_000n) / 100;
+
+export function usageText(picos: string | null) {
+  const amount = used(picos);
+  return !amount && BigInt(picos ?? 0) > 0n ? "<$0.01" : `$${amount.toLocaleString("en-US")}`;
+}
+
+export function sellerLoad({ load, whole, totalDailyUsd, status }: Pick<Offer, "load" | "whole" | "totalDailyUsd" | "status">) {
+  if (!load || whole) return null;
+  const { advice } = load;
+  return {
+    ...load,
+    peakUsd: load.days ? used(load.peakPicos) : 0,
+    pause: advice?.kind === "full" && status === "active",
+    prefill: advice?.kind === "room" && status !== "closed" ? { totalDailyUsd: totalDailyUsd + advice.addDailyUsd } : undefined,
+  };
+}
+
+export function buyerUsage({ usage, kind, usedTodayPicos }: Pick<SellerSubscription, "usage" | "kind" | "usedTodayPicos">) {
+  return {
+    average: usage?.days ? usageText(usage.avgPicos) : "—",
+    today: usageText(usedTodayPicos),
+    idleDays: kind === "paid" && usage && usage.idleDays >= 3 ? usage.idleDays : 0,
+  };
+}
 
 const PICOS_PER_USD = 1_000_000_000_000n;
 export type DailyQuotaState = "normal" | "low" | "exhausted";

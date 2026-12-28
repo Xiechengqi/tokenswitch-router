@@ -2,6 +2,8 @@
 use super::*;
 use crate::share_market::daily::{self, DailyShare};
 
+pub(super) const MAX_TOTAL_USD: i64 = 100_000;
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Terms {
@@ -39,7 +41,7 @@ pub(super) fn check(terms: &Terms, policy: &Policy) -> Result<()> {
     let step = |usd: i64| usd > 0 && usd % STEP_USD == 0;
     if !step(terms.total_daily_usd)
         || !step(terms.min_daily_usd)
-        || terms.total_daily_usd > 100_000
+        || terms.total_daily_usd > MAX_TOTAL_USD
         || terms.min_daily_usd < policy.min_daily_usd
         || terms.min_daily_usd > terms.total_daily_usd
         || !(1..=1000).contains(&terms.rate_milli)
@@ -47,7 +49,7 @@ pub(super) fn check(terms: &Terms, policy: &Policy) -> Result<()> {
         return Err(invalid(
             "DAILY_TERMS_INVALID",
             "Check the daily total, the minimum purchase and the discount",
-            json!({"minDailyUsd": policy.min_daily_usd, "stepUsd": STEP_USD, "maxTotalUsd": 100_000}),
+            json!({"minDailyUsd": policy.min_daily_usd, "stepUsd": STEP_USD, "maxTotalUsd": MAX_TOTAL_USD}),
         ));
     }
     Ok(())

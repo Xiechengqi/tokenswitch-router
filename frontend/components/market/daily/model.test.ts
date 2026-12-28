@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, shortDays, sorted, suggestedDailyUsd, unsoldModels, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, cost, dailyQuotaState, DAY, dayFee, downOn, duration, filterFamilies, fitKey, HOUR, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextReset, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, rateOfMonth, refusal, remaining, renewalLoss, replacements, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 const item = (over: Partial<Item> = {}): Item => ({
   id: "a", allowSevenDays: true, shareName: "a7", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
@@ -39,6 +39,40 @@ test("prices match the ledger to the unit", () => {
   assert.equal(used(null), 0);
 });
 
+
+test("the bar uses the listing peak while advice uses the account and prefills only the local total", () => {
+  const load = {
+    days: 7, todayPicos: "88000000000000", avgPicos: "94000000000000", peakPicos: "172000000000000",
+    account: { shares: 2, soldDailyUsd: 360, listedDailyUsd: 400, peakPicos: "200000000000000" },
+    advice: { kind: "room" as const, addDailyUsd: 35 },
+  };
+  const offer = { totalDailyUsd: 300, whole: false, status: "active" as const, load };
+  const view = sellerLoad(offer)!;
+  assert.equal(view.peakUsd, 172);
+  assert.equal(usageText(view.account.peakPicos), "$200");
+  assert.deepEqual(view.prefill, { totalDailyUsd: 335 });
+  assert.equal(offer.totalDailyUsd, 300);
+  const full = { ...load, advice: { kind: "full" as const } };
+  assert.equal(sellerLoad({ ...offer, load: full })?.pause, true);
+  assert.equal(sellerLoad({ ...offer, load: full, status: "paused" })?.pause, false);
+  assert.equal(sellerLoad({ ...offer, load: { ...load, advice: { kind: "over" } } })?.prefill, undefined);
+  assert.equal(sellerLoad({ ...offer, load: { ...load, days: 0, advice: null } })?.peakUsd, 0);
+  assert.equal(sellerLoad({ ...offer, whole: true }), null);
+  assert.equal(sellerLoad({ ...offer, load: null }), null);
+});
+
+test("a missing average differs from zero and only paid buyers get an idle reminder", () => {
+  const usage = { days: 0, avgPicos: "0", idleDays: 0 };
+  const buyer = { kind: "paid" as const, usedTodayPicos: "1250000000000", usage };
+  assert.deepEqual(buyerUsage(buyer), { average: "—", today: "$1.25", idleDays: 0 });
+  for (const days of [2, 3, 7]) {
+    const idle = { ...buyer, usage: { ...usage, days, idleDays: days } };
+    assert.deepEqual(buyerUsage(idle), { average: "$0", today: "$1.25", idleDays: days < 3 ? 0 : days });
+    assert.equal(buyerUsage({ ...idle, kind: "trial" }).idleDays, 0);
+  }
+  assert.equal(usageText("1"), "<$0.01");
+  assert.equal(usageText(null), "$0");
+});
 
 test("pay-as-you-go accepts whole dollars up to the Token key ceiling", () => {
   for (const amount of [1, 5, 10, 20, 37, 10_000_000]) assert.equal(overflowLimit(String(amount)), amount);
