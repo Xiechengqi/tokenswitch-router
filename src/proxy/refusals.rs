@@ -23,8 +23,13 @@ enum Refusal {
     Offline(bool),
     Unknown,
     NoRoute(usize),
+    Tools,
     Unavailable,
 }
+
+/// Every Codex request offers web search unless its config turns it off, so a
+/// buyer who set Codex up by hand meets this on the first call.
+const TOOLS: &str = "SHARE_CAPABILITY_DISABLED";
 
 fn label(app: &str) -> &'static str {
     match app {
@@ -81,6 +86,7 @@ impl Refusal {
             Self::Offline(_) => overflow::OFFLINE,
             Self::Unknown => "share_address_unknown",
             Self::NoRoute(_) => UNCONFIGURED,
+            Self::Tools => TOOLS,
             Self::Unavailable => "user_model_route_target_unavailable",
         }
     }
@@ -90,7 +96,7 @@ impl Refusal {
             Self::Ended(_) | Self::TrialEnded | Self::NotPurchased if facts.listed => {
                 format!("{MARKET}?focus={}", encoded(id))
             }
-            Self::Mismatch(_) | Self::Unknown | Self::Unavailable => MINE.into(),
+            Self::Mismatch(_) | Self::Unknown | Self::Tools | Self::Unavailable => MINE.into(),
             Self::Offline(true) | Self::Quota(_) => facts
                 .subscription
                 .as_deref()
@@ -147,6 +153,14 @@ impl Refusal {
             Self::Unknown => ("The address may be wrong or the seller may have deleted this Share. View your Shares.".into(),"这个地址没有对应的 Share，可能写错了，或卖家已删除。你的 Share".into()),
             Self::NoRoute(0) => (format!("You have no available {app} Share. Buy one."),format!("你没有可用的 {app} Share。购买")),
             Self::NoRoute(count) => (format!("No matching rule. Set up a gateway rule for your eligible Shares ({count}) at"),format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则")),
+            Self::Tools => {
+                let (off,close) = if app == "Codex" {
+                    (" Add web_search = \"disabled\" at the top of config.toml.","用 Codex 请在 config.toml 最上面加一行 web_search = \"disabled\"。")
+                } else {
+                    (" Turn these tools off.","请关掉这些工具。")
+                };
+                (format!("{en} doesn't include built-in tools such as web search and image generation.{off} Check the setup instructions."),format!("{zh} 不提供网页搜索、生图等内置工具。{close}查看接入方法"))
+            }
             Self::Unavailable => (format!("{en} is temporarily unavailable. Check its status."),format!("{zh} 暂时不可用。查看状态")),
         }
     }
@@ -161,6 +175,7 @@ impl Refusal {
             Self::Quota(_) => ("quota exhausted", "额度用完"),
             Self::Offline(_) => ("offline", "断线"),
             Self::Unknown => ("unknown address", "地址不存在"),
+            Self::Tools => ("no built-in tools", "不提供内置工具"),
             _ => ("unavailable", "暂时不可用"),
         }
     }
@@ -218,6 +233,7 @@ pub(super) enum Cause {
     Access,
     Quota,
     Offline(bool),
+    Tools,
     Unavailable,
     Busy,
     Blocked,
@@ -282,12 +298,20 @@ pub(super) fn client(
     buyer: Option<&str>,
     email: Option<&str>,
 ) -> Response {
-    if overflow::refused(r.status(), r.headers())
-        && let (Some(s), Some(b), Some(e)) = (share, buyer, email)
+    let cause = if overflow::refused(r.status(), r.headers()) {
+        Cause::Quota
+    } else if r.status() == StatusCode::FORBIDDEN
+        && r.headers()
+            .get("x-tokenswitch-error-code")
+            .is_some_and(|v| v == TOOLS)
     {
-        tag(r, parts, (s, b, e), Cause::Quota)
+        Cause::Tools
     } else {
-        r
+        return r;
+    };
+    match (share, buyer, email) {
+        (Some(s), Some(b), Some(e)) => tag(r, parts, (s, b, e), cause),
+        _ => r,
     }
 }
 
@@ -364,6 +388,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
             Cause::Access => facts.access.short(),
             Cause::Quota => Refusal::Quota(None).short(),
             Cause::Offline(_) => Refusal::Offline(false).short(),
+            Cause::Tools => Refusal::Tools.short(),
             Cause::Unavailable => Refusal::Unavailable.short(),
             Cause::Busy => ("busy", "繁忙"),
             Cause::Blocked => ("model unavailable", "模型不可用"),
@@ -444,6 +469,14 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
                 .map(|d| d.timestamp_millis())
         })
     } else {
+        if matches!(hint.cause, Cause::Tools) {
+            // Drain it through the observers, as quota_reset does.
+            let _ = axum::body::to_bytes(
+                std::mem::take(r.body_mut()),
+                MAX_PROXY_ERROR_RESPONSE_BODY_BYTES,
+            )
+            .await;
+        }
         None
     };
     let now = Utc::now().timestamp_millis();
@@ -461,6 +494,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
                 .map(|_| (now / lookup::DAY + 1) * lookup::DAY)
         })),
         Cause::Offline(subscribed) => &Refusal::Offline(subscribed || facts.subscription.is_some()),
+        Cause::Tools => &Refusal::Tools,
         _ => &Refusal::Unavailable,
     };
     let code = override_code.unwrap_or_else(|| refusal.code());

@@ -1185,11 +1185,12 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `share_rented_whole` | Share 被整租，去市场选其他 Share。 |
 | 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
+| 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
 | 503 或 403 | `share_offline` | 卖家设备断线。每天额度订阅显示按分钟退款说明和订阅链接。带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 
-这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。多份 Share 均失败时，提示最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。只有明确在上游发送前拒绝的额度错误会改写卖家 Client 的响应，其他上游错误原样返回。卖家错误记录保留原文。
+这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。多份 Share 均失败时，提示最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。只有明确在上游发送前拒绝的额度错误和 `SHARE_CAPABILITY_DISABLED` 会改写卖家 Client 的响应，其他上游错误原样返回。卖家错误记录保留原文。
 
 ### 9.4 模型路由测试与最近结果
 

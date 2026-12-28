@@ -28,6 +28,8 @@ async fn setup(f: &QueueFixture) -> String {
     .unwrap()
 }
 
+const TOOLS: &str = "SHARE_CAPABILITY_DISABLED";
+
 fn request(f: &QueueFixture, path: &str, host: &str, language: &str) -> Request {
     Request::builder()
         .uri(path)
@@ -40,11 +42,11 @@ fn request(f: &QueueFixture, path: &str, host: &str, language: &str) -> Request 
         .unwrap()
 }
 
-async fn quota(f: &QueueFixture, buyer: &str, req: Request) -> Response {
+async fn refused(f: &QueueFixture, buyer: &str, req: Request, code: &'static str) -> Response {
     let (parts, _) = req.into_parts();
     let r = (
         StatusCode::FORBIDDEN,
-        [("x-tokenswitch-error-code", "value_quota_exhausted")],
+        [("x-tokenswitch-error-code", code)],
         axum::Json(json!({"error":{"message":"old","details":{"resetsAt":RESET}}})),
     )
         .into_response();
@@ -77,6 +79,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
         ("share_rented_whole", 403, "rented out", "被整租", ""),
         ("share_not_purchased", 403, "access to", "没有", focus),
         ("value_quota_exhausted", 403, "Increase", "立即扩容", daily),
+        (TOOLS, 403, "built-in tools", "内置工具", mine),
         ("share_offline", 503, "refunded", "按分钟退款", daily),
         ("share_address_unknown", 404, "address", "地址", mine),
         (
@@ -124,7 +127,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
                         )
                         .await
                     }
-                    "value_quota_exhausted" => quota(&f, &buyer, req).await,
+                    "value_quota_exhausted" | TOOLS => refused(&f, &buyer, req, code).await,
                     "share_offline" => {
                         let (parts, _) = req.into_parts();
                         let r = overflow::offline(
@@ -156,7 +159,7 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
                 } else {
                     assert_eq!(h["x-should-retry"], "false");
                 }
-                if status == 403 && code != "value_quota_exhausted" {
+                if status == 403 && !matches!(code, "value_quota_exhausted" | TOOLS) {
                     assert_eq!(
                         h["x-share-router-error-reason"],
                         "share-not-authorized-for-user"
@@ -185,6 +188,11 @@ async fn share_refusals_follow_the_callers_protocol_and_language() {
                 if code == "value_quota_exhausted" {
                     assert_eq!(v["details"]["resetsAt"], RESET);
                     assert!(msg.contains("$30") && msg.contains("00:23 UTC"));
+                }
+                if code == TOOLS {
+                    // Only Codex has this setting; it cannot help anyone else.
+                    assert_eq!(msg.contains("web_search = \"disabled\""), app == "codex");
+                    assert!(v["details"]["resetsAt"].is_null());
                 }
                 match app {
                     "claude" => {
@@ -229,7 +237,16 @@ async fn private_shares_do_not_disclose_even_a_real_rental_or_another_buyers_his
             assert!(!raw.contains(secret), "{raw}");
         }
     }
-    let v = payload(quota(&f, &buyer, request(&f, "/v1/responses", ID, "fr")).await).await;
+    let v = payload(
+        refused(
+            &f,
+            &buyer,
+            request(&f, "/v1/responses", ID, "fr"),
+            "value_quota_exhausted",
+        )
+        .await,
+    )
+    .await;
     assert_eq!(v["details"]["resetsAt"], RESET);
     assert!(!v.to_string().contains("daily=") && !v.to_string().contains("扩容"));
 

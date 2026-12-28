@@ -13259,7 +13259,8 @@ pub(crate) mod tests {
             );
             assert_eq!(response.headers()["x-share-router-error-reason"], reason);
             if expected == StatusCode::FORBIDDEN {
-                assert_eq!(response.text().await.unwrap(), reason);
+                let json: Value = response.json().await.unwrap();
+                assert_eq!(json["error"]["code"], "share_not_purchased");
             } else {
                 let json: Value = response.json().await.unwrap();
                 assert_eq!(json["error"]["type"], "authentication_error");
