@@ -304,6 +304,24 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "Share 退租进度更新",
     },
     NotificationKind {
+        kind: "client_lease_down",
+        mandatory: false,
+        subject_en: "Your rented Client is offline",
+        subject_zh: "租用的 Client 已断线",
+    },
+    NotificationKind {
+        kind: "client_lease_back",
+        mandatory: false,
+        subject_en: "Your rented Client is back online",
+        subject_zh: "租用的 Client 已恢复",
+    },
+    NotificationKind {
+        kind: "client_lease_exit_free",
+        mandatory: false,
+        subject_en: "You can end your Client rental without compensation",
+        subject_zh: "Client 租约可免补偿退租",
+    },
+    NotificationKind {
         kind: "client_lease_expiring",
         mandatory: true,
         subject_en: "Your Client rental is ending",
@@ -1071,6 +1089,17 @@ fn refund_copy(p: &Value) -> Option<LocalizedCopy> {
     })
 }
 
+fn outage_duration(minutes: i64, zh: bool) -> String {
+    match (minutes / 60, minutes % 60, zh) {
+        (0, m, true) => format!("{m} 分钟"),
+        (0, m, false) => format!("{m} min"),
+        (h, 0, true) => format!("{h} 小时"),
+        (h, 0, false) => format!("{h} h"),
+        (h, m, true) => format!("{h} 小时 {m} 分"),
+        (h, m, false) => format!("{h} h {m} min"),
+    }
+}
+
 /// The bell, subscription cards and both delivery channels share the same
 /// allowlisted descriptions. Never interpolate a raw diagnostic into a notice.
 fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
@@ -1102,14 +1131,7 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
     let minutes = items.iter().map(down).max().unwrap_or_else(|| down(p));
     let localized = |lang: &str| {
         let zh = lang == "zh";
-        let duration = match (minutes / 60, minutes % 60, zh) {
-            (0, m, true) => format!("{m} 分钟"),
-            (0, m, false) => format!("{m} min"),
-            (h, 0, true) => format!("{h} 小时"),
-            (h, 0, false) => format!("{h} h"),
-            (h, m, true) => format!("{h} 小时 {m} 分"),
-            (h, m, false) => format!("{h} h {m} min"),
-        };
+        let duration = outage_duration(minutes, zh);
         let label = if seller {
             cause[lang][0].as_str().unwrap()
         } else if !items.is_empty() && reason == "offline" {
@@ -1300,9 +1322,12 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             })
         }
         "market_sold" | "seller_income_week" => Some(seller::copy(event, p, false)),
-        "client_lease_expiring" | "client_termination_settled" | "renewal_upcoming_shortfall" => {
-            client::copy(event, p)
-        }
+        "client_lease_down"
+        | "client_lease_back"
+        | "client_lease_exit_free"
+        | "client_lease_expiring"
+        | "client_termination_settled"
+        | "renewal_upcoming_shortfall" => client::copy(event, p),
         _ => renewal::copy(event, p),
     }
 }

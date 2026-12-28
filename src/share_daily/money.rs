@@ -11,8 +11,8 @@ const UNITS_PER_USD_MILLI: i64 = 8_640;
 const PICOS_PER_USD: i128 = 1_000_000_000_000;
 /// Being up this long ends one outage and starts the 48-hour clock again.
 const RECOVERY_MS: i64 = 30 * 60_000;
-pub(super) const EXIT_MS: i64 = 48 * 3_600_000;
-pub(super) const WEEK_MS: i64 = 7 * DAY_MS;
+pub(crate) const EXIT_MS: i64 = 48 * 3_600_000;
+pub(crate) const WEEK_MS: i64 = 7 * DAY_MS;
 
 pub(super) fn day_of(ms: i64) -> i64 {
     ms.div_euclid(DAY_MS)

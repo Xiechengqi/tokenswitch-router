@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub(crate) mod ai_reach;
 pub(crate) mod expiry;
 pub(crate) mod lifecycle;
+pub(crate) mod outage;
 mod reconcile;
 pub(crate) use reconcile::run;
 mod seller;
@@ -1927,6 +1928,7 @@ struct SellerItem {
     reclaimable: bool,
     started_at: Option<i64>,
     end_reason: Option<String>,
+    interrupted: bool,
     /// Business dates; `endedAt` also dates the history row.
     #[serde(flatten)]
     term: LeaseTerm,
@@ -2111,6 +2113,7 @@ fn seller_items(
                     reclaimable: row.get(12)?,
                     started_at: row.get(13)?,
                     end_reason: row.get(14)?,
+                    interrupted: false,
                     term: LeaseTerm::read(row, 20)?,
                     billing_from: row.get(15)?,
                     contract_id: row.get(16)?,
@@ -2130,6 +2133,10 @@ fn seller_items(
     for item in items.iter_mut() {
         if item.state == "share_in_use" {
             item.share_use = client_share_use(conn, &item.id)?;
+        }
+        if item.state == "active" {
+            item.interrupted =
+                outage::status_tx(conn, &item.id, stamp())?.is_some_and(|s| s.started_at.is_some());
         }
         if let Some(from) = item.billing_from {
             if let Some(billed) = crate::client_market_audit::billed_time_tx(conn, &item.id, from)?
@@ -2265,7 +2272,7 @@ fn buyer_leases(
         AND (NOT ?2 OR r.released_at IS NULL OR r.id=?3)
         AND (?4 IS NULL OR r.id=?4)
         ORDER BY r.released_at IS NULL DESC,r.created_at DESC LIMIT CASE WHEN ?2 THEN -1 ELSE 200 END", ending_at=expiry::ENDING_AT)).market()?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![buyer_id, query.current, query.focus, query.lease_id], |r| {
             let alias: String = r.get(2)?;
             let share: Option<String> = r.get(22)?;
@@ -2311,6 +2318,14 @@ fn buyer_leases(
         .market()?
         .collect::<crate::db::Result<Vec<_>>>()
         .market()?;
+    let now = stamp();
+    for row in &mut rows {
+        if row["state"] == "active"
+            && let Some(id) = row["leaseId"].as_str()
+        {
+            row["outage"] = json!(outage::status_tx(c, id, now)?);
+        }
+    }
     Ok(rows)
 }
 

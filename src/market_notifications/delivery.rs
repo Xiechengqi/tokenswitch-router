@@ -37,6 +37,9 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             Some("share_daily_renewal_notice")
         }
         "client_ai_unreachable" => Some("client_ai_unreachable"),
+        "client_lease_down" | "client_lease_back" | "client_lease_exit_free" => {
+            Some("client_lease_outage_notice")
+        }
         "client_lease_expiring" => Some("client_lease_expiring"),
         "market_sold" => Some("market_sold"),
         "seller_income_week" => Some("seller_income_week"),

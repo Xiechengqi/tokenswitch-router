@@ -328,10 +328,13 @@ export function SellerWorkspace({
         name={nameOf(item)}
         price={price(item.cyclePriceMinor)}
         status={status}
-        tone={attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
+        tone={item.interrupted || attention(item) || item.paused || item.state === "share_in_use" ? "attention" : rented ? "good" : "neutral"}
         detail={rented ? (
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
+            {item.interrupted && <span className="min-w-0 text-amber-800">
+              {t(item.cyclePriceMinor && !item.trialSecondsRemaining ? "clientMarket.outage.seller" : "clientMarket.outage.sellerFree")}
+            </span>}
             <ViolationBadge count={item.violations30d} />
             {term ? <span>{term}</span> : null}
             {billed(item)}

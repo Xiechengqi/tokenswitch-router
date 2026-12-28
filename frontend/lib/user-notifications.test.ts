@@ -24,6 +24,20 @@ test("daily groups use the same localized copy as delivery and open the whole li
   assert.equal(localizedNotice(old, "zh-CN")?.title, null);
 });
 
+test("Client outage notices open only the affected rental and only the waiver opens termination", () => {
+  const payload = { leaseId: "a/b", summaryZh: "断线", summaryEn: "Offline" };
+  for (const eventKind of ["client_lease_down", "client_lease_back", "client_lease_exit_free"]) {
+    const notice = { ...item, eventKind, objectKind: "client_lease", payload };
+    const end = eventKind === "client_lease_exit_free";
+    assert.equal(notificationHref(notice), "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb" + (end ? "&leaseAction=end" : ""));
+    assert.equal(clientLeaseActions(notice)?.[0].label, end ? "online.end" : "clientRentals.manage");
+    for (const locale of ["en", "zh-CN"] as const) {
+      assert.ok(messages[locale][notificationTypeKey(eventKind)]);
+      assert.equal(localizedNotice(notice, locale)?.summary, locale === "en" ? payload.summaryEn : payload.summaryZh);
+    }
+  }
+});
+
 test("Client deadlines open the exact rental and only offer valid actions", () => {
   const eventKind = "client_lease_expiring";
   const href = "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb";

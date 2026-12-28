@@ -1685,3 +1685,43 @@ fn token_spend_emails_are_ascii_actionable_and_do_not_expose_account_details() {
         assert!(!html.contains("买家私有名字") && !text.contains("买家私有名字"));
     }
 }
+
+#[test]
+fn rental_outages_use_one_snapshot_and_a_scoped_action_on_both_channels() {
+    let host = "https://router.example";
+    for (kind, zh, en) in [
+        (
+            "client_lease_down",
+            "不可用的小时不收费",
+            "Unavailable hours",
+        ),
+        ("client_lease_back", "3 小时 10 分", "3 h 10 min"),
+        ("client_lease_exit_free", "最近 7 天", "last 7 days"),
+    ] {
+        let mut i = item(
+            kind,
+            json!({"leaseId":"a/b","clientLabel":"hempro","term":"monthly",
+            "startedAt":1792886400,"seconds":11400,"refundUnits":"691200","pending":true,"continuous":false}),
+        );
+        assert_eq!(purpose(&i), Some("client_lease_outage_notice"));
+        for text in [render_email(&i, host).2, render(&i, host).1] {
+            for expected in [zh, en, "hempro", "recordId=lease%3Aa%2Fb"] {
+                assert!(text.contains(expected));
+            }
+            assert_eq!(
+                text.contains("leaseAction=end"),
+                kind == "client_lease_exit_free"
+            );
+            if kind == "client_lease_back" {
+                assert!(text.contains("$0.08") && text.contains("整点结算"));
+            }
+        }
+        if kind != "client_lease_exit_free" {
+            i.payload["term"] = json!("trial");
+            let text = render(&i, host).1;
+            assert!(
+                text.contains("不计入试用") && !text.contains("退回") && !text.contains("refund")
+            );
+        }
+    }
+}

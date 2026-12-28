@@ -17,6 +17,7 @@ use crate::{
     market_wallet::{Posting, credit_wallet_from_liability_tx, post_journal_tx, serialize_units},
     market_wallet_policy::db_error,
     models::AuthSession,
+    online_client_market::outage,
 };
 
 #[cfg(test)]
@@ -131,17 +132,19 @@ struct Basis {
     amount: i64,
     remaining: i64,
     eligible: bool,
+    reclaiming: bool,
 }
 fn basis_tx(conn: &Connection, installation: &str) -> Result<Basis, AppError> {
     let b=conn.query_row("SELECT c.id,p.id,s.seller_id,s.buyer_id,s.installation_id,
         COALESCE(t.policy_version,0),COALESCE(t.rate_bps,0),COALESCE(p.amount_units,0),
         COALESCE(p.amount_units-p.fulfilled_units-p.refunded_units-p.termination_compensation_units,0),
-        COALESCE(c.paid_started_at IS NOT NULL AND p.status='open',0)
+        COALESCE(c.paid_started_at IS NOT NULL AND p.status='open',0),
+        s.reclaim_effective_at IS NOT NULL AND s.reclaim_cancelled_at IS NULL
         FROM online_client_leases s LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=s.id
         LEFT JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
         LEFT JOIN client_termination_period_terms t ON t.period_id=p.id WHERE s.id=?1",
         params![installation], |r| Ok(Basis { contract:r.get(0)?,period:r.get(1)?,provider:r.get(2)?,buyer:r.get(3)?,
-            host:r.get(4)?,policy:r.get(5)?,rate:r.get(6)?,amount:r.get(7)?,remaining:r.get(8)?,eligible:r.get(9)? }))
+            host:r.get(4)?,policy:r.get(5)?,rate:r.get(6)?,amount:r.get(7)?,remaining:r.get(8)?,eligible:r.get(9)?,reclaiming:r.get(10)? }))
         .optional().map_err(db_error("read Client termination basis"))?
         .ok_or_else(|| AppError::NotFound("Client rental not found".into()))?;
     if let Some(contract) = b.contract.as_deref() {
@@ -184,10 +187,43 @@ fn share_impact_tx(conn: &Connection, lease_id: &str) -> Result<ShareImpact, App
     .map_err(db_error("read Shares affected by Client termination"))
 }
 
+// Only the exact, unexpired database token is accepted. Keep its waiver
+// through the two-minute confirmation window even if the rolling week moves.
+const WAIVER: &str = "outage:";
+const NO_FEE: &str = "free:";
+pub(crate) const OUTAGE_REASON: &str = "client_outage";
+
+fn exit_terms_tx(
+    conn: &Connection,
+    lease: &str,
+    b: &Basis,
+    at: &str,
+    validated_preview: Option<&str>,
+) -> Result<(i64, bool, Option<outage::Status>), AppError> {
+    let status = outage::status_tx(conn, lease, time(at)?.timestamp())?;
+    let eligible = b.eligible && !b.reclaiming && b.rate > 0;
+    let waived = eligible
+        && (status.as_ref().is_some_and(|s| s.exit_free)
+            || validated_preview.is_some_and(|id| id.starts_with(WAIVER)));
+    let cap = if eligible && !waived {
+        compensation(b.amount, b.remaining, b.rate)?
+    } else {
+        0
+    };
+    if cap > 0 && validated_preview.is_some_and(|id| id.starts_with(NO_FEE)) {
+        return Err(AppError::Conflict(
+            "termination terms changed; reload".into(),
+        ));
+    }
+    Ok((cap, waived, status))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Preview {
     preview_id: String,
+    outage: Option<outage::Status>,
+    outage_waiver: bool,
     expires_at: String,
     policy_version: i64,
     rate_bps: i64,
@@ -219,44 +255,26 @@ fn preview_tx(
     // Estimate against the exact exit instant without splitting a UTC billing
     // hour every time the buyer opens or refreshes the preview.
     let b = if let Some(c) = b.contract.as_deref() {
-        let online: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE id=?1)",
-                params![installation],
-                |r| r.get(0),
-            )
-            .map_err(db_error("identify online exit preview"))?;
-        if online {
-            conn.execute_batch("SAVEPOINT client_exit_estimate")
-                .map_err(db_error("start exit estimate"))?;
-            let estimate =
-                crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)
-                    .and_then(|_| basis_tx(conn, installation));
-            conn.execute_batch("ROLLBACK TO client_exit_estimate; RELEASE client_exit_estimate")
-                .map_err(db_error("finish exit estimate"))?;
-            estimate?
-        } else {
-            crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)?;
-            basis_tx(conn, installation)?
-        }
+        conn.execute_batch("SAVEPOINT client_exit_estimate")
+            .map_err(db_error("start exit estimate"))?;
+        let estimate =
+            crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)
+                .and_then(|_| basis_tx(conn, installation));
+        conn.execute_batch("ROLLBACK TO client_exit_estimate; RELEASE client_exit_estimate")
+            .map_err(db_error("finish exit estimate"))?;
+        estimate?
     } else {
         b
     };
-    // Once the seller has asked for the Client back, leaving early is free.
-    let reclaiming: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE id=?1
-                 AND reclaim_effective_at IS NOT NULL AND reclaim_cancelled_at IS NULL)",
-            params![installation],
-            |r| r.get(0),
-        )
-        .map_err(db_error("read Client reclaim"))?;
-    let cap = if b.eligible && !reclaiming {
-        compensation(b.amount, b.remaining, b.rate)?
+    let (cap, outage_waiver, outage) = exit_terms_tx(conn, installation, &b, at, None)?;
+    let prefix = if outage_waiver {
+        WAIVER
+    } else if cap == 0 {
+        NO_FEE
     } else {
-        0
+        ""
     };
-    let id = Uuid::new_v4().to_string();
+    let id = format!("{prefix}{}", Uuid::new_v4());
     let expires = (time(at)? + Duration::seconds(120)).to_rfc3339();
     // At most one outstanding preview per rental; retrying replaces the token.
     conn.execute(
@@ -272,6 +290,8 @@ fn preview_tx(
     .map_err(db_error("create Client termination preview"))?;
     Ok(Preview {
         preview_id: id,
+        outage,
+        outage_waiver,
         expires_at: expires,
         policy_version: b.policy,
         rate_bps: b.rate,
@@ -414,10 +434,21 @@ pub(crate) fn accept_tx(
         crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)?;
     }
     let b = basis_tx(conn, installation)?;
-    let cap = if voluntary && b.eligible {
-        compensation(b.amount, b.remaining, b.rate)?
+    let (cap, waived, _) = if voluntary {
+        exit_terms_tx(
+            conn,
+            installation,
+            &b,
+            at,
+            request.map(|r| r.preview_id.as_str()),
+        )?
     } else {
-        0
+        (0, false, None)
+    };
+    let (reason, claim, responsibility) = if waived {
+        (OUTAGE_REASON, "", "none")
+    } else {
+        (reason, claim, responsibility)
     };
     // Free/trial/zero-rate exits have no compensation to pursue. Do not show
     // an unresolved financial responsibility or start a meaningless deadline.
@@ -809,7 +840,7 @@ pub(crate) fn cleanup_confirmed_tx(
 
 /// Public access and billing already stopped at the cutoff, so the buyer's
 /// money does not depend on the seller's Client coming back. After the offline
-/// timeout the termination settles exactly as a verified cleanup would. No
+/// timeout or a qualifying outage the termination settles as for cleanup. No
 /// cleanup receipt is written: the listing stays occupied until the Client
 /// returns and confirms its workspace was deleted, and that later receipt does
 /// not settle a second time.

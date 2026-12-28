@@ -130,7 +130,16 @@ export function listingBlocker(check: ListingPreflight): ListingBlocker | null {
   return "control_unavailable";
 }
 
+export type ClientLeaseOutage = {
+  startedAt: number | null;
+  continuousSeconds: number;
+  weekSeconds: number;
+  exitFree: boolean;
+  waitSeconds: number;
+};
+
 export type OnlineLease = {
+  outage?: ClientLeaseOutage | null;
   /** Business deadline in seconds. No deadline for a renewing or open-ended lease. */
   endingAt?: number | null;
   canOpen?: boolean;
@@ -174,6 +183,7 @@ export type OnlineLease = {
 } & ClientLeaseTermFields;
 export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
 export type OnlineSellerItem = {
+  interrupted?: boolean;
   shareUse?: ClientShareUse;
   terminationId: string | null;
   id: string;

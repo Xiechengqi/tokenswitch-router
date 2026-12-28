@@ -105,7 +105,8 @@ export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
 export function localizedNotice(item: UserNotification, locale: string) {
   const { eventKind, category, payload } = item;
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
-  if (category !== "system" && !["client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+  if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+    "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
     "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -128,7 +129,8 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
     }, backup];
   }
   const manage = { label: "clientRentals.manage", href } as const;
-  if (eventKind === "renewal_upcoming_shortfall") return [manage];
+  if (eventKind === "client_lease_exit_free") return [{ label: "online.end", href: href + "&leaseAction=end" }];
+  if (eventKind === "client_lease_down" || eventKind === "client_lease_back" || eventKind === "renewal_upcoming_shortfall") return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
     return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];
   }

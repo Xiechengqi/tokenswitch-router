@@ -220,7 +220,9 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("view", "catalog")
             .append_pair("scope", "mine")
             .append_pair("recordId", &record);
-        if item.event_kind == "client_lease_expiring" {
+        if item.event_kind == "client_lease_exit_free" {
+            url.query_pairs_mut().append_pair("leaseAction", "end");
+        } else if item.event_kind == "client_lease_expiring" {
             let renew = matches!(field(&item.payload, "term"), Some("monthly" | "trial"));
             url.query_pairs_mut()
                 .append_pair("leaseAction", if renew { "renew" } else { "backup" });

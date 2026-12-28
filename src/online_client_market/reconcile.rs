@@ -613,9 +613,14 @@ fn sample(c: &Connection, id: &str, healthy: bool, now: i64) -> Result<(), AppEr
         params![id, available, now],
     )
     .market()?;
-    c.execute("INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id) SELECT ?1,?2,?3,?4,?5,seller_id FROM online_client_listings WHERE installation_id=?1
+    let written = c.execute("INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id) SELECT ?1,?2,?3,?4,?5,seller_id FROM online_client_listings WHERE installation_id=?1
         ON CONFLICT(installation_id,lease_id,bucket) DO UPDATE SET healthy=excluded.healthy,checked_at=excluded.checked_at,seller_id=excluded.seller_id
         WHERE online_client_probes.healthy=0",params![id,scope,now/300,now,available]).market()?;
+    if written > 0
+        && let Some(l) = rental.filter(|l| l.state == "active")
+    {
+        outage::notify_tx(c, &l.id, &l.buyer, &l.label, now)?;
+    }
     Ok(())
 }
 async fn probe(s: &ServerState, id: String) -> Result<(), AppError> {
@@ -889,7 +894,19 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
             let child = c.transaction().market()?;
             match children_finished(&child, &id, &iso(cutoff)?) {
                 Ok(done) => {
-                    if done && cutoff <= now - OFFLINE_SETTLEMENT_SECS {
+                    // A long outage already qualifies for the full refund.
+                    // As with the timeout, cleanup still gates relisting.
+                    if done
+                        && (cutoff <= now - OFFLINE_SETTLEMENT_SECS
+                            || child
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM client_market_terminations
+                         WHERE installation_id=?1 AND reason=?2 AND status='cleanup_pending')",
+                                    params![id, crate::client_market_termination::OUTAGE_REASON],
+                                    |r| r.get::<_, bool>(0),
+                                )
+                                .market()?)
+                    {
                         settle_offline(&child, &id, cutoff, now)?;
                     }
                     child.commit().market()?
@@ -1841,6 +1858,86 @@ mod tests {
             commit_quote(&tx, &fresh_quote, &buyer, false).unwrap()["state"],
             "starting"
         );
+    }
+
+    #[test]
+    fn outage_notices_follow_active_lease_samples_and_actual_refunds_once() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        paid_listing(&tx, 0);
+        let buyer = actor("alpha");
+        commit_quote(&tx, &offer(&tx, &buyer), &buyer, false).unwrap();
+        let l = current(&tx, "physical").unwrap().unwrap();
+        let start = (stamp() / 3600 + 1) * 3600;
+        assert!(apply_status(&tx, "physical", 2, &status(2, Some(&l)), start).unwrap());
+        let count = |event: &str| {
+            tx.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1 AND recipient_user_id='alpha' AND object_id=?2",
+            params![event,l.id], |r| r.get::<_,i64>(0)).unwrap()
+        };
+        for slot in 0..12 {
+            sample(&tx, "physical", (1..4).contains(&slot), start + slot * 300).unwrap();
+            assert_eq!(count("client_lease_down"), i64::from(slot >= 6));
+        }
+        let contract = wallet::contract_for_product_tx(&tx, "client_host", &l.id)
+            .unwrap()
+            .unwrap();
+        wallet::settle_client_termination_tail_tx(&tx, &contract, &iso(start + 3600).unwrap())
+            .unwrap();
+        for slot in 12..=15 {
+            sample(&tx, "physical", true, start + slot * 300).unwrap();
+            assert_eq!(count("client_lease_back"), i64::from(slot >= 14));
+        }
+        let (amount,seconds,pending):(String,i64,bool) = tx.query_row(
+            "SELECT payload_json->>'refundUnits',payload_json->>'seconds',payload_json->>'pending'
+             FROM market_notification_outbox WHERE event_kind='client_lease_back'",
+             [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let refund: i64 = tx
+            .query_row(
+                "SELECT refunded_units FROM market_platform_periods WHERE contract_id=?1",
+                params![contract],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(refund > 0 && !pending);
+        assert_eq!((amount, seconds), (refund.to_string(), 2400));
+        tx.execute(
+            "INSERT INTO market_notification_preferences VALUES ('alpha','client_lease_down',0,?1)",
+            params![iso(start).unwrap()],
+        )
+        .unwrap();
+        for slot in 16..=21 {
+            sample(&tx, "physical", slot >= 19, start + slot * 300).unwrap();
+        }
+        assert_eq!(
+            (count("client_lease_down"), count("client_lease_back")),
+            (1, 1)
+        );
+        // The worker starts in the middle of a long outage. Replaying the
+        // observation must not re-send the waiver or revive an old recovery.
+        tx.execute(
+            "UPDATE market_notification_preferences SET enabled=1 WHERE user_id='alpha'",
+            [],
+        )
+        .unwrap();
+        let since = start + 22 * 300;
+        tx.execute("WITH RECURSIVE slots(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM slots WHERE n<575)
+             INSERT INTO online_client_probes(installation_id,lease_id,bucket,checked_at,healthy,seller_id)
+             SELECT 'physical',?1,?2/300+n,?2+n*300,0,'owner' FROM slots",params![l.id,since]).unwrap();
+        let now = since + 48 * 3600;
+        for _ in 0..2 {
+            sample(&tx, "physical", false, now).unwrap();
+        }
+        assert_eq!(
+            (count("client_lease_down"), count("client_lease_exit_free")),
+            (2, 1)
+        );
+        let payload = json!({"leaseId":l.id,"startedAt":since});
+        let live =
+            || outage::current_tx(&tx, "alpha", "client_lease_exit_free", &payload, now).unwrap();
+        assert!(live());
+        fence(&tx, "physical", &l.id, now).unwrap();
+        assert!(!live());
     }
 
     #[test]

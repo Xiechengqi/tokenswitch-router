@@ -275,6 +275,8 @@ export function endReasonKey(reason: string | null | undefined): MessageKey {
       return "clientTermination.providerIssue";
     case "platform_issue":
       return "clientTermination.platformIssue";
+    case "client_outage":
+      return "clientMarket.endReason.client_outage";
     case "provider_reclaim":
       return "clientMarket.endReason.provider_reclaim";
     case "trial_completed":

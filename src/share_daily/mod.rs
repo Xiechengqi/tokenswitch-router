@@ -41,8 +41,8 @@ pub(crate) mod views;
 pub(crate) mod whole;
 pub(crate) mod worker;
 
-pub(crate) use money::monthly_units_to_cents;
 use money::*;
+pub(crate) use money::{EXIT_MS, WEEK_MS, monthly_units_to_cents};
 pub(crate) use renewal::{retire_installation_tx, retire_share_tx};
 pub(crate) use routes::router;
 
