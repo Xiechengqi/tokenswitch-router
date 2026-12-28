@@ -3197,6 +3197,7 @@ export type MessageKey =
   | "maintenance.extend"
   | "maintenance.finish"
   | "maintenance.hours"
+  | "maintenance.idle"
   | "maintenance.impact"
   | "maintenance.invalid"
   | "maintenance.minutes"

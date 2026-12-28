@@ -41,9 +41,9 @@ fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
     c.execute("INSERT INTO share_market_seats(id,listing_id,position,status,token_period_json,created_at,updated_at)
         VALUES('seat','old',1,'occupied','{}',?1,?1)",params![at]).unwrap();
     c.execute("INSERT INTO share_market_subscriptions(id,seat_id,listing_id,share_id,installation_id,entitlement_id,
-        owner_user_id,owner_email,renter_user_id,renter_email,status,token_period_json,daily_rate_minor,created_at,updated_at)
+        owner_user_id,owner_email,renter_user_id,renter_email,status,token_period_json,daily_rate_minor,offer_revision,created_at,updated_at)
         VALUES('old-sub','seat','old','old-seat','client-a','old-access','seller','seller@example.org',
-        'cat','cat@example.org','active_postpaid','{}',50,?1,?1)",params![at]).unwrap();
+        'cat','cat@example.org','active_postpaid','{}',50,1,?1,?1)",params![at]).unwrap();
     c.execute("UPDATE shares SET subdomain='public-seat',share_name='private label' WHERE share_id='old-seat'",[]).unwrap();
     let scheduled = ts + 5 * DAY_MS;
     let id = create(&c, &seller(), request(scheduled, 60), ts).unwrap();

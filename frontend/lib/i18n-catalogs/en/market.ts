@@ -119,6 +119,7 @@ export default {
  "maintenance.extend": "Extend",
  "maintenance.finish": "End early",
  "maintenance.hours": "{count} h",
+ "maintenance.idle": "Clients with no buyers ({count})",
  "maintenance.impact": "Share buyers {buyers} · Subscriptions {shares}",
  "maintenance.invalid": "Choose a valid time in the next 14 days.",
  "maintenance.minutes": "{count} min",

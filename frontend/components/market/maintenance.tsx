@@ -24,7 +24,7 @@ function Status({ plan, shop }: { plan: Maintenance; shop: boolean }) {
   const now = useNow();
   const { startMs, endMs, overdue, switched } = plan;
   if (overdue) return <span className="text-xs font-medium leading-5 text-amber-800">
-    {t("maintenance.overdue", { minutes: Math.max(0, Math.floor((now - endMs) / minute)) })}
+    {t("maintenance.overdue", { minutes: Math.max(1, Math.floor((now - endMs) / minute)) })}
   </span>;
   if (now >= endMs || (shop && startMs - now > 72 * 60 * minute)) return null;
   const end = clock.day(startMs) === clock.day(endMs) ? clock.time(endMs) : clock.at(endMs);
@@ -86,7 +86,7 @@ export function MaintenancePanel({ clientId }: { clientId?: string }) {
       {!!planned.length && <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("maintenance.title")}</h3>}
       {planned.map(row)}
       {!!idle.length && <details className="min-w-0">
-        <summary className={`h-9 cursor-pointer rounded-lg py-2 text-xs font-medium leading-5 text-slate-700 ${focus}`}>{t("maintenance.schedule")}</summary>
+        <summary className={`h-9 cursor-pointer rounded-lg py-2 text-xs font-medium leading-5 text-slate-700 ${focus}`}>{t("maintenance.idle", { count: idle.length })}</summary>
         <div className="mt-1 grid gap-2">{idle.map(row)}</div>
       </details>}
       {selection && <Editor {...selection} close={() => { select(undefined); refresh(); }} />}

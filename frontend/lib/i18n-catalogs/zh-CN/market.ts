@@ -119,6 +119,7 @@ export default {
  "maintenance.extend": "延长",
  "maintenance.finish": "提前结束",
  "maintenance.hours": "{count} 小时",
+ "maintenance.idle": "没有买家的 Client（{count}）",
  "maintenance.impact": "{buyers} 位买家的 {shares} 份 Share 订阅",
  "maintenance.invalid": "请在未来 14 天内选择有效时间。",
  "maintenance.minutes": "{count} 分钟",
