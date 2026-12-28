@@ -48,7 +48,10 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "token_listing_stopped" | "token_listing_resumed" => Some("token_listing_notice"),
         "token_source_verified" | "token_source_declined" => Some("token_source_decision"),
         "token_balance_low" | "token_balance_out" => Some("token_balance_notice"),
-        "token_key_limit_low" | "token_key_limit_used" => Some("token_key_notice"),
+        "token_key_limit_low"
+        | "token_key_limit_used"
+        | "token_price_blocked"
+        | "token_price_up" => Some("token_key_notice"),
         "market_alert_matched" => Some("market_alert"),
         "market_access_requested" | "market_access_approved" | "market_access_rejected" => {
             Some("market_access")
@@ -397,7 +400,7 @@ pub(super) async fn deliver(
         return Ok("suppressed".into());
     };
     let (recipient, mut content) = {
-        let live = policy::listing_live(state, item)
+        let live = policy::supply_live(state, item)
             .await
             .map_err(|e| failure(&e.to_string(), true, None))?;
         let conn = state.store.conn.lock().await;
@@ -509,7 +512,7 @@ pub(super) async fn deliver(
     let mut retry: Option<DeliveryFailure> = None;
     for (channel, mut envelope, ready, credential) in channels {
         let prepared = {
-            let live = policy::listing_live(state, item).await;
+            let live = policy::supply_live(state, item).await;
             let conn = state.store.conn.lock().await;
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config

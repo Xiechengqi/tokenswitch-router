@@ -107,6 +107,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
+    "token_price_blocked", "token_price_up",
     "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -183,6 +184,12 @@ export function notificationHref(item: UserNotification): string {
     const available = typeof item.payload.availableUnits === "string" ? item.payload.availableUnits : "0";
     const perDay = typeof item.payload.perDayUnits === "string" ? item.payload.perDayUnits : "0";
     return walletTopupHref(suggestedTokenTopupUnits(available, perDay), "/token-market/?view=keys");
+  }
+  if (item.objectKind === "token_price") {
+    const sub = item.payload.subscriptionId;
+    return typeof sub === "string" && sub
+      ? `${shareDailyHref("mine", sub)}&adjust=overflow`
+      : `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}&focus=price`;
   }
   if (item.objectKind === "token_key") return `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}`;
   if (item.objectKind === "token_listing") return `/token-market/?view=selling&share=${encodeURIComponent(item.objectId)}`;

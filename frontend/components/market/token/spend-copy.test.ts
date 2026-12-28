@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keyExhaustedText, lowRunwayText, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
+import { priceNote, stateText, keyExhaustedText, lowRunwayText, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { suggestedTokenTopupUnits } from "@/lib/market-wallet-money";
 import type { Spend } from "./common";
 
 const zh = (a: string) => a;
 const en = (_a: string, b: string) => b;
 const spend = (patch: Partial<Spend>): Spend => ({ level: "low", availableUnits: "18144000", perDayUnits: "8640000", hoursLeft: 5, ...patch });
+
+test("price state and the server's recent exceptions are shown in either locale", () => {
+  const blocked = { state: "price_blocked", maxCoefficientPpm: 100000, lowestCoefficientPpm: 500000 } as const;
+  assert.equal(stateText(zh, blocked.state), "价格超过上限");
+  assert.equal(priceNote(zh, blocked), "最高 1 折，现在最低 5 折");
+  assert.match(priceNote(en, blocked), /90% off.*50% off/);
+  const partial = { ...blocked, state: "active", blockedModels: [{model: "Astra", lowestCoefficientPpm: 500000}], moreBlockedModels: 3 } as const;
+  const row = { ...partial, blockedModels: [...partial.blockedModels] };
+  assert.equal(stateText(en, row.state), "Active");
+  assert.match(priceNote(zh, row), /5 折.*另有 3 个/);
+  assert.match(priceNote(en, row), /50% off.*3 more/);
+  assert.equal(priceNote(en, { ...row, state: "price_blocked" }), priceNote(en, row));
+  assert.equal(priceNote(en, { ...row, state: "paused" }), "");
+});
 
 test("a low balance warns but does not block trial requests", () => {
   assert.equal(spendBlocksRequests(spend({ level: "low" })), false);

@@ -1176,7 +1176,10 @@ fn ledger_tx(
                 FROM token_market_attempts WHERE order_id=?1 ORDER BY position",params![r["id"].as_str()])?)
         }
     }
-    let summary = summary_tx(c, role, uid, day / 86400000, month / 86400000)?;
+    let mut summary = summary_tx(c, role, uid, day / 86400000, month / 86400000)?;
+    if role == "buyer" && !summary.is_empty() {
+        price_notices::annotate(c, uid, now.timestamp_millis(), &mut summary)?;
+    }
     let mut data =
         json!({"items":rows,"hasMore":more,"summary":summary,"daily":daily,"day":day/86400000});
     if role == "buyer" {

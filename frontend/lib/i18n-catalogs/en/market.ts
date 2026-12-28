@@ -261,6 +261,8 @@ export default {
  "marketNotifications.kind.token_dismissed": "Token Market claim dismissed",
  "marketNotifications.kind.token_key_limit_low": "API key limit is almost reached",
  "marketNotifications.kind.token_key_limit_used": "API key limit is reached",
+ "marketNotifications.kind.token_price_blocked": "Token Market price exceeds your cap",
+ "marketNotifications.kind.token_price_up": "You paid a higher Token Market price",
  "marketNotifications.kind.token_listing_resumed": "Share is taking Token Market orders again",
  "marketNotifications.kind.token_listing_stopped": "Share stopped taking Token Market orders",
  "marketNotifications.kind.token_matured": "Token Market claim closed at payout",

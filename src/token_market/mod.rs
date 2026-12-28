@@ -26,6 +26,7 @@ pub(crate) mod overflow;
 pub(crate) mod routes;
 use routes::Api;
 mod panel;
+pub(crate) mod price_notices;
 mod pricing;
 mod queue;
 pub(crate) use queue::shutdown;

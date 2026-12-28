@@ -189,20 +189,30 @@ pub(crate) fn key_tx(c: &Connection, id: &str, now: i64) -> Result<Option<KeyLim
 
 /// Process-local candidates produced when a request is refused before an
 /// order exists. A restart loses them; the next refusal adds them again.
+pub(super) type Rejection = (String, String, Option<(String, i64)>);
+
 #[derive(Default)]
 pub(crate) struct Rejections {
-    inner: Mutex<HashSet<(String, String)>>,
+    inner: Mutex<HashSet<Rejection>>,
 }
 
 impl Rejections {
+    pub(super) fn record_price(&self, buyer: &str, key: &str, model: &str, cap: i64) {
+        self.insert(buyer, key, Some((model.into(), cap)));
+    }
+
     pub(crate) fn record(&self, buyer: &str, key: &str) {
+        self.insert(buyer, key, None);
+    }
+
+    fn insert(&self, buyer: &str, key: &str, price: Option<(String, i64)>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < MAX_REJECTED {
-            guard.insert((buyer.into(), key.into()));
+            guard.insert((buyer.into(), key.into(), price));
         }
     }
 
-    pub(crate) fn drain(&self) -> Vec<(String, String)> {
+    pub(super) fn drain(&self) -> Vec<Rejection> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard).into_iter().collect()
     }
@@ -335,23 +345,45 @@ fn key_notice_tx(c: &Connection, id: &str, key: &KeyLimit, now: i64) -> Result<(
 /// Check one minute's candidates and queue at most the highest current notice
 /// for each balance or key. Returns the settlement cursor to commit in memory
 /// only after the database transaction commits.
-pub(crate) fn scan_tx(
+pub(super) fn scan_tx(
     c: &Connection,
     cursor: i64,
-    rejected: Vec<(String, String)>,
+    rejected: Vec<Rejection>,
     now: i64,
+    book: impl FnOnce(&BTreeSet<String>) -> Result<supply::PriceBook>,
 ) -> Result<i64> {
-    let mut candidates: BTreeSet<(String, String)> = rejected.into_iter().collect();
+    let mut prices = price_notices::Batch::default();
+    let mut candidates = BTreeSet::new();
+    for (buyer, key, price) in rejected {
+        if let Some((model, cap)) = price {
+            prices
+                .rejected
+                .entry((buyer, key))
+                .or_default()
+                .insert(model, cap);
+        } else {
+            candidates.insert((buyer, key));
+        }
+    }
     {
         let mut stmt = c.prepare(
-            "SELECT DISTINCT buyer,key_id FROM token_market_orders WHERE settlement_seq>?1",
+            "SELECT DISTINCT buyer,key_id,status='success' AND paid_units>0 AND key_id!='web'
+             FROM token_market_orders WHERE settlement_seq>?1",
         )?;
-        let rows = stmt
-            .query_map(params![cursor], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<crate::db::Result<Vec<_>>>()?;
-        candidates.extend(rows);
+        let rows = stmt.query_map(params![cursor], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (buyer, key, paid) = row?;
+            if paid {
+                prices.paid.insert(buyer.clone());
+            }
+            candidates.insert((buyer, key));
+        }
     }
     let next: i64 = c.query_row(
         "SELECT coalesce(max(settlement_seq),?1) FROM token_market_orders WHERE settlement_seq>?1",
@@ -383,6 +415,7 @@ pub(crate) fn scan_tx(
             }
         }
     }
+    prices.scan_tx(c, cursor, now, book)?;
     Ok(next)
 }
 
@@ -480,9 +513,30 @@ pub(super) fn key_error_message(
     text
 }
 
-/// Add the next step to the two pre-admission payment refusals. Status, code
-/// and every pre-existing detail field are left untouched.
-pub(super) fn request_error(state: &ServerState, error: AppError) -> AppError {
+pub(crate) fn discount(ppm: i64, zh: bool) -> String {
+    match ppm {
+        1_000_000 => if zh { "原价" } else { "list price" }.into(),
+        n if n > 1_000_000 => {
+            let extra = (n - 1_000_000) as f64 / 10_000.;
+            if zh {
+                format!("溢价 {extra}%")
+            } else {
+                format!("{extra}% above list")
+            }
+        }
+        n if zh => format!("{} 折", n as f64 / 100_000.),
+        n => format!("{}% off", (1_000_000 - n) as f64 / 10_000.),
+    }
+}
+
+/// Preserve the protocol error and add the next step for its caller.
+pub(super) fn request_error(
+    state: &ServerState,
+    h: &HeaderMap,
+    key: &str,
+    model: &str,
+    error: AppError,
+) -> AppError {
     let AppError::Coded {
         status,
         code,
@@ -493,6 +547,37 @@ pub(super) fn request_error(state: &ServerState, error: AppError) -> AppError {
         return error;
     };
     match code {
+        "token_market_price_limit" => {
+            let zh = crate::proxy::chinese(h.get(axum::http::header::ACCEPT_LANGUAGE));
+            let cap = discount(
+                details["maxCoefficientPpm"].as_i64().unwrap_or_default(),
+                zh,
+            );
+            let low = discount(
+                details["lowestCoefficientPpm"].as_i64().unwrap_or_default(),
+                zh,
+            );
+            let (url, _) = action_url(
+                state,
+                &format!("/token-market/?view=keys&edit={key}&focus=price"),
+            );
+            details["keysUrl"] = json!(url);
+            let message = if zh {
+                format!(
+                    "这把 Key 的最高价格是 {cap}，{model} 现在最低 {low}。到 {url} 提高上限，或换一个模型。"
+                )
+            } else {
+                format!(
+                    "This API key's price cap is {cap}. The lowest price for {model} is now {low}. Raise the cap at {url} or choose another model."
+                )
+            };
+            AppError::Coded {
+                status,
+                code,
+                message,
+                details,
+            }
+        }
         "token_market_balance_low" => {
             let (url, absolute) = action_url(state, "/account/wallet/");
             details["topupUrl"] = json!(url);

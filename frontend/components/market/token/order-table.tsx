@@ -17,6 +17,7 @@ import {
   type Summary,
 } from "./common";
 import { apiNames } from "./endpoints";
+import { priceBadge } from "./pricing";
 import { claimText, keyText, net, TONES } from "./order-text";
 
 type Mode = "usage" | "earnings" | "audit";
@@ -182,6 +183,8 @@ export function OrderTable({
 export function ModelTotals({ rows, mode, names }: { rows: Summary[]; mode: Mode; names: Names }) {
   const w = useWords();
   const seller = mode !== "usage";
+  const { locale } = useLocaleText();
+  const since = (ms: number) => new Date(ms).toLocaleDateString(locale, { month: "short", day: "numeric" });
   const percent = (part: number, whole: number) => (whole ? ((100 * part) / whole).toFixed(1) + "%" : "—");
   const amount = (units: string) => <span title={money(units)}>{money4(units)}</span>;
   const columns: [string, (r: Summary) => React.ReactNode][] = [
@@ -230,6 +233,12 @@ export function ModelTotals({ rows, mode, names }: { rows: Summary[]; mode: Mode
                 title={r.model}
               >
                 {modelName(r.model)}
+                {!seller && r.priceChange && (
+                  <span className="block whitespace-normal text-xs font-normal leading-5 text-slate-600">
+                    {priceBadge(r.priceChange.fromPpm, w)} → {priceBadge(r.priceChange.toPpm, w)}
+                    {w(`，${since(r.priceChange.sinceMs)}起`, `, since ${since(r.priceChange.sinceMs)}`)}
+                  </span>
+                )}
                 {r.shareId ? (
                   <span className={"block font-normal " + muted}>{names?.[r.shareId] ?? r.shareId.slice(0, 8)}</span>
                 ) : null}

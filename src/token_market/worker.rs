@@ -174,6 +174,11 @@ pub(super) fn health_signals(
 
 async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<()> {
     let rejected = state.store.token_market_rejections.drain();
+    let network = if rejected.iter().any(|(_, _, price)| price.is_some()) {
+        Some(supply::Snapshot::new(state).await)
+    } else {
+        None
+    };
     let c = state.store.conn.lock().await;
     let next = atomic(&c, |c| {
         let ts = now();
@@ -181,7 +186,15 @@ async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<
             Some(start) => *start,
             None => spend::initial_cursor_tx(c, ts)?,
         };
-        spend::scan_tx(c, start, rejected, ts)
+        spend::scan_tx(c, start, rejected, ts, |models| {
+            supply::price_book(
+                c,
+                &state.store,
+                network.as_ref().ok_or_else(inactive)?,
+                ts,
+                |m| models.contains(m),
+            )
+        })
     })?;
     *cursor = Some(next);
     Ok(())

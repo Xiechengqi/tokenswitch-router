@@ -1157,7 +1157,7 @@ fn subscription_limit_caps_parallel_settlements_and_survives_revoke_and_reenable
     );
     assert_eq!(refusal(admit(T + 2)), "token_market_key_limit");
     assert_eq!(
-        keys::rows(&c, "b", T + 2).unwrap()[0]["subscriptionId"],
+        keys::rows(&c, "b", T + 2, &Default::default()).unwrap()[0]["subscriptionId"],
         "sub"
     );
     admit((T / 86_400_000 + 1) * 86_400_000).unwrap();
@@ -1203,7 +1203,11 @@ fn a_key_spends_only_its_limit_and_only_on_its_models() {
     // A request that started is charged in full, past the limit if needed.
     assert!(paid > MINIMUM && billed(&c, &b.order).1 == paid);
     assert_eq!(refusal(admit(MODEL, T + 2)), "token_market_key_limit");
-    let row = |now| keys::rows(&c, "b", now).unwrap().remove(0);
+    let row = |now| {
+        keys::rows(&c, "b", now, &Default::default())
+            .unwrap()
+            .remove(0)
+    };
     assert_eq!(row(T + 2)["state"], "exhausted");
     assert_eq!(row(T + 2)["spentUnits"], (2 * paid).to_string());
     assert_eq!(row(T + 2)["label"], "CI");
@@ -1284,7 +1288,7 @@ fn key_list_reports_the_current_billing_window_even_for_new_keys() {
         (jan, jan, jan, feb),
         (mar - day, mar - day, feb, mar),
     ] {
-        let rows = keys::rows(&c, "b", at).unwrap();
+        let rows = keys::rows(&c, "b", at, &Default::default()).unwrap();
         assert_eq!(rows.len(), 3);
         for row in rows {
             let expected = match row["limitPeriod"].as_str().unwrap() {
@@ -1325,7 +1329,7 @@ fn editing_pausing_and_replacing_a_key() {
         paused,
         revision,
     };
-    let state = |now| keys::rows(&c, "b", now).unwrap()[0]["state"].clone();
+    let state = |now| keys::rows(&c, "b", now, &Default::default()).unwrap()[0]["state"].clone();
     keys::update_tx(&c, "b", &id, edit(None, true, 1), T).unwrap();
     assert_eq!(state(T), "paused");
     assert_eq!(
@@ -1375,7 +1379,7 @@ fn only_the_owner_can_reveal_the_current_key_and_audits_stay_redacted() {
     assert!(matches!(get("s"), Err(AppError::NotFound(_))));
     assert!(get("b").unwrap().unwrap().as_str() == first);
     assert!(
-        !encode(&keys::rows(&c, "b", T).unwrap())
+        !encode(&keys::rows(&c, "b", T, &Default::default()).unwrap())
             .unwrap()
             .contains("tm_live_")
     );
@@ -1909,6 +1913,8 @@ fn only_an_eligible_busy_offer_can_queue() {
     assert_eq!(reject(&[]), "model_temporarily_unavailable");
     o.coefficient_ppm = 200_000;
     assert_eq!(reject(std::slice::from_ref(&o)), "token_market_price_limit");
+    let mut expensive = offer("premium", "premium");
+    expensive.coefficient_ppm = 300_000;
     o.router_active = o.share_limit;
     assert_ne!(reject(std::slice::from_ref(&o)), "market_busy");
     o.coefficient_ppm = 100_000;
@@ -1917,7 +1923,12 @@ fn only_an_eligible_busy_offer_can_queue() {
         reject(std::slice::from_ref(&o)),
         "model_temporarily_unavailable"
     );
+    assert_eq!(
+        reject(&[o.clone(), expensive.clone()]),
+        "model_temporarily_unavailable"
+    );
     o.quota_until = None;
+    assert_eq!(reject(&[o.clone(), expensive]), "market_busy");
     assert_eq!(reject(std::slice::from_ref(&o)), "market_busy");
     start(&c, &t, &[offer("p", "s")], T).unwrap();
     o.unconfirmed = true;
@@ -2017,7 +2028,7 @@ fn ceiling_applies_before_admission_and_cannot_be_relaxed_by_a_retry() {
     r.max_coefficient_ppm = Some(Some(100_000));
     let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", r, T).unwrap();
     assert_eq!(
-        keys::rows(&c, "b", T).unwrap()[0]["maxCoefficientPpm"],
+        keys::rows(&c, "b", T, &Default::default()).unwrap()[0]["maxCoefficientPpm"],
         100_000
     );
     let mut high = offer("b", "b");

@@ -1,6 +1,31 @@
-import type { Spend } from "./common";
+import type { KeyInfo, KeyState, Spend, Words } from "./common";
+import { modelName } from "./model-groups";
+import { priceBadge } from "./pricing";
 
-type Words = (zh: string, en: string) => string;
+export function stateText(w: Words, state: KeyState) {
+  return {
+    active: w("可用", "Active"),
+    paused: w("已暂停", "Paused"),
+    expired: w("已过期", "Expired"),
+    exhausted: w("额度用尽", "Limit reached"),
+    invalid: w("已失效", "Invalid"),
+    price_blocked: w("价格超过上限", "Over price cap"),
+  }[state];
+}
+
+export function priceNote(w: Words, k: Pick<KeyInfo, "state" | "maxCoefficientPpm" | "lowestCoefficientPpm" | "blockedModels" | "moreBlockedModels">) {
+  if (k.state === "price_blocked" && !k.blockedModels?.length && k.maxCoefficientPpm != null && k.lowestCoefficientPpm != null) {
+    const cap = priceBadge(k.maxCoefficientPpm, w), low = priceBadge(k.lowestCoefficientPpm, w);
+    return w(`最高 ${cap}，现在最低 ${low}`, `Cap ${cap}. Lowest now ${low}.`);
+  }
+  if ((k.state !== "active" && k.state !== "price_blocked") || !k.blockedModels?.length) return "";
+  const parts = k.blockedModels.map(({ model, lowestCoefficientPpm }) => {
+    const price = priceBadge(lowestCoefficientPpm, w);
+    return modelName(model) + w(` 现在 ${price}，超过上限，用不了`, ` is now ${price}, above the cap and unavailable.`);
+  });
+  if (k.moreBlockedModels) parts.push(w(`另有 ${k.moreBlockedModels} 个`, `${k.moreBlockedModels} more`));
+  return parts.join(w("。", " "));
+}
 
 export function spendBlocksRequests(spend?: Spend) {
   return spend?.level === "busy" || spend?.level === "out";

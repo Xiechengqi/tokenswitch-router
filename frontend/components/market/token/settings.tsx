@@ -615,7 +615,7 @@ function SaveDialog({
       ) : null}
       {draft && !!affectedKeys && (
         <Alert status="warning">
-          {affectedKeys} {w("把有效 Key 会失去部分可调用范围。", "active keys lose access to some offers.")}
+          {affectedKeys} {w("把有效 Key 会失去部分可调用范围。在用的买家会收到通知。", "active keys lose access to some offers. Buyers using them will be notified.")}
         </Alert>
       )}
       {draft && !!paused.length && (

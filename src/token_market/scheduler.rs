@@ -425,6 +425,7 @@ pub(super) fn select_tx(
     let mut retry = None;
     let mut busy_rate = None;
     let mut over = None;
+    let mut affordable_wait = false;
     // A failed first supplier can disappear before the replacement.
     // Keep the earlier comparison price in the audit and buyer receipt.
     let mut lowest = if used.is_empty() {
@@ -479,12 +480,13 @@ pub(super) fn select_tx(
         let tier = group.tier(&o.pool);
         if rates.cap.is_some_and(|cap| rate > cap) {
             if load.until == 0 && !load.busy {
-                over = Some(rate)
+                over = Some(over.map_or(rate, |min: i64| min.min(rate)))
             }
             note(o, &load, rate, "price");
             *rejected.entry("price").or_default() += 1;
             continue;
         }
+        affordable_wait |= load.busy || (0 < load.until && load.until < i64::MAX);
         if load.until > 0 {
             if load.until < i64::MAX {
                 retry = Some(retry.map_or(load.until, |x: i64| x.min(load.until)))
@@ -583,7 +585,8 @@ pub(super) fn select_tx(
         rate,
     }) = chosen
     else {
-        if let Some(rate) = over {
+        // An affordable supplier in cooldown still offers a way to retry.
+        if !affordable_wait && let Some(rate) = over {
             rates.check(rate)?;
         }
         return Err(if busy_rate.is_some() {

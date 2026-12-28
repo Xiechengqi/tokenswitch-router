@@ -7,6 +7,18 @@ import sellerNotices from "./seller-notices.test.json";
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
   objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
 
+test("price notices open the price cap or the matching subscription", () => {
+  for (const eventKind of ["token_price_blocked", "token_price_up"]) {
+    const entry = { ...item, eventKind, objectKind: "token_price", objectId: "k/1",
+      payload: { summaryZh: "1 折 → 5 折", summaryEn: "90% off → 50% off" } };
+    assert.equal(localizedNotice(entry, "zh-CN")?.summary, entry.payload.summaryZh);
+    assert.equal(localizedNotice(entry, "en")?.summary, entry.payload.summaryEn);
+    assert.equal(notificationHref(entry), "/token-market/?view=keys&edit=k%2F1&focus=price");
+    assert.equal(notificationHref({ ...entry, payload: { subscriptionId: "sub/1" } }),
+      "/share-market/?view=mine&daily=sub%2F1&adjust=overflow");
+  }
+});
+
 test("daily groups use the same localized copy as delivery and open the whole list", () => {
   const payload = { items: [{ share: "one" }, { share: "two" }], role: "buyer",
     titleZh: "两项通知", title: "Two updates", summaryZh: "甲、乙", summaryEn: "one, two" };
@@ -94,7 +106,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_price_blocked", "token_price_up",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];

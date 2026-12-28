@@ -322,10 +322,24 @@ pub(super) fn admit_tx(
 
 pub(super) async fn list(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let u = control::reader(&state, &h, false).await?;
+    let network = supply::Snapshot::new(&state).await;
     let c = state.store.conn.lock().await;
     // Keep elapsed time and spending on the same side of a UTC reset.
     let ts = now();
-    Ok(Json(json!({"nowMs":ts, "items":rows(&c, &u.user_id, ts)?})))
+    let capped: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM token_market_keys WHERE buyer=?1
+        AND max_coefficient_ppm IS NOT NULL AND revoked_ms IS NULL AND NOT paused)",
+        params![u.user_id],
+        |r| r.get(0),
+    )?;
+    let prices = if capped {
+        supply::price_book(&c, &state.store, &network, ts, |_| true)?
+    } else {
+        Default::default()
+    };
+    Ok(Json(
+        json!({"nowMs":ts, "items":rows(&c, &u.user_id, ts, &prices)?}),
+    ))
 }
 
 /// Require the explicit Router session bearer and check its origin. This
@@ -349,7 +363,86 @@ pub(super) async fn reveal(
     Ok(Json(json!({"id":id,"key":key.as_ref().map(|s|s.as_str())})))
 }
 
-pub(super) fn rows(c: &Connection, buyer: &str, now: i64) -> Result<Vec<Value>> {
+pub(super) fn recent_models(c: &Connection, id: &str, now: i64) -> Result<Vec<String>> {
+    Ok(c.prepare(
+        "SELECT model FROM token_market_orders INDEXED BY token_market_orders_key
+        WHERE key_id=?1 AND started_ms>=?2 AND settled_ms>=?3 AND status='success'
+        GROUP BY model ORDER BY max(settlement_seq) DESC",
+    )?
+    .query_map(params![id, now - 8 * DAY_MS, now - 7 * DAY_MS], |r| {
+        r.get(0)
+    })?
+    .collect::<crate::db::Result<_>>()?)
+}
+
+/// A cheaper busy or cooling offer still fits. An empty scope or a model
+/// with no available offer is not evidence that raising the cap would help.
+pub(super) fn scoped_prices(prices: &supply::PriceBook, rules: &Rules) -> BTreeMap<String, i64> {
+    let mut result = BTreeMap::new();
+    for (model, offers) in prices {
+        let low = offers
+            .iter()
+            .filter(|(id, price)| {
+                rules.scope.as_ref().is_none_or(|s| s.allows(id, model))
+                    && (price.ready || rules.cap().is_some_and(|cap| price.ppm <= cap))
+            })
+            .map(|(_, price)| price.ppm)
+            .min();
+        if let Some(low) = low {
+            result.insert(model.clone(), low);
+        }
+    }
+    result
+}
+
+fn price_status(
+    c: &Connection,
+    id: &str,
+    rules: &Rules,
+    prices: &supply::PriceBook,
+    now: i64,
+    row: &mut Value,
+) -> Result<()> {
+    let Some(cap) = rules.cap() else {
+        return Ok(());
+    };
+    let rates = scoped_prices(prices, rules);
+    if let Some(&low) = rates.values().min().filter(|&&low| low > cap) {
+        row["state"] = json!("price_blocked");
+        row["lowestCoefficientPpm"] = json!(low);
+    } else if rates.values().any(|&low| low > cap) {
+        let used = recent_models(c, id, now)?;
+        let count = used.len();
+        let mut blocked: Vec<_> = used
+            .into_iter()
+            .filter_map(|model| {
+                let low = rates.get(&model)?;
+                (*low > cap).then(|| json!({"model":model,"lowestCoefficientPpm":low}))
+            })
+            .collect();
+        // Everything this key is used for is over the cap: to its owner it is
+        // dead, whatever untried model would still fit.
+        if count > 0 && blocked.len() == count {
+            row["state"] = json!("price_blocked");
+            row["lowestCoefficientPpm"] = blocked
+                .iter()
+                .map(|b| b["lowestCoefficientPpm"].clone())
+                .min_by_key(|n| n.as_i64())
+                .into();
+        }
+        row["moreBlockedModels"] = json!(blocked.len().saturating_sub(2));
+        blocked.truncate(2);
+        row["blockedModels"] = json!(blocked);
+    }
+    Ok(())
+}
+
+pub(super) fn rows(
+    c: &Connection,
+    buyer: &str,
+    now: i64,
+    prices: &supply::PriceBook,
+) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT k.id,k.suffix,k.created_ms,k.auth_version=u.auth_version,
             (SELECT max(started_ms) FROM token_market_orders o WHERE o.key_id=k.id)
@@ -389,14 +482,16 @@ pub(super) fn rows(c: &Connection, buyer: &str, now: i64) -> Result<Vec<Value>> 
             } else {
                 "active"
             };
-            Ok(
-                json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
+            let mut row = json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
                 "subscriptionId":subscription,"label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
                 "limitPeriod":r.limit_period,"expiresMs":r.expires_ms,"paused":key.paused,"revision":key.revision,
                 "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.to_string(),
                 "monthUnits":spent_tx(c,&id,month(now,0))?.to_string(),
-                "periodStartMs":until.map(|_|since*DAY_MS),"resetsMs":until.map(|d|d*DAY_MS)}),
-            )
+                "periodStartMs":until.map(|_|since*DAY_MS),"resetsMs":until.map(|d|d*DAY_MS)});
+            if state == "active" {
+                price_status(c, &id, r, prices, now, &mut row)?;
+            }
+            Ok(row)
         })
         .collect()
 }

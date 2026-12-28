@@ -2,7 +2,15 @@
 //! remain facts; stale requests for action must never be resurrected by mail.
 use super::*;
 
-pub(super) async fn listing_live(state: &ServerState, item: &Claimed) -> Result<bool, AppError> {
+pub(super) async fn supply_live(state: &ServerState, item: &Claimed) -> Result<bool, AppError> {
+    if item.event_kind == "token_price_blocked" {
+        return crate::token_market::price_notices::blocked_live(
+            state,
+            &item.recipient_user_id,
+            &item.payload,
+        )
+        .await;
+    }
     if !item.event_kind.starts_with("token_listing_") {
         return Ok(true);
     }
@@ -30,6 +38,16 @@ pub(super) fn notice_current_tx(
             conn,
             &item.recipient_user_id,
             &item.event_kind,
+            at.timestamp_millis(),
+        );
+    }
+    if item.event_kind.starts_with("token_price_") {
+        let at = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid token price notice time".into()))?;
+        return crate::token_market::price_notices::current_tx(
+            conn,
+            &item.recipient_user_id,
+            &item.payload,
             at.timestamp_millis(),
         );
     }

@@ -772,7 +772,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         for output in [&subject, &html, &text] {
             let bilingual = matches!(
                 kind.kind,
-                "share_daily_listing_idle"
+                "token_price_blocked"
+                    | "token_price_up"
+                    | "share_daily_listing_idle"
                     | "share_daily_changed"
                     | "share_daily_down"
                     | "share_daily_back"
@@ -1778,6 +1780,43 @@ async fn mocked_email_transport_preserves_body_and_key_after_rate_limit_and_save
         "mail-provider-id"
     );
     server.abort();
+}
+
+#[test]
+fn price_channels_land_on_the_cap_or_the_subscription() {
+    for (event, sub, link) in [
+        (
+            "token_price_blocked",
+            None,
+            "/token-market/?view=keys&edit=k&focus=price",
+        ),
+        (
+            "token_price_up",
+            Some("sds_abc"),
+            "/share-market/?view=mine&daily=sds_abc&adjust=overflow",
+        ),
+    ] {
+        let notice = item(
+            event,
+            json!({"keyId":"k","subscriptionId":sub,"items":[{
+                "model":"Astra","keyId":"k","label":"Weekly","subscriptionId":sub,"cap":100000,
+                "price":500000,"previous":sub.map(|_| 100000)
+            }]}),
+        );
+        assert_eq!(purpose(&notice), Some("token_key_notice"));
+        assert!(!kind(event).unwrap().mandatory);
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(text.contains(link) && text.contains("Astra"));
+            assert!(text.contains("5 折") && text.contains("50% off"));
+            if sub.is_some() {
+                assert!(text.contains("按量继续") && text.contains("pay-as-you-go"));
+                assert!(!text.contains("Share sds_"));
+            }
+        }
+    }
 }
 
 #[test]

@@ -19,7 +19,7 @@ import { shareDailyHref } from "@/lib/dashboard-nav";
 import { KeyConsent } from "./trial";
 import { allowsOffer, priceBadge, scopeTags, type DiscountDraft, type ScopeTag } from "./pricing";
 import { Discount, discountError } from "./settings-parts";
-import { keyExhaustedText } from "./spend-copy";
+import { keyExhaustedText, priceNote, stateText } from "./spend-copy";
 import {
   api,
   CopyValue,
@@ -56,20 +56,12 @@ const CENT = 86_400;
 const DAY = 86_400_000;
 const TONES: Record<KeyState, RentalTone> = {
   active: "ok",
+  price_blocked: "warn",
   paused: "idle",
   expired: "warn",
   exhausted: "warn",
   invalid: "danger",
 };
-function stateText(w: Words, state: KeyState) {
-  return {
-    active: w("可用", "Active"),
-    paused: w("已暂停", "Paused"),
-    expired: w("已过期", "Expired"),
-    exhausted: w("额度用尽", "Limit reached"),
-    invalid: w("已失效", "Invalid"),
-  }[state];
-}
 function periodText(w: Words, period: KeyRules["limitPeriod"]) {
   return { day: w("每天", "daily"), month: w("每月", "monthly"), total: w("累计", "in total") }[period];
 }
@@ -263,7 +255,7 @@ export function Keys({
   const { items = [], nowMs = Date.now() } = keys.data ?? {};
   // The key as it was when the editor opened. A later poll must not hand its
   // revision to values that were typed against the older one.
-  const [editing, edit] = React.useState<KeyInfo | "new">();
+  const [editing, edit] = React.useState<(KeyInfo & { focusPrice?: boolean }) | "new">();
   const [access, view] = React.useState<KeyAccess>();
   const editTarget = React.useMemo(
     () => new URLSearchParams(typeof window === "undefined" ? "" : window.location.search).get("edit") ?? "",
@@ -273,9 +265,13 @@ export function Keys({
   React.useEffect(() => {
     if (!editTarget || editHandled.current || !keys.data) return;
     editHandled.current = true;
-    replaceCurrentSearch((query) => query.delete("edit"));
+    const focusPrice = new URLSearchParams(window.location.search).get("focus") === "price";
+    replaceCurrentSearch((query) => {
+      query.delete("edit");
+      if (focusPrice) query.delete("focus");
+    });
     const target = items.find((k) => k.id === editTarget);
-    if (target) edit(target);
+    if (target) edit({ ...target, focusPrice });
   }, [editTarget, items, keys.data]);
   const done = (issued?: KeyAccess) => {
     edit(undefined);
@@ -348,6 +344,7 @@ export function Keys({
       {editing ? (
         <Editor
           saved={editing === "new" ? undefined : editing}
+          focusPrice={editing !== "new" && (editing.focusPrice || editing.state === "price_blocked")}
           catalog={catalog}
           close={() => edit(undefined)}
           done={done}
@@ -580,6 +577,7 @@ function Row({
   const spent = BigInt(k.spentUnits);
   const share = (units: bigint) => (limit ? Math.min(100, Number((units * 10000n) / limit) / 100) : 0);
   const used = share(spent);
+  const priceWarning = priceNote(w, k);
   const allowed = k.scope ? scopeTags(k.scope, catalog, k.maxCoefficientPpm) : [];
   // Even the smallest dispatch reserves $0.10.
   const remaining = limit === undefined ? 0n : limit - spent;
@@ -633,7 +631,10 @@ function Row({
             {w("全部，含自定义来源及未来新增", "All, including custom and future sources")}
           </span>
         )}
-        {k.maxCoefficientPpm != null ? (
+        {priceWarning && (
+          <p className="min-w-0 basis-full text-xs leading-5 text-amber-800 tabular-nums [overflow-wrap:anywhere]">{priceWarning}</p>
+        )}
+        {k.maxCoefficientPpm != null && (k.state !== "price_blocked" || k.blockedModels?.length) ? (
           <span className={"basis-full tabular-nums " + muted}>
             {capText(k.maxCoefficientPpm, w)}
           </span>
@@ -690,8 +691,8 @@ function Row({
         ) : (
           <span className="max-md:hidden" />
         )}
-        <Button size="sm" className="h-9 w-full" variant="outline" onPress={edit}>
-          {w("管理", "Manage")}
+        <Button size="sm" className="h-9 w-full min-w-0 px-1" variant="outline" onPress={edit}>
+          {k.state === "price_blocked" ? w("提高上限", "Raise cap") : w("管理", "Manage")}
         </Button>
         <Button size="sm" className="h-9 w-full" variant="ghost" onPress={usage}>
           {w("用量", "Usage")}
@@ -826,6 +827,7 @@ const cents = (units: string | null) =>
 
 function Editor({
   saved,
+  focusPrice,
   offer,
   changed,
   catalog,
@@ -835,6 +837,7 @@ function Editor({
   catalog: Catalog;
   close: () => void;
   done: (issued?: KeyAccess) => void;
+  focusPrice?: boolean;
 } & ({ saved?: KeyInfo; offer?: never; changed?: never } | { saved?: never; offer: Model; changed: boolean })) {
   const w = useWords();
   const { run, busy, error } = useAction();
@@ -1109,6 +1112,7 @@ function Editor({
       <DetailRows>
         <DetailDisclosure
           icon={SlidersHorizontal}
+          initiallyOpen={focusPrice}
           title={w("更多限制", "More limits")}
           hint={
             badCap || badDay ? (
@@ -1136,7 +1140,12 @@ function Editor({
               <div>
                 <label className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-slate-700">{w("最高价格", "Price cap")}</span>
-                  <Discount optional label={w("最高价格", "Price cap")} value={cap} set={setCap} base={capBase} />
+                  <Discount optional autoFocus={focusPrice} label={w("最高价格", "Price cap")} value={cap} set={setCap} base={capBase} />
+                  {saved?.lowestCoefficientPpm != null && (
+                    <span className="text-xs text-amber-800">
+                      {w("现在最低 ", "Lowest now ")}{priceBadge(saved.lowestCoefficientPpm, w)}
+                    </span>
+                  )}
                 </label>
                 <p className={"mt-1.5 " + muted}>
                   {w("留空不限价。高于这个价格的供应商不会被使用。", "Leave blank for no cap. Suppliers above this price won’t be used.")}

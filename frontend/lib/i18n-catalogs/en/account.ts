@@ -302,6 +302,8 @@ export default {
  "notificationCenter.kind.token_balance_out": "Token Market requests stopped: balance used up",
  "notificationCenter.kind.token_key_limit_low": "API key limit is almost reached",
  "notificationCenter.kind.token_key_limit_used": "API key limit is reached",
+ "notificationCenter.kind.token_price_blocked": "Token Market price exceeds your cap",
+ "notificationCenter.kind.token_price_up": "You paid a higher Token Market price",
  "notificationCenter.kind.token_listing_resumed": "Share is taking Token Market orders again",
  "notificationCenter.kind.token_listing_stopped": "Share stopped taking Token Market orders",
  "notificationCenter.kind.token_source_declined": "Custom source review declined",

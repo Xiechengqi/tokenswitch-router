@@ -302,6 +302,8 @@ export default {
  "notificationCenter.kind.token_balance_out": "余额不足，Token 请求已停止",
  "notificationCenter.kind.token_key_limit_low": "API Key 额度快用完",
  "notificationCenter.kind.token_key_limit_used": "API Key 额度已用完",
+ "notificationCenter.kind.token_price_blocked": "Token 市场价格超过上限",
+ "notificationCenter.kind.token_price_up": "Token 市场实付价格上涨",
  "notificationCenter.kind.token_listing_resumed": "Share 已恢复接单",
  "notificationCenter.kind.token_listing_stopped": "Share 已停止接单",
  "notificationCenter.kind.token_source_declined": "自定义来源核验未通过",

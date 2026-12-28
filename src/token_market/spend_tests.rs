@@ -34,6 +34,16 @@ fn memory(cents: i64) -> Connection {
     c
 }
 
+fn scan_tx(c: &Connection, cursor: i64, rejected: Vec<(String, String)>, now: i64) -> Result<i64> {
+    spend::scan_tx(
+        c,
+        cursor,
+        rejected.into_iter().map(|(b, k)| (b, k, None)).collect(),
+        now,
+        |_| panic!("no price rejections"),
+    )
+}
+
 fn daily(c: &Connection, audience: &str, subject: &str, day: i64, gross: i64) {
     c.execute(
         "INSERT INTO token_market_daily(audience,subject,share_id,model,start_day,settlement_day,requests,successes,shortfalls,cancelled,dropped,cache_reads,inputs,shortfall_units,gross,fee,pending,disputed,credited)
@@ -63,12 +73,21 @@ fn count(c: &Connection, kind: &str) -> i64 {
     .unwrap()
 }
 
-fn settled_order(c: &Connection, id: &str, key_id: &str, seq: i64) {
+fn payment(
+    c: &Connection,
+    key_id: &str,
+    model: &str,
+    seq: i64,
+    supplier: &str,
+    price: i64,
+    paid: i64,
+) {
+    let id = format!("paid-{seq}");
     let hold = wallet::reserve_wallet_tx(
         c,
         "b",
         "token_order",
-        id,
+        &id,
         "generation",
         billing::MINIMUM,
         None,
@@ -77,9 +96,9 @@ fn settled_order(c: &Connection, id: &str, key_id: &str, seq: i64) {
     .unwrap();
     c.execute(
         "INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
-         status,seller,input_estimate,input_cap,output_cap,reserve_units,settlement_seq,settled_ms,paid_units,due_units,unlock_ms,payout)
-         VALUES(?1,'b',?2,?1,'req','m','{}',?3,1,10,'success','s',0,1,1,864000,?4,2,10,10,3,'credited')",
-        params![id, key_id, hold, seq],
+         status,seller,input_estimate,input_cap,output_cap,reserve_units,settlement_seq,settled_ms,paid_units,due_units,unlock_ms,payout,supplier)
+         VALUES(?1,'b',?2,?1,'req',?5,json_object('coefficientPpm',?6),?3,?7-1,?7+10,'success','s',0,1,1,864000,?4,?7,?8,?8,?7+1,'credited',?9)",
+        params![id, key_id, hold, seq,model,price,T+seq,paid,supplier],
     )
     .unwrap();
 }
@@ -163,10 +182,10 @@ fn notice_sequences_dedupe_and_reopen_after_real_recovery() {
     key(&c, "k", units(10), "total");
     daily(&c, "key", "k", today, units(8));
     let rejected = vec![("b".into(), "k".into())];
-    assert_eq!(spend::scan_tx(&c, 0, rejected.clone(), T).unwrap(), 0);
+    assert_eq!(scan_tx(&c, 0, rejected.clone(), T).unwrap(), 0);
     assert_eq!(count(&c, "token_balance_out"), 1);
     assert_eq!(count(&c, "token_key_limit_low"), 0); // wallet out suppresses key notices
-    assert_eq!(spend::scan_tx(&c, 0, rejected, T).unwrap(), 0);
+    assert_eq!(scan_tx(&c, 0, rejected, T).unwrap(), 0);
     assert_eq!(count(&c, "token_balance_out"), 1);
 
     wallet::credit_verified_topup_tx(
@@ -179,13 +198,13 @@ fn notice_sequences_dedupe_and_reopen_after_real_recovery() {
     )
     .unwrap();
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "k".into())], T + DAY).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "k".into())], T + DAY).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_key_limit_low"), 1);
     daily(&c, "key", "k", today + 1, units(2));
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "k".into())], T + DAY).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "k".into())], T + DAY).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_key_limit_used"), 1);
@@ -197,7 +216,7 @@ fn recovery_reopens_notices_and_limit_increase_retires_key_state() {
     let today = T / DAY;
     daily(&c, "buyer", "b", today, units(1));
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_out"), 1);
@@ -205,14 +224,14 @@ fn recovery_reopens_notices_and_limit_increase_retires_key_state() {
         .unwrap();
     daily(&c, "buyer", "b", today + 1, units(10));
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T + DAY).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T + DAY).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_low"), 1);
 
     key(&c, "k", units(10), "total");
     daily(&c, "key", "k", today, units(8));
-    spend::scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
+    scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
     assert_eq!(count(&c, "token_key_limit_low"), 1);
     c.execute(
         "UPDATE token_market_keys SET limit_units=?1 WHERE id='k'",
@@ -283,7 +302,7 @@ fn key_crossing_low_in_one_step_sends_only_used() {
     let today = T / DAY;
     key(&c, "k", units(10), "total");
     daily(&c, "key", "k", today, units(10));
-    spend::scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
+    scan_tx(&c, 0, vec![("b".into(), "k".into())], T).unwrap();
     assert_eq!(count(&c, "token_key_limit_low"), 0);
     assert_eq!(count(&c, "token_key_limit_used"), 1);
 }
@@ -303,7 +322,7 @@ fn hold_release_alone_does_not_reopen_balance_notices() {
     )
     .unwrap();
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_out"), 1);
@@ -320,7 +339,7 @@ fn hold_release_alone_does_not_reopen_balance_notices() {
     )
     .unwrap();
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T + DAY).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T + DAY).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_out"), 1);
@@ -330,7 +349,7 @@ fn hold_release_alone_does_not_reopen_balance_notices() {
 fn same_day_income_does_not_repeat_a_balance_notice() {
     let c = memory(5);
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_out"), 1);
@@ -344,7 +363,7 @@ fn same_day_income_does_not_repeat_a_balance_notice() {
     )
     .unwrap();
     assert_eq!(
-        spend::scan_tx(&c, 0, vec![("b".into(), "web".into())], T + 3_600_000).unwrap(),
+        scan_tx(&c, 0, vec![("b".into(), "web".into())], T + 3_600_000).unwrap(),
         0
     );
     assert_eq!(count(&c, "token_balance_out"), 1);
@@ -358,9 +377,9 @@ fn settlements_at_or_before_the_cursor_are_not_checked() {
     key(&c, "after", units(10), "total");
     daily(&c, "key", "before", today, units(8));
     daily(&c, "key", "after", today, units(8));
-    settled_order(&c, "order-before", "before", 1);
-    settled_order(&c, "order-after", "after", 2);
-    assert_eq!(spend::scan_tx(&c, 1, vec![], T).unwrap(), 2);
+    payment(&c, "before", "m", 1, "codex", 100_000, 10);
+    payment(&c, "after", "m", 2, "codex", 100_000, 10);
+    assert_eq!(scan_tx(&c, 1, vec![], T).unwrap(), 2);
     let noticed: Vec<String> = c
         .prepare(
             "SELECT object_id FROM market_notification_outbox
@@ -372,4 +391,211 @@ fn settlements_at_or_before_the_cursor_are_not_checked() {
         .collect::<crate::db::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(noticed, vec!["after"]);
+}
+
+fn prices(entries: &[(&str, &str, i64, bool)]) -> supply::PriceBook {
+    let mut book = supply::PriceBook::new();
+    for &(model, supplier, ppm, ready) in entries {
+        book.entry(model.into())
+            .or_default()
+            .insert(supplier.into(), supply::Price { ppm, ready });
+    }
+    book
+}
+
+#[test]
+fn key_prices_respect_scope_transient_supply_and_higher_priority_states() {
+    let c = memory(1_000);
+    key(&c, "k", units(5), "day");
+    c.execute(
+        "UPDATE token_market_keys SET max_coefficient_ppm=100000",
+        [],
+    )
+    .unwrap();
+    let row = |book: &supply::PriceBook| keys::rows(&c, "b", T + 20, book).unwrap().remove(0);
+    let book = prices(&[("m", "fast", 500000, true), ("m", "cheap", 100000, false)]);
+    assert_eq!(row(&book)["state"], "active");
+    c.execute(
+        "UPDATE token_market_keys SET scope_json=json_object('fast',null)",
+        [],
+    )
+    .unwrap();
+    let full = row(&book);
+    assert_eq!(full["state"], "price_blocked");
+    assert_eq!(full["lowestCoefficientPpm"], 500000);
+    let all = prices(&[
+        ("m", "fast", 500000, true),
+        ("n", "fast", 300000, true),
+        ("p", "fast", 400000, true),
+        ("never", "fast", 500000, true),
+        ("ok", "fast", 100000, true),
+    ]);
+    for (i, m) in ["m", "n", "p"].into_iter().enumerate() {
+        payment(&c, "k", m, i as i64 + 1, "fast", 100000, CENT);
+    }
+    let partial = row(&all);
+    assert_eq!(partial["state"], "price_blocked");
+    assert_eq!(partial["lowestCoefficientPpm"], 300000);
+    payment(&c, "k", "ok", 4, "fast", 100000, CENT);
+    let partial = row(&all);
+    assert_eq!(partial["state"], "active");
+    assert_eq!(
+        partial["blockedModels"],
+        json!([{"model":"p","lowestCoefficientPpm":400000},
+        {"model":"n","lowestCoefficientPpm":300000}])
+    );
+    assert_eq!(partial["moreBlockedModels"], 1);
+    assert_eq!(
+        keys::rows(&c, "b", T + 8 * DAY, &all).unwrap()[0]["blockedModels"],
+        json!([])
+    );
+    assert_eq!(
+        row(&prices(&[("m", "fast", 100000, true)]))["state"],
+        "active"
+    );
+    daily(&c, "key", "k", T / DAY, units(5));
+    assert_eq!(row(&book)["state"], "exhausted");
+    c.execute("UPDATE token_market_keys SET paused=1", [])
+        .unwrap();
+    assert_eq!(row(&book)["state"], "paused");
+    c.execute("UPDATE token_market_keys SET expires_ms=?1", params![T])
+        .unwrap();
+    assert_eq!(row(&book)["state"], "expired");
+}
+
+fn price_payload(c: &Connection) -> Value {
+    let raw: String = c
+        .query_row(
+            "SELECT payload_json FROM market_notification_outbox
+        WHERE object_kind='token_price' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    decode(&raw).unwrap()
+}
+
+#[test]
+fn price_refusals_require_recent_use_and_all_used_models_above_the_cap() {
+    let c = memory(10_000);
+    key(&c, "k", units(5), "total");
+    c.execute(
+        "UPDATE token_market_keys SET max_coefficient_ppm=100000",
+        [],
+    )
+    .unwrap();
+    let rejected = spend::Rejections::default();
+    rejected.record_price("b", "k", "m", 100000);
+    spend::scan_tx(&c, 0, rejected.drain(), T, |_| panic!("no history")).unwrap();
+    payment(&c, "k", "m", 1, "a", 100000, CENT);
+    payment(&c, "k", "n", 2, "a", 100000, CENT);
+    scan_tx(&c, 0, vec![], T + 3).unwrap();
+    assert_eq!(count(&c, "token_price_blocked"), 0);
+    let scan = |other, now| {
+        rejected.record_price("b", "k", "m", 100000);
+        spend::scan_tx(&c, 2, rejected.drain(), now, |models| {
+            assert_eq!(models.len(), 2);
+            Ok(prices(&[("m", "a", 500000, true), ("n", "a", other, true)]))
+        })
+        .unwrap();
+    };
+    scan(100000, T + 4);
+    assert_eq!(count(&c, "token_price_blocked"), 0);
+    scan(300000, T + 5);
+    scan(300000, T + DAY + 6);
+    assert_eq!(count(&c, "token_price_blocked"), 1);
+    let payload = price_payload(&c);
+    assert_eq!(payload["items"].as_array().unwrap().len(), 2);
+    let copy = price_notices::copy("token_price_blocked", &payload).unwrap();
+    assert!(copy.zh.contains("上限 1 折") && copy.en.contains("50% off"));
+    // Withdrawn before it was sent: the next refusal says it again.
+    c.execute(
+        "UPDATE market_notification_outbox SET delivered_channels='superseded'",
+        [],
+    )
+    .unwrap();
+    scan(300000, T + 6);
+    assert_eq!(count(&c, "token_price_blocked"), 2);
+    // Back over the cap more than a week after the last notice.
+    let later = T + 8 * DAY;
+    payment(&c, "k", "m", 8 * DAY - 2, "a", 100000, CENT);
+    payment(&c, "k", "n", 8 * DAY - 1, "a", 100000, CENT);
+    scan(300000, later);
+    assert_eq!(count(&c, "token_price_blocked"), 3);
+    c.execute(
+        "UPDATE token_market_keys SET max_coefficient_ppm=500000",
+        [],
+    )
+    .unwrap();
+    assert!(!price_notices::current_tx(&c, "b", &payload, T + 7).unwrap());
+}
+
+#[test]
+fn price_increase_threshold_and_charge_confirmation_include_supplier_fallback() {
+    for (price, up) in [(119000, false), (120000, false), (121000, true)] {
+        assert_eq!(price_notices::raised(price, 100000), up);
+    }
+    let c = memory(10_000);
+    key(&c, "k", units(5), "total");
+    c.execute(
+        "INSERT INTO token_market_products VALUES('m','m',1,json_object('a',100000,'b',500000),1)",
+        [],
+    )
+    .unwrap();
+    payment(&c, "k", "m", 1, "a", 100000, units(1));
+    payment(&c, "k", "m", 2, "b", 500000, CENT);
+    payment(&c, "k", "m", 3, "b", 500000, CENT);
+    let cursor = scan_tx(&c, 1, vec![], T + 4).unwrap();
+    assert_eq!(count(&c, "token_price_up"), 0);
+    payment(&c, "k", "m", 4, "b", 500000, CENT);
+    scan_tx(&c, cursor, vec![], T + 5).unwrap();
+    let p = price_payload(&c);
+    let copy = price_notices::copy("token_price_up", &p).unwrap();
+    assert!(copy.zh.contains("1 折") && copy.zh.contains("5 折") && copy.zh.contains("$5"));
+    assert!(copy.en.contains("90% off") && copy.en.contains("50% off"));
+    let current = || price_notices::current_tx(&c, "b", &p, T + 6).unwrap();
+    assert!(current());
+    c.execute("UPDATE token_market_keys SET paused=1", [])
+        .unwrap();
+    assert!(!current());
+    c.execute("UPDATE token_market_keys SET paused=0", [])
+        .unwrap();
+    c.execute(
+        "UPDATE token_market_products SET sources_json=json_object('a',100000,'b',100000)",
+        [],
+    )
+    .unwrap();
+    assert!(!current());
+    let mut rows = vec![json!({"model":"m"}), json!({"model":"n"})];
+    price_notices::annotate(&c, "b", T + 6, &mut rows).unwrap();
+    assert_eq!(
+        rows[0]["priceChange"],
+        json!({"fromPpm":100000,"toPpm":500000,"sinceMs":T+2})
+    );
+    assert!(rows[1].get("priceChange").is_none());
+}
+
+#[test]
+fn paid_mode_merges_keys_and_models_and_only_a_new_high_after_24_hours_reopens_it() {
+    let c = memory(10_000);
+    for k in ["k", "other"] {
+        key(&c, k, units(100), "total");
+    }
+    payment(&c, "k", "m", 1, "a", 100000, units(1));
+    payment(&c, "other", "m", 2, "a", 200000, CENT);
+    payment(&c, "other", "n", 3, "a", 100000, units(1));
+    payment(&c, "k", "m", 4, "a", 500000, billing::MINIMUM);
+    payment(&c, "other", "n", 5, "a", 500000, billing::MINIMUM);
+    scan_tx(&c, 3, vec![], T + 5).unwrap();
+    let p = price_payload(&c);
+    assert_eq!(p["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p["items"][0]["previous"], 100000);
+    scan_tx(&c, 0, vec![], T + DAY + 6).unwrap();
+    assert_eq!(count(&c, "token_price_up"), 1);
+    payment(&c, "k", "m", 6, "a", 700000, billing::MINIMUM);
+    scan_tx(&c, 5, vec![], T + DAY + 4).unwrap();
+    assert_eq!(count(&c, "token_price_up"), 1);
+    payment(&c, "k", "m", 7, "a", 700000, CENT);
+    scan_tx(&c, 6, vec![], T + DAY + 5).unwrap();
+    assert_eq!(count(&c, "token_price_up"), 2);
 }

@@ -5327,7 +5327,7 @@ async fn check_model_block(
     Ok(())
 }
 
-fn chinese(language: Option<&HeaderValue>) -> bool {
+pub(crate) fn chinese(language: Option<&HeaderValue>) -> bool {
     language
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.get(..2))

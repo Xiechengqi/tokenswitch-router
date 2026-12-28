@@ -152,7 +152,7 @@ export type Spend = {
   perDayUnits: string;
   hoursLeft: number | null;
 };
-export type KeyState = "active" | "paused" | "expired" | "exhausted" | "invalid";
+export type KeyState = "active" | "price_blocked" | "paused" | "expired" | "exhausted" | "invalid";
 /** Suppliers a key may buy from, each with its models. `null` in place of a
  * list allows everything there, including what is added later. */
 export type KeyScope = Record<string, string[] | null>;
@@ -171,6 +171,9 @@ export type KeyInfo = Omit<KeyRules, "limitUnits"> & {
   createdMs: number;
   lastUsedMs?: number | null;
   state: KeyState;
+  lowestCoefficientPpm?: number;
+  blockedModels?: { model: string; lowestCoefficientPpm: number }[];
+  moreBlockedModels?: number;
   paused: boolean;
   revision: number;
   limitUnits: string | null;
@@ -181,6 +184,7 @@ export type KeyInfo = Omit<KeyRules, "limitUnits"> & {
   resetsMs: number | null;
 };
 export type Summary = {
+  priceChange?: { fromPpm: number; toPpm: number; sinceMs: number };
   shareId?: string;
   model: string;
   requests: number;

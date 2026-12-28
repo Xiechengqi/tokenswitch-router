@@ -422,8 +422,38 @@ impl Snapshot {
 }
 
 #[derive(Default)]
+pub(super) struct Price {
+    pub ppm: i64,
+    pub ready: bool,
+}
+
+/// Pool capacity and circuit state are shared by every key. Keep temporarily
+/// busy offers so they never turn an affordable model into a cap warning.
+pub(super) type PriceBook = BTreeMap<String, BTreeMap<String, Price>>;
+
+pub(super) fn price_book(
+    c: &Connection,
+    store: &AppStore,
+    network: &Snapshot,
+    now: i64,
+    include: impl Fn(&str) -> bool,
+) -> Result<PriceBook> {
+    let items = crate::store::matching_shares(c, None, Some(&store.market_email))?;
+    let mut book = PriceBook::new();
+    for p in products(c)?
+        .into_iter()
+        .filter(|p| p.enabled && include(&p.model))
+    {
+        let view = evaluate(c, store, network, &items, &p, now, View::Prices)?;
+        book.insert(p.model, view.prices);
+    }
+    Ok(book)
+}
+
+#[derive(Default)]
 pub(super) struct Projection {
     pub offers: Vec<Offer>,
+    pub prices: BTreeMap<String, Price>,
     pub samples: Vec<(String, &'static str)>,
     /// Listed Shares that cannot take this request at all.
     pub excluded: Vec<Candidate>,
@@ -445,6 +475,7 @@ fn pool_limit(n: i64) -> i64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
     Catalog,
+    Prices,
     Sample,
     Manage,
     Dispatch,
@@ -581,7 +612,19 @@ pub(super) fn evaluate(
     let open = network.open(c, store)?
         && (p.enabled || network.preview)
         && terms(c, store, p, now).is_ok();
-    for (installation, s) in items {
+    // Keys can use any enabled protocol. Batch their offers and load
+    // circuits once per model, regardless of the number of keys or sources.
+    let variants;
+    let protocols = if view == View::Prices {
+        variants = p.variants().collect::<Vec<_>>();
+        variants.as_slice()
+    } else {
+        std::slice::from_ref(p)
+    };
+    for (p, (installation, s)) in protocols
+        .iter()
+        .flat_map(|p| items.iter().map(move |item| (p, item)))
+    {
         let id = &s.share_id;
         let grant = s.user_grants.get(market);
         let active = grant.filter(|g| g.active);
@@ -962,6 +1005,14 @@ pub(super) fn evaluate(
             pools.insert(&offer.pool);
             "ready"
         };
+        if view == View::Prices && !load.blocked && load.until < i64::MAX {
+            let price = out
+                .prices
+                .entry(offer.binding.supplier().into())
+                .or_default();
+            price.ppm = offer.coefficient_ppm;
+            price.ready |= reason == "ready";
+        }
         if view == View::Sample {
             // Open for one trial order. That is not yet a recovery.
             let trial = load.refused && reason == "ready";

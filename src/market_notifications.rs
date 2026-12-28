@@ -537,6 +537,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_en: "API key limit is reached",
         subject_zh: "API Key 额度已用完",
     },
+    NotificationKind {
+        kind: "token_price_blocked",
+        mandatory: false,
+        subject_en: "Token Market price exceeds your cap",
+        subject_zh: "Token 市场价格超过上限",
+    },
+    NotificationKind {
+        kind: "token_price_up",
+        mandatory: false,
+        subject_en: "You paid a higher Token Market price",
+        subject_zh: "Token 市场实付价格上涨",
+    },
 ];
 
 pub(crate) fn kind(kind: &str) -> Option<&'static NotificationKind> {
@@ -704,6 +716,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT id, audience, event_kind, object_kind, object_id, payload_json, mandatory,
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
+               AND (object_kind!='token_price' OR delivered_channels IS NOT 'superseded')
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
              ORDER BY created_at DESC, id DESC LIMIT 51",
         )
@@ -739,7 +752,8 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
     let unread: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM market_notification_outbox
-             WHERE recipient_user_id = ?1 AND read_at IS NULL",
+             WHERE recipient_user_id = ?1 AND read_at IS NULL
+               AND (object_kind!='token_price' OR delivered_channels IS NOT 'superseded')",
             params![user_id],
             |row| row.get(0),
         )
@@ -1378,6 +1392,9 @@ pub(crate) struct LocalizedCopy {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "token_price_blocked" | "token_price_up" => {
+            crate::token_market::price_notices::copy(event, p)
+        }
         "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),

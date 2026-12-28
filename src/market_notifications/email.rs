@@ -243,11 +243,23 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("returnTo", "/token-market/?view=keys");
         return Some(url.to_string());
     }
-    if item.event_kind.starts_with("token_key_limit_") {
+    let price = item.event_kind.starts_with("token_price_");
+    if price && let Some(sub) = field(&item.payload, "subscriptionId") {
+        url.set_path("/share-market/");
+        url.query_pairs_mut()
+            .append_pair("view", "mine")
+            .append_pair("daily", sub)
+            .append_pair("adjust", "overflow");
+        return Some(url.to_string());
+    }
+    if price || item.event_kind.starts_with("token_key_limit_") {
         url.set_path("/token-market/");
         url.query_pairs_mut().append_pair("view", "keys");
         if let Some(id) = field(&item.payload, "keyId") {
             url.query_pairs_mut().append_pair("edit", id);
+            if price {
+                url.query_pairs_mut().append_pair("focus", "price");
+            }
         }
         return Some(url.to_string());
     }
@@ -666,7 +678,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "share_daily_changed"
+        "token_price_blocked"
+        | "token_price_up"
+        | "share_daily_changed"
         | "share_daily_listing_idle"
         | "share_daily_down"
         | "share_daily_back"
@@ -1148,6 +1162,12 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         || item.event_kind.starts_with("token_source_")
     {
         "View listings"
+    } else if item.event_kind.starts_with("token_price_") {
+        if p["subscriptionId"].is_string() {
+            "Review pay-as-you-go"
+        } else {
+            "Review price cap"
+        }
     } else if item.event_kind.starts_with("token_key_limit_") {
         "Review key"
     } else if item.event_kind.starts_with("token_balance_") {

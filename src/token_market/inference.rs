@@ -522,6 +522,21 @@ async fn execute(
     let request = endpoint.parse(&raw)?;
     let api = request.api;
     let model = request.model.clone();
+    let request_error = |error| {
+        if let AppError::Coded {
+            code: "token_market_price_limit",
+            ref details,
+            ..
+        } = error
+            && let Some(cap) = details["maxCoefficientPpm"].as_i64()
+        {
+            state
+                .store
+                .token_market_rejections
+                .record_price(&b.uid, &b.key, &model, cap);
+        }
+        spend::request_error(state, h, &b.key, &model, error)
+    };
     let mut session = None;
     for name in [
         "session_id",
@@ -807,7 +822,7 @@ async fn execute(
         }
         break match result {
             Ok(response) => response,
-            Err(error) => return Err(spend::request_error(state, error)),
+            Err(error) => return Err(request_error(error)),
         };
     };
     let (a, secret, scope) = match admitted {
@@ -844,9 +859,10 @@ async fn execute(
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
     let preview = b.session.is_some();
-    let mut response = forward(state, b, peer, a, secret, plan)
+    let mut response = forward(state, &b, peer, a, secret, plan)
         .await
         .unwrap_or_else(|error| {
+            let error = request_error(error);
             if preview {
                 return error.into_response();
             }
@@ -892,7 +908,7 @@ struct Generation {
 
 async fn forward(
     state: &ServerState,
-    b: Buyer,
+    b: &Buyer,
     peer: SocketAddr,
     mut a: Attempt,
     secret: String,
@@ -1102,7 +1118,7 @@ async fn forward(
                             // A replacement is a new dispatch. Both the original and
                             // current permissions must cover it, even after an edit.
                             let retry_tx = || {
-                                verify(c, &b, ts)?;
+                                verify(c, b, ts)?;
                                 billing::require_buyer_tx(c, &b.uid)?;
                                 let mut p = supply::products(c)?
                                     .into_iter()
@@ -1181,7 +1197,7 @@ async fn forward(
                         };
                         record(
                             state,
-                            &b,
+                            b,
                             &input,
                             trace,
                             position,
@@ -1983,6 +1999,29 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&state.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn price_limit_names_the_model_and_the_current_discount() {
+        let state = market_state();
+        for (language, cap, low) in [("zh-CN,en", "1 折", "5 折"), ("en", "90% off", "50% off")] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_LANGUAGE, language.parse().unwrap());
+            let err = billing::require_price(Some(100_000), 500_000).unwrap_err();
+            let err = spend::request_error(&state, &h, "k", "Astra", err);
+            let response = inference_error(&state.config, "/v1/responses", err);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = payload(response).await;
+            let url = "http://router.test/token-market/?view=keys&edit=k&focus=price";
+            assert_eq!(body["code"], "token_market_price_limit");
+            assert_eq!(
+                body["details"],
+                json!({"maxCoefficientPpm":100000,"lowestCoefficientPpm":500000,"keysUrl":url})
+            );
+            for part in [cap, low, "Astra", url] {
+                assert!(body["message"].as_str().unwrap().contains(part));
+            }
+        }
     }
 
     #[tokio::test]
