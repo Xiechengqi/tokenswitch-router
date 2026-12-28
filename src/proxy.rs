@@ -1,6 +1,7 @@
 use crate::token_market::usage_check;
 pub(crate) mod client_connection;
 mod overflow;
+mod refusals;
 mod responses_ws;
 pub(crate) mod share_queue;
 use crate::share_daily::concurrency::Grant as DailyGrant;
@@ -3118,7 +3119,13 @@ async fn user_model_proxy_handler_inner(
                             code,
                             message,
                             details,
-                        } => unified_api_error_response(status, code, &message, details),
+                        } => refusals::response(
+                            status.into_response(),
+                            app_type,
+                            code,
+                            message,
+                            details,
+                        ),
                         error => error.into_response(),
                     };
                 }
@@ -3147,7 +3154,10 @@ async fn user_model_proxy_handler_inner(
                         target_share_id = %resolution.target_share_id,
                         "unified API forwards model catalog to passthrough target"
                     );
-                    return forward_to_selected_share(state, peer, parts, body, &resolution).await;
+                    let response =
+                        forward_to_selected_share(state.clone(), peer, parts, body, &resolution)
+                            .await;
+                    return Box::pin(refusals::finish(&state, peer, response)).await;
                 }
                 Ok(None) => {}
                 Err(error) => return error.into_response(),
@@ -3358,7 +3368,7 @@ async fn user_model_proxy_handler_inner(
                     code,
                     message,
                     details,
-                } => unified_api_error_response(status, code, &message, details),
+                } => refusals::response(status.into_response(), &app_type, code, message, details),
                 error => error.into_response(),
             };
         }
@@ -3369,7 +3379,15 @@ async fn user_model_proxy_handler_inner(
             details,
         }) => {
             record_rejection(status, code);
-            return unified_api_error_response(status, code, &message, details);
+            let response = refusals::target(
+                &parts,
+                status,
+                code,
+                &message,
+                details,
+                refusals::Cause::Access,
+            );
+            return Box::pin(refusals::finish(&state, peer, response)).await;
         }
         Err(error) => return error.into_response(),
     };
@@ -3397,7 +3415,7 @@ async fn user_model_proxy_handler_inner(
         &requested_model,
     )
     .await;
-    execution.response = Box::pin(overflow::finish(&state, peer, execution.response)).await;
+    execution.response = Box::pin(refusals::finish(&state, peer, execution.response)).await;
     if let Some(sequence) = observation_sequence {
         state.store.record_user_model_route_observation(
             &resolution,
@@ -3789,6 +3807,7 @@ async fn execute_resolved_model_route(
     // target. A hung primary still leaves the backups one full header wait.
     let mut failover_started: Option<Instant> = None;
     let mut trace = Vec::with_capacity(candidates.len());
+    let mut reasons = HashMap::new();
     let mut deferred = vec![false; candidates.len()];
     let mut probed = false;
     let mut last_response: Option<(Response, String, usize)> = None;
@@ -4010,6 +4029,7 @@ async fn execute_resolved_model_route(
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = duration_ms;
+        refusals::note(&mut reasons, target_share_id, &response);
         if response.extensions().get::<share_queue::Busy>().is_some() {
             // No seller attempt. A local wait cannot trip a breaker or turn a
             // different candidate's quota/outage refusal into a purchase.
@@ -4105,6 +4125,8 @@ async fn execute_resolved_model_route(
             last_response = Some((response, target_share_id.clone(), *priority));
             continue;
         }
+        let mut response = response;
+        refusals::summarize(&mut response, &trace, &reasons);
         return ResolvedModelRouteExecution {
             response,
             attempts: trace,
@@ -4153,6 +4175,7 @@ async fn execute_resolved_model_route(
                 binding,
             ))
             .await;
+            refusals::note(&mut reasons, id, &response);
             if response.extensions().get::<overflow::Pending>().is_some() {
                 pending = Some(response);
                 break;
@@ -4162,7 +4185,8 @@ async fn execute_resolved_model_route(
             }
         }
     }
-    let (response, target_share_id, position) = if let Some((response, target, position)) = busy {
+    let (mut response, target_share_id, position) = if let Some((response, target, position)) = busy
+    {
         (response, Some(target), Some(position))
     } else if let Some(response) = pending {
         (response, None, None)
@@ -4181,7 +4205,8 @@ async fn execute_resolved_model_route(
         .min_by_key(|(_, c)| c.remaining_secs)
     {
         let retry = cooldown.remaining_secs.max(1);
-        let mut response = unified_api_error_response(
+        let mut response = refusals::target(
+            &parts,
             StatusCode::SERVICE_UNAVAILABLE,
             "user_model_route_target_unavailable",
             &format!(
@@ -4196,6 +4221,7 @@ async fn execute_resolved_model_route(
                 "window": cooldown.window,
                 "retryAfterSeconds": retry,
             }),
+            refusals::Cause::Unavailable,
         );
         response
             .headers_mut()
@@ -4209,16 +4235,45 @@ async fn execute_resolved_model_route(
         )
     } else {
         (
-            unified_api_error_response(
+            refusals::target(
+                &parts,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "user_model_route_target_unavailable",
                 "configured target Share is offline or reconnecting",
                 serde_json::json!({ "targetShareId": resolution.target_share_id }),
+                if trace.first().is_some_and(|a| a.outcome == "offline") {
+                    refusals::Cause::Offline(false)
+                } else {
+                    refusals::Cause::Unavailable
+                },
             ),
             None,
             None,
         )
     };
+    if trace.len() > 1
+        && let Some(identity) = parts.extensions.get::<UnifiedIdentity>()
+    {
+        let local = if response.extensions().get::<share_queue::Busy>().is_some() {
+            Some(refusals::Cause::Busy)
+        } else if response
+            .extensions()
+            .get::<LocalRequestedModelBlocked>()
+            .is_some()
+        {
+            Some(refusals::Cause::Blocked)
+        } else {
+            None
+        };
+        if let Some(cause) = local {
+            let actor = &identity.actor;
+            let id = target_share_id
+                .as_deref()
+                .unwrap_or(&trace[0].target_share_id);
+            response = refusals::tag(response, &parts, (id, &actor.user_id, &actor.email), cause);
+        }
+    }
+    refusals::summarize(&mut response, &trace, &reasons);
     ResolvedModelRouteExecution {
         response,
         attempts: trace,
@@ -4672,50 +4727,28 @@ pub(crate) async fn model_route_not_configured(
     language: Option<&HeaderValue>,
 ) -> AppError {
     let mut details = serde_json::json!({ "appType": app_type });
-    let message = match requested_model {
-        Some(model) => {
-            details["requestedModel"] = serde_json::json!(model);
-            "no Share is configured for this app and model"
-        }
-        None => {
-            "no Share is configured for this app; add a model route in the TokenSwitch dashboard"
-        }
-    };
+    if let Some(model) = requested_model {
+        details["requestedModel"] = serde_json::json!(model);
+    }
+    let c = state.store.conn.lock().await;
     if let Some(agent) = agent {
         details["agentKey"] = serde_json::json!(agent.as_str());
-        match state
-            .store
-            .agent_layer_owns_app(user_id, agent, app_type)
-            .await
-        {
+        match crate::store::agent_layer_owns_app(&c, user_id, agent, app_type) {
             Ok(strict) => details["strict"] = serde_json::json!(strict),
             Err(error) => return error,
         }
     }
-    let count = state
-        .store
-        .eligible_model_route_share_count(user_id, email, app_type)
-        .await
+    let count = AppStore::eligible_model_route_share_count(&c, user_id, email, app_type)
         .unwrap_or_default();
-    let message = if count > 0 {
-        details["eligibleShares"] = serde_json::json!(count);
-        let url = format!("{}/gateway/", state.config.web_origin());
-        if chinese(language) {
-            format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则 {url}")
-        } else {
-            format!(
-                "No matching rule. Set up a gateway rule for your eligible Shares ({count}) at {url}"
-            )
-        }
-    } else {
-        message.into()
-    };
-    AppError::Coded {
-        status: StatusCode::NOT_FOUND,
-        code: "user_model_route_not_configured",
-        message,
+    refusals::no_route(
+        &state.config,
+        &c,
+        user_id,
+        app_type,
+        count,
+        language,
         details,
-    }
+    )
 }
 
 pub(crate) fn model_route_test_timeout() -> AppError {
@@ -5100,7 +5133,7 @@ pub async fn proxy_handler(
         return context.finish(responses_ws::upgrade(state, peer, req, false).await);
     }
     let response = proxy_handler_inner(state.clone(), peer, req).await;
-    context.finish(Box::pin(overflow::finish(&state, peer, response)).await)
+    context.finish(Box::pin(refusals::finish(&state, peer, response)).await)
 }
 
 /// A Token order already has a dispatch. It must never re-enter the WebSocket
@@ -5318,9 +5351,11 @@ async fn authenticate_share(
                 }
                 return Err(error.into_response());
             }
-            Err(simple_response(
-                StatusCode::FORBIDDEN,
-                "share-not-authorized-for-user",
+            Err(refusals::tag(
+                simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user"),
+                parts,
+                (share_id, &principal.user_id, &principal.email),
+                refusals::Cause::Access,
             ))
         }
         Err(AppError::Unauthorized(_)) if verified.is_some() => {
@@ -5683,7 +5718,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         (RouteLookup::Unknown, None) => {
             warn!(method = %method, host = %host, path = %path_and_query, client_ip = %user_ip,
                 "proxy request rejected: unregistered subdomain");
-            return simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
+            let response = simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
+            return refusals::unknown(&state.config, &parts, response);
         }
     };
     if route.is_client_web() && alias.is_none() {
@@ -6407,7 +6443,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             Ok(raw) => raw,
             Err(error) => return body_context.error_response(&error, false),
         };
-        return overflow::defer(grant.clone(), &parts, raw);
+        return overflow::defer(grant.clone(), &parts, raw, route.share_id().unwrap());
     }
     if route.is_share()
         && method == axum::http::Method::POST
@@ -6456,7 +6492,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 route_inflight_guard,
                 prepared,
                 exposure,
-                api_user_email,
+                api_user_email.clone(),
                 history_scope,
                 user_ip,
                 user_country.to_string(),
@@ -6468,9 +6504,15 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             if let Some(grant) = continuation
                 && overflow::refused(response.status(), response.headers())
             {
-                return overflow::defer(grant, &parts, Bytes::new());
+                return overflow::defer(grant, &parts, Bytes::new(), route.share_id().unwrap());
             }
-            return response;
+            return refusals::client(
+                response,
+                &parts,
+                route.share_id(),
+                api_user_id.as_deref(),
+                api_user_email.as_deref(),
+            );
         }
         body = Body::from(body_bytes);
     }
@@ -6615,6 +6657,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             &route,
             admission_request_id.as_deref().unwrap(),
             &app,
+            api_user_id.as_deref().unwrap(),
             email,
             grant,
             &parts,
@@ -7252,13 +7295,25 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 .await;
                 return tunnel_failure(response, &state.proxy.request_body_budget);
             }
-            return tunnel_failure(
-                simple_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "share-tunnel-connection-lost",
-                ),
-                &state.proxy.request_body_budget,
+            let mut response = simple_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "share-tunnel-connection-lost",
             );
+            if parts.extensions.get::<responses_ws::Turn>().is_some()
+                && let (Some(id), Some(buyer), Some(email)) = (
+                    route.share_id(),
+                    api_user_id.as_deref(),
+                    api_user_email.as_deref(),
+                )
+            {
+                response = refusals::tag(
+                    response,
+                    &parts,
+                    (id, buyer, email),
+                    refusals::Cause::Offline(false),
+                );
+            }
+            return tunnel_failure(response, &state.proxy.request_body_budget);
         }
     };
 
@@ -7282,7 +7337,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         if let Some(guard) = &mut recent_traffic_guard {
             guard.set_status(upstream_status);
         }
-        return overflow::defer(grant, &parts, raw);
+        return overflow::defer(grant, &parts, raw, route.share_id().unwrap());
     }
     let limit = response_headers
         .remove(crate::route_breaker::claude::HEADER)
@@ -7582,7 +7637,17 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
             .extensions_mut()
             .insert(crate::token_market::FromClient);
     }
-    debug_capture.response(response)
+    let response = debug_capture.response(response);
+    if request_source == "user" && overflow::refused(upstream_status, &response_headers) {
+        return refusals::client(
+            response,
+            &parts,
+            route.share_id(),
+            api_user_id.as_deref(),
+            api_user_email.as_deref(),
+        );
+    }
+    response
 }
 
 #[derive(Debug, Clone)]
@@ -12527,7 +12592,10 @@ pub(crate) mod tests {
             let body = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .expect("read forwarded catalog response");
-            assert_eq!(&body[..], b"unregistered-subdomain");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["code"],
+                "share_address_unknown"
+            );
         }
 
         // Add one exact route and no single upstream speaks for this entry point
@@ -12642,9 +12710,10 @@ pub(crate) mod tests {
                 .expect("read catalog error");
             let payload: Value = serde_json::from_slice(&body).expect("parse catalog error");
             assert_eq!(payload["code"], "user_model_route_not_configured", "{path}");
+            assert!(payload["message"].as_str().unwrap().contains("没有可用"));
             assert_eq!(
-                payload["message"],
-                "no Share is configured for this app; add a model route in the TokenSwitch dashboard"
+                payload["details"]["url"],
+                format!("{}/share-market/", config.web_origin())
             );
             assert!(payload["details"].get("eligibleShares").is_none());
             assert_eq!(payload["details"]["appType"], app, "{path}");

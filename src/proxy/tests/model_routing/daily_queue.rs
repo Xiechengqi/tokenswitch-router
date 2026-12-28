@@ -198,3 +198,32 @@ async fn released_slot_rechecks_the_key_and_current_daily_quota() {
         tokio::time::resume();
     }
 }
+
+#[tokio::test]
+async fn busy_gateway_summary_preserves_the_queue_retry_advice() {
+    let (f, _running) = occupied(false).await;
+    let call = queued(&f, f.request()).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let r = call.await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+    let code = r.headers()["x-tokenswitch-error-code"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let v: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(v["error"]["code"], code);
+    assert_eq!(v["error"]["details"]["retryable"], true);
+    assert_eq!(
+        v["details"]["url"],
+        format!("{}/share-market/?view=mine", f.config.web_origin())
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queue-0 繁忙")
+    );
+}

@@ -1,0 +1,579 @@
+//! Buyer-facing Share errors. Keep the original responses through capture,
+//! failover and overflow. Only the final refusal gets a market link.
+use super::*;
+use axum::http::{Method, request::Parts};
+use serde_json::json;
+
+mod lookup;
+use lookup::Facts;
+
+const MARKET: &str = "/share-market/";
+const MINE: &str = "/share-market/?view=mine";
+const UNCONFIGURED: &str = "user_model_route_not_configured";
+
+#[derive(Default)]
+enum Refusal {
+    Ended(i64),
+    TrialEnded,
+    Mismatch(String),
+    Rented,
+    #[default]
+    NotPurchased,
+    Quota(Option<i64>),
+    Offline(bool),
+    Unknown,
+    NoRoute(usize),
+    Unavailable,
+}
+
+fn label(app: &str) -> &'static str {
+    match app {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        _ => "Codex",
+    }
+}
+
+fn encoded(id: &str) -> String {
+    url::form_urlencoded::byte_serialize(id.as_bytes()).collect()
+}
+
+#[derive(Clone, Copy)]
+enum Language {
+    English,
+    Chinese,
+    Both,
+}
+
+impl Language {
+    fn from(value: Option<&HeaderValue>) -> Self {
+        if chinese(value) {
+            Self::Chinese
+        } else if value
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.get(..2))
+            .is_some_and(|s| s.eq_ignore_ascii_case("en"))
+        {
+            Self::English
+        } else {
+            Self::Both
+        }
+    }
+
+    fn message(self, en: String, zh: String, url: &str) -> String {
+        match self {
+            Self::English => format!("{en} {url}"),
+            Self::Chinese => format!("{zh}：{url}"),
+            Self::Both => format!("{en} {zh}：{url}"),
+        }
+    }
+}
+
+impl Refusal {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Ended(_) => "share_subscription_ended",
+            Self::TrialEnded => "share_trial_ended",
+            Self::Mismatch(_) => "share_app_mismatch",
+            Self::Rented => "share_rented_out",
+            Self::NotPurchased => "share_not_purchased",
+            Self::Quota(_) => overflow::CODE,
+            Self::Offline(_) => overflow::OFFLINE,
+            Self::Unknown => "share_address_unknown",
+            Self::NoRoute(_) => UNCONFIGURED,
+            Self::Unavailable => "user_model_route_target_unavailable",
+        }
+    }
+
+    fn link(&self, id: &str, facts: &Facts) -> String {
+        match self {
+            Self::Ended(_) | Self::TrialEnded | Self::NotPurchased if facts.listed => {
+                format!("{MARKET}?focus={}", encoded(id))
+            }
+            Self::Mismatch(_) | Self::Unknown | Self::Unavailable => MINE.into(),
+            Self::Offline(true) | Self::Quota(_) => facts
+                .subscription
+                .as_deref()
+                .map_or_else(|| MINE.into(), |id| format!("{MINE}&daily={}", encoded(id))),
+            Self::NoRoute(count) if *count > 0 => "/gateway/".into(),
+            _ => MARKET.into(),
+        }
+    }
+
+    fn copy(&self, facts: &Facts, app: &str, now: i64) -> (String, String) {
+        let (en, zh) = facts
+            .name
+            .as_deref()
+            .map(|s| (s, s))
+            .unwrap_or(("This Share", "这份 Share"));
+        let app = if app.is_empty() { "" } else { label(app) };
+        match self {
+            Self::Ended(ms) => {
+                let date = DateTime::from_timestamp_millis(*ms).unwrap_or_default().format("%Y-%m-%d UTC").to_string();
+                (format!("Your subscription to {en} ended on {date}. Renew or choose another Share."),format!("{zh} 的订阅已于 {date} 结束。续订或换一份"))
+            }
+            Self::TrialEnded => (format!("Your trial of {en} has ended. Buy a subscription."),format!("{zh} 的试用已结束。购买")),
+            Self::Mismatch(supported) if app.is_empty() => (format!("{en} only supports the {supported} API, not this address. Check the setup instructions."),format!("{zh} 只支持 {supported} 接口，不支持这个请求地址。查看接入方法")),
+            Self::Mismatch(supported) => (format!("{en} only supports the {supported} API. This request uses {app}. Check the setup instructions."),format!("{zh} 只支持 {supported} 接口，这次请求用的是 {app} 接口。查看接入方法")),
+            Self::Rented => (format!("{en} is rented out exclusively. Choose another Share."),format!("{zh} 目前被整租，暂时不能使用。其他 Share")),
+            Self::NotPurchased if facts.listed => (format!("You don't have access to {en}. View and buy this Share."),format!("你没有 {zh} 的使用权。查看并购买")),
+            Self::NotPurchased => ("You don't have access to this Share. Browse Shares.".into(),"你没有这份 Share 的使用权。查看其他 Share".into()),
+            Self::Quota(reset) => {
+                let (mut en,mut zh) = if let Some(q) = facts.daily {
+                    (format!("You've used today's ${q} quota for {en}."),format!("{zh} 今天的 ${q} 额度已用完"))
+                } else {
+                    (format!("{en} has reached its quota."),format!("{zh} 的额度已用完"))
+                };
+                if let Some(at) = reset.and_then(DateTime::from_timestamp_millis) {
+                    let minutes = ((at.timestamp_millis()-now).max(0)+59_999)/60_000;
+                    let (hours,mins)=(minutes/60,minutes%60);
+                    let time=at.format("%H:%M UTC");
+                    en.push_str(&format!(" It resets at {time} (in {hours}h {mins}m)."));
+                    zh.push_str(&format!("，{time} 重置（还有 {hours} 小时 {mins} 分）"));
+                }
+                if facts.daily.is_some() {
+                    en.push_str(" Increase your quota now.");
+                    zh.push_str("。立即扩容");
+                } else {
+                    en.push_str(" View status.");
+                    zh.push_str("。查看状态");
+                }
+                (en,zh)
+            }
+            Self::Offline(refund) => {
+                let (en,zh) = if *refund {(" You'll be refunded by the minute during the outage.", "，断线期间按分钟退款")} else {("","")};
+                (format!("The seller's device is offline.{en} Choose another Share or check its status."), format!("卖家的设备断线了{zh}。换一份或查看状态"))
+            }
+            Self::Unknown => ("The address may be wrong or the seller may have deleted this Share. View your Shares.".into(),"这个地址没有对应的 Share，可能写错了，或卖家已删除。你的 Share".into()),
+            Self::NoRoute(0) => (format!("You have no available {app} Share. Buy one."),format!("你没有可用的 {app} Share。购买")),
+            Self::NoRoute(count) => (format!("No matching rule. Set up a gateway rule for your eligible Shares ({count}) at"),format!("没有匹配的规则。你有 {count} 份可用的 Share，请到统一网关配置规则")),
+            Self::Unavailable => (format!("{en} is temporarily unavailable. Check its status."),format!("{zh} 暂时不可用。查看状态")),
+        }
+    }
+
+    fn short(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ended(_) => ("subscription ended", "订阅已结束"),
+            Self::TrialEnded => ("trial ended", "试用已结束"),
+            Self::Mismatch(_) => ("wrong API", "接口不匹配"),
+            Self::Rented => ("rented out", "被整租"),
+            Self::NotPurchased => ("no access", "没有使用权"),
+            Self::Quota(_) => ("quota exhausted", "额度用完"),
+            Self::Offline(_) => ("offline", "断线"),
+            Self::Unknown => ("unknown address", "地址不存在"),
+            _ => ("unavailable", "暂时不可用"),
+        }
+    }
+}
+
+// A model catalog can use the same URL for all three APIs.
+pub(super) fn response(
+    mut r: Response,
+    app: &str,
+    code: &'static str,
+    message: String,
+    details: Value,
+) -> Response {
+    let path = match app {
+        "claude" => "/v1/messages",
+        "gemini" => "/v1beta/models",
+        _ => "/v1/responses",
+    };
+    let body = crate::key_errors::protocol_body(
+        path,
+        r.status(),
+        json!({"code":code,"message":message,"details":details}),
+    );
+    *r.body_mut() = Body::from(body.to_string());
+    let headers = r.headers_mut();
+    for key in [
+        header::CONTENT_LENGTH,
+        header::CONTENT_ENCODING,
+        header::ETAG,
+    ] {
+        headers.remove(key);
+    }
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-share-router-error", HeaderValue::from_static("true"));
+    headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
+    headers.insert(
+        "x-tokenswitch-error-scope",
+        HeaderValue::from_static("share"),
+    );
+    if !matches!(
+        code,
+        overflow::OFFLINE | "user_model_route_target_unavailable"
+    ) {
+        headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    }
+    r
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Cause {
+    Access,
+    Quota,
+    Offline(bool),
+    Unavailable,
+    Busy,
+    Blocked,
+    Http(u16),
+}
+
+#[derive(Clone)]
+struct Hint {
+    share: String,
+    buyer: String,
+    email: String,
+    app: String,
+    lang: Language,
+    cause: Cause,
+    attempts: Vec<(String, Cause)>,
+    total: usize,
+    original: Option<(&'static str, Value)>,
+}
+
+fn app(parts: &Parts) -> String {
+    infer_share_request_app_with_headers(
+        parts
+            .uri
+            .path_and_query()
+            .map_or(parts.uri.path(), |p| p.as_str()),
+        &parts.headers,
+    )
+    .unwrap_or_default()
+}
+
+pub(super) fn tag(
+    mut r: Response,
+    parts: &Parts,
+    (share, buyer, email): (&str, &str, &str),
+    cause: Cause,
+) -> Response {
+    if !matches!(parts.method, Method::HEAD | Method::OPTIONS)
+        && parts
+            .extensions
+            .get::<crate::token_market::Dispatch>()
+            .is_none()
+    {
+        r.extensions_mut().insert(Hint {
+            share: share.into(),
+            buyer: buyer.into(),
+            email: email.into(),
+            app: app(parts),
+            lang: Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
+            cause,
+            attempts: Vec::new(),
+            total: 0,
+            original: None,
+        });
+    }
+    r
+}
+
+pub(super) fn client(
+    r: Response,
+    parts: &Parts,
+    share: Option<&str>,
+    buyer: Option<&str>,
+    email: Option<&str>,
+) -> Response {
+    if overflow::refused(r.status(), r.headers())
+        && let (Some(s), Some(b), Some(e)) = (share, buyer, email)
+    {
+        tag(r, parts, (s, b, e), Cause::Quota)
+    } else {
+        r
+    }
+}
+
+pub(super) fn unknown(config: &Config, parts: &Parts, r: Response) -> Response {
+    if matches!(parts.method, Method::HEAD | Method::OPTIONS)
+        || !is_allowed_direct_share_api_path(parts.uri.path())
+        || is_internal_share_router_path(parts.uri.path())
+        || parts
+            .extensions
+            .get::<crate::token_market::Dispatch>()
+            .is_some()
+    {
+        return r;
+    }
+    let url = format!("{}{MINE}", config.web_origin());
+    let (en, zh) = Refusal::Unknown.copy(&Facts::default(), "", 0);
+    let message = Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)).message(en, zh, &url);
+    response(
+        r,
+        &app(parts),
+        Refusal::Unknown.code(),
+        message,
+        json!({"url":url}),
+    )
+}
+
+pub(super) fn note(reasons: &mut HashMap<String, Cause>, share: &str, r: &Response) {
+    if let Some(hint) = r.extensions().get::<Hint>() {
+        reasons.insert(share.into(), hint.cause);
+    }
+}
+
+pub(super) fn summarize(
+    r: &mut Response,
+    trace: &[crate::models::ModelRouteAttempt],
+    reasons: &HashMap<String, Cause>,
+) {
+    let Some(hint) = r.extensions_mut().get_mut::<Hint>() else {
+        return;
+    };
+    if trace.len() < 2 {
+        return;
+    }
+    for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
+        hint.total += 1;
+        if hint.total <= 3 {
+            let cause =
+                reasons
+                    .get(&a.target_share_id)
+                    .copied()
+                    .unwrap_or_else(|| match a.outcome {
+                        "offline" => Cause::Offline(false),
+                        "unauthorized" | "app_unavailable" => Cause::Access,
+                        "busy" => Cause::Busy,
+                        "model_blocked" => Cause::Blocked,
+                        "response" => Cause::Http(a.status_code.unwrap_or(503)),
+                        _ => Cause::Unavailable,
+                    });
+            hint.attempts.push((a.target_share_id.clone(), cause));
+        }
+    }
+}
+
+fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> (String, String) {
+    let (mut en, mut zh) = (Vec::new(), Vec::new());
+    for (id, cause) in &hint.attempts {
+        let facts = if id == &hint.share {
+            chosen
+        } else {
+            &lookup::facts(c, hint, id, *cause, now).unwrap_or_default()
+        };
+        let name = facts.name.as_deref().unwrap_or("Share");
+        let (e, z) = match cause {
+            Cause::Access => facts.access.short(),
+            Cause::Quota => Refusal::Quota(None).short(),
+            Cause::Offline(_) => Refusal::Offline(false).short(),
+            Cause::Unavailable => Refusal::Unavailable.short(),
+            Cause::Busy => ("busy", "繁忙"),
+            Cause::Blocked => ("model unavailable", "模型不可用"),
+            Cause::Http(status) => {
+                en.push(format!("{name} HTTP {status}"));
+                zh.push(format!("{name} 返回 {status}"));
+                continue;
+            }
+        };
+        en.push(format!("{name} {e}"));
+        zh.push(format!("{name} {z}"));
+    }
+    let (mut en, mut zh) = (en.join(", "), zh.join("；"));
+    if hint.total > 3 {
+        en.push_str(&format!(" ({} Shares in total)", hint.total));
+        zh.push_str(&format!("等 {} 份", hint.total));
+    }
+    (
+        format!("{en}. Check your Shares."),
+        format!("{zh}。查看你的 Share"),
+    )
+}
+
+async fn quota_reset(r: &mut Response) -> Option<Value> {
+    // Drain the original stream through the existing metrics and snapshot
+    // observers before replacing the body. Never read an unrelated response.
+    let bytes = axum::body::to_bytes(
+        std::mem::take(r.body_mut()),
+        MAX_PROXY_ERROR_RESPONSE_BODY_BYTES,
+    )
+    .await
+    .ok()?;
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    for path in [
+        "/details/resetsAt",
+        "/error/details/resetsAt",
+        "/resetsAt",
+        "/error/resetsAt",
+    ] {
+        if let Some(value) = body.pointer(path) {
+            return Some(value.clone());
+        }
+    }
+    // Older Clients give the same RFC 3339 instant only in the message.
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let at = text.split_once("resets at ")?.1.split_once('Z')?.0;
+    DateTime::parse_from_rfc3339(&format!("{at}Z")).ok()?;
+    Some(json!(format!("{at}Z")))
+}
+
+pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Response) -> Response {
+    let hint = r.extensions_mut().remove::<Hint>();
+    let mut r = Box::pin(overflow::finish(state, peer, r)).await;
+    let stopped = r.extensions_mut().remove::<overflow::Stopped>();
+    let Some(mut hint) = hint else { return r };
+    let local_summary = matches!(hint.cause, Cause::Busy | Cause::Blocked);
+    if r.status().is_success()
+        || (local_summary && hint.total < 2)
+        || r.extensions()
+            .get::<crate::proxy_request_body::LocalIngressFailure>()
+            .is_some()
+    {
+        return r;
+    }
+    let (override_code, mut details) = match hint.original.take() {
+        Some((code, v)) => (Some(code), v),
+        None => (None, json!({})),
+    };
+    let reset = if overflow::refused(r.status(), r.headers()) {
+        hint.cause = Cause::Quota;
+        let reset = quota_reset(&mut r).await;
+        if let Some(value) = reset {
+            details["resetsAt"] = value;
+        }
+        details["resetsAt"].as_i64().or_else(|| {
+            DateTime::parse_from_rfc3339(details["resetsAt"].as_str()?)
+                .ok()
+                .map(|d| d.timestamp_millis())
+        })
+    } else {
+        None
+    };
+    let now = Utc::now().timestamp_millis();
+    let c = state.store.conn.lock().await;
+    let facts = lookup::facts(&c, &hint, &hint.share, hint.cause, now).unwrap_or_default();
+    if matches!(hint.cause, Cause::Access) && facts.name.is_none() {
+        details = json!({});
+    }
+    let refusal = match hint.cause {
+        Cause::Access => &facts.access,
+        Cause::Quota => &Refusal::Quota(reset.or_else(|| {
+            facts
+                .daily
+                .as_ref()
+                .map(|_| (now / lookup::DAY + 1) * lookup::DAY)
+        })),
+        Cause::Offline(subscribed) => &Refusal::Offline(subscribed || facts.subscription.is_some()),
+        _ => &Refusal::Unavailable,
+    };
+    let code = override_code.unwrap_or_else(|| refusal.code());
+    let (en, zh, link) = if hint.total > 1 {
+        let (en, zh) = summary(&hint, &c, &facts, now);
+        (en, zh, MINE.into())
+    } else {
+        if let Some(name) = &facts.name {
+            details["shareName"] = json!(name);
+        }
+        let (en, zh) = refusal.copy(&facts, &hint.app, now);
+        (en, zh, refusal.link(&hint.share, &facts))
+    };
+    drop(c);
+    let (en, zh) = match stopped {
+        Some(overflow::Stopped(why)) => (
+            format!("{why} {en}"),
+            format!("{}。{zh}", overflow::chinese_reason(why)),
+        ),
+        None => (en, zh),
+    };
+    let url = format!("{}{link}", state.config.web_origin());
+    details["url"] = json!(url);
+    let message = hint.lang.message(en, zh, &url);
+    if local_summary {
+        // These Router responses already have protocol-specific concurrency
+        // metadata, request IDs and retry advice. Only update the message.
+        let raw = axum::body::to_bytes(
+            std::mem::take(r.body_mut()),
+            MAX_PROXY_ERROR_RESPONSE_BODY_BYTES,
+        )
+        .await
+        .unwrap_or_default();
+        if let Ok(mut v) = serde_json::from_slice::<Value>(&raw) {
+            v["message"] = json!(message);
+            v["error"]["message"] = json!(message);
+            v["details"]["url"] = json!(url);
+            *r.body_mut() = Body::from(v.to_string());
+            r.headers_mut().remove(header::CONTENT_LENGTH);
+        } else {
+            *r.body_mut() = Body::from(raw);
+        }
+        return r;
+    }
+    response(r, &hint.app, code, message, details)
+}
+
+pub(super) fn target(
+    parts: &Parts,
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    details: Value,
+    cause: Cause,
+) -> Response {
+    if matches!(
+        code,
+        "user_model_route_unauthorized"
+            | "user_model_route_app_unavailable"
+            | "user_model_route_target_unavailable"
+    ) && let Some(identity) = parts.extensions.get::<UnifiedIdentity>()
+        && let Some(id) = details["targetShareId"].as_str()
+    {
+        let actor = &identity.actor;
+        let cause =
+            if code == "user_model_route_target_unavailable" && matches!(cause, Cause::Access) {
+                Cause::Unavailable
+            } else {
+                cause
+            };
+        let mut r = tag(
+            status.into_response(),
+            parts,
+            (id, &actor.user_id, &actor.email),
+            cause,
+        );
+        if let Some(h) = r.extensions_mut().get_mut::<Hint>() {
+            h.original = Some((code, details));
+        }
+        r
+    } else {
+        unified_api_error_response(status, code, message, details)
+    }
+}
+
+pub(super) fn no_route(
+    config: &Config,
+    c: &crate::db::Connection,
+    user: &str,
+    app: &str,
+    count: usize,
+    language: Option<&HeaderValue>,
+    mut details: Value,
+) -> AppError {
+    let now = Utc::now().timestamp_millis();
+    let mut facts = Facts::default();
+    let refusal = if count > 0 {
+        details["eligibleShares"] = json!(count);
+        Refusal::NoRoute(count)
+    } else if let Some((name, end)) = lookup::recent(c, user, app, now) {
+        details["shareName"] = json!(name);
+        facts.name = Some(name);
+        Refusal::Ended(end)
+    } else {
+        Refusal::NoRoute(0)
+    };
+    let url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
+    details["url"] = json!(url);
+    let (en, zh) = refusal.copy(&facts, app, now);
+    AppError::Coded {
+        status: StatusCode::NOT_FOUND,
+        code: UNCONFIGURED,
+        message: Language::from(language).message(en, zh, &url),
+        details,
+    }
+}

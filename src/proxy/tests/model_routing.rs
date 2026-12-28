@@ -5,6 +5,7 @@ mod agent_layers;
 mod codex_catalog;
 mod daily_queue;
 mod request_body;
+mod share_refusals;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
 
@@ -390,7 +391,9 @@ async fn missing_rule_points_only_to_shares_the_viewer_can_add_for_this_protocol
         if app == "codex" {
             assert!(message.contains("4 份") && message.contains(&url));
         } else {
-            assert_eq!(message, "no Share is configured for this app and model");
+            assert!(
+                message.contains("没有可用的 Claude Share") && message.contains("/share-market/")
+            );
             assert!(details.get("eligibleShares").is_none());
         }
     }
@@ -1915,6 +1918,10 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
                 .parse()
                 .unwrap(),
         );
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer ccrt_wrong_ws"),
+        );
         let denied = tokio_tungstenite::connect_async(req.clone())
             .await
             .unwrap_err();
@@ -2036,6 +2043,39 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
         assert_eq!(event["status"], 403);
         assert_eq!(f.counts()[0], before + 3);
         f.state.dynamic.write().await.security.ip_blacklist.clear();
+        if !unified {
+            f.state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE shares SET owner_email='seller@example.org' WHERE share_id='queue-0'",
+                    [],
+                )
+                .unwrap();
+            socket
+                .send(Message::Text(
+                    r#"{"type":"response.create","model":"test","input":"denied"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["status"], 403);
+            assert_eq!(event["error"]["code"], "share_not_purchased");
+            let text = event["error"]["message"].as_str().unwrap();
+            assert!(
+                text.contains("access")
+                    && text.contains("使用权")
+                    && text.contains("/share-market/")
+            );
+        }
         crate::store::share_keys::disable(
             &*f.state.store.conn.lock().await,
             &user.id,

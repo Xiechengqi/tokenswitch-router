@@ -1,0 +1,433 @@
+use super::*;
+use crate::db::params;
+use serde_json::json;
+
+const ID: &str = "queue-0";
+const RESET: &str = "2030-01-01T08:23:00+08:00";
+const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+
+async fn payload(r: Response) -> Value {
+    let raw = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+async fn setup(f: &QueueFixture) -> String {
+    enable_outage(f).await;
+    let c = f.state.store.conn.lock().await;
+    c.execute_batch(
+        "UPDATE share_daily_policy SET sales_enabled=1;
+        UPDATE shares SET owner_email='seller@example.org',share_name='seller@example.org';
+        UPDATE share_daily_subscriptions SET overflow_key_id=NULL WHERE id='sub'",
+    )
+    .unwrap();
+    c.query_row(
+        "SELECT buyer_user_id FROM share_daily_subscriptions WHERE id='sub'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn request(f: &QueueFixture, path: &str, host: &str, language: &str) -> Request {
+    Request::builder()
+        .uri(path)
+        .method("POST")
+        .header(header::HOST, format!("{host}.{}", f.config.tunnel_domain))
+        .header(header::ACCEPT_LANGUAGE, language)
+        .header(header::AUTHORIZATION, format!("Bearer {}", f.token))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"test","input":"hi"}"#))
+        .unwrap()
+}
+
+async fn quota(f: &QueueFixture, buyer: &str, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    let r = (
+        StatusCode::FORBIDDEN,
+        [("x-tokenswitch-error-code", "value_quota_exhausted")],
+        axum::Json(json!({"error":{"message":"old","details":{"resetsAt":RESET}}})),
+    )
+        .into_response();
+    let r = refusals::client(r, &parts, Some(ID), Some(buyer), Some("owner@example.com"));
+    refusals::finish(&f.state, PEER, r).await
+}
+
+#[tokio::test]
+async fn share_refusals_follow_the_callers_protocol_and_language() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    f.state
+        .store
+        .replace_user_model_routing(&f.config, "owner@example.com", 1, vec![], &HashSet::new())
+        .await
+        .unwrap();
+    let focus = "?focus=queue-0";
+    let mine = "?view=mine";
+    let daily = "?view=mine&daily=sub";
+    for (code, status, en, zh, link) in [
+        (
+            "share_subscription_ended",
+            403,
+            "ended on",
+            "订阅已于",
+            focus,
+        ),
+        ("share_trial_ended", 403, "trial", "试用已结束", focus),
+        ("share_app_mismatch", 403, "only supports", "只支持", mine),
+        ("share_rented_out", 403, "rented out", "被整租", ""),
+        ("share_not_purchased", 403, "access to", "没有", focus),
+        ("value_quota_exhausted", 403, "Increase", "立即扩容", daily),
+        ("share_offline", 503, "refunded", "按分钟退款", daily),
+        ("share_address_unknown", 404, "address", "地址", mine),
+        (
+            "user_model_route_not_configured",
+            404,
+            "no available",
+            "没有可用",
+            "",
+        ),
+    ] {
+        for (app, path) in [
+            ("codex", "/v1/responses"),
+            ("claude", "/v1/messages"),
+            ("gemini", "/v1beta/models/test:generateContent"),
+        ] {
+            let supported = if code == "share_app_mismatch" {
+                if app == "codex" { "claude" } else { "codex" }
+            } else {
+                app
+            };
+            let ended = matches!(code, "share_subscription_ended" | "share_trial_ended");
+            let other = matches!(code, "share_not_purchased" | "share_rented_out");
+            {
+                let c = f.state.store.conn.lock().await;
+                c.execute("UPDATE shares SET enabled_codex=?1='codex',enabled_claude=?1='claude',enabled_gemini=?1='gemini'
+                    WHERE share_id='queue-0'",params![supported]).unwrap();
+                c.execute(
+                    "UPDATE share_bindings SET app_type=?1 WHERE share_id='queue-0'",
+                    params![supported],
+                )
+                .unwrap();
+                c.execute("UPDATE share_daily_subscriptions SET status=?1,kind=?2,ended_ms=?3,whole=?4,buyer_user_id=?5,buyer_email=?6
+                    WHERE id='sub'",params![if ended {"ended"} else {"active"},if code=="share_trial_ended" {"trial"} else {"paid"},
+                    ended.then(||Utc::now().timestamp_millis()-86_400_000),code=="share_rented_out",
+                    if other {"other"} else {buyer.as_str()},if other {"other@example.org"} else {"owner@example.com"}]).unwrap();
+            }
+            for lang in ["zh-CN,en", "en-US,zh", "fr"] {
+                let req = request(&f, path, if status == 404 { "unknown" } else { ID }, lang);
+                let r = match code {
+                    "user_model_route_not_configured" => {
+                        user_model_proxy_handler(
+                            State(f.state.clone()),
+                            ConnectInfo(PEER),
+                            request(&f, path, "api", lang),
+                        )
+                        .await
+                    }
+                    "value_quota_exhausted" => quota(&f, &buyer, req).await,
+                    "share_offline" => {
+                        let (parts, _) = req.into_parts();
+                        let r = overflow::offline(
+                            path,
+                            true,
+                            "",
+                            None,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                        let r = refusals::tag(
+                            r,
+                            &parts,
+                            (ID, &buyer, "owner@example.com"),
+                            refusals::Cause::Offline(true),
+                        );
+                        refusals::finish(&f.state, PEER, r).await
+                    }
+                    _ => proxy_handler(State(f.state.clone()), ConnectInfo(PEER), req).await,
+                };
+                assert_eq!(r.status(), status, "{code} {app} {lang}");
+                let h = r.headers();
+                assert_eq!(h["x-tokenswitch-error-code"], code);
+                assert_eq!(h["x-tokenswitch-error-scope"], "share");
+                assert_eq!(h["x-share-router-error"], "true");
+                assert_eq!(h[header::CACHE_CONTROL], "no-store");
+                if code == "share_offline" {
+                    assert_eq!(h[header::RETRY_AFTER], "5");
+                    assert!(!h.contains_key("x-should-retry"));
+                } else {
+                    assert_eq!(h["x-should-retry"], "false");
+                }
+                if status == 403 && code != "value_quota_exhausted" {
+                    assert_eq!(
+                        h["x-share-router-error-reason"],
+                        "share-not-authorized-for-user"
+                    );
+                }
+                if code == "share_address_unknown" {
+                    assert_eq!(h["x-share-router-error-reason"], "unregistered-subdomain");
+                }
+                let v = payload(r).await;
+                let msg = v["message"].as_str().unwrap();
+                assert_eq!(v["code"], code);
+                assert_eq!(v["message"], v["error"]["message"]);
+                assert_eq!(msg.contains(en), !lang.starts_with("zh"), "{msg}");
+                assert_eq!(msg.contains(zh), !lang.starts_with("en"), "{msg}");
+                if lang == "fr" {
+                    assert!(msg.find(en) < msg.find(zh));
+                }
+                assert!(!msg.contains(['\r', '\n']) && !msg.contains("。 "));
+                let url = format!("{}/share-market/{link}", f.config.web_origin());
+                assert_eq!(v["details"]["url"], url);
+                assert!(msg.contains(&url));
+                assert!(!v.to_string().contains('@'));
+                if status != 404 {
+                    assert_eq!(v["details"]["shareName"], ID);
+                }
+                if code == "value_quota_exhausted" {
+                    assert_eq!(v["details"]["resetsAt"], RESET);
+                    assert!(msg.contains("$30") && msg.contains("00:23 UTC"));
+                }
+                match app {
+                    "claude" => {
+                        assert_eq!(v["type"], "error");
+                        assert_eq!(v["error"]["code"], code);
+                    }
+                    "gemini" => {
+                        assert_eq!(v["error"]["code"], status);
+                        assert!(v["error"]["status"].is_string());
+                    }
+                    _ => {
+                        assert_eq!(v["error"]["code"], code);
+                        assert!(v["error"]["param"].is_null());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_shares_do_not_disclose_even_a_real_rental_or_another_buyers_history() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    let c = f.state.store.conn.lock().await;
+    c.execute_batch("UPDATE share_daily_offers SET status='paused';
+        UPDATE share_daily_subscriptions SET buyer_email='private@example.org',buyer_user_id='other',whole=1;").unwrap();
+    drop(c);
+    for path in ["/v1/responses", "/v1/messages"] {
+        let r = call_with_key(&f, ID, path, Some(&f.token)).await;
+        assert_eq!(r.status(), 403);
+        let v = payload(r).await;
+        assert_eq!(v["code"], "share_not_purchased");
+        assert_eq!(
+            v["details"],
+            json!({"url":format!("{}/share-market/",f.config.web_origin())})
+        );
+        let raw = v.to_string();
+        for secret in [
+            "@", "queue-0", "ended", "rented", "API", "Codex", "Claude", "结束", "整租", "接口",
+        ] {
+            assert!(!raw.contains(secret), "{raw}");
+        }
+    }
+    let v = payload(quota(&f, &buyer, request(&f, "/v1/responses", ID, "fr")).await).await;
+    assert_eq!(v["details"]["resetsAt"], RESET);
+    assert!(!v.to_string().contains("daily=") && !v.to_string().contains("扩容"));
+
+    // Listed, but this caller has no right to it: buying comes before the API.
+    let c = f.state.store.conn.lock().await;
+    c.execute_batch(
+        "UPDATE share_daily_offers SET status='active'; UPDATE share_daily_subscriptions SET whole=0",
+    )
+    .unwrap();
+    drop(c);
+    let v = payload(call_with_key(&f, ID, "/v1/messages", Some(&f.token)).await).await;
+    assert_eq!(v["code"], "share_not_purchased");
+
+    // Its own seller is told about the API, never that they have no access.
+    let c = f.state.store.conn.lock().await;
+    c.execute_batch(
+        "UPDATE share_daily_offers SET status='paused';
+         UPDATE shares SET owner_email='owner@example.com' WHERE share_id='queue-0'",
+    )
+    .unwrap();
+    drop(c);
+    let v = payload(call_with_key(&f, ID, "/v1/messages", Some(&f.token)).await).await;
+    assert_eq!(v["code"], "share_app_mismatch", "{v}");
+    assert_eq!(v["details"]["shareName"], ID);
+}
+
+#[tokio::test]
+async fn a_failed_pay_as_you_go_attempt_still_says_what_stopped_it() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    for (lang, reason) in [
+        ("en", "Your wallet balance is too low. "),
+        ("zh", "钱包余额不足。"),
+    ] {
+        let (parts, _) = request(&f, "/v1/responses", ID, lang).into_parts();
+        let mut r = Response::new(Body::from("{}"));
+        *r.status_mut() = StatusCode::FORBIDDEN;
+        r.headers_mut().insert(
+            "x-tokenswitch-error-code",
+            HeaderValue::from_static("value_quota_exhausted"),
+        );
+        r.extensions_mut()
+            .insert(overflow::Stopped("Your wallet balance is too low."));
+        let r = refusals::client(r, &parts, Some(ID), Some(&buyer), Some("owner@example.com"));
+        let v = payload(refusals::finish(&f.state, PEER, r).await).await;
+        assert!(v["message"].as_str().unwrap().contains(reason), "{v}");
+        assert_eq!(v["code"], "value_quota_exhausted");
+    }
+}
+
+#[tokio::test]
+async fn successful_and_unrelated_upstream_responses_need_no_refusal_queries_or_body_reads() {
+    use futures_util::FutureExt;
+    let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
+    let (parts, _) = request(&f, "/v1/responses", ID, "zh").into_parts();
+    // A read would have to wait for this lock, even on the first poll.
+    let _locked = f.state.store.conn.lock().await;
+    for (status, code, sent) in [
+        (200, "value_quota_exhausted", "0"),
+        (403, "other", "0"),
+        (403, "value_quota_exhausted", "1"),
+        (429, "value_quota_exhausted", "0"),
+        (500, "other", "0"),
+        (503, "share_offline", "0"),
+    ] {
+        let bytes = b" \xffraw upstream\n";
+        let mut r = Response::new(Body::from(&bytes[..]));
+        *r.status_mut() = StatusCode::from_u16(status).unwrap();
+        r.headers_mut()
+            .insert("x-tokenswitch-error-code", code.parse().unwrap());
+        r.headers_mut()
+            .insert("x-tokenswitch-upstream-sent", sent.parse().unwrap());
+        let headers = r.headers().clone();
+        let r = refusals::client(r, &parts, Some(ID), Some("buyer"), Some("user@example.org"));
+        let r = refusals::finish(&f.state, PEER, r).now_or_never().unwrap();
+        assert_eq!(r.headers(), &headers);
+        assert_eq!(
+            axum::body::to_bytes(r.into_body(), 4096)
+                .await
+                .unwrap()
+                .as_ref(),
+            bytes
+        );
+    }
+}
+
+#[tokio::test]
+async fn recent_subscription_is_only_used_for_its_buyer_and_api_within_thirty_days() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    f.state
+        .store
+        .replace_user_model_routing(&f.config, "owner@example.com", 1, vec![], &HashSet::new())
+        .await
+        .unwrap();
+    let c = f.state.store.conn.lock().await;
+    c.execute_batch(
+        "UPDATE shares SET owner_email='seller@example.org';
+        UPDATE share_daily_offers SET status='closed';
+        UPDATE share_daily_subscriptions SET status='ended',ended_ms=unixepoch()*1000-86400000;",
+    )
+    .unwrap();
+    drop(c);
+    let direct = payload(call_with_key(&f, ID, "/v1/responses", Some(&f.token)).await).await;
+    assert_eq!(direct["code"], "share_subscription_ended");
+    assert_eq!(
+        direct["details"]["url"],
+        format!("{}/share-market/", f.config.web_origin())
+    );
+    for (app, days, user, show) in [
+        ("codex", 1, buyer.as_str(), true),
+        ("claude", 1, &buyer, false),
+        ("codex", 31, &buyer, false),
+        ("codex", 1, "other", false),
+    ] {
+        f.state.store.conn.lock().await.execute("UPDATE share_daily_subscriptions SET ended_ms=unixepoch()*1000-?1*86400000,buyer_user_id=?2",params![days,user]).unwrap();
+        let path = if app == "claude" {
+            "/v1/messages"
+        } else {
+            "/v1/responses"
+        };
+        let v = payload(call_with_key(&f, "api", path, Some(&f.token)).await).await;
+        assert_eq!(v["code"], "user_model_route_not_configured");
+        assert_eq!(
+            v["message"].as_str().unwrap().contains("queue-0"),
+            show,
+            "{v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn client_quota_is_deferred_before_copy_and_the_gateway_summarizes_only_the_final_failure() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static("value_quota_exhausted"),
+    );
+    let f = QueueFixture::with_primary_headers(
+        [true, false, false, false, false, false],
+        [StatusCode::FORBIDDEN; 6],
+        headers,
+    )
+    .await;
+    enable_outage(&f).await;
+    let pending = direct_attempt(&f, &f.token).await;
+    assert!(pending.extensions().get::<overflow::Pending>().is_some());
+    assert!(!payload(pending).await.to_string().contains("daily="));
+    f.state.store.conn.lock().await.execute_batch(
+        "UPDATE share_daily_subscriptions SET overflow_key_id=NULL;
+         UPDATE share_daily_policy SET sales_enabled=1;
+         INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,app_type,provider_type,
+            total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+            SELECT share_id,share_id,installation_id,'seller',owner_email,'codex','codex_oauth',30,5,50,'active',1,1
+            FROM shares WHERE share_id!='queue-0';").unwrap();
+    let direct = payload(call_with_key(&f, ID, "/v1/responses", Some(&f.token)).await).await;
+    assert_eq!(direct["code"], "value_quota_exhausted");
+    assert!(direct["message"].as_str().unwrap().contains("立即扩容"));
+    let r = f.request().await;
+    assert_eq!(r.status(), 403);
+    let body = payload(r).await;
+    assert_eq!(body["code"], "value_quota_exhausted");
+    let msg = body["message"].as_str().unwrap();
+    assert!(
+        msg.contains("queue-0 额度用完") && msg.contains("断线") && msg.contains("等 6 份"),
+        "{msg}"
+    );
+    assert!(!msg.contains("queue-3") && !msg.contains("daily="));
+    assert_eq!(
+        body["details"]["url"],
+        format!("{}/share-market/?view=mine", f.config.web_origin())
+    );
+}
+
+#[tokio::test]
+async fn unknown_browser_addresses_and_head_or_options_keep_the_old_response() {
+    for (method, path) in [
+        ("GET", "/"),
+        ("HEAD", "/v1/models"),
+        ("OPTIONS", "/v1/messages"),
+    ] {
+        let (parts, _) = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap()
+            .into_parts();
+        let r = refusals::unknown(
+            &proxy_test_config("unknown"),
+            &parts,
+            simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain"),
+        );
+        assert_eq!(
+            axum::body::to_bytes(r.into_body(), 128)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"unregistered-subdomain"
+        );
+    }
+}

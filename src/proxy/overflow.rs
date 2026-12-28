@@ -6,8 +6,15 @@ use axum::http::request::Parts;
 
 pub(super) const OFFLINE: &str = "share_offline";
 
-const CODE: &str = "value_quota_exhausted";
+pub(super) const CODE: &str = "value_quota_exhausted";
 const UNSUPPORTED: &str = "The Token Market does not support this endpoint.";
+const KEY_LIMIT: &str = "The request would exceed your daily pay-as-you-go limit.";
+const BALANCE: &str = "Your wallet balance is too low.";
+const NO_MODEL: &str = "This model is not sold on the Token Market for this API.";
+const NO_SUPPLIER: &str = "No Token Market supplier is available.";
+const INACTIVE: &str = "Automatic pay-as-you-go is no longer active.";
+const RESERVED: &str = "Token Market capacity or funds are reserved for running requests.";
+const INCOMPLETE: &str = "The Token Market could not complete this request.";
 
 #[derive(Clone)]
 pub(super) struct Pending {
@@ -125,7 +132,12 @@ pub(super) async fn quota(
         return Ok(grant);
     }
     if let Some(g) = grant.filter(|g| g.exhausted) {
-        return Err(denied(parts.uri.path(), g.reset_ms, ""));
+        return Err(refusals::tag(
+            denied(parts.uri.path(), g.reset_ms, ""),
+            parts,
+            (share, buyer, email),
+            refusals::Cause::Quota,
+        ));
     }
     Ok(None)
 }
@@ -196,13 +208,25 @@ pub(super) async fn disconnected(
     capture: &StdMutex<ShareErrorCapture>,
 ) -> Response {
     let mut result = lookup(state, share, buyer, email, Reason::Outage).await;
-    if !allow_overflow {
-        return offline(
+    let offline_response = |status, why| {
+        let response = offline(
             parts.uri.path(),
             result.subscribed,
-            "Keys with a daily limit cannot use pay-as-you-go. 设了上限的 Key 不会按量继续。",
+            why,
             Some(&capture.lock().unwrap_or_else(|p| p.into_inner())),
+            status,
+        );
+        refusals::tag(
+            response,
+            parts,
+            (share, buyer, email),
+            refusals::Cause::Offline(result.subscribed),
+        )
+    };
+    if !allow_overflow {
+        return offline_response(
             StatusCode::FORBIDDEN,
+            "Keys with a daily limit cannot use pay-as-you-go. 设了上限的 Key 不会按量继续。",
         );
     }
     if result.subscribed && result.grant.is_none() {
@@ -216,13 +240,7 @@ pub(super) async fn disconnected(
     let path = parts.uri.path();
     warn!(method = %parts.method, path, share_id = share, subscribed = result.subscribed,
         continues = result.grant.is_some(), "Share is offline");
-    let response = offline(
-        path,
-        result.subscribed,
-        "",
-        Some(&capture.lock().unwrap_or_else(|p| p.into_inner())),
-        StatusCode::SERVICE_UNAVAILABLE,
-    );
+    let response = offline_response(StatusCode::SERVICE_UNAVAILABLE, "");
     let Some(grant) = result
         .grant
         .filter(|_| is_text_metric_request(&parts.method, path))
@@ -236,10 +254,32 @@ pub(super) async fn disconnected(
     }
 }
 
-fn declined(path: &str, trigger: Reason, reset: i64, why: &str) -> Response {
-    match trigger {
+/// Why pay-as-you-go could not take the request over. The buyer turned it on,
+/// so the final refusal has to say what stopped it.
+#[derive(Clone, Copy)]
+pub(super) struct Stopped(pub &'static str);
+
+fn declined(path: &str, trigger: Reason, reset: i64, why: &'static str) -> Response {
+    let mut r = match trigger {
         Reason::Outage => offline(path, true, why, None, StatusCode::SERVICE_UNAVAILABLE),
         Reason::Quota => denied(path, reset, why),
+    };
+    r.extensions_mut().insert(Stopped(why));
+    r
+}
+
+/// The reasons above and below, for a buyer who reads Chinese.
+pub(super) fn chinese_reason(why: &str) -> &'static str {
+    match why {
+        UNSUPPORTED => "按量续用没有接上：Token 市场不支持这个接口",
+        KEY_LIMIT => "按量续用没有接上：会超过你设的按量每日上限",
+        BALANCE => "按量续用没有接上：钱包余额不足",
+        NO_MODEL => "按量续用没有接上：Token 市场没有人用这个接口卖这个模型",
+        NO_SUPPLIER => "按量续用没有接上：Token 市场暂时没有可用的供应",
+        INACTIVE => "按量续用已关闭",
+        RESERVED => "按量续用没有接上：正在进行的请求占用了余额或供应",
+        INCOMPLETE => "按量续用没有接上：Token 市场没能完成这次请求",
+        _ => "按量续用没有接上：Token 市场暂时不能接这次请求",
     }
 }
 
@@ -263,8 +303,14 @@ fn denied(path: &str, reset: i64, why: &str) -> Response {
     r
 }
 
-pub(super) fn defer(grant: Overflow, parts: &Parts, body: Bytes) -> Response {
+pub(super) fn defer(grant: Overflow, parts: &Parts, body: Bytes, share: &str) -> Response {
     let response = declined(parts.uri.path(), grant.reason, grant.reset_ms, UNSUPPORTED);
+    let response = refusals::tag(
+        response,
+        parts,
+        (share, &grant.buyer, &grant.email),
+        refusals::Cause::Quota,
+    );
     attach(response, grant, parts, body)
 }
 
@@ -296,20 +342,14 @@ fn attach(mut r: Response, grant: Overflow, parts: &Parts, body: Bytes) -> Respo
 
 fn reason(error: &AppError) -> &'static str {
     match error.code() {
-        Some("token_market_key_limit") => {
-            "The request would exceed your daily pay-as-you-go limit."
-        }
-        Some("token_market_balance_low") => "Your wallet balance is too low.",
-        Some("model_not_found") => "This model is not sold on the Token Market for this API.",
-        Some("model_temporarily_unavailable" | "market_busy") => {
-            "No Token Market supplier is available."
-        }
+        Some("token_market_key_limit") => KEY_LIMIT,
+        Some("token_market_balance_low") => BALANCE,
+        Some("model_not_found") => NO_MODEL,
+        Some("model_temporarily_unavailable" | "market_busy") => NO_SUPPLIER,
         _ => match error {
             AppError::NotFound(_) => UNSUPPORTED,
-            AppError::Unauthorized(_) => "Automatic pay-as-you-go is no longer active.",
-            AppError::RateLimited { .. } => {
-                "Token Market capacity or funds are reserved for running requests."
-            }
+            AppError::Unauthorized(_) => INACTIVE,
+            AppError::RateLimited { .. } => RESERVED,
             _ => "The Token Market cannot accept this request.",
         },
     }
@@ -365,12 +405,7 @@ pub(super) async fn finish(
             r
         }
         Ok(r) => {
-            let mut error = declined(
-                &path,
-                trigger,
-                reset,
-                "The Token Market could not complete this request.",
-            );
+            let mut error = declined(&path, trigger, reset, INCOMPLETE);
             for name in ["x-tokenswitch-order-id", "x-should-retry"] {
                 if let Some(value) = r.headers().get(name) {
                     error.headers_mut().insert(name, value.clone());

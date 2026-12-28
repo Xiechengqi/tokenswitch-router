@@ -8266,13 +8266,12 @@ impl AppStore {
 
     /// The 404 hint needs only access and binding data, not the dashboard's
     /// provider metadata, health projections or a write to the user profile.
-    pub(crate) async fn eligible_model_route_share_count(
-        &self,
+    pub(crate) fn eligible_model_route_share_count(
+        conn: &Connection,
         user_id: &str,
         email: &str,
         app_type: &str,
     ) -> Result<usize, AppError> {
-        let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT s.share_id, 1, COALESCE(s.subdomain, ''), s.owner_email,
                     COALESCE(s.user_grants_json, '{}'), COALESCE(s.free_access, 0),
@@ -8280,7 +8279,7 @@ impl AppStore {
                     EXISTS (SELECT 1 FROM share_user_blocks b WHERE b.share_id=s.share_id
                             AND b.user_id=?1 AND b.released_ms IS NULL)
              FROM shares s JOIN installations i ON i.id=s.installation_id
-             JOIN share_bindings a ON a.share_id=s.share_id AND a.app_type=?2
+             JOIN share_bindings a INDEXED BY idx_share_bindings_app_share ON a.share_id=s.share_id AND a.app_type=?2
              WHERE i.lifecycle='active' AND i.client_activated_at IS NOT NULL",
         )?;
         let mut count = 0;
@@ -8290,7 +8289,7 @@ impl AppStore {
             let (id, target) = row?;
             let access = classify_model_route_target(target, email, app_type);
             if matches!(
-                unless_rented(&conn, access, &id, email)?,
+                unless_rented(conn, access, &id, email)?,
                 ModelRouteTargetAccess::Eligible { .. }
             ) {
                 count += 1;
@@ -32703,6 +32702,18 @@ fn split_model_routing_layers(
     (default_routes, layers)
 }
 
+pub(crate) fn share_grants_allow(
+    grants: Option<String>,
+    email: &str,
+    now_ms: i64,
+) -> Result<bool, crate::db::Error> {
+    Ok(active_share_grant_for_email(
+        &parse_share_user_grants(grants)?,
+        email,
+        now_ms,
+    ))
+}
+
 fn active_share_grant_for_email(
     grants: &BTreeMap<String, ShareUserGrant>,
     email: &str,
@@ -33225,7 +33236,7 @@ fn read_model_routing_revision(conn: &Connection, user_id: &str) -> Result<u64, 
         .unwrap_or(0))
 }
 
-fn agent_layer_owns_app(
+pub(crate) fn agent_layer_owns_app(
     conn: &Connection,
     user_id: &str,
     agent: crate::agent_detect::AgentKey,

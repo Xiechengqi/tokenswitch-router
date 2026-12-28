@@ -59,7 +59,8 @@ impl Session {
         let response = if self.unified {
             user_model_proxy_handler_inner(self.state.clone(), self.peer, req).await
         } else {
-            proxy_handler_inner(self.state.clone(), self.peer, req).await
+            let response = proxy_handler_inner(self.state.clone(), self.peer, req).await;
+            Box::pin(refusals::finish(&self.state, self.peer, response)).await
         };
         context.finish(response)
     }

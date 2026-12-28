@@ -344,6 +344,7 @@ pub(super) async fn acquire(
     route: &RouteEntry,
     request_id: &str,
     app: &str,
+    buyer: &str,
     email: &str,
     grant: &DailyGrant,
     parts: &axum::http::request::Parts,
@@ -371,7 +372,16 @@ pub(super) async fn acquire(
         && let Ok(result) =
             tokio::time::timeout_at(deadline, a.wait(state, route, app, &mut exceeded)).await
     {
-        return result.map(|permit| (permit, true));
+        return result.map(|permit| (permit, true)).map_err(|r| {
+            if r.headers()
+                .get("x-share-router-error-reason")
+                .is_some_and(|v| v == "share-not-authorized-for-user")
+            {
+                refusals::tag(r, parts, (share, buyer, email), refusals::Cause::Access)
+            } else {
+                r
+            }
+        });
     }
     a.missed = true;
     let capture = capture.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -463,9 +473,11 @@ pub(super) async fn recheck(
     )
     .await?;
     if actor.user_id != buyer || actor.email != email {
-        return Err(simple_response(
-            StatusCode::FORBIDDEN,
-            "share-not-authorized-for-user",
+        return Err(refusals::tag(
+            simple_response(StatusCode::FORBIDDEN, "share-not-authorized-for-user"),
+            parts,
+            (share, &actor.user_id, &actor.email),
+            refusals::Cause::Access,
         ));
     }
     check_share_policy(state, parts, share, user_ip, capture).await?;
@@ -476,7 +488,13 @@ pub(super) async fn recheck(
     } else {
         None
     };
-    valid_until(state, grant).await?;
+    valid_until(state, grant).await.map_err(|r| {
+        if r.status() == StatusCode::FORBIDDEN {
+            refusals::tag(r, parts, (share, buyer, email), refusals::Cause::Access)
+        } else {
+            r
+        }
+    })?;
     if !state
         .proxy
         .current_transport(route.subdomain(), route)
@@ -485,7 +503,7 @@ pub(super) async fn recheck(
         return Err(reconnecting_response(None));
     }
     if let Some(g) = continuation.as_ref().filter(|g| g.exhausted) {
-        return Err(overflow::defer(g.clone(), parts, raw.clone()));
+        return Err(overflow::defer(g.clone(), parts, raw.clone(), share));
     }
     Ok(continuation)
 }

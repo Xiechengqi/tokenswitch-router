@@ -1173,6 +1173,24 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 需要读取 JSON model/stream 时支持单层 `gzip`、`deflate`（zlib）和 `zstd` 的有界检查视图，保留原始 wire bytes、Content-Encoding、Content-Length 参与转发和 IngressContext 签名；图片 stream 提交沿用显式 JSON 重写路径，对重写后的内容签名。HTTP/1.x 对未读完 body 的早退响应关闭连接；HTTP/2 不发送 `Connection: close`，不关闭其他流。升级、观测及验收说明见 [入口上传超时运行手册](../operations/runbook-ingress-body-timeouts.md)。
 
 
+#### Share 直连与统一入口的拒绝提示
+
+编程工具读 `error.message` 即可看到原因和下一步。HTTP 响应按 OpenAI、Anthropic 或 Gemini 的格式返回，顶层保留 `code` 和 `message`。`details.url` 是完整网址。公开在售或本人买过的 Share 可带 `details.shareName`，值为子域名。Responses WebSocket 在原有错误帧中返回相同提示。`Accept-Language` 以 `zh` 或 `en` 开头时只返回对应语言，其他情况在同一行先写英文再写中文。
+
+| HTTP | 错误代码 | 原因和下一步 |
+|---|---|---|
+| 403 | `share_subscription_ended` | 订阅已结束，显示 UTC 日期。仍在售时打开该 Share，否则打开 Share 市场。 |
+| 403 | `share_trial_ended` | 试用已结束，前往购买。 |
+| 403 | `share_app_mismatch` | 请求接口与 Share 支持的接口不同。在「我的 Share」查看接入方法。 |
+| 403 | `share_rented_out` | Share 被整租，去市场选其他 Share。 |
+| 403 | `share_not_purchased` | 没有使用权。仅公开在售时链接到该 Share。未购买的私有 Share 只提示没有使用权。 |
+| 403 | `value_quota_exhausted` | 额度用完。保留原始 `resetsAt`，显示 UTC 重置时间和剩余时长。每天额度订阅可直接打开该订阅扩容。 |
+| 503 或 403 | `share_offline` | 卖家设备断线。每天额度订阅显示按分钟退款说明和订阅链接。带每日上限的 Key 仍返回 403。 |
+| 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
+| 404 | `user_model_route_not_configured` | 有可用 Share 时去统一网关配规则。否则去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
+
+这些响应保留原有的 `x-share-router-error` 和 `x-share-router-error-reason`，带 `x-tokenswitch-error-code`、`x-tokenswitch-error-scope: share` 和 `Cache-Control: no-store`。除断线外还带 `x-should-retry: false`。统一入口已配置的目标失效时沿用上表中的路由状态和错误代码。多份 Share 均失败时，提示最多列出三份及各自原因，并链接到「我的 Share」。路由和按量续用结束后才生成提示。只有明确在上游发送前拒绝的额度错误会改写卖家 Client 的响应，其他上游错误原样返回。卖家错误记录保留原文。
+
 ### 9.4 模型路由测试与最近结果
 
 Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用户对可连接 Share 的统一入口冷却，字段与 `routeCooldowns[]` 相同。「连接」模型测试直接访问 Share，成功仅说明所测模型的直连可用。要验证 Claude Code 使用的规则和熔断状态，可选择相同 Agent、协议和模型执行 `saved_route` 测试。
