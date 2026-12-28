@@ -354,6 +354,7 @@ export default {
  "notificationCenter.kind.token_key_limit_used": "API Key 额度已用完",
  "notificationCenter.kind.secret_exposed": "请求中有密钥发给了卖家",
  "notificationCenter.kind.usage_high": "上报用量偏高",
+ "notificationCenter.kind.token_claim": "Token 订单申诉",
  "notificationCenter.kind.token_price_blocked": "Token 市场价格超过上限",
  "notificationCenter.kind.token_price_up": "Token 市场实付价格上涨",
  "notificationCenter.kind.token_listing_resumed": "Share 已恢复接单",

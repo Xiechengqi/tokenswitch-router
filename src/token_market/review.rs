@@ -1,4 +1,4 @@
-//! A claim is not a hold. Only an active restriction can stop a scheduled payout.
+//! Each open claim has its own restriction, independent of risk and evidence holds.
 //! All transitions run inside the caller's immediate transaction.
 use super::*;
 
@@ -117,7 +117,10 @@ pub(super) fn restrict(
         ts,
     )?;
     bump(c, id)?;
-    if state == "pending" {
+    if kind == "claim" {
+        c.execute("UPDATE token_market_restrictions SET review_ms=(SELECT unlock_ms FROM token_market_orders WHERE id=?1)
+            WHERE order_id=?1 AND kind='claim' AND released_ms IS NULL",params![id])?;
+    } else if state == "pending" {
         notify(c, id, "token_restricted", seq, ts)?
     }
     Ok(())
@@ -156,7 +159,7 @@ pub(super) fn clear_resolved_alert(c: &Connection, id: &str, ts: i64) -> Result<
     Ok(())
 }
 
-pub(super) fn act(
+pub(crate) fn act(
     c: &Connection,
     id: &str,
     actor: &str,
@@ -195,8 +198,15 @@ pub(super) fn act(
                 ts,
             );
         }
-        "dismiss_claim" => {
-            if !close(c, id, actor, "dismissed", ts)? {
+        "dismiss_claim" | "withdraw" => {
+            let withdraw = action == "withdraw";
+            if !close(
+                c,
+                id,
+                actor,
+                if withdraw { "withdrawn" } else { "dismissed" },
+                ts,
+            )? {
                 return Err(invalid("no open dispute"));
             }
             let n = release(c, id, actor, Some("claim"), ts)?;
@@ -220,7 +230,17 @@ pub(super) fn act(
                     )?;
                 }
             }
-            Some("token_dismissed")
+            if !withdraw {
+                c.execute(
+                    "UPDATE market_claim_feedback SET note=?2 WHERE market='token' AND claim_id=?1",
+                    params![id, note],
+                )?;
+            }
+            if withdraw {
+                (count(c, id)? == 0).then_some("token_released")
+            } else {
+                Some("token_dismissed")
+            }
         }
         "pending" => {
             let mut q=c.prepare("SELECT id,kind FROM token_market_restrictions WHERE order_id=?1 AND released_ms IS NULL AND (?2 IS NULL OR id=?2)")?;
@@ -254,11 +274,11 @@ pub(super) fn act(
             Some("token_refunded")
         }
         "credited" if actor == "router" => {
-            if count(c, id)? != 0 {
+            if claimed || count(c, id)? != 0 {
                 return Err(AppError::Conflict("active payout restriction".into()));
             }
             billing::post_payout_tx(c, id, actor, action, note, ts)?;
-            close(c, id, actor, "matured_without_decision", ts)?.then_some("token_matured")
+            None
         }
         _ => return Err(invalid("invalid review action")),
     };
@@ -405,6 +425,15 @@ pub(super) fn buyer_actions(o: &Value, ts: i64, slots: i64) -> Value {
     if o["status"] == "active" && o["canStop"] == 1 {
         return json!(["cancel"]);
     }
+    if o["claim"]["resolution"].is_null()
+        && (o["claim"]["response"] == "manual"
+            || o["claim"]["response"] == "waiting"
+                && o["claim"]["deadlineMs"]
+                    .as_i64()
+                    .is_some_and(|end| end > ts))
+    {
+        return json!(["withdraw"]);
+    }
     if slots > 0
         && matches!(o["payout"].as_str(), Some("pending" | "disputed"))
         && o["claim"].is_null()
@@ -480,7 +509,8 @@ pub(super) fn operate(
 pub(super) fn reminders(c: &Connection, ts: i64) -> Result<()> {
     let rows=c.prepare("SELECT k.order_id,CASE WHEN o.unlock_ms<=?1+3600000 THEN 2 ELSE 1 END AS stage
  FROM token_market_claims k JOIN token_market_orders o ON o.id=k.order_id LEFT JOIN token_market_reviews r ON r.order_id=o.id
- WHERE k.resolved_ms IS NULL AND o.payout IN ('pending','disputed') AND o.unlock_ms<=?1+86400000
+ JOIN market_claim_feedback f ON f.market='token' AND f.claim_id=k.order_id AND f.response IN ('manual','declined')
+ WHERE k.resolved_ms IS NULL AND o.payout IN ('pending','disputed') AND o.unlock_ms>?1 AND o.unlock_ms<=?1+86400000
  AND coalesce(r.reminded,0)<stage ORDER BY o.unlock_ms LIMIT 50")?.query_map(params![ts],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<crate::db::Result<Vec<_>>>()?;
     for (id, stage) in rows {
         c.execute("INSERT INTO token_market_reviews(order_id,reminded) VALUES(?1,?2) ON CONFLICT(order_id) DO UPDATE SET reminded=?2",params![id,stage])?;
@@ -508,10 +538,41 @@ pub(super) fn reminders(c: &Connection, ts: i64) -> Result<()> {
             ts,
         )?;
     }
-    let holds=c.prepare("SELECT DISTINCT order_id FROM token_market_restrictions WHERE released_ms IS NULL AND review_ms<=?1 AND coalesce(reminded_ms,0)<?1-86400000 LIMIT 50")?.query_map(params![ts],|r|r.get::<_,String>(0))?.collect::<crate::db::Result<Vec<_>>>()?;
+    let holds=c.prepare("SELECT DISTINCT h.order_id FROM token_market_restrictions h WHERE released_ms IS NULL AND review_ms<=?1
+        AND (reminded_ms IS NULL OR reminded_ms<=?1-86400000)
+        AND (h.kind!='claim' OR EXISTS(SELECT 1 FROM market_claim_feedback f WHERE f.market='token' AND f.claim_id=h.order_id AND f.response IN ('manual','declined'))) LIMIT 50")?.query_map(params![ts],|r|r.get::<_,String>(0))?.collect::<crate::db::Result<Vec<_>>>()?;
     for id in holds {
         c.execute("UPDATE token_market_restrictions SET reminded_ms=?2 WHERE order_id=?1 AND released_ms IS NULL AND review_ms<=?2",params![id,ts])?;
         alert(c, &id, json!({"orderId":id,"stage":"overdue"}), ts)?;
     }
     Ok(())
+}
+
+pub(crate) fn escalate(c: &Connection, id: &str, ts: i64) -> Result<()> {
+    bump(c, id)?;
+    billing::signal_tx(c, "token_dispute", id, json!({"orderId":id}), ts, false)
+}
+
+/// Use the same initial queue wait as the order receipt. The observation
+/// contains only independent counts, never the prompt or the buyer's key.
+pub(crate) fn snapshot(c: &Connection, id: &str) -> Result<Value> {
+    let (mut facts,usage)=c.query_row("SELECT o.status,o.reason,o.paid_units,o.usage_json,o.completed_ms-o.started_ms,
+        a.output_ms-o.started_ms,coalesce(first.decision_json->>'waitedMs',0),x.input_count,x.output_count
+        FROM token_market_orders o LEFT JOIN token_market_attempts a ON a.id=o.attempt_id
+        LEFT JOIN token_market_attempts first ON first.order_id=o.id AND first.position=1
+        LEFT JOIN usage_observations x ON x.market='token' AND x.request_id=o.id WHERE o.id=?1",params![id],|r|{
+            let wait=r.get::<_,i64>(6)?;
+            let mut facts=json!({"status":r.get::<_,String>(0)?,"reason":r.get::<_,Option<String>>(1)?,
+                "amountUnits":r.get::<_,i64>(2)?.to_string(),"totalMs":(r.get::<_,Option<i64>>(4)?.unwrap_or_default()+wait).max(0)});
+            if let Some(first)=r.get::<_,Option<i64>>(5)? {facts["firstMs"]=json!((first+wait).max(0));}
+            if let Some(input)=r.get::<_,Option<i64>>(7)? {facts["router"]=json!({"input":input,"output":r.get::<_,i64>(8)?});}
+            Ok((facts,r.get::<_,Option<String>>(3)?))
+        })?;
+    if let Some(tokens) = usage
+        .as_deref()
+        .and_then(|s| decode::<crate::share_value_pricing::ValueTokens>(s).ok())
+    {
+        facts["reported"] = json!({"input":tokens.raw_input().ok(),"output":tokens.output});
+    }
+    Ok(facts)
 }

@@ -1,4 +1,5 @@
 "use client";
+import { SellerClaims, type ClaimFeed } from "../claims";
 
 import { busyHint, lead, listingParallel, supplyState } from "./supply-state";
 import { apiIds, apiNames } from "./endpoints";
@@ -826,6 +827,7 @@ export function Selling({
 }) {
   const w = useWords();
   const [tick, reload] = React.useReducer((n) => n + 1, 0);
+  const feedback = useData<ClaimFeed>(authed ? "me/claims" : null, version + tick, 30_000);
   const supply = useData<ScheduleFeed & { items: Supply[]; revision: number }>(authed ? "me/supply" : null, version + tick, 15000);
   const feed = supply.data;
   React.useEffect(() => {
@@ -1041,6 +1043,8 @@ export function Selling({
   const error = supply.error || earnings.error || (!selected && submit.error);
   return (
     <div className="grid min-w-0 gap-5">
+      {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
+      <SellerClaims market="token" items={feedback.data?.items} refresh={refresh} />
       {guide}
       <BuyersWaiting market="token" />
       {notice ? <Alert status="accent">{notice}</Alert> : null}

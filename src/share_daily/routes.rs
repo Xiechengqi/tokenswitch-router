@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
+        .merge(Share.routes())
         .route(
             "/v1/installations/market-sales",
             get(market_sales).layer(axum::middleware::map_response(private)),
@@ -458,6 +459,9 @@ async fn switch(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClaimInput {
     day: i64,
+    #[serde(default = "market_claims::other")]
+    problem: String,
+    #[serde(default)]
     reason: String,
 }
 
@@ -467,12 +471,23 @@ async fn claim(
     Path(id): Path<String>,
     Json(input): Json<ClaimInput>,
 ) -> Answer {
-    let who = buyer(&session(&state, &headers).await?);
-    write(&state, |c| {
-        claims::open(c, &who, &id, input.day, &input.reason, now())
-    })
-    .await?;
-    subscription(&state, &id).await
+    use crate::market_finance_auth as auth;
+    let who = auth::write_session(&state, &headers).await?;
+    let c = state.store.conn.lock().await;
+    atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &who, &time(ts)?)?;
+        claims::open(
+            c,
+            &buyer(&who),
+            &id,
+            input.day,
+            &input.problem,
+            &input.reason,
+            ts,
+        )
+    })?;
+    Ok(Json(views::detail(&c, &sub(&c, &id)?, false, now())?))
 }
 
 fn seller(session: &AuthSession) -> offers::Seller {
@@ -877,6 +892,7 @@ async fn evidence(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolveInput {
+    response: String,
     refund: bool,
     #[serde(default)]
     note: String,
@@ -888,12 +904,22 @@ async fn resolve(
     Path(id): Path<String>,
     Json(input): Json<ResolveInput>,
 ) -> Answer {
-    let who = crate::api::require_admin_session(&state, &headers).await?;
-    write(&state, |c| {
-        claims::resolve(c, &who.user_id, &id, input.refund, &input.note, now())
-    })
-    .await?;
+    use crate::market_finance_auth as auth;
+    let who = auth::write_admin_session(&state, &headers).await?;
     let c = state.store.conn.lock().await;
+    atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &who, &time(ts)?)?;
+        claims::resolve(
+            c,
+            &who.user_id,
+            &id,
+            input.refund,
+            &input.note,
+            &input.response,
+            ts,
+        )
+    })?;
     Ok(Json(views::admin(&c)?))
 }
 

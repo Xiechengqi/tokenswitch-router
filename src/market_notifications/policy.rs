@@ -22,6 +22,20 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if matches!(
+        item.event_kind.as_str(),
+        "token_claim" | "share_daily_claim"
+    ) && matches!(item.payload["stage"].as_str(), Some("opened" | "reminder"))
+    {
+        let now = DateTime::parse_from_rfc3339(time)
+            .map_err(|_| AppError::Internal("invalid reminder time".into()))?
+            .timestamp_millis();
+        return Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM market_claim_feedback
+            WHERE market=?1 AND claim_id=?2 AND seller=?3 AND closed_ms IS NULL AND response='waiting'
+            AND deadline_ms>?4 AND notified=?5)",
+            params![if item.event_kind=="token_claim" {"token"} else {"share"},item.payload["claimId"].as_str(),
+            item.recipient_user_id,now,if item.payload["stage"]=="reminder"{2}else{1}],|r|r.get(0))?);
+    }
     if item.event_kind == "usage_high" {
         return Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM usage_comparisons u

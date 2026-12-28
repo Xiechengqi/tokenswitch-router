@@ -1,5 +1,4 @@
-//! A buyer disputes a day; an administrator decides. Until then the seller is
-//! not paid for it.
+//! Only the disputed lots of this buyer and UTC day are held.
 use super::*;
 
 const MAX_OPEN: i64 = 5;
@@ -9,18 +8,13 @@ pub(super) fn open(
     buyer: &orders::Buyer,
     subscription: &str,
     day: i64,
+    problem: &str,
     reason: &str,
     ts: i64,
 ) -> Result<String> {
     let reason = reason.trim();
-    if !(5..=1000).contains(&reason.chars().count()) {
-        return Err(invalid(
-            "DAILY_CLAIM_REASON",
-            "Describe the problem in 5 to 1000 characters",
-            json!({}),
-        ));
-    }
-    let s = orders::owned_by(c, buyer, subscription)?;
+    market_claims::validate(problem, reason)?;
+    let s = views::buyer_sub(c, &buyer.id, subscription)?;
     let open: i64 = c.query_row(
         "SELECT COUNT(*) FROM share_daily_claims WHERE buyer_user_id=?1 AND resolved_ms IS NULL",
         params![buyer.id],
@@ -70,21 +64,67 @@ pub(super) fn open(
         json!({"claimId": claim, "day": day}),
         ts,
     )?;
-    notify(
-        c,
-        "provider",
-        &s.seller,
-        "share_daily_claim",
-        &s,
-        &claim,
-        json!({"day": day}),
-        ts,
-    )?;
-    signal(c, &claim, &s, ts, false)?;
+    Share.open(c, &claim, problem, snapshot(c, &s, day, ts)?, ts)?;
     Ok(claim)
 }
 
+/// Restrict logs just as the buyer's daily breakdown does. Only aggregated
+/// status, timing and model fields leave this query.
+pub(crate) fn snapshot_for_claim(c: &Connection, id: &str, ts: i64) -> Result<Value> {
+    let (subscription, day): (String, i64) = c.query_row(
+        "SELECT subscription_id,day FROM share_daily_claims WHERE id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    snapshot(c, &sub(c, &subscription)?, day, ts)
+}
+fn snapshot(c: &Connection, s: &Sub, day: i64, ts: i64) -> Result<Value> {
+    let (start, end) = breakdown::Day::window(c, s, day, ts)?;
+    let raw:String=c.query_row("WITH logs AS MATERIALIZED (
+        SELECT status_code AS code,first_token_ms AS ms,coalesce(nullif(trim(actual_model),''),trim(model)) AS actual
+        FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
+        WHERE user_email=?1 AND is_health_check=0 AND created_at BETWEEN ?2 AND ?3 AND share_id=?4
+          AND coalesce(started_at_ms,created_at*1000)>=?5 AND coalesce(started_at_ms,created_at*1000)<?6
+          AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
+          AND NOT EXISTS(SELECT 1 FROM token_market_orders WHERE id=l.request_id)
+    ), times AS (SELECT ms,row_number() OVER (ORDER BY ms) AS n,count(*) OVER () AS total FROM logs WHERE ms>=0)
+    SELECT json_object('requests',count(*),'failed',count(*) FILTER(WHERE code NOT BETWEEN 200 AND 299),
+        'errors',(SELECT json_group_array(json_object('code',code,'count',n)) FROM (
+            SELECT code,count(*) AS n FROM logs WHERE code NOT BETWEEN 200 AND 299 GROUP BY code ORDER BY n DESC,code LIMIT 3)),
+        'models',(SELECT json_group_array(actual) FROM (SELECT DISTINCT actual FROM logs WHERE actual!='' AND code BETWEEN 200 AND 299 ORDER BY actual)),
+        'firstMs',(SELECT avg(ms) FROM times WHERE n BETWEEN (total+1)/2 AND (total+2)/2)) FROM logs",
+        params![s.email,start/1000,(end-1)/1000,s.share,start,end],|r|r.get(0))?;
+    let mut facts: Value =
+        serde_json::from_str(&raw).map_err(|e| AppError::Internal(e.to_string()))?;
+    if facts["firstMs"].is_null() {
+        facts.as_object_mut().unwrap().remove("firstMs");
+    }
+    let (down, back, amount): (i64, i64, i64) = c.query_row(
+        "SELECT max(down_seconds),sum(refund_units),
+        sum(CASE WHEN payout='disputed' THEN fee_units-refund_units ELSE 0 END)
+        FROM share_daily_settlements WHERE subscription_id=?1 AND day=?2",
+        params![s.id, day],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    facts["downSeconds"] = json!(down);
+    facts["autoRefundUnits"] = json!(units(back));
+    facts["amountUnits"] = json!(units(amount));
+    Ok(facts)
+}
+
+pub(crate) fn escalate(c: &Connection, claim: &str, ts: i64) -> Result<()> {
+    let id: String = c.query_row(
+        "SELECT subscription_id FROM share_daily_claims WHERE id=?1 AND resolved_ms IS NULL",
+        params![claim],
+        |r| r.get(0),
+    )?;
+    signal(c, claim, &sub(c, &id)?, ts, false)
+}
+
 fn signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) -> Result<()> {
+    if resolved && Share.waiting(c, claim)? {
+        return Ok(());
+    }
     crate::market_notifications::owner_signal_tx(
         c,
         "share_daily_claim",
@@ -101,6 +141,28 @@ pub(super) fn resolve(
     admin: &str,
     claim: &str,
     refund: bool,
+    note: &str,
+    expected: &str,
+    ts: i64,
+) -> Result<()> {
+    let state=c.query_row("SELECT response FROM market_claim_feedback WHERE market='share' AND claim_id=?1 AND closed_ms IS NULL",
+        params![claim],|r|r.get::<_,String>(0)).optional()?.ok_or_else(||missing("claim"))?;
+    if state != expected {
+        return Err(conflict(
+            "DAILY_CLAIM_CHANGED",
+            "Refresh before deciding",
+            json!({}),
+        ));
+    }
+    finish(c, admin, claim, refund, false, note, ts)
+}
+
+pub(crate) fn finish(
+    c: &Connection,
+    admin: &str,
+    claim: &str,
+    refund: bool,
+    withdraw: bool,
     note: &str,
     ts: i64,
 ) -> Result<()> {
@@ -126,6 +188,13 @@ pub(super) fn resolve(
         params![s.id, day],
         |r| r.get(0),
     )?;
+    if lots.is_empty() {
+        return Err(conflict(
+            "DAILY_CLAIM_CLOSED",
+            "No disputed payment",
+            json!({}),
+        ));
+    }
     let mut returned = 0;
     for lot in &lots {
         if refund {
@@ -136,6 +205,21 @@ pub(super) fn resolve(
                 params![lot, day],
             )?;
         }
+    }
+    if withdraw {
+        c.execute(
+            "UPDATE share_daily_claims SET resolved_ms=?2,resolved_by=?3 WHERE id=?1",
+            params![claim, ts, admin],
+        )?;
+        event(
+            c,
+            &s.id,
+            admin,
+            "claim_withdrawn",
+            json!({"claimId":claim,"day":day}),
+            ts,
+        )?;
+        return signal(c, claim, &s, ts, true);
     }
     let resolution = if refund { "refund" } else { "reject" };
     c.execute(
@@ -150,7 +234,7 @@ pub(super) fn resolve(
         json!({"claimId": claim, "day": day, "resolution": resolution, "refundUnits": units(returned)}),
         ts,
     )?;
-    let detail = json!({"day": day, "resolution": resolution, "amountUnits": units(returned)});
+    let detail = json!({"claimId":claim,"stage":resolution,"day": day, "resolution": resolution, "amountUnits": units(returned)});
     let key = format!("{claim}:decided");
     notify(
         c,

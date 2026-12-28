@@ -116,7 +116,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];
@@ -334,4 +334,17 @@ test("usage notices open the affected subscription or the seller's listings", ()
   assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=s%2F1&adjust=usage");
   assert.equal(notificationHref({ ...notice, payload: { tokenMarket: true } }), "/token-market/?view=selling");
   assert.equal(notificationHref({ ...notice, payload: { role: "provider", shareId: "sh" } }), "/share-market/?view=selling&focus=sh");
+});
+
+test("claim notices link to the exact seller row or buyer order", () => {
+  for (const market of ["share", "token"]) {
+    const entry = { ...item, eventKind: market === "share" ? "share_daily_claim" : "token_claim",
+      objectKind: market === "share" ? "share_daily" : "token_order", objectId: "id/1",
+      payload: { stage: "reminder", role: "provider", claimId: "case/1", summaryZh: "请回应", summaryEn: "Reply" } };
+    assert.equal(localizedNotice(entry, "zh-CN")?.summary, "请回应");
+    assert.equal(localizedNotice(entry, "en")?.summary, "Reply");
+    assert.equal(notificationHref(entry), `/${market}-market/?view=selling&claim=case%2F1`);
+    assert.equal(notificationHref({ ...entry, payload: { role: "buyer", stage: "declined" } }),
+      market === "share" ? "/share-market/?view=mine&daily=id%2F1" : "/token-market/?view=usage&order=id%2F1");
+  }
 });

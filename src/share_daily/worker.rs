@@ -21,8 +21,9 @@ enum Job {
     Exit,
     Settle,
     Refund,
+    Claim,
 }
-const JOBS: [Job; 15] = [
+const JOBS: [Job; 16] = [
     Job::Pool,
     Job::Unhandled,
     Job::Begin,
@@ -38,6 +39,7 @@ const JOBS: [Job; 15] = [
     Job::Exit,
     Job::Settle,
     Job::Refund,
+    Job::Claim,
 ];
 
 fn ids(c: &Connection, sql: &str, at: i64) -> Result<Vec<String>> {
@@ -102,6 +104,7 @@ fn due(c: &Connection, job: Job, ts: i64) -> Result<Vec<String>> {
             refund_notices::start(c, ts)?;
             settle::due(c, ts)
         }
+        Job::Claim => Share.due(c,ts),
         Job::Refund => refund_notices::due(c, ts),
     }
 }
@@ -135,6 +138,7 @@ fn run(c: &Connection, job: Job, id: &str, ts: i64) -> Result<()> {
         Job::Outage => outage_notices::sweep(c, id, ts),
         Job::Exit => outage::notice(c, id, ts),
         Job::Settle => settle::lot_days(c, id, ts),
+        Job::Claim => Share.tick(c, id, ts),
         Job::Refund => refund_notices::send(c, id, ts),
     }
 }

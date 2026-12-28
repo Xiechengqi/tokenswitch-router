@@ -809,7 +809,7 @@ fn impossible_usage_costs_nothing_and_stops_the_share() {
 }
 
 #[test]
-fn a_claim_informs_the_owner_without_moving_money() {
+fn a_claim_holds_payout_without_moving_money() {
     let c = memory(100);
     let t = terms(&c);
     let paid = |ts| {
@@ -817,8 +817,11 @@ fn a_claim_informs_the_owner_without_moving_money() {
         atomic(&c, |c| settle_tx(c, &a.order, complete(100), ts)).unwrap();
         a.order
     };
-    let claim =
-        |buyer: &str, id: &str, ts| atomic(&c, |c| claim_tx(c, buyer, id, "wrong answer", ts));
+    let claim = |buyer: &str, id: &str, ts| {
+        atomic(&c, |c| {
+            claim_tx(c, buyer, id, "unavailable", "wrong answer", ts)
+        })
+    };
     let payout = |id: &str| {
         c.query_row(
             "SELECT payout FROM token_market_orders WHERE id=?1",
@@ -831,7 +834,7 @@ fn a_claim_informs_the_owner_without_moving_money() {
     assert!(claim("other", &id, T).is_err());
     claim("b", &id, T).unwrap();
     claim("b", &id, T).unwrap();
-    assert_eq!(payout(&id), "pending");
+    assert_eq!(payout(&id), "disputed");
     assert!(verified_tx(&c, &id).unwrap());
     atomic(&c, |c| payout_tx(c, &id, "owner", "disputed", "look", T)).unwrap();
     let resolution = || {
@@ -2361,7 +2364,7 @@ fn a_stop_during_replacement_wait_never_reserves_a_probe_or_second_hold() {
 }
 
 #[test]
-fn maturity_closes_pending_claim_even_after_a_retry() {
+fn maturity_cannot_pay_an_open_claim_even_after_a_retry() {
     let c = memory(100);
     let t = terms(&c);
     let a = start(&c, &t, &[offer("p", "a")], T).unwrap();
@@ -2369,25 +2372,19 @@ fn maturity_closes_pending_claim_even_after_a_retry() {
     let due = T + 7 * 86400000;
     atomic(&c, |c| {
         settle_tx(c, id, complete(100), T)?;
-        claim_tx(c, "b", id, "review", due - 1)
+        claim_tx(c, "b", id, "unavailable", "review", due - 1)
     })
     .unwrap();
     for _ in 0..2 {
-        atomic(&c, |c| {
-            payout_tx(c, id, "router", "credited", "matured", due)
-        })
-        .unwrap();
+        assert!(
+            atomic(&c, |c| payout_tx(
+                c, id, "router", "credited", "matured", due
+            ))
+            .is_err()
+        );
     }
     assert!(verified_tx(&c, id).unwrap());
-    assert_eq!(
-        c.query_row(
-            "SELECT count(*) FROM token_market_claims WHERE resolved_ms IS NULL",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
+    assert_eq!(review::admin_state(&c, id).unwrap()["claimStatus"], "open");
 }
 
 #[test]
@@ -2400,7 +2397,7 @@ fn independent_review_and_dismissal_are_atomic_and_replayable() {
         let op = Uuid::new_v4();
         atomic(&c, |c| {
             settle_tx(c, id, complete(100), T)?;
-            claim_tx(c, "b", id, "incorrect", T + 1)?;
+            claim_tx(c, "b", id, "unavailable", "incorrect", T + 1)?;
             payout_tx(c, id, "owner", "disputed", "review", T + 2)?;
             if independent {
                 review::act(c, id, "owner", "risk_hold", "manual", None, T + 3)?;
@@ -2804,16 +2801,16 @@ fn maturity_drains_more_than_one_batch_and_preserves_claim_capacity() {
     let t = terms(&c);
     let mut ids = Vec::new();
     let maturity = T + 7 * 86400000;
-    for i in 0..53 {
+    for i in 0..58 {
         let a = start(&c, &t, &[offer("p", "s")], T).unwrap();
         let id = &a.order;
         settle_tx(&c, id, complete(100), T).unwrap();
         if i < 5 {
-            claim_tx(&c, "b", id, "claim", maturity - 1).unwrap();
-            claim_tx(&c, "b", id, "do not overwrite", maturity - 1).unwrap();
+            claim_tx(&c, "b", id, "unavailable", "claim", maturity - 1).unwrap();
+            claim_tx(&c, "b", id, "unavailable", "do not overwrite", maturity - 1).unwrap();
         } else if i == 5 {
-            assert!(claim_tx(&c, "b", id, "six", maturity - 1).is_err());
-            assert!(claim_tx(&c, "b", id, "late", maturity).is_err());
+            assert!(claim_tx(&c, "b", id, "unavailable", "six", maturity - 1).is_err());
+            assert!(claim_tx(&c, "b", id, "unavailable", "late", maturity).is_err());
         }
         ids.push(a.order);
     }
@@ -2823,7 +2820,7 @@ fn maturity_drains_more_than_one_batch_and_preserves_claim_capacity() {
     assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 50);
     assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 3);
     assert_eq!(worker::mature_one_batch(&c, maturity).unwrap(), 0);
-    assert_eq!(c.query_row("SELECT count(*) FROM token_market_claims WHERE reason='claim' AND close_reason='matured_without_decision' AND resolved_ms IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),5);
+    assert_eq!(c.query_row("SELECT count(*) FROM token_market_claims WHERE reason='claim' AND close_reason IS NULL AND resolved_ms IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),5);
     assert_eq!(
         c.query_row(
             "SELECT count(*) FROM token_market_orders WHERE payout='credited'",
@@ -2838,7 +2835,7 @@ fn maturity_drains_more_than_one_batch_and_preserves_claim_capacity() {
             r.get::<_, i64>(0)
         })
         .unwrap(),
-        0
+        5
     );
     for id in ids {
         assert!(verified_tx(&c, &id).unwrap());
@@ -2981,7 +2978,7 @@ fn the_daily_chart_shows_each_side_its_own_money_for_thirty_days() {
         chart("b", "buyer", json!({}), ts + 30 * 86400000),
         json!([])
     );
-    claim_tx(&c, "b", &a.order, "case", ts + 1).unwrap();
+    claim_tx(&c, "b", &a.order, "unavailable", "case", ts + 1).unwrap();
     review::act(&c, &a.order, "owner", "refunded", "refund", None, ts + 2).unwrap();
     assert_eq!(chart("b", "buyer", json!({}), ts + 3), point("0"));
     assert_eq!(chart("b", "buyer", json!({"key":key}), ts + 3), point("0"));
@@ -3097,7 +3094,15 @@ fn review_categories_count_each_liability_once_and_redact_private_fields() {
     );
     assert_eq!(inspect("s", "buyer", "all")["items"], json!([]));
     assert_eq!(admin("all")["review"]["count"], 0);
-    claim_tx(&c, "b", &a.order, "private claim text", ts + 1).unwrap();
+    claim_tx(
+        &c,
+        "b",
+        &a.order,
+        "unavailable",
+        "private claim text",
+        ts + 1,
+    )
+    .unwrap();
     review::act(
         &c,
         &a.order,
@@ -3109,14 +3114,15 @@ fn review_categories_count_each_liability_once_and_redact_private_fields() {
     )
     .unwrap();
     evidence::exception(&c, &a.order, "late_usage_conflict", ts + 3).unwrap();
-    for k in ["all", "claim", "evidence", "frozen"] {
+    assert_eq!(admin("claim")["items"], json!([]));
+    for k in ["all", "waiting", "evidence", "frozen"] {
         let response = admin(k);
         assert_eq!(response["review"]["count"], 1);
         assert_eq!(response["review"]["units"], "51148");
         let item = &response["items"][0];
         assert_eq!(item["verified"], 1);
-        assert_eq!(item["reviewHistory"].as_array().unwrap().len(), 4);
-        assert_eq!(item["restrictions"].as_array().unwrap().len(), 2);
+        assert_eq!(item["reviewHistory"].as_array().unwrap().len(), 5);
+        assert_eq!(item["restrictions"].as_array().unwrap().len(), 3);
         assert!(
             item["allowedActions"]
                 .as_array()
@@ -3144,7 +3150,7 @@ fn review_categories_count_each_liability_once_and_redact_private_fields() {
     assert!(!seller.to_string().contains("private claim text"));
     let bought = inspect("b", "buyer", "all");
     assert_eq!(bought["claimSlots"], 4);
-    assert_eq!(bought["items"][0]["allowedActions"], json!([]));
+    assert_eq!(bought["items"][0]["allowedActions"], json!(["withdraw"]));
     assert!(!bought.to_string().contains("specific internal note"));
     review::act(&c, &a.order, "owner", "refunded", "refund", None, ts + 4).unwrap();
     let ver = review::revision(&c, &a.order).unwrap();
@@ -3191,14 +3197,13 @@ fn a_disabled_seller_blocks_only_its_credit_and_recovers_without_a_second_paymen
     let a = strict_attempt(&c);
     seal(&c, &a);
     evidence::settle(&c, &a.order, T + 3000).unwrap();
-    claim_tx(&c, "b", &a.order, "case", T + 3001).unwrap();
     let ts = T + 8 * 86400000;
     c.execute("UPDATE users SET status='disabled' WHERE id='s'", [])
         .unwrap();
     assert_eq!(worker::mature_one_batch(&c, ts).unwrap(), 1);
     let blocked = review::admin_state(&c, &a.order).unwrap();
     assert_eq!(blocked["blocked"], "identity");
-    assert_eq!(blocked["claimStatus"], "open");
+    assert!(blocked["claimStatus"].is_null());
     assert_eq!(blocked["blockedSince"], ts);
     assert_eq!(worker::mature_one_batch(&c, ts + 59999).unwrap(), 0);
     c.execute("UPDATE users SET status='active' WHERE id='s'", [])
@@ -3207,7 +3212,7 @@ fn a_disabled_seller_blocks_only_its_credit_and_recovers_without_a_second_paymen
     assert_eq!(worker::mature_one_batch(&c, ts + 60001).unwrap(), 0);
     let paid = review::admin_state(&c, &a.order).unwrap();
     assert_eq!(paid["payout"], "credited");
-    assert_eq!(paid["closeReason"], "matured_without_decision");
+    assert!(paid["closeReason"].is_null());
     assert!(paid["blocked"].is_null());
     assert!(verified_tx(&c, &a.order).unwrap());
 }
@@ -3438,10 +3443,13 @@ fn concurrent_claim_and_maturity_decisions_serialize_across_connections() {
         .collect();
     let now = T + 7 * 86400000;
     for id in &orders[..4] {
-        atomic(&c, |c| claim_tx(c, "b", id, "first", now - 1)).unwrap();
+        atomic(&c, |c| {
+            claim_tx(c, "b", id, "unavailable", "first", now - 1)
+        })
+        .unwrap();
     }
     let pair = concurrent_writes::<2, _>(&c, |w, i| {
-        claim_tx(w, "b", &orders[4 + i], "fifth", now - 1)
+        claim_tx(w, "b", &orders[4 + i], "unavailable", "fifth", now - 1)
     });
     assert_eq!(pair.iter().filter(|r| r.is_ok()).count(), 1, "{pair:?}");
     assert!(pair.iter().any(|x| matches!(
@@ -3452,7 +3460,7 @@ fn concurrent_claim_and_maturity_decisions_serialize_across_connections() {
         })
     )));
     let duplicates = concurrent_writes::<2, _>(&c, |w, _| {
-        claim_tx(w, "b", &orders[0], "different", now - 1)
+        claim_tx(w, "b", &orders[0], "unavailable", "different", now - 1)
     });
     assert!(duplicates.iter().all(|r| r.is_ok()));
     assert_eq!(
@@ -3585,7 +3593,7 @@ fn legacy_final_claims_repair_without_reposting_money_or_inventing_a_ruling() {
         let id = start(&c, &t, &[offer("pool", "share")], T).unwrap().order;
         atomic(&c, |c| {
             settle_tx(c, &id, complete(1000), T)?;
-            claim_tx(c, "b", &id, "old claim", T + 1)?;
+            c.execute("INSERT INTO token_market_claims(order_id,buyer,reason,created_ms) VALUES(?1,'b','old claim',?2)",params![id,T+1])?;
             post_payout_tx(c, &id, actor, movement, "old flow", ts)
         })
         .unwrap();
@@ -3623,10 +3631,10 @@ fn review_alert_tracks_all_live_causes_and_recovers_once() {
         .collect::<crate::db::Result<Vec<_>>>()
         .unwrap()
     };
-    claim_tx(&c, "b", id, "check", T + 4000).unwrap();
+    claim_tx(&c, "b", id, "unavailable", "check", T + 4000).unwrap();
     let ts = T + 8 * 86400000;
-    review::blocked(&c, id, "identity", ts).unwrap();
     review::act(&c, id, "owner", "dismiss_claim", "seen", None, ts + 1).unwrap();
+    review::blocked(&c, id, "identity", ts).unwrap();
     assert_eq!(alerts(), ["firing"]);
     for _ in 0..2 {
         review::reminders(&c, ts + 86400000).unwrap();
@@ -4187,4 +4195,230 @@ fn usage_comparison_and_advisory_review_leave_each_charge_and_refund_unchanged()
     for refund in [true, false] {
         assert_eq!(run(false, refund), run(true, refund));
     }
+}
+
+fn claimed_order(c: &Connection, ts: i64) -> String {
+    let a = start(c, &terms(c), &[offer("p", "share")], ts).unwrap();
+    atomic(c,|c|{
+        c.execute("UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",params![a.id,ts+15])?;
+        settle_tx(c,&a.order,complete(100),ts+100)?;
+        c.execute("INSERT INTO usage_observations(market,request_id,share_id,installation,buyer,seller,input_count,output_count,thinking_off,observed_ms)
+            VALUES('token',?1,'share','i','b','s',0,95,1,?2)",params![a.order,ts+100])?;
+        claim_tx(c,"b",&a.order,"usage","please check",ts+101)
+    }).unwrap();
+    a.order
+}
+
+#[test]
+fn token_claim_snapshot_is_scoped_and_only_disagreements_enter_review() {
+    use market_claims::Action::*;
+    let c = memory(500);
+    catalog(&c);
+    let id = claimed_order(&c, T);
+    let inspect = |category: &str| {
+        control::inspect_ledger(
+            &c,
+            "owner",
+            "admin",
+            json!({"review":true,"reviewKind":category}),
+            T + 200,
+        )
+        .unwrap()
+    };
+    assert_eq!(inspect("all")["review"]["count"], 0);
+    assert_eq!(inspect("waiting")["items"][0]["id"], id);
+    assert_eq!(Token.selling(&c, "other").unwrap()["items"], json!([]));
+    c.execute("UPDATE usage_observations SET output_count=200", [])
+        .unwrap();
+    let data = Token.selling(&c, "s").unwrap();
+    let item = &data["items"][0];
+    for field in ["buyer", "buyerEmail", "keyId", "keyLabel", "referenceId"] {
+        assert!(item.get(field).is_none())
+    }
+    assert!(!data.to_string().contains("web") && !data.to_string().contains("buyer@example.org"));
+    assert_eq!(item["reason"], "please check");
+    assert_eq!(item["facts"]["reported"]["output"], 100);
+    assert_eq!(item["facts"]["router"]["output"], 95);
+    assert_eq!(item["facts"]["firstMs"], 15);
+    assert_eq!(item["facts"]["totalMs"], 100);
+    assert_eq!(item["facts"]["amountUnits"], billed(&c, &id).1.to_string());
+    let respond = |user: &str, action, reason: &str| {
+        atomic(&c, |c| Token.respond(c, &id, user, action, reason, T + 300))
+    };
+    assert!(matches!(
+        respond("b", Refund, ""),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        respond("s", Withdraw, ""),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(respond("s", Decline, "短理由").is_err());
+    let stale = review::revision(&c, &id).unwrap();
+    respond("s", Decline, "usage is correct").unwrap();
+    assert!(respond("b", Withdraw, "").is_err());
+    assert!(respond("s", Refund, "").is_err());
+    assert!(
+        atomic(&c, |c| review::operate(
+            c,
+            "owner",
+            &id,
+            "refunded",
+            "checked",
+            None,
+            Some(Uuid::new_v4()),
+            Some(stale),
+            T + 350
+        ))
+        .is_err()
+    );
+    let queue = inspect("claim");
+    assert_eq!(queue["openClaims"], 1);
+    let claim = &queue["items"][0]["claim"];
+    assert_eq!(claim["reason"], "please check");
+    assert_eq!(claim["reply"], "usage is correct");
+    assert_eq!(claim["facts"], item["facts"]);
+    let due = T + MATURITY_MS + 100;
+    for at in [due, due + 1, due + 86400000] {
+        atomic(&c, |c| review::reminders(c, at)).unwrap();
+        assert_eq!(worker::mature_one_batch(&c, at).unwrap(), 0);
+    }
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM token_market_audit WHERE action='review_alert' AND subject=?1",
+            params![id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    atomic(&c, |c| {
+        review::act(
+            c,
+            &id,
+            "owner",
+            "refunded",
+            "verified",
+            None,
+            due + 86400001,
+        )
+    })
+    .unwrap();
+    assert_eq!(review::admin_state(&c, &id).unwrap()["payout"], "refunded");
+    assert!(verified_tx(&c, &id).unwrap());
+}
+
+#[test]
+fn token_timeout_on_two_connections_posts_once_and_a_withdrawal_keeps_the_due_date() {
+    use market_claims::Action::*;
+    let c = memory(500);
+    let id = claimed_order(&c, T);
+    let due = T + 101 + 3 * 86400000;
+    for _ in 0..2 {
+        atomic(&c, |c| Token.tick(c, &id, due - 86400000)).unwrap();
+    }
+    let count = |kind: &str, user: &str| {
+        c.query_row("SELECT count(*) FROM market_notification_outbox WHERE event_kind=?1 AND recipient_user_id=?2",params![kind,user],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(count("token_claim", "s"), 2);
+    let before = wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units;
+    assert!(
+        concurrent_writes::<2, _>(&c, |w, _| Token.tick(w, &id, due))
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert!(atomic(&c, |c| Token.respond(c, &id, "s", Refund, "", due)).is_err());
+    assert_eq!(count("token_refunded", "b"), 1);
+    assert_eq!(
+        wallet::wallet_snapshot_tx(&c, "b").unwrap().available_units - before,
+        billed(&c, &id).1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT closed_by FROM token_market_claims WHERE order_id=?1",
+            params![id],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "timeout"
+    );
+    let second = claimed_order(&c, T + 1000);
+    atomic(&c, |c| {
+        Token.respond(c, &second, "b", Withdraw, "", T + 2000)
+    })
+    .unwrap();
+    assert!(atomic(&c, |c| claim_tx(c, "b", &second, "model", "", T + 2001)).is_err());
+    let due = T + 1100 + MATURITY_MS;
+    assert_eq!(worker::mature_one_batch(&c, due - 1).unwrap(), 0);
+    assert_eq!(worker::mature_one_batch(&c, due).unwrap(), 1);
+    assert_eq!(
+        review::admin_state(&c, &second).unwrap()["payout"],
+        "credited"
+    );
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn seller_refund_owner_ruling_and_withdrawal_have_one_winner() {
+    let c = memory(500);
+    let id = claimed_order(&c, T);
+    let rev = review::revision(&c, &id).unwrap();
+    let results = concurrent_writes::<4, _>(&c, |w, i| match i {
+        0 | 1 => Token.respond(w, &id, "s", market_claims::Action::Refund, "", T + 200),
+        2 => Token.respond(w, &id, "b", market_claims::Action::Withdraw, "", T + 200),
+        _ => review::operate(
+            w,
+            "owner",
+            &id,
+            "dismiss_claim",
+            "checked",
+            None,
+            Some(Uuid::new_v4()),
+            Some(rev),
+            T + 200,
+        )
+        .map(|_| ()),
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(verified_tx(&c, &id).unwrap());
+    wallet::reconcile_wallet_tx(&c, "b").unwrap();
+}
+
+#[test]
+fn three_owner_dismissals_and_an_unavailable_seller_skip_automatic_refunds() {
+    let c = memory(500);
+    for i in 0..3 {
+        let ts = T + i * 1000;
+        let id = claimed_order(&c, ts);
+        assert_eq!(Token.selling(&c, "s").unwrap()["items"][0]["id"], id);
+        atomic(&c, |c| {
+            review::act(c, &id, "owner", "dismiss_claim", "reviewed", None, ts + 200)
+        })
+        .unwrap();
+    }
+    let manual = claimed_order(&c, T + 4000);
+    assert_eq!(Token.selling(&c, "s").unwrap()["items"], json!([]));
+    assert!(
+        atomic(&c, |c| Token.respond(
+            c,
+            &manual,
+            "s",
+            market_claims::Action::Refund,
+            "",
+            T + 4300
+        ))
+        .is_err()
+    );
+    atomic(&c, |c| Token.tick(c, &manual, T + 4 * 86400000)).unwrap();
+    assert_eq!(
+        review::admin_state(&c, &manual).unwrap()["payout"],
+        "disputed"
+    );
+    let c = memory(500);
+    let id = claimed_order(&c, T);
+    c.execute("UPDATE users SET status='disabled' WHERE id='s'", [])
+        .unwrap();
+    atomic(&c, |c| Token.tick(c, &id, T + 4 * 86400000)).unwrap();
+    assert_eq!(review::admin_state(&c, &id).unwrap()["payout"], "disputed");
+    assert_eq!(Token.selling(&c, "s").unwrap()["items"], json!([]));
 }

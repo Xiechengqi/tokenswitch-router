@@ -33,6 +33,7 @@ mod ip_blacklist_stats;
 mod key_errors;
 mod market_access;
 mod market_alerts;
+mod market_claims;
 mod market_client_trials;
 mod market_commission;
 mod market_common;

@@ -107,7 +107,7 @@ export function localizedNotice(item: UserNotification, locale: string) {
   if (eventKind === "voucher_order_updated") return voucherOrderNotice(payload, locale);
   if (category !== "system" && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_expiring", "client_termination_settled", "renewal_upcoming_shortfall",
-    "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
+    "share_daily_claim", "token_claim", "secret_exposed", "usage_high", "token_price_blocked", "token_price_up",
     "market_sold", "seller_income_week", "share_daily_down", "share_daily_back", "share_daily_refunded", "share_daily_changed", "share_daily_listing_idle", "share_daily_renewal",
     "share_daily_renewal_short", "share_daily_paused", "share_daily_quota_low", "share_daily_quota_used"].includes(eventKind)) return null;
   const zh = locale.startsWith("zh");
@@ -155,6 +155,15 @@ export function notificationHref(item: UserNotification): string {
   if (item.eventKind === "earnings_converted") return WALLET_SELL_HREF;
   if (item.objectKind === "share_termination" || item.eventKind === "share_termination_updated") {
     return `/share-market/?terminationId=${encodeURIComponent(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId)}`;
+  }
+  if (["token_claim", "share_daily_claim"].includes(item.eventKind) && item.payload.role === "provider" &&
+      ["opened", "reminder"].includes(String(item.payload.stage)) && typeof item.payload.claimId === "string") {
+    const market = item.eventKind === "token_claim" ? "token" : "share";
+    return `/${market}-market/?view=selling&claim=${encodeURIComponent(item.payload.claimId)}`;
+  }
+  if (item.objectKind === "token_order") {
+    const view = item.payload.role === "provider" ? "selling" : "usage";
+    return `/token-market/?view=${view}&order=${encodeURIComponent(item.objectId)}`;
   }
   if (item.objectKind === "share_daily") {
     if (item.eventKind === "share_daily_listing_idle") return shareMarketHref({ workspace: "selling", shareId: item.objectId });

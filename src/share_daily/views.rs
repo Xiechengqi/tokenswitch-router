@@ -349,6 +349,13 @@ fn summary(
         // The seller granted this account access and sees it on the Client.
         view["buyerEmail"] = json!(s.email);
     } else {
+        let mut latest=c.query_row(
+            "SELECT id,day,reason,opened_ms,resolution,note,resolved_ms FROM share_daily_claims WHERE subscription_id=?1 ORDER BY resolved_ms IS NULL DESC,opened_ms DESC LIMIT 1",
+            params![s.id],claim_row).optional()?;
+        if let Some(claim) = latest.as_mut() {
+            attach_claim(c, claim)?;
+        }
+        view["latestClaim"] = json!(latest);
         if !s.whole && !s.trial {
             if s.current > 0 && s.status == "active" {
                 view["minParallel"] = json!(concurrency::minimum(
@@ -505,7 +512,7 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
             )
         },
     )?;
-    let claims = rows(
+    let mut claims = rows(
         c,
         "SELECT id,day,reason,opened_ms,resolution,note,resolved_ms FROM share_daily_claims WHERE subscription_id=?1 ORDER BY opened_ms DESC",
         params![s.id],
@@ -519,8 +526,16 @@ pub(super) fn detail(c: &Connection, s: &Sub, seller: bool, ts: i64) -> Result<V
     view["days"] = days.into();
     view["usage"] = usage.into();
     view["outages"] = outages.into();
+    for claim in &mut claims {
+        attach_claim(c, claim)?;
+    }
     view["claims"] = claims.into();
     Ok(view)
+}
+
+fn attach_claim(c: &Connection, claim: &mut Value) -> Result<()> {
+    let id = claim["id"].as_str().unwrap_or_default().to_owned();
+    Share.attach(c, &id, claim)
 }
 
 fn claim_row(r: &Row<'_>) -> crate::db::Result<Value> {
@@ -817,21 +832,27 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
 }
 
 pub(super) fn admin(c: &Connection) -> Result<Value> {
-    let claims = rows(
+    let mut claims = rows(
         c,
-        "SELECT k.id,k.day,k.reason,k.opened_ms,k.resolution,k.note,k.resolved_ms,k.subscription_id,s.share_id,
+        "SELECT k.id,k.day,k.reason,k.opened_ms,k.resolution,k.note,k.resolved_ms,k.subscription_id,coalesce(h.subdomain,'Share'),
             (SELECT SUM(fee_units-refund_units) FROM share_daily_settlements d WHERE d.subscription_id=s.id AND d.day=k.day)
          FROM share_daily_claims k JOIN share_daily_subscriptions s ON s.id=k.subscription_id
-         ORDER BY k.resolved_ms IS NOT NULL,k.opened_ms DESC LIMIT 200",
+         LEFT JOIN shares h ON h.share_id=s.share_id
+         WHERE k.id IN (SELECT claim_id FROM market_claim_feedback WHERE market='share' AND closed_ms IS NULL
+            UNION ALL SELECT id FROM (SELECT id FROM share_daily_claims WHERE resolved_ms IS NOT NULL ORDER BY opened_ms DESC LIMIT 200))
+         ORDER BY k.resolved_ms IS NOT NULL,k.opened_ms DESC",
         [],
         |r| {
             let mut view = claim_row(r)?;
             view["subscriptionId"] = json!(r.get::<_, String>(7)?);
-            view["shareId"] = json!(r.get::<_, String>(8)?);
+            view["share"] = json!(r.get::<_, String>(8)?);
             view["disputableUnits"] = json!(number(r.get(9)?));
             Ok(view)
         },
     )?;
+    for claim in &mut claims {
+        attach_claim(c, claim)?;
+    }
     let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
     Ok(json!({
         "policy": policy(c)?,

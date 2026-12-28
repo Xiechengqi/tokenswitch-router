@@ -95,22 +95,7 @@ impl Day {
         if !(0..=day_of(ts)).contains(&day) {
             return Err(missing("subscription day"));
         }
-        // An expansion adds quota, not service time. Closing stops service
-        // even if the Client acknowledges revocation later.
-        let (applied, stop): (i64, i64) = c.query_row(
-            "SELECT l.applied_ms, COALESCE(
-                (SELECT MIN(created_ms) FROM share_daily_events WHERE subject=?1 AND kind='closing'),
-                s.ended_ms, ?3)
-             FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
-             WHERE l.subscription_id=?1 AND l.kind='base' AND l.status!='failed' AND l.applied_ms IS NOT NULL
-               AND l.first_day<=?2 AND l.first_day+l.days>?2",
-            params![id, day, ts+1], |r| Ok((r.get(0)?,r.get(1)?)),
-        ).optional()?.ok_or_else(|| missing("subscription day"))?;
-        let start = (day * DAY_MS).max(applied).max(sub.created);
-        let end = ((day + 1) * DAY_MS).min(stop).min(ts + 1);
-        if start >= end {
-            return Err(missing("subscription day"));
-        }
+        let (start, end) = Self::window(c, &sub, day, ts)?;
         let used = if sub.whole {
             c.query_row(
                 "SELECT renter_picos FROM share_daily_self_use WHERE subscription_id=?1 AND day=?2",
@@ -130,6 +115,26 @@ impl Day {
             used,
             expired: end <= ts - retention * DAY_MS,
         })
+    }
+
+    pub(super) fn window(c: &Connection, sub: &Sub, day: i64, ts: i64) -> Result<(i64, i64)> {
+        // An expansion adds quota, not service time. Closing stops service
+        // even if the Client acknowledges revocation later.
+        let (applied, stop): (i64, i64) = c.query_row(
+            "SELECT l.applied_ms, COALESCE(
+                (SELECT MIN(created_ms) FROM share_daily_events WHERE subject=?1 AND kind='closing'),
+                s.ended_ms, ?3)
+             FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
+             WHERE l.subscription_id=?1 AND l.kind='base' AND l.status!='failed' AND l.applied_ms IS NOT NULL
+               AND l.first_day<=?2 AND l.first_day+l.days>?2",
+            params![sub.id, day, ts+1], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?.ok_or_else(|| missing("subscription day"))?;
+        let start = (day * DAY_MS).max(applied).max(sub.created);
+        let end = ((day + 1) * DAY_MS).min(stop).min(ts + 1);
+        if start >= end {
+            return Err(missing("subscription day"));
+        }
+        Ok((start, end))
     }
 
     pub fn expired_view(&self) -> Value {

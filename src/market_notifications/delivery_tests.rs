@@ -772,7 +772,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         for output in [&subject, &html, &text] {
             let bilingual = matches!(
                 kind.kind,
-                "usage_high"
+                "token_claim"
+                    | "share_daily_claim"
+                    | "usage_high"
                     | "secret_exposed"
                     | "token_price_blocked"
                     | "token_price_up"
@@ -1956,5 +1958,34 @@ fn high_usage_has_one_purpose_and_local_links_for_each_recipient() {
                 assert!(text.contains("缓存") && text.contains("cache"));
             }
         }
+    }
+}
+
+#[test]
+fn claim_notices_link_to_the_seller_row_without_free_text() {
+    let c = db();
+    for (event, market) in [("token_claim", "token"), ("share_daily_claim", "share")] {
+        c.execute("INSERT INTO market_claim_feedback(market,claim_id,seller,deadline_ms,notified) VALUES(?1,'case','user',?2,1)",
+            params![market,DateTime::parse_from_rfc3339(AT).unwrap().timestamp_millis()+259200000]).unwrap();
+        let notice = item(
+            event,
+            json!({"claimId":"case","stage":"opened","role":"provider","reason":"private-text"}),
+        );
+        assert!(kind(event).unwrap().mandatory);
+        assert_eq!(purpose(&notice), Some("market_claim"));
+        for text in [
+            render_email(&notice, "https://router.example").2,
+            render(&notice, "https://router.example").1,
+        ] {
+            assert!(text.contains(&format!("/{market}-market/?view=selling&claim=case")));
+            assert!(text.contains("72") && !text.contains("private-text"));
+        }
+        assert!(notice_current_tx(&c, &notice, AT).unwrap());
+        c.execute(
+            "UPDATE market_claim_feedback SET response='withdrawn' WHERE market=?1",
+            params![market],
+        )
+        .unwrap();
+        assert!(!notice_current_tx(&c, &notice, AT).unwrap());
     }
 }

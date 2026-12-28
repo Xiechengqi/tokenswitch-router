@@ -64,6 +64,12 @@ pub(crate) struct NotificationKind {
 
 pub(crate) const KINDS: &[NotificationKind] = &[
     NotificationKind {
+        kind: "token_claim",
+        mandatory: true,
+        subject_en: "Token order claim",
+        subject_zh: "Token 订单申诉",
+    },
+    NotificationKind {
         kind: "token_restricted",
         mandatory: true,
         subject_en: "Token Market earnings on hold",
@@ -1404,6 +1410,35 @@ pub(crate) struct LocalizedCopy {
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     match event {
+        "share_daily_claim" | "token_claim" => {
+            let entry = kind(event)?;
+            let (zh, en) = match p["stage"].as_str() {
+                Some("opened") => (
+                    "买家提交了反馈。请在72小时内退款或说明理由，逾期自动退款。",
+                    "A buyer reported a problem. Refund or explain within 72 hours. No reply means an automatic refund.",
+                ),
+                Some("reminder") => (
+                    "还剩不到24小时。请退款或说明理由，逾期自动退款。",
+                    "24 hours or less left. Refund or explain before the automatic refund.",
+                ),
+                Some("declined") => (
+                    "卖家不同意退款，等站长判。",
+                    "The seller disagreed. The site owner will review the claim.",
+                ),
+                Some("refund") => (
+                    "款项已退回买家钱包。",
+                    "The refund is in the buyer’s wallet.",
+                ),
+                Some("reject") => ("站长已驳回申诉。", "The site owner dismissed the claim."),
+                _ => ("申诉有更新。", "The claim was updated."),
+            };
+            Some(LocalizedCopy {
+                title_zh: entry.subject_zh.into(),
+                title_en: entry.subject_en.into(),
+                zh: zh.into(),
+                en: en.into(),
+            })
+        }
         "usage_high" => Some(crate::token_market::usage_check::copy(p)),
         "secret_exposed" => Some(crate::secret_protection::copy(p)),
         "token_price_blocked" | "token_price_up" => {

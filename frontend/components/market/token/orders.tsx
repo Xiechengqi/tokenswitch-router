@@ -20,6 +20,7 @@ import {
   Table2,
   Wallet,
 } from "lucide-react";
+import { ClaimFields, ClaimPolicy, ClaimRecord, ClaimStatus, type Feedback, type Problem } from "../claims";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
@@ -76,6 +77,7 @@ const STATUSES = [
 ];
 
 export type Operation = {
+  claim?: Feedback;
   rule?: number;
   expectedRevision?: number;
   holdId?: string;
@@ -499,7 +501,7 @@ export function Orders({
           stale={refresh}
           done={() => {
             act(undefined);
-            select("");
+            if (op.action !== "claim") select("");
             refresh();
           }}
         />
@@ -524,6 +526,8 @@ export function OperationDialog({
   stale: () => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
+  const [problem, choose] = React.useState<Problem>("unavailable");
   const [reason, setReason] = React.useState("");
   const pending = React.useRef<{ key: string; id: string } | null>(null);
   const { run, busy, error } = useAction();
@@ -536,7 +540,9 @@ export function OperationDialog({
           throw Error(w("订单已结束或不再接受取消。", "This order can no longer be cancelled."));
         }
       } else if (op.action === "claim") {
-        await api("me/orders/" + op.subject + "/dispute", "POST", { reason: reason.trim() });
+        await api("me/orders/" + op.subject + "/dispute", "POST", { problem, reason: reason.trim() });
+      } else if (op.action === "withdraw") {
+        await api("me/claims/" + op.subject, "POST", { action: "withdraw" });
       } else {
         const key = JSON.stringify([op, reason.trim()]);
         if (pending.current?.key !== key) pending.current = { key, id: crypto.randomUUID() };
@@ -574,14 +580,16 @@ export function OperationDialog({
         <Button
           className="h-11"
           variant="primary"
-          isDisabled={busy || (op.action !== "cancel" && !reason.trim())}
+          isDisabled={busy || (op.action === "claim"
+            ? problem === "other" && [...reason.trim()].length < 5
+            : !["cancel", "withdraw"].includes(op.action) && !reason.trim())}
           onPress={commit}
         >
           {op.label}
         </Button>
       }
     >
-      <p>
+      {op.action !== "claim" && <p>
         {op.action === "cancel"
           ? op.rule === 2
             ? w(
@@ -592,11 +600,7 @@ export function OperationDialog({
                 "停止后按已用内容估算，输入按未缓存价计算。同一 Key 或网页体验在相同供应商、模型和单价下的最近正常实付更高时，按该金额收费。",
                 "You pay the higher of estimated usage (uncached input) and the last successful payment for this key or web trial with the same supplier, model and rates.",
               )
-          : op.action === "claim"
-            ? w(
-                "平台会核查这笔订单。成立后全额退回钱包，每笔订单只能提交一次。",
-                "We will review this order. If accepted, the full amount returns to your wallet. One dispute per order.",
-              )
+          : op.action === "withdraw" ? t("market.claim.withdrawConfirm")
             : op.action === "refunded"
               ? w(
                   "全额退回买家钱包并终止此订单的所有收益冻结。",
@@ -605,18 +609,18 @@ export function OperationDialog({
               : op.action === "dismiss_claim"
                 ? w("关闭争议并解除本案冻结，其他冻结继续有效。", "Close the dispute and release only its own hold.")
                 : (op.hint ?? w("操作会写入审计记录。", "This action will be audited."))}
-      </p>
-      {op.action === "cancel" ? null : (
+      </p>}
+      {op.claim && <ClaimRecord claim={op.claim} />}
+      {op.action === "dismiss_claim" && <p className={muted}>{t("market.claim.reviewNote")}</p>}
+      {op.action === "claim" ? (
+        <ClaimFields problem={problem} choose={choose} reason={reason} edit={setReason} />
+      ) : !["cancel", "withdraw"].includes(op.action) && (
         <textarea
           className={field + " min-h-24 py-2"}
           aria-label={w("原因", "Reason")}
-          placeholder={
-            op.action === "claim"
-              ? w("说明问题，例如回答为空、用量明显偏高", "What went wrong, such as an empty answer or excessive usage")
-              : w("填写原因", "Reason required")
-          }
+          placeholder={w("填写原因", "Reason required")}
           value={reason}
-          maxLength={op.action === "claim" ? 500 : 160}
+          maxLength={160}
           onChange={(e) => setReason(e.target.value)}
         />
       )}
@@ -767,6 +771,8 @@ export function Details({
       : !o.claim && (o.payout === "pending" || o.payout === "disputed") && (o.unlockMs ?? 0) > openedAt)
   )
     actions.push({ action: "claim", subject: o.id, label: w("提交争议", "Dispute this charge") });
+  if (!seller && !admin && o.allowedActions?.includes("withdraw"))
+    actions.push({ action: "withdraw", subject: o.id, label: t("market.claim.withdraw") });
   const available = actions.filter(
     (a) => a.action === "block" || !o.allowedActions || o.allowedActions.includes(a.action),
   );
@@ -778,6 +784,7 @@ export function Details({
     prompt({
       about: modelName(o.model) + " · " + date(o.startedMs) + " · " + net(o, seller),
       ...a,
+      claim: admin && ["dismiss_claim", "refunded"].includes(a.action) ? o.claim : undefined,
       expectedRevision: o.revision,
       rule: o.stopRule ?? o.rule,
     });
@@ -817,8 +824,9 @@ export function Details({
       </div>
       {o.claim ? (
         <div className="grid gap-0.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-900">
-          <b className="font-semibold">{claimText(w, o.claim)}</b>
-          <span className="break-words">{o.claim.reason}</span>
+          <b className="font-semibold [overflow-wrap:anywhere]"><ClaimStatus claim={o.claim} fallback={claimText(w, o.claim)} /></b>
+          <ClaimRecord claim={o.claim} />
+          {!admin && <ClaimPolicy claim={o.claim} />}
         </div>
       ) : null}
       {admin && o.verified === 0 && o.settledMs ? (

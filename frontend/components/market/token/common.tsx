@@ -1,5 +1,6 @@
 "use client";
 
+import type { Feedback } from "../claims";
 import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Check, ChevronRight, Copy, Eye, EyeOff, TriangleAlert } from "lucide-react";
@@ -313,7 +314,7 @@ export type Order = {
     };
   }[];
   verified?: number;
-  claim?: {
+  claim?: Feedback & {
     closeReason?: string;
     reason: string;
     createdMs: number;

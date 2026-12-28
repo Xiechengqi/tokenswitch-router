@@ -296,6 +296,23 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         }
         return Some(url.to_string());
     }
+    if matches!(
+        item.event_kind.as_str(),
+        "share_daily_claim" | "token_claim"
+    ) && field(&item.payload, "role") == Some("provider")
+        && matches!(field(&item.payload, "stage"), Some("opened" | "reminder"))
+        && let Some(id) = field(&item.payload, "claimId")
+    {
+        url.set_path(if item.event_kind == "token_claim" {
+            "/token-market/"
+        } else {
+            "/share-market/"
+        });
+        url.query_pairs_mut()
+            .append_pair("view", "selling")
+            .append_pair("claim", id);
+        return Some(url.to_string());
+    }
     if item.event_kind.starts_with("token_") {
         url.set_path("/token-market/");
         url.query_pairs_mut().append_pair(
@@ -711,7 +728,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Daily quota could not be activated",
             "Your access could not be set up, so the whole amount went back to your wallet. You can try again or choose another Share.",
         ),
-        "usage_high"
+        "token_claim"
+        | "share_daily_claim"
+        | "usage_high"
         | "secret_exposed"
         | "token_price_blocked"
         | "token_price_up"
@@ -756,10 +775,6 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         "share_daily_refunded" => (
             "Unavailable daily quota refunded",
             "Quota you could not use because the Share was unavailable was refunded to your wallet.",
-        ),
-        "share_daily_claim" => (
-            "Daily quota claim updated",
-            "A claim about one day of daily quota was opened or decided. Open the Share Market for details.",
         ),
         "share_daily_quota_low" | "share_daily_quota_used"
             if p["overflowLimitUsd"].as_i64().is_some_and(|n| n > 0) =>
@@ -1203,6 +1218,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         } else {
             "View listings"
         }
+    } else if matches!(
+        item.event_kind.as_str(),
+        "token_claim" | "share_daily_claim"
+    ) {
+        "View claim"
     } else if item.event_kind == "secret_exposed" {
         "Review keys"
     } else if item.event_kind.starts_with("token_price_") {

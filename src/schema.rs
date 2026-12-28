@@ -655,6 +655,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (208, include_str!("../schema/0208_share_keys.sql")),
     (209, include_str!("../schema/0209_secret_protection.sql")),
     (210, include_str!("../schema/0210_usage_comparison.sql")),
+    (
+        211,
+        include_str!("../schema/0211_market_claim_feedback.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1610,8 +1614,8 @@ mod tests {
     // Migration 198 adds PerPay revisions, quotes, orders, deliveries, receipts and decisions.
     // Migration 199 keeps the stock alerts buyers wait for across the markets.
     // Migration 208 adds call-only key requests, daily use and older key aliases.
-    // Migration 210 adds independent usage observations and rolling comparisons.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 432;
+    // Migration 211 adds the shared seller response window.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 433;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -7262,6 +7266,18 @@ mod tests {
             2
         );
         assert_eq!(n("SELECT count(*) FROM token_market_review_queue"), 4);
+        assert_eq!(
+            n(
+                "SELECT count(*) FROM market_claim_feedback WHERE market='token' AND notified=0 AND deadline_ms>unixepoch()*1000+71*3600000"
+            ),
+            2
+        );
+        assert_eq!(
+            n(
+                "SELECT count(*) FROM token_market_restrictions WHERE kind='claim' AND released_ms IS NULL"
+            ),
+            2
+        );
         assert_eq!(
             n("SELECT count(*) FROM token_market_claims WHERE resolution IS NULL"),
             4

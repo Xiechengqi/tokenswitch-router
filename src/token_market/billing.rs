@@ -10,7 +10,7 @@ use pricing::Terms;
 
 pub(super) const MINIMUM: i64 = 10 * crate::market_common::MONEY_UNITS_PER_MINOR;
 pub(crate) const MATURITY_MS: i64 = 7 * 86_400_000;
-/// Legacy contracts alone used a daily threshold for charging disconnects.
+/// Per-buyer cap on unresolved claims.
 pub(super) const OPEN_CLAIMS: i64 = 5;
 
 /// What this request can plausibly use, fixed before a seller sees it.
@@ -570,18 +570,20 @@ pub(super) fn signal_tx(
     )
 }
 
-/// Ask the Owner to review a paid order. Funds stay on their schedule until
-/// the Owner freezes them, so this cannot be used to hold a seller hostage.
+/// Place a claim hold without moving money or changing the original due date.
 pub(super) fn claim_tx(
     c: &Connection,
     buyer: &str,
     id: &str,
+    problem: &str,
     reason: &str,
     now: i64,
 ) -> Result<()> {
+    market_claims::validate(problem, reason)?;
+    let reason = reason.trim();
     let (payout, unlock): (Option<String>, Option<i64>) = c
         .query_row(
-            "SELECT payout,unlock_ms FROM token_market_orders WHERE id=?1 AND buyer=?2",
+            "SELECT payout,unlock_ms FROM token_market_orders WHERE id=?1 AND buyer=?2 AND paid_units>0",
             params![id, buyer],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -594,7 +596,14 @@ pub(super) fn claim_tx(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if claimed {
-        return Ok(());
+        if c.query_row(
+            "SELECT resolved_ms IS NULL FROM token_market_claims WHERE order_id=?1",
+            params![id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        return Err(AppError::Conflict("This order was already disputed".into()));
     }
     if !matches!(payout.as_deref(), Some("pending" | "disputed")) || unlock.is_none_or(|t| t <= now)
     {
@@ -615,19 +624,19 @@ pub(super) fn claim_tx(
         "INSERT INTO token_market_claims(order_id,buyer,reason,created_ms) VALUES(?1,?2,?3,?4)",
         params![id, buyer, reason, now],
     )?;
-    review::bump(c, id)?;
-    audit(c, buyer, "claim", id, json!({"reason":reason}), now)?;
-    signal_tx(
+    review::restrict(c, id, "router", "claim", "claim", now)?;
+    audit(
         c,
-        "token_dispute",
+        buyer,
+        "claim",
         id,
-        json!({"orderId":id,"reason":reason}),
+        json!({"problem":problem,"reason":reason}),
         now,
-        false,
-    )
+    )?;
+    Token.open(c, id, problem, review::snapshot(c, id)?, now)
 }
 
-/// Close a claim once the Owner has decided. Returns false without one.
+/// Close the claim, if any, inside the existing payout transaction.
 pub(super) fn resolve_claim_tx(
     c: &Connection,
     id: &str,
@@ -641,7 +650,9 @@ pub(super) fn resolve_claim_tx(
     {
         return Ok(false);
     }
-    signal_tx(c, "token_dispute", id, json!({"orderId":id}), now, true)?;
+    if !Token.waiting(c, id)? {
+        signal_tx(c, "token_dispute", id, json!({"orderId":id}), now, true)?;
+    }
     Ok(true)
 }
 

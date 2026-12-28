@@ -1,5 +1,6 @@
 "use client";
 
+import { ClaimStatus } from "../claims";
 import * as React from "react";
 import { ChevronRight } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -99,7 +100,7 @@ export function OrderTable({
             {group.items.map((o) => {
               const used = tokens(o);
               const note = o.claim
-                ? claimText(w, o.claim)
+                ? <ClaimStatus claim={o.claim} fallback={claimText(w, o.claim)} />
                 : o.payout && (seller || admin || o.payout === "refunded")
                   ? labels[o.payout]
                   : "";
@@ -159,10 +160,11 @@ export function OrderTable({
                         {used ? compact.format(used) : "—"}
                       </span>
                     </span>
-                    <span className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-0.5 md:order-5 md:justify-start">
+                    <span className={"flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 md:order-5 md:justify-start " +
+                      (o.claim ? "max-md:col-span-2" : "justify-end")}>
                       <StatusChip tone={TONES[o.status] ?? "idle"}>{labels[o.status] ?? o.status}</StatusChip>
                       {note ? (
-                        <small className={"text-[11px] leading-4 " + (o.claim ? "text-amber-800" : "text-slate-600")}>
+                        <small className={"min-w-0 text-[11px] leading-4 [overflow-wrap:anywhere] " + (o.claim ? "line-clamp-2 text-amber-800" : "text-slate-600")}>
                           {note}
                         </small>
                       ) : null}

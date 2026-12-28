@@ -1,5 +1,6 @@
 /* Types of `/v1/share-daily` and the arithmetic the pages repeat locally so a
  * price moves with the finger. The server prices every order again. */
+import type { Feedback } from "../claims";
 import type { PublicProviderIdentity } from "@/lib/types";
 
 export const DAY = 86_400_000;
@@ -113,6 +114,7 @@ type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
 export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
 export type Subscription = Offered & {
+  latestClaim?: Claim | null;
   id: string;
   periodSeq: number;
   recentUsage?: RecentUsage | null;
@@ -168,7 +170,7 @@ export type Subscription = Offered & {
   createdMs: number;
   buyerEmail?: string;
 };
-export type Claim = {
+export type Claim = Feedback & {
   id: string;
   day: number;
   reason: string;

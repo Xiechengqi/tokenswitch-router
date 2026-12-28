@@ -1,4 +1,5 @@
 "use client";
+import { SellerClaims, type ClaimFeed } from "../claims";
 
 import * as React from "react";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
@@ -160,6 +161,7 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
     providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
   }), [locale]);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
+  const feedback = useDaily<ClaimFeed>(authed ? "me/claims" : null, version, 30_000);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
   const offers = useDaily<{ items: Offer[] }>(authed ? "me/offers" : null, version, 20_000);
   const refresh = () => {
@@ -187,6 +189,8 @@ export function Selling({ authed, shop, focus, changed, startGroup, legacy }: { 
   const form = !!shares.data && !!free.length && !!offers.data && ((adding ?? (!!focus && !target)) || !open.length);
   return (
     <div className="grid min-w-0 gap-5">
+      {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
+      <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
       {guide}
       <BuyersWaiting market="share" version={version} names={alertNames} />
       {error ? <Alert status="danger">{error}</Alert> : null}

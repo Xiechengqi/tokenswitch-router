@@ -6,7 +6,8 @@ import { ArrowUpRight, ChevronDown, KeyRound } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { Dialog, Empty, field, heading, useData, type Catalog } from "@/components/market/token/common";
+import { ClaimFields, ClaimPolicy, ClaimRecord, ClaimStatus, type Problem } from "../claims";
+import { Dialog, Empty, heading, useData, type Catalog } from "@/components/market/token/common";
 import { modelName } from "@/components/market/token/model-groups";
 import { DASHBOARD_ACCOUNT_WALLET_PATH, WALLET_UPCOMING_ID } from "@/lib/dashboard-nav";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
@@ -117,6 +118,7 @@ export function Subscriptions({
                     {clock.day(s.createdMs)}
                     {BigInt(s.refundedUnits) > 0n ? w(` · 共退 ${money(s.refundedUnits)}`, ` · ${money(s.refundedUnits)} refunded`) : null}
                   </span>
+                  {s.latestClaim && <ClaimLine claim={s.latestClaim} changed={changed} />}
                 </li>
               ))}
             </ul>
@@ -346,6 +348,8 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
           <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => openAdjust()}>{w("调整额度", "Change quota")}</Button>
         ) : null}
       </CardHeader>
+      {(detail?.claims ?? (s.latestClaim ? [s.latestClaim] : [])).filter((c, i) => !i || !c.resolvedMs)
+        .map(c => <ClaimLine key={c.id} claim={c} changed={refresh} />)}
 
       {offline ? (
         <Notice compact tone={continuing ? "sky" : "danger"}
@@ -615,10 +619,8 @@ function Calendar({ s, subscription, selected, select, now, changed }: {
   const own = used(usage.get(shown.day)?.selfPicos);
   const bill = shown.bill;
   const claimed = s.claims.find((c) => c.day === shown.day);
-  const text = claimed && !claimed.resolvedMs
-    ? w("已申诉，等待处理。", "Disputed; waiting for a decision.")
-    : claimed
-      ? claimed.resolution === "refund" ? w("申诉成立，已全额退款。", "The claim was accepted; the day is refunded.") : w("申诉未成立。", "The claim was not accepted.") + (claimed.note ? " " + claimed.note : "")
+  const text = claimed
+    ? <ClaimStatus claim={claimed} fallback={w("已退款", "Refunded")} />
       : shown.down < 60_000
         ? w("没有中断。", "No downtime.")
         : w(`中断 ${duration(shown.down, w)}，`, `Down for ${duration(shown.down, w)}; `) +
@@ -660,9 +662,9 @@ function Calendar({ s, subscription, selected, select, now, changed }: {
           ? w(`用了 $${shown.used.toFixed(2)}，卖家自查 $${own.toFixed(2)}。`, `$${shown.used.toFixed(2)} used. The seller’s checks used $${own.toFixed(2)}.`)
           : w(`用了 $${shown.used.toFixed(2)} / $${shown.quota}。`, `$${shown.used.toFixed(2)} of $${shown.quota} used.`)} {text}{" "}
         {bill?.claimable && !claimed && bill.claimableUntilMs > now ? (
-          <button type="button" className="rounded font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => claim(true)}>
+          <Button size="sm" variant="ghost" className="h-9" onPress={() => claim(true)}>
             {w("这天有问题", "Something was wrong")}
-          </button>
+          </Button>
         ) : null}
       </p>
       {(shown.hasUsage || selected.scroll) && (
@@ -688,6 +690,7 @@ function Claim({ s, day, close, done }: { s: Detail; day: number; close: () => v
   const w = useWords();
   const clock = useClock();
   const task = useTask();
+  const [problem, choose] = React.useState<Problem>("unavailable");
   const [reason, setReason] = React.useState("");
   return (
     <Dialog
@@ -697,15 +700,43 @@ function Claim({ s, day, close, done }: { s: Detail; day: number; close: () => v
       footer={
         <>
           <Button variant="ghost" className="min-h-11 px-5" onPress={close}>{w("取消", "Cancel")}</Button>
-          <Button variant="primary" className="min-h-11 px-5" isDisabled={task.busy || reason.trim().length < 5} onPress={() => void task.run(async () => { await daily(`me/subscriptions/${s.id}/claims`, "POST", { day, reason: reason.trim() }); done(); })}>
+          <Button variant="primary" className="min-h-11 px-5" isDisabled={task.busy || (problem === "other" && [...reason.trim()].length < 5)} onPress={() => void task.run(async () => { await daily(`me/subscriptions/${s.id}/claims`, "POST", { day, problem, reason: reason.trim() }); done(); })}>
             {w("提交申诉", "Send")}
           </Button>
         </>
       }
     >
-      <p className="leading-6 text-slate-700">{w("系统没有发现、但你确实用不了时可以申诉。管理员核实期间，这天的钱不会付给车主；成立就全额退给你。", "Use this when the system missed a problem. The day's money is held until an administrator decides, and goes back to you if you are right.")}</p>
-      <textarea className={cn(field, "h-28 w-full py-2 leading-6")} maxLength={500} aria-label={w("说明", "Description")} placeholder={w("几点、报什么错", "When it happened and what the error said")} value={reason} onChange={(event) => setReason(event.target.value)} />
+      <ClaimFields problem={problem} choose={choose} reason={reason} edit={setReason} />
       {task.error ? <Alert status="danger">{task.error}</Alert> : null}
     </Dialog>
   );
+}
+
+function ClaimLine({ claim, changed }: { claim: Detail["claims"][number]; changed: () => void }) {
+  const { t } = useLocaleText();
+  const clock = useClock();
+  const now = useNow();
+  const [confirm, show] = React.useState(false);
+  const task = useTask();
+  const title = t("market.claim.day", { date: clock.day(claim.day * DAY) });
+  const canWithdraw = !claim.resolvedMs && (claim.response === "manual" ||
+    (claim.response === "waiting" && (claim.deadlineMs ?? 0) > now));
+  return <div className="flex w-full min-w-0 flex-wrap items-start gap-2 text-xs text-slate-800">
+    <details className="min-w-0 flex-1 basis-48 [overflow-wrap:anywhere]">
+      <summary className="min-h-9 cursor-pointer py-2 font-medium leading-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+        {title} · <ClaimStatus claim={claim} />
+      </summary>
+      <ClaimRecord claim={claim} />
+    </details>
+    {canWithdraw && <Button size="sm" variant="outline" className="h-9" onPress={() => show(true)}>{t("market.claim.withdraw")}</Button>}
+    {canWithdraw && <div className="basis-full"><ClaimPolicy claim={claim} /></div>}
+    {confirm && <ConfirmAlertDialog open title={title} description={t("market.claim.withdrawConfirm")}
+      confirmLabel={t("market.claim.withdraw")} cancelLabel={t("market.claim.cancel")} busy={task.busy}
+      extra={task.error && <Alert status="danger">{task.error}</Alert>} onOpenChange={show}
+      onConfirm={() => void task.run(async () => {
+        await daily("me/claims/" + claim.id, "POST", { action: "withdraw" });
+        show(false);
+        changed();
+      })} />}
+  </div>;
 }

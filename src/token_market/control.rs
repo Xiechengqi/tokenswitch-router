@@ -26,6 +26,7 @@ const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
+        .merge(Token.routes())
         .route("/v1/token-market/models", get(models))
         .route("/v1/token-market/me/supply", get(supply_rows))
         .route(
@@ -774,6 +775,9 @@ async fn cancel(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
+    #[serde(default = "market_claims::other")]
+    problem: String,
+    #[serde(default)]
     reason: String,
 }
 async fn dispute(
@@ -784,21 +788,21 @@ async fn dispute(
 ) -> Result<Json<Value>> {
     let u = auth::write_session(&s, &h).await?;
     let reason = claim.reason.trim();
-    if reason.is_empty() || reason.chars().count() > 500 {
-        return Err(invalid("a reason of at most 500 characters is required"));
-    }
     let c = s.store.conn.lock().await;
     let result = atomic(&c, |c| {
         let ts = now();
         auth::require_live_session_tx(c, &u, &time(ts)?)?;
-        billing::claim_tx(c, &u.user_id, &id, reason, ts)?;
+        billing::claim_tx(c, &u.user_id, &id, &claim.problem, reason, ts)?;
         let response:String=c.query_row("SELECT json_object('ok',json('true'),'orderId',o.id,'payout',o.payout,
           'allowedActions',json_array(),'revision',coalesce((SELECT revision FROM token_market_reviews WHERE order_id=o.id),0),
           'unlockMs',o.unlock_ms,'paidOutMs',o.paid_out_ms,'claimStatus',coalesce(k.resolution,'open'),'closeReason',k.close_reason,
           'claim',json_object('reason',k.reason,'createdMs',k.created_ms,'resolution',k.resolution,'closeReason',k.close_reason))
           FROM token_market_orders o JOIN token_market_claims k ON k.order_id=o.id WHERE o.id=?1 AND o.buyer=?2",
           params![id,u.user_id],|r|r.get(0))?;
-        decode::<Value>(&response)
+        let mut row = decode::<Value>(&response)?;
+        Token.attach(c, &id, &mut row["claim"])?;
+        row["allowedActions"] = review::buyer_actions(&row, ts, 0);
+        Ok(row)
     })?;
     Ok(Json(result))
 }
@@ -970,8 +974,12 @@ const REVIEW_QUEUE: &str = "WITH finance(id) AS (
         SELECT order_id FROM token_market_reviews WHERE valid=0
         UNION SELECT object_id FROM market_finance_reconciliation_cases
             WHERE code='token_order_mismatch' AND status='open'
+    ), waiting(id) AS (
+        SELECT claim_id FROM market_claim_feedback WHERE market='token' AND response='waiting' AND closed_ms IS NULL
     ), queue AS (
-        SELECT id,frozen,stuck,units FROM token_market_review_queue
+        SELECT id,frozen,stuck,units FROM token_market_review_queue q WHERE q.id NOT IN (SELECT id FROM waiting)
+            OR q.stuck OR EXISTS(SELECT 1 FROM token_market_restrictions h WHERE h.order_id=q.id AND h.kind!='claim' AND h.released_ms IS NULL)
+            OR EXISTS(SELECT 1 FROM token_market_exceptions e WHERE e.order_id=q.id AND e.closed_ms IS NULL)
         UNION SELECT o.id,coalesce(o.payout='disputed',0),r.blocked IS NOT NULL,
             CASE WHEN o.payout IN ('pending','disputed') THEN o.paid_units ELSE 0 END
         FROM finance f JOIN token_market_orders o ON o.id=f.id LEFT JOIN token_market_reviews r ON r.order_id=o.id
@@ -1010,7 +1018,7 @@ fn ledger_tx(
     };
     if !matches!(
         category,
-        "all" | "claim" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
+        "all" | "claim" | "waiting" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
     ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
     {
         return Err(invalid("invalid review category or cursor"));
@@ -1033,6 +1041,15 @@ fn ledger_tx(
         "buyer" => "o.buyer=?1",
         "seller" => "o.seller=?1",
         _ => "?1 IS NOT NULL",
+    };
+    let scope = if reviewing {
+        match category {
+            "waiting" => "?1 IS NOT NULL AND o.id IN (SELECT id FROM waiting)",
+            "resolved" => scope,
+            _ => "?1 IS NOT NULL AND o.id IN (SELECT id FROM queue)",
+        }
+    } else {
+        scope
     };
     let projection = match role {
         "admin" => {
@@ -1087,7 +1104,8 @@ fn ledger_tx(
         OR o.reason IN (SELECT value FROM json_each(?18))
         OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND a.result IN (SELECT value FROM json_each(?18))))
       AND (NOT ?12 OR CASE ?15
-       WHEN 'claim' THEN o.id IN (SELECT order_id FROM token_market_claims WHERE resolved_ms IS NULL)
+       WHEN 'waiting' THEN 1
+       WHEN 'claim' THEN o.id IN (SELECT order_id FROM token_market_claims WHERE resolved_ms IS NULL) AND o.id NOT IN (SELECT id FROM waiting)
        WHEN 'frozen' THEN o.payout='disputed'
        WHEN 'blocked' THEN o.id IN (SELECT order_id FROM token_market_reviews WHERE blocked IS NOT NULL)
        WHEN 'evidence' THEN o.id IN (SELECT order_id FROM token_market_exceptions WHERE closed_ms IS NULL)
@@ -1145,6 +1163,12 @@ fn ledger_tx(
     };
     let more = rows.len() > 50;
     rows.truncate(50);
+    for row in &mut rows {
+        if row["claim"].is_object() {
+            let id = row["id"].as_str().unwrap_or_default().to_owned();
+            Token.attach(c, &id, &mut row["claim"])?;
+        }
+    }
     let mut slots = None;
     if role == "buyer" {
         let pending: i64 = c.query_row(
@@ -1208,13 +1232,13 @@ fn ledger_tx(
         if f.review == Some(true) {
             let stats:String=c.query_row(&format!("{REVIEW_QUEUE} SELECT json_object('count',count(*),'restricted',coalesce(sum(frozen),0),'blocked',coalesce(sum(stuck),0),
                'evidence',(SELECT count(*) FROM token_market_exceptions WHERE closed_ms IS NULL),
-               'overdue',(SELECT count(DISTINCT order_id) FROM token_market_restrictions WHERE released_ms IS NULL AND review_ms<=?1),
+               'overdue',(SELECT count(DISTINCT order_id) FROM token_market_restrictions WHERE released_ms IS NULL AND review_ms<=?1 AND (kind!='claim' OR order_id NOT IN (SELECT id FROM waiting))),
                'finance',(SELECT count(*) FROM finance),
                'units',cast(coalesce(sum(units),0) as text)) FROM queue"),params![now.timestamp_millis()],|r|r.get(0))?;
             data["review"] = decode(&stats)?;
         }
         data["openClaims"] = c.query_row(
-            "SELECT count(*) FROM token_market_claims WHERE resolved_ms IS NULL",
+            "SELECT count(*) FROM market_claim_feedback WHERE market='token' AND closed_ms IS NULL AND response IN ('manual','declined')",
             [],
             |r| Ok(json!(r.get::<_, i64>(0)?)),
         )?;

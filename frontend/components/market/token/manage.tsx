@@ -3,6 +3,8 @@
  * keep what other markets share, such as the platform fee. */
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ClaimRecord } from "../claims";
 import { ChevronRight } from "lucide-react";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
@@ -155,6 +157,7 @@ function RiskControl({
 }) {
   const w = useWords(),
     labels = names(w);
+  const { t } = useLocaleText();
   const [selected, select] = React.useState("");
   const [op, act] = React.useState<Operation>();
   // Filled in after the page rendered; the list itself reloads every 30 seconds.
@@ -200,6 +203,7 @@ function RiskControl({
             [
               ["all", w("全部待复核", "All pending"), data?.review?.count],
               ["claim", w("待裁决", "Open disputes"), data?.openClaims],
+              ["waiting", t("market.claim.waiting"), undefined],
               ["frozen", w("有效冻结", "Active holds"), data?.review?.restricted],
               ["blocked", w("处理受阻", "Blocked"), data?.review?.blocked],
               ["evidence", w("证据冲突", "Evidence conflicts"), data?.review?.evidence],
@@ -240,13 +244,13 @@ function RiskControl({
                           (o.exception?.disposition || labels[o.payout ?? ""] || w("已处理", "Resolved")),
                         o.blocked && (labels[o.blocked] ?? o.blocked),
                         o.exception && !o.exception.closedMs && (labels[o.exception.reason] ?? o.exception.reason),
-                        o.claim && !o.claim.resolution && o.claim.reason,
-                        ...(o.restrictions ?? []).map((h) => h.reason),
+                        ...(o.restrictions ?? []).filter(h => h.kind !== "claim").map(h => h.reason),
                       ]
                         .filter(Boolean)
-                        .join(" · ") || w("财务复核", "Financial review")}
+                        .join(" · ") || (!o.claim && w("财务复核", "Financial review"))}
                     </span>
-                    <span className={muted}>
+                    {o.claim && <ClaimRecord claim={o.claim} />}
+                    <span className={muted + " [overflow-wrap:anywhere]"}>
                       {modelName(o.model)} · {date(o.claim?.createdMs ?? o.startedMs)}{" "}
                       {o.nextReviewMs ? (
                         <>

@@ -354,6 +354,7 @@ export default {
  "notificationCenter.kind.token_key_limit_used": "API key limit is reached",
  "notificationCenter.kind.secret_exposed": "A request sent a key to a seller",
  "notificationCenter.kind.usage_high": "High reported usage",
+ "notificationCenter.kind.token_claim": "Token order claim",
  "notificationCenter.kind.token_price_blocked": "Token Market price exceeds your cap",
  "notificationCenter.kind.token_price_up": "You paid a higher Token Market price",
  "notificationCenter.kind.token_listing_resumed": "Share is taking Token Market orders again",

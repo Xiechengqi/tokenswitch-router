@@ -31,7 +31,7 @@ const VISIBLE: &str = "WITH visible AS (
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
-            'token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
+            'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
@@ -202,6 +202,8 @@ fn feed_tx(
                 "market_sold"
                     | "seller_income_week"
                     | "share_daily_changed"
+                    | "token_claim"
+                    | "share_daily_claim"
                     | "token_price_blocked"
                     | "token_price_up"
                     | "secret_exposed"

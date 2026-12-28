@@ -1363,19 +1363,39 @@ fn a_disputed_day_is_not_paid_out_until_someone_decides() {
         let id = subscribed(&c, &ann, &offer, 30, start);
         pass(&c, start + DAY_MS + HOUR_MS);
         let day = day_of(T);
-        let claim =
-            claims::open(&c, &ann, &id, day, "it never answered", start + 2 * DAY_MS).unwrap();
+        let claim = claims::open(
+            &c,
+            &ann,
+            &id,
+            day,
+            "unavailable",
+            "it never answered",
+            start + 2 * DAY_MS,
+        )
+        .unwrap();
         assert_eq!(
             code(claims::open(
                 &c,
                 &ann,
                 &id,
                 day,
+                "unavailable",
                 "it never answered",
                 start + 2 * DAY_MS
             )),
             "DAILY_CLAIM_EXISTS"
         );
+        atomic(&c, |c| {
+            Share.respond(
+                c,
+                &claim,
+                "seller",
+                market_claims::Action::Decline,
+                "service worked",
+                start + 2 * DAY_MS + 1,
+            )
+        })
+        .unwrap();
         pass(&c, start + 9 * DAY_MS + 2 * HOUR_MS);
         let state: String = c
             .query_row(
@@ -1387,7 +1407,7 @@ fn a_disputed_day_is_not_paid_out_until_someone_decides() {
         assert_eq!(state, "disputed");
         let at = start + 9 * DAY_MS + 3 * HOUR_MS;
         atomic(&c, |c| {
-            claims::resolve(c, "admin", &claim, refund, "checked", at)
+            claims::resolve(c, "admin", &claim, refund, "checked", "declined", at)
         })
         .unwrap();
         let back = if refund { MONTH / 30 } else { 0 };
@@ -1399,6 +1419,7 @@ fn a_disputed_day_is_not_paid_out_until_someone_decides() {
                 &ann,
                 &id,
                 day + 1,
+                "unavailable",
                 "too late for this",
                 start + 20 * DAY_MS
             )),
@@ -2125,4 +2146,175 @@ fn quote_expansion_and_buyer_and_seller_views_count_each_paid_quota_once() {
             .unwrap()
             .is_null()
     );
+}
+
+#[test]
+fn seller_sees_only_this_buyers_day_and_returns_only_the_unrefunded_part() {
+    use market_claims::Action::*;
+    let (c, offer) = market();
+    let day = day_of(T);
+    let start = day * DAY_MS;
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, start);
+    c.execute(
+        "UPDATE shares SET share_name='private@example.org',subdomain='public' WHERE share_id=?1",
+        params![SHARE],
+    )
+    .unwrap();
+    down(&c, start, Some(start + 6 * HOUR_MS));
+    used(&c, &id, day, 0, true);
+    for (i, status) in [200, 200, 503, 503, 401, 504, 599].into_iter().enumerate() {
+        let req = format!("request-{i}");
+        day_usage::log(&c, &req, T + i as i64, "actual", 1);
+        c.execute(
+            "UPDATE share_request_logs SET status_code=?2,first_token_ms=?3 WHERE request_id=?1",
+            params![req, status, [Some(10), Some(30)].get(i).copied().flatten()],
+        )
+        .unwrap();
+    }
+    day_usage::log(&c, "other", T, "other", 1);
+    c.execute(
+        "UPDATE share_request_logs SET user_email='bob@example.org' WHERE request_id='other'",
+        [],
+    )
+    .unwrap();
+    day_usage::log(&c, "late", start + DAY_MS, "late", 1);
+    let ts = start + DAY_MS + HOUR_MS;
+    pass(&c, ts);
+    let open = |name: &str, kind: &str| {
+        atomic(&c, |c| {
+            claims::open(c, &buyer(name), &id, day, kind, "", ts)
+        })
+    };
+    assert!(matches!(open("bob", "slow"), Err(AppError::NotFound(_))));
+    assert!(open("ann", "other").is_err());
+    let claim = open("ann", "unavailable").unwrap();
+    assert_eq!(note_count(&c, "seller", "share_daily_claim"), 1);
+    assert_eq!(Share.selling(&c, "bob").unwrap()["items"], json!([]));
+    day_usage::log(&c, "after-submission", T + 22, "other", 1);
+    let row = &Share.selling(&c, "seller").unwrap()["items"][0];
+    assert_eq!(row["share"], "public");
+    assert!(!row.to_string().contains("private"));
+    let f = &row["facts"];
+    assert_eq!(f["requests"], 7);
+    assert_eq!(f["failed"], 5);
+    assert_eq!(
+        f["errors"],
+        json!([{"code":503,"count":2},{"code":401,"count":1},{"code":504,"count":1}])
+    );
+    assert_eq!(f["models"], json!(["actual"]));
+    assert_eq!(f["firstMs"].as_f64(), Some(20.));
+    assert_eq!(f["downSeconds"], 21600);
+    let fee = MONTH / 30;
+    assert_eq!(f["autoRefundUnits"], units(fee / 4));
+    let before = wallet_of(&c, "ann").0;
+    let auto = note_count(&c, "ann", "share_daily_refunded");
+    let respond =
+        |uid: &str, action| atomic(&c, |c| Share.respond(c, &claim, uid, action, "", ts + 1));
+    assert!(matches!(respond("bob", Refund), Err(AppError::NotFound(_))));
+    assert!(matches!(
+        respond("seller", Withdraw),
+        Err(AppError::NotFound(_))
+    ));
+    respond("seller", Refund).unwrap();
+    assert!(respond("seller", Refund).is_err());
+    assert!(respond("ann", Withdraw).is_err());
+    assert!(
+        atomic(&c, |c| claims::resolve(
+            c,
+            "admin",
+            &claim,
+            true,
+            "",
+            "waiting",
+            ts + 2
+        ))
+        .is_err()
+    );
+    atomic(&c, |c| Share.tick(c, &claim, ts + 4 * DAY_MS)).unwrap();
+    assert_eq!(wallet_of(&c, "ann").0 - before, fee * 3 / 4);
+    assert_eq!(note_count(&c, "ann", "share_daily_refunded"), auto);
+    assert_eq!(note_count(&c, "ann", "share_daily_claim"), 1);
+    sound(&c);
+}
+
+#[test]
+fn daily_withdrawal_timeout_and_disagreement_are_exclusive() {
+    use market_claims::Action::*;
+    let (c, offer) = market();
+    let first = day_of(T);
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, first * DAY_MS);
+    let ts = (first + 3) * DAY_MS + HOUR_MS;
+    pass(&c, ts);
+    let open = |day| {
+        atomic(&c, |c| {
+            claims::open(c, &buyer("ann"), &id, day, "slow", "", ts)
+        })
+    };
+    let withdrawn = open(first).unwrap();
+    atomic(&c, |c| {
+        Share.respond(c, &withdrawn, "ann", Withdraw, "", ts + 1)
+    })
+    .unwrap();
+    assert!(open(first).is_err());
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM share_daily_settlements WHERE payout='pending'"
+        ),
+        3
+    );
+    let manual = open(first + 1).unwrap();
+    atomic(&c, |c| {
+        Share.respond(c, &manual, "seller", Decline, "working as agreed", ts + 1)
+    })
+    .unwrap();
+    assert!(
+        atomic(&c, |c| claims::resolve(
+            c,
+            "admin",
+            &manual,
+            true,
+            "",
+            "waiting",
+            ts + 2
+        ))
+        .is_err()
+    );
+    assert!(
+        atomic(&c, |c| Share.respond(
+            c,
+            &manual,
+            "ann",
+            Withdraw,
+            "",
+            ts + 2
+        ))
+        .is_err()
+    );
+    let timeout = open(first + 2).unwrap();
+    let before = wallet_of(&c, "ann").0;
+    for _ in 0..2 {
+        atomic(&c, |c| Share.tick(c, &timeout, ts + 3 * DAY_MS)).unwrap();
+    }
+    assert_eq!(
+        total(
+            &c,
+            "SELECT count(*) FROM share_daily_claims WHERE resolved_by='timeout' AND resolution='refund'"
+        ),
+        1
+    );
+    assert_eq!(wallet_of(&c, "ann").0 - before, MONTH / 30);
+    atomic(&c, |c| {
+        claims::resolve(
+            c,
+            "admin",
+            &manual,
+            false,
+            "checked",
+            "declined",
+            ts + 4 * DAY_MS,
+        )
+    })
+    .unwrap();
+    sound(&c);
 }

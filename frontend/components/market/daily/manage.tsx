@@ -1,5 +1,6 @@
 "use client";
-/* For the Router owner: the switch, the limits, and claims nobody else can decide. */
+import { useLocaleText } from "@/components/i18n/locale-provider";
+import { ClaimRecord, ClaimStatus } from "../claims";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { Dialog, Empty, field, heading } from "@/components/market/token/common";
@@ -10,7 +11,7 @@ import { DAY, duration, money, planName, used, type Claim, type Detail, type Pol
 
 type Overview = {
   policy: Policy;
-  claims: (Claim & { subscriptionId: string; shareId: string; disputableUnits: string })[];
+  claims: (Claim & { subscriptionId: string; share: string; disputableUnits: string })[];
   activeOffers: number;
   paidSubscriptions: number;
   openOutages: number;
@@ -40,6 +41,7 @@ export function Manage({ changed }: { changed: () => void }) {
   const clock = useClock();
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const { data, error, loading } = useDaily<Overview>("admin", version, 30_000);
+  const { t } = useLocaleText();
   const [deciding, decide] = React.useState<Overview["claims"][number]>();
   // Saving gives the policy a new version and the form starts over with it.
   const [saved, setSaved] = React.useState(false);
@@ -49,7 +51,8 @@ export function Manage({ changed }: { changed: () => void }) {
   };
   if (!data)
     return error ? <Alert status="danger">{error}</Alert> : <p role="status" className="py-10 text-center text-sm text-slate-600">{loading ? w("正在加载…", "Loading…") : null}</p>;
-  const waiting = data.claims.filter((claim) => !claim.resolvedMs);
+  const waiting = data.claims.filter((claim) => !claim.resolvedMs && claim.response !== "waiting");
+  const seller = data.claims.filter((claim) => !claim.resolvedMs && claim.response === "waiting");
   const decided = data.claims.filter((claim) => claim.resolvedMs);
   return (
     <div className="grid min-w-0 gap-5">
@@ -62,24 +65,27 @@ export function Manage({ changed }: { changed: () => void }) {
           <div key={name}><dt className={sub}>{name}</dt><dd className="text-lg font-semibold text-slate-900">{value}</dd></div>
         ))}
       </dl>
-      <section className="grid min-w-0 gap-2" aria-labelledby="daily-claims">
-        <h3 id="daily-claims" className={cn(heading, waiting.length && "text-amber-700")}>
-          {w("待处理申诉", "Open claims")}{waiting.length ? <span className="ml-1.5 tabular-nums text-amber-600">{waiting.length}</span> : null}
-        </h3>
-        {waiting.length ? (
-          <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
-            {waiting.map((claim) => (
-              <li key={claim.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0">
-                <div className="min-w-0 flex-1 basis-64 text-sm">
-                  <p className="[overflow-wrap:anywhere]">{claim.reason}</p>
-                  <p className={cn(sub, "tabular-nums")}>{clock.day(claim.day * DAY)} · {claim.shareId} · {money(claim.disputableUnits)}</p>
-                </div>
-                <Button size="sm" variant="primary" className="h-9" onPress={() => decide(claim)}>{w("查看并处理", "Decide")}</Button>
-              </li>
-            ))}
-          </ul>
-        ) : <Empty>{w("没有待处理的申诉。", "No open claims.")}</Empty>}
-      </section>
+      {([waiting, seller]).map((items, index) => !index || items.length ? (
+        <section key={index} className="grid min-w-0 gap-2" aria-labelledby={`daily-claims-${index}`}>
+          <h3 id={`daily-claims-${index}`} className={cn(heading, !index && items.length > 0 && "text-amber-700")}>
+            {index ? t("market.claim.waiting") : w("待处理申诉", "Open claims")}
+            {items.length ? <span className={cn("ml-1.5 tabular-nums", index ? "text-slate-400" : "text-amber-600")}>{items.length}</span> : null}
+          </h3>
+          {items.length ? (
+            <ul className="min-w-0 overflow-hidden rounded-xl border border-slate-300 bg-white">
+              {items.map((claim) => (
+                <li key={claim.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0">
+                  <div className="min-w-0 flex-1 basis-64 text-sm">
+                    <ClaimRecord claim={claim} />
+                    <p className={cn(sub, "tabular-nums [overflow-wrap:anywhere]")}>{clock.day(claim.day * DAY)} · {claim.share} · {money(claim.disputableUnits)}</p>
+                  </div>
+                  <Button size="sm" variant="primary" className="h-9" onPress={() => decide(claim)}>{w("查看并处理", "Decide")}</Button>
+                </li>
+              ))}
+            </ul>
+          ) : <Empty>{w("没有待处理的申诉。", "No open claims.")}</Empty>}
+        </section>
+      ) : null)}
       <PrivateUses items={data.privateUse} refresh={refresh} />
       <Settings key={data.policy.version} policy={data.policy} saved={saved} setSaved={setSaved} refresh={refresh} />
       {decided.length ? (
@@ -89,9 +95,10 @@ export function Manage({ changed }: { changed: () => void }) {
             {decided.map((claim) => (
               <li key={claim.id} className="grid gap-0.5 border-b border-slate-200 px-4 py-3 text-sm last:border-b-0">
                 <p className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
-                  <Tag tone={claim.resolution === "refund" ? "ok" : "idle"}>{claim.resolution === "refund" ? w("已退款", "Refunded") : w("不成立", "Rejected")}</Tag>{claim.reason}
+                  <Tag tone={claim.resolution === "refund" ? "ok" : "idle"}><ClaimStatus claim={claim} fallback={w("已退款", "Refunded")} /></Tag>
                 </p>
-                <p className={cn(sub, "tabular-nums")}>{clock.day(claim.day * DAY)} · {claim.shareId}{claim.note ? " · " + claim.note : ""}</p>
+                <ClaimRecord claim={claim} />
+                <p className={cn(sub, "tabular-nums")}>{clock.day(claim.day * DAY)} · {claim.share}</p>
               </li>
             ))}
           </ul>
@@ -160,13 +167,13 @@ function Decide({ claim, close, done }: { claim: Overview["claims"][number]; clo
   const outages = (data?.outages ?? []).filter((o) => o.startedMs < (claim.day + 1) * DAY && (o.endedMs ?? Date.now()) > claim.day * DAY);
   const resolve = (refund: boolean) =>
     task.run(async () => {
-      await daily(`admin/claims/${claim.id}/resolve`, "POST", { refund, note: note.trim() });
+      await daily(`admin/claims/${claim.id}/resolve`, "POST", { refund, note: note.trim(), response: claim.response });
       done();
     });
   return (
     <Dialog
       title={w("处理申诉", "Decide a claim")}
-      subtitle={data ? `${planName(data)} · ${data.shareName ?? ""}` : claim.shareId}
+      subtitle={data ? `${planName(data)} · ${data.shareName ?? ""}` : claim.share}
       close={close}
       footer={
         <>
@@ -175,7 +182,7 @@ function Decide({ claim, close, done }: { claim: Overview["claims"][number]; clo
         </>
       }
     >
-      <blockquote className="border-l-2 border-slate-300 pl-3 leading-6 text-slate-800 [overflow-wrap:anywhere]">{claim.reason}</blockquote>
+      <ClaimRecord claim={claim} />
       {error ? <Alert status="danger">{error}</Alert> : null}
       {data ? (
         <Facts

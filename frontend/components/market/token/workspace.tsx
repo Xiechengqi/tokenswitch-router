@@ -109,6 +109,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     setView(next);
     replaceCurrentSearch((query) => {
       query.set("view", next);
+      query.delete("claim");
       query.delete("share");
       query.delete("offer");
       query.delete("order");

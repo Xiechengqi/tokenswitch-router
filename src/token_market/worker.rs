@@ -201,6 +201,13 @@ async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<
 }
 
 async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
+    let claims = Token.due(&*state.store.conn.lock().await, now())?;
+    for id in claims {
+        let c = state.store.conn.lock().await;
+        if let Err(error) = atomic(&c, |c| Token.tick(c, &id, now())) {
+            tracing::error!(order=%id,%error,"Token claim deferred");
+        }
+    }
     // Slow tunnel snapshots must not delay payouts, order timeouts or
     // reminders. No connection guard is held while awaiting a snapshot.
     {
