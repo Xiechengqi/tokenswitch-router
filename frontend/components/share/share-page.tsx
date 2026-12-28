@@ -32,6 +32,7 @@ import {
 import { FieldGroup, TokenInputEcho } from "@/components/dashboard/share-edit/share-edit-shared";
 import { ShareAccessModeField, ShareAccessQuotaSection } from "@/components/dashboard/share-edit/share-access-quota";
 import { ShareEditSubheading } from "@/components/dashboard/share-edit/share-edit-section";
+import { shareCardUrl } from "@/lib/dashboard-nav";
 import { compactTokens, formatDateTime } from "@/lib/utils";
 import { millionsInputToTokens, tokensToMillionsInput } from "@/lib/token-units";
 
@@ -46,12 +47,15 @@ function tokenLabel(value: number) {
 function AuthPanel({
   auth,
   ownerEmail,
+  dashboard,
   onAuthenticated,
 }: {
   auth: ShareApiAuthResponse | null;
   ownerEmail?: string;
+  dashboard?: string;
   onAuthenticated: () => Promise<unknown>;
 }) {
+  const { t } = useLocaleText();
   const initial = readShareApiCredentials();
   const [email, setEmail] = React.useState(initial.email || ownerEmail || "");
   const [token, setToken] = React.useState(initial.token || "");
@@ -65,8 +69,8 @@ function AuthPanel({
     try {
       writeShareApiCredentials(email, token);
       const nextAuth = await getShareApiAuth(email, token);
-      if (!nextAuth.authenticated) throw new Error("API token is invalid.");
-      if (!nextAuth.canManage) throw new Error(`Only owner ${ownerEmail || "of this share"} can edit this share.`);
+      if (!nextAuth.authenticated) throw new Error(t("dashboard.shareLogin.invalid"));
+      if (!nextAuth.canManage) throw new Error(t("dashboard.shareLogin.ownerOnly", {email:ownerEmail || ""}));
       await onAuthenticated();
     } catch (err) {
       clearShareApiCredentials();
@@ -88,13 +92,13 @@ function AuthPanel({
         <div className="text-sm">
           <span className={auth.canManage ? "text-emerald-700" : "text-amber-700"}>
             {auth.canManage
-              ? `API token owner verified: ${auth.user?.email || "-"}`
-              : `Signed in as ${auth.user?.email || "-"}; only owner ${ownerEmail || "-"} can edit.`}
+              ? t("dashboard.shareLogin.owner", {email:auth.user?.email || "-"})
+              : t("dashboard.shareLogin.ownerOnly", {email:ownerEmail || "-"})}
           </span>
         </div>
         <Button size="sm" variant="outline" onClick={() => void logout()}>
           <LogOut className="h-4 w-4" />
-          Sign out
+          {t("dashboard.shareLogin.signOut")}
         </Button>
       </div>
     );
@@ -102,6 +106,7 @@ function AuthPanel({
 
   return (
     <div className="rounded-lg border border-border bg-card px-4 py-3">
+      {dashboard && <a href={dashboard} className="mb-3 inline-block text-sm font-medium text-primary underline underline-offset-2">{t("dashboard.shareLogin.manage")}</a>}
       <div className="grid gap-2 md:grid-cols-[minmax(180px,260px)_minmax(220px,1fr)_auto] md:items-center">
         <Input
           type="email"
@@ -110,13 +115,13 @@ function AuthPanel({
           onChange={(event) => setEmail(event.target.value)}
         />
         <Input
-          type="text"
+          type="password"
           autoComplete="off"
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
           value={token}
-          placeholder="Router API token"
+          placeholder={t("account.apiKeys.admin")}
           onChange={(event) => setToken(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter") void submit();
@@ -124,7 +129,7 @@ function AuthPanel({
         />
         <Button variant="primary" isDisabled={busy || !email.trim() || !token.trim()} onClick={() => void submit()}>
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-          Unlock edit
+          {t("dashboard.shareLogin.unlock")}
         </Button>
       </div>
       {error ? <div className="mt-2 text-xs text-red-600">{error}</div> : null}
@@ -665,7 +670,7 @@ export function SharePage() {
         </header>
 
         {context ? (
-          <AuthPanel auth={auth} ownerEmail={share?.ownerEmail} onAuthenticated={load} />
+          <AuthPanel dashboard={context?.routerOrigin ? shareCardUrl(context.routerOrigin,context.shareId) : undefined} auth={auth} ownerEmail={share?.ownerEmail} onAuthenticated={load} />
         ) : null}
 
         {error ? <Alert status="danger" className="!text-slate-900">{error}</Alert> : null}

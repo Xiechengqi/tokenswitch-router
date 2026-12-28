@@ -738,6 +738,7 @@ export type ShareApiAuthResponse = {
 };
 
 export type ShareApiContextResponse = {
+  routerOrigin?: string;
   mode: "share";
   shareId: string;
   subdomain: string;
@@ -764,21 +765,24 @@ export type ShareEditView = {
   errorMessage?: string;
 };
 
-export type UserApiTokenStatus = {
+export type ShareKeyRules = {
+  name: string;
+  shareIds: string[];
+  dailyLimitPicos: string | null;
+  expiresMs: number | null;
+};
+
+export type ShareKey = ShareKeyRules & {
+  id: string;
   prefix: string;
-  createdAt: string;
-  lastUsedAt?: string;
-  scopes: string[];
-};
-
-export type UserApiTokenResponse = {
-  apiToken?: string;
-  token: UserApiTokenStatus;
-};
-
-export type UserApiTokenResetResponse = {
-  apiToken: string;
-  token: UserApiTokenStatus;
+  management: boolean;
+  clientBound: boolean;
+  lastUsedAt: string | null;
+  status: "active" | "expired" | "disabled";
+  todayPicos: string;
+  weekPicos: string;
+  todayRequests: number;
+  weekRequests: number;
 };
 
 export type ModelRoutingApp = "claude" | "codex" | "gemini";

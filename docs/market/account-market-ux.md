@@ -72,13 +72,26 @@
 - 管理员查账沿用相同名称，仍逐笔展示最近的流水及预留变化。
   余额核对、日期游标和来源清单见[平台钱包契约](../wallet/market-platform-wallet.md#钱包账单接口)。
 
+## 账户安全与 API Key
+
+在「账户 → 安全」为每个工具或同事创建一把只能调用的 Key。最多同时启用 50 把。可选全部 Share（含以后购买的）或指定几份，设置每天上限和到期时间。列表显示今天、近 7 天的用量和请求数、最后使用时间与状态。有效 Key 在上方，「已停用或到期」默认收起，展开可看历史用量。完整 Key 只在创建时显示，遗失后停用并新建。创建、修改和停用 Key 都需要登录。
+
+新账号不会自动获得「账号管理 Key」。旧 Key 保留原权限，列表以琥珀色提示「这把 Key 还能修改你的 Share 和 Client，不要放进工具或给别人。」
+
+- 「改成只能调用」立即收回管理权限，工具中原来的 Key 继续可用。
+- 「重置」让旧管理 Key 和由它派生的 Client Key 立即失效，需要更新相关脚本，从 Client 接入的工具也要重新接入。只有确需管理脚本时才点「创建账号管理 Key」。
+
+**Account → Security** · Create a separate key for each tool or colleague. Up to 50 keys can be active. Choose Shares, set an optional daily limit and expiry, and review today's and the last seven days' usage, request counts and last use. Expand **Disabled or expired** to review inactive keys. Save the key when it appears. If lost, disable it and create a new one.
+
+New accounts start without a management key. Existing **Account management keys** retain their permissions. This key can also change your Share and Client settings. Do not put it in tools or give it to anyone. **Allow calls only** keeps the same key working in tools and removes management access immediately. **Reset** invalidates it and any Client keys derived from it. Reconnect tools set up through the Client. Sign in to manage keys.
+
 ## 接入工具
 
 Share 每日额度、整租或试用显示「已生效」（It is ready）后，主按钮「接入工具」（Connect a tool）直接打开这份订阅的配置，次按钮「查看我的订阅」（My subscriptions）返回订阅列表。卡片标题栏保留「连接」（Connect）。仅当订阅已生效、没有停服且 `everUsed` 明确为 `false` 时，卡片补充未使用提示和接入按钮。拼团和预订等生效后再提示，旧版 Router 缺少该字段时不提示。
 
 1. 每日订阅、旧车位结账、租赁详情、Client 的租赁恢复卡片和仪表盘接入页共用这套步骤。按 Share 支持的应用先展示 Claude Code、Codex 或 Gemini CLI。多个模型默认选第一项，可以切换。仪表盘从运行时的固定模型或允许列表取值。没有列表时提示「这个 Share 不限定模型，工具用自己的默认模型」，省略工具的模型设置。有可用的模型或探测示例才提供 curl。
 2. Share 和 Token 市场共用命令生成与复制组件。终端默认随浏览器平台，可切换 macOS / Linux 和 Windows PowerShell。curl 固定使用 POSIX 语法。已有 `~/.codex/config.toml` 时先删掉旧的 TokenSwitch 配置，再把 `model`（如有）和 `model_provider` 放在文件最上方。Share 的 Codex 配置使用 `TOKENSWITCH_API_KEY`，保留模型目录地址和 `web_search` 设置。
-3. 屏幕隐藏密钥，复制的命令带完整密钥。加载中禁用复制。浏览器不让访问剪贴板时，才展开这一条的明文供手动复制。旧账户只有前缀时，请从密钥行进入账户安全，重置后更新已配置的应用。使用「其他工具」（Other clients）时，可分别复制模型 ID（如有）、API 地址和账户密钥。
+3. 选择「生成 Key 并复制」（Generate and copy key），或「用已有的 Key」（Use an existing key）粘贴完整 Key。配置预览隐藏密钥，复制的命令带完整密钥。缺少 Key 或必填模型时不能复制该命令。使用「其他工具」（Other clients）时，可分别复制模型 ID（如有）、API 地址和 Key。
 4. 每日订阅的「确认接通」（Check the connection）可测试 Share，也可等实际工具发来请求。测试会消耗少量额度。成功时显示工具、请求模型和时间，失败时给出处理方法。详见[首次请求和用量口径](../share-market/daily-quota.md#接入与首次请求)。
 
 ## 我的订阅与续订余额

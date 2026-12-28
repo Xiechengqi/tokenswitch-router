@@ -75,10 +75,9 @@ use crate::models::{
     SubdomainAvailabilityResponse, TelegramBindLinkResponse, TunnelActivateRequest,
     TunnelStateRequest, TunnelStateResponse, UpdateNotificationSettingsRequest,
     UpdateUsageCardSettingsRequest, UpgradeInstallationRequest, UpgradeInstallationResponse,
-    UpgradeInstallationStatusResponse, UsageCardSettingsResponse, UserApiTokenResetResponse,
-    UserApiTokenResponse, UserModelRoutingTestHttp, UserModelRoutingTestRequest,
-    UserModelRoutingTestResponse, UserSharesResponse, VerifyEmailCodeRequest,
-    VerifyEmailCodeResponse,
+    UpgradeInstallationStatusResponse, UsageCardSettingsResponse, UserApiTokenResponse,
+    UserModelRoutingTestHttp, UserModelRoutingTestRequest, UserModelRoutingTestResponse,
+    UserSharesResponse, VerifyEmailCodeRequest, VerifyEmailCodeResponse,
 };
 use crate::notifications::{
     ClientNotificationDeliveriesResponse, ClientNotificationPolicy, NotificationTemplateContext,
@@ -164,6 +163,7 @@ where
 }
 
 mod browser_accounts;
+mod share_keys;
 mod ui_assets;
 mod ui_seo;
 
@@ -518,8 +518,20 @@ pub fn router(state: ServerState) -> Router {
             "/share-api/share/settings-edits/:edit_id/abandon",
             post(share_api_abandon_settings_edit),
         )
-        .route("/v1/me/api-token", get(get_default_api_token))
-        .route("/v1/me/api-token/reset", post(reset_default_api_token))
+        .route(
+            "/v1/me/api-token",
+            get(get_default_api_token).post(share_keys::management),
+        )
+        .route("/v1/me/api-token/reset", post(share_keys::management))
+        .route(
+            "/v1/me/share-keys",
+            get(share_keys::list).post(share_keys::create),
+        )
+        .route(
+            "/v1/me/share-keys/:id",
+            put(share_keys::edit).delete(share_keys::disable),
+        )
+        .route("/v1/me/share-keys/:id/convert", post(share_keys::convert))
         .route(
             "/v1/me/model-routing",
             get(get_my_model_routing).put(replace_my_model_routing),
@@ -1016,6 +1028,8 @@ fn source_ip_from_request(req: &Request) -> Option<std::net::IpAddr> {
 
 fn private_control_plane_path(path: &str) -> bool {
     path.starts_with("/v1/admin/")
+        || path.starts_with("/v1/me/share-keys")
+        || path.starts_with("/v1/me/api-token")
         || path.starts_with("/v1/token-market/")
         || path.starts_with("/v1/client-lifecycle/")
         || (path.starts_with("/v1/installations/")
@@ -2635,6 +2649,7 @@ async fn share_api_context(
         .ok_or_else(|| AppError::NotFound("share route not found".into()))?
         .to_string();
     Ok(Json(ShareApiContextResponse {
+        router_origin: state.config.web_origin(),
         mode: "share".to_string(),
         share_id,
         subdomain: route.subdomain().to_string(),
@@ -4364,14 +4379,6 @@ async fn get_default_api_token(
 ) -> Result<Json<UserApiTokenResponse>, AppError> {
     let email = require_session_email(&state, &headers).await?;
     Ok(Json(state.store.get_default_api_token(&email).await?))
-}
-
-async fn reset_default_api_token(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> Result<Json<UserApiTokenResetResponse>, AppError> {
-    let email = require_session_email(&state, &headers).await?;
-    Ok(Json(state.store.reset_default_api_token(&email).await?))
 }
 
 pub(crate) async fn get_my_model_routing(
@@ -12880,20 +12887,12 @@ async fn run_share_test(
     let response_mode = prepared.response_mode;
     let subdomain = share.subdomain.clone();
 
-    // Fetch the caller's own api token (not the share owner's)
     let api_token = match supplied_key {
         Some(key) => key,
-        None => state
-            .store
-            .get_default_api_token(&current_user_email)
-            .await
-            .map_err(|e| AppError::Internal(format!("fetch api token failed: {e}")))?
-            .api_token
-            .ok_or_else(|| {
-                AppError::Internal(
-                    "api token plaintext not available; reset your token first".into(),
-                )
-            })?,
+        None => {
+            crate::proxy::diagnostic::probe(&state, &current_user_email, &share_id, &prepared.path)
+                .await?
+        }
     };
 
     // Build URLs. `public_url` is what we display in the curl preview / echo

@@ -1,7 +1,4 @@
-import type {
-  ReplaceUserModelRoutingRequest, UserApiTokenResponse, UserApiTokenResetResponse,
-  UserApiTokenStatus, UserModelRoutingResponse,
-} from "@/lib/types";
+import type { ReplaceUserModelRoutingRequest, UserModelRoutingResponse } from "@/lib/types";
 import type { AgentKey } from "@/lib/types";
 import {
   canonicalModelRoutes, hasNewUnavailableRouteTarget,
@@ -14,9 +11,7 @@ import {
 
 type Services = {
   getRouting: (signal?: AbortSignal) => Promise<UserModelRoutingResponse>;
-  getToken: (signal?: AbortSignal) => Promise<UserApiTokenResponse>;
   replaceRouting: (input: ReplaceUserModelRoutingRequest) => Promise<UserModelRoutingResponse>;
-  resetToken: () => Promise<UserApiTokenResetResponse>;
 };
 
 export type ModelRoutingSessionState = {
@@ -25,9 +20,6 @@ export type ModelRoutingSessionState = {
   routes: DraftModelRoute[];
   /** Agent-layer drafts in AGENT_KEYS order; null when the Router has no layers. */
   agentLayers: DraftAgentLayer[] | null;
-  token: UserApiTokenStatus | null;
-  rawToken: string;
-  showToken: boolean;
   loading: boolean;
   busy: boolean;
   error: string;
@@ -43,7 +35,7 @@ export type ModelRoutingSessionState = {
 
 function emptyState(): ModelRoutingSessionState {
   return {
-    profile: null, routes: [], agentLayers: null, token: null, rawToken: "", showToken: false,
+    profile: null, routes: [], agentLayers: null,
     loading: false, busy: false, error: "", errorInfo: null, refreshError: "", conflict: false,
     validation: null, validationLayer: null, commandError: null,
   };
@@ -68,21 +60,17 @@ export function routingDraftIsDirty(
 }
 
 /** One instance per signed-in actor. Async replies may only update their own
- * generation; background reads never overwrite edits or fetch the API key. */
+ * generation; background reads never overwrite edits. */
 export class ModelRoutingSession {
   private state = emptyState();
   private listeners = new Set<() => void>();
   private active = false;
   private visible = false;
   private epoch = 0;
-  private visibilityEpoch = 0;
   private sequence = 0;
-  private credentialSequence = 0;
   private writeSequence = 0;
   private reading = false;
-  private credentialRead: Promise<void> | null = null;
   private routeAbort: AbortController | null = null;
-  private credentialAbort: AbortController | null = null;
   private pendingRefresh = false;
   private authInvalid = false;
 
@@ -111,37 +99,28 @@ export class ModelRoutingSession {
     this.routeAbort = null;
     this.reading = false;
   }
-  private cancelReads() {
-    this.cancelRouteRead();
-    this.credentialSequence++;
-    this.credentialAbort?.abort();
-    this.credentialAbort = null;
-    this.credentialRead = null;
-  }
   suspend() {
     if (!this.active) return;
     this.visible = false;
-    this.visibilityEpoch++;
     this.pendingRefresh = false;
-    this.cancelReads();
-    this.patch({ loading: false, rawToken: "", showToken: false });
+    this.cancelRouteRead();
+    this.patch({ loading: false });
   }
   resume = async (): Promise<void> => {
     if (!this.active) return;
-    if (!this.visible) { this.visible = true; this.visibilityEpoch++; }
+    this.visible = true;
     if (this.authInvalid) return;
     if (this.state.busy) { this.pendingRefresh = true; return; }
     if (!this.state.profile) await this.load();
-    else await Promise.all([this.refresh(), this.ensureKey()]);
+    else await this.refresh();
   };
   stop() {
     this.active = false;
     this.visible = false;
     this.epoch++;
-    this.visibilityEpoch++;
     this.writeSequence++;
     this.pendingRefresh = false;
-    this.cancelReads();
+    this.cancelRouteRead();
     this.patch(emptyState());
   }
   private current(epoch: number, sequence?: number) {
@@ -156,7 +135,7 @@ export class ModelRoutingSession {
       this.authInvalid = true;
       this.epoch++;
       this.writeSequence++;
-      this.cancelReads();
+      this.cancelRouteRead();
       this.pendingRefresh = false;
       this.patch({ ...emptyState(), error: message });
       return;
@@ -189,29 +168,6 @@ export class ModelRoutingSession {
       });
     }
   }
-  private ensureKey = async (): Promise<void> => {
-    if (!this.active || !this.visible || this.authInvalid || this.state.busy || this.state.rawToken) return;
-    if (this.credentialRead) return this.credentialRead;
-    const epoch = this.epoch;
-    const visibility = this.visibilityEpoch;
-    const sequence = ++this.credentialSequence;
-    const abort = new AbortController();
-    this.credentialAbort = abort;
-    const current = () => this.current(epoch) && this.visible
-      && visibility === this.visibilityEpoch && sequence === this.credentialSequence;
-    const read = (async () => {
-      try {
-        const token = await this.services.getToken(abort.signal);
-        if (current()) this.patch({ token: token.token, rawToken: token.apiToken || "", showToken: false });
-      } catch (error) {
-        if (current()) this.failure(error);
-      } finally {
-        if (current()) { this.credentialRead = null; this.credentialAbort = null; }
-      }
-    })();
-    this.credentialRead = read;
-    return read;
-  };
   load = async (discard = false): Promise<boolean> => {
     if (!this.active || !this.visible || this.state.busy) return false;
     if (discard) { this.cancelRouteRead(); this.patch({ loading: false }); }
@@ -224,9 +180,7 @@ export class ModelRoutingSession {
     this.routeAbort = abort;
     this.patch({ loading: true, error: "" });
     try {
-      const [profile] = await Promise.all([
-        this.services.getRouting(abort.signal), this.ensureKey(),
-      ]);
+      const profile = await this.services.getRouting(abort.signal);
       if (!this.current(epoch, sequence)) return false;
       this.receive(profile, discard);
       return true;
@@ -308,10 +262,6 @@ export class ModelRoutingSession {
       });
     return result;
   };
-  setShowToken = (value: boolean | ((value: boolean) => boolean)) => {
-    if (!this.active || !this.visible || !this.state.rawToken) return;
-    this.patch({ showToken: typeof value === "function" ? value(this.state.showToken) : value });
-  };
   /** Resolves to whether the Router accepted the draft. */
   save = async (): Promise<boolean> => {
     const { profile, routes } = this.state;
@@ -352,34 +302,10 @@ export class ModelRoutingSession {
       if (current()) this.finishWrite();
     }
   };
-  resetToken = async (): Promise<boolean> => {
-    if (!this.active || !this.visible || !this.state.profile || this.state.busy || this.state.loading) return false;
-    const epoch = this.epoch;
-    const visibility = this.visibilityEpoch;
-    const write = ++this.writeSequence;
-    this.cancelReads();
-    const current = () => this.current(epoch) && write === this.writeSequence;
-    this.patch({ busy: true, error: "" });
-    try {
-      const updated = await this.services.resetToken();
-      if (!current()) return false;
-      const mayReveal = this.visible && visibility === this.visibilityEpoch;
-      this.patch({ token: updated.token, rawToken: mayReveal ? updated.apiToken : "", showToken: mayReveal });
-      return true;
-    } catch (error) {
-      if (current()) this.failure(error);
-      return false;
-    } finally {
-      if (current()) this.finishWrite();
-    }
-  };
   private finishWrite() {
     this.patch({ busy: false });
     const refresh = this.pendingRefresh;
     this.pendingRefresh = false;
-    if (this.visible && !this.authInvalid) {
-      if (refresh) void this.resume();
-      else void this.ensureKey();
-    }
+    if (refresh && this.visible && !this.authInvalid) void this.resume();
   }
 }

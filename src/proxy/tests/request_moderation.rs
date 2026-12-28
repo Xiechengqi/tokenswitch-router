@@ -176,7 +176,7 @@ async fn moderation_http_permissions_publication_and_unified_ingress() {
     assert_eq!(probe["hits"].as_array().unwrap().len(), 2);
     let token = state
         .store
-        .get_default_api_token("visitor@example.test")
+        .legacy_api_token("visitor@example.test")
         .await
         .unwrap()
         .api_token

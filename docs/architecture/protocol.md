@@ -117,7 +117,13 @@ Dashboard 浏览器通过 `POST /v1/auth/devices/register` 建立 `kind=browser`
 - 同一邮箱和认证来源的并发发码在 Router 进程内串行执行,后到请求必须在前一请求落盘后重新经过冷却检查；等待邮件供应商时不得持有业务数据库连接锁。
 - challenge 的 `created_at`、过期时间和重发冷却从邮件供应商确认发送成功后开始计算，发信耗时不占用验证码有效期。
 - `POST /v1/auth/email/verify-code` 必须提交发送 challenge 时保存的 `authDeviceId`,不得在校验时重新解析可能已变化的浏览器身份。
-- 正确验证码的消费、用户 upsert、Session 创建和默认 API Token 创建位于同一个 libSQL `IMMEDIATE` 事务；任一写入失败时全部回滚。错误验证码的 `attempt_count` 独立提交。
+- 正确验证码的消费、用户写入和会话创建位于同一个 libSQL `IMMEDIATE` 事务。错误验证码的尝试次数独立提交。登录不会创建 API Key。
+
+**账户 → 安全 / Account → Security**
+
+登录后通过 `GET /v1/me/share-keys` 查看 Key 列表，通过同路径 POST 创建只能调用的 Key。在 `/v1/me/share-keys/:id` 用 PUT 修改、DELETE 停用。指定的 Share 只会缩小账号已有的可用范围，空列表涵盖全部。POST 到 `/v1/me/share-keys/:id/convert` 保留原值并收回管理权限。旧 `GET /v1/me/api-token` 只读取现存管理 Key，无记录返回 404。同路径 POST 明确创建，`POST /v1/me/api-token/reset` 重置。新 Key 仅返回一次完整内容。
+
+Sign in to create, edit or disable keys. New keys work for Share and gateway requests only. Existing management keys keep their permissions until you choose **Allow calls only** or **Reset**. See [Account security](../market/account-market-ux.md#账户安全与-api-key).
 - 客户端只接收通用安全错误。Router 日志仅记录 `expired`、`consumed`、`source_mismatch`、`not_found`、`invalid_code` 或 `attempt_limit` 原因码，不记录邮箱、验证码或验证码 hash。
 
 Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/client-web/auth/email/verify-code`,由 Server 使用自己的 installation 私钥签名,因此 challenge 来源是 `client_installation`。Session 创建后只由 access/refresh token 标识；refresh 请求只提交 `refreshToken`,不会把 Session 生命周期绑到来源记录是否仍存在。
@@ -186,7 +192,7 @@ Client 的所有网页登录都在 Router 主站 `/client-login/` 完成，Route
 
 公网 Client 同源调用 `POST /web-api/router/share-connection`，由 Router 直接处理。要求匹配的 Origin 和 `application/json`。请求携带 `shareId`、`subdomain`、`app` 和 `action`。Router 检查安装归属、当前域名、Share 状态和应用调用权限，拒绝出租中的主机和租户入口。响应禁止缓存。
 
-- `key` 仅在查看或复制时请求。Router Owner 会话返回个人默认 API Key，API Token 登录只返回本次调用使用的有效 Token。Client 密码会话返回 `shareScoped: true` 和 `ccsk_` 开头的 Share 专用 Key。该 Key 由 Router 以个人默认 Key 为密钥，对安装 ID、Share ID 和子域名计算 HMAC-SHA256，仅适用于该 Share 的直连入口，不能用于其他 Share、统一路由或账户管理。重置个人 Key 会使旧的专用 Key 失效。
+- `key` 仅在查看或复制时请求。已经使用管理 Key 的请求只回显来时的 Key。Owner 登录会话返回 `shareScoped: true` 和绑定安装、Share、子域名的直连 Key。能读取旧管理 Key 时沿用 `ccsk_` 派生方式，重置后失效，改成只能调用后按已保存的绑定哈希继续验证。否则签发独立的直连 Key，账户安全页可停用。
 - `models` 读取当前 Owner 可见的模型缓存。`refresh` 申请刷新。
 - `test` 使用对应应用的默认模型进行真实调用，可能产生费用。只返回测试摘要。
 - 密码登录时，Router 在当前安装的隧道内签名请求 `GET /web-api/context`，使用原密码会话令牌，不注入委托身份。校验登录状态、已激活 Owner、当前 Client 子域名及租约。此检查不创建 Router 登录会话，也不向 Client 发放个人默认 Key。租户通过 Router 的 Share 定位链接使用自己的身份连接。
@@ -1028,7 +1034,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 
 ### 9.2 推理与模型列表
 
-统一 host 接受以下用户 API Key 形式，三者按 `Authorization`、`x-api-key`、`x-goog-api-key` 的顺序解析，Token 必须带 `share:invoke` scope：
+统一入口使用有调用权限的 Key，依次读取 `Authorization`、`x-api-key`、`x-goog-api-key`。每次请求和 WebSocket 每一轮都重新检查。网关跳过 Key 不可用的 Share，模型目录也按相同范围筛选。
 
 ```text
 Authorization: Bearer <router-user-api-key>
@@ -1133,10 +1139,13 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 | 401 | `api_key_missing` | 缺少 API Key，不消耗查验额度 |
 | 401 | `api_key_ambiguous` | 仅 Token Market，发送了多个凭据头或同一头重复出现 |
 | 401 | `api_key_wrong_type` | 市场密钥和账户或 Share 密钥用错入口 |
+| 401 | `api_key_expired` | Key 已到期 / Key expired |
+| 403 | `api_key_share_restricted` | 直连目标或网关整个队列超出可用范围 / No allowed Share for this request |
+| 429 | `api_key_daily_limit` | 到达每天上限，`details.resetAtMs` 为下次 UTC 零点。停止自动重试 / Daily limit reached. Wait until the UTC reset. |
 | 401 | `api_key_revoked` | 密钥哈希精确命中已撤销记录 |
 | 401 | `api_key_invalid` | 其他无效凭据，包括已被覆盖、无法再匹配的旧密钥 |
 | 429 | `api_key_attempts_limited` | 同一地址的不同错误密钥耗尽查验额度。陌生密钥按 `Retry-After: 3` 重试，过去一小时成功且仍在缓存的密钥继续正常查验。见[限流与封禁手册](../operations/runbook-share-client-bans.md) |
-| 403 | `user_api_token_scope_forbidden` | 统一入口的账户 Key 缺少 `share:invoke` 权限 |
+| 403 | `user_api_token_scope_forbidden` | 统一入口的账户 Key 没有调用权限 |
 | 404 | `user_model_route_path_unsupported` | 统一 host 上的非白名单路径 |
 | 405 | `user_model_route_method_not_allowed` | 推理路径不是 POST |
 | 408 | `user_model_route_request_body_timeout` | 请求体读取超时 |

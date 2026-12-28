@@ -764,7 +764,7 @@ export function ShareConnectionTestRow({
             <ChevronDown className="h-3.5 w-3.5 shrink-0 -rotate-90 text-slate-400 transition-transform group-open:rotate-0" />
             <span className="min-w-0 flex-1 font-mono">{t("dashboard.connectDialog.test.curlLabel")}</span>
             {apiToken && <span className="text-xs text-amber-800">{t("onboard.copyCurl")}</span>}
-            <InlineCopyButton value={curlCmd} t={t} />
+            {apiToken && <InlineCopyButton value={curlCmd} t={t} />}
           </summary>
           <pre className="overflow-x-auto whitespace-pre-wrap break-all py-1.5 font-mono text-[11px] leading-relaxed text-slate-800">
             {curlPreview}

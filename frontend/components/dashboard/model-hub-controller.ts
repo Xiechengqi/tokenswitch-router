@@ -2,14 +2,14 @@
 
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { getUserApiToken, getUserModelRouting, replaceUserModelRouting, resetUserApiToken } from "@/lib/api";
+import { getUserModelRouting, replaceUserModelRouting } from "@/lib/api";
 import type { MessageKey } from "@/lib/i18n";
 import {
   AGENT_DISPLAY_NAMES, DEFAULT_MODEL_ROUTING_LAYER, isAgentKey, modelRoutingErrorMessageKey, preferredModelRoutingApp,
   type DraftAgentLayer, type DraftModelRoute, type ModelRouteCommand, type ModelRouteCommandResult, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
-import type { ModelRoutingApp, UserApiTokenStatus, UserModelRoutingResponse } from "@/lib/types";
+import type { ModelRoutingApp, UserModelRoutingResponse } from "@/lib/types";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { modelRouteEditorId } from "./model-hub-rule-editor";
 
@@ -26,10 +26,6 @@ export type ModelRoutingController = {
   refreshError: string;
   conflict: boolean;
   dirty: boolean;
-  rawToken: string;
-  token: UserApiTokenStatus | null;
-  showToken: boolean;
-  setShowToken: React.Dispatch<React.SetStateAction<boolean>>;
   load: () => Promise<void>;
   discardChanges: () => Promise<boolean>;
   /** Restores the saved routing in every layer. */
@@ -37,7 +33,6 @@ export type ModelRoutingController = {
   refresh: () => Promise<void>;
   /** Resolves to whether the Router accepted the draft. */
   save: () => Promise<boolean>;
-  resetToken: () => Promise<boolean>;
   addRouteForShare: (shareId: string) => ModelRoutingApp | undefined;
   /** Every editing call targets the default layer unless `layer` says otherwise. */
   addExactRoute: (appType: ModelRoutingApp, shareId?: string, layer?: ModelRoutingLayer) => void;
@@ -56,8 +51,8 @@ export function useModelRoutingController(active: boolean, viewerKey: string): M
   const { t } = useLocaleText();
   const loginContext = useLoginContextKey();
   const session = React.useMemo(() => new ModelRoutingSession({
-    getRouting: getUserModelRouting, getToken: getUserApiToken,
-    replaceRouting: replaceUserModelRouting, resetToken: resetUserApiToken,
+    getRouting: getUserModelRouting,
+    replaceRouting: replaceUserModelRouting,
   }), [viewerKey, loginContext]);
   const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
 
@@ -162,13 +157,11 @@ export function useModelRoutingController(active: boolean, viewerKey: string): M
       ? t("modelHub.agent.validation.inLayer", { layer: AGENT_DISPLAY_NAMES[validationLayer], message: validationMessage }) : validationMessage)
       || (state.commandError ? t(`modelHub.command.${state.commandError}` as MessageKey) : ""),
     dirty: routingDraftIsDirty(state),
-    setShowToken: session.setShowToken,
     load: async () => { await session.load(); },
     discardChanges: () => session.load(true),
     revert: session.revert,
     refresh: session.refresh,
     save: session.save,
-    resetToken: session.resetToken,
     addExactRoute, addRouteForShare, setPassthroughTargets, removeRoute, replaceProtocol,
     command: runCommand,
   };

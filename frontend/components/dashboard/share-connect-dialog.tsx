@@ -2,14 +2,13 @@
 
 import * as React from "react";
 import { Button, Modal } from "@heroui/react";
-import { ArrowRight, Check, ChevronDown, Copy, ExternalLink, ImageIcon, LogIn, Mail, Plug } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Copy, ImageIcon, LogIn, Mail, Plug } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
 import { activeRental, canConnectShare, resolveImageTest } from "@/lib/share-onboarding";
 import { shareImageApi } from "@/lib/share-image-api";
 import { recordShareOnboarding } from "@/lib/api";
-import { DASHBOARD_ACCOUNT_SECURITY_PATH } from "@/lib/dashboard-nav";
 import { getClientSeatContext } from "@/lib/client-share-market";
 import { maskKey } from "@/components/market/token/setup";
 import { ShareSetupGuide } from "./share-setup-guide";
@@ -23,12 +22,6 @@ import type { ShareView } from "@/lib/types";
 
 const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
 
-/**
- * Dashboard Share「连接」弹窗。
- *
- * API Key 是当前登录用户的固定密钥（/v1/me/api-token），与是否为该 Share 的
- * owner / shareto 无关。连接测试与卡片入口共用 Share 使用权限。
- */
 export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   share,
   directApiUrl,
@@ -50,6 +43,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     open && !loading && authenticated,
     session?.user?.id,
     session?.user?.email,
+    share?.shareId,
   );
 
   const baseUrl = React.useMemo(() => {
@@ -61,8 +55,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
     return `https://${share.subdomain}.${host}`;
   }, [share?.subdomain, directApiUrl]);
 
-  const token = credentials.value?.token;
-  const apiTokenPlain = credentials.value?.apiToken || "";
+  const apiTokenPlain = credentials.secret?.value || "";
   const tokenBusy = credentials.loading || authenticated && !credentials.matchesActor;
 
   const requestLogin = React.useCallback(() => {
@@ -189,7 +182,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   </p>
                 )}
                 {canConnect && (
-                  <ShareImageApiGuide key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
+                  <ShareImageApiGuide secret={apiTokenPlain} key={share.shareId} share={share} baseUrl={baseUrl} email={session?.user?.email ?? ""} />
                 )}
               </div>
               <div
@@ -226,7 +219,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   {testApps.map((app) => (
                     <div key={app} className="min-w-0 rounded-lg border border-slate-300 bg-white px-3">
                       <ShareConnectionTestRow
-                        key={`${JSON.stringify(target)}:${credentials.actor}:${token?.prefix || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+                        key={`${JSON.stringify(target)}:${credentials.actor}:${apiTokenPlain.slice(0,14) || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
                         share={share}
                         initialImage={app === "codex" ? target : undefined}
                         app={app}
@@ -275,7 +268,7 @@ function useOnboarding(shareId: string | undefined, actor: string, error?: boole
 const FIELD_LABEL = "text-xs font-medium text-slate-600";
 const FIELD_BOX = "flex min-h-10 items-center gap-1 rounded-lg border border-input bg-slate-50 py-1 pl-3 pr-1 text-slate-900";
 
-function ShareImageApiGuide({ share, baseUrl, email }: { share: ShareView; baseUrl: string; email: string }) {
+function ShareImageApiGuide({ share, baseUrl, email, secret }: { share: ShareView; baseUrl: string; email: string; secret: string }) {
   const { t } = useLocaleText();
   const [expanded, setExpanded] = React.useState<string>();
   const api = shareImageApi(share, email, baseUrl);
@@ -324,8 +317,8 @@ function ShareImageApiGuide({ share, baseUrl, email }: { share: ShareView; baseU
                 {curl && isOpen && (
                   <>
                     <div className="flex min-w-0 items-start gap-1 rounded-lg border border-slate-300 bg-white py-1 pl-3 pr-1">
-                      <pre className="min-w-0 flex-1 whitespace-pre-wrap py-1.5 font-mono text-xs leading-5 text-slate-800 [overflow-wrap:anywhere]">{curl}</pre>
-                      <CopyButton value={curl} t={t} subject={`${label} cURL`} />
+                      <pre className="min-w-0 flex-1 whitespace-pre-wrap py-1.5 font-mono text-xs leading-5 text-slate-800 [overflow-wrap:anywhere]">{secret ? curl.replace("<YOUR_API_KEY>",maskKey(secret)) : curl}</pre>
+                      <CopyButton value={secret ? curl.replace("<YOUR_API_KEY>", secret) : ""} t={t} subject={`${label} cURL`} />
                     </div>
                     <p className="break-words text-xs leading-5 text-slate-600">
                       {edit && `${t("onboard.images.file")} `}{t("onboard.images.hint")}
@@ -362,11 +355,9 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
   const { t } = useLocaleText();
   const { session, loading } = useAuth();
   const busy = loading || credentials.loading || (!!session?.authenticated && !credentials.matchesActor);
-  const key = credentials.value?.apiToken || "";
-  const prefix = credentials.value?.token?.prefix;
   return (
     <div className="grid min-w-0 gap-3">
-      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} secret={key} loading={busy}
+      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy}
         runtimes={runtimes} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">
@@ -377,37 +368,14 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
         </div>
         {hint && <p className="text-xs leading-5 text-slate-500">{hint}</p>}
       </div>
-      <div className="grid min-w-0 gap-1.5">
-        <span className={FIELD_LABEL}>{t("dashboard.connectDialog.apiKey")}</span>
-        {busy ? (
-          <div className={FIELD_BOX}>···</div>
-        ) : !session?.authenticated ? (
+      {!busy && !session?.authenticated && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
             {t("dashboard.connectDialog.loginRequired")}
             <Button variant="primary" size="sm" className="h-9" onPress={requestLogin}>
               <LogIn className="h-4 w-4" />{t("dashboard.connectDialog.loginAction")}
             </Button>
           </div>
-        ) : credentials.error ? (
-          <div className="flex flex-wrap items-center gap-2 text-sm text-rose-800">
-            {t("dashboard.connectDialog.localTest.keyUnavailable")}
-            <Button variant="outline" size="sm" className="h-9" onPress={credentials.retry}>{t("common.retry")}</Button>
-          </div>
-        ) : (
-          <>
-            <div className={FIELD_BOX}>
-              <code className="min-w-0 flex-1 break-all text-xs leading-5">{key ? maskKey(key) : (prefix || "") + "••••••••"}</code>
-              <CopyButton key={credentials.actor} value={key} t={t} onCopied={() => recordShareOnboarding(shareId, "key_copied")} />
-            </div>
-            <p className="text-xs leading-5 text-slate-500">{t("onboard.key")}</p>
-            {!key && (
-              <a href={DASHBOARD_ACCOUNT_SECURITY_PATH} className="inline-flex items-center gap-1 text-xs text-primary underline">
-                <ExternalLink className="size-3 shrink-0" />{t("dashboard.connectDialog.maskedHint")}
-              </a>
-            )}
-          </>
-        )}
-      </div>
+      )}
     </div>
   );
 }
@@ -485,7 +453,7 @@ export function ShareConnectCredentials({ subdomain, baseUrl, apps, ...props }: 
 )) {
   const { session, loading } = useAuth();
   const authenticated = !!session?.authenticated;
-  const credentials = useShareConnectionToken(!loading && authenticated, session?.user?.id, session?.user?.email);
+  const credentials = useShareConnectionToken(!loading && authenticated, session?.user?.id, session?.user?.email, baseUrl === undefined ? props.shareId : undefined);
   const { shareId } = props;
   useOnboarding(authenticated ? shareId : undefined, credentials.actor, credentials.error);
   const [recovered, recover] = React.useState<string[]>();

@@ -184,7 +184,8 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。扩容后有余量或 UTC 0 点重置即恢复使用 Share。
 - 卖家断线时，直连重连等待最多 3 秒。没有注册路由，或中断已经成立且仍无可用路由时，无需等待。隧道在响应头前断开也可接续。路由恢复且仍有额度时，优先使用 Share。收到响应头后断流、模型错误、上游限流和卖家账号失效均不触发断线接续。
 - 统一网关先试其余可用 Share。每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。图片、WebSocket 和 `count_tokens` 不接续。
-- 没有授权、模型未售、余额或限额不足时，额度用完仍返回 403 `value_quota_exhausted`，断线推理请求按协议返回 503 `share_offline` 和 `Retry-After: 5`。仅有效订阅者看到按分钟退款说明。单份订阅的离线通知可通过 `?view=mine&daily=<id>&adjust=overflow` 打开设置。
+- 设了上限的 Key 只用订阅额度，不会按量继续。即使这把 Key 还没到上限，订阅额度耗尽、卖家离线或隧道在响应头前断开时也不能从钱包扣款，直连返回 403。网关仍可尝试范围内的其他 Share。
+- 未设上限的 Key 在没有授权、模型未售、余额或限额不足时，额度用完仍返回 403 `value_quota_exhausted`，断线推理请求按协议返回 503 `share_offline` 和 `Retry-After: 5`。仅有效订阅者看到按分钟退款说明。单份订阅的离线通知可通过 `?view=mine&daily=<id>&adjust=overflow` 打开设置。
 - 上限按 UTC 结算日累计，准入计入在途预留，结算也限制实扣。当日撤销后重新开通，已花金额和在途订单仍计入。「花在哪了」按日单列钱包实扣，链接到 Token「我的用量」。Share 断线仍计为失败。Token 订单不增加 Share 用量，也不作为 Share 健康、中断或退款证据。
 
 ### 每日用量
@@ -193,16 +194,29 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 `GET /v1/share-daily/me/subscriptions/:id/usage?day=<UTC 日序号>` 只返回买家本人在该订阅生效期间的请求，整租也只展示租客本人。以 Client 计量为准，未定价的模型不占额度。超过一美分的未匹配用量会单列，日志过期后只保留总量。
 
+「按 Key」列出这份订阅当天每把 Key 的官方价用量和请求数。Router 受理时按请求编号记录归属。重复上报只计一次，修正只计差额。「没有记录 Key 的请求」包括没有归属的历史日志、使用登录身份的仪表盘测试和未使用 Key 的探测。
+
+**By key** shows usage at official prices and the request count for each key on the selected UTC day. **Requests with no recorded key** includes older logs without a key, dashboard tests and probes that use no key. Corrected reports replace the previous amounts.
+
 未结算日的中断时间从当天零点和当日最早生效批次的生效时间中较晚的时刻算起，扩容不重复计时。
 
 ### 接入与首次请求
 
 按日购买、整租和试用生效后，点「接入工具」（Connect a tool）即可复制配置。也可以从「我的订阅」的「连接」（Connect）进入。模型和密钥的填写规则见[账户市场接入步骤](../market/account-market-ux.md#接入工具)。
 
+1. 选好工具，点一次「生成 Key 并复制」即可。直连只允许这份 Share，统一地址默认允许全部 Share，包括以后购买的。新 Key 以工具命名，完整内容只显示这一次。也可点「用已有的 Key」粘贴一把可用的 Key，再复制完整配置。「测试连接」用当前登录身份，无需管理 Key。
+2. 给同事使用时，在订阅卡片点「给同事一把 Key」。页面已选好这份 Share，填名字和每天上限，再确认创建。可在「账户 → 安全」修改、设到期时间或单独停用。
+3. 每把 Key 的每天上限按官方价美元累计，UTC 00:00 重置。请求结束后才计入，用量可能略超上限。各 Key 共用账号的 Share 额度，没有单独预留。设了上限的 Key 只用订阅额度，不会按量继续。达到上限返回 429 和重置时间，工具应停止自动重试。其他 Key 可照常使用。
+4. 超出可用范围时，直连返回 403，统一地址跳过该 Share，整条队列都被排除时也返回 403。模型目录只显示可用模型。停用或到期后，下一次请求返回 401，已连接的 WebSocket 每轮都检查。
+
+**Connect a tool** · Click **Generate and copy key** once. A direct key works for this Share. A gateway key covers all current and future Shares by default. Save the key now or paste one under **Use an existing key**. Copy the complete configuration. Connection tests use your login.
+
+**Give a colleague a key** · Start from the subscription card. Enter a name and daily limit for the selected Share. Manage or disable the key under **Account → Security**. All keys share your quota. Usage at official USD prices posts after requests finish, so the daily limit can be slightly exceeded. Keys with daily limits never switch to pay-as-you-go. If the subscription quota runs out or the seller goes offline, direct calls return 403. A 429 includes the reset time at 00:00 UTC. Stop automatic retries. Other keys keep working. Direct access outside the selected Shares returns 403. The gateway skips those Shares and returns 403 if none remain. Disabled or expired keys return 401 on the next request, including the next WebSocket turn.
+
 **统一地址和直连**
 
 - 「只用这份 Share」保留原来的直连地址。买家已有任一默认层规则，或有至少两份同协议、同类账号的可选 Share（不算公开免费的）时，默认显示「统一地址」。试用始终默认直连，也可以主动加入统一网关。
-- 购买、打开弹窗和切换选项都不会写规则。点「加到统一网关」才把这份 Share 追加到对应协议默认层的 `*` 队尾。没有该规则就新建，已在队列中则直接显示位置、队列状态、配置和用户密钥。工具改用统一地址后，增减 Share 只需改网关规则。点「调整顺序」进入网关页。`*` 队列不看模型名，所以队列里已是别家账号时（例如 ChatGPT 队列遇到 Grok）不提供加入按钮，只提示去网关页按模型名加规则。指定模型的规则和拥有独立规则的 Agent 层仍优先。
+- 购买、打开弹窗和切换选项都不会写规则。点「加到统一网关」才把这份 Share 追加到对应协议默认层的 `*` 队尾。没有该规则就新建，已在队列中则直接显示位置、队列状态和接入选项。工具改用统一地址后，增减 Share 只需改网关规则。点「调整顺序」进入网关页。`*` 队列不看模型名，所以队列里已是别家账号时（例如 ChatGPT 队列遇到 Grok）不提供加入按钮，只提示去网关页按模型名加规则。指定模型的规则和拥有独立规则的 Agent 层仍优先。
 - 同协议、同类账号有至少两份生效订阅且还没全部接上，队列里也没有别家账号时，「我的订阅」在断线、额度用完和涨价待确认的提示之后显示「合用一个地址」。确认前可查看顺序，已接上的保留原位，其余按本期剩余天数从少到多、今日剩余额度从多到少追加。点「不用」只在当前浏览器按账号、协议和账号类别记住这些订阅，买到同类的新订阅后重新提示。
 - 批量确认只保存一次，队列最多 6 份，放不下时不保存部分结果。规则达到上限时可前往网关页调整。版本冲突时重新读取，在最新队尾重试一次，只追加本次新选且仍缺少的 Share。
 - 当日额度用完或卖家断线时，若还有可用订阅未接上，点「改用」可打开同一个确认弹窗。只有已保存的默认队列及在线、冷却、停服、额度状态能确定替代目标时，才提示统一地址已改用哪份 Share。直连仍按本份订阅的额度和按量继续设置处理。

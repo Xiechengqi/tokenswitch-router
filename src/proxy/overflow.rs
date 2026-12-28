@@ -30,13 +30,13 @@ pub(super) fn offline(
     subscribed: bool,
     why: &str,
     capture: Option<&ShareErrorCapture>,
+    status: StatusCode,
 ) -> Response {
     let message = if subscribed {
         "The seller's device is offline. You will be refunded by the minute during the outage."
     } else {
         "The seller's device is offline. Please try again later."
     };
-    let status = StatusCode::SERVICE_UNAVAILABLE;
     let body = crate::key_errors::protocol_body(
         path,
         status,
@@ -56,8 +56,10 @@ pub(super) fn offline(
         "x-tokenswitch-error-code",
         HeaderValue::from_static(OFFLINE),
     );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    }
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
@@ -86,7 +88,7 @@ pub(super) async fn binding(state: &ServerState, subdomain: &str) -> Option<Bind
     })
 }
 
-pub(super) async fn lookup(
+async fn lookup(
     state: &ServerState,
     share: &str,
     buyer: &str,
@@ -106,6 +108,26 @@ pub(super) async fn lookup(
         warn!(error=%e, "Share continuation unavailable");
         Continuation::default()
     })
+}
+
+// A capped key may spend the subscription quota, never the buyer's wallet.
+// Keep the early quota refusal, but never pass a grant to the response handlers.
+pub(super) async fn quota(
+    state: &ServerState,
+    parts: &Parts,
+    (share, buyer, email): (&str, &str, &str),
+    allow_overflow: bool,
+) -> Result<Option<Overflow>, Response> {
+    let grant = lookup(state, share, buyer, email, Reason::Quota)
+        .await
+        .grant;
+    if allow_overflow {
+        return Ok(grant);
+    }
+    if let Some(g) = grant.filter(|g| g.exhausted) {
+        return Err(denied(parts.uri.path(), g.reset_ms, ""));
+    }
+    Ok(None)
 }
 
 pub(super) async fn no_route(
@@ -154,6 +176,7 @@ pub(super) async fn no_route(
         parts,
         body,
         (&binding.id, &actor.user_id, &actor.email),
+        !actor.has_daily_limit,
         &capture,
     )
     .await
@@ -164,9 +187,19 @@ pub(super) async fn disconnected(
     parts: &Parts,
     body: Body,
     (share, buyer, email): (&str, &str, &str),
+    allow_overflow: bool,
     capture: &StdMutex<ShareErrorCapture>,
 ) -> Response {
     let mut result = lookup(state, share, buyer, email, Reason::Outage).await;
+    if !allow_overflow {
+        return offline(
+            parts.uri.path(),
+            result.subscribed,
+            "Keys with a daily limit cannot use pay-as-you-go. 设了上限的 Key 不会按量继续。",
+            Some(&capture.lock().unwrap_or_else(|p| p.into_inner())),
+            StatusCode::FORBIDDEN,
+        );
+    }
     if result.subscribed && result.grant.is_none() {
         // The buyer may only have agreed to continue once the quota is gone.
         // If it is, the seller being offline changes nothing.
@@ -183,6 +216,7 @@ pub(super) async fn disconnected(
         result.subscribed,
         "",
         Some(&capture.lock().unwrap_or_else(|p| p.into_inner())),
+        StatusCode::SERVICE_UNAVAILABLE,
     );
     let Some(grant) = result
         .grant
@@ -199,7 +233,7 @@ pub(super) async fn disconnected(
 
 fn declined(path: &str, trigger: Reason, reset: i64, why: &str) -> Response {
     match trigger {
-        Reason::Outage => offline(path, true, why, None),
+        Reason::Outage => offline(path, true, why, None, StatusCode::SERVICE_UNAVAILABLE),
         Reason::Quota => denied(path, reset, why),
     }
 }
@@ -348,7 +382,7 @@ mod tests {
             "/v1beta/models/gemini:generateContent",
         ] {
             for subscribed in [false, true] {
-                let r = offline(path, subscribed, "", None);
+                let r = offline(path, subscribed, "", None, StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(r.headers()[header::RETRY_AFTER], "5");
                 assert_eq!(r.headers()["x-tokenswitch-error-code"], OFFLINE);

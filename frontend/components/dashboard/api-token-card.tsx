@@ -1,206 +1,188 @@
 "use client";
 
 import * as React from "react";
-import { Button } from "@heroui/react";
-import { Copy, Eye, EyeOff, KeyRound, Loader2, RotateCcw } from "lucide-react";
-import { useAuth } from "@/components/auth/auth-provider";
-import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
-import { InfoHint } from "@/components/common/info-hint";
-import { AccountSectionError } from "@/components/dashboard/account-section";
+import { Alert, Button } from "@heroui/react";
+import { ChevronDown, KeyRound, Plus, RefreshCw } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { getUserApiToken, resetUserApiToken } from "@/lib/api";
-import type { UserApiTokenStatus } from "@/lib/types";
-import { formatDateTime } from "@/lib/utils";
+import { CopyValue, date, Dialog, Empty, field, muted, useAction } from "@/components/market/token/common";
+import { StatusChip } from "./share-market/rental-ui";
+import { convertShareKey, createShareKey, disableShareKey, editShareKey, getShareKeys, issueManagementKey, keyShares } from "@/lib/api";
+import { formatQuotaPicos, microsToUsdInput, usdLimitToMicros } from "@/lib/share-value-quota";
+import type { ShareKey } from "@/lib/types";
+import { useLoginContextKey } from "@/lib/use-login-context";
 
-function buildShareCurlExample(host: string, apiToken: string) {
-  const bearer = apiToken ? `Bearer ${apiToken}` : "Bearer <your-api-token>";
-  const base = `https://<share-subdomain>.${host}`;
-  return [
-    `curl -N -sS -X POST \\`,
-    `  '${base}/v1/messages' \\`,
-    `  -H 'Authorization: ${bearer}' \\`,
-    `  -H 'Accept: text/event-stream' \\`,
-    `  -H 'Content-Type: application/json' \\`,
-    `  -d '{"model":"<model>","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"who are you"}]}'`,
-  ].join("\n");
+type Shares = Map<string, string>;
+const usd = (value: string) => formatQuotaPicos(value).replace("US$", "$");
+function localDate(ms: number) {
+  return new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-/** The account API token: reveal, copy and reset, with a ready-to-edit Share call. */
+function Issued({ secret, close }: { secret: string; close: () => void }) {
+  const { t } = useLocaleText();
+  return <Dialog title={t("account.apiKeys.saveNow")} close={close} dirty footer={
+    <Button variant="primary" className="h-11" onPress={close}>{t("common.close")}</Button>
+  }>
+    <p>{t("account.apiKeys.once")}</p>
+    <CopyValue label="API Key" value={secret} secret="visible" />
+  </Dialog>;
+}
+
+export function ShareKeyEditor({ item, shares, fixed, close, changed }: {
+  item?: ShareKey; shares: Shares; fixed?: string; close: () => void; changed?: () => void;
+}) {
+  const { t } = useLocaleText();
+  const task = useAction();
+  const [name, setName] = React.useState(item?.name ?? "");
+  const [ids, select] = React.useState(item?.shareIds ?? (fixed ? [fixed] : []));
+  const [limit, setLimit] = React.useState(item?.dailyLimitPicos ? microsToUsdInput(String(BigInt(item.dailyLimitPicos) / 1_000_000n)) : "");
+  const [expiry, setExpiry] = React.useState(item?.expiresMs ? localDate(item.expiresMs) : "");
+  const [secret, setSecret] = React.useState("");
+  if (secret) return <Issued secret={secret} close={close} />;
+  const micros = usdLimitToMicros(limit);
+  const expiresMs = expiry ? new Date(expiry).getTime() : null;
+  const problem = limit.trim() && !micros ? t("account.apiKeys.badLimit")
+    : expiresMs !== null && !(expiresMs > Date.now()) ? t("account.apiKeys.badDate")
+    : name.trim().toLowerCase() === "default" ? t("account.apiKeys.reserved") : "";
+  const save = () => task.run(async () => {
+    const rules = { name: name.trim(), shareIds: ids, dailyLimitPicos: micros ? String(BigInt(micros) * 1_000_000n) : null, expiresMs };
+    if (item) { await editShareKey(item.id, rules); close(); }
+    else setSecret((await createShareKey(rules)).apiToken);
+    changed?.();
+  });
+  const options = Array.from(new Set([...shares.keys(), ...ids]));
+  return <Dialog title={t(item ? "account.apiKeys.edit" : fixed ? "account.apiKeys.colleague" : "account.apiKeys.create")}
+    close={() => !task.busy && close()} dirty footer={<>
+      <Button variant="outline" className="h-11" isDisabled={task.busy} onPress={close}>{t("common.cancel")}</Button>
+      <Button variant="primary" className="h-11" isDisabled={task.busy || !name.trim() || !!problem} onPress={() => void save()}>
+        {t(item ? "common.save" : "account.apiKeys.confirmCreate")}
+      </Button>
+    </>}>
+    <label className="grid min-w-0 gap-1">{t("account.apiKeys.name")}
+      <input className={field} maxLength={64} value={name} onChange={e => setName(e.target.value)} autoComplete="off" />
+    </label>
+    <fieldset className="grid min-w-0 gap-1">
+      <legend className="mb-1">{t("account.apiKeys.shares")}</legend>
+      {fixed || item?.clientBound ? <p className={muted}>{ids.map(id => shares.get(id) || id).join(", ")}</p> : <>
+        <p className={muted}>{t("account.apiKeys.range")}</p>
+        <div className="max-h-44 min-w-0 overflow-y-auto">
+          {options.map(id => <label key={id} className="flex min-h-9 min-w-0 items-center gap-2 rounded-md px-1 hover:bg-slate-50">
+            <input type="checkbox" checked={ids.includes(id)} className="size-4 shrink-0 rounded border-input focus-visible:outline-offset-[-2px]"
+              onChange={e => select(e.target.checked ? [...ids, id] : ids.filter(v => v !== id))} />
+            <span className="min-w-0 [overflow-wrap:anywhere]">{shares.get(id) || id}</span>
+          </label>)}
+        </div>
+        {!ids.length && <strong className="text-xs text-slate-800">{t("account.apiKeys.all")}</strong>}
+      </>}
+    </fieldset>
+    <label className="grid min-w-0 gap-1">{t("account.apiKeys.limit")}
+      <input className={field} inputMode="decimal" placeholder={t("account.apiKeys.unlimited")} value={limit} onChange={e => setLimit(e.target.value)} />
+    </label>
+    <p className={muted}>{t("account.apiKeys.meter")}</p>
+    <label className="grid min-w-0 gap-1">{t("account.apiKeys.expiry")}
+      <input className={field + " w-full"} type="datetime-local" value={expiry} onChange={e => setExpiry(e.target.value)} />
+    </label>
+    {!item && <p className={muted}>{t("account.apiKeys.once")}</p>}
+    {(task.error || problem) && <Alert status="danger">{problem || task.error}</Alert>}
+  </Dialog>;
+}
+
+type Action = { kind: "create" | "management" } | { kind: "edit" | "disable" | "reset" | "convert"; item: ShareKey };
+
 export function ApiTokenCard() {
-  const { locale, t } = useLocaleText();
-  const { session } = useAuth();
-  const authed = !!session?.authenticated;
+  return <KeyList key={useLoginContextKey()} />;
+}
 
-  const [token, setToken] = React.useState<UserApiTokenStatus | null>(null);
-  const [rawToken, setRawToken] = React.useState("");
-  const [showToken, setShowToken] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
+function KeyList() {
+  const { t } = useLocaleText();
+  const [keys, setKeys] = React.useState<ShareKey[]>();
+  const [shares, setShares] = React.useState<Shares>(new Map());
+  const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const [error, setError] = React.useState("");
-  // Retry re-reads the token only when reading it failed, never after a failed reset.
-  const [loadFailed, setLoadFailed] = React.useState(false);
-  const [copiedToken, setCopiedToken] = React.useState(false);
-  const [copiedCurl, setCopiedCurl] = React.useState(false);
-  const [host, setHost] = React.useState("router.example.com");
-  const [resetConfirmOpen, setResetConfirmOpen] = React.useState(false);
-
-  const maskedToken = React.useMemo(() => {
-    if (rawToken) {
-      if (rawToken.length <= 12) return "•".repeat(rawToken.length);
-      return `${rawToken.slice(0, 8)}${"•".repeat(16)}${rawToken.slice(-4)}`;
-    }
-    if (token?.prefix) return `${token.prefix}${"•".repeat(16)}`;
-    return t("account.apiKeys.resetToGenerate");
-  }, [rawToken, t, token?.prefix]);
-
-  const curlExample = React.useMemo(
-    () => buildShareCurlExample(host, showToken && rawToken ? rawToken : ""),
-    [host, rawToken, showToken],
-  );
-
-  const load = React.useCallback(async () => {
-    setBusy(true);
-    setError("");
-    setLoadFailed(false);
-    try {
-      const response = await getUserApiToken();
-      setToken(response.token);
-      setRawToken(response.apiToken || "");
-      setShowToken(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setLoadFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
+  const [action, show] = React.useState<Action>();
+  const [secret, issue] = React.useState("");
+  const task = useAction();
+  const close = () => { show(undefined); task.clear(); };
   React.useEffect(() => {
-    if (typeof window !== "undefined" && window.location.host) {
-      setHost(window.location.host);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    if (!authed) return;
-    load().catch(console.error);
-  }, [authed, load]);
-
-  const reset = async () => {
-    setBusy(true);
+    let current = true;
     setError("");
-    setLoadFailed(false);
-    setCopiedToken(false);
-    try {
-      const response = await resetUserApiToken();
-      setToken(response.token);
-      setRawToken(response.apiToken);
-      setShowToken(true);
-      setResetConfirmOpen(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const copyToken = async () => {
-    if (!rawToken) return;
-    await navigator.clipboard.writeText(rawToken);
-    setCopiedToken(true);
-    window.setTimeout(() => setCopiedToken(false), 1500);
-  };
-
-  const copyCurl = async () => {
-    const forClipboard = buildShareCurlExample(host, rawToken || "");
-    await navigator.clipboard.writeText(forClipboard);
-    setCopiedCurl(true);
-    window.setTimeout(() => setCopiedCurl(false), 1500);
-  };
-
-  return (
-    <section aria-labelledby="api-token-title" className="grid min-w-0 grid-cols-1 gap-4 overflow-hidden rounded-xl border border-border bg-card p-4 sm:p-5 [&>*]:min-w-0">
-      <div className="flex min-w-0 items-center gap-1">
-        <h3 id="api-token-title" className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <KeyRound className="h-4 w-4 text-muted-foreground" aria-hidden />
-          {t("account.apiKeys.title")}
-        </h3>
-        <InfoHint>{t("account.apiKeys.hint")}</InfoHint>
+    void Promise.all([getShareKeys(), keyShares()]).then(([list, choices]) => {
+      if (!current) return;
+      setKeys(list);
+      setShares(new Map(choices.shares.filter(s => s.canInvoke).map(s => [s.shareId, s.shareName])));
+    }).catch(e => { if (current) setError(e.message); });
+    return () => { current = false; };
+  }, [revision]);
+  const name = (k: ShareKey) => k.management ? t("account.apiKeys.admin") : k.name;
+  const label = (kind: Action["kind"]) => t(`account.apiKeys.${kind}`);
+  const confirm = () => task.run(async () => {
+    if (!action) return;
+    if (action.kind === "disable") await disableShareKey(action.item.id);
+    if (action.kind === "convert") await convertShareKey(action.item.id);
+    if (action.kind === "reset" || action.kind === "management") issue((await issueManagementKey(action.kind === "reset")).apiToken);
+    close();
+    refresh();
+  });
+  const [expanded, setExpanded] = React.useState(false);
+  const activeKeys = keys?.filter(k => k.status === "active") ?? [];
+  const inactive = keys?.filter(k => k.status !== "active") ?? [];
+  const renderKey = (k: ShareKey) => {
+    const active = k.status === "active";
+    const capped = active && !!k.dailyLimitPicos && BigInt(k.todayPicos) >= BigInt(k.dailyLimitPicos);
+    return <article key={k.id} className="grid min-w-0 gap-2 rounded-lg border border-slate-300 p-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h4 className="min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{name(k)}</h4>
+        <code className="text-xs text-slate-500">{k.prefix}…</code>
+        <StatusChip tone={capped ? "warn" : active ? "ok" : "idle"}>{t(`account.apiKeys.${capped ? "capped" : k.status}`)}</StatusChip>
+        {active && <div className="ml-auto flex flex-wrap gap-2">
+          {(k.management ? ["convert","reset"] as const : ["edit","disable"] as const).map(kind =>
+            <Button key={kind} size="sm" variant="outline" className="h-9" onPress={() => show({kind,item:k})}>{label(kind)}</Button>)}
+        </div>}
       </div>
-
-      {error ? <AccountSectionError message={error} onRetry={loadFailed ? () => void load() : undefined} /> : null}
-
-      <div className="grid gap-3">
-        <div className="grid min-w-0 gap-2 text-sm">
-          <div className="flex min-w-0 justify-between gap-3">
-            <span className="shrink-0 text-muted-foreground">{t("account.apiKeys.created")}</span>
-            <span className="min-w-0 text-right tabular-nums">{token?.createdAt ? formatDateTime(token.createdAt, locale) : "-"}</span>
-          </div>
-          <div className="flex min-w-0 justify-between gap-3">
-            <span className="shrink-0 text-muted-foreground">{t("account.apiKeys.lastUsed")}</span>
-            <span className="min-w-0 text-right tabular-nums">{token?.lastUsedAt ? formatDateTime(token.lastUsedAt, locale) : "-"}</span>
-          </div>
-        </div>
-
-        <div className="flex min-w-0 items-start gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2">
-          <div className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
-            {busy && !token ? t("account.loading") : showToken && rawToken ? rawToken : maskedToken}
-          </div>
-          <button
-            type="button"
-            aria-label={showToken ? t("account.apiKeys.hideToken") : t("account.apiKeys.showToken")}
-            title={showToken ? t("account.apiKeys.hideToken") : t("account.apiKeys.showToken")}
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-            disabled={!rawToken || busy}
-            onClick={() => setShowToken((value) => !value)}
-          >
-            {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          </button>
-        </div>
-
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => void copyToken()} isDisabled={!rawToken || busy}>
-            <Copy className="h-4 w-4" />
-            {copiedToken ? t("account.apiKeys.copied") : t("account.apiKeys.copy")}
-          </Button>
-          <Button variant="outline" size="sm" className="text-rose-700" onClick={() => setResetConfirmOpen(true)} isDisabled={busy}>
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
-            {t("account.apiKeys.reset")}
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-3 border-t border-border pt-4">
-        <div className="flex min-w-0 items-center gap-1">
-          <h4 className="text-sm font-semibold text-foreground">{t("account.apiKeys.exampleTitle")}</h4>
-          <InfoHint>{t("account.apiKeys.exampleHint")}</InfoHint>
-        </div>
-        <div className="relative min-w-0 overflow-hidden rounded-xl border border-border bg-muted/30 p-4">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="absolute right-2 top-2 h-8"
-            onClick={() => void copyCurl()}
-          >
-            <Copy className="h-3.5 w-3.5" />
-            {copiedCurl ? t("account.apiKeys.copied") : t("account.apiKeys.copy")}
-          </Button>
-          <pre className="overflow-x-auto whitespace-pre pr-24 font-mono text-[11px] leading-relaxed text-foreground sm:text-xs">
-            {curlExample}
-          </pre>
-        </div>
-      </div>
-
-      <ConfirmAlertDialog
-        open={resetConfirmOpen}
-        title={t("account.apiKeys.resetConfirmTitle")}
-        description={t("account.apiKeys.resetConfirmDescription")}
-        confirmLabel={t("account.apiKeys.resetConfirmAction")}
-        cancelLabel={t("common.cancel")}
-        tone="danger"
-        busy={busy}
-        onConfirm={() => void reset()}
-        onOpenChange={(next) => !busy && setResetConfirmOpen(next)}
-      />
-    </section>
-  );
+      {k.management && <Alert status="warning">{t("account.apiKeys.warning")}</Alert>}
+      <dl className="grid min-w-0 gap-2 text-xs leading-5 tabular-nums text-slate-900 [overflow-wrap:anywhere] sm:grid-cols-2 xl:grid-cols-4">
+        <div><dt className={muted}>{t("account.apiKeys.shares")}</dt><dd>{k.shareIds.map(id => shares.get(id) || id).join(", ") || t("account.apiKeys.all")}</dd></div>
+        <div><dt className={muted}>{t("account.apiKeys.today")}</dt><dd>{usd(k.todayPicos)} / {k.dailyLimitPicos ? usd(k.dailyLimitPicos) : t("account.apiKeys.unlimited")} · {t("account.apiKeys.calls",{count:k.todayRequests})}</dd></div>
+        <div><dt className={muted}>{t("account.apiKeys.week")}</dt><dd>{usd(k.weekPicos)} · {t("account.apiKeys.calls",{count:k.weekRequests})}</dd></div>
+        <div><dt className={muted}>{t("account.apiKeys.lastUsed")}</dt><dd>{k.lastUsedAt ? date(Date.parse(k.lastUsedAt)) : "—"}</dd>
+          {k.expiresMs && <dd>{t("account.apiKeys.until",{date:date(k.expiresMs)})}</dd>}</div>
+      </dl>
+    </article>;
+  };
+  return <section aria-labelledby="api-token-title" className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <h3 id="api-token-title" className="mr-auto flex items-center gap-2 text-sm font-semibold text-foreground">
+        <KeyRound className="size-4" />{t("account.apiKeys.title")}
+      </h3>
+      <Button variant="ghost" size="sm" className="size-9" isIconOnly aria-label={t("account.apiKeys.refresh")} onPress={refresh}><RefreshCw className="size-4" /></Button>
+      <Button variant={activeKeys.length ? "outline" : "primary"} size="sm" className="h-9" onPress={() => show({kind:"create"})} isDisabled={!keys}>
+        <Plus className="size-4" />{label("create")}
+      </Button>
+    </div>
+    <p className={muted}>{t("account.apiKeys.hint")} {t("account.apiKeys.meter")}</p>
+    {error ? <Alert status="danger">{error}</Alert> : !keys ? <p className={muted}>{t("common.loading")}</p> : null}
+    {keys && !activeKeys.length && <Empty>{t("account.apiKeys.empty")}</Empty>}
+    {activeKeys.map(renderKey)}
+    {keys && !keys.some(k => k.management) && <Button className="h-9 w-fit max-w-full" size="sm" variant="outline" onPress={() => show({kind:"management"})}>{label("management")}</Button>}
+    {!!inactive.length && <section aria-labelledby="inactive-keys-title" className="grid gap-2 border-t border-slate-200 pt-5">
+      <h4 id="inactive-keys-title">
+        <Button size="sm" variant="ghost" className="h-9 max-w-full gap-0 px-1" aria-expanded={expanded} onPress={() => setExpanded(v => !v)}>
+          <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("account.apiKeys.inactive")}</span>
+          <span className="ml-1.5 tabular-nums text-slate-400">{inactive.length}</span>
+          <ChevronDown aria-hidden className={expanded ? "ml-2 size-4 rotate-180" : "ml-2 size-4"} />
+        </Button>
+      </h4>
+      {expanded && inactive.map(renderKey)}
+    </section>}
+    {secret && <Issued secret={secret} close={() => issue("")} />}
+    {action && (action.kind === "create" || action.kind === "edit"
+      ? <ShareKeyEditor item={action.kind === "edit" ? action.item : undefined} shares={shares} close={close} changed={refresh} />
+      : <Dialog title={label(action.kind)} close={() => !task.busy && close()} footer={<>
+          <Button variant="outline" className="h-11" isDisabled={task.busy} onPress={close}>{t("common.cancel")}</Button>
+          <Button variant="primary" className="h-11" isDisabled={task.busy} onPress={() => void confirm()}>{label(action.kind)}</Button>
+        </>}>
+        {"item" in action && <strong className="[overflow-wrap:anywhere]">{name(action.item)} · {action.item.prefix}…</strong>}
+        <p>{t(`account.apiKeys.${action.kind}Confirm`)}</p>
+        {task.error && <Alert status="danger">{task.error}</Alert>}
+      </Dialog>)}
+  </section>;
 }

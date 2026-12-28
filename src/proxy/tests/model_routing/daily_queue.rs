@@ -145,6 +145,28 @@ async fn a_wait_ends_on_route_rotation_or_subscription_revocation() {
 }
 
 #[tokio::test]
+async fn adding_a_limit_while_waiting_blocks_wallet_fallback_on_both_hosts() {
+    for host in ["queue-0", "api"] {
+        let (f, running) = occupied(false).await;
+        let token = subscription_key(&f, false).await;
+        let call = queued(&f, call_with_key(&f, host, "/v1/responses", Some(&token))).await;
+        f.state.store.conn.lock().await.execute_batch(
+            "UPDATE user_api_tokens SET daily_limit_picos='1000000000000' WHERE name='Codex';
+             INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
+             VALUES('sub',unixepoch()/86400,'30000000000000',1,0,1);").unwrap();
+        drop(running);
+        let response = call.await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.headers()["x-tokenswitch-error-code"],
+            "value_quota_exhausted"
+        );
+        assert_eq!(f.counts(), vec![0; 6]);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
 async fn released_slot_rechecks_the_key_and_current_daily_quota() {
     for revoke in [false, true] {
         let (f, running) = occupied(false).await;

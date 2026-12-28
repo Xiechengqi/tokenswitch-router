@@ -18,6 +18,9 @@ pub(crate) enum KeyError {
     Ambiguous,
     WrongType,
     Revoked,
+    Expired,
+    ShareRestricted,
+    DailyLimit(i64),
     Invalid,
     /// The account or binding cannot be used. Never charge or cache this result.
     Inactive,
@@ -90,6 +93,12 @@ impl KeyError {
             Self::WrongType => ("api_key_wrong_type", format!(
                 "This is a Token Market key. This address needs your account API key. Get it at {url}"
             )),
+            Self::Expired => ("api_key_expired", "This API key has expired. 这把 Key 已到期。".into()),
+            Self::ShareRestricted => ("api_key_share_restricted", "This API key cannot use this Share. 这把 Key 的可用范围不包括这份 Share。".into()),
+            Self::DailyLimit(ms) => {
+                let reset=chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+                ("api_key_daily_limit", format!("This API key has reached its daily limit. Resets at {reset}. 这把 Key 已达到每天上限，将于 {reset} 重置。"))
+            }
             Self::Revoked => ("api_key_revoked", format!(
                 "This API key was deleted or replaced. Update your tool with a current key from {url}"
             )),
@@ -100,16 +109,23 @@ impl KeyError {
                 "Too many different invalid API keys were sent from your network. Keys that worked before are not affected. Try again in {} seconds.", wait.as_secs()
             )),
         };
-        let status = if matches!(self, Self::Limited(_)) {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::UNAUTHORIZED
+        let status = match self {
+            Self::Limited(_) | Self::DailyLimit(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::ShareRestricted => StatusCode::FORBIDDEN,
+            _ => StatusCode::UNAUTHORIZED,
         };
         let mut body = json!({"message": message, "code": code});
         if site == KeySite::Gateway {
             body["details"] = json!({});
         }
-        let mut response = (status, Json(protocol_body(path, status, body))).into_response();
+        let mut body = protocol_body(path, status, body);
+        if let Self::DailyLimit(ms) = self {
+            body["details"] = json!({"resetAtMs":ms,"retryable":false});
+            body["error"]["resetAtMs"] = json!(ms);
+            body["error"]["retryable"] = json!(false);
+        }
+        let mut response = (status, Json(body)).into_response();
+        response.extensions_mut().insert(self);
         let headers = response.headers_mut();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert("x-share-router-error", HeaderValue::from_static("true"));
@@ -128,6 +144,9 @@ impl KeyError {
                 "x-share-router-error-reason",
                 HeaderValue::from_static(reason),
             );
+        }
+        if matches!(self, Self::DailyLimit(_) | Self::ShareRestricted) {
+            headers.insert("x-should-retry", HeaderValue::from_static("false"));
         }
         if let Self::Limited(wait) = self {
             headers.insert(header::RETRY_AFTER, wait.as_secs().into());

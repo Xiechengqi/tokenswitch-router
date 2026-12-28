@@ -137,6 +137,28 @@ pub(super) async fn password_owner(
 
 // The Client can attest to its own sessions, not to ownership of the user's
 // entire Router account. Never release the account key on that authority.
+pub(super) fn binding(installation: &str, id: &str, host: &str) -> String {
+    format!("{installation}/{id}/{host}")
+}
+
+pub(super) async fn active_owner(
+    state: &ServerState,
+    installation: &str,
+    email: &str,
+    share: &str,
+    host: &str,
+) -> bool {
+    use crate::db::params;
+    if !matches!(state.store.installation_lease(installation).await, Ok(None)) {
+        return false;
+    }
+    state.store.conn.lock().await.query_row("SELECT EXISTS(SELECT 1 FROM shares s
+        JOIN installations i ON i.id=s.installation_id AND i.owner_email=s.owner_email COLLATE NOCASE
+        WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3 AND s.share_status='active'
+        AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL AND i.owner_email=?4 COLLATE NOCASE)",
+        params![share,installation,host,email],|r|r.get(0)).unwrap_or(false)
+}
+
 pub(super) const SHARE_KEY_PREFIX: &str = "ccsk_";
 fn share_mac(key: &str, installation: &str, id: &str, host: &str) -> hmac::Hmac<sha2::Sha256> {
     use hmac::Mac;
@@ -160,12 +182,52 @@ pub(super) fn share_key(key: &str, installation: &str, id: &str, host: &str) -> 
     )
 }
 
+pub(super) fn bound_hash(hash: &str, installation: &str, id: &str, host: &str) -> String {
+    crate::store::hash_token(&format!("{hash}\0{installation}\0{id}\0{host}"))
+}
+
+// Once the parent plaintext is gone, verify existing derived keys by their
+// hashes. They still inherit edits, usage and revocation from the same row.
+pub(crate) fn preserve_legacy(
+    c: &crate::db::Connection,
+    user: &str,
+    key: &str,
+) -> Result<(), AppError> {
+    use crate::db::params;
+    let mut shares=c.prepare("SELECT t.token_plaintext,s.installation_id,s.share_id,s.subdomain
+        FROM user_api_tokens t JOIN users u ON u.id=t.user_id JOIN shares s ON s.owner_email=u.email_normalized COLLATE NOCASE
+        WHERE t.id=?1 AND t.user_id=?2 AND t.name='default' AND t.revoked_at IS NULL
+        AND t.token_plaintext IS NOT NULL AND s.subdomain IS NOT NULL")?;
+    for row in shares.query_map(params![key, user], |r| {
+        let raw: String = r.get(0)?;
+        let installation: String = r.get(1)?;
+        let share: String = r.get(2)?;
+        let host: String = r.get(3)?;
+        let alias = share_key(&raw, &installation, &share, &host);
+        let hash = bound_hash(
+            &crate::store::hash_token(&alias),
+            &installation,
+            &share,
+            &host,
+        );
+        Ok((hash, share))
+    })? {
+        let (hash, share) = row?;
+        c.execute(
+            "INSERT INTO share_key_aliases(bound_hash,key_id,share_id) VALUES(?1,?2,?3)",
+            params![hash, key, share],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) async fn invocation_principal(
     state: &ServerState,
     installation: Option<&str>,
     subdomain: &str,
     id: &str,
     encoded: &str,
+    scoped: &str,
 ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
     use crate::db::{OptionalExtension, params};
     use hmac::Mac;
@@ -179,23 +241,26 @@ pub(super) async fn invocation_principal(
         return Ok(Err(KeyError::Invalid));
     };
     // Read only an existing active key. An invalid token must never provision one.
-    let raw: Option<String> = {
+    let parent: Option<(String, Option<String>)> = {
         let conn = state.store.conn.lock().await;
-        conn.query_row("SELECT t.token_plaintext FROM shares s
+        conn.query_row("SELECT t.token_hash,t.token_plaintext FROM shares s
             JOIN installations i ON i.id=s.installation_id AND i.owner_email=s.owner_email COLLATE NOCASE
             JOIN users u ON u.email_normalized=s.owner_email COLLATE NOCASE AND u.status='active'
-            JOIN user_api_tokens t ON t.user_id=u.id AND t.name='default' AND t.revoked_at IS NULL
+            LEFT JOIN share_key_aliases a ON a.bound_hash=?4 AND a.share_id=s.share_id
+            JOIN user_api_tokens t ON t.user_id=u.id AND t.revoked_at IS NULL
+              AND (t.id=a.key_id OR (a.key_id IS NULL AND t.name='default' AND t.token_plaintext IS NOT NULL))
             WHERE s.share_id=?1 AND s.installation_id=?2 AND s.subdomain=?3 AND s.share_status='active'
-            AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL AND t.token_plaintext IS NOT NULL",
-            params![id,installation,subdomain], |r|r.get(0)).optional()
+            AND i.lifecycle='active' AND i.owner_verified_at IS NOT NULL",
+            params![id,installation,subdomain,scoped], |r|Ok((r.get(0)?,r.get(1)?))).optional()
             .map_err(|_|AppError::Internal("Share key lookup failed".into()))?
     };
-    let Some(raw) = raw else {
+    let Some((hash, raw)) = parent else {
         return Ok(Err(KeyError::Inactive));
     };
-    if share_mac(&raw, installation, id, subdomain)
-        .verify_slice(&tag)
-        .is_err()
+    if let Some(raw) = raw
+        && share_mac(&raw, installation, id, subdomain)
+            .verify_slice(&tag)
+            .is_err()
     {
         return Ok(Err(KeyError::Invalid));
     }
@@ -209,7 +274,7 @@ pub(super) async fn invocation_principal(
     }
     let mut actor = state
         .store
-        .lookup_user_api_token_hash(&crate::store::hash_token(&raw), "share:invoke")
+        .lookup_user_api_token_hash(&hash, "share:invoke")
         .await?;
     if let Ok(principal) = &mut actor {
         principal.scopes.retain(|s| s == "share:invoke");
@@ -281,7 +346,7 @@ pub(super) async fn handle(
             } else {
                 let actor = state
                     .store
-                    .resolve_user_api_token(raw, "share:invoke")
+                    .resolve_user_api_token(raw, "share:read")
                     .await?
                     .ok_or_else(denied)?;
                 if !actor.email.eq_ignore_ascii_case(&owner) {
@@ -312,18 +377,39 @@ pub(super) async fn handle(
     }
     match input.action {
         Action::Key => {
-            let key = match supplied_key {
-                Some(key) => Some(key),
-                None => state.store.get_default_api_token(&owner).await?.api_token,
+            if let Some(raw) = supplied_key {
+                return Ok(Json(json!({"apiToken":raw,"shareScoped":false})));
+            }
+            let existing = match state.store.get_default_api_token(&owner).await {
+                Ok(record) => record.api_token,
+                Err(AppError::NotFound(_)) => None,
+                Err(error) => return Err(error),
             };
-            let key = if principal.is_none() {
-                key.map(|raw| share_key(&raw, installation, id, &input.subdomain))
-            } else {
-                key
+            let key = match existing {
+                Some(raw) => share_key(&raw, installation, id, &input.subdomain),
+                None => {
+                    // A Client session can only obtain a Key bound to this installation and Share.
+                    let user = state.store.ensure_user_by_email(&owner).await?;
+                    let conn = state.store.conn.lock().await;
+                    let tx =
+                        conn.transaction_with_behavior(crate::db::TransactionBehavior::Immediate)?;
+                    let raw = crate::store::share_keys::create(
+                        &tx,
+                        &user.id,
+                        crate::store::share_keys::Rules {
+                            name: format!("Client · {}", input.app),
+                            share_ids: vec![id.clone()],
+                            daily_limit_picos: None,
+                            expires_ms: None,
+                        },
+                        chrono::Utc::now(),
+                        Some(&binding(installation, id, &input.subdomain)),
+                    )?;
+                    tx.commit()?;
+                    raw
+                }
             };
-            Ok(Json(
-                json!({"apiToken":key,"shareScoped":principal.is_none()}),
-            ))
+            Ok(Json(json!({"apiToken":key,"shareScoped":true})))
         }
         Action::Models | Action::Refresh => {
             let active = state.proxy.active_subdomains().await;

@@ -27,6 +27,12 @@ Router 凭据表仍只保存 Argon2id hash。为支持邮件失败重试，确�
 
 独立密钥位于 `<TOKENSWITCH_ROUTER_DATA_DIR>/password-notice-key`，首次需要时原子创建，Unix 权限 `0600`。必须连同数据库妥善保护和备份；存在待发送密文时密钥丢失不会静默重新生成。无法安全排队时整笔改密回滚，避免已改密却无法创建所要求的通知。
 
+## API Key 与登录
+
+「账户 → 安全」的 [API Key 列表](../market/account-market-ux.md#账户安全与-api-key) 需要已登录的账号。注册、密码登录和验证码登录都不会创建管理 Key。工具 Key 只能调用允许的 Share 与统一网关，不能进入 Client 控制台、修改 Share、访问市场与钱包或管理其他 Key。Share 子域名可以跳转主站登录管理，原管理 Key 仍可用于解锁。
+
+Sign in under **Account → Security** to manage keys. Login creates no management key. A tool key can call allowed Shares directly or through the gateway. It gives no access to settings, the Client console, markets, wallets or key management.
+
 ## 同一浏览器切换 Router 账号
 
 点击右上角头像，选择「添加账号」，通过邮箱验证码或密码登录。成功后新账号成为当前账号。菜单列出最近用过的三个其他账号，点击邮箱就能切换。「管理已登录账号」可以查看全部账号，也可以单独移除。每个浏览器最多保存 10 个账号，重复登录同一邮箱只更新原记录。

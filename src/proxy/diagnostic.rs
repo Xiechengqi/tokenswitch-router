@@ -15,6 +15,29 @@ use std::{
 use tokio::sync::Mutex;
 
 pub(super) const PREFIX: &str = "tsdiag_";
+// One use, one Share and one path for the dashboard's loopback request.
+pub(crate) async fn probe(
+    state: &ServerState,
+    email: &str,
+    share: &str,
+    path: &str,
+) -> Result<String, crate::error::AppError> {
+    state
+        .proxy
+        .diagnostics
+        .mint(Lease {
+            parent: hash_token(email),
+            probe_email: Some(email.into()),
+            share: share.into(),
+            model: String::new(),
+            path: path.into(),
+            until: Instant::now() + Duration::from_secs(30),
+            left: 1,
+        })
+        .await
+        .ok_or_else(|| crate::error::AppError::TooManyRequests("Too many connection tests".into()))
+}
+
 #[derive(Default)]
 pub(super) struct Registry(Mutex<HashMap<String, Lease>>);
 impl std::fmt::Debug for Registry {
@@ -25,6 +48,7 @@ impl std::fmt::Debug for Registry {
 #[derive(Clone)]
 pub(super) struct Lease {
     pub(super) parent: String,
+    pub(super) probe_email: Option<String>,
     share: String,
     model: String,
     path: String,
@@ -108,6 +132,9 @@ pub(super) async fn issue_for(
         .ok()
         .flatten()
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !actor.allows(&share) || actor.client_binding.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if !allowed.split(',').any(|v| v.trim() == actor.user_id) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -141,6 +168,7 @@ pub(super) async fn issue_for(
         .diagnostics
         .mint(Lease {
             parent: hash_token(parent.trim()),
+            probe_email: None,
             share,
             model: scope.model,
             path: path.into(),
@@ -173,6 +201,7 @@ mod tests {
         let grants = Registry::default();
         let mut lease = Lease {
             parent: "hash".into(),
+            probe_email: None,
             share: "one".into(),
             path: "/v1/messages".into(),
             model: "x".into(),

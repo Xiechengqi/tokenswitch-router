@@ -142,6 +142,7 @@ pub(crate) mod process_operations;
 pub(crate) mod request_health;
 pub(crate) mod share_availability;
 pub(crate) mod share_error_history;
+pub(crate) mod share_keys;
 pub(crate) mod share_protection;
 pub(crate) mod share_value_quotas;
 
@@ -709,6 +710,10 @@ struct VerificationRedeemResponse {
 
 #[derive(Debug, Clone)]
 pub struct UserApiTokenPrincipal {
+    pub(crate) key_id: Option<String>,
+    pub(crate) share_ids: Vec<String>,
+    pub(crate) client_binding: Option<String>,
+    pub(crate) has_daily_limit: bool,
     pub user_id: String,
     pub email: String,
     pub scopes: Vec<String>,
@@ -7522,8 +7527,7 @@ impl AppStore {
                 persist_session(tx, &session)?;
                 password_auth::record_email_login(tx, &session.session_id, now)?;
                 let password = Some(password_auth::session_state(tx, &session.session_id)?);
-                let (api_token, api_token_status) =
-                    ensure_default_user_api_token(tx, &user.id, now)?;
+                let api_token_prefix = get_default_user_api_token(tx, &user.id)?.map(|t| t.prefix);
                 Ok(VerifyEmailCodeResponse {
                     password,
                     user,
@@ -7531,8 +7535,8 @@ impl AppStore {
                     refresh_token,
                     expires_at: access_expires_at,
                     refresh_expires_at,
-                    api_token,
-                    api_token_prefix: Some(api_token_status.prefix),
+                    api_token: None,
+                    api_token_prefix,
                 })
             },
         )
@@ -8170,54 +8174,23 @@ impl AppStore {
         hash: &str,
         required_scope: &str,
     ) -> Result<KeyLookup<UserApiTokenPrincipal>, AppError> {
-        let now = Utc::now();
         let conn = self.conn.lock().await;
-        let row = conn
-            .query_row(
-                "SELECT t.id, t.user_id, u.email_normalized, t.scopes_json,
-                    u.status = 'active', t.revoked_at IS NOT NULL
-             FROM user_api_tokens t
-             INNER JOIN users u ON u.id = t.user_id
-             WHERE t.token_hash = ?1",
-                params![hash],
-                |row| {
-                    if !row.get::<_, bool>(4)? {
-                        return Ok(Err(KeyError::Inactive));
-                    }
-                    if row.get::<_, bool>(5)? {
-                        return Ok(Err(KeyError::Revoked));
-                    }
-                    Ok(Ok((
-                        row.get::<_, String>(0)?,
-                        row.get(1)?,
-                        row.get::<_, String>(2)?,
-                        parse_scopes_json(row.get(3)?)?,
-                    )))
-                },
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("query user api token failed: {e}")))?;
-        let (id, user_id, email, scopes) = match row {
-            Some(Ok(row)) => row,
-            Some(Err(reason)) => return Ok(Err(reason)),
-            None => return Ok(Err(KeyError::Invalid)),
+        let now = Utc::now();
+        let actor = match share_keys::lookup(&conn, hash, now.timestamp_millis())? {
+            Ok(actor) => actor,
+            Err(reason) => return Ok(Err(reason)),
         };
-        self.check_non_market_email(&email)?;
-        if !scopes.iter().any(|scope| scope == required_scope) {
+        self.check_non_market_email(&actor.email)?;
+        if !actor.scopes.iter().any(|scope| scope == required_scope) {
             return Err(AppError::Unauthorized(
-                "api token scope is not allowed".into(),
+                "This API key cannot manage the account. 这把 Key 无法管理账号。".into(),
             ));
         }
         conn.execute(
-            "UPDATE user_api_tokens SET last_used_at = ?2 WHERE id = ?1",
-            params![id, now.to_rfc3339()],
-        )
-        .map_err(|e| AppError::Internal(format!("touch user api token failed: {e}")))?;
-        Ok(Ok(UserApiTokenPrincipal {
-            user_id,
-            email,
-            scopes,
-        }))
+            "UPDATE user_api_tokens SET last_used_at=?2 WHERE id=?1",
+            params![actor.key_id, now.to_rfc3339()],
+        )?;
+        Ok(Ok(actor))
     }
 
     pub async fn get_default_api_token(
@@ -8226,16 +8199,17 @@ impl AppStore {
     ) -> Result<UserApiTokenResponse, AppError> {
         let email = normalize_email(current_user_email)?;
         self.check_non_market_email(&email)?;
-        let now = Utc::now();
         let conn = self.conn.lock().await;
-        let user = upsert_user_by_email(&conn, &email, now)?;
-        let (_raw, record) = ensure_default_user_api_token(&conn, &user.id, now)?;
+        let missing = || AppError::NotFound("No management key".into());
+        let user = get_user_by_email(&conn, &email)?.ok_or_else(missing)?;
+        let record = get_default_user_api_token(&conn, &user.id)?.ok_or_else(missing)?;
         Ok(UserApiTokenResponse {
             api_token: record.raw_token.clone(),
             token: user_api_token_status(record),
         })
     }
 
+    #[cfg(test)]
     pub async fn reset_default_api_token(
         &self,
         current_user_email: &str,
@@ -8781,8 +8755,16 @@ impl AppStore {
         app_type: &str,
         requested_model: &str,
     ) -> Result<Option<UserModelRouteResolution>, AppError> {
-        self.resolve_agent_model_route(user_id, user_email, app_type, requested_model, None, None)
-            .await
+        self.resolve_agent_model_route(
+            user_id,
+            user_email,
+            app_type,
+            requested_model,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -8801,6 +8783,7 @@ impl AppStore {
             requested_model,
             None,
             expected_revision,
+            None,
         )
         .await
     }
@@ -8819,6 +8802,7 @@ impl AppStore {
         requested_model: &str,
         agent: Option<crate::agent_detect::AgentKey>,
         expected_revision: Option<u64>,
+        key: Option<&UserApiTokenPrincipal>,
     ) -> Result<Option<UserModelRouteResolution>, AppError> {
         let email = normalize_email(user_email)?;
         let app_type = normalize_share_app(app_type)?;
@@ -8840,10 +8824,12 @@ impl AppStore {
         else {
             return Ok(None);
         };
-        if !resolution
-            .candidates
-            .iter()
-            .any(|candidate| candidate.unavailable.is_none())
+        // An excluded primary must not leak its availability or mask a Key restriction.
+        if key.is_none_or(|key| key.allows(&resolution.target_share_id))
+            && !resolution
+                .candidates
+                .iter()
+                .any(|candidate| candidate.unavailable.is_none())
         {
             if let Some(reason) = resolution.primary_unavailable {
                 return Err(reason.error(&resolution.target_share_id, &app_type));
@@ -9015,7 +9001,7 @@ impl AppStore {
         user_email: &str,
         app_type: &str,
     ) -> Result<Vec<String>, AppError> {
-        self.list_agent_model_names(user_id, user_email, app_type, None)
+        self.list_agent_model_names(user_id, user_email, app_type, None, None)
             .await
     }
 
@@ -9044,6 +9030,7 @@ impl AppStore {
         user_email: &str,
         app_type: &str,
         agent: Option<crate::agent_detect::AgentKey>,
+        key: Option<&UserApiTokenPrincipal>,
     ) -> Result<Vec<String>, AppError> {
         let email = normalize_email(user_email)?;
         let app_type = normalize_share_app(app_type)?;
@@ -9066,10 +9053,14 @@ impl AppStore {
                     .filter(|c| c.unavailable.is_none())
                     .map(|c| c.target_share_id),
             );
-            if rule.requested_model != WILDCARD_REQUESTED_MODEL && targets.is_empty() {
+            if rule.requested_model != WILDCARD_REQUESTED_MODEL
+                && targets.is_empty()
+                && key.is_none_or(|k| k.share_ids.is_empty())
+            {
                 // Preserve configured model names when there is no current admission evidence.
                 models.push(rule.requested_model.clone());
             }
+            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
             for id in targets {
                 if !policies.contains_key(&id) {
                     policies.insert(id.clone(), model_filters::stored_rules(&conn, &id)?);
@@ -9844,6 +9835,7 @@ impl AppStore {
         user_id: &str,
         user_email: &str,
         agent: Option<crate::agent_detect::AgentKey>,
+        key: Option<&UserApiTokenPrincipal>,
     ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, AppError> {
         let email = normalize_email(user_email)?;
         let conn = self.conn.lock().await;
@@ -9864,6 +9856,7 @@ impl AppStore {
                     .filter(|c| c.unavailable.is_none())
                     .map(|c| c.target_share_id),
             );
+            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
             for id in targets {
                 let Some(binding) = gemini_binding(&conn, &id)? else {
                     continue;
@@ -9939,7 +9932,11 @@ impl AppStore {
     ) -> Result<(bool, Option<i64>), AppError> {
         self.share_invocation_access_checked(user_email, share_id, app_type, None, false)
             .await
-            .map(|(access, scope, _)| (access, scope))
+            .map(|result| {
+                result
+                    .map(|(access, scope, _)| (access, scope))
+                    .unwrap_or((false, None))
+            })
     }
 
     pub(crate) async fn share_invocation_access_checked(
@@ -9947,51 +9944,50 @@ impl AppStore {
         user_email: &str,
         share_id: &str,
         app_type: Option<&str>,
-        verified: Option<(&str, &UserApiTokenPrincipal)>,
+        verified: Option<(&str, &str, &mut bool)>,
         shared: bool,
     ) -> Result<
-        (
+        KeyLookup<(
             bool,
             Option<i64>,
             Option<crate::share_daily::concurrency::Grant>,
-        ),
+        )>,
         AppError,
     > {
         let email = normalize_email(user_email)?;
         let Some(app_type) = app_type else {
-            return Ok((false, None, None));
+            return Ok(Ok((false, None, None)));
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
         // The unified request already resolved and touched this key. Check
         // revocation and unchanged identity/scope under the ACL lock, even
         // after a slow upload or a failover. Never cache authorization.
-        if let Some((hash, actor)) = verified {
-            let active = conn
-                .query_row(
-                    "SELECT t.scopes_json FROM user_api_tokens t JOIN users u ON u.id=t.user_id
-                 WHERE t.token_hash=?1 AND t.user_id=?2 AND u.email_normalized=?3
-                   AND u.status='active' AND t.revoked_at IS NULL",
-                    params![hash, actor.user_id, email],
-                    |row| parse_scopes_json(row.get(0)?),
-                )
-                .optional()
-                .map_err(|e| AppError::Internal(format!("check unified key failed: {e}")))?;
-            if active.as_ref() != Some(&actor.scopes)
-                || !actor.scopes.iter().any(|s| s == "share:invoke")
+        if let Some((hash, user_id, has_daily_limit)) = verified {
+            let current = match share_keys::lookup(&conn, hash, Utc::now().timestamp_millis())? {
+                Ok(current) => current,
+                Err(KeyError::Revoked) => return Ok(Err(KeyError::Invalid)),
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if current.user_id != user_id
+                || current.email != email
+                || !current.scopes.iter().any(|s| s == "share:invoke")
             {
-                return Err(AppError::Unauthorized(
-                    "unified API key is no longer active".into(),
-                ));
+                return Ok(Err(KeyError::Invalid));
             }
+            if !current.allows(share_id) {
+                return Ok(Err(KeyError::ShareRestricted));
+            }
+            // A limit added during upload or failover must also stop wallet purchases.
+            *has_daily_limit |= current.has_daily_limit;
         }
         let (access, scope, grant) =
             inspect_share_access(&conn, &email, share_id, &app_type, shared)?;
-        Ok((
+        Ok(Ok((
             matches!(access, ModelRouteTargetAccess::Eligible { .. }),
             scope,
             grant,
-        ))
+        )))
     }
 
     pub async fn share_usage_by_email(
@@ -13992,6 +13988,7 @@ impl AppStore {
                 .await?;
         }
 
+        let book = self.price_book(&input.installation_id).await?;
         let conn = self.conn.lock().await;
         let tx = conn.unchecked_transaction().map_err(|e| {
             AppError::Internal(format!("begin request log batch sync tx failed: {e}"))
@@ -14088,7 +14085,7 @@ impl AppStore {
             if let Some(evidence) = request_health::server_log_evidence(&log) {
                 health_evidence.push(evidence);
             }
-            if upsert_share_request_log_tx(&tx, &input.installation_id, log.clone())? {
+            if share_keys::save_log(&tx, &input.installation_id, &log, &book)? {
                 if self.metrics_enabled
                     && let Some(metric) = crate::metrics::share_metric(&log)
                 {
@@ -15347,6 +15344,7 @@ impl AppStore {
     ) -> Result<(), AppError> {
         let next_sequence = i64::try_from(next_sequence)
             .map_err(|_| AppError::BadRequest("invalid Share history sequence".into()))?;
+        let book = self.price_book(installation_id).await?;
         let conn = self.conn.lock().await;
         let tx = conn.unchecked_transaction().map_err(|error| {
             AppError::Internal(format!(
@@ -15366,7 +15364,7 @@ impl AppStore {
             return Err(AppError::Unauthorized("Share history owner changed".into()));
         }
         for log in logs {
-            if upsert_share_request_log_tx(&tx, installation_id, log.clone())?
+            if share_keys::save_log(&tx, installation_id, log, &book)?
                 && self.metrics_enabled
                 && let Some(metric) = crate::metrics::share_metric(log)
             {
@@ -15680,6 +15678,14 @@ impl AppStore {
                     usize::from(retire_share_tx(&tx, &share_id, &installation_id)?);
             }
 
+            tx.execute(
+                "DELETE FROM share_key_requests WHERE day IS NULL AND accepted_at<?1",
+                params![log_cutoff_ts],
+            )?;
+            tx.execute(
+                "DELETE FROM share_key_days WHERE day<?1",
+                params![(log_cutoff_ts / 86400).min(Utc::now().timestamp() / 86400 - 6)],
+            )?;
             let _deleted_request_logs = tx
                 .execute(
                     "DELETE FROM share_request_logs
@@ -33535,6 +33541,7 @@ fn get_default_user_api_token(
     .map_err(|e| AppError::Internal(format!("query default api token failed: {e}")))
 }
 
+#[cfg(test)]
 fn ensure_default_user_api_token(
     conn: &Connection,
     user_id: &str,
@@ -33586,7 +33593,7 @@ fn insert_default_user_api_token(
                 USER_DEFAULT_API_TOKEN_NAME,
                 hash_token(&raw),
                 prefix.clone(),
-                raw.clone(),
+                Option::<String>::None,
                 scopes_json,
                 now.to_rfc3339(),
             ],
@@ -34409,7 +34416,8 @@ pub(crate) mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .expect("read atomic verification records");
-        assert_eq!(persisted, (1, 1, 1, 1));
+        assert_eq!(persisted, (1, 1, 1, 0));
+        assert!(response.api_token.is_none() && response.api_token_prefix.is_none());
         drop(conn);
         let _ = std::fs::remove_file(&config.database.path);
     }
@@ -36051,7 +36059,7 @@ pub(crate) mod tests {
             let (second_raw, second_record) =
                 ensure_default_user_api_token(&conn, &user.id, now).expect("reuse api token");
             assert!(second_raw.is_none());
-            assert_eq!(second_record.raw_token.as_deref(), Some(first_raw.as_str()));
+            assert!(second_record.raw_token.is_none());
             assert_eq!(second_record.prefix, first_record.prefix);
 
             (user.id, first_raw)
@@ -36086,7 +36094,7 @@ pub(crate) mod tests {
             .get_default_api_token("Owner@Example.com")
             .await
             .expect("get default api token");
-        assert_eq!(current.api_token.as_deref(), Some(reset.api_token.as_str()));
+        assert!(current.api_token.is_none());
 
         assert!(
             store
@@ -37621,7 +37629,7 @@ pub(crate) mod tests {
             let user_id = user_id.clone();
             async move {
                 store
-                    .resolve_agent_model_route(&user_id, email, "codex", model, agent, None)
+                    .resolve_agent_model_route(&user_id, email, "codex", model, agent, None, None)
                     .await
                     .expect("resolve")
             }
@@ -37662,7 +37670,7 @@ pub(crate) mod tests {
         // Lists and passthrough follow the same effective rules.
         assert_eq!(
             store
-                .list_agent_model_names(&user_id, email, "codex", Some(AgentKey::Grok))
+                .list_agent_model_names(&user_id, email, "codex", Some(AgentKey::Grok), None)
                 .await
                 .unwrap(),
             vec!["grok-only".to_string()]
@@ -40952,7 +40960,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let catalog = store
-            .gemini_model_catalog(&user_id, "owner@example.com", None)
+            .gemini_model_catalog(&user_id, "owner@example.com", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -41025,7 +41033,7 @@ pub(crate) mod tests {
         );
         assert!(
             store
-                .gemini_model_catalog(&user_id, "owner@example.com", None)
+                .gemini_model_catalog(&user_id, "owner@example.com", None, None)
                 .await
                 .unwrap()
                 .is_empty()

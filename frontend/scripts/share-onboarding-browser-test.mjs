@@ -140,7 +140,9 @@ try {
       JSON.stringify({ email: "test@example.org", loginEpoch: "a", accessToken: "fixture" }),
     ),
   );
-  let legacy = false,
+  const secret = "ccrt_" + "A".repeat(48);
+  let existing = false,
+    keyCreations = 0,
     state = "ready",
     initial = "pending",
     purchases = 0,
@@ -241,8 +243,14 @@ try {
       return json({ ...order, state: initial, ok: true });
     }
     if (path.endsWith("/subscriptions/sub1")) return json(order);
-    if (path.endsWith("/api-token"))
-      return json({ token: { prefix: "sk-", scopes: [] }, apiToken: legacy ? null : "sk-fixture-secret" });
+    if (path.endsWith("/share-keys")) {
+      if (route.request().method() === "POST") {
+        keyCreations++;
+        assert.deepEqual(route.request().postDataJSON(), {name:"Codex",shareIds:["s1"],dailyLimitPicos:null,expiresMs:null});
+        return json({apiToken:secret});
+      }
+      return json(existing ? [{id:"one",name:"Codex",shareIds:["s1"],prefix:secret.slice(0,14),status:"active"}] : []);
+    }
     if (path === "/v1/shares/s1/test-connection") {
       imageTests.push(route.request().postDataJSON());
       const success = imageTests.length === 1;
@@ -303,7 +311,14 @@ try {
     });
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
-  const keyReady = page.getByText("sk-fixtu••••secret", { exact: true });
+  const keyReady = button("Generate and copy key");
+  const generate = async () => {
+    const before = keyCreations;
+    await keyReady.click();
+    await page.getByText(secret,{exact:true}).waitFor();
+    assert.equal(keyCreations, before + 1);
+    assert.equal(await page.getByRole("alertdialog").count(), 0);
+  };
   async function checkCardLink(card) {
     const before = page.url();
     await card.getByRole("button", { name: "Share card link" }).click();
@@ -385,15 +400,15 @@ try {
   await button("Connect now").click();
   await keyReady.waitFor();
   assert.equal(new URL(page.url()).search, "?tab=mine&focusKind=share&focusId=s1");
-  assert.equal(await page.getByText("sk-fixture-secret").count(), 0);
+  assert.equal(await page.getByText(secret).count(), 0);
   await button("Copy").first().click();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "https://rented.router.test");
-  await page.getByRole("button",{name:/^Cop(y|ied)$/}).nth(1).click();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "sk-fixture-secret");
+  await generate();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), secret);
   const setup = page.getByRole("region", { name: "Configure your AI tool" });
   await setup.getByRole("button", { name: /Copy 2/ }).click();
-  assert((await page.evaluate(() => navigator.clipboard.readText())).includes("sk-fixture-secret"));
-  assert(!((await page.getByRole("dialog").innerHTML()).includes("sk-fixture-secret")));
+  assert((await page.evaluate(() => navigator.clipboard.readText())).includes(secret));
+  assert(!(await page.locator("pre").allTextContents()).join("").includes(secret));
   assert(await page.locator('[role="dialog"]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
   assert(!JSON.stringify(events).includes("secret"));
   assert.deepEqual(new Set(events.map((e) => e.event)), new Set(["opened", "address_copied", "key_copied"]));
@@ -405,14 +420,16 @@ try {
   await button("Connect").click();
   await keyReady.waitFor();
   await setup.waitFor();
+  await generate();
   assert.equal(await page.getByRole("region", { name: "OpenAI Images API" }).count(), 0);
   await setup.getByRole("button", { name: "Codex", pressed: true }).waitFor();
   await page.getByRole("tabpanel", { name: "Connect" }).getByText("[model_providers.tokenswitch]", { exact: false }).waitFor();
   await page.getByRole("tab", { name: "Test" }).click();
   await page.getByText("Copy includes your API Key").waitFor();
-  assert(!(await page.locator("pre").allTextContents()).join("").includes("sk-fixture-secret"));
+  assert(!(await page.locator("pre").allTextContents()).join("").includes(secret));
   await page.goto("https://router.test/?imageGuide=oauth");
   await page.locator('[data-share-id="s1"] [data-connect-share]').click();
+  await generate();
   const guide = page.getByRole("region", { name: "OpenAI Images API" });
   await guide.getByText("Compatible images · gpt-image-2").waitFor();
   for (const [label, path] of [["Generate image","generations"],["Edit image","edits"]]) {
@@ -423,9 +440,9 @@ try {
     await guide.getByRole("button", {name:label + " · cURL example"}).click();
     await guide.getByRole("button", {name:"Copy · " + label + " cURL"}).click();
     const command = await page.evaluate(() => navigator.clipboard.readText());
-    assert.equal(await guide.locator("pre").innerText(), command);
-    assert(command.includes(url) && command.includes("Bearer <YOUR_API_KEY>") && command.includes("gpt-image-2"));
-    assert(!command.includes("sk-fixture-secret") && !command.includes("gpt-6.2-sol"));
+    assert(!(await guide.locator("pre").innerText()).includes(secret));
+    assert(command.includes(url) && command.includes(secret) && command.includes("gpt-image-2"));
+    assert(!command.includes("gpt-6.2-sol"));
     assert(command.includes(path === "edits" ? "image=@input.png" : "application/json"));
     assert(await guide.evaluate(el => [el, ...el.querySelectorAll("pre,code")].every(node => node.scrollWidth <= node.clientWidth + 1)));
   }
@@ -449,15 +466,17 @@ try {
   const probe = page.waitForRequest("**/v1/shares/free/test-connection");
   await button("Test").click();
   assert.equal((await probe).postDataJSON().app, "codex");
-  legacy = true;
+  existing = true;
   initial = "ready";
   await rent();
-  await page.getByText(/Only the prefix/).waitFor();
-  assert(await button("Copy").last().isDisabled());
+  await button("Use an existing key").click();
+  await page.getByPlaceholder("ccrt_…").fill(secret);
+  await setup.getByRole("button", { name: /Copy 2/ }).click();
+  assert((await page.evaluate(() => navigator.clipboard.readText())).includes(secret));
   await page.waitForTimeout(2200);
   assert(page.url().includes("share-market"));
   initial = "pending";
-  legacy = false;
+  existing = false;
   await rent();
   await button("Check later").click();
   await page.getByRole("link", { name: "Connect now" }).click();

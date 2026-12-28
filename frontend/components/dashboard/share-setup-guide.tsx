@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { ToolKey, type Credentials } from "./tool-key";
 import { CompactSelect } from "@/components/common/compact-select";
 import { muted, useWords, type Api } from "@/components/market/token/common";
 import { serves } from "@/components/market/token/endpoints";
@@ -10,13 +11,13 @@ import { CORE_SHARE_APPS } from "@/lib/share-app";
 import { shareSetupOrigin } from "@/lib/share-onboarding";
 import type { ShareAppRuntimes } from "@/lib/types";
 
-export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, secret, loading }: {
+export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, credentials, loading }: {
   apps: readonly string[];
   baseUrl: string;
   runtimes?: ShareAppRuntimes;
   models?: string[];
   sampleModel?: string | null;
-  secret?: string;
+  credentials: Credentials;
   loading: boolean;
 }) {
   const w = useWords();
@@ -43,10 +44,13 @@ export function ShareSetupGuide({ apps, baseUrl, runtimes, models, sampleModel, 
         <p className={muted}>{w("这个 Share 不限定模型，工具用自己的默认模型。", "This Share leaves the model up to your tool. It will use its default.")}</p>
       ) : null}
       <SetupGuide
-        baseUrl={origin} model={model} secret={secret}
+        baseUrl={origin} model={model}
         api={apiOf(app)!} apis={supported.map((id) => apiOf(id)!)}
         setApi={(api) => { setApi(api); select(""); }}
-        share={{ loading, sampleModel: sampleModel ?? (probe && serves(runtime?.modelPolicy, probe) ? probe : null) }}
+        share={{ loading, keyFor: name => ({
+          secret: credentials.secret?.tool === name ? credentials.secret.value : undefined,
+          field: <ToolKey key={credentials.actor + name} name={name} credentials={credentials} />,
+        }), sampleModel: sampleModel ?? (probe && serves(runtime?.modelPolicy, probe) ? probe : null) }}
       />
     </section>
   );

@@ -150,7 +150,10 @@ impl AbuseTracker {
             Ok(_) => self.accepted(hash, now()),
             Err(reason) => {
                 self.good.lock().unwrap().remove(hash);
-                if *reason != KeyError::Inactive {
+                if !matches!(
+                    reason,
+                    KeyError::Inactive | KeyError::DailyLimit(_) | KeyError::ShareRestricted
+                ) {
                     let mut guard = match bucket {
                         Some(guard) => guard,
                         None => self.bucket(ip).lock_owned().await,

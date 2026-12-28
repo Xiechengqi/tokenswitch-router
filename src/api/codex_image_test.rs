@@ -200,22 +200,15 @@ pub(super) async fn download(
     {
         return Err(missing());
     }
-    let token = state
-        .store
-        .get_default_api_token(&actor)
-        .await?
-        .api_token
-        .ok_or_else(unavailable)?;
+    let path = format!("/v1/images/files/chat-{id}");
+    let token = crate::proxy::diagnostic::probe(&state, &actor, &share_id, &path).await?;
     let mut resp = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(45))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| unavailable())?
-        .get(format!(
-            "http://{}/v1/images/files/chat-{id}",
-            state.config.api_addr
-        ))
+        .get(format!("http://{}{path}", state.config.api_addr))
         .header(
             header::HOST,
             format!("{}.{}", share.subdomain, state.config.tunnel_domain),

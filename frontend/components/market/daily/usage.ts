@@ -13,6 +13,7 @@ type Request = Cost & Tokens & Pick<Call, "atMs" | "tool" | "status"> & { reques
 export type DayUsage = { usedPicos: string; overflowUnits?: string } & ({ expired: true } | {
   expired: false;
   otherPicos: string;
+  keys?: { id: string | null; name: string | null; amount: string; requests: number }[];
   models: (Model & Tokens)[];
   requests: { latest: Request[]; expensive: Request[] };
 });

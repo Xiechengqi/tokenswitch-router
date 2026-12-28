@@ -5,7 +5,7 @@
 // turns their actions into draft commands.
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
-import { ChevronLeft, Copy, Eye, EyeOff, ListTree, Loader2, Play, Plug, Plus, RotateCcw, Activity } from "lucide-react";
+import { ChevronLeft, Copy, ListTree, Loader2, Play, Plug, Plus, Activity } from "lucide-react";
 import Link from "next/link";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
@@ -83,7 +83,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   /** A rule the save bar led to; its problem shows even while the name is empty. */
   const [flagged, setFlagged] = React.useState("");
   const [drawer, setDrawer] = React.useState<"connect" | "test" | null>(null);
-  const [confirm, setConfirm] = React.useState<"reset" | "reload" | null>(null);
+  const [confirm, setConfirm] = React.useState<"reload" | null>(null);
   const [testModels, setTestModels] = React.useState<Record<string, string>>({});
   /** Own rules a tool had before it went back to the default ones. */
   const ownRules = React.useRef(new Map<string, DraftModelRoute[]>());
@@ -134,9 +134,6 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const full = layerRoutes.length >= MAX_USER_MODEL_ROUTES || totalModelRouteCount(routes, agentLayers) >= MAX_TOTAL_MODEL_ROUTES;
   const suggested = suggestedRouteTargets(profile, app);
   const editLayer = layered ? { layer } : {};
-  const maskedToken = controller.rawToken
-    ? `${controller.rawToken.slice(0, 8)}${"•".repeat(8)}${controller.rawToken.slice(-4)}`
-    : controller.token?.prefix ? `${controller.token.prefix}${"•".repeat(8)}` : "-";
   const nameOf = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), id);
 
   const copy = async (value: string) => {
@@ -349,7 +346,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const field = "flex h-9 min-w-0 items-center gap-1 rounded-lg border border-slate-300 bg-white pl-2.5 pr-0.5 pointer-coarse:h-11";
   return (
     <section id="model-hub" aria-busy={busy || undefined} className={cn("grid min-w-0 gap-4", controller.dirty && "pb-24 max-sm:pb-36")}>
-      <div className="grid min-w-0 gap-2 md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] md:gap-3">
+      <div className="grid min-w-0 gap-2 md:grid-cols-[auto_minmax(0,1fr)_auto] md:gap-3">
         <div role="group" aria-label={t("gateway.view.label")} className="flex gap-1 max-md:[&>*]:flex-1 max-md:[&>*]:justify-center">
           <button type="button" aria-pressed={view === "routes"} className={chip(view === "routes")} onClick={() => showView("routes")}>
             <ListTree className="size-4" aria-hidden />{t("gateway.view.routes")}
@@ -367,20 +364,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
             <Copy className="size-3.5" aria-hidden />
           </button>
         </div>
-        <div className={cn(field, detail && view === "routes" && "max-md:hidden")}>
-          <span className="shrink-0 text-xs text-slate-500">{t("gateway.key")}</span>
-          <code className="min-w-0 flex-1 truncate pl-1 font-mono text-xs text-slate-900">{controller.showToken && controller.rawToken ? controller.rawToken : maskedToken}</code>
-          <button type="button" disabled={!controller.rawToken} className={iconAction} aria-label={t(controller.showToken ? "account.apiKeys.hideToken" : "account.apiKeys.showToken")}
-            title={t(controller.showToken ? "account.apiKeys.hideToken" : "account.apiKeys.showToken")} onClick={() => controller.setShowToken(value => !value)}>
-            {controller.showToken ? <EyeOff className="size-3.5" aria-hidden /> : <Eye className="size-3.5" aria-hidden />}
-          </button>
-          <button type="button" disabled={!controller.rawToken} className={iconAction} title={t("gateway.copyKey")} aria-label={t("gateway.copyKey")} onClick={() => void copy(controller.rawToken)}>
-            <Copy className="size-3.5" aria-hidden />
-          </button>
-          <button type="button" disabled={busy} className={iconAction} title={t("account.apiKeys.reset")} aria-label={t("account.apiKeys.reset")} onClick={() => setConfirm("reset")}>
-            <RotateCcw className="size-3.5" aria-hidden />
-          </button>
-        </div>
+        <Link className="inline-flex h-9 items-center justify-center rounded-lg border border-input bg-white px-3 text-sm text-slate-900 hover:bg-slate-50" href="/account/security/#api-token-title">{t("account.apiKeys.title")}</Link>
       </div>
 
       {/* With unsaved edits the save bar shows the error, next to its button. */}
@@ -408,17 +392,13 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
         onFix={item => { setFlagged(item.clientId); openRule(item.layer, item.app, item.clientId); }} /> : null}
 
       {agentKey ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
-        apiBaseUrl={profile.apiBaseUrl} rawToken={controller.rawToken} maskedToken={maskedToken} model={modelIdeas[0] || ""}
+        apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""}
         requests={trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
       <ModelHubTestDrawer open={drawer === "test"} onOpenChange={open => setDrawer(open ? "test" : null)} actorKey={controller.actorKey}
         app={app} protocol={protocolLabel(app)} layer={layer} profile={profile} blocked={controller.conflict} disabled={busy} unsaved={!!edits.length}
         model={testModel} suggestions={modelIdeas} onModel={value => setTestModels(current => ({ ...current, [testKey]: value }))}
         onComplete={controller.refresh} onCopy={value => void copy(value)} />
 
-      <ConfirmAlertDialog open={confirm === "reset"} title={t("account.apiKeys.resetConfirmTitle")} description={t("modelHub.resetKeyImpact")}
-        confirmLabel={t("account.apiKeys.resetConfirmAction")} cancelLabel={t("common.cancel")} tone="danger" busy={controller.busy}
-        onConfirm={() => void controller.resetToken().then(reset => reset && setConfirm(null))}
-        onOpenChange={open => !controller.busy && setConfirm(open ? "reset" : null)} />
       <ConfirmAlertDialog open={confirm === "reload"} title={t("modelHub.unsavedTitle")} description={t("modelHub.reloadDiscardDescription")}
         confirmLabel={t("common.reload")} cancelLabel={t("common.cancel")} tone="warning" busy={busy}
         onConfirm={() => void controller.discardChanges().then(loaded => loaded && setConfirm(null))}

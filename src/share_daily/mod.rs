@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-mod breakdown;
+pub(crate) mod breakdown;
 mod claims;
 pub(crate) mod concurrency;
 mod content;

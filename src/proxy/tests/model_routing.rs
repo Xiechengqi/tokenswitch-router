@@ -204,7 +204,7 @@ impl QueueFixture {
         }
         let token = state
             .store
-            .get_default_api_token("owner@example.com")
+            .legacy_api_token("owner@example.com")
             .await
             .unwrap()
             .api_token
@@ -1930,13 +1930,31 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
             matches!(denied,tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status()==401),
             "{denied:?}"
         );
-        let token = f
+        let user = f
             .state
             .store
-            .get_default_api_token("owner@example.com")
+            .ensure_user_by_email("owner@example.com")
+            .await
+            .unwrap();
+        let token = crate::store::share_keys::create(
+            &*f.state.store.conn.lock().await,
+            &user.id,
+            crate::store::share_keys::Rules {
+                name: "WebSocket".into(),
+                share_ids: vec!["queue-0".into()],
+                daily_limit_picos: None,
+                expires_ms: None,
+            },
+            Utc::now(),
+            None,
+        )
+        .unwrap();
+        let key = f
+            .state
+            .store
+            .resolve_user_api_token(&token, "share:invoke")
             .await
             .unwrap()
-            .api_token
             .unwrap();
         req.headers_mut().insert(
             header::AUTHORIZATION,
@@ -2026,11 +2044,13 @@ async fn responses_socket_authenticates_each_turn_on_both_hosts() {
         assert_eq!(event["status"], 403);
         assert_eq!(f.counts()[0], before + 3);
         f.state.dynamic.write().await.security.ip_blacklist.clear();
-        f.state
-            .store
-            .reset_default_api_token("owner@example.com")
-            .await
-            .unwrap();
+        crate::store::share_keys::disable(
+            &*f.state.store.conn.lock().await,
+            &user.id,
+            key.key_id.as_ref().unwrap(),
+            Utc::now(),
+        )
+        .unwrap();
         socket
             .send(Message::Text(
                 r#"{"type":"response.create","model":"test","input":"revoked"}"#.into(),
@@ -2187,6 +2207,117 @@ async fn direct_attempt(f: &QueueFixture, key: &str) -> Response {
     proxy_handler_inner(f.state.clone(), peer, req).await
 }
 
+async fn subscription_key(f: &QueueFixture, capped: bool) -> String {
+    use crate::store::share_keys::{Rules, create};
+    let user = f
+        .state
+        .store
+        .ensure_user_by_email("owner@example.com")
+        .await
+        .unwrap();
+    create(
+        &*f.state.store.conn.lock().await,
+        &user.id,
+        Rules {
+            name: "Codex".into(),
+            share_ids: vec!["queue-0".into()],
+            daily_limit_picos: capped.then(|| "1000000000000".into()),
+            expires_ms: None,
+        },
+        Utc::now(),
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn capped_keys_cannot_buy_on_a_client_refusal_or_an_exhausted_snapshot() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-error-code",
+        "value_quota_exhausted".parse().unwrap(),
+    );
+    let f =
+        QueueFixture::with_primary_headers([true; 6], [StatusCode::FORBIDDEN; 6], headers).await;
+    enable_outage(&f).await;
+    let capped = subscription_key(&f, true).await;
+    let uncapped = subscription_key(&f, false).await;
+    for snapshot in [false, true] {
+        if snapshot {
+            f.state.store.conn.lock().await.execute(
+                "INSERT INTO share_daily_usage(subscription_id,day,used_picos,watermark,final,received_ms)
+                VALUES('sub',unixepoch()/86400,'30000000000000',1,0,1)", []).unwrap();
+        }
+        for (token, can_buy) in [(&capped, false), (&uncapped, true)] {
+            let r = direct_attempt(&f, token).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            assert_eq!(r.extensions().get::<overflow::Pending>().is_some(), can_buy);
+        }
+    }
+    assert_eq!(f.counts()[0], 2);
+}
+
+#[tokio::test]
+async fn converted_client_key_follows_its_parent_even_after_a_pause() {
+    use crate::{db::params, store::share_keys};
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let installation = enable_outage(&f).await;
+    let alias = client_connection::share_key(&f.token, &installation, "queue-0", "queue-0");
+    let store = &f.state.store;
+    let parent = store
+        .resolve_user_api_token(&f.token, "share:write")
+        .await
+        .unwrap()
+        .unwrap();
+    let id = parent.key_id.unwrap();
+    let run = async |sql: &str| store.conn.lock().await.execute_batch(sql).unwrap();
+    run("UPDATE shares SET share_status='paused' WHERE share_id='queue-0'").await;
+    share_keys::convert(&*store.conn.lock().await, &parent.user_id, &id).unwrap();
+    let aliases = async || {
+        store
+            .conn
+            .lock()
+            .await
+            .query_row("SELECT count(*) FROM share_key_aliases", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(aliases().await, 6);
+    run("UPDATE shares SET share_status='active' WHERE share_id='queue-0'").await;
+    assert_eq!(direct_attempt(&f, &alias).await.status(), 200);
+    {
+        let c = store.conn.lock().await;
+        c.execute(
+            "UPDATE user_api_tokens SET daily_limit_picos='1' WHERE id=?1",
+            params![id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO share_key_days VALUES(?1,unixepoch()/86400,1,'1')",
+            params![id],
+        )
+        .unwrap();
+    }
+    for token in [&alias, &f.token] {
+        assert_eq!(direct_attempt(&f, token).await.status(), 429);
+    }
+    run("UPDATE user_api_tokens SET expires_ms=1").await;
+    assert_eq!(direct_attempt(&f, &alias).await.status(), 401);
+    run("UPDATE user_api_tokens SET expires_ms=NULL,daily_limit_picos=NULL").await;
+    share_keys::disable(&*store.conn.lock().await, &parent.user_id, &id, Utc::now()).unwrap();
+    assert_eq!(direct_attempt(&f, &alias).await.status(), 401);
+    run("DELETE FROM shares WHERE share_id='queue-5'").await;
+    assert_eq!(aliases().await, 5);
+    store
+        .conn
+        .lock()
+        .await
+        .execute("DELETE FROM user_api_tokens WHERE id=?1", params![id])
+        .unwrap();
+    assert_eq!(aliases().await, 0);
+}
+
 #[tokio::test]
 async fn offline_checks_the_same_key_binding_and_acl_before_deferring() {
     let f = QueueFixture::new(
@@ -2198,7 +2329,7 @@ async fn offline_checks_the_same_key_binding_and_acl_before_deferring() {
     let other = f
         .state
         .store
-        .get_default_api_token("other@example.com")
+        .legacy_api_token("other@example.com")
         .await
         .unwrap()
         .api_token
@@ -2212,6 +2343,19 @@ async fn offline_checks_the_same_key_binding_and_acl_before_deferring() {
         assert_eq!(r.status(), online.status());
     }
     let right = client_connection::share_key(&f.token, &installation, "queue-0", "queue-0");
+    let parent = f
+        .state
+        .store
+        .resolve_user_api_token(&f.token, "share:write")
+        .await
+        .unwrap()
+        .unwrap();
+    crate::store::share_keys::convert(
+        &*f.state.store.conn.lock().await,
+        &parent.user_id,
+        parent.key_id.as_ref().unwrap(),
+    )
+    .unwrap();
     assert!(
         direct_attempt(&f, &right)
             .await
@@ -2314,6 +2458,10 @@ async fn recovered_share_can_probe_after_offline_cooldown_but_not_a_rate_limit()
 async fn quota_only_consent_continues_offline_once_the_quota_is_gone() {
     let f = QueueFixture::new([false; 6], [StatusCode::OK; 6]).await;
     enable_outage(&f).await;
+    let capped = subscription_key(&f, true).await;
+    let offline = direct_attempt(&f, &capped).await;
+    assert_eq!(offline.status(), 403);
+    assert!(offline.extensions().get::<overflow::Pending>().is_none());
     let run = async |sql: &str| f.state.store.conn.lock().await.execute_batch(sql).unwrap();
     run("UPDATE share_daily_subscriptions SET overflow_outage=0").await;
     let stopped = direct_attempt(&f, &f.token).await;
@@ -2326,6 +2474,9 @@ async fn quota_only_consent_continues_offline_once_the_quota_is_gone() {
     .await;
     let continued = direct_attempt(&f, &f.token).await;
     assert!(continued.extensions().get::<overflow::Pending>().is_some());
+    let denied = direct_attempt(&f, &capped).await;
+    assert_eq!(denied.status(), 403);
+    assert!(denied.extensions().get::<overflow::Pending>().is_none());
 }
 
 #[tokio::test]
@@ -2384,6 +2535,7 @@ async fn only_a_lost_tunnel_before_headers_defers_and_a_live_route_beats_an_open
     let backend = tokio::spawn(async move {
         for bytes in [
             "",
+            "",
             "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nx",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ] {
@@ -2392,6 +2544,10 @@ async fn only_a_lost_tunnel_before_headers_defers_and_a_live_route_beats_an_open
             stream.write_all(bytes.as_bytes()).await.unwrap();
         }
     });
+    let capped = subscription_key(&f, true).await;
+    let denied = direct_attempt(&f, &capped).await;
+    assert_eq!(denied.status(), 403);
+    assert!(denied.extensions().get::<overflow::Pending>().is_none());
     let lost = direct_attempt(&f, &f.token).await;
     assert!(lost.extensions().get::<overflow::Pending>().is_some());
     assert!(lost.extensions().get::<TunnelFailure>().is_some());
@@ -2537,5 +2693,249 @@ async fn gateway_and_share_key_errors_follow_the_protocol_and_preserve_headers()
         }
         let response = call_with_key(&f, host, "/v1/responses", Some(&fresh)).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn model_list_only_names_models_with_an_allowed_target() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let store = &f.state.store;
+    let user = store
+        .ensure_user_by_email("owner@example.com")
+        .await
+        .unwrap();
+    let routes = (0..2)
+        .map(|i| UserModelRouteInput {
+            strategy: Default::default(),
+            app_type: "codex".into(),
+            requested_model: format!("model-{i}"),
+            target_share_id: format!("queue-{i}"),
+            candidates: vec![],
+        })
+        .collect();
+    store
+        .replace_user_model_routing(&f.config, &user.email, 1, routes, &HashSet::new())
+        .await
+        .unwrap();
+    let raw = crate::store::share_keys::create(
+        &*store.conn.lock().await,
+        &user.id,
+        crate::store::share_keys::Rules {
+            name: "Codex".into(),
+            share_ids: vec!["queue-1".into()],
+            daily_limit_picos: None,
+            expires_ms: None,
+        },
+        Utc::now(),
+        None,
+    )
+    .unwrap();
+    let request = Request::builder()
+        .uri("/v1/models")
+        .header("host", format!("api.{}", f.config.tunnel_domain))
+        .header("authorization", format!("Bearer {raw}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = user_model_proxy_handler(
+        State(f.state.clone()),
+        ConnectInfo("127.0.0.1:3456".parse().unwrap()),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], "model-1");
+}
+
+#[tokio::test]
+async fn share_keys_filter_before_failover_and_stop_before_overflow() {
+    use crate::{db::params, store::share_keys::*};
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let principal = f
+        .state
+        .store
+        .resolve_user_api_token(&f.token, "share:invoke")
+        .await
+        .unwrap()
+        .unwrap();
+    let user = &principal.user_id;
+    let rules = |id: &str| Rules {
+        name: "小王".into(),
+        share_ids: vec![id.into()],
+        daily_limit_picos: Some("1000000000000".into()),
+        expires_ms: None,
+    };
+    let raw = create(
+        &*f.state.store.conn.lock().await,
+        user,
+        rules("queue-1"),
+        Utc::now(),
+        None,
+    )
+    .unwrap();
+    let key = f
+        .state
+        .store
+        .resolve_user_api_token(&raw, "share:invoke")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.scopes, ["share:invoke"]);
+    let id = key.key_id.as_deref().unwrap();
+    let call = async |host: &str| call_with_key(&f, host, "/v1/responses", Some(&raw)).await;
+    let denied = call("queue-0").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied.headers()["x-tokenswitch-error-code"],
+        "api_key_share_restricted"
+    );
+    assert_eq!(call("queue-1").await.status(), StatusCode::OK);
+    assert_eq!(call("api").await.status(), StatusCode::OK);
+    assert_eq!(f.counts(), vec![0, 2, 0, 0, 0, 0]);
+    let now = Utc::now();
+    let day = now.timestamp() / 86400;
+    {
+        let c = f.state.store.conn.lock().await;
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM share_key_requests WHERE key_id=?1",
+                params![id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        edit(&c, user, id, rules("other"), now).unwrap();
+    }
+    assert_eq!(call("api").await.status(), StatusCode::FORBIDDEN);
+    {
+        let c = f.state.store.conn.lock().await;
+        edit(&c, user, id, rules("queue-1"), now).unwrap();
+        c.execute(
+            "INSERT INTO share_key_days VALUES(?1,?2,1,'1000000000000')",
+            params![id, day],
+        )
+        .unwrap();
+    }
+    for host in ["queue-1", "api"] {
+        let limited = call(host).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()["x-should-retry"], "false");
+        assert!(!limited.headers().contains_key(header::RETRY_AFTER));
+        assert!(limited.extensions().get::<overflow::Pending>().is_none());
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(limited.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["details"]["resetAtMs"], (day + 1) * 86_400_000);
+    }
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    disable(&*f.state.store.conn.lock().await, user, id, now).unwrap();
+    assert_eq!(call("api").await.status(), StatusCode::UNAUTHORIZED);
+    convert(
+        &*f.state.store.conn.lock().await,
+        user,
+        principal.key_id.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(f.request().await.status(), StatusCode::OK);
+    assert!(
+        f.state
+            .store
+            .resolve_user_api_token(&f.token, "share:write")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn share_only_keys_never_delegate_client_or_market_access() {
+    use crate::store::share_keys::*;
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let email = "owner@example.com";
+    let user = f.state.store.ensure_user_by_email(email).await.unwrap();
+    let raw = create(
+        &*f.state.store.conn.lock().await,
+        &user.id,
+        Rules {
+            name: "Codex".into(),
+            share_ids: vec![],
+            daily_limit_picos: None,
+            expires_ms: None,
+        },
+        Utc::now(),
+        None,
+    )
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {raw}").parse().unwrap(),
+    );
+    for path in [
+        "/web-api/invoke/get_providers",
+        "/web-api/invoke/update_provider",
+        "/web-api/settings",
+    ] {
+        assert!(
+            resolve_client_web_bearer(
+                &f.state,
+                &headers,
+                email,
+                client_web_required_api_token_scope(path),
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+    for scope in [
+        "share:read",
+        "share:write",
+        "market:access:read",
+        "market:access:write",
+        "market:billing:settlement",
+    ] {
+        assert!(
+            f.state
+                .store
+                .resolve_user_api_token(&raw, scope)
+                .await
+                .is_err()
+        );
+    }
+    let app = crate::api::router(f.state.clone());
+    for path in [
+        "/v1/me/shares",
+        "/v1/me/api-token",
+        "/v1/me/share-keys",
+        "/v1/market-access/dashboard",
+        "/v1/market-wallet/transfers",
+        "/v1/token-market/me/keys",
+    ] {
+        let req = Request::builder()
+            .uri(path)
+            .header("host", "router.test")
+            .header(header::AUTHORIZATION, &headers[header::AUTHORIZATION])
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+            .body(Body::empty())
+            .unwrap();
+        let result = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert!(
+            matches!(
+                result.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "{path}: {}",
+            result.status()
+        );
     }
 }

@@ -124,11 +124,15 @@ location.reload();
 | A-04 | 承 A-02 | 输入正确验证码 | 自动提交(填满 6 位即提交),弹窗关闭,右上变头像 |
 | A-05 | 承 A-02 | 点「重新发送」 | 验证码框清空,按钮短暂 disabled |
 | A-06 | 承 A-02 | 点「换个邮箱」 | 回到邮箱步骤 |
-| A-07 | 已登录 | 点头像 | 菜单显示邮箱(disabled)、API Token、退出 |
+| A-07 | 已登录 | 点头像 | 菜单显示当前邮箱、账户安全入口和退出 |
 | A-08 | 管理员 | 点头像 | 菜单**额外**显示 Metrics、Settings,均新标签页打开 |
 | A-09 | 普通用户 | 点头像 | 菜单**不含** Metrics / Settings |
-| A-10 | 已登录 | 菜单 → API Token | 弹窗显示前缀;眼睛图标切换明文;复制按钮显示「已复制」1.5 秒 |
-| A-11 | 承 A-10 | 点「重置并显示」 | 生成新 token 并明文展示 |
+| A-10 | 新账号，中文及英文，390 / 1360 px | 账户 → 安全（Account → Security） | 无默认管理 Key。列表显示名称、可用 Share、今天已用与上限、近 7 天用量、次数、最后使用与状态。无横向溢出，弹窗焦点环完整 |
+| A-10a | 承 A-10 | 创建、编辑和停用（Create, Edit, Disable），分别取消和确认 | 取消无变化。创建只显示一次明文。限定范围、上限与到期时间生效。停用和到期后下一次请求及 WebSocket 下一轮返回 401，其他 Key 可用。第 51 把有效 Key 创建失败 |
+| A-10c | 有效、停用和到期的 Key 并存 | 展开和收起「已停用或到期」（Disabled or expired） | 有效 Key 在上方。下方默认收起，数量准确，展开可看历史用量 |
+| A-10b | 工具 Key | 进入 Client、读写供应商或 Share 设置、访问账户、市场和钱包 | 全部拒绝，无数据改动。任何 API Key 均不能创建、编辑、停用或重置 Key |
+| A-11 | 升级前已有默认 Key | 查看「账号管理 Key」（Account management key），确认「改成只能调用」（Allow calls only） | 原权限保持到确认时。琥珀提示「这把 Key 还能修改你的 Share 和 Client，不要放进工具或给别人。」确认后原工具能调用，管理接口拒绝 |
+| A-11a | 已登录 | 明确创建账号管理 Key，确认重置（Reset） | 弹窗说明从 Client 接入的工具需要重新接入。新值只显示一次。原管理 Key 和由它派生的 Client Key 立即失效，独立 Key 不变 |
 | A-12 | 已登录 | 菜单 → 退出 | 回到未登录态,localStorage 认证键清空 |
 | A-13 | 任意 | 切换 EN / 中文 | 全站文案即时切换,刷新后保持 |
 | A-14 | 本站发现多个 Router | 打开页脚区域菜单 | 读取本站 `/v1/federation/directory`，以身份区分同名节点，显示真实域名和来源。手动选择才跳转 |
@@ -193,9 +197,9 @@ location.reload();
 
 | ID | 前置 | 步骤 | 预期 |
 |---|---|---|---|
-| MH-01 | 已登录 | 从顶部导航进入「网关」(`/gateway/`) | 页面无可见标题/副标题(只有屏幕阅读器标题)，顶部是「路由 / 请求」切换、入口和 Key，下面左侧是默认规则与工具列表，右侧是所选工具的规则；手机上先列表后详情；`/clients/?tab=mine` 只显示 Share 卡片的路由摘要，不再嵌入编辑器 |
+| MH-01 | 已登录 | 从顶部导航进入「网关」(`/gateway/`) | 页面无可见标题/副标题(只有屏幕阅读器标题)，顶部是「路由 / 请求」切换、入口和账户安全链接，下面左侧是默认规则与工具列表，右侧是所选工具的规则；手机上先列表后详情；`/clients/?tab=mine` 只显示 Share 卡片的路由摘要，不再嵌入编辑器 |
 | MH-02 | 匿名且关闭鉴权旁路 | 打开 `/clients/?tab=mine` 与 `/gateway/` | 前者降级到公开 Clients 视图；顶部导航无「网关」；直接打开 `/gateway/` 只显示登录提示和登录按钮，不加载用户 Key / 路由 |
-| MH-03 | 用户没有 route | 查看网关页和有权限的 Share 卡片 | 显示区域统一 URL、API Key 和「用现有的 Share 生成默认规则」（没有 Share 时改为去 Share 市场 / 我的 Client）；Share 直连 URL 仍可复制且调用行为不变 |
+| MH-03 | 用户没有 route | 查看网关页和有权限的 Share 卡片 | 显示区域统一 URL、账户安全链接和「用现有的 Share 生成默认规则」（没有 Share 时改为去 Share 市场 / 我的 Client）；Share 直连 URL 仍可复制且调用行为不变 |
 | MH-04 | 同时拥有 Owner、有效 ShareTo、Free、已过期/撤销 grant 的 Shares | 打开「我的」 | Owner 与有效 ShareTo Client 属于「我的」；Free Share 只有被该用户显式映射时才扩展「我的」集合；失效 grant 和不可访问 route 不扩展集合 |
 | MH-05 | 至少一个可选 Share | 点「给某个模型单独选 Share」，填写模型并保存 | 保存条列出改动，保存整组草稿，revision +1；刷新后精确恢复 `(App, model) → Share`，对应 Share 卡片出现映射摘要 |
 | MH-06 | 多个 Share 支持不同 App | 切换接口标签并点「添加 Share」 | 清单只列出当前有权限且开启该 App 的 Share；搜索、勾选、排序和移除立即进入草稿 |
@@ -204,10 +208,10 @@ location.reload();
 | MH-09 | 两个浏览器窗口载入同一 revision | A 保存后 B 保存 | B 收到 revision conflict，本地草稿保留；保存条提示并禁用保存，确认后重新加载最新配置 |
 | MH-10 | route 的 Share 被删除、ACL 撤销或 App 关闭 | 重新打开并编辑其他 route 后保存 | 旧目标以「不可用」保持可见且可删除；不允许把新/变更 route 指向它；原样保留旧 route 时其他修改仍可原子保存 |
 | MH-11 | 有 eligible Share ID | 点 Share 卡片「添加路由」，或打开旧链接 `/clients/?tab=mine&shareId=<id>&action=add-route` | 跳到 `/gateway/?action=add-route&shareId=<id>`，自动新增指向该 Share 的草稿并切到对应协议，只消费 `shareId/action`；有未保存草稿时点站内链接或头像菜单项先弹确认 |
-| MH-12 | Key 可见 | 显示/隐藏、复制并执行重置 | 默认脱敏；复制值可调用；重置前明确提示统一和所有 Share 直连都会失效，确认后旧 Key 立即 401、新 Key 生效，route 不变化 |
+| MH-12 | 未创建管理 Key | 在接入弹窗点「生成 Key 并复制」（Generate and copy key）或「用已有的 Key」（Use an existing key） | 单击即创建并复制，连点只创建一把。按工具命名，默认可用全部 Share。复制配置能调用。关闭重开和切换账号不回显旧值，规则不变 |
 | MH-13 | 分别配置 Claude/Codex/Gemini route | 打开「测试」，查看并复制 curl | 示例使用区域统一 URL、对应认证 header/path/body 和所填模型 |
 | MH-14 | 无任何 route，但用户仍有 Share 权限 | 分别调用统一 URL 与 Share 直连 URL | 统一入口返回 `404 user_model_route_not_configured`；Share 直连继续成功，不创建隐式 route |
-| MH-15 | route 指向在线 Share | 用 bearer、`x-api-key`、`x-goog-api-key` 分别调用适配协议 | 三种 Key 形式均解析为同一用户；请求进入精确目标 Share，模型名不被 Router 改写 |
+| MH-15 | route 指向在线 Share | 用 `Authorization`、`x-api-key`、`x-goog-api-key` 分别调用适配协议 | 三种 Key 形式均解析为同一用户；请求进入精确目标 Share，模型名不被 Router 改写 |
 | MH-16 | 同模型在多个有权限 Share 上可用，但只映射 A | 让 A 离线/限流/上游失败后调用 | 返回 A 对应失败；不请求 B，不 fallback，不跨 Share retry；恢复 A 后仍走 A |
 | MH-17 | route 保存后撤销 ShareTo、关闭 Free 或关闭目标 App | 再次调用 | 每次请求重新检查 ACL/App 并分别返回稳定 403/409；历史映射不形成授权 |
 | MH-18 | 三个 App 都有 route | 调用各模型列表路径及未知 GET/POST 路径 | 模型列表只返回该 App 已配置模型的供应商兼容 envelope；未知路径不落回 Dashboard/Client/Share Web，返回统一入口 typed error |
@@ -216,7 +220,8 @@ location.reload();
 | MH-21 | 某工具沿用默认规则 | 切到「单独设置」，改动后保存，再切回「沿用默认规则」 | 切换复制默认规则且只算一处改动；保存后该工具不再参考默认规则；切回后只读显示默认规则 |
 | MH-22 | 首选 Share 在冷却或离线 | 查看工具列表和该工具的规则 | 标题说明现在走哪个 Share、首选为何跳过；队列行显示重试时间或离线 |
 | MH-23 | 最近 15 分钟有请求 | 打开「请求」，按工具筛选、只看有失败的，展开一条 | 路径按实际尝试顺序显示；展开说明工具识别、命中规则、每次尝试和耗时，「打开规则」跳到对应规则；展开期间新请求只提示数量，列表不移动 |
-| MH-24 | 任一工具 | 打开「接入」和「测试」 | 接入示例只用标准入口，复制内容带完整 Key 而界面脱敏；「看会走哪里」不发请求；有未保存改动时说明测试按已保存规则走 |
+| MH-24 | 任一工具 | 打开「接入」和「测试」 | 示例使用标准入口，配置预览脱敏，复制带完整 Key。登录后能测试，无需创建管理 Key。「看会走哪里」不发请求，有未保存改动时按已保存规则测试 |
+| MH-24a | 小王仅可用 studio-pro，队首为 night-pro | 请求两份 Share、网关和模型目录 | 直连 night-pro 返回 403 并说明 Key 限制，网关跳过它。全部排除时返回同一错误。目录只列可用模型 |
 
 ---
 
@@ -288,7 +293,7 @@ location.reload();
 | SR-02 | 同上 | 选「试用后继续租用」 | 过程改为「试用结束：自动扣首期…」，显示余额行；余额不足时主按钮为「充值 $X」，点击在弹窗内切换为充值步骤，不整页跳转 |
 | SR-03 | 充值步骤 | 在新标签页付款并到账 | 弹窗自动回到确认步骤并提示「余额已到账」；不会自动提交租用 |
 | SR-04 | 打开弹窗后等待报价过期 | 观察并点击主按钮 | 不显示倒计时；过期后静默刷新。条款未变直接继续；价格／条款变化时提示「价格或条款已更新」并停止等待确认 |
-| SR-05 | 仅试用租用成功 | 查看成功步骤 | 显示「已开始免费试用」、预计结束时长、Base URL 与 API Key、「我的租用」管理提示 |
+| SR-05 | 仅试用租用成功 | 查看成功步骤 | 显示「已开始免费试用」、预计结束时长、接入工具入口、「我的租用」管理提示 |
 | SR-06 | 已有 3 个进行中的仅试用 | 再租用第 4 个仅试用 | 内联提示上限，不创建订阅 |
 | SR-07 | 仅试用进行中 | 「我的租用」点「试用后继续租用」 | 余额足够时切换成功；不足时弹窗内充值，到账后再次确认；切换回「改为仅试用」会关闭自动续费；试用结束后按钮消失 |
 | SR-08 | 仅试用到期 | 等待试用耗尽 | 车位撤权释放、不扣款；通知为「试用已结束 / Trial ended」 |
@@ -469,7 +474,9 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | S-01 | 有 share | 打开 Connect | 显示 base URL + 复制 |
 | S-02 | 未登录 | 打开 Connect | 琥珀提示 + 登录按钮 |
 | S-03 | 无 `canViewSecret` | 打开 Connect | 红色提示 + 申请权限 mailto |
-| S-04 | 有权限 | 复制 API key | 明文复制到剪贴板 |
+| S-04 | 有权限 | 用 Codex 接入，单击生成并复制 | 默认名 Codex，仅限当前 Share。完整 Key 只在本次显示，配置可直接使用。切换和关闭后不泄露到其他账号 |
+| S-04a | 我的订阅 | 点「给同事一把 Key」（Give a colleague a key），填写小王、每天 $1 | 预选当前 Share。显示请求结束后可能略超的提示。Key 尚有余量时，订阅耗尽或卖家离线也不扣钱包，直连返回 403。Key 自身达到上限返回 429 与 UTC 重置时间，无自动重试，次日恢复 |
+| S-04b | 同一订阅两把 Key 各调用三次 | 花在哪了 → 按 Key（By key） | 各三笔与日志合计一致，总和等于当天用量。旧日志和登录测试等无归属记录单列为「没有记录 Key 的请求」（Requests with no recorded key） |
 | S-05 | 已绑定 app | 点「运行测试」 | 返回状态码/响应头/响应体;可展开收起;可复制 body 与 curl |
 | S-06 | 文本类 app | 点「刷新用量」 | 触发用量刷新 |
 | S-07 | 未绑定 | 观察 | 显示未绑定,按钮 disabled |
@@ -516,7 +523,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 |---|---|---|---|
 | S-40 | 匿名 | 访问 share 子域名页 | 只读状态卡 + 认证面板 |
 | S-41 | 承 S-40 | 观察字段 | 名称、在线状态、属主邮箱、用量、子域名、app 类型、并发、过期 |
-| S-42 | 承 S-40 | 填邮箱 + Router API token → 解锁 | `canManage` 时表单可编辑;凭据存 localStorage |
+| S-42 | 承 S-40 | 跳转主站登录管理，另用旧管理 Key 解锁 | 仅有管理权限的用户可编辑，调用 Key 解锁失败。新账号无需管理 Key 即可从主站管理 |
 | S-43 | 填错误 token | 解锁 | 报错;凭据被清除 |
 | S-44 | 已解锁 | 修改并保存设置 | 成功提示;字段与 Dashboard 编辑一致 |
 | S-45 | 已解锁 | 点退出 | 清空凭据并刷新回只读态 |
@@ -819,7 +826,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 | Installations 升级 | `upgradeClientInstallation`、`getClientInstallationUpgradeStatus` | C-21, D-08, D-08a~D-08d, D-09 |
 | Installations 重启/关闭 | `restartClientInstallation`、`getClientRestartStatus`、`shutdownClientInstallation` | D-09d~D-09j |
 | Installations 修改子域 | `previewClientSubdomainChange`、`changeClientSubdomain` | D-09k~D-09o |
-| 用户 API Token | `getUserApiToken`、`resetUserApiToken` | A-10, A-11 |
+| Share 与网关 API Key | `getShareKeys`、`createShareKey`、`editShareKey`、`disableShareKey`、`convertShareKey`、`issueManagementKey` | A-10~A-11a, MH-12, S-04~S-04b |
 | 用户模型路由 | `getUserModelRouting`、`replaceUserModelRouting` | MH-01~MH-20 |
 | 用户通知渠道 | `getMyNotificationSettings`、`updateMyNotificationSettings`、`bindMyBark`、`unbindMyBark` | X-40~X-43 |
 | Share Market | `getShareMarket*`、`*ShareMarket*`、`getShareListingPricing` | SM-01~SM-23, SM-E2E-01~SM-E2E-10, S-54~S-57 |
@@ -829,7 +836,7 @@ Clients 页的控制台和 Web Terminal 使用同一个窗口管理器和停靠�
 
 ### 覆盖缺口
 
-**当前无已知 UI 不可达的市场准入或账务能力。** 准入与授信端点由 `/account/market-access` 调用,统一账务端点由 `/account/billing` 调用；两者也支持 scoped 用户 API Token。静态审计会阻止旧单商品支付、旧独立封禁和供应商全局额度契约重新进入代码库。
+**当前无已知 UI 不可达的市场准入或账务能力。** 准入与授信端点由 `/account/market-access` 调用,统一账务端点由 `/account/billing` 调用；两者均拒绝只能调用的 Key。静态审计会阻止旧单商品支付、旧独立封禁和供应商全局额度契约重新进入代码库。
 
 > 若后续再出现"接口写好了但没有 UI 入口"的情况,应在此处登记,并说明由后端测试还是手工调接口验证 —— 手动 UI 清单对它们无能为力。
 

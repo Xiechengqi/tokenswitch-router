@@ -36,6 +36,33 @@ fn view(c: &Connection, id: &str, ts: i64) -> Value {
 }
 
 #[test]
+fn two_keys_account_for_the_six_requests_in_one_subscription() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    for key in ["Alice", "Bob"] {
+        c.execute("INSERT INTO user_api_tokens(id,user_id,name,token_hash,token_prefix,scopes_json,created_at)
+            VALUES(?1,'ann',?1,?1,?1,'[]',?2)",params![key,time(T).unwrap()]).unwrap();
+        for n in 0..3 {
+            let request = format!("{key}-{n}");
+            log(&c, &request, T + n, "a", 1_000_000);
+            c.execute("INSERT INTO share_key_requests(request_id,key_id,share_id,installation_id,accepted_at)
+                VALUES(?1,?2,?3,'client-a',?4)",params![request,key,SHARE,T/1000]).unwrap();
+        }
+    }
+    snapshot(&c, &id, 6_000_000_000_000, T + 3, 1);
+    let v = view(&c, &id, T + 3);
+    assert_eq!(v["usedPicos"], "6000000000000");
+    assert_eq!(
+        v["keys"],
+        json!([
+            {"id":"Alice","name":"Alice","amount":"3000000000000","requests":3},
+            {"id":"Bob","name":"Bob","amount":"3000000000000","requests":3}
+        ])
+    );
+    assert_eq!(v["otherPicos"], "0");
+}
+
+#[test]
 fn prices_once_per_call_and_merges_tiers_without_losing_fractional_micros() {
     let (c, offer) = market();
     let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
@@ -57,6 +84,10 @@ fn prices_once_per_call_and_merges_tiers_without_losing_fractional_micros() {
     assert_eq!(v["usedPicos"], total.to_string());
     assert_eq!(v["otherPicos"], "0");
     assert_eq!(sum(&v["models"]), total);
+    assert_eq!(
+        v["keys"],
+        json!([{"id":null,"name":null,"amount":total.to_string(),"requests":3}])
+    );
     assert_eq!(sum(&v["requests"]["latest"]), total);
     assert_eq!(
         v["models"][0],

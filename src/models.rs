@@ -811,6 +811,7 @@ pub struct ShareApiAuthResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ShareApiContextResponse {
     pub mode: String,
+    pub router_origin: String,
     pub share_id: String,
     pub subdomain: String,
 }

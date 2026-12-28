@@ -13,6 +13,7 @@ import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
 import { cn } from "@/lib/utils";
 import { needsAttention, subscriptionQuota } from "./gateway";
 import { useGatewaySuggestions } from "./gateway-queue";
+import { ShareKeyEditor } from "@/components/dashboard/api-token-card";
 import { ConnectDialog } from "./connect-dialog";
 import { Usage } from "./day-usage";
 import { firstUse } from "./connection";
@@ -142,6 +143,8 @@ function CardHeader({ s, changed, tag, children }: {
   s: Subscription; changed: () => void; tag: React.ReactNode; children: React.ReactNode;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
+  const [giving,give] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [called, setCalled] = React.useState(false);
   const connect = s.shareName && s.status === "active";
@@ -150,6 +153,7 @@ function CardHeader({ s, changed, tag, children }: {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <Who offered={s} tag={tag} />
         <div className="flex flex-wrap gap-2">
+          {connect && <Button variant="outline" size="sm" className="h-9" onPress={() => give(true)}>{t("account.apiKeys.colleague")}</Button>}
           {connect && (
             <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}>
               <KeyRound aria-hidden className="size-4" />{w("连接", "Connect")}
@@ -166,6 +170,7 @@ function CardHeader({ s, changed, tag, children }: {
           action={<Button size="sm" variant="primary" className="h-9" onPress={() => setOpen(true)}>{w("接入工具", "Connect a tool")}</Button>}
         />
       )}
+      {connect && giving && <ShareKeyEditor fixed={s.shareId} shares={new Map([[s.shareId,s.shareName || s.shareId]])} close={() => give(false)} />}
       {connect && open && <ConnectDialog s={s} close={() => setOpen(false)} changed={() => { setCalled(true); changed(); }} />}
     </>
   );

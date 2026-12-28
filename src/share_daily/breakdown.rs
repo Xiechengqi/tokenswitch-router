@@ -7,6 +7,42 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+// The receipt writer and the buyer view must use the same model, tier and cache split.
+pub(crate) const USAGE_COLUMNS: &str = "COALESCE(l.started_at_ms,l.created_at*1000) AS at_ms,
+                lower(COALESCE(NULLIF(trim(actual_model),''),trim(model))),
+                COALESCE(NULLIF(trim(request_model),''),''),
+                COALESCE(NULLIF(trim(effective_service_tier),''),client_service_tier,'standard'),
+                input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0)";
+pub(crate) fn usage(r: &Row<'_>) -> crate::db::Result<(ServiceTier, ValueTokens, u64)> {
+    let tier = ServiceTier::parse(&r.get::<_, String>(3)?).unwrap_or(ServiceTier::Standard);
+    let n = |i: usize| r.get::<_, u64>(i);
+    let writes = n(7)?;
+    let short = n(8)?.min(writes);
+    let long = n(9)?.min(writes - short);
+    let tokens = ValueTokens {
+        fresh_input: n(4)?,
+        output: n(5)?,
+        cache_read: n(6)?,
+        cache_write5m: short,
+        cache_write1h: long,
+        cache_write_unknown: writes - short - long,
+    };
+
+    Ok((tier, tokens, writes))
+}
+
+pub(crate) fn amount(
+    price: Option<&ExecutionModelPrice>,
+    tier: ServiceTier,
+    tokens: &ValueTokens,
+) -> Option<i128> {
+    price?
+        .price(tier.as_str(), tokens)
+        .ok()
+        .map(|p| p.usage_picos)
+}
+
 pub(super) struct Day {
     pub sub: Sub,
     pub expired: bool,
@@ -108,20 +144,17 @@ impl Day {
         let mut models = BTreeMap::<String, Model>::new();
         let (mut latest, mut expensive) = (Vec::new(), Vec::new());
         let mut explained = 0;
-        let mut logs = c.prepare(
-            "SELECT COALESCE(started_at_ms,created_at*1000) AS at_ms,
-                lower(COALESCE(NULLIF(trim(actual_model),''),trim(model))),
-                COALESCE(NULLIF(trim(request_model),''),''),
-                COALESCE(NULLIF(trim(effective_service_tier),''),client_service_tier,'standard'),
-                input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
-                COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0),
-                client_family,status_code
+        let mut by_key = BTreeMap::<(Option<String>, Option<String>), (i128, u64)>::new();
+        let mut logs = c.prepare(&format!(
+            "SELECT {USAGE_COLUMNS},client_family,status_code,t.id,t.name,k.usage_picos
              FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
-             WHERE user_email=?1 AND is_health_check=0 AND created_at BETWEEN ?2 AND ?3
-               AND share_id=?4 AND at_ms>=?5 AND at_ms<?6
+             LEFT JOIN share_key_requests k ON k.request_id=l.request_id AND k.share_id=l.share_id AND k.installation_id=l.installation_id
+             LEFT JOIN user_api_tokens t ON t.id=k.key_id AND t.user_id=?7
+             WHERE user_email=?1 AND is_health_check=0 AND l.created_at BETWEEN ?2 AND ?3
+               AND l.share_id=?4 AND at_ms>=?5 AND at_ms<?6
                AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
                AND NOT EXISTS(SELECT 1 FROM token_market_orders WHERE id=l.request_id)
-             ORDER BY created_at DESC",
+             ORDER BY l.created_at DESC"),
         )?;
         let rows = logs.query_map(
             params![
@@ -130,23 +163,11 @@ impl Day {
                 (self.end - 1) / 1000,
                 self.sub.share,
                 self.start,
-                self.end
+                self.end,
+                &self.sub.buyer
             ],
             |r| {
-                let tier =
-                    ServiceTier::parse(&r.get::<_, String>(3)?).unwrap_or(ServiceTier::Standard);
-                let n = |i: usize| r.get::<_, u64>(i);
-                let writes = n(7)?;
-                let short = n(8)?.min(writes);
-                let long = n(9)?.min(writes - short);
-                let tokens = ValueTokens {
-                    fresh_input: n(4)?,
-                    output: n(5)?,
-                    cache_read: n(6)?,
-                    cache_write5m: short,
-                    cache_write1h: long,
-                    cache_write_unknown: writes - short - long,
-                };
+                let (tier, tokens, writes) = usage(r)?;
                 let tool = views::tool(r.get::<_, Option<String>>(10)?.as_deref());
                 let status: i64 = r.get(11)?;
                 Ok((
@@ -158,6 +179,11 @@ impl Day {
                     writes,
                     tool,
                     status,
+                    (
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                    ),
+                    r.get::<_, Option<String>>(14)?,
                 ))
             },
         )?;
@@ -172,17 +198,18 @@ impl Day {
                 .unwrap_or(clean)
         };
         for row in rows {
-            let (at, key, requested, tier, tokens, writes, tool, status) = row?;
+            let (at, key, requested, tier, tokens, writes, tool, status, credential, priced) = row?;
             let cached = tokens.cache_read + writes;
             let model = models.entry(key.clone()).or_insert_with_key(|key| Model {
                 price: price_at(key, price_end).and_then(execution_price),
                 ..Default::default()
             });
-            let amount = model
-                .price
-                .as_ref()
-                .and_then(|p| p.price(tier.as_str(), &tokens).ok())
-                .map(|p| p.usage_picos);
+            let amount = priced
+                .and_then(|s| s.parse::<i128>().ok())
+                .or_else(|| amount(model.price.as_ref(), tier, &tokens));
+            let totals = by_key.entry(credential).or_default();
+            totals.0 += amount.unwrap_or_default();
+            totals.1 += 1;
             if let Some(n) = amount {
                 *model.amount.get_or_insert(0) += n;
                 explained += n;
@@ -239,6 +266,8 @@ impl Day {
                 })
             })
             .collect();
+        let keys:Vec<_>=by_key.into_iter().map(|((id,name),(amount,requests))|
+            json!({"id":id,"name":name,"amount":amount.to_string(),"requests":requests})).collect();
         let other = self.used - explained;
         let other = if other > PICOS_PER_USD / 100 {
             other
@@ -251,7 +280,7 @@ impl Day {
             "overflowUnits": spent.to_string(),
             "expired": false, "usedPicos": self.used.to_string(),
             "otherPicos": other.to_string(),
-            "models": models, "requests": {"latest": requests(latest), "expensive": requests(expensive)}
+            "keys":keys,"models": models, "requests": {"latest": requests(latest), "expensive": requests(expensive)}
         }))
     }
 }

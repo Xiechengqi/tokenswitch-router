@@ -5,6 +5,11 @@
 import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { Copy } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
+import { field } from "@/components/market/token/common";
+import { maskKey } from "@/components/market/token/setup";
+import { useShareConnectionToken } from "@/lib/use-share-connection-token";
+import { ToolKey } from "./tool-key";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   AGENT_ACCESS_API_KEY_ENV, AGENT_ACCESS_API_KEY_PLACEHOLDER, AGENT_ACCESS_MODEL_PLACEHOLDER, agentAccessSnippets, type AgentAccessNote,
@@ -25,10 +30,9 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
 };
 
-export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, rawToken, maskedToken, model, requests, onCopy }: {
+export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
   agentKey: AgentKey; app: ModelRoutingProtocol; apiBaseUrl: string;
-  rawToken: string; maskedToken: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
   model: string;
   /** Requests recognised as this tool in the traffic window; null when unknown. */
@@ -36,16 +40,25 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
   onCopy: (value: string) => void;
 }) {
   const { t } = useLocaleText();
+  const { session } = useAuth();
+  const credentials = useShareConnectionToken(open, session?.user?.id, session?.user?.email);
+  const [modelId, setModelId] = React.useState("");
   const [picked, setPicked] = React.useState<string | null>(null);
-  React.useEffect(() => setPicked(null), [agentKey, app]);
+  React.useEffect(() => { setPicked(null); setModelId(""); }, [agentKey, app, credentials.actor]);
   const snippets = React.useMemo(() => agentAccessSnippets(agentKey, apiBaseUrl), [agentKey, apiBaseUrl]);
   const snippet = snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0];
   const agent = AGENT_DISPLAY_NAMES[agentKey];
+  const rawToken = credentials.secret?.tool === agent ? credentials.secret.value : "";
+  const maskedToken = rawToken ? maskKey(rawToken) : "";
+  // Suggestions can come from request logs. Keep substitutions safe in JSON, TOML and shell strings.
+  const modelPattern = /^[a-z0-9][a-z0-9._+:/@\[\]-]*$/i;
+  const suggested = modelPattern.test(model) ? model : "";
+  const selectedModel = suggested || (modelPattern.test(modelId.trim()) ? modelId.trim() : "");
   const fill = (code: string, key: string) => code.replaceAll(AGENT_ACCESS_API_KEY_PLACEHOLDER, key || AGENT_ACCESS_API_KEY_PLACEHOLDER)
-    .replaceAll(AGENT_ACCESS_MODEL_PLACEHOLDER, model || AGENT_ACCESS_MODEL_PLACEHOLDER);
+    .replaceAll(AGENT_ACCESS_MODEL_PLACEHOLDER, selectedModel || AGENT_ACCESS_MODEL_PLACEHOLDER);
   const block = (code: string) => <div className="grid min-w-0 gap-2">
     <pre className="max-h-80 min-w-0 overflow-auto whitespace-pre rounded-lg border border-slate-300 bg-slate-50 p-3 font-mono text-xs leading-5 text-slate-900" tabIndex={0}>{fill(code, maskedToken)}</pre>
-    <Button size="sm" variant="outline" className="h-9 w-fit pointer-coarse:h-11" onPress={() => onCopy(fill(code, rawToken))}>
+    <Button size="sm" variant="outline" className="h-9 w-fit pointer-coarse:h-11" isDisabled={!rawToken || (!selectedModel && code.includes(AGENT_ACCESS_MODEL_PLACEHOLDER))} onPress={() => onCopy(fill(code, rawToken))}>
       <Copy className="size-4" aria-hidden />{t(rawToken && code.includes(AGENT_ACCESS_API_KEY_PLACEHOLDER) ? "gateway.connect.copy" : "common.copy")}
     </Button>
   </div>;
@@ -65,10 +78,14 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
                   on ? "bg-sky-100 font-medium text-sky-800" : "bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900")}>{item.variant}</button>;
             })}
           </div> : null}
+          {open && <ToolKey key={credentials.actor + agent} name={agent} credentials={credentials} />}
           {snippet ? <>
             <p>{snippet.file ? t("gateway.connect.file", { file: snippet.file }) : t("gateway.connect.shell")}</p>
+            {!suggested && snippet.code.includes(AGENT_ACCESS_MODEL_PLACEHOLDER) ? <label className="grid min-w-0 gap-1">{t("gateway.connect.model", { placeholder: AGENT_ACCESS_MODEL_PLACEHOLDER })}
+              <input className={field} value={modelId} onChange={e => setModelId(e.target.value)} placeholder={AGENT_ACCESS_MODEL_PLACEHOLDER} />
+              {modelId.trim() && !selectedModel && <span role="alert" className="text-xs text-danger">{t("gateway.connect.modelInvalid")}</span>}
+            </label> : null}
             {block(snippet.code)}
-            {!model && snippet.code.includes(AGENT_ACCESS_MODEL_PLACEHOLDER) ? <p className="text-xs text-slate-500">{t("gateway.connect.model", { placeholder: AGENT_ACCESS_MODEL_PLACEHOLDER })}</p> : null}
             {snippet.notes.length ? <ul className="grid gap-1 text-xs text-slate-500">{snippet.notes.map(note =>
               <li key={note} className={cn((note === "noVersion" || note === "noVersionPi") && "text-amber-700")}>{t(NOTE_KEYS[note])}</li>)}</ul> : null}
             {snippet.code.includes(AGENT_ACCESS_API_KEY_ENV) ? <><p>{t("gateway.connect.env")}</p>{block(`export ${AGENT_ACCESS_API_KEY_ENV}="${AGENT_ACCESS_API_KEY_PLACEHOLDER}"`)}</>

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ModelRoutingSession, routingDraftIsDirty } from "./model-routing-session";
-import type { UserModelRoutingResponse, UserApiTokenResetResponse } from "./types";
+import type { UserModelRoutingResponse } from "./types";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -19,31 +19,26 @@ function profile(revision = 1): UserModelRoutingResponse {
 }
 
 function fixture() {
-  const calls = { routing: 0, token: 0, replace: 0, reset: 0 };
-  const token = { prefix: "fixture", scopes: ["shares:use"], createdAt: "" };
+  const calls = { routing: 0, replace: 0 };
   const services: ConstructorParameters<typeof ModelRoutingSession>[0] = {
     getRouting: async () => { calls.routing++; return profile(); },
-    getToken: async () => { calls.token++; return { token, apiToken: "fixture-only-secret" }; },
     replaceRouting: async input => {
       calls.replace++;
       return { ...profile(input.expectedRevision + 1), routes: input.routes.map((route, index) => ({ ...route, id: `saved-${index}`, createdAt: "", updatedAt: "" })) };
     },
-    resetToken: async () => { calls.reset++; return { token, apiToken: "fixture-reset-secret" }; },
   };
   const session = new ModelRoutingSession(services);
   session.start();
   const edit = () => session.edit(routes => routes.map(route => ({ ...route, requestedModel: "edited-model" })));
-  return { session, services, calls, edit, token };
+  return { session, services, calls, edit };
 }
 
-test("initial load fetches the key once; metadata refresh never fetches it or overlaps", async () => {
+test("routing reads never fetch a Key or overlap", async () => {
   const f = fixture();
   assert.equal(await f.session.load(), true);
-  assert.equal(f.session.getSnapshot().rawToken, "fixture-only-secret");
-  assert.equal(f.session.getSnapshot().showToken, false);
   await f.session.refresh();
   await f.session.load();
-  assert.deepEqual(f.calls, { routing: 3, token: 1, replace: 0, reset: 0 });
+  assert.deepEqual(f.calls, { routing: 3, replace: 0 });
   const pending = deferred<UserModelRoutingResponse>();
   let reads = 0;
   f.services.getRouting = () => { reads++; return pending.promise; };
@@ -181,23 +176,19 @@ test("an App capability conflict is not misreported as a remote route revision c
   assert.equal(routingDraftIsDirty(f.session.getSnapshot()), true);
 });
 
-test("401/403 discard cached accounts, routes and keys; explicit reload can recover", async () => {
+test("401/403 discard cached accounts and routes; explicit reload can recover", async () => {
   for (const status of [401, 403]) {
-    for (const operation of ["refresh", "save", "resetToken"] as const) {
+    for (const operation of ["refresh", "save"] as const) {
       const f = fixture();
       await f.session.load();
       f.edit();
-      f.session.setShowToken(true);
       const failed = async () => { throw Object.assign(new Error("denied"), { status }); };
       f.services.getRouting = failed;
       f.services.replaceRouting = failed;
-      f.services.resetToken = failed;
       await f.session[operation]();
       const state = f.session.getSnapshot();
       assert.equal(state.profile, null);
       assert.deepEqual(state.routes, []);
-      assert.equal(state.rawToken, "");
-      assert.equal(state.showToken, false);
       assert.equal(state.busy, false);
       assert.equal(state.error, "denied");
       assert.equal(state.refreshError, "", "permission loss must not claim the draft was retained");
@@ -209,7 +200,7 @@ test("401/403 discard cached accounts, routes and keys; explicit reload can reco
   }
 });
 
-test("stopping an actor clears everything and rejects late initial loads and token resets", async () => {
+test("stopping an actor clears everything and rejects late initial loads", async () => {
   const f = fixture();
   const pending = deferred<UserModelRoutingResponse>();
   f.services.getRouting = () => pending.promise;
@@ -218,21 +209,10 @@ test("stopping an actor clears everything and rejects late initial loads and tok
   pending.resolve(profile());
   assert.equal(await load, false);
   assert.equal(f.session.getSnapshot().profile, null);
-  assert.equal(f.session.getSnapshot().rawToken, "");
-  assert.equal(await f.session.resetToken(), false);
-  f.session.start();
-  await f.session.load();
-  const reset = deferred<UserApiTokenResetResponse>();
-  f.services.resetToken = () => reset.promise;
-  const resetting = f.session.resetToken();
-  f.session.stop();
-  reset.resolve({ token: f.token, apiToken: "old-actor-secret" });
-  assert.equal(await resetting, false);
-  assert.equal(f.session.getSnapshot().rawToken, "");
   assert.deepEqual(f.session.getSnapshot().routes, []);
 });
 
-test("late saves from an old generation never update a new actor's profile or key", async () => {
+test("late saves from an old generation never update a new actor's profile", async () => {
   const f = fixture();
   await f.session.load();
   f.edit();
@@ -242,13 +222,11 @@ test("late saves from an old generation never update a new actor's profile or ke
   f.session.stop();
   f.session.start();
   f.services.getRouting = async () => ({ ...profile(50), routes: [], eligibleShares: [] });
-  f.services.getToken = async () => ({ token: f.token, apiToken: "next-actor-key" });
   await f.session.load();
   pending.resolve(profile(2));
   await save;
   assert.equal(f.session.getSnapshot().profile!.revision, 50);
   assert.deepEqual(f.session.getSnapshot().routes, []);
-  assert.equal(f.session.getSnapshot().rawToken, "next-actor-key");
 });
 
 test("invalid drafts never reach the server and subscribers see immutable snapshots", async () => {
@@ -284,37 +262,19 @@ test("suspending an unfinished initial load allows resume without a stuck loadin
   assert.equal(f.session.getSnapshot().loading, false);
 });
 
-test("suspend retains dirty draft, clears plaintext and resume refetches credentials", async () => {
+test("suspend and resume retain a dirty draft", async () => {
   const f = fixture();
   await f.session.load();
   f.edit();
   const routes = f.session.getSnapshot().routes;
   f.session.suspend();
-  assert.equal(f.session.getSnapshot().rawToken, "");
   assert.equal(f.session.getSnapshot().routes, routes);
   await f.session.resume();
   assert.equal(f.session.getSnapshot().routes, routes);
-  assert.equal(f.session.getSnapshot().rawToken, "fixture-only-secret");
-  assert.equal(f.calls.token, 2);
   assert.equal(f.calls.replace, 0);
 });
 
-test("saving does not invalidate an in-progress credential read", async () => {
-  const f = fixture();
-  await f.session.load();
-  f.edit();
-  f.session.suspend();
-  const key = deferred<{ token: typeof f.token; apiToken: string }>();
-  f.services.getToken = () => key.promise;
-  const resuming = f.session.resume();
-  await f.session.save();
-  key.resolve({ token: f.token, apiToken: "resumed-secret" });
-  await resuming;
-  assert.equal(f.session.getSnapshot().rawToken, "resumed-secret");
-  assert.equal(f.calls.replace, 1);
-});
-
-test("saving across suspend commits configuration without exposing credentials", async () => {
+test("saving across suspend commits configuration", async () => {
   const f = fixture();
   await f.session.load();
   f.edit();
@@ -326,7 +286,6 @@ test("saving across suspend commits configuration without exposing credentials",
   await saving;
   assert.equal(f.session.getSnapshot().profile?.revision, 2);
   assert.equal(f.session.getSnapshot().busy, false);
-  assert.equal(f.session.getSnapshot().rawToken, "");
 });
 
 test("authorization failure suspends automatic reads until explicit recovery", async () => {
@@ -416,29 +375,6 @@ test("a failed save across suspend retains drafts and resume coalesces the defer
   assert.equal(f.session.getSnapshot().error, "offline");
   assert.equal(f.session.getSnapshot().busy, false);
   assert.equal(f.calls.routing, 2);
-  assert.equal(f.calls.token, 2);
-});
-
-test("resetting the key fences old credential reads across visibility changes", async () => {
-  const f = fixture();
-  await f.session.load();
-  f.session.suspend();
-  const old = deferred<{ token: typeof f.token; apiToken: string }>();
-  f.services.getToken = () => old.promise;
-  const resuming = f.session.resume();
-  const reset = deferred<UserApiTokenResetResponse>();
-  f.services.resetToken = () => reset.promise;
-  const resetting = f.session.resetToken();
-  f.session.suspend();
-  old.resolve({ token: f.token, apiToken: "obsolete-secret" });
-  reset.resolve({ token: f.token, apiToken: "reset-secret" });
-  await resuming;
-  assert.equal(await resetting, true);
-  assert.equal(f.session.getSnapshot().rawToken, "");
-  assert.equal(f.session.getSnapshot().showToken, false);
-  f.services.getToken = async () => ({ token: f.token, apiToken: "reset-secret" });
-  await f.session.resume();
-  assert.equal(f.session.getSnapshot().rawToken, "reset-secret");
 });
 
 // ---- Agent layers (plan §7) ----
@@ -464,9 +400,7 @@ function layeredFixture(initial = layeredProfile()) {
   const inputs: Parameters<ConstructorParameters<typeof ModelRoutingSession>[0]["replaceRouting"]>[0][] = [];
   const services: ConstructorParameters<typeof ModelRoutingSession>[0] = {
     getRouting: async () => initial,
-    getToken: async () => ({ token: { prefix: "fixture", scopes: ["shares:use"], createdAt: "" }, apiToken: "fixture-only-secret" }),
     replaceRouting: async input => { inputs.push(input); return { ...initial, revision: input.expectedRevision + 1 }; },
-    resetToken: async () => { throw new Error("unused"); },
   };
   const session = new ModelRoutingSession(services);
   session.start();

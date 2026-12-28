@@ -447,7 +447,8 @@ pub(super) async fn recheck(
     grant: &DailyGrant,
     buyer: &str,
     email: &str,
-    allow_overflow: bool,
+    eligible: bool,
+    allow_overflow: &mut bool,
 ) -> Result<Option<crate::share_daily::usage::Overflow>, Response> {
     let share = route.share_id().unwrap();
     let mut body = Body::from(raw.clone());
@@ -469,16 +470,9 @@ pub(super) async fn recheck(
     }
     check_share_policy(state, parts, share, user_ip, capture).await?;
     check_model_block(state, parts, share, &mut body).await?;
-    let continuation = if allow_overflow {
-        overflow::lookup(
-            state,
-            share,
-            buyer,
-            email,
-            crate::share_daily::usage::Reason::Quota,
-        )
-        .await
-        .grant
+    *allow_overflow &= !actor.has_daily_limit;
+    let continuation = if eligible {
+        overflow::quota(state, parts, (share, buyer, email), *allow_overflow).await?
     } else {
         None
     };

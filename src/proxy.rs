@@ -1,4 +1,4 @@
-mod client_connection;
+pub(crate) mod client_connection;
 mod overflow;
 mod responses_ws;
 pub(crate) mod share_queue;
@@ -2630,7 +2630,13 @@ async fn gateway_proxy_handler_inner(
     let Some((route, route_inflight_guard)) = state.proxy.route_for_share_request(&share_id).await
     else {
         if is_llm_inference_request(&method, &forwarded_path) {
-            return overflow::offline(&forwarded_path, false, "", None);
+            return overflow::offline(
+                &forwarded_path,
+                false,
+                "",
+                None,
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
         return simple_response(StatusCode::NOT_FOUND, "share-offline");
     };
@@ -2871,7 +2877,13 @@ async fn gateway_proxy_handler_inner(
                 "gateway proxy upstream request failed"
             );
             if is_llm_inference_request(&method, &forwarded_path) {
-                return overflow::offline(&forwarded_path, false, "", None);
+                return overflow::offline(
+                    &forwarded_path,
+                    false,
+                    "",
+                    None,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
             }
             return simple_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3125,6 +3137,7 @@ async fn user_model_proxy_handler_inner(
                 )
                 .await
             {
+                Ok(Some(resolution)) if !principal.allows(&resolution.target_share_id) => {}
                 Ok(Some(resolution)) => {
                     debug!(
                         user_id = %principal.user_id,
@@ -3140,7 +3153,12 @@ async fn user_model_proxy_handler_inner(
             if app_type == "gemini" {
                 return match state
                     .store
-                    .gemini_model_catalog(&principal.user_id, &principal.email, routing_agent)
+                    .gemini_model_catalog(
+                        &principal.user_id,
+                        &principal.email,
+                        routing_agent,
+                        Some(&principal),
+                    )
                     .await
                 {
                     // The generic /v1/models endpoint keeps its OpenAI list envelope
@@ -3159,6 +3177,7 @@ async fn user_model_proxy_handler_inner(
                     &principal.email,
                     app_type,
                     routing_agent,
+                    Some(&principal),
                 )
                 .await
             {
@@ -3314,6 +3333,7 @@ async fn user_model_proxy_handler_inner(
             &requested_model,
             routing_agent,
             None,
+            Some(&principal),
         )
         .await
     {
@@ -3724,7 +3744,26 @@ async fn execute_resolved_model_route(
             candidate.unavailable,
         )
     }))
+    .filter(|(id, ..)| {
+        parts
+            .extensions
+            .get::<UnifiedIdentity>()
+            .is_none_or(|v| v.actor.allows(id))
+    })
     .collect();
+    if candidates.is_empty() {
+        return ResolvedModelRouteExecution {
+            response: KeyError::ShareRestricted.response(
+                &state.config,
+                KeySite::Gateway,
+                parts.uri.path(),
+            ),
+            attempts: Vec::new(),
+            target_share_id: None,
+            position: None,
+            continued_search: false,
+        };
+    }
     let target_scope = crate::route_breaker::target_scope(&resolution.user_id, app_type);
     let session = crate::route_affinity::SessionKey::from_request(
         &resolution.user_id,
@@ -3918,10 +3957,11 @@ async fn execute_resolved_model_route(
         if let Some(start) = failover_started.as_mut() {
             *start += waited;
         }
-        if response
-            .extensions()
-            .get::<crate::proxy_request_body::LocalIngressFailure>()
-            .is_some()
+        if response.extensions().get::<KeyError>().is_some()
+            || response
+                .extensions()
+                .get::<crate::proxy_request_body::LocalIngressFailure>()
+                .is_some()
         {
             // No backend saw this request. Router memory/decode failures must
             // not trip a Share breaker or trigger cross-account retries.
@@ -4234,12 +4274,13 @@ async fn authenticate_user_model_request(
     };
     let hash = crate::store::hash_token(token);
     match lookup_account_key(state, client_ip, token, &hash).await {
+        Ok(Ok(actor)) if actor.client_binding.is_some() => Err(reject(KeyError::ShareRestricted)),
         Ok(Ok(actor)) => Ok(UnifiedIdentity { actor, hash }),
         Ok(Err(reason)) => Err(reject(reason)),
         Err(crate::error::AppError::Unauthorized(_)) => Err(unified_api_error_response(
             StatusCode::FORBIDDEN,
             "user_api_token_scope_forbidden",
-            "the user API key is not allowed to invoke Shares",
+            "This key cannot use Shares. 这把 Key 无法调用 Share。",
             serde_json::json!({}),
         )),
         Err(error) => Err(error.into_response()),
@@ -4696,6 +4737,7 @@ async fn execute_user_model_route_test_inner(
                 &probe.requested_model,
                 probe.agent,
                 expected_revision,
+                None,
             )
             .await?
         {
@@ -4732,16 +4774,6 @@ async fn execute_user_model_route_test_inner(
             }
         }
 
-        let api_token = state
-            .store
-            .get_default_api_token(user_email)
-            .await?
-            .api_token
-            .ok_or_else(|| {
-                AppError::Internal(
-                    "api token plaintext not available; reset your token first".into(),
-                )
-            })?;
         let mut parts = axum::http::Request::new(Body::from(probe.body.clone()))
             .into_parts()
             .0;
@@ -4754,16 +4786,9 @@ async fn execute_user_model_route_test_inner(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let (auth_name, auth_value) = match probe.app_type.as_str() {
-            "claude" => ("x-api-key", api_token.clone()),
-            "gemini" => ("x-goog-api-key", api_token.clone()),
-            _ => ("authorization", format!("Bearer {api_token}")),
-        };
-        parts.headers.insert(
-            HeaderName::from_static(auth_name),
-            HeaderValue::from_str(&auth_value)
-                .map_err(|_| AppError::Internal("invalid unified model test auth header".into()))?,
-        );
+        parts
+            .extensions
+            .insert(DashboardProbe(user_email.to_owned()));
         if probe.app_type == "claude" {
             parts.headers.insert(
                 HeaderName::from_static("anthropic-version"),
@@ -5068,6 +5093,9 @@ pub(crate) async fn forward_market(
     context.finish(proxy_handler_inner(state, peer, req).await)
 }
 
+#[derive(Clone)]
+struct DashboardProbe(String);
+
 // Use the same binding, abuse checks and live ACL for an active tunnel and
 // a Share that only has its database registration left.
 async fn authenticate_share(
@@ -5088,7 +5116,10 @@ async fn authenticate_share(
             .simple(status, reason)
     };
     let reject = |reason: KeyError| reason.response(&state.config, KeySite::Share, path);
-    let Some(user_token) = crate::api::extract_router_api_token(&parts.headers) else {
+    let probe = parts.extensions.get::<DashboardProbe>();
+    let Some(user_token) =
+        crate::api::extract_router_api_token(&parts.headers).or_else(|| probe.map(|_| ""))
+    else {
         return Err(reject(KeyError::Missing));
     };
     let hash = crate::store::hash_token(user_token);
@@ -5096,9 +5127,10 @@ async fn authenticate_share(
         .extensions
         .get::<UnifiedIdentity>()
         .filter(|v| v.hash == hash);
-    let resolution = if user_token.starts_with(diagnostic::PREFIX) {
-        if parts.method != axum::http::Method::POST
-            || parts.headers.contains_key("content-encoding")
+    let resolution = if let Some(probe) = probe {
+        state.store.probe_actor(&probe.0).await
+    } else if user_token.starts_with(diagnostic::PREFIX) {
+        if parts.headers.contains_key("content-encoding")
             || parts.extensions.get::<ModelRouteDispatch>().is_some()
         {
             return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-scope"));
@@ -5114,37 +5146,45 @@ async fn authenticate_share(
                 "diagnostic-expired",
             ));
         };
-        let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
-        let bytes = match read_proxy_request_body(
-            state,
-            body_context,
-            &parts.headers,
-            std::mem::take(body),
-            path,
-            "diagnostic",
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(body_context.error_response(&error, false)),
-        };
-        if !grant.matches(&bytes) {
-            return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-model"));
-        }
-        *body = Body::from(bytes);
-        state
-            .store
-            .lookup_user_api_token_hash(&grant.parent, "share:invoke")
+        if let Some(email) = grant.probe_email {
+            state.store.probe_actor(&email).await
+        } else {
+            if parts.method != axum::http::Method::POST {
+                return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-scope"));
+            }
+            let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap();
+            let bytes = match read_proxy_request_body(
+                state,
+                body_context,
+                &parts.headers,
+                std::mem::take(body),
+                path,
+                "diagnostic",
+            )
             .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(body_context.error_response(&error, false)),
+            };
+            if !grant.matches(&bytes) {
+                return Err(simple_response(StatusCode::FORBIDDEN, "diagnostic-model"));
+            }
+            *body = Body::from(bytes);
+            state
+                .store
+                .lookup_user_api_token_hash(&grant.parent, "share:invoke")
+                .await
+        }
     } else if let Some(verified) = verified {
         Ok(Ok(verified.actor.clone()))
     } else if let Some(encoded) = user_token.strip_prefix(client_connection::SHARE_KEY_PREFIX) {
         // A derived key is only valid for its original Share binding.
-        let scoped = crate::store::hash_token(&format!(
-            "{hash}\0{}\0{share_id}\0{}",
+        let scoped = client_connection::bound_hash(
+            &hash,
             installation.unwrap_or_default(),
-            subdomain
-        ));
+            share_id,
+            subdomain,
+        );
         state
             .abuse
             .lookup(
@@ -5156,14 +5196,18 @@ async fn authenticate_share(
                     subdomain,
                     share_id,
                     encoded,
+                    &scoped,
                 ),
             )
             .await
     } else {
         lookup_account_key(state, user_ip, user_token, &hash).await
     };
-    let principal = match resolution {
+    let mut principal = match resolution {
         Ok(Ok(principal)) => principal,
+        Ok(Err(reason @ (KeyError::DailyLimit(_) | KeyError::ShareRestricted))) => {
+            return Err(reject(reason));
+        }
         Ok(Err(_)) if user_token.starts_with(diagnostic::PREFIX) => {
             return Err(simple_response(
                 StatusCode::UNAUTHORIZED,
@@ -5179,16 +5223,47 @@ async fn authenticate_share(
             ));
         }
     };
+    if !principal.allows(share_id) {
+        return Err(reject(KeyError::ShareRestricted));
+    }
+    if let Some(binding) = &principal.client_binding {
+        let Some(installation) = installation else {
+            return Err(reject(KeyError::Inactive));
+        };
+        if binding != &client_connection::binding(installation, share_id, subdomain)
+            || !client_connection::active_owner(
+                state,
+                installation,
+                &principal.email,
+                share_id,
+                subdomain,
+            )
+            .await
+        {
+            return Err(reject(KeyError::Inactive));
+        }
+    }
     let access = state
         .store
         .share_invocation_access_checked(
             &principal.email,
             share_id,
             infer_share_request_app_with_headers(path_and_query, &parts.headers).as_deref(),
-            verified.map(|v| (v.hash.as_str(), &v.actor)),
+            verified.map(|v| {
+                (
+                    v.hash.as_str(),
+                    v.actor.user_id.as_str(),
+                    &mut principal.has_daily_limit,
+                )
+            }),
             shared,
         )
         .await;
+    let access = match access {
+        Ok(Err(reason)) => return Err(reject(reason)),
+        Ok(Ok(access)) => Ok(access),
+        Err(e) => Err(e),
+    };
     if let Ok((_, scope, _)) = &access {
         let mut capture = error_capture.lock().unwrap_or_else(|p| p.into_inner());
         capture.history_scope = *scope;
@@ -6051,6 +6126,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // the internal share secret registered with this tunnel route.
     let mut api_user_email = None;
     let mut api_user_id: Option<String> = None;
+    let mut api_key_id = None;
     let mut history_scope = None;
     // Only the in-process order allocator can construct this extension.
     // Never accept an HTTP header as a replacement for buyer authorization.
@@ -6097,7 +6173,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
         };
         history_scope = scope;
         daily_grant = grant;
-        allow_overflow = eligible;
+        allow_overflow = eligible && !principal.has_daily_limit;
+        api_key_id = principal.key_id;
         api_user_email = Some(principal.email);
         api_user_id = Some(principal.user_id);
     }
@@ -6219,21 +6296,16 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     {
         return response;
     }
-    let mut continuation = if allow_overflow
+    let mut continuation = if eligible
         && let (Some(share), Some(buyer), Some(email)) = (
             route.share_id(),
             api_user_id.as_deref(),
             api_user_email.as_deref(),
         ) {
-        overflow::lookup(
-            &state,
-            share,
-            buyer,
-            email,
-            crate::share_daily::usage::Reason::Quota,
-        )
-        .await
-        .grant
+        match overflow::quota(&state, &parts, (share, buyer, email), allow_overflow).await {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        }
     } else {
         None
     };
@@ -6479,7 +6551,8 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 grant,
                 api_user_id.as_deref().unwrap(),
                 email,
-                allow_overflow,
+                eligible,
+                &mut allow_overflow,
             )
             .await
             {
@@ -6770,6 +6843,14 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
     // closure so completion fires when the upstream stream actually ends.
     if let (Some(request_id), Some(share_id)) = (live_request_id.as_ref(), route.share_id.as_ref())
     {
+        if let (Some(key), Some(installation)) = (api_key_id.as_deref(), route.installation_id())
+            && let Err(e) = state
+                .store
+                .bind_share_key(request_id, key, share_id, installation)
+                .await
+        {
+            return e.into_response();
+        }
         if await_share_request_or_cancel(
             &share_cancellation,
             state.recent_traffic.record_with_id(
@@ -7007,7 +7088,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                 guard.error_kind = Some("upstream_error".into());
                 guard.terminal = Some("transport_error");
             }
-            if allow_overflow
+            if eligible
                 && let (Some(share), Some(buyer), Some(email)) = (
                     route.share_id(),
                     api_user_id.as_deref(),
@@ -7032,6 +7113,7 @@ async fn proxy_handler_inner(state: ServerState, peer: SocketAddr, req: Request)
                     &parts,
                     Body::empty(),
                     (share, buyer, email),
+                    allow_overflow,
                     &error_capture,
                 ))
                 .await;
@@ -10127,6 +10209,11 @@ async fn resolve_client_web_bearer(
             }
         }
     }
+    if token.starts_with("ccrt_") || token.starts_with(client_connection::SHARE_KEY_PREFIX) {
+        return Err(AppError::Unauthorized(
+            "This key cannot open the Client console. 这把 Key 无法打开 Client 控制台。".into(),
+        ));
+    }
     Ok(None)
 }
 
@@ -11336,13 +11423,13 @@ pub(crate) mod tests {
             conn.execute("INSERT INTO share_bindings (share_id,app_type,provider_id) VALUES ('s1','codex','provider')",[]).unwrap();
         }
         let key = store
-            .get_default_api_token(owner)
+            .legacy_api_token(owner)
             .await
             .unwrap()
             .api_token
             .unwrap();
         let other = store
-            .get_default_api_token("other@example.com")
+            .legacy_api_token("other@example.com")
             .await
             .unwrap()
             .api_token
@@ -11496,7 +11583,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        assert!(read(call(&session.access_token, origin, host).await).await["apiToken"] == key);
+        assert_eq!(
+            read(call(&session.access_token, origin, host).await).await["apiToken"],
+            scoped
+        );
         store.reset_default_api_token(owner).await.unwrap();
         assert_eq!(
             invoke(host, delegated).await.status(),
@@ -11854,7 +11944,7 @@ pub(crate) mod tests {
         ] {
             let token = state
                 .store
-                .get_default_api_token(email)
+                .legacy_api_token(email)
                 .await
                 .unwrap()
                 .api_token
@@ -12210,7 +12300,7 @@ pub(crate) mod tests {
         }
         let token = state
             .store
-            .get_default_api_token("owner@example.com")
+            .legacy_api_token("owner@example.com")
             .await
             .expect("issue api token")
             .api_token
@@ -12339,7 +12429,7 @@ pub(crate) mod tests {
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
         let token = state
             .store
-            .get_default_api_token("grantee@example.com")
+            .legacy_api_token("grantee@example.com")
             .await
             .expect("issue api token")
             .api_token
@@ -12822,7 +12912,7 @@ pub(crate) mod tests {
         }
         let outsider_key = state
             .store
-            .get_default_api_token("outsider@example.test")
+            .legacy_api_token("outsider@example.test")
             .await
             .unwrap()
             .api_token

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
 import { CopyValue, muted, tab, useStatusNames, useWords, type Api } from "./common";
 import { apiNames } from "./endpoints";
@@ -14,7 +15,7 @@ export function SetupGuide({
   apis,
   api,
   setApi,
-  secret,
+  secret: suppliedKey,
   statusOf,
   share,
 }: {
@@ -27,10 +28,10 @@ export function SetupGuide({
   secret?: string;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
-  /** Shares keep the address and account key rows just below these steps. */
-  share?: { loading: boolean; sampleModel?: string | null };
+  share?: { loading: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const names = useStatusNames();
   const mark = (id: Api) =>
     !statusOf || statusOf(id) === "ready" ? null : <span className="font-normal text-slate-500">{names[statusOf(id)]}</span>;
@@ -40,6 +41,8 @@ export function SetupGuide({
   React.useEffect(() => setPowershell(/^win/i.test(navigator.platform)), []);
   const tools = toolsFor(apis, !share || !!(model || share.sampleModel));
   const tool: Tool = free && tools.includes(free) ? free : toolOf(api);
+  const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
+  const secret = connection?.secret ?? suppliedKey;
   const steps = pasteSteps(tool, {
     baseUrl, model, key: secret || "", api, share: !!share, sampleModel: share?.sampleModel, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
@@ -66,6 +69,7 @@ export function SetupGuide({
           );
         })}
       </div>
+      {connection?.field}
       {tool === "curl" && apis.length > 1 ? (
         <div role="group" aria-label="API" className="flex flex-wrap gap-1">
           {apis.map((id) => (
@@ -119,7 +123,7 @@ export function SetupGuide({
               }
               value={step.code}
               masked={step.masked}
-              disabled={share?.loading}
+              disabled={!!share && (share.loading || !secret)}
             />
           ))}
           <p className={muted}>
@@ -129,7 +133,7 @@ export function SetupGuide({
                   "The key is masked here. What you copy carries it in full.",
                 )
               : share
-                ? w("请把命令中的 <你的 API Key> 换成自己的密钥。", "Replace <YOUR_API_KEY> with your account key.")
+                ? t("account.apiKeys.config")
                 : w("获取 API Key 后，可复制已填好 Key 的命令。", "Get an API key to copy these with the key filled in.")}
           </p>
         </>

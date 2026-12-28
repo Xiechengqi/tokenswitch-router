@@ -35,8 +35,8 @@ import type {
   ShareModelPriceUpsertResult,
   ShareModelPriceDeleteResult,
   ShareModelPriceSuggestionsResponse,
-  UserApiTokenResponse,
-  UserApiTokenResetResponse,
+  ShareKey,
+  ShareKeyRules,
   UserModelRoutingResponse,
   UserModelRoutingTestRequest,
   UserModelRoutingTestResponse,
@@ -669,29 +669,32 @@ export async function getShareListingPricing(listingId: string) {
   );
 }
 
-export async function getUserApiToken(signal?: AbortSignal) {
+async function keyRequest<T>(path: string, method = "GET", rules?: ShareKeyRules, signal?: AbortSignal) {
   const started = readAuthState();
   const timeout = AbortSignal.timeout(12_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   requestSignal.throwIfAborted();
-  const result = await parseJson<UserApiTokenResponse>(await authFetch("/v1/me/api-token", {
-    cache: "no-store", signal: requestSignal,
+  const result = await parseJson<T>(await authFetch("/v1/me/" + path, {
+    method, cache: "no-store", signal: requestSignal,
+    ...(rules && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(rules) }),
   }, started));
   requestSignal.throwIfAborted();
-  if (!sameLoginContext(started, readAuthState())) throw new DOMException("Sign-in session changed", "AbortError");
-  if (!result || !result.token || typeof result.token.prefix !== "string"
-    || !Array.isArray(result.token.scopes) || !result.token.scopes.every(scope => typeof scope === "string")
-    || result.apiToken != null && typeof result.apiToken !== "string") {
-    throw new Error("Invalid API Key response");
-  }
+  assertCurrentLoginContext(started);
   return result;
 }
 
-export async function resetUserApiToken() {
-  return parseJson<UserApiTokenResetResponse>(
-    await authFetch("/v1/me/api-token/reset", { method: "POST" }),
-  );
+export async function getShareKeys(signal?: AbortSignal) {
+  const rows = await keyRequest<ShareKey[]>("share-keys", "GET", undefined, signal);
+  if (!Array.isArray(rows) || !rows.every(k => k && typeof k.id === "string" && Array.isArray(k.shareIds)
+      && typeof k.prefix === "string" && !("apiToken" in k))) throw new Error("Invalid API Key response");
+  return rows;
 }
+export const keyShares = () => keyRequest<{ shares: {shareId: string; shareName: string; canInvoke: boolean}[] }>("shares");
+export const createShareKey = (rules: ShareKeyRules) => keyRequest<{ apiToken: string }>("share-keys", "POST", rules);
+export const editShareKey = (id: string, rules: ShareKeyRules) => keyRequest<void>(`share-keys/${encodeURIComponent(id)}`, "PUT", rules);
+export const disableShareKey = (id: string) => keyRequest<void>(`share-keys/${encodeURIComponent(id)}`, "DELETE");
+export const convertShareKey = (id: string) => keyRequest<void>(`share-keys/${encodeURIComponent(id)}/convert`, "POST");
+export const issueManagementKey = (reset: boolean) => keyRequest<{ apiToken: string }>(reset ? "api-token/reset" : "api-token", "POST");
 
 export async function getUserModelRouting(signal?: AbortSignal) {
   const started = readAuthState();
