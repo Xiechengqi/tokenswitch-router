@@ -72,7 +72,7 @@ fn trials_add_usage_and_expansions_do_not_add_days() {
     let ann = buyer("ann");
     let paid = subscribed(&c, &ann, &id, 30, T);
     let q = orders::expansion_quote(&c, &ann, &paid, 60, T).unwrap();
-    orders::expand(&c, &ann, &paid, &q.id, "extra", None, T).unwrap();
+    orders::expand(&c, &ann, &paid, &q.id, "extra-key", None, T).unwrap();
     client(&c, true, T);
     used(&c, &paid, day_of(T), 12, true);
     let first = detail(&c, &id, T);
