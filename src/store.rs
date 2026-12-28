@@ -1074,6 +1074,7 @@ pub struct AppStore {
     /// The public market-guide projection, recomputed by one request at a time.
     pub(crate) market_guide: Arc<Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
+    pub(crate) token_market_speed: Arc<StdRwLock<crate::token_market::SpeedBook>>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
     pub(crate) token_market_rejections: Arc<crate::token_market::spend::Rejections>,
     metrics_enabled: bool,
@@ -1951,6 +1952,7 @@ impl AppStore {
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
+            token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),
@@ -2232,6 +2234,7 @@ impl AppStore {
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             token_market_estimates: Default::default(),
+            token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
             model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
             agent_detect: Arc::new(agent_detect),

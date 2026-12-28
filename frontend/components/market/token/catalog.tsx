@@ -4,6 +4,7 @@ import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { ChevronRight, CircleDot, Search } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { PublicItemList } from "@/components/market/public-item-list";
 import { notifyMarketBalanceChanged } from "@/lib/market-balance-events";
@@ -33,8 +34,9 @@ import { cn } from "@/lib/utils";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
-import { modelGroups, offerStatus, readyPercent, type ModelGroup } from "./model-groups";
+import { modelGroups, offerStatus, readyPercent, type ModelGroup, type ModelSort } from "./model-groups";
 import { priceBadge } from "./pricing";
+import { firstToken, outputRate } from "./speed";
 import { Recovery } from "./trial";
 
 export function Models({
@@ -61,6 +63,7 @@ export function Models({
   openKeys: (offer: Model) => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const key = user ? "tm:pending:" + user : "";
   const [intent, setIntent] = React.useState("");
   React.useEffect(() => {
@@ -83,6 +86,7 @@ export function Models({
     [key],
   );
   const [protocol, setProtocol] = React.useState<Api | "">("");
+  const [sort, setSort] = React.useState<ModelSort>("default");
   const [filter, setFilter] = React.useState("");
   const [supplier, setSupplier] = React.useState("");
   const [readyOnly, setReadyOnly] = React.useState(false);
@@ -129,7 +133,7 @@ export function Models({
     const text = [m.model, modelName(m.model), providerName(m.supplier, w), m.supplier].join(" ").toLowerCase();
     return terms.every((term) => text.includes(term));
   });
-  const groups = modelGroups(rows, data.open);
+  const groups = modelGroups(rows, data.open, sort);
   const ready = groups.filter((g) => g.status === "ready");
   const rest = groups.filter((g) => g.status !== "ready");
   const split = ready.length > 0 && rest.length > 0;
@@ -198,6 +202,18 @@ export function Models({
             ]}
           />
         ) : null}
+        <CompactSelect
+          value={sort}
+          onChange={(value) => setSort(value as ModelSort)}
+          ariaLabel={t("market.token.sort")}
+          className="shrink-0"
+          triggerClassName="min-w-[9.5rem] pr-2"
+          options={[
+            { value: "default", label: t("market.token.sort.default") },
+            { value: "price", label: t("market.token.sort.price") },
+            { value: "first", label: t("market.token.sort.first") },
+          ]}
+        />
         <button
           type="button"
           className={tab(readyOnly)}
@@ -317,6 +333,7 @@ export function Models({
 /** The offer a request would use. The drawer compares the rest. */
 function ModelCard({ group, others, choose, remind }: { group: ModelGroup; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const names = useStatusNames();
   const [lead] = group.offers;
   const total = estimates(lead);
@@ -384,6 +401,12 @@ function ModelCard({ group, others, choose, remind }: { group: ModelGroup; other
           </span>
           {lead.price ? <Discount ppm={lead.coefficientPpm} /> : null}
         </p>
+        {lead.speed && (
+          <p className={muted + " pl-6 tabular-nums"}>
+            {firstToken(t, lead.speed.firstMsP50)}
+            {lead.speed.tokensPerSecP50 != null && " · " + outputRate(t, lead.speed.tokensPerSecP50)}
+          </p>
+        )}
         <div className="flex min-w-0 items-center gap-2 pl-6">
           <HourBars m={lead} className="h-2 flex-1" />
           <span className="w-11 shrink-0 text-right text-[11px] leading-4 tabular-nums text-slate-600">

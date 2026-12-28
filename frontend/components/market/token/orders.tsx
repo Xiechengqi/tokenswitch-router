@@ -21,6 +21,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DetailDisclosure, DetailRows } from "@/components/common/detail-rows";
 import { RentalStat, StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import { SellBalanceLink } from "@/components/market/seller-steps";
@@ -56,6 +57,7 @@ import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
 import { ModelTotals, OrderTable } from "./order-table";
 import { claimText, codesLike, estimated, keyText, names, net, TONES } from "./order-text";
+import { timingText } from "./speed";
 import { seriesOf, trend } from "./trend";
 import { UsageChart } from "./usage-chart";
 
@@ -638,6 +640,7 @@ export function Details({
 }) {
   const w = useWords(),
     labels = names(w);
+  const { t } = useLocaleText();
   // Filled in after the page rendered; the server checks the deadline again.
   const [openedAt] = React.useState(() => Date.now());
   const billing = [
@@ -800,6 +803,12 @@ export function Details({
           {o.reason && o.reason !== "completed" ? " · " + (labels[o.reason] ?? o.reason) : ""}
           {o.payout === "refunded" ? " · " + labels.refunded : ""}
         </p>
+        {!admin && !seller && o.timing && (
+          <dl className={"flex items-baseline gap-2 " + muted}>
+            <dt className="shrink-0">{t("market.token.elapsed")}</dt>
+            <dd className="min-w-0 font-medium tabular-nums text-slate-900">{timingText(t, o)}</dd>
+          </dl>
+        )}
       </div>
       {o.claim ? (
         <div className="grid gap-0.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-900">

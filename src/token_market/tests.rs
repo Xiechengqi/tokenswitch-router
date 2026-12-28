@@ -2977,6 +2977,65 @@ fn the_daily_chart_shows_each_side_its_own_money_for_thirty_days() {
 }
 
 #[test]
+fn buyer_timing_spans_replacements_and_counts_each_wait_once() {
+    for (before, during) in [(300, 0), (0, 200)] {
+        let c = memory(500);
+        let first = start(&c, &terms(&c), &[offer("p1", "a")], T).unwrap();
+        atomic(&c, |c| {
+            finish_tx(c, &first.id, Effect::Neutral, "capacity", Some(429), 0, T + 100)?;
+            let last = allocate_tx(c, &first.order, &[offer("p2", "b")], None, T + 100 + during, &any)?;
+            c.execute("UPDATE token_market_attempts SET decision_json=json_object('class','stream','waitedMs',
+                CASE WHEN position=1 THEN ?2 ELSE ?2+?3 END) WHERE order_id=?1",
+                params![first.order, before, during])?;
+            c.execute("UPDATE token_market_attempts SET dispatched_ms=started_ms,output_ms=?2 WHERE id=?1",
+                params![last.id,T+900])?;
+            finish_tx(c, &last.id, Effect::Success, "completed", Some(200), 0, T+14_300)?;
+            settle_tx(c, &first.order, complete(100), T+14_300)
+        }).unwrap();
+        let item = |uid, role| {
+            control::inspect_ledger(&c, uid, role, json!({}), T + 20_000).unwrap()["items"][0]
+                .clone()
+        };
+        let buyer = item("b", "buyer");
+        assert_eq!(buyer["attempts"], 2);
+        assert_eq!(
+            buyer["timing"],
+            json!({"firstMs":900+before,"totalMs":14300+before,"waitedMs":before+during})
+        );
+        for key in ["shareId", "seller", "attemptId", "trace"] {
+            assert!(buyer.get(key).is_none());
+        }
+        assert!(item("s", "seller").get("timing").is_none());
+    }
+}
+
+#[test]
+fn buyer_timing_uses_delivery_not_settlement_and_keeps_unsuccessful_totals() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    c.execute("UPDATE token_market_attempts SET decision_json=json_object('class','buffered','waitedMs',200) WHERE id=?1",params![a.id]).unwrap();
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    let timing = |id: &str| {
+        control::inspect_ledger(&c, "b", "buyer", json!({"id":id}), T + 10_000).unwrap()["items"][0]
+            ["timing"]
+            .clone()
+    };
+    assert_eq!(
+        timing(&a.order),
+        json!({"totalMs":300,"waitedMs":0,"firstMs":null})
+    );
+    for end in [
+        Outcome::Failed("capacity"),
+        Outcome::Interrupted("stream_error"),
+    ] {
+        let b = start(&c, &terms(&c), &[offer("pool", "share")], T + 4000).unwrap();
+        atomic(&c, |c| settle_tx(c, &b.order, end, T + 4900)).unwrap();
+        assert_eq!(timing(&b.order)["totalMs"], 900);
+    }
+}
+
+#[test]
 fn the_owner_finds_orders_by_id_account_or_failure() {
     let c = memory(500);
     let a = strict_attempt(&c);

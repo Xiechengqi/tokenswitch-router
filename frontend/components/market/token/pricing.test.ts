@@ -81,7 +81,7 @@ const history = {
 test("a cold catalog uses 1.7M fresh input, 98M reads and 0.3M output at current standard rates", () => {
   const sol = tariff({ ...base, cacheWrite5m: null, cacheWrite1h: null }, long);
   assert.deepEqual(estimate100M(sol, 100_000), {
-    total: "$1.62", asOfMs: null, hitRate: "98.29%", outputShare: "0.3%", longShare: "0%",
+    total: "$1.62", costUsd: 1.62, asOfMs: null, hitRate: "98.29%", outputShare: "0.3%", longShare: "0%",
     items: [
       { tier: "base", field: "freshInput", tokens: 1_700_000, amount: "$0.34", exact: "$0.34" },
       { tier: "base", field: "cacheRead", tokens: 98_000_000, amount: "$0.98", exact: "$0.98" },

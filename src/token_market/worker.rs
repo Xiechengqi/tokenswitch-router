@@ -293,6 +293,7 @@ pub(super) fn release(c: &Connection, before: i64) -> Result<()> {
 pub(crate) fn start(state: ServerState) {
     let booted = now();
     estimates::start(state.store.clone());
+    speed::start(state.store.clone());
     let controls = state.clone();
     tokio::spawn(async move {
         loop {
