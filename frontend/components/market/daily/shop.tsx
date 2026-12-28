@@ -338,7 +338,7 @@ export function Shop({
                     )}
                   </div>
                 </div>
-                {open !== item.id && <UsageTrend value={item.usageComparison} showModel />}
+                {open !== item.id && <UsageTrend value={item.usageComparison} showModel highOnly />}
                 {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
               </li>
             ))}
@@ -370,7 +370,7 @@ export function Shop({
                       {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}
                     </Button>
                   ) : null}
-                  <UsageTrend value={item.usageComparison} showModel />
+                  <UsageTrend value={item.usageComparison} showModel highOnly />
                 </li>
               );
             })}
