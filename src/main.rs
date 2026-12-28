@@ -423,6 +423,7 @@ async fn main() -> Result<()> {
     let cleanup_config = config.clone();
     let cleanup_dynamic = state.dynamic.clone();
     let cleanup_proxy = state.proxy.clone();
+    let cleanup_dashboard = state.dashboard_cache.clone();
     let cleanup_overrides = state.scheduling_overrides.clone();
     let ip_blacklist_stats = state.ip_blacklist_stats.clone();
     let probe_store = state.store.clone();
@@ -587,7 +588,11 @@ async fn main() -> Result<()> {
                     .await
                 {
                     Ok(result) if result.has_changes() => {
+                        if result.unlisted_clients > 0 || result.deleted_installations > 0 {
+                            cleanup_dashboard.invalidate();
+                        }
                         info!(
+                            unlisted_clients = result.unlisted_clients,
                             leases = result.deleted_leases,
                             share_errors = result.deleted_share_errors,
                             shares = result.deleted_shares,
@@ -1774,7 +1779,7 @@ Environment:
   TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS Request history retention, default 30 (1-365)
   TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS Share error history retention, default 3 (1-365)
   TOKENSWITCH_ROUTER_CLIENT_STALE_SECS     Mark clients offline and purge shares after no heartbeat, default 3600
-  TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS Delete installation records after offline retention, default 21600
+  TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS Unlist offline Clients and remove eligible runtime records, default 21600
   TOKENSWITCH_ROUTER_PAUSED_SHARE_STALE_SECS Delete paused shares after no update, default 3600
 Default env file:
   $HOME/.tokenswitch-router/.env

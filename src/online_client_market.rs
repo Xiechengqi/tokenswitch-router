@@ -2637,6 +2637,25 @@ mod inventory_tests {
     }
 
     #[test]
+    fn offline_unlisting_preserves_share_buyers_until_their_subscription_ends() {
+        let conn = crate::test_support::database().unwrap();
+        crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
+        share_daily_row(&conn, "active", "physical", "buyer", "active");
+        let tx = conn.transaction().unwrap();
+        lifecycle::request_unlist(&tx, "physical", stamp()).unwrap();
+        let retained = || {
+            tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_runtime_gc_protection WHERE installation_id='physical')",
+            [], |r| r.get::<_, bool>(0),
+        ).unwrap()
+        };
+        assert!(retained());
+        tx.execute("UPDATE share_daily_subscriptions SET status='ended'", [])
+            .unwrap();
+        assert!(!retained());
+    }
+
+    #[test]
     fn share_use_stays_owner_only_and_never_carries_buyer_emails() {
         let conn = crate::test_support::database().unwrap();
         crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");

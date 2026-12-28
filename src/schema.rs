@@ -639,6 +639,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         203,
         include_str!("../schema/0203_provider_income_sources.sql"),
     ),
+    (
+        204,
+        include_str!("../schema/0204_client_runtime_gc_protection.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

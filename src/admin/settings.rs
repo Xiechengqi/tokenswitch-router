@@ -2003,7 +2003,7 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         required: false,
         restart_required: true,
         default: Some("21600"),
-        description: "Offline installation records are deleted after this duration. Must be >= stale threshold.",
+        description: "After this time offline, the Router stops new orders and removes runtime records once rentals, settlement, cleanup and notifications are complete. Must be at least the stale threshold.",
         placeholder: Some("21600"),
         dynamic_group: None,
         tier: SettingsTier::Advanced,

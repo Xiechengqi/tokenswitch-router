@@ -1852,6 +1852,7 @@ const OWNER_NOTIFICATION_RECIPIENT_PRIORITY: i64 = 0;
 
 #[derive(Debug, Default)]
 pub struct CleanupResult {
+    pub unlisted_clients: usize,
     pub deleted_leases: usize,
     pub deleted_share_errors: usize,
     pub deleted_shares: usize,
@@ -1865,7 +1866,8 @@ pub struct CleanupResult {
 
 impl CleanupResult {
     pub fn has_changes(&self) -> bool {
-        self.deleted_leases > 0
+        self.unlisted_clients > 0
+            || self.deleted_leases > 0
             || self.deleted_share_errors > 0
             || self.deleted_shares > 0
             || self.deleted_installations > 0
@@ -14245,9 +14247,9 @@ impl AppStore {
                 list_client_tunnels(&conn)?,
                 {
                     let mut stmt = conn
-                        .prepare("SELECT i.id,i.market_lease_v1,COALESCE(l.state!='unlisted',0),EXISTS(SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)
+                        .prepare("SELECT i.id,i.market_lease_v1,COALESCE(l.state!='unlisted',0),EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=i.id)
                             FROM installations i LEFT JOIN online_client_listings l ON l.installation_id=i.id
-                            WHERE i.market_lease_v1=1 OR EXISTS(SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id) OR l.unlist_pending=1")
+                            WHERE i.market_lease_v1=1 OR EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=i.id)")
                         .map_err(|e| AppError::Internal(e.to_string()))?;
                     stmt.query_map([], |r| {
                         Ok((
@@ -14361,19 +14363,6 @@ impl AppStore {
                     config.client_stale_secs,
                 )
                 .map(|cleanup_at| (installation.id.clone(), cleanup_at))
-            })
-            .collect::<HashMap<_, _>>();
-        let installation_removal_at = installations
-            .iter()
-            .filter_map(|installation| {
-                automatic_client_cleanup_at(
-                    installation.last_seen_at,
-                    market_capable
-                        .get(&installation.id)
-                        .is_some_and(|(_, _, protected)| *protected),
-                    config.client_installation_retention_secs,
-                )
-                .map(|removal_at| (installation.id.clone(), removal_at))
             })
             .collect::<HashMap<_, _>>();
 
@@ -14801,6 +14790,7 @@ impl AppStore {
                     installation,
                     operational_summary: OperationalSummary::healthy("online"),
                     removal_at: None,
+                    market_unlist_at: None,
                 };
                 // Health is a property of the installation even when its physical URL is private.
                 view.operational_summary = client_operational_summary(&view);
@@ -14816,7 +14806,19 @@ impl AppStore {
                     });
                 }
                 if view.operational_summary.state == "offline" {
-                    view.removal_at = installation_removal_at.get(&view.installation.id).copied();
+                    let retention = config.client_installation_retention_secs;
+                    if view.installation.market_listed {
+                        view.market_unlist_at =
+                            Some(view.installation.last_seen_at + Duration::seconds(retention));
+                    } else {
+                        view.removal_at = automatic_client_cleanup_at(
+                            view.installation.last_seen_at,
+                            market_capable
+                                .get(&view.installation.id)
+                                .is_some_and(|(_, _, protected)| *protected),
+                            retention,
+                        );
+                    }
                 }
                 view
             })
@@ -15355,13 +15357,18 @@ impl AppStore {
         proxy: &ProxyRegistry,
     ) -> Result<CleanupResult, AppError> {
         let active_route_connections = proxy.active_route_connections().await;
+        let connected_clients = proxy
+            .active_client_installation_ids()
+            .await
+            .into_iter()
+            .collect();
         let cutoff = (Utc::now() - Duration::seconds(config.lease_retention_secs)).to_rfc3339();
         let log_cutoff_ts =
             (Utc::now() - Duration::days(i64::from(config.request_log_retention_days))).timestamp();
         let stale_cutoff = (Utc::now() - Duration::seconds(config.client_stale_secs)).to_rfc3339();
-        let installation_retention_cutoff = (Utc::now()
-            - Duration::seconds(config.client_installation_retention_secs))
-        .to_rfc3339();
+        let now = Utc::now();
+        let installation_retention_cutoff =
+            (now - Duration::seconds(config.client_installation_retention_secs)).to_rfc3339();
         let paused_cutoff =
             (Utc::now() - Duration::seconds(config.paused_share_stale_secs)).to_rfc3339();
         let notification_audit_cutoff =
@@ -15396,6 +15403,12 @@ impl AppStore {
                 Utc::now(),
             )?;
 
+            let unlisted_clients = crate::online_client_market::lifecycle::unlist_offline_tx(
+                &tx,
+                &installation_retention_cutoff,
+                &connected_clients,
+                now.timestamp(),
+            )?;
             let mut stale_subdomains =
                 collect_stale_installation_subdomains_tx(&tx, &stale_cutoff)?;
             let deleted_leases = tx
@@ -15413,7 +15426,7 @@ impl AppStore {
                     .prepare(
                         "SELECT i.id FROM installations i
                          WHERE i.last_seen_at < ?1
-                           AND NOT EXISTS(SELECT 1 FROM online_client_protection ml WHERE ml.installation_id=i.id)
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)
                            AND NOT EXISTS (
                                SELECT 1 FROM client_notification_events e
                                WHERE e.installation_id = i.id
@@ -15453,7 +15466,7 @@ impl AppStore {
                          FROM shares s
                          INNER JOIN installations i ON i.id = s.installation_id
                          WHERE i.last_seen_at < ?1
-                           AND NOT EXISTS(SELECT 1 FROM online_client_protection ml WHERE ml.installation_id=i.id)",
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)",
                     )
                     .map_err(|e| {
                         AppError::Internal(format!("prepare stale client shares failed: {e}"))
@@ -15485,7 +15498,7 @@ impl AppStore {
                      WHERE installation_id IN (
                          SELECT id FROM installations
                          WHERE last_seen_at < ?1
-                           AND NOT EXISTS(SELECT 1 FROM online_client_protection ml WHERE ml.installation_id=installations.id)
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=installations.id)
                      )",
                     params![stale_cutoff],
                 )
@@ -15511,6 +15524,7 @@ impl AppStore {
                          FROM shares
                          WHERE share_status = 'active'
                            AND updated_at < ?1
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=shares.installation_id)
                            AND subdomain IS NOT NULL
                            AND subdomain != ''
                            AND subdomain != '-'",
@@ -15577,7 +15591,8 @@ impl AppStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT share_id, installation_id FROM shares
-                         WHERE share_status = 'paused' AND updated_at < ?1",
+                         WHERE share_status = 'paused' AND updated_at < ?1
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=shares.installation_id)",
                     )
                     .map_err(|e| {
                         AppError::Internal(format!("prepare paused shares failed: {e}"))
@@ -15599,7 +15614,8 @@ impl AppStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT share_id, installation_id FROM shares
-                         WHERE share_status IN ('expired', 'deleted') AND updated_at < ?1",
+                         WHERE share_status IN ('expired', 'deleted') AND updated_at < ?1
+                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=shares.installation_id)",
                     )
                     .map_err(|e| AppError::Internal(format!("prepare stale shares failed: {e}")))?;
                 let rows = stmt
@@ -15804,6 +15820,7 @@ impl AppStore {
 
             (
                 CleanupResult {
+                    unlisted_clients,
                     deleted_leases: deleted_leases
                         + deleted_stale_leases
                         + deleted_stale_active_offline_leases,
@@ -19823,6 +19840,7 @@ fn collect_stale_installation_subdomains_tx(
                  FROM shares
                  WHERE installation_id IN (
                      SELECT id FROM installations WHERE last_seen_at < ?1
+                       AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=installations.id)
                  )
                    AND subdomain IS NOT NULL
                    AND subdomain != ''
@@ -19841,6 +19859,7 @@ fn collect_stale_installation_subdomains_tx(
                  FROM installation_client_tunnels
                  WHERE installation_id IN (
                      SELECT id FROM installations WHERE last_seen_at < ?1
+                       AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=installations.id)
                  )
                    AND subdomain IS NOT NULL
                    AND subdomain != ''",
@@ -20072,6 +20091,13 @@ pub(crate) fn purge_installation_data_tx(
         params![installation_id],
     )
     .map_err(|e| AppError::Internal(format!("delete installation client tunnel failed: {e}")))?;
+    // A probe can still be in flight, or have lost its reply. Its challenge
+    // belongs to this runtime and must not outlive the control credentials.
+    conn.execute(
+        "DELETE FROM online_client_preflight WHERE installation_id = ?1",
+        params![installation_id],
+    )
+    .map_err(|e| AppError::Internal(format!("delete Client market preflight failed: {e}")))?;
     // Both tables reference installations(id) without ON DELETE.
     conn.execute(
         "DELETE FROM share_value_quota_projections WHERE installation_id = ?1",
@@ -23661,13 +23687,11 @@ fn issue_lease_response(config: &Config, lease: &TunnelLease) -> IssueLeaseRespo
 
 fn automatic_client_cleanup_at(
     last_seen_at: DateTime<Utc>,
-    market_listed: bool,
+    protected: bool,
     retention_secs: i64,
 ) -> Option<DateTime<Utc>> {
-    // Market installations are governed by their rental lifecycle, not by the
-    // ordinary stale-Client cleanup window. Never advertise a deadline that
-    // cleanup_expired_data deliberately will not enforce.
-    (!market_listed).then(|| last_seen_at + Duration::seconds(retention_secs))
+    // A deadline to stop new orders is not a promise to remove a rented host.
+    (!protected).then(|| last_seen_at + Duration::seconds(retention_secs))
 }
 
 fn list_installations(conn: &Connection) -> Result<Vec<Installation>, AppError> {
@@ -33648,6 +33672,7 @@ pub(crate) mod tests {
     use super::*;
     mod identity_recovery;
     mod model_health_status;
+    mod offline_unlisting;
     mod share_account_identity;
     mod share_market_control;
     mod share_token_periods;
@@ -62627,7 +62652,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn market_installations_have_no_automatic_stale_cleanup_deadline() {
+    fn protected_installations_hide_runtime_removal_deadlines() {
         let last_seen_at = Utc::now();
         assert_eq!(
             automatic_client_cleanup_at(last_seen_at, false, 3_600),
@@ -62648,7 +62673,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_does_not_advertise_stale_cleanup_for_market_client_or_share() {
+    async fn dashboard_distinguishes_market_unlisting_from_runtime_removal() {
         let (store, config) = setup_store("dashboard-market-cleanup-deadline").await;
         insert_installation(&store, "market-client").await;
         insert_client_tunnel(
@@ -62666,7 +62691,8 @@ pub(crate) mod tests {
             "active",
         )
         .await;
-        mark_installation_last_seen(&store, "market-client", Utc::now() - Duration::days(10)).await;
+        let last_seen = Utc::now() - Duration::hours(2);
+        mark_installation_last_seen(&store, "market-client", last_seen).await;
         {
             let conn = store.conn.lock().await;
             conn.execute(
@@ -62687,6 +62713,10 @@ pub(crate) mod tests {
             .expect("market dashboard snapshot");
         assert_eq!(market.clients[0].operational_summary.state, "offline");
         assert!(market.clients[0].installation.market_listed);
+        assert_eq!(
+            market.clients[0].market_unlist_at,
+            Some(last_seen + Duration::seconds(config.client_installation_retention_secs))
+        );
         assert_eq!(market.clients[0].removal_at, None);
         assert_eq!(market.shares[0].cleanup_at, None);
 
@@ -62703,6 +62733,7 @@ pub(crate) mod tests {
             .await
             .expect("ordinary dashboard snapshot");
         assert!(ordinary.clients[0].removal_at.is_some());
+        assert!(ordinary.clients[0].market_unlist_at.is_none());
         assert!(ordinary.shares[0].cleanup_at.is_some());
 
         let _ = std::fs::remove_file(&config.database.path);

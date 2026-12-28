@@ -258,7 +258,7 @@ export type DashboardClient = {
   installation: {
     /** The Client supports online leasing (`/_ctl/market/*`). */
     marketLeaseV1?: boolean;
-    /** Listed or leased on the online Client Market; exempt from offline removal. */
+    /** A listing is open or being published. Existing rentals can outlive it. */
     marketListed?: boolean;
     /** Only the verified owner sees Share Market counts. */
     shareBuyers?: number;
@@ -302,6 +302,8 @@ export type DashboardClient = {
   healthTimeline?: HealthTimelineBucket[];
   operationalSummary?: OperationalSummary;
   removalAt?: string;
+  /** Deadline to stop new orders. A rental can defer runtime removal. */
+  marketUnlistAt?: string;
 };
 
 export type ClientLogsResponse = {

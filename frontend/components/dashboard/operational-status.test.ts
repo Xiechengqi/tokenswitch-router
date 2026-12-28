@@ -1,8 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { summarizeShareAvailability } from "@/components/dashboard/operational-status";
-import type { ShareView } from "@/lib/types";
+import { clientOfflineDeadline, summarizeShareAvailability } from "@/components/dashboard/operational-status";
+import type { DashboardClient, ShareView } from "@/lib/types";
+
+test("offline deadlines distinguish stopping orders from removing a Client", () => {
+  const at = "2026-12-24T04:30:56Z";
+  const client: DashboardClient = {
+    installation: {
+      id: "shadow", platform: "linux", appVersion: "1", marketListed: true,
+      createdAt: "2026-12-16T11:13:40Z", lastSeenAt: "2026-12-23T22:30:56Z",
+    },
+    operationalSummary: { state: "offline", additionalReasonCount: 0 },
+    removalAt: at,
+  };
+  // Older snapshots may have no unlisting deadline. A listed Client must
+  // never fall back to advertising removal, even if it has a stale timestamp.
+  assert.equal(clientOfflineDeadline(client), undefined);
+  client.marketUnlistAt = at;
+  assert.deepEqual(clientOfflineDeadline(client, Date.parse(at) - 1), { at, due: false, label: "dashboard.marketUnlistAt" });
+  assert.deepEqual(clientOfflineDeadline(client, Date.parse(at)), { at, due: true, label: "dashboard.marketUnlistAt" });
+  client.installation.marketListed = false;
+  assert.deepEqual(clientOfflineDeadline(client, Date.parse(at) + 1), { at, due: true, label: "dashboard.removalAt" });
+  delete client.removalAt;
+  assert.equal(clientOfflineDeadline(client), undefined);
+  client.installation.marketListed = true;
+  client.operationalSummary = { state: "online", additionalReasonCount: 0 };
+  assert.equal(clientOfflineDeadline(client), undefined);
+});
 
 function share(overrides: Partial<ShareView> = {}): ShareView {
   return {

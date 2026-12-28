@@ -68,6 +68,8 @@ Client 公钥与 installationId 的映射持久化在 `client_identities`，普�
 
 Client 运行日志不公开。`GET /v1/clients/:installation_id/logs` 未登录返回 401，只有 Client owner、出租期间的租客、Router owner 和管理员可读（其他人 403），每次最多 100 行。Dashboard 的 `canViewLogs` 按同一规则计算，日志入口位于 Client 卡片的「运维」菜单。
 
+离线时，`GET /v1/dashboard` 的 `clients[]` 可返回 RFC 3339 时间 `marketUnlistAt`（停止挂售）或 `removalAt`（预计回收运行记录）。两者互斥。Router 按最后在线时间加离线保留期计算，在下次清理时复核。下架使未成交的报价失效，已成交的租约继续履约。已下架但仍受交易保护的设备不返回移除时间。重连只同步遗留命令，重新挂售需要 Owner 主动操作。
+
 ### 2.2 Auth device
 
 `POST /v1/auth/devices/register`

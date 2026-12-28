@@ -153,7 +153,7 @@ Bundle 绑定聚合，不从 Claude/Codex/Gemini API、兼容类型或名称猜�
 
 唯一索引限制每台 installation 同时只有一份未释放租约。商店、卖家库存、报价与首次成交、地区统计、排名空闲数和准入申请共用 `online_client_supply.availability`。当设备已挂牌、未占用、未暂停接单、签名确认独占管理且最近十分钟探测健康时，状态为 `available`；卖家暂停接单时为 `paused`。待完成的退租结算仍占用库存，自租另验 `ownerRental`。卖家可以提前 24 小时收回已租出的 Client（租户违规时可立即收回），按卖家责任退回未使用租金。[供给视图](../../schema/0131_client_market_seller_controls.sql) · [实施与兼容范围](../client-market/client-market-online-client-leasing-plan.md#client-market-design-gaps)
 
-Client 身份登记独立于运行记录。六小时离线回收保留公钥到原 installationId 的映射、Owner、域名预留与通知事件序号；原密钥恢复原身份。域名目录的 active/disabled 是预留生命周期，在线状态以当前反向隧道和心跳判断。
+Client 身份登记独立于运行记录。离线超过 `TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS`（默认六小时）且没有活动控制隧道时，Router 在清理事务中先停止挂售，再按租约、退租清理、结算、未结束的 Share 订阅和通知状态判断能否回收。没有阻塞项时同轮回收，有阻塞项时在解除后的下一轮复查。回收保留公钥到原 installationId 的映射、Owner、域名预留与通知事件序号。原密钥可恢复原身份，重连不会自动重新挂售。域名目录的 active/disabled 表示预留生命周期，在线状态以当前反向隧道和心跳判断。
 
 Owner 下架在 Router 事务内立即关闭库存与新订单，不等待 Client 回执。当前租约、财务义务和清理隔离独立保护身份与权限。本机解除挂售锁的意图在租约收尾后执行，离线进入等待重连，不累计发送次数；已下架项有遗留义务时仍参与协调。详见 [身份恢复与离线下架](../client-market/client-identity-recovery-and-offline-unlisting.md)。
 

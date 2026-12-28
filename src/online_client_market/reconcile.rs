@@ -1272,6 +1272,51 @@ mod tests {
     }
 
     #[test]
+    fn offline_expiry_serializes_with_quotes_and_rolls_back_with_cleanup() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        let buyer = actor("buyer");
+        let now = stamp();
+        let last_seen = iso(now - 21_601).unwrap();
+        c.execute(
+            "UPDATE installations SET last_seen_at=?1 WHERE id='physical'",
+            params![last_seen],
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        let quote = offer(&tx, &buyer);
+        tx.commit().unwrap();
+        let expire = |tx: &Transaction<'_>, cutoff: &str| {
+            lifecycle::unlist_offline_tx(tx, cutoff, &Default::default(), now).unwrap()
+        };
+        let cutoff = iso(now - 21_600).unwrap();
+        {
+            let tx = c.transaction().unwrap();
+            assert_eq!(expire(&tx, &last_seen), 0);
+            assert_eq!(expire(&tx, &cutoff), 1);
+            assert!(commit_quote(&tx, &quote, &buyer, false).is_err());
+            // Drop the transaction as a later cleanup error would.
+        }
+        let tx = c.transaction().unwrap();
+        assert!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM online_client_operations)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        commit_quote(&tx, &quote, &buyer, false).unwrap();
+        assert_eq!(expire(&tx, &cutoff), 1);
+        assert_eq!(expire(&tx, &cutoff), 0);
+        assert!(current(&tx, "physical").unwrap().is_some());
+        assert!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_runtime_gc_protection WHERE installation_id='physical')",
+            [], |r| r.get::<_, bool>(0)
+        ).unwrap());
+    }
+
+    #[test]
     fn offline_unlisting_is_immediate_idempotent_and_invalidates_quotes() {
         let c = crate::test_support::database().unwrap();
         listed(&c);

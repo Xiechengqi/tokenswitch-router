@@ -34,7 +34,7 @@ import { PendingClients } from "./pending-clients";
 import { ClientConsoleButton, ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./share-edit/share-policy-editors";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
-import { ClientRemovalSchedule, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
+import { clientOfflineDeadline, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
 import { FocusBar } from "./focus-bar";
 import { useDashboardFocus } from "@/components/dashboard/dashboard-focus";
 import { useDashboardViewState } from "@/components/dashboard/dashboard-view-state";
@@ -389,7 +389,7 @@ function ClientCard({
     : owner && owner !== "-"
       ? { role: t("dashboard.owner"), email: owner }
       : null;
-  const showRemoval = state === "offline" && !!client.removalAt && !client.installation.marketListed;
+  const deadline = clientOfflineDeadline(client);
   const borderTone = state === "offline" ? "border-l-rose-500" : state === "reconnecting" ? "border-l-sky-500" : state === "degraded" ? "border-l-amber-400" : "border-l-slate-200";
   const headerPointerDownRef = React.useRef<{ x: number; y: number } | null>(null);
 
@@ -441,9 +441,6 @@ function ClientCard({
                 </span>
               ) : null}
               <ClientProcessBadge operation={client.processOperation} />
-              {showRemoval ? (
-                <ClientRemovalSchedule removalAt={client.removalAt} className="select-text text-[11px]" />
-              ) : null}
               {/* The managing email shares the name row to keep the card short. The
                   span takes only the space left over (basis 0), so it truncates
                   before the name or the status reason; the title has it in full. */}
@@ -469,7 +466,7 @@ function ClientCard({
           </div>
 
           <div
-            className={`order-3 col-span-2 grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4 xl:order-none xl:col-span-1 ${showRemoval ? "xl:grid-cols-8" : "xl:grid-cols-7"}`}
+            className={`order-3 col-span-2 grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4 xl:order-none xl:col-span-1 ${deadline ? "xl:grid-cols-8" : "xl:grid-cols-7"}`}
           >
             <Metric
               label={t("dashboard.region")}
@@ -527,11 +524,11 @@ function ClientCard({
               value={formatRelativeTime(client.installation.lastSeenAt, locale)}
               tone={state === "offline" ? "danger" : "default"}
             />
-            {showRemoval ? (
+            {deadline ? (
               <Metric
-                label={t("dashboard.removalAt")}
-                value={formatRelativeTime(client.removalAt, locale)}
-                title={formatDateTime(client.removalAt)}
+                label={t(deadline.label)}
+                value={deadline.due ? t("dashboard.pendingCleanup") : formatRelativeTime(deadline.at, locale)}
+                title={formatDateTime(deadline.at)}
                 tone="danger"
               />
             ) : null}
@@ -1095,6 +1092,7 @@ export function ClientBoard({
   const connectShareId = connectShare?.shareId || "";
   const currentConnectShare = connectShareId ? shareById.get(connectShareId) || null : null;
   const selectedClientUrl = clientTunnelDisplayUrl(selectedClient?.clientTunnel?.tunnelUrl);
+  const selectedDeadline = selectedClient ? clientOfflineDeadline(selectedClient) : undefined;
   const selectedClientSummary = selectedClient
     ? clientOperationalSummary(selectedClient, scopedShares(selectedClient))
     : null;
@@ -1531,9 +1529,7 @@ export function ClientBoard({
                     <OperationalDiagnosis
                       summary={selectedClientSummary}
                       kind="client"
-                      removalAt={
-                        selectedClient.installation.marketListed ? undefined : selectedClient.removalAt
-                      }
+                      deadline={selectedDeadline}
                     />
                   ) : null}
                   <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs">
@@ -1587,16 +1583,16 @@ export function ClientBoard({
                       {(selectedClient.onlineRate24h || 0).toFixed(1)}% /{" "}
                       {formatAgeDaysOrHours(selectedClient.installation.createdAt, locale)}
                     </dd>
-                    {selectedClient.removalAt && !selectedClient.installation.marketListed ? (
+                    {selectedDeadline ? (
                       <>
-                        <dt className="text-rose-700">{t("dashboard.removalAt")}</dt>
+                        <dt className="text-rose-700">{t(selectedDeadline.label)}</dt>
                         <dd
                           className="min-w-0 font-medium text-rose-700"
-                          title={formatDateTime(selectedClient.removalAt)}
+                          title={formatDateTime(selectedDeadline.at)}
                         >
-                          {formatRelativeTime(selectedClient.removalAt, locale)}
+                          {selectedDeadline.due ? t("dashboard.pendingCleanup") : formatRelativeTime(selectedDeadline.at, locale)}
                           <span className="ml-1 font-normal text-slate-500">
-                            · {formatDateTime(selectedClient.removalAt)}
+                            · {formatDateTime(selectedDeadline.at)}
                           </span>
                         </dd>
                       </>

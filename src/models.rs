@@ -4970,6 +4970,9 @@ pub struct DashboardClientView {
     pub operational_summary: OperationalSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_at: Option<DateTime<Utc>>,
+    /// Stops new orders even when rental obligations defer runtime removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_unlist_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]

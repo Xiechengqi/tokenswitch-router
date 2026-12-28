@@ -250,30 +250,16 @@ function formatOperationalLatencyValue(value: string) {
   return `${Math.round(seconds)}s`;
 }
 
-export function ClientRemovalSchedule({
-  removalAt,
-  className = "",
-  showLabel = true,
-}: {
-  removalAt?: string;
-  className?: string;
-  showLabel?: boolean;
-}) {
-  const { locale, t } = useLocaleText();
-  if (!removalAt) return null;
-  const ts = Date.parse(removalAt);
-  if (!Number.isFinite(ts)) return null;
-  return (
-    <span
-      className={`inline-flex min-w-0 items-center gap-1 truncate font-medium text-rose-700 ${className}`}
-      title={formatDateTime(removalAt)}
-    >
-      {showLabel ? <span className="shrink-0">{t("dashboard.removalAt")}</span> : null}
-      <time className="truncate" dateTime={removalAt}>
-        {formatRelativeTime(removalAt, locale)}
-      </time>
-    </span>
-  );
+type ClientDeadline = { at: string; due: boolean; label: "dashboard.marketUnlistAt" | "dashboard.removalAt" };
+
+export function clientOfflineDeadline(client: DashboardClient, now = Date.now()): ClientDeadline | undefined {
+  if (clientOperationalSummary(client).state !== "offline") return;
+  const listed = client.installation.marketListed;
+  const at = listed ? client.marketUnlistAt : client.removalAt;
+  if (!at) return;
+  const timestamp = Date.parse(at);
+  if (!Number.isFinite(timestamp)) return;
+  return { at, due: timestamp <= now, label: listed ? "dashboard.marketUnlistAt" : "dashboard.removalAt" };
 }
 
 export function OperationalStatusPill({ summary, className = "" }: { summary: OperationalSummary; className?: string }) {
@@ -311,12 +297,12 @@ function RouteCheckLine({ check, showReason }: { check: ShareRouteHealth; showRe
 export function OperationalDiagnosis({
   summary,
   kind,
-  removalAt,
+  deadline,
   routeHealth,
 }: {
   summary: OperationalSummary;
   kind: "client" | "share";
-  removalAt?: string;
+  deadline?: ClientDeadline;
   routeHealth?: ShareRouteHealth;
 }) {
   const { locale, t } = useLocaleText();
@@ -339,8 +325,8 @@ export function OperationalDiagnosis({
       <div className="grid gap-1">
         <strong className="text-sm text-foreground">{routeFailure || operationalReasonLabel(reason, t)}</strong>
         <span className="text-xs leading-5 text-muted-foreground">{operationalImpactLabel(kind, reason, t)}</span>
-        {kind === "client" && summary.state === "offline" && removalAt ? (
-          <ClientRemovalSchedule removalAt={removalAt} className="text-xs" />
+        {deadline?.label === "dashboard.marketUnlistAt" ? (
+          <span className="text-xs leading-5 text-slate-700">{t("dashboard.marketUnlistHint")}</span>
         ) : null}
         {summary.additionalReasonCount > 0 ? <span className="text-[11px] font-medium text-amber-700">{t("dashboard.otherIssues", { count: summary.additionalReasonCount })}</span> : null}
       </div>
